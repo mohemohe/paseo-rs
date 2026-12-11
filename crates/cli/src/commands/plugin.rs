@@ -1,0 +1,341 @@
+use std::path::Path;
+
+use clap::{Arg, ArgAction, Command};
+use paseo_core::paths::resolve_path_string;
+use paseo_protocol::{
+    NonEmptyString, PluginDirectoryInstallRequestPayload, PluginId, PluginIdRequestPayload,
+    PluginListItem, PluginListRequestPayload, PluginListResponsePayload, PluginLogEntry,
+    PluginLogsGetRequestPayload, PluginLogsGetResponsePayload, PluginMutationResponsePayload,
+    PluginRemoveResponsePayload, PluginStatus, SessionInboundMessage, SessionOutboundMessage,
+};
+
+use crate::client::new_request_id;
+use crate::commands::daemon_request;
+use crate::home::{GlobalOptions, expand_user_path};
+use crate::output::{CliError, print_json};
+
+pub fn command() -> Command {
+    let mut plugin = Command::new("plugin")
+        .about("Manage trusted, unsandboxed plugins")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("ls")
+                .about("List configured plugins")
+                .arg(Arg::new("id").index(1).required(false)),
+        )
+        .subcommand(
+            Command::new("logs")
+                .about("Show recent plugin output")
+                .arg(Arg::new("id").index(1).required(true)),
+        )
+        .subcommand(
+            Command::new("install")
+                .about("Trust and install a plugin from a local directory")
+                .arg(Arg::new("source").index(1).required(true))
+                .arg(
+                    Arg::new("id")
+                        .long("id")
+                        .value_name("id")
+                        .help("Runtime plugin ID (defaults to paseo-plugin.json id)")
+                        .num_args(1)
+                        .action(ArgAction::Set),
+                ),
+        );
+    for action in ["enable", "disable", "reload", "remove"] {
+        plugin = plugin.subcommand(
+            Command::new(action)
+                .about(format!("{action} a plugin"))
+                .arg(Arg::new("id").index(1).required(true)),
+        );
+    }
+    plugin
+}
+
+pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    match matches.subcommand() {
+        Some(("ls", submatches)) => {
+            list(
+                submatches.get_one::<String>("id").map(String::as_str),
+                global,
+            )
+            .await
+        }
+        Some(("logs", submatches)) => logs(required_id(submatches)?, global).await,
+        Some(("install", submatches)) => install(submatches, global).await,
+        Some(("enable", submatches)) => {
+            mutate(required_id(submatches)?, global, Mutation::Enable).await
+        }
+        Some(("disable", submatches)) => {
+            mutate(required_id(submatches)?, global, Mutation::Disable).await
+        }
+        Some(("reload", submatches)) => {
+            mutate(required_id(submatches)?, global, Mutation::Reload).await
+        }
+        Some(("remove", submatches)) => remove(required_id(submatches)?, global).await,
+        _ => Err(CliError::unknown("unknown plugin subcommand")),
+    }
+}
+
+fn required_id(matches: &clap::ArgMatches) -> Result<&str, CliError> {
+    matches
+        .get_one::<String>("id")
+        .map(String::as_str)
+        .ok_or_else(|| CliError::new("INVALID_OPTIONS", "plugin id is required"))
+}
+
+async fn list(plugin_id: Option<&str>, global: &GlobalOptions) -> Result<(), CliError> {
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::PluginList(Box::new(PluginListRequestPayload {
+        request_id: request_id.clone(),
+    }));
+    let response = daemon_request(global, message, &request_id).await?;
+    let SessionOutboundMessage::PluginListResponse { payload } = response else {
+        return Err(unexpected_response("plugin.list.response"));
+    };
+    let mut payload: PluginListResponsePayload = *payload;
+    if let Some(plugin_id) = plugin_id {
+        payload
+            .plugins
+            .retain(|plugin| plugin.id.as_str() == plugin_id);
+        if payload.plugins.is_empty() {
+            return Err(CliError::new(
+                "PLUGIN_NOT_FOUND",
+                format!("Plugin is not configured: {plugin_id}"),
+            ));
+        }
+    }
+    if global.json {
+        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
+        print_json(&value)
+    } else {
+        print_plugin_table(&payload.plugins);
+        Ok(())
+    }
+}
+
+async fn logs(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
+    let plugin_id = validated_plugin_id(plugin_id)?;
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::PluginLogsGet(Box::new(PluginLogsGetRequestPayload {
+        request_id: request_id.clone(),
+        plugin_id,
+    }));
+    let response = daemon_request(global, message, &request_id).await?;
+    let SessionOutboundMessage::PluginLogsGetResponse { payload } = response else {
+        return Err(unexpected_response("plugin.logs.get.response"));
+    };
+    let payload: PluginLogsGetResponsePayload = *payload;
+    if global.json {
+        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
+        print_json(&value)
+    } else {
+        print_log_table(&payload.entries);
+        Ok(())
+    }
+}
+
+async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    eprintln!(
+        "Trusting plugin code: server code and preparation commands run unsandboxed on the daemon host; client code runs inside Paseo. Dependencies and future updates are part of the codebase you trust."
+    );
+    let source = matches
+        .get_one::<String>("source")
+        .map(String::as_str)
+        .ok_or_else(|| CliError::new("INVALID_OPTIONS", "plugin source is required"))?;
+    if looks_like_remote_source(source) {
+        return Err(CliError::new(
+            "REMOTE_PLUGIN_SOURCE_UNSUPPORTED",
+            "remote plugin sources are not supported; install a local directory",
+        ));
+    }
+    let expanded = expand_user_path(source);
+    let directory = resolve_path_string(&expanded);
+    if !Path::new(&directory).is_dir() {
+        return Err(CliError::new(
+            "PLUGIN_DIRECTORY_NOT_FOUND",
+            format!("Plugin directory does not exist: {directory}"),
+        ));
+    }
+    let path =
+        NonEmptyString::new(directory).map_err(|error| CliError::new("INVALID_OPTIONS", error))?;
+    let id = matches
+        .get_one::<String>("id")
+        .map(|id| validated_plugin_id(id))
+        .transpose()?;
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::PluginDirectoryInstall(Box::new(
+        PluginDirectoryInstallRequestPayload {
+            request_id: request_id.clone(),
+            path,
+            id,
+        },
+    ));
+    let response = daemon_request(global, message, &request_id).await?;
+    let SessionOutboundMessage::PluginDirectoryInstallResponse { payload } = response else {
+        return Err(unexpected_response("plugin.directory.install.response"));
+    };
+    print_mutation(*payload, global)
+}
+
+#[derive(Clone, Copy)]
+enum Mutation {
+    Enable,
+    Disable,
+    Reload,
+}
+
+async fn mutate(
+    plugin_id: &str,
+    global: &GlobalOptions,
+    mutation: Mutation,
+) -> Result<(), CliError> {
+    let plugin_id = validated_plugin_id(plugin_id)?;
+    let request_id = new_request_id();
+    let payload = PluginIdRequestPayload {
+        request_id: request_id.clone(),
+        plugin_id,
+    };
+    let message = match mutation {
+        Mutation::Enable => SessionInboundMessage::PluginEnable(Box::new(payload)),
+        Mutation::Disable => SessionInboundMessage::PluginDisable(Box::new(payload)),
+        Mutation::Reload => SessionInboundMessage::PluginReload(Box::new(payload)),
+    };
+    let response = daemon_request(global, message, &request_id).await?;
+    let payload = match (mutation, response) {
+        (Mutation::Enable, SessionOutboundMessage::PluginEnableResponse { payload })
+        | (Mutation::Disable, SessionOutboundMessage::PluginDisableResponse { payload })
+        | (Mutation::Reload, SessionOutboundMessage::PluginReloadResponse { payload }) => *payload,
+        _ => return Err(unexpected_response("plugin mutation response")),
+    };
+    print_mutation(payload, global)
+}
+
+async fn remove(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
+    let plugin_id = validated_plugin_id(plugin_id)?;
+    let plugin_id_text = plugin_id.as_str().to_owned();
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::PluginRemove(Box::new(PluginIdRequestPayload {
+        request_id: request_id.clone(),
+        plugin_id,
+    }));
+    let response = daemon_request(global, message, &request_id).await?;
+    let SessionOutboundMessage::PluginRemoveResponse { payload } = response else {
+        return Err(unexpected_response("plugin.remove.response"));
+    };
+    let payload: PluginRemoveResponsePayload = *payload;
+    if global.json {
+        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
+        print_json(&value)
+    } else {
+        println!("removed {plugin_id_text}");
+        Ok(())
+    }
+}
+
+fn print_mutation(
+    payload: PluginMutationResponsePayload,
+    global: &GlobalOptions,
+) -> Result<(), CliError> {
+    if global.json {
+        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
+        print_json(&value)
+    } else {
+        print_plugin_table(std::slice::from_ref(&payload.plugin));
+        Ok(())
+    }
+}
+
+fn json_output_error(error: serde_json::Error) -> CliError {
+    CliError::unknown(format!("failed to render JSON output: {error}"))
+}
+
+fn validated_plugin_id(value: &str) -> Result<PluginId, CliError> {
+    PluginId::new(value).map_err(|error| CliError::new("INVALID_OPTIONS", error))
+}
+
+fn looks_like_remote_source(source: &str) -> bool {
+    !looks_like_directory_source(source.trim())
+}
+
+fn looks_like_directory_source(source: &str) -> bool {
+    if source.is_empty() {
+        return false;
+    }
+    if source == "."
+        || source == ".."
+        || source.starts_with("./")
+        || source.starts_with(".\\")
+        || source.starts_with("../")
+        || source.starts_with("..\\")
+        || source.starts_with('/')
+        || source.starts_with('~')
+        || source.starts_with("\\\\")
+    {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn unexpected_response(expected: &str) -> CliError {
+    CliError::new(
+        "DAEMON_PROTOCOL_ERROR",
+        format!("expected {expected} from daemon"),
+    )
+}
+
+fn print_plugin_table(plugins: &[PluginListItem]) {
+    if plugins.is_empty() {
+        println!("no plugins configured");
+        return;
+    }
+    println!(
+        "{:<20} {:<10} {:<8} DIRECTORY",
+        "PLUGIN", "STATUS", "ENABLED"
+    );
+    for plugin in plugins {
+        println!(
+            "{:<20} {:<10} {:<8} {}",
+            plugin.id.as_str(),
+            plugin_status(plugin.status),
+            if plugin.enabled { "yes" } else { "no" },
+            plugin.path
+        );
+        if let Some(error) = plugin.error.as_deref()
+            && !error.is_empty()
+        {
+            println!("  error: {error}");
+        }
+    }
+}
+
+fn print_log_table(entries: &[PluginLogEntry]) {
+    if entries.is_empty() {
+        println!("no logs");
+        return;
+    }
+    println!("{:<24} {:<8} MESSAGE", "TIME", "STREAM");
+    for entry in entries {
+        println!(
+            "{:<24} {:<8} {}",
+            entry.timestamp,
+            match entry.stream {
+                paseo_protocol::PluginLogStream::Stdout => "stdout",
+                paseo_protocol::PluginLogStream::Stderr => "stderr",
+            },
+            entry.message
+        );
+    }
+}
+
+fn plugin_status(status: PluginStatus) -> &'static str {
+    match status {
+        PluginStatus::Running => "running",
+        PluginStatus::Disabled => "disabled",
+        PluginStatus::Failed => "failed",
+    }
+}

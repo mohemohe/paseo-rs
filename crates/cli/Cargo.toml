@@ -1,0 +1,29 @@
+[package]
+name = "paseo-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "paseo-rs"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+futures-util = "0.3"
+paseo-client = { version = "0.1.0", path = "../client" }
+paseo-core = { version = "0.1.0", path = "../core" }
+paseo-daemon = { version = "0.1.0", path = "../daemon" }
+paseo-protocol = { version = "0.1.0", path = "../protocol" }
+serde_json = "1"
+tokio = { version = "1.50", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time", "signal"] }
+tokio-tungstenite = "0.30"
+uuid = { version = "1.13", features = ["v4"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"
