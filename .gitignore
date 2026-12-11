@@ -1,0 +1,8 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# macOS metadata
+.DS_Store
+._*
