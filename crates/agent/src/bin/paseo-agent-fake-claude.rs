@@ -1,0 +1,996 @@
+#![forbid(unsafe_code)]
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
+const MODEL: &str = "claude-sonnet-4-5";
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("fake claude error: {error}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let initial_script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_default();
+    if initial_script == "hold-open" {
+        std::thread::sleep(Duration::from_millis(hold_open_ms()));
+        return Ok(());
+    }
+    if initial_script == "descendant-initialize" {
+        let initialize_id = env::var("PASEO_FAKE_CLAUDE_INITIALIZE_ID")
+            .unwrap_or_else(|_| "req-init-0001".to_string());
+        std::thread::sleep(Duration::from_millis(50));
+        emit(initialize_response(&initialize_id), false)?;
+        std::thread::sleep(Duration::from_millis(100));
+        return Ok(());
+    }
+    if initial_script == "version-delayed-writer" {
+        std::thread::sleep(Duration::from_millis(80));
+        println!("2.1.326 (Claude Code)");
+        return Ok(());
+    }
+    if initial_script == "version-cancel-writer" {
+        let sync_directory = env::var_os("PASEO_FAKE_CLAUDE_CANCEL_SYNC_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::current_exe()
+                    .ok()
+                    .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+            })
+            .ok_or_else(|| "missing cancel synchronization directory".to_string())?;
+        let release_marker = sync_directory.join("cancel-write-release.txt");
+        let output = {
+            let mut stdout = io::stdout().lock();
+            write_file_atomically(
+                &sync_directory.join("cancel-descendant-started.txt"),
+                "started",
+            )?;
+            while !release_marker.exists() {
+                std::thread::yield_now();
+            }
+            let chunk = [b'v'; 8192];
+            loop {
+                if let Err(error) = stdout.write_all(&chunk).and_then(|()| stdout.flush()) {
+                    break format!("error:{error}");
+                }
+            }
+        };
+        write_file_atomically(&sync_directory.join("cancel-write-result.txt"), &output)?;
+        return Ok(());
+    }
+    if initial_script == "stdin-eof-helper" {
+        let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| "missing stdin EOF record directory".to_string())?;
+        let mut input = io::stdin().lock();
+        let mut discarded = Vec::new();
+        input
+            .read_to_end(&mut discarded)
+            .map_err(|error| error.to_string())?;
+        write_file_atomically(&record_dir.join("stdin-eof.txt"), "eof")?;
+        return Ok(());
+    }
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--version") {
+        let executable_name = env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        if initial_script == "version-helper-delayed"
+            || executable_name.contains("version-helper-delayed")
+        {
+            spawn_version_writer_descendant("version-delayed-writer")?;
+        } else if initial_script == "version-cancel-descendant"
+            || executable_name.contains("version-cancel-descendant")
+        {
+            spawn_version_writer_descendant("version-cancel-writer")?;
+        } else if initial_script == "version-nonzero-descendant-hold"
+            || executable_name.contains("version-nonzero-descendant-hold")
+        {
+            eprintln!("fake version probe failure");
+            spawn_stdio_holding_descendant()?;
+            std::process::exit(7);
+        } else {
+            println!("2.1.326 (Claude Code)");
+            if initial_script == "version-descendant-hold"
+                || executable_name.contains("version-descendant-hold")
+            {
+                spawn_stdio_holding_descendant()?;
+            }
+        }
+        return Ok(());
+    }
+    validate_streaming_args(&args)?;
+
+    let script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| "stream".to_string());
+    let preinit_script = script == "interrupt-rate-limit-queue-started-preinit";
+    let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from);
+    if let Some(directory) = &record_dir {
+        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        write_json(
+            &directory.join("argv.json"),
+            &Value::Array(args.iter().map(|arg| Value::String(arg.clone())).collect()),
+        )?;
+        fs::write(
+            directory.join("cwd.txt"),
+            env::current_dir()
+                .map_err(|error| error.to_string())?
+                .display()
+                .to_string(),
+        )
+        .map_err(|error| error.to_string())?;
+        write_json(&directory.join("env.json"), &recorded_env())?;
+        File::create(directory.join("stdin.jsonl")).map_err(|error| error.to_string())?;
+    }
+
+    let stdin = io::stdin();
+    let mut input = BufReader::new(stdin.lock());
+    let first_line = next_line(&mut input)?;
+    record_stdin(record_dir.as_deref(), &first_line)?;
+    let first: Value = serde_json::from_str(&first_line)
+        .map_err(|error| format!("invalid initialize JSON: {error}"))?;
+    let initialize_id = first
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|_| first.get("type").and_then(Value::as_str) == Some("control_request"))
+        .filter(|_| {
+            first
+                .get("request")
+                .and_then(|request| request.get("subtype"))
+                .and_then(Value::as_str)
+                == Some("initialize")
+        })
+        .ok_or_else(|| "first stdin frame was not an initialize control request".to_string())?;
+    if script == "initialize-silent" {
+        std::thread::sleep(Duration::from_millis(hold_open_ms()));
+        return Ok(());
+    }
+    if script == "initialize-delayed" {
+        let delay = env::var("PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1250);
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+    let mut initialize_response = initialize_response(initialize_id);
+    if script == "descendant-exit" {
+        let executable = env::current_exe().map_err(|error| error.to_string())?;
+        Command::new(executable)
+            .env("PASEO_FAKE_CLAUDE_SCRIPT", "descendant-initialize")
+            .env("PASEO_FAKE_CLAUDE_INITIALIZE_ID", initialize_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        std::process::exit(7);
+    }
+    if script == "initialize-error" {
+        emit(
+            json!({
+                "type":"control_response",
+                "response":{"subtype":"error","request_id":initialize_id,"error":"initialize rejected","error_code":"fake_initialize_error"}
+            }),
+            false,
+        )?;
+    } else {
+        if script == "pending-permission" {
+            initialize_response["response"]["pending_permission_requests"] = json!([{
+                "type":"control_request",
+                "request_id":"req-perm-0001",
+                "request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"toolu_fake000000000000000001"}
+            }]);
+        }
+        if script == "pending-permission-duplicate" {
+            initialize_response["response"]["pending_permission_requests"] = json!([
+                {
+                    "type":"control_request",
+                    "request_id":"req-perm-0001",
+                    "request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"toolu_fake000000000000000001"}
+                },
+                {
+                    "type":"control_request",
+                    "request_id":"req-perm-0001",
+                    "request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"toolu_fake000000000000000001"}
+                }
+            ]);
+        }
+        if script == "stdin-eof-watch" {
+            spawn_stdin_eof_helper()?;
+        }
+        emit(initialize_response, false)?;
+    }
+
+    match script.as_str() {
+        "early-eof" => return Ok(()),
+        "malformed" => {
+            let mut stdout = io::stdout().lock();
+            stdout
+                .write_all(b"{not-json\n")
+                .map_err(|error| error.to_string())?;
+            stdout.flush().map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+        "nonzero-exit" => {
+            eprintln!("fatal fake failure token=should-not-leak");
+            std::process::exit(7);
+        }
+        _ => {}
+    }
+
+    if script == "slow-stdin-reader" {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    if script == "unknown-id" {
+        emit(
+            json!({"type":"control_response","response":{"subtype":"success","request_id":"req-unknown","response":{}}}),
+            false,
+        )?;
+    }
+
+    if script == "pipe-block-stdin" {
+        let mut byte = [0_u8; 1];
+        input
+            .read_exact(&mut byte)
+            .map_err(|error| error.to_string())?;
+        spawn_stdin_holding_descendant()?;
+        std::process::exit(0);
+    }
+
+    if script == "unsupported-control-block" {
+        let mut byte = [0_u8; 1];
+        input
+            .read_exact(&mut byte)
+            .map_err(|error| error.to_string())?;
+        emit(
+            json!({
+                "type":"control_request","request_id":"req-unsupported-0001","request":{"subtype":"unsupported_probe"}
+            }),
+            false,
+        )?;
+        spawn_stdin_holding_descendant()?;
+        std::process::exit(0);
+    }
+
+    let mut interrupted_once = false;
+    let mut user_turn_sequence = 0_u64;
+    let mut current_user_uuid: Option<String> = None;
+    let mut first_user_uuid: Option<String> = None;
+    let mut queued_user_uuid: Option<String> = None;
+    let mut deferred_first_user_uuid: Option<String> = None;
+    let mut user_turn_sequences: BTreeMap<String, u64> = BTreeMap::new();
+    let mut active_preinit_user_uuid: Option<String> = None;
+    let mut queued_preinit_user_uuids: VecDeque<String> = VecDeque::new();
+    let mut preinit_stream_event_emissions = 0_u64;
+    while let Some(line) = next_line_optional(&mut input)? {
+        record_stdin(record_dir.as_deref(), &line)?;
+        let frame: Value = match serde_json::from_str(&line) {
+            Ok(frame) => frame,
+            Err(_) => continue,
+        };
+        match frame.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                let user_uuid = frame
+                    .get("uuid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user-unknown");
+                user_turn_sequence += 1;
+                let turn_sequence = user_turn_sequence;
+                current_user_uuid = Some(user_uuid.to_string());
+                if first_user_uuid.is_none() {
+                    first_user_uuid = Some(user_uuid.to_string());
+                } else if queued_user_uuid.is_none()
+                    && first_user_uuid.as_deref() != Some(user_uuid)
+                {
+                    queued_user_uuid = Some(user_uuid.to_string());
+                }
+                user_turn_sequences
+                    .entry(user_uuid.to_string())
+                    .or_insert(turn_sequence);
+                if preinit_script {
+                    if active_preinit_user_uuid.is_none() {
+                        active_preinit_user_uuid = Some(user_uuid.to_string());
+                    } else if active_preinit_user_uuid.as_deref() != Some(user_uuid) {
+                        queued_preinit_user_uuids.push_back(user_uuid.to_string());
+                    }
+                }
+                match script.as_str() {
+                    "deferred-untagged-result" => {
+                        if deferred_first_user_uuid.is_none() {
+                            emit_system_init(user_uuid, true)?;
+                            deferred_first_user_uuid = Some(user_uuid.to_string());
+                        } else {
+                            emit_untagged_result()?;
+                            std::thread::sleep(Duration::from_millis(300));
+                            emit_result(user_uuid, true, false)?;
+                        }
+                    }
+                    "interrupt-rate-limit-queue-started-preinit" => {
+                        if active_preinit_user_uuid.as_deref() == Some(user_uuid) {
+                            emit_system_init(user_uuid, true)?;
+                        }
+                    }
+                    "interrupt-late-active-result"
+                    | "interrupt-late-queue-started"
+                    | "interrupt-cancel-queued-dynamic"
+                    | "interrupt-delayed-receipt"
+                    | "interrupt-rate-limit-queue-started"
+                    | "cancel-queued-message" => {
+                        if first_user_uuid.as_deref() == Some(user_uuid) {
+                            emit_system_init(user_uuid, true)?;
+                        }
+                    }
+                    "exit-leaving-stdout-writer" => {
+                        emit_system_init(user_uuid, true)?;
+                        spawn_version_writer_descendant("version-cancel-writer")?;
+                        std::process::exit(0);
+                    }
+                    "permission-write-block" => {
+                        emit_system_init(user_uuid, true)?;
+                        let padding = "x".repeat(4 * 1024 * 1024);
+                        let permission_input = json!({"command":"true","padding":padding});
+                        emit(
+                            json!({
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":permission_input.clone()}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                            }),
+                            false,
+                        )?;
+                        emit(
+                            json!({
+                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":"Bash","input":permission_input.clone(),"tool_use_id":"toolu_fake000000000000000001"}
+                            }),
+                            false,
+                        )?;
+                        let mut byte = [0_u8; 1];
+                        input
+                            .read_exact(&mut byte)
+                            .map_err(|error| error.to_string())?;
+                        emit(
+                            json!({
+                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":"Bash","input":permission_input,"tool_use_id":"toolu_fake000000000000000001"}
+                            }),
+                            false,
+                        )?;
+                        spawn_stdin_holding_descendant()?;
+                        std::process::exit(0);
+                    }
+                    "permission-write-pause" => {
+                        emit_system_init(user_uuid, true)?;
+                        let padding = "x".repeat(4 * 1024 * 1024);
+                        let permission_input = json!({"command":"true","padding":padding});
+                        emit(
+                            json!({
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":permission_input.clone()}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                            }),
+                            false,
+                        )?;
+                        emit(
+                            json!({
+                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":"Bash","input":permission_input,"tool_use_id":"toolu_fake000000000000000001"}
+                            }),
+                            false,
+                        )?;
+                        if input
+                            .fill_buf()
+                            .map_err(|error| error.to_string())?
+                            .is_empty()
+                        {
+                            return Err("stdin closed before the permission response".to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    "permission-allow" | "permission-deny" | "permission-cancel" => {
+                        emit_system_init(user_uuid, true)?;
+                        emit(
+                            json!({
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":{"command":"true"}}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                            }),
+                            false,
+                        )?;
+                        emit(
+                            json!({
+                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"toolu_fake000000000000000001"}
+                            }),
+                            false,
+                        )?;
+                    }
+                    "interrupt" | "interrupt-early-result" | "interrupt-error"
+                        if !interrupted_once =>
+                    {
+                        emit_system_init(user_uuid, true)?;
+                    }
+                    "interrupt-second-error" if !interrupted_once => {
+                        emit_system_init(user_uuid, true)?;
+                    }
+                    "stream"
+                    | "unknown-id"
+                    | "resume"
+                    | "close"
+                    | "interrupt"
+                    | "interrupt-early-result"
+                    | "interrupt-error" => {
+                        emit_stream_turn(user_uuid, true, turn_sequence)?;
+                    }
+                    "stream-tool" => emit_stream_tool_turn(user_uuid, turn_sequence)?,
+                    _ => emit_stream_turn(user_uuid, false, turn_sequence)?,
+                }
+            }
+            Some("control_response") => {
+                let request_id = frame
+                    .get("response")
+                    .and_then(|response| response.get("request_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if request_id == "req-perm-0001" {
+                    let behavior = frame
+                        .get("response")
+                        .and_then(|response| response.get("response"))
+                        .and_then(|response| response.get("behavior"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("deny");
+                    let is_error = behavior != "allow";
+                    let output = if is_error { "permission denied" } else { "ok" };
+                    let exit_code = if is_error { 1 } else { 0 };
+                    emit(
+                        json!({
+                            "type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fake000000000000000001","content":output,"is_error":is_error}]},"parent_tool_use_id":null,"uuid":"user-tool-result","session_id":SESSION_ID,"tool_use_result":{"stdout":output,"exit_code":exit_code}
+                        }),
+                        false,
+                    )?;
+                    emit_result(
+                        current_user_uuid.as_deref().unwrap_or("user-unknown"),
+                        true,
+                        script == "permission-deny",
+                    )?;
+                }
+            }
+            Some("control_request") => {
+                let subtype = frame
+                    .get("request")
+                    .and_then(|request| request.get("subtype"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let request_id = frame
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if subtype == "interrupt" {
+                    let first_interrupt = !interrupted_once;
+                    interrupted_once = true;
+                    if script == "interrupt-second-error" && !first_interrupt {
+                        emit(
+                            json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"interrupt failed"}}),
+                            false,
+                        )?;
+                    } else if script == "interrupt-error" {
+                        emit_result(
+                            current_user_uuid.as_deref().unwrap_or("user-unknown"),
+                            true,
+                            true,
+                        )?;
+                        emit(
+                            json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"interrupt failed"}}),
+                            false,
+                        )?;
+                    } else if script == "interrupt-no-response" {
+                        continue;
+                    } else {
+                        let cancel_queued = frame
+                            .get("request")
+                            .and_then(|request| request.get("cancel_queued"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let active_user_uuid = if preinit_script {
+                            active_preinit_user_uuid
+                                .as_deref()
+                                .or(first_user_uuid.as_deref())
+                                .or(current_user_uuid.as_deref())
+                        } else {
+                            first_user_uuid.as_deref().or(current_user_uuid.as_deref())
+                        }
+                        .unwrap_or("user-unknown")
+                        .to_string();
+                        if script == "interrupt-delayed-receipt" {
+                            emit_result(&active_user_uuid, true, false)?;
+                            if let Some(directory) = record_dir.as_deref() {
+                                wait_for_file_marker(&directory.join("release-interrupt-receipt"));
+                            }
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":[],"cancelled":[]}}}),
+                                false,
+                            )?;
+                        } else if script == "interrupt-rate-limit-queue-started" || preinit_script {
+                            emit_rate_limit_result(&active_user_uuid)?;
+                            let started_user_uuid = if preinit_script {
+                                queued_preinit_user_uuids.pop_front()
+                            } else {
+                                queued_user_uuid.clone()
+                            };
+                            if preinit_script
+                                && let Some(started_user_uuid) = started_user_uuid.as_deref()
+                            {
+                                active_preinit_user_uuid = Some(started_user_uuid.to_string());
+                            }
+                            if let Some(started_user_uuid) = started_user_uuid.as_deref() {
+                                if preinit_script {
+                                    let emission_sequence = preinit_stream_event_emissions;
+                                    preinit_stream_event_emissions += 1;
+                                    let turn_sequence = user_turn_sequences
+                                        .get(started_user_uuid)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    emit_preinit_stream_frame(
+                                        started_user_uuid,
+                                        turn_sequence,
+                                        emission_sequence,
+                                    )?;
+                                } else {
+                                    emit_system_init(started_user_uuid, true)?;
+                                }
+                            }
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":[],"cancelled":[]}}}),
+                                false,
+                            )?;
+                            if preinit_script
+                                && let Some(started_user_uuid) = started_user_uuid.as_deref()
+                            {
+                                emit_system_init(started_user_uuid, true)?;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            if let Some(started_user_uuid) = started_user_uuid.as_deref() {
+                                emit_interrupted_result(started_user_uuid)?;
+                                if preinit_script {
+                                    let started_is_active = active_preinit_user_uuid.as_deref()
+                                        == Some(started_user_uuid);
+                                    if started_is_active {
+                                        active_preinit_user_uuid = None;
+                                    }
+                                }
+                            }
+                        } else if script == "interrupt-late-active-result" {
+                            emit_result(&active_user_uuid, true, false)?;
+                            let still_queued = queued_user_uuid.iter().cloned().collect::<Vec<_>>();
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":still_queued,"cancelled":[]}}}),
+                                false,
+                            )?;
+                        } else if script == "interrupt-late-queue-started" {
+                            emit_result(&active_user_uuid, true, false)?;
+                            let started_user_uuid = queued_user_uuid.clone();
+                            if let Some(started_user_uuid) = started_user_uuid.as_deref() {
+                                emit_system_init(started_user_uuid, true)?;
+                            }
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":[],"cancelled":[]}}}),
+                                false,
+                            )?;
+                            std::thread::sleep(Duration::from_millis(100));
+                            if let Some(started_user_uuid) = started_user_uuid.as_deref() {
+                                emit_interrupted_result(started_user_uuid)?;
+                            }
+                        } else if script == "interrupt-cancel-queued-dynamic" {
+                            let cancelled = if cancel_queued {
+                                queued_user_uuid.iter().cloned().collect::<Vec<_>>()
+                            } else {
+                                Vec::new()
+                            };
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":[],"cancelled":cancelled}}}),
+                                false,
+                            )?;
+                            emit_interrupted_result(&active_user_uuid)?;
+                        } else {
+                            let mut response = json!({"subtype":"success","request_id":request_id,"response":{"still_queued":[]}});
+                            if cancel_queued {
+                                response["response"]["cancelled"] = json!(["queued-user-uuid"]);
+                            }
+                            if script == "interrupt-early-result" {
+                                emit_interrupted_result(
+                                    current_user_uuid.as_deref().unwrap_or("user-unknown"),
+                                )?;
+                            }
+                            if script == "permission-cancel" {
+                                emit(
+                                    json!({"type":"control_cancel_request","request_id":"req-perm-0001"}),
+                                    false,
+                                )?;
+                            }
+                            emit(
+                                json!({"type":"control_response","response":response}),
+                                false,
+                            )?;
+                            if script != "interrupt-early-result" {
+                                emit_interrupted_result(
+                                    current_user_uuid.as_deref().unwrap_or("user-unknown"),
+                                )?;
+                            }
+                        }
+                    }
+                } else if subtype == "cancel_async_message" {
+                    if script == "cancel-queued-message" {
+                        emit_result(
+                            first_user_uuid
+                                .as_deref()
+                                .or(current_user_uuid.as_deref())
+                                .unwrap_or("user-unknown"),
+                            true,
+                            false,
+                        )?;
+                    }
+                    let cancel_response = match script.as_str() {
+                        "cancel-false" => json!({"cancelled":false}),
+                        "cancel-missing" => json!({}),
+                        "cancel-nonbool" => json!({"cancelled":"yes"}),
+                        _ => json!({"cancelled":true}),
+                    };
+                    emit(
+                        json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":cancel_response}}),
+                        false,
+                    )?;
+                } else {
+                    emit(
+                        json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"unsupported fake control request"}}),
+                        false,
+                    )?;
+                }
+            }
+            Some("control_cancel_request") if script == "permission-cancel" => {
+                return Err("host must not cancel a CLI-originated permission request".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_streaming_args(args: &[String]) -> Result<(), String> {
+    let prefix = [
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+    ];
+    if args.len() < prefix.len()
+        || !args
+            .iter()
+            .take(prefix.len())
+            .zip(prefix.iter())
+            .all(|(actual, expected)| actual == expected)
+    {
+        return Err(format!("missing fixed streaming argv prefix: {args:?}"));
+    }
+    if !args
+        .iter()
+        .any(|arg| arg == "--permission-prompt-tool=stdio")
+    {
+        return Err(
+            "missing --permission-prompt-tool=stdio for the stdio permission channel".to_string(),
+        );
+    }
+    if args.iter().any(|arg| arg == "--print") {
+        return Err("--print must not be used on the bidirectional stream-json path".to_string());
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "--dangerously-skip-permissions")
+    {
+        return Err("bypass permissions must never be enabled".to_string());
+    }
+    Ok(())
+}
+
+fn emit_system_init(user_uuid: &str, capabilities: bool) -> Result<(), String> {
+    let capabilities = if capabilities {
+        json!(["interrupt_receipt_v1", "interrupt_cancel_queued_v1"])
+    } else {
+        json!([])
+    };
+    emit(
+        json!({
+            "type":"system","subtype":"init","uuid":"system-init","session_id":SESSION_ID,"claude_code_version":"2.1.326","model":MODEL,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":["Bash","Read"],"mcp_servers":[],"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":"default","capabilities":capabilities,
+            "user_message_uuid":user_uuid
+        }),
+        false,
+    )
+}
+
+fn stream_event_uuid(turn_sequence: u64, event_index: u64) -> String {
+    format!(
+        "00000000-0000-4000-8000-{:08x}{:04x}",
+        turn_sequence & 0xffff_ffff,
+        event_index & 0xffff
+    )
+}
+
+fn emit_stream_turn(user_uuid: &str, partial: bool, turn_sequence: u64) -> Result<(), String> {
+    emit_system_init(user_uuid, true)?;
+    if partial && env::var("PASEO_FAKE_CLAUDE_PARTIAL").unwrap_or_else(|_| "1".to_string()) == "1" {
+        let frames = vec![
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
+            json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 1),"session_id":SESSION_ID}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 2),"session_id":SESSION_ID}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 3),"session_id":SESSION_ID}),
+            json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 4),"session_id":SESSION_ID}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"short reasoning"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 5),"session_id":SESSION_ID}),
+            json!({"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 6),"session_id":SESSION_ID}),
+        ];
+        if env::var("PASEO_FAKE_CLAUDE_CHUNK_MODE").unwrap_or_default() == "single" {
+            emit_many_one_write(&frames)?;
+        } else {
+            for frame in frames {
+                emit(frame, false)?;
+            }
+        }
+    }
+    emit(
+        json!({
+            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[{"type":"text","text":"Hello world"}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-text","session_id":SESSION_ID,"user_message_uuid":user_uuid
+        }),
+        false,
+    )?;
+    emit(
+        json!({
+            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[{"type":"thinking","thinking":"short reasoning"}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-thinking","session_id":SESSION_ID
+        }),
+        false,
+    )?;
+    emit_result(user_uuid, true, false)
+}
+
+fn emit_stream_tool_turn(user_uuid: &str, turn_sequence: u64) -> Result<(), String> {
+    emit_system_init(user_uuid, true)?;
+    let frames = [
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-tool","role":"assistant","model":MODEL,"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_fake000000000000000002","name":"Bash","input":{}}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 1),"session_id":SESSION_ID}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ec"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 2),"session_id":SESSION_ID}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ho hi\"}"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 3),"session_id":SESSION_ID}),
+        json!({"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 4),"session_id":SESSION_ID}),
+    ];
+    emit_many_one_write(&frames)?;
+    emit(
+        json!({
+            "type":"assistant","message":{"id":"msg-tool","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000002","name":"Bash","input":{"command":"echo hi"}}],"stop_reason":"tool_use","stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-tool","session_id":SESSION_ID,"user_message_uuid":user_uuid
+        }),
+        false,
+    )?;
+    emit(
+        json!({
+            "type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fake000000000000000002","content":"hi","is_error":false}]},"parent_tool_use_id":null,"uuid":"user-tool-result-stream","session_id":SESSION_ID,"tool_use_result":{"stdout":"hi","exit_code":0}
+        }),
+        false,
+    )?;
+    emit_result(user_uuid, true, false)
+}
+
+fn emit_preinit_stream_frame(
+    user_uuid: &str,
+    turn_sequence: u64,
+    emission_sequence: u64,
+) -> Result<(), String> {
+    let event_index = 0x8000 + (emission_sequence & 0x7fff);
+    emit(
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"queued"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, event_index),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
+        false,
+    )
+}
+
+fn emit_rate_limit_result(user_uuid: &str) -> Result<(), String> {
+    emit(
+        json!({
+            "type":"result","subtype":"error_during_execution","is_error":true,"errors":["rate limit exceeded"],"result":"","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.0,"usage":{"input_tokens":1,"output_tokens":0},"uuid":"result-rate-limit","session_id":SESSION_ID,"user_message_uuid":user_uuid
+        }),
+        false,
+    )
+}
+
+fn emit_interrupted_result(user_uuid: &str) -> Result<(), String> {
+    emit(
+        json!({
+            "type":"result","subtype":"error_during_execution","is_error":true,"errors":["interrupted"],"result":"","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.0,"usage":{"input_tokens":1,"output_tokens":0},"uuid":"result-interrupted","session_id":SESSION_ID,"user_message_uuid":user_uuid
+        }),
+        false,
+    )
+}
+
+fn emit_untagged_result() -> Result<(), String> {
+    emit(
+        json!({
+            "type":"result","subtype":"success","is_error":false,"result":"done","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2},"uuid":"result-untagged","session_id":SESSION_ID
+        }),
+        false,
+    )
+}
+
+fn emit_result(user_uuid: &str, success: bool, failed: bool) -> Result<(), String> {
+    if success && !failed {
+        emit(
+            json!({
+                "type":"result","subtype":"success","is_error":false,"result":"done","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2,"cache_read_input_tokens":1},"uuid":"result-success","session_id":SESSION_ID,"user_message_uuid":user_uuid
+            }),
+            false,
+        )
+    } else {
+        emit(
+            json!({
+                "type":"result","subtype":"error_during_execution","is_error":true,"errors":["permission denied"],"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.0,"usage":{"input_tokens":1,"output_tokens":0},"uuid":"result-error","session_id":SESSION_ID,"user_message_uuid":user_uuid
+            }),
+            false,
+        )
+    }
+}
+
+fn emit_many_one_write(frames: &[Value]) -> Result<(), String> {
+    let mut encoded = Vec::new();
+    for frame in frames {
+        serde_json::to_writer(&mut encoded, frame).map_err(|error| error.to_string())?;
+        encoded.push(b'\n');
+    }
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&encoded)
+        .map_err(|error| error.to_string())?;
+    stdout.flush().map_err(|error| error.to_string())
+}
+
+fn emit(frame: Value, _unused: bool) -> Result<(), String> {
+    emit_many_one_write(&[frame])
+}
+
+fn initialize_response(initialize_id: &str) -> Value {
+    json!({
+        "type":"control_response",
+        "response":{
+            "subtype":"success",
+            "request_id":initialize_id,
+            "response":{"commands":[],"agents":[],"output_style":"default","available_output_styles":["default"],"models":[],"account":{},"claude_code_version":"2.1.326"}
+        }
+    })
+}
+
+fn wait_for_file_marker(path: &std::path::Path) {
+    for _ in 0..1000 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn hold_open_ms() -> u64 {
+    env::var("PASEO_FAKE_CLAUDE_HOLD_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(700)
+}
+
+fn spawn_stdin_holding_descendant() -> Result<(), String> {
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    Command::new(executable)
+        .env("PASEO_FAKE_CLAUDE_SCRIPT", "hold-open")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn spawn_stdin_eof_helper() -> Result<(), String> {
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    Command::new(executable)
+        .env("PASEO_FAKE_CLAUDE_SCRIPT", "stdin-eof-helper")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn spawn_stdio_holding_descendant() -> Result<(), String> {
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    Command::new(executable)
+        .env("PASEO_FAKE_CLAUDE_SCRIPT", "hold-open")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn spawn_version_writer_descendant(script: &str) -> Result<(), String> {
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = Command::new(&executable);
+    command
+        .env("PASEO_FAKE_CLAUDE_SCRIPT", script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if script == "version-cancel-writer" {
+        let sync_directory = env::var_os("PASEO_FAKE_CLAUDE_CANCEL_SYNC_DIR")
+            .map(PathBuf::from)
+            .or_else(|| executable.parent().map(|parent| parent.to_path_buf()))
+            .ok_or_else(|| "cancel synchronization directory was not available".to_string())?;
+        command.env("PASEO_FAKE_CLAUDE_CANCEL_SYNC_DIR", sync_directory);
+    }
+    command.spawn().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn write_file_atomically(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, contents).map_err(|error| error.to_string())?;
+    fs::rename(&temporary, path).map_err(|error| error.to_string())
+}
+
+fn next_line(input: &mut BufReader<io::StdinLock<'_>>) -> Result<String, String> {
+    next_line_optional(input)?.ok_or_else(|| "stdin closed before initialize".to_string())
+}
+
+fn next_line_optional(input: &mut BufReader<io::StdinLock<'_>>) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(0) => Ok(None),
+        Ok(_) => {
+            if line.ends_with('\n') {
+                line.pop();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+            }
+            Ok(Some(line))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn record_stdin(directory: Option<&std::path::Path>, line: &str) -> Result<(), String> {
+    let Some(directory) = directory else {
+        return Ok(());
+    };
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(directory.join("stdin.jsonl"))
+        .map_err(|error| error.to_string())?;
+    writeln!(file, "{line}").map_err(|error| error.to_string())
+}
+
+fn write_json(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    fs::write(
+        path,
+        serde_json::to_string_pretty(value).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn recorded_env() -> Value {
+    let mut output = BTreeMap::new();
+    for (key, value) in env::vars() {
+        let upper = key.to_ascii_uppercase();
+        let sensitive = ["TOKEN", "KEY", "SECRET", "PASSWORD"]
+            .iter()
+            .any(|needle| upper.contains(needle));
+        if key.starts_with("PASEO_FAKE_CLAUDE") || key == "CLAUDE_AGENT_SDK_VERSION" {
+            output.insert(key, Value::String(value));
+        } else if sensitive {
+            output.insert(key, Value::String("<redacted>".to_string()));
+        }
+    }
+    Value::Object(output.into_iter().collect())
+}

@@ -1,0 +1,2038 @@
+use paseo_agent::{
+    ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError,
+    ClaudeControlRequest, ClaudeControlRequestInner, ClaudeControlResponsePayload, ClaudeError,
+    ClaudeInboundFrame, ClaudeInitializeRequest, ClaudeOutboundFrame, ClaudePermissionMode,
+    ClaudeProcessState, ClaudeProtocolError, ClaudeSessionOptions, ClaudeSessionSelection,
+    ClaudeWireCodec, FIXED_STREAMING_ARGV_PREFIX, probe_executable_version,
+};
+use paseo_protocol::{
+    AgentPermissionResponse, AgentStreamEvent, AgentTimelineItem, ToolCallDetail, ToolCallStatus,
+};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::Duration;
+use tempfile::TempDir;
+
+const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+fn fake_claude_path() -> PathBuf {
+    let path = option_env!("CARGO_BIN_EXE_paseo-agent-fake-claude")
+        .or(option_env!("CARGO_BIN_EXE_paseo_agent_fake_claude"))
+        .expect("the paseo-agent-fake-claude binary target should be built for integration tests");
+    PathBuf::from(path)
+}
+
+fn fake_spec(script: &str) -> (TempDir, paseo_agent::ClaudeCommandSpec) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record = temp.path().join("record");
+    let mut options = ClaudeSessionOptions {
+        cwd: temp.path().to_path_buf(),
+        include_partial_messages: true,
+        permission_mode: Some(ClaudePermissionMode::Default),
+        ..ClaudeSessionOptions::default()
+    };
+    options
+        .env
+        .insert("PASEO_FAKE_CLAUDE_SCRIPT".to_string(), script.to_string());
+    options.env.insert(
+        "PASEO_FAKE_CLAUDE_RECORD_DIR".to_string(),
+        record.display().to_string(),
+    );
+    options
+        .env
+        .insert("PASEO_FAKE_CLAUDE_PARTIAL".to_string(), "1".to_string());
+    options.env.insert(
+        "PASEO_FAKE_CLAUDE_CHUNK_MODE".to_string(),
+        "single".to_string(),
+    );
+    let spec = ClaudeCliLauncher::new(fake_claude_path())
+        .build_spec(&options)
+        .expect("launch spec");
+    (temp, spec)
+}
+
+async fn start_fake(script: &str) -> (TempDir, ClaudeAgentSession) {
+    let (temp, spec) = fake_spec(script);
+    let session = tokio::time::timeout(Duration::from_secs(2), ClaudeAgentSession::start(spec))
+        .await
+        .expect("session start timed out")
+        .expect("session start");
+    (temp, session)
+}
+
+async fn next_event(session: &mut ClaudeAgentSession) -> AgentStreamEvent {
+    tokio::time::timeout(Duration::from_secs(2), session.next_event())
+        .await
+        .expect("timed out waiting for agent event")
+        .expect("event stream closed unexpectedly")
+}
+
+fn event_type(event: &AgentStreamEvent) -> &'static str {
+    match event {
+        AgentStreamEvent::ThreadStarted { .. } => "thread_started",
+        AgentStreamEvent::TurnStarted { .. } => "turn_started",
+        AgentStreamEvent::TurnCompleted { .. } => "turn_completed",
+        AgentStreamEvent::TurnFailed { .. } => "turn_failed",
+        AgentStreamEvent::TurnCanceled { .. } => "turn_canceled",
+        AgentStreamEvent::Timeline { .. } => "timeline",
+        AgentStreamEvent::PermissionRequested { .. } => "permission_requested",
+        AgentStreamEvent::PermissionResolved { .. } => "permission_resolved",
+        AgentStreamEvent::AttentionRequired { .. } => "attention_required",
+    }
+}
+
+async fn collect_until(session: &mut ClaudeAgentSession, wanted: &str) -> Vec<AgentStreamEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(session).await;
+        let done = event_type(&event) == wanted;
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+fn timeline_texts(events: &[AgentStreamEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentStreamEvent::Timeline { item, .. } => match &**item {
+                AgentTimelineItem::AssistantMessage { text, .. } => {
+                    Some(format!("assistant:{text}"))
+                }
+                AgentTimelineItem::Reasoning { text } => Some(format!("reasoning:{text}")),
+                AgentTimelineItem::ToolCall { status, .. } => Some(format!("tool:{status:?}")),
+                AgentTimelineItem::Error { message } => Some(format!("error:{message}")),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn read_stdin_lines(temp: &TempDir) -> Vec<Value> {
+    let path = temp.path().join("record/stdin.jsonl");
+    std::fs::read_to_string(path)
+        .expect("fake stdin recording")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("recorded stdin JSON"))
+        .collect()
+}
+
+async fn wait_for_stdin_containing(temp: &TempDir, needle: &str) {
+    let path = temp.path().join("record/stdin.jsonl");
+    loop {
+        if let Ok(recorded) = std::fs::read_to_string(&path)
+            && recorded.contains(needle)
+        {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn wait_for_fake_stdin_eof(temp: &TempDir) {
+    let path = temp.path().join("record/stdin-eof.txt");
+    tokio::time::timeout(Duration::from_secs(1), yield_until_exists(&path))
+        .await
+        .expect("fake Claude stdin did not reach EOF");
+}
+
+#[test]
+fn codec_handles_byte_boundaries_and_multiple_lines_per_chunk() {
+    let fixture = include_str!("../../../tests/fixtures/claude/assistant-result-success.jsonl");
+    let mut codec = ClaudeWireCodec::new();
+    let mut byte_at_a_time = Vec::new();
+    for byte in fixture.as_bytes() {
+        byte_at_a_time.extend(codec.feed_chunk(&[*byte]).expect("byte chunk"));
+    }
+    assert_eq!(byte_at_a_time.len(), 2);
+
+    let mut codec = ClaudeWireCodec::new();
+    let one_chunk = codec
+        .feed_chunk(fixture.as_bytes())
+        .expect("single multi-line chunk");
+    assert_eq!(one_chunk.len(), 2);
+    assert!(matches!(&one_chunk[0], ClaudeInboundFrame::Assistant(_)));
+    assert!(matches!(&one_chunk[1], ClaudeInboundFrame::Result(_)));
+}
+
+#[test]
+fn golden_stream_and_tool_frames_decode_as_typed_frames() {
+    let stream_fixture = include_str!("../../../tests/fixtures/claude/stream-event-partial.jsonl");
+    let frames = ClaudeWireCodec::new()
+        .feed_chunk(stream_fixture.as_bytes())
+        .expect("stream fixture decodes");
+    assert_eq!(frames.len(), 7);
+    assert!(
+        frames
+            .iter()
+            .all(|frame| matches!(frame, ClaudeInboundFrame::StreamEvent(_)))
+    );
+
+    let tool_fixture = include_str!("../../../tests/fixtures/claude/tool-use-user-result.jsonl");
+    let frames = ClaudeWireCodec::new()
+        .feed_chunk(tool_fixture.as_bytes())
+        .expect("tool fixture decodes");
+    assert!(matches!(&frames[0], ClaudeInboundFrame::Assistant(_)));
+    assert!(matches!(&frames[1], ClaudeInboundFrame::User(_)));
+}
+
+#[test]
+fn result_user_message_uuids_are_optional_and_plural() {
+    let untagged = br#"{"type":"result","subtype":"success","is_error":false,"result":"done","uuid":"result-1","session_id":"session-1"}
+"#;
+    let mut codec = ClaudeWireCodec::new();
+    let frames = codec.feed_chunk(untagged).expect("untagged result decodes");
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        &frames[0],
+        ClaudeInboundFrame::Result(result)
+            if result.user_message_uuid.is_none()
+                && result.user_message_uuids.is_empty()
+                && !result.user_message_uuids_present
+    ));
+
+    let tagged = br#"{"type":"result","subtype":"success","is_error":false,"result":"done","uuid":"result-2","session_id":"session-1","user_message_uuid":"turn-1","user_message_uuids":["turn-1","turn-2"]}
+"#;
+    let mut codec = ClaudeWireCodec::new();
+    let frames = codec.feed_chunk(tagged).expect("plural result decodes");
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        &frames[0],
+        ClaudeInboundFrame::Result(result)
+            if result.user_message_uuid.as_deref() == Some("turn-1")
+                && result.user_message_uuids
+                    == vec!["turn-1".to_string(), "turn-2".to_string()]
+                && result.user_message_uuids_present
+    ));
+
+    let explicit_empty = br#"{"type":"result","subtype":"success","is_error":false,"result":"done","uuid":"result-3","session_id":"session-1","user_message_uuid":"turn-1","user_message_uuids":[]}
+"#;
+    let mut codec = ClaudeWireCodec::new();
+    let frames = codec
+        .feed_chunk(explicit_empty)
+        .expect("explicit empty plural result decodes");
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        &frames[0],
+        ClaudeInboundFrame::Result(result)
+            if result.user_message_uuid.as_deref() == Some("turn-1")
+                && result.user_message_uuids.is_empty()
+                && result.user_message_uuids_present
+    ));
+}
+
+#[test]
+fn codec_rejects_transport_corruption_explicitly() {
+    let mut codec = ClaudeWireCodec::new();
+    let malformed = codec
+        .feed_chunk(b"{not-json\n")
+        .expect_err("malformed JSON");
+    assert!(matches!(malformed, ClaudeProtocolError::InvalidJson { .. }));
+    assert!(matches!(
+        codec.feed_chunk(b"{}\n").expect_err("poisoned codec"),
+        ClaudeProtocolError::CodecPoisoned
+    ));
+
+    let mut codec = ClaudeWireCodec::new();
+    let invalid_utf8 = codec.feed_chunk(b"{\xff}\n").expect_err("invalid UTF-8");
+    assert!(matches!(
+        invalid_utf8,
+        ClaudeProtocolError::InvalidUtf8 { .. }
+    ));
+
+    let mut codec = ClaudeWireCodec::with_max_line_bytes(4);
+    let oversized = codec.feed_chunk(b"12345\n").expect_err("oversized line");
+    assert!(matches!(
+        oversized,
+        ClaudeProtocolError::OversizedLine { .. }
+    ));
+
+    let mut codec = ClaudeWireCodec::new();
+    codec
+        .feed_chunk(b"{\"type\":\"keep_alive\"}")
+        .expect("unterminated bytes are buffered");
+    assert!(matches!(
+        codec.finish_eof().expect_err("unterminated EOF"),
+        ClaudeProtocolError::UnterminatedLine { .. }
+    ));
+}
+
+#[test]
+fn golden_control_frames_have_nested_response_correlation() {
+    let initialize_line = include_str!("../../../tests/fixtures/claude/initialize-response.jsonl");
+    let frame = ClaudeWireCodec::decode_line(initialize_line.trim_end())
+        .expect("decode initialize response");
+    let ClaudeInboundFrame::ControlResponse(response) = frame else {
+        panic!("expected control response");
+    };
+    assert_eq!(response.response.request_id(), "req-init-0001");
+
+    let encoded = ClaudeWireCodec::encode_outbound(&ClaudeOutboundFrame::ControlRequest(
+        ClaudeControlRequest {
+            request_id: "req-init-0001".to_string(),
+            request: ClaudeControlRequestInner::Initialize(ClaudeInitializeRequest::default()),
+        },
+    ))
+    .expect("encode initialize");
+    let value: Value = serde_json::from_str(&encoded).expect("encoded JSON");
+    assert_eq!(value["type"], "control_request");
+    assert_eq!(value["request_id"], "req-init-0001");
+    assert_eq!(value["request"]["subtype"], "initialize");
+}
+
+#[test]
+fn golden_cancel_async_message_response_contains_cancelled_boolean() {
+    let fixture =
+        include_str!("../../../tests/fixtures/claude/cancel-async-message-response.jsonl");
+    let frame = ClaudeWireCodec::decode_line(fixture.trim_end())
+        .expect("decode cancel_async_message response");
+    let ClaudeInboundFrame::ControlResponse(response) = frame else {
+        panic!("expected control response");
+    };
+    let ClaudeControlResponsePayload::Success(success) = response.response else {
+        panic!("expected success response");
+    };
+    assert_eq!(success.request_id, "req-cancel-0001");
+    assert_eq!(
+        success
+            .response
+            .as_ref()
+            .and_then(|response| response.get("cancelled"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn launcher_preserves_fixed_prefix_and_never_adds_bypass_or_print() {
+    let (_temp, spec) = fake_spec("stream");
+    let fixed = FIXED_STREAMING_ARGV_PREFIX
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(&spec.args[..fixed.len()], fixed.as_slice());
+    assert!(!spec.args.iter().any(|arg| arg == "--print"));
+    assert!(
+        !spec
+            .args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions")
+    );
+    let model = spec.args.iter().position(|arg| arg == "--model");
+    assert_eq!(model, None);
+    let permission_tool = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--permission-prompt-tool=stdio")
+        .expect("stdio permission prompt tool flag");
+    let permission_mode = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--permission-mode")
+        .expect("permission mode flag");
+    assert!(permission_tool < permission_mode);
+    assert!(
+        spec.args
+            .windows(2)
+            .any(|window| window[0] == "--permission-mode" && window[1] == "default")
+    );
+    assert!(
+        spec.args
+            .iter()
+            .any(|arg| arg == "--include-partial-messages")
+    );
+    assert_eq!(
+        spec.env.get("CLAUDE_AGENT_SDK_VERSION").map(String::as_str),
+        Some("0.3.326")
+    );
+}
+
+#[test]
+fn permission_prompt_tool_uses_sdk_argv_order_after_model() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let options = ClaudeSessionOptions {
+        cwd: temp.path().to_path_buf(),
+        model: Some("claude-sonnet-4-5".to_string()),
+        permission_mode: Some(ClaudePermissionMode::Default),
+        session: ClaudeSessionSelection::Resume(SESSION_ID.to_string()),
+        ..ClaudeSessionOptions::default()
+    };
+    let spec = ClaudeCliLauncher::new(fake_claude_path())
+        .build_spec(&options)
+        .expect("spec");
+    let position = |needle: &str| {
+        spec.args
+            .iter()
+            .position(|arg| arg == needle)
+            .unwrap_or_else(|| panic!("missing {needle}: {:?}", spec.args))
+    };
+    let model = position("--model");
+    let prompt_tool = position("--permission-prompt-tool=stdio");
+    let resume = position("--resume");
+    let permission_mode = position("--permission-mode");
+    assert!(model < prompt_tool, "{:?}", spec.args);
+    assert!(prompt_tool < resume, "{:?}", spec.args);
+    assert!(prompt_tool < permission_mode, "{:?}", spec.args);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn locator_probes_version_with_direct_child_process() {
+    let probe = ClaudeCliLocator::with_executable(fake_claude_path())
+        .probe_version()
+        .await
+        .expect("version probe");
+    assert_eq!(probe.version.as_deref(), Some("2.1.326"));
+    assert!(probe.version_output.contains("Claude Code"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn locator_probe_uses_child_output_and_cancels_descendant_held_pipes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let copied = temp.path().join(format!(
+        "paseo-agent-fake-claude-version-descendant-hold{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::copy(fake_claude_path(), &copied).expect("copy fake claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&copied)
+            .expect("copied fake metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&copied, permissions).expect("copied fake permissions");
+    }
+
+    let probe_timeout = Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    let probe = tokio::time::timeout(
+        Duration::from_secs(1),
+        ClaudeCliLocator::with_executable(copied)
+            .with_probe_timeout(probe_timeout)
+            .probe_version(),
+    )
+    .await
+    .expect("descendant-held pipes must not hang the probe")
+    .expect("probe should use output already written by the exited child");
+    assert_eq!(probe.version.as_deref(), Some("2.1.326"));
+    assert!(
+        started.elapsed() < probe_timeout,
+        "unfinished pipe readers were not cancelled promptly after child exit"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn initialize_error_control_response_is_structured() {
+    let (_temp, spec) = fake_spec("initialize-error");
+    let error = match ClaudeAgentSession::start(spec).await {
+        Err(error) => error,
+        Ok(mut session) => {
+            session.close().await.expect("close unexpected success");
+            panic!("initialize error must fail startup");
+        }
+    };
+    let remote = matches!(
+        &error,
+        ClaudeError::Control(ClaudeControlError::Remote {
+            error_code: Some(error_code),
+            ..
+        }) if error_code.as_str() == "fake_initialize_error"
+    );
+    assert!(remote, "{error}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn initialize_handshake_timeout_is_returned_and_start_cleans_up() {
+    let (_temp, mut spec) = fake_spec("initialize-silent");
+    spec.env
+        .insert("PASEO_FAKE_CLAUDE_HOLD_MS".to_string(), "10000".to_string());
+    let start = tokio::time::timeout(
+        Duration::from_secs(2),
+        ClaudeAgentSession::start_with_initialize_timeout(spec, Duration::from_millis(250)),
+    )
+    .await
+    .expect("startup must be bounded when initialize never replies");
+    let error = match start {
+        Err(error) => error,
+        Ok(mut session) => {
+            session.close().await.expect("close unexpected success");
+            panic!("silent initialize must not start successfully");
+        }
+    };
+    assert!(
+        matches!(&error, ClaudeError::InitializeTimeout { .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_flow_translates_partial_text_reasoning_and_result() {
+    let (_temp, mut session) = start_fake("stream").await;
+    session.send_prompt("Say hello").await.expect("prompt");
+    let events = collect_until(&mut session, "turn_completed").await;
+    assert!(events.iter().any(|event| matches!(event, AgentStreamEvent::ThreadStarted { session_id, .. } if session_id == SESSION_ID)));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnStarted { .. }))
+    );
+    let texts = timeline_texts(&events);
+    assert!(texts.contains(&"assistant:Hello".to_string()), "{texts:?}");
+    assert!(texts.contains(&"assistant: world".to_string()), "{texts:?}");
+    assert!(
+        texts.contains(&"reasoning:short reasoning".to_string()),
+        "{texts:?}"
+    );
+    let completed = events.iter().find_map(|event| match event {
+        AgentStreamEvent::TurnCompleted { usage, .. } => usage.clone(),
+        _ => None,
+    });
+    assert_eq!(completed.and_then(|usage| usage.output_tokens), Some(2.0));
+    assert_eq!(session.session_id().as_deref(), Some(SESSION_ID));
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn second_prompt_in_one_stream_session_retains_partial_output() {
+    let (_temp, mut session) = start_fake("stream").await;
+    session.send_prompt("first").await.expect("first prompt");
+    let first_events = collect_until(&mut session, "turn_completed").await;
+    let first_texts = timeline_texts(&first_events);
+    assert!(
+        first_texts.contains(&"assistant:Hello".to_string()),
+        "first-turn baseline partials: {first_texts:?}"
+    );
+
+    session.send_prompt("second").await.expect("second prompt");
+    let second_events = collect_until(&mut session, "turn_completed").await;
+    let second_texts = timeline_texts(&second_events);
+    assert!(
+        second_texts.contains(&"assistant:Hello".to_string()),
+        "second-turn partial stream output must not be discarded as a replay: {second_texts:?}"
+    );
+    assert!(
+        second_texts.contains(&"assistant: world".to_string()),
+        "second-turn partial stream output must include both deltas: {second_texts:?}"
+    );
+    assert!(
+        second_texts.contains(&"reasoning:short reasoning".to_string()),
+        "second-turn reasoning partials must also survive replay filtering: {second_texts:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_tool_input_is_updated_before_tool_completion() {
+    let (_temp, mut session) = start_fake("stream-tool").await;
+    session.send_prompt("run echo").await.expect("prompt");
+    let events = collect_until(&mut session, "turn_completed").await;
+    let tool_calls = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentStreamEvent::Timeline { item, .. } => match &**item {
+                AgentTimelineItem::ToolCall { status, detail, .. } => Some((status, detail)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        tool_calls
+            .iter()
+            .filter(|(status, _)| **status == ToolCallStatus::Running)
+            .count()
+            >= 2,
+        "expected initial and incrementally updated running tool calls: {tool_calls:?}"
+    );
+    assert!(tool_calls.iter().any(|(status, detail)| {
+        **status == ToolCallStatus::Running
+            && matches!(*detail, ToolCallDetail::Shell { command, .. } if command.as_str() == "echo hi")
+    }));
+    assert!(
+        tool_calls
+            .iter()
+            .any(|(status, _)| **status == ToolCallStatus::Completed)
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permission_allow_writes_exact_wire_result_and_completes_tool() {
+    let (temp, mut session) = start_fake("permission-allow").await;
+    session.send_prompt("run true").await.expect("prompt");
+    let initial_events = collect_until(&mut session, "permission_requested").await;
+    let request_id = initial_events
+        .iter()
+        .find_map(|event| match event {
+            AgentStreamEvent::PermissionRequested { request, .. } => Some(request.id.clone()),
+            _ => None,
+        })
+        .expect("permission id");
+    session
+        .respond_permission(
+            &request_id,
+            AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
+        )
+        .await
+        .expect("allow permission");
+    let mut events = initial_events;
+    events.extend(collect_until(&mut session, "turn_completed").await);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentStreamEvent::PermissionResolved {
+            resolution: AgentPermissionResponse::Allow { .. },
+            ..
+        }
+    )));
+    let texts = timeline_texts(&events);
+    assert!(
+        texts.contains(&format!("tool:{:?}", ToolCallStatus::Running)),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&format!("tool:{:?}", ToolCallStatus::Completed)),
+        "{texts:?}"
+    );
+
+    session.close().await.expect("close");
+    let stdin = read_stdin_lines(&temp);
+    let permission_response = stdin
+        .iter()
+        .find(|frame| {
+            frame["type"] == "control_response"
+                && frame["response"]["request_id"] == "req-perm-0001"
+        })
+        .expect("permission response in stdin recording");
+    assert_eq!(
+        permission_response["response"]["response"]["behavior"],
+        "allow"
+    );
+    assert_eq!(
+        permission_response["response"]["response"]["updatedInput"]["command"],
+        "true"
+    );
+    assert_eq!(
+        permission_response["response"]["response"]["toolUseID"],
+        "toolu_fake000000000000000001"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn initialize_pending_permission_redelivery_is_registered() {
+    let (_temp, mut session) = start_fake("pending-permission").await;
+    let event = next_event(&mut session).await;
+    let request_id = match event {
+        AgentStreamEvent::PermissionRequested { request, .. } => request.id.clone(),
+        other => panic!(
+            "expected redelivered permission request, got {}",
+            event_type(&other)
+        ),
+    };
+    session
+        .respond_permission(
+            &request_id,
+            AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
+        )
+        .await
+        .expect("answer redelivered permission");
+    collect_until(&mut session, "permission_resolved").await;
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn redelivered_in_flight_permission_does_not_create_second_public_id() {
+    let (_temp, mut session) = start_fake("pending-permission-duplicate").await;
+    let first = next_event(&mut session).await;
+    let request_id = match &first {
+        AgentStreamEvent::PermissionRequested { request, .. } => request.id.clone(),
+        other => panic!(
+            "expected redelivered permission request, got {}",
+            event_type(other)
+        ),
+    };
+    session
+        .respond_permission(
+            &request_id,
+            AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
+        )
+        .await
+        .expect("allow permission");
+    let mut events = vec![first];
+    events.extend(collect_until(&mut session, "permission_resolved").await);
+    let permission_requests = events
+        .iter()
+        .filter(|event| matches!(event, AgentStreamEvent::PermissionRequested { .. }))
+        .count();
+    assert_eq!(
+        permission_requests, 1,
+        "redelivery must not create a second prompt: {events:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permission_redelivery_during_blocked_response_write_is_deduplicated() {
+    let (_temp, mut spec) = fake_spec("permission-write-block");
+    spec.env
+        .insert("PASEO_FAKE_CLAUDE_HOLD_MS".to_string(), "5000".to_string());
+    let mut session = tokio::time::timeout(Duration::from_secs(2), ClaudeAgentSession::start(spec))
+        .await
+        .expect("session start timed out")
+        .expect("session start");
+    session.send_prompt("run true").await.expect("prompt");
+    let initial_events = collect_until(&mut session, "permission_requested").await;
+    let request_id = initial_events
+        .iter()
+        .find_map(|event| match event {
+            AgentStreamEvent::PermissionRequested { request, .. } => Some(request.id.clone()),
+            _ => None,
+        })
+        .expect("permission id");
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.respond_permission(
+            &request_id,
+            AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
+        ),
+    )
+    .await
+    .expect("blocked permission response write was not cancelled");
+    assert!(
+        response.is_err(),
+        "the pipe-blocked permission response must settle with an error"
+    );
+
+    let events = collect_until(&mut session, "turn_failed").await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::PermissionRequested { .. })),
+        "redelivery while the response write was in flight must not publish a second prompt: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::PermissionResolved { .. }))
+            .count(),
+        1,
+        "the in-flight permission must be released exactly once: {events:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), session.close())
+        .await
+        .expect("teardown timed out after blocked permission response")
+        .expect("close after blocked permission response");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_permission_response_write_is_owned_until_settle_and_retryable() {
+    let (temp, mut session) = start_fake("permission-write-pause").await;
+    session.send_prompt("run true").await.expect("prompt");
+    let initial_events = collect_until(&mut session, "permission_requested").await;
+    let request_id = initial_events
+        .iter()
+        .find_map(|event| match event {
+            AgentStreamEvent::PermissionRequested { request, .. } => Some(request.id.clone()),
+            _ => None,
+        })
+        .expect("permission id");
+    let permission_response = AgentPermissionResponse::Allow {
+        selected_action_id: None,
+        updated_input: None,
+        updated_permissions: None,
+    };
+
+    let first = tokio::time::timeout(
+        Duration::from_millis(50),
+        session.respond_permission(&request_id, permission_response.clone()),
+    )
+    .await;
+    assert!(
+        first.is_err(),
+        "the large response must remain blocked while the fake CLI is not reading stdin"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.respond_permission(&request_id, permission_response),
+    )
+    .await
+    .expect("idempotent retry timed out")
+    .expect("idempotent retry must join the transport-owned write");
+    let events = collect_until(&mut session, "turn_completed").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::PermissionResolved { .. }))
+            .count(),
+        1,
+        "the transport-owned permission response must resolve exactly once: {events:?}"
+    );
+    session.close().await.expect("close");
+
+    let stdin = read_stdin_lines(&temp);
+    assert_eq!(
+        stdin
+            .iter()
+            .filter(|frame| {
+                frame["type"] == "control_response"
+                    && frame["response"]["request_id"] == "req-perm-0001"
+            })
+            .count(),
+        1,
+        "an idempotent retry must not write a second control response: {stdin:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permission_deny_writes_message_and_surfaces_failed_tool_and_turn() {
+    let (temp, mut session) = start_fake("permission-deny").await;
+    session.send_prompt("run true").await.expect("prompt");
+    let events = collect_until(&mut session, "permission_requested").await;
+    let request_id = events
+        .iter()
+        .find_map(|event| match event {
+            AgentStreamEvent::PermissionRequested { request, .. } => Some(request.id.clone()),
+            _ => None,
+        })
+        .expect("permission id");
+    session
+        .respond_permission(
+            &request_id,
+            AgentPermissionResponse::Deny {
+                selected_action_id: None,
+                message: Some("do not run".to_string()),
+                interrupt: Some(false),
+            },
+        )
+        .await
+        .expect("deny permission");
+    let events = collect_until(&mut session, "turn_failed").await;
+    let texts = timeline_texts(&events);
+    assert!(
+        texts.contains(&format!("tool:{:?}", ToolCallStatus::Failed)),
+        "{texts:?}"
+    );
+    session.close().await.expect("close");
+    let stdin = read_stdin_lines(&temp);
+    let permission_response = stdin
+        .iter()
+        .find(|frame| {
+            frame["type"] == "control_response"
+                && frame["response"]["request_id"] == "req-perm-0001"
+        })
+        .expect("permission response in stdin recording");
+    assert_eq!(
+        permission_response["response"]["response"]["behavior"],
+        "deny"
+    );
+    assert_eq!(
+        permission_response["response"]["response"]["message"],
+        "do not run"
+    );
+    assert_eq!(
+        permission_response["response"]["response"]["interrupt"],
+        false
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupt_cancel_queued_does_not_kill_process_and_suppresses_trailing_error() {
+    let (_temp, mut session) = start_fake("interrupt").await;
+    session.send_prompt("work").await.expect("prompt");
+    collect_until(&mut session, "turn_started").await;
+    let receipt = session.interrupt(true).await.expect("interrupt");
+    assert_eq!(receipt.still_queued, Some(Vec::new()));
+    assert_eq!(
+        receipt.cancelled,
+        Some(vec!["queued-user-uuid".to_string()])
+    );
+    let events = collect_until(&mut session, "turn_canceled").await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. }))
+    );
+
+    session
+        .send_prompt("still alive")
+        .await
+        .expect("second prompt");
+    collect_until(&mut session, "turn_completed").await;
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupt_cancel_queued_removes_cancelled_prompt_before_receipt_completion() {
+    let (_temp, mut session) = start_fake("interrupt-cancel-queued-dynamic").await;
+    session.send_prompt("active").await.expect("active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let queued = session.steer("queued").await.expect("queued steer");
+    let receipt = session.interrupt(true).await.expect("interrupt");
+    assert_eq!(receipt.cancelled, Some(vec![queued]));
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "the active interrupt target and the cancelled queued prompt must both be settled: {:?}",
+        session.process_state()
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_interrupt_after_active_result_never_settles_still_queued_prompt() {
+    let (_temp, mut session) = start_fake("interrupt-late-active-result").await;
+    session.send_prompt("active").await.expect("active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let queued = session.steer("queued").await.expect("queued steer");
+    let receipt = session.interrupt(true).await.expect("late interrupt");
+    assert_eq!(receipt.still_queued, Some(vec![queued]));
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::InTurn { .. }),
+        "the surviving queued prompt must remain outstanding after the late interrupt: {:?}",
+        session.process_state()
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_interrupt_after_queued_turn_started_cancels_second_turn() {
+    let (_temp, mut session) = start_fake("interrupt-late-queue-started").await;
+    session.send_prompt("active").await.expect("active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let queued = session.steer("queued").await.expect("queued steer");
+    let receipt = session.interrupt(true).await.expect("late interrupt");
+    assert_eq!(receipt.still_queued, Some(Vec::<String>::new()));
+    assert_eq!(receipt.cancelled, Some(Vec::<String>::new()));
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "the receipt must settle the second turn that was active when Claude handled the interrupt: {:?}",
+        session.process_state()
+    );
+    assert!(
+        !receipt
+            .still_queued
+            .as_ref()
+            .is_some_and(|still_queued| still_queued.contains(&queued)),
+        "the started second turn must not be reported as still queued"
+    );
+
+    let events = collect_until(&mut session, "turn_canceled").await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. })),
+        "the started second turn must be canceled rather than failed: {events:?}"
+    );
+    let unexpected_event =
+        tokio::time::timeout(Duration::from_millis(250), session.next_event()).await;
+    assert!(
+        unexpected_event.is_err(),
+        "the trailing interrupted-turn error must be suppressed: {unexpected_event:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_behind_interrupt_fifo_is_not_targeted_by_late_receipt() {
+    let (temp, mut session) = start_fake("interrupt-delayed-receipt").await;
+    session.send_prompt("active").await.expect("active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let control = session.control().clone();
+    let pending_interrupt = tokio::spawn(async move { control.interrupt(true).await });
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_stdin_containing(&temp, "\"subtype\":\"interrupt\""),
+    )
+    .await
+    .expect("interrupt request did not reach the fake CLI");
+
+    session
+        .send_prompt("behind interrupt")
+        .await
+        .expect("prompt behind interrupt");
+    std::fs::write(
+        temp.path().join("record/release-interrupt-receipt"),
+        "release",
+    )
+    .expect("release delayed interrupt receipt");
+    collect_until(&mut session, "turn_completed").await;
+    let receipt = tokio::time::timeout(Duration::from_secs(2), pending_interrupt)
+        .await
+        .expect("interrupt receipt timed out")
+        .expect("interrupt task")
+        .expect("interrupt receipt");
+    assert_eq!(receipt.still_queued, Some(Vec::<String>::new()));
+    assert_eq!(receipt.cancelled, Some(Vec::<String>::new()));
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::InTurn { .. }),
+        "the prompt submitted behind the interrupt must remain active: {:?}",
+        session.process_state()
+    );
+    let unexpected_event =
+        tokio::time::timeout(Duration::from_millis(100), session.next_event()).await;
+    assert!(
+        unexpected_event.is_err(),
+        "the late receipt must not cancel the behind-interrupt prompt: {unexpected_event:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rate_limit_failure_is_released_when_queued_turn_starts_before_interrupt_receipt() {
+    let (_temp, mut session) = start_fake("interrupt-rate-limit-queue-started").await;
+    let active = session.send_prompt("active").await.expect("active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let queued = session.steer("queued").await.expect("queued steer");
+    let receipt = session.interrupt(true).await.expect("interrupt receipt");
+    assert_eq!(receipt.still_queued, Some(Vec::<String>::new()));
+    assert_eq!(receipt.cancelled, Some(Vec::<String>::new()));
+
+    let events = collect_until(&mut session, "turn_canceled").await;
+    assert!(
+        events.iter().any(|event| match event {
+            AgentStreamEvent::TurnFailed {
+                turn_id: Some(turn_id),
+                error,
+                ..
+            } => turn_id == &active && error.contains("rate limit"),
+            _ => false,
+        }),
+        "the earlier rate-limit failure must be released when the queued turn starts: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::TurnFailed { .. }))
+            .count(),
+        1,
+        "the interrupt must not turn the queued turn into a second failure: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| match event {
+            AgentStreamEvent::TurnFailed {
+                turn_id: Some(turn_id),
+                ..
+            } => turn_id == &queued,
+            _ => false,
+        }),
+        "the queued turn must be canceled rather than failed: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::TurnCanceled { .. }))
+            .count(),
+        1,
+        "the active queued turn must be canceled exactly once: {events:?}"
+    );
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "both the released failure and canceled queued turn must be settled: {:?}",
+        session.process_state()
+    );
+    let unexpected_event =
+        tokio::time::timeout(Duration::from_millis(200), session.next_event()).await;
+    assert!(
+        unexpected_event.is_err(),
+        "the trailing interrupted-turn error must be suppressed: {unexpected_event:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rate_limit_failure_is_released_when_tagged_queued_frame_precedes_init_and_receipt() {
+    let (_temp, mut session) = start_fake("interrupt-rate-limit-queue-started-preinit").await;
+    let active = session.send_prompt("active").await.expect("active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let queued = session.steer("queued").await.expect("queued steer");
+    let receipt = session.interrupt(true).await.expect("interrupt receipt");
+    assert_eq!(receipt.still_queued, Some(Vec::<String>::new()));
+    assert_eq!(receipt.cancelled, Some(Vec::<String>::new()));
+
+    let events = collect_until(&mut session, "turn_canceled").await;
+    let failure_position = events
+        .iter()
+        .position(|event| match event {
+            AgentStreamEvent::TurnFailed {
+                turn_id: Some(turn_id),
+                error,
+                ..
+            } => turn_id == &active && error.contains("rate limit"),
+            _ => false,
+        })
+        .expect("the tagged queued frame must release the earlier rate-limit failure");
+    let started_position = events
+        .iter()
+        .position(|event| match event {
+            AgentStreamEvent::TurnStarted {
+                turn_id: Some(turn_id),
+                ..
+            } => turn_id == &queued,
+            _ => false,
+        })
+        .expect("the tagged queued frame must open the queued turn with its prompt UUID");
+    let canceled_position = events
+        .iter()
+        .position(|event| matches!(event, AgentStreamEvent::TurnCanceled { .. }))
+        .expect("the interrupt receipt must cancel the queued turn");
+    assert!(
+        failure_position < started_position && started_position < canceled_position,
+        "the failure must be released before the receipt is applied: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::TurnFailed { .. }))
+            .count(),
+        1,
+        "the interrupt must not turn the queued turn into a second failure: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| match event {
+            AgentStreamEvent::TurnFailed {
+                turn_id: Some(turn_id),
+                ..
+            } => turn_id == &queued,
+            _ => false,
+        }),
+        "the queued turn must be canceled rather than failed: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::TurnStarted { .. }))
+            .count(),
+        1,
+        "the delayed system init must not duplicate the queued turn start: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                AgentStreamEvent::Timeline { item, .. }
+                    if matches!(
+                        &**item,
+                        AgentTimelineItem::AssistantMessage { text, .. } if text.as_str() == "queued"
+                    )
+            ))
+            .count(),
+        1,
+        "the first pre-init successor must emit its partial output exactly once: {events:?}"
+    );
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "both the released failure and canceled queued turn must be settled: {:?}",
+        session.process_state()
+    );
+    let unexpected_event =
+        tokio::time::timeout(Duration::from_millis(200), session.next_event()).await;
+    assert!(
+        unexpected_event.is_err(),
+        "neither a duplicate delayed-init turn start nor a trailing interrupted-turn error must be emitted: {unexpected_event:?}"
+    );
+
+    let second_active = session
+        .send_prompt("active after preinit")
+        .await
+        .expect("second active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let second_queued = session
+        .steer("queued after preinit")
+        .await
+        .expect("second queued steer");
+    let second_receipt = session
+        .interrupt(true)
+        .await
+        .expect("second interrupt receipt");
+    assert_eq!(second_receipt.still_queued, Some(Vec::<String>::new()));
+    assert_eq!(second_receipt.cancelled, Some(Vec::<String>::new()));
+
+    let second_events = collect_until(&mut session, "turn_canceled").await;
+    let second_failure_position = second_events
+        .iter()
+        .position(|event| match event {
+            AgentStreamEvent::TurnFailed {
+                turn_id: Some(turn_id),
+                error,
+                ..
+            } => turn_id == &second_active && error.contains("rate limit"),
+            _ => false,
+        })
+        .expect("the repeated tagged queued frame must release the second rate-limit failure");
+    let second_started_position = second_events
+        .iter()
+        .position(|event| match event {
+            AgentStreamEvent::TurnStarted {
+                turn_id: Some(turn_id),
+                ..
+            } => turn_id == &second_queued,
+            _ => false,
+        })
+        .expect("the repeated tagged queued frame must open the second queued turn");
+    let second_canceled_position = second_events
+        .iter()
+        .position(|event| matches!(event, AgentStreamEvent::TurnCanceled { .. }))
+        .expect("the second interrupt receipt must cancel the second queued turn");
+    assert!(
+        second_failure_position < second_started_position
+            && second_started_position < second_canceled_position,
+        "the second failure must be released before the second receipt is applied: {second_events:?}"
+    );
+    assert_eq!(
+        second_events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                AgentStreamEvent::Timeline { item, .. }
+                    if matches!(
+                        &**item,
+                        AgentTimelineItem::AssistantMessage { text, .. } if text.as_str() == "queued"
+                    )
+            ))
+            .count(),
+        1,
+        "the repeated pre-init successor must not be dropped by stream replay dedup: {second_events:?}"
+    );
+    assert_eq!(
+        second_events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::TurnFailed { .. }))
+            .count(),
+        1,
+        "the second interrupt must not turn its queued turn into a second failure: {second_events:?}"
+    );
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "both repeated released failures and canceled queued turns must be settled: {:?}",
+        session.process_state()
+    );
+    let unexpected_event =
+        tokio::time::timeout(Duration::from_millis(200), session.next_event()).await;
+    assert!(
+        unexpected_event.is_err(),
+        "neither a duplicate repeated delayed-init turn start nor a trailing interrupted-turn error must be emitted: {unexpected_event:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_message_true_removes_prompt_before_control_completion() {
+    let (_temp, mut session) = start_fake("cancel-queued-message").await;
+    session.send_prompt("active").await.expect("active prompt");
+    collect_until(&mut session, "turn_started").await;
+    let queued = session.steer("queued").await.expect("queued steer");
+    assert!(
+        session
+            .cancel_message(queued)
+            .await
+            .expect("cancel queued prompt")
+    );
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "the completed active prompt and cancelled queued prompt must not leave the session in_turn: {:?}",
+        session.process_state()
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupt_suppresses_error_result_arriving_before_receipt() {
+    let (_temp, mut session) = start_fake("interrupt-early-result").await;
+    session.send_prompt("work").await.expect("prompt");
+    collect_until(&mut session, "turn_started").await;
+    session.interrupt(false).await.expect("interrupt");
+    let events = collect_until(&mut session, "turn_canceled").await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. })),
+        "early interrupted-turn error must be suppressed: {events:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn public_control_interrupt_registers_early_result_suppression() {
+    let (_temp, mut session) = start_fake("interrupt-early-result").await;
+    session.send_prompt("work").await.expect("prompt");
+    collect_until(&mut session, "turn_started").await;
+    session
+        .control()
+        .interrupt(false)
+        .await
+        .expect("public control interrupt");
+    let events = collect_until(&mut session, "turn_canceled").await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. })),
+        "public control interrupts must share interrupted-turn suppression: {events:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_interrupt_releases_deferred_error_and_returns_to_ready() {
+    let (_temp, mut session) = start_fake("interrupt-error").await;
+    session.send_prompt("work").await.expect("prompt");
+    collect_until(&mut session, "turn_started").await;
+    let error = session
+        .interrupt(false)
+        .await
+        .expect_err("fake interrupt failure must be returned");
+    assert!(
+        matches!(
+            &error,
+            ClaudeError::Control(ClaudeControlError::Remote { .. })
+        ),
+        "{error}"
+    );
+    let events = collect_until(&mut session, "turn_failed").await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. })),
+        "failed interrupt must release the genuine turn error: {events:?}"
+    );
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "released turn failure must restore readiness: {:?}",
+        session.process_state()
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_second_interrupt_preserves_first_turn_cancellation() {
+    let (_temp, mut session) = start_fake("interrupt-second-error").await;
+    session.send_prompt("work").await.expect("prompt");
+    collect_until(&mut session, "turn_started").await;
+    session
+        .interrupt(false)
+        .await
+        .expect("first interrupt should be accepted");
+    let cancellation_events = collect_until(&mut session, "turn_canceled").await;
+    assert!(
+        !cancellation_events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. }))
+    );
+
+    let error = session
+        .interrupt(false)
+        .await
+        .expect_err("second interrupt should be rejected by the fake CLI");
+    assert!(
+        matches!(
+            &error,
+            ClaudeError::Control(ClaudeControlError::Remote { .. })
+        ),
+        "{error}"
+    );
+    let unexpected_event =
+        tokio::time::timeout(Duration::from_millis(100), session.next_event()).await;
+    assert!(
+        unexpected_event.is_err(),
+        "rejected second interrupt must not release the interrupted turn failure: {unexpected_event:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupt_cancels_pending_permission_and_late_response_is_rejected() {
+    let (temp, mut session) = start_fake("permission-cancel").await;
+    session
+        .send_prompt("needs permission")
+        .await
+        .expect("prompt");
+    let events = collect_until(&mut session, "permission_requested").await;
+    let request_id = events
+        .iter()
+        .find_map(|event| match event {
+            AgentStreamEvent::PermissionRequested { request, .. } => Some(request.id.clone()),
+            _ => None,
+        })
+        .expect("permission id");
+    session.interrupt(false).await.expect("interrupt");
+    let interrupt_events = collect_until(&mut session, "turn_canceled").await;
+    assert!(interrupt_events.iter().any(|event| matches!(
+        event,
+        AgentStreamEvent::PermissionResolved {
+            resolution: AgentPermissionResponse::Deny { message: Some(message), .. },
+            ..
+        } if message == "Permission request canceled"
+    )));
+    let late = session
+        .respond_permission(
+            &request_id,
+            AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
+        )
+        .await
+        .expect_err("cancelled permission must not be answerable");
+    assert!(matches!(late, ClaudeError::UnknownPermission { .. }));
+
+    let stdin = read_stdin_lines(&temp);
+    assert!(
+        !stdin.iter().any(|frame| {
+            frame["type"] == "control_cancel_request" && frame["request_id"] == "req-perm-0001"
+        }),
+        "host must not cancel a CLI-originated permission request: {stdin:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_async_message_returns_wire_cancelled_boolean() {
+    let (_temp, mut session) = start_fake("stream").await;
+    assert!(
+        session
+            .cancel_message("message-to-cancel")
+            .await
+            .expect("cancel message")
+    );
+    session.close().await.expect("close");
+
+    let (_temp, mut session) = start_fake("cancel-false").await;
+    assert!(
+        !session
+            .cancel_message("message-to-cancel")
+            .await
+            .expect("cancel message")
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_async_message_requires_boolean_cancelled_field() {
+    for script in ["cancel-missing", "cancel-nonbool"] {
+        let (_temp, mut session) = start_fake(script).await;
+        let error = session
+            .cancel_message("message-to-cancel")
+            .await
+            .expect_err("malformed cancel response must be rejected");
+        assert!(
+            matches!(
+                &error,
+                ClaudeError::Control(ClaudeControlError::MalformedResponse { .. })
+            ),
+            "{error}"
+        );
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_drop_fails_pending_interrupt_for_cloned_control_client() {
+    let (temp, session) = start_fake("interrupt-no-response").await;
+    let control = session.control().clone();
+    let pending = tokio::spawn(async move { control.interrupt(false).await });
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_stdin_containing(&temp, "\"subtype\":\"interrupt\""),
+    )
+    .await
+    .expect("interrupt request did not reach the fake CLI");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    drop(session);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .expect("pending interrupt hung after session drop")
+        .expect("pending interrupt task");
+    let error = outcome.expect_err("the unanswered interrupt must fail at session drop");
+    assert!(
+        matches!(
+            &error,
+            ClaudeError::Control(ClaudeControlError::ChannelClosed { reason, .. })
+                if reason.contains("dropped")
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_drop_closes_stdin_while_control_clone_is_alive() {
+    let (temp, session) = start_fake("stdin-eof-watch").await;
+    let control = session.control().clone();
+
+    drop(session);
+
+    wait_for_fake_stdin_eof(&temp).await;
+    drop(control);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_session_id_uses_verified_session_id_flag() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record = temp.path().join("record");
+    let mut options = ClaudeSessionOptions {
+        cwd: temp.path().to_path_buf(),
+        session: ClaudeSessionSelection::FreshWithId(SESSION_ID.to_string()),
+        ..ClaudeSessionOptions::default()
+    };
+    options
+        .env
+        .insert("PASEO_FAKE_CLAUDE_SCRIPT".to_string(), "stream".to_string());
+    options.env.insert(
+        "PASEO_FAKE_CLAUDE_RECORD_DIR".to_string(),
+        record.display().to_string(),
+    );
+    let spec = ClaudeCliLauncher::new(fake_claude_path())
+        .build_spec(&options)
+        .expect("spec");
+    assert!(
+        spec.args
+            .windows(2)
+            .any(|window| window[0] == "--session-id" && window[1] == SESSION_ID)
+    );
+    let mut session = ClaudeAgentSession::start(spec).await.expect("start");
+    session.send_prompt("fresh").await.expect("prompt");
+    collect_until(&mut session, "turn_completed").await;
+    assert_eq!(session.session_id().as_deref(), Some(SESSION_ID));
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resume_uses_verified_resume_flag_and_captures_session_id() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record = temp.path().join("record");
+    let mut options = ClaudeSessionOptions {
+        cwd: temp.path().to_path_buf(),
+        session: ClaudeSessionSelection::Resume(SESSION_ID.to_string()),
+        ..ClaudeSessionOptions::default()
+    };
+    options
+        .env
+        .insert("PASEO_FAKE_CLAUDE_SCRIPT".to_string(), "resume".to_string());
+    options.env.insert(
+        "PASEO_FAKE_CLAUDE_RECORD_DIR".to_string(),
+        record.display().to_string(),
+    );
+    let spec = ClaudeCliLauncher::new(fake_claude_path())
+        .build_spec(&options)
+        .expect("spec");
+    assert!(
+        spec.args
+            .windows(2)
+            .any(|window| window[0] == "--resume" && window[1] == SESSION_ID)
+    );
+    let mut session = ClaudeAgentSession::start(spec).await.expect("start");
+    session.send_prompt("resume").await.expect("prompt");
+    let events = collect_until(&mut session, "turn_completed").await;
+    assert!(events.iter().any(|event| matches!(event, AgentStreamEvent::ThreadStarted { session_id, .. } if session_id == SESSION_ID)));
+    assert_eq!(session.session_id().as_deref(), Some(SESSION_ID));
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_control_response_id_is_rejected_without_breaking_turn() {
+    let (_temp, mut session) = start_fake("unknown-id").await;
+    session.send_prompt("hello").await.expect("prompt");
+    collect_until(&mut session, "turn_completed").await;
+    assert_eq!(session.ignored_unknown_control_responses(), 1);
+    session.close().await.expect("close");
+}
+
+async fn assert_start_or_stream_failure(spec: paseo_agent::ClaudeCommandSpec) -> String {
+    match ClaudeAgentSession::start(spec).await {
+        Err(error) => error.to_string(),
+        Ok(mut session) => {
+            let events = collect_until(&mut session, "turn_failed").await;
+            let error = events
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::TurnFailed {
+                        error, diagnostic, ..
+                    } => Some(
+                        diagnostic
+                            .as_ref()
+                            .map(|diagnostic| format!("{error}; {diagnostic}"))
+                            .unwrap_or_else(|| error.clone()),
+                    ),
+                    _ => None,
+                })
+                .expect("structured turn failure");
+            tokio::time::timeout(Duration::from_secs(6), session.close())
+                .await
+                .expect("close after failure timed out")
+                .expect("close after failure");
+            error
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn initialize_reply_after_exit_is_not_a_successful_start() {
+    let (_temp, spec) = fake_spec("descendant-exit");
+    let start = tokio::time::timeout(Duration::from_secs(2), ClaudeAgentSession::start(spec))
+        .await
+        .expect("session start timed out");
+    let error = match start {
+        Err(error) => error,
+        Ok(mut session) => {
+            let _ = session.close().await;
+            panic!("initialize reply after child exit must not start successfully");
+        }
+    };
+    let text = error.to_string();
+    assert!(text.contains("exited"), "{text}");
+    assert!(text.contains("code: 7"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_stdin_write_is_cancelled_and_teardown_finishes() {
+    let (_temp, mut spec) = fake_spec("pipe-block-stdin");
+    spec.env
+        .insert("PASEO_FAKE_CLAUDE_HOLD_MS".to_string(), "5000".to_string());
+    let mut session = tokio::time::timeout(Duration::from_secs(2), ClaudeAgentSession::start(spec))
+        .await
+        .expect("session start timed out")
+        .expect("session start");
+    let large_prompt = "x".repeat(4 * 1024 * 1024);
+    let write = tokio::time::timeout(Duration::from_secs(1), session.send_prompt(large_prompt))
+        .await
+        .expect("blocked prompt write was not cancelled");
+    assert!(
+        write.is_err(),
+        "the blocked prompt write must finish with an error after stdout EOF"
+    );
+    tokio::time::timeout(Duration::from_secs(1), session.close())
+        .await
+        .expect("teardown timed out after blocked stdin write")
+        .expect("close after blocked stdin write");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_large_prompt_write_is_finished_by_transport_without_partial_jsonl() {
+    let (temp, mut session) = start_fake("slow-stdin-reader").await;
+    let large_prompt = "x".repeat(4 * 1024 * 1024);
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(50), session.send_prompt(large_prompt)).await;
+    assert!(
+        cancelled.is_err(),
+        "the large prompt write must still be in flight while the fake CLI is not reading"
+    );
+
+    let events = collect_until(&mut session, "turn_completed").await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. })),
+        "the transport-owned frame must remain valid after the caller is cancelled: {events:?}"
+    );
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "the completed fast turn must not be overwritten back to in_turn: {:?}",
+        session.process_state()
+    );
+    session.close().await.expect("close");
+
+    let stdin = read_stdin_lines(&temp);
+    assert_eq!(
+        stdin.iter().filter(|frame| frame["type"] == "user").count(),
+        1,
+        "the cancelled caller must produce exactly one complete user frame: {stdin:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unsupported_control_response_write_does_not_block_disconnect_failure() {
+    let (_temp, mut spec) = fake_spec("unsupported-control-block");
+    spec.env
+        .insert("PASEO_FAKE_CLAUDE_HOLD_MS".to_string(), "5000".to_string());
+    let mut session = tokio::time::timeout(Duration::from_secs(2), ClaudeAgentSession::start(spec))
+        .await
+        .expect("session start timed out")
+        .expect("session start");
+    let large_prompt = "x".repeat(4 * 1024 * 1024);
+    let write = tokio::time::timeout(Duration::from_secs(2), session.send_prompt(large_prompt))
+        .await
+        .expect("stdin write remained blocked behind the lifecycle actor");
+    assert!(
+        write.is_err(),
+        "the blocked prompt write must settle after stdout EOF is surfaced"
+    );
+    let events = collect_until(&mut session, "turn_failed").await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. })),
+        "stdout EOF must become a protocol failure even while an unsupported-control response is blocked: {events:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), session.close())
+        .await
+        .expect("teardown timed out after unsupported-control write block")
+        .expect("close after unsupported-control write block");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_after_initialize_preserves_protocol_failed_state() {
+    let (_temp, spec) = fake_spec("malformed");
+    let mut session = ClaudeAgentSession::start(spec)
+        .await
+        .expect("valid initialize should succeed before malformed output");
+    let _ = collect_until(&mut session, "turn_failed").await;
+    assert!(
+        matches!(
+            session.process_state(),
+            ClaudeProcessState::ProtocolFailed { .. }
+        ),
+        "state was overwritten after protocol failure: {:?}",
+        session.process_state()
+    );
+    session.close().await.expect("close after failure");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_stdout_is_structured_protocol_failure() {
+    let (_temp, spec) = fake_spec("malformed");
+    let text = assert_start_or_stream_failure(spec).await;
+    assert!(
+        text.contains("malformed JSONL")
+            || text.contains("protocol")
+            || text.contains("channel closed"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn early_stdout_eof_is_structured_failure() {
+    let (_temp, spec) = fake_spec("early-eof");
+    let text = assert_start_or_stream_failure(spec).await;
+    assert!(
+        text.contains("stdout closed") || text.contains("channel closed"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nonzero_exit_is_structured_failure_with_redacted_stderr() {
+    let (_temp, spec) = fake_spec("nonzero-exit");
+    let text = assert_start_or_stream_failure(spec).await;
+    assert!(
+        text.contains("channel closed")
+            || text.contains("exited")
+            || text.contains("stdout closed"),
+        "{text}"
+    );
+    assert!(!text.contains("should-not-leak"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_cancels_pending_permission_and_control_state() {
+    let (_temp, mut session) = start_fake("permission-allow").await;
+    session.send_prompt("run true").await.expect("prompt");
+    collect_until(&mut session, "permission_requested").await;
+    session.close().await.expect("close");
+    let events = collect_until(&mut session, "permission_resolved").await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentStreamEvent::PermissionResolved {
+            resolution: AgentPermissionResponse::Deny { message: Some(message), .. },
+            ..
+        } if message == "Permission request canceled"
+    )));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_close_join_keeps_tasks_owned_until_drop_closes_descendant_pipe() {
+    let (temp, mut spec) = fake_spec("exit-leaving-stdout-writer");
+    let sync_directory = temp.path().join("cancel-sync");
+    std::fs::create_dir_all(&sync_directory).expect("cancel synchronization directory");
+    spec.env.insert(
+        "PASEO_FAKE_CLAUDE_CANCEL_SYNC_DIR".to_string(),
+        sync_directory.display().to_string(),
+    );
+    let mut session = tokio::time::timeout(Duration::from_secs(2), ClaudeAgentSession::start(spec))
+        .await
+        .expect("session start timed out")
+        .expect("session start");
+    session.send_prompt("leave a writer").await.expect("prompt");
+
+    let started_marker = sync_directory.join("cancel-descendant-started.txt");
+    tokio::time::timeout(Duration::from_secs(1), yield_until_exists(&started_marker))
+        .await
+        .expect("stdout-writing descendant did not start");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !matches!(
+            session.process_state(),
+            ClaudeProcessState::Exited { .. } | ClaudeProcessState::ProtocolFailed { .. }
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fake CLI did not exit");
+
+    let close = tokio::time::timeout(Duration::from_millis(500), session.close()).await;
+    assert!(
+        close.is_err(),
+        "close must still be joining while the descendant holds stdout open"
+    );
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    std::fs::write(sync_directory.join("cancel-write-release.txt"), "release")
+        .expect("release descendant write");
+    let outcome_path = sync_directory.join("cancel-write-result.txt");
+    tokio::time::timeout(Duration::from_secs(2), yield_until_exists(&outcome_path))
+        .await
+        .expect("descendant write outcome timed out");
+    let outcome = std::fs::read_to_string(&outcome_path).expect("descendant write outcome");
+    assert!(
+        outcome.starts_with("error:"),
+        "the descendant must observe a closed stdout pipe after session drop: {outcome}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_stdin_allows_clean_exit_and_rejects_late_permission_response() {
+    let (_temp, mut session) = start_fake("stream").await;
+    session.send_prompt("hello").await.expect("prompt");
+    collect_until(&mut session, "turn_completed").await;
+    let unknown = session
+        .respond_permission(
+            "perm-not-present",
+            AgentPermissionResponse::Deny {
+                selected_action_id: None,
+                message: None,
+                interrupt: None,
+            },
+        )
+        .await
+        .expect_err("unknown permission must be rejected");
+    assert!(matches!(unknown, ClaudeError::UnknownPermission { .. }));
+    session.close().await.expect("close");
+    assert!(matches!(
+        session.process_state(),
+        ClaudeProcessState::Exited { .. } | ClaudeProcessState::Closing
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn healthy_initialize_reply_after_one_second_uses_configurable_budget() {
+    let (_temp, mut spec) = fake_spec("initialize-delayed");
+    spec.env.insert(
+        "PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS".to_string(),
+        "1250".to_string(),
+    );
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(4),
+        ClaudeAgentSession::start_with_initialize_timeout(spec, Duration::from_secs(3)),
+    )
+    .await
+    .expect("delayed healthy initialize timed out externally")
+    .expect("a healthy initialize reply after one second must be accepted");
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_first_prompt_then_steer_preserves_submission_order() {
+    let (temp, mut session) = start_fake("slow-stdin-reader").await;
+    let large_prompt = "x".repeat(4 * 1024 * 1024);
+    let first =
+        tokio::time::timeout(Duration::from_millis(50), session.send_prompt(large_prompt)).await;
+    assert!(
+        first.is_err(),
+        "the first prompt write must still be in flight before its caller is dropped"
+    );
+    tokio::time::timeout(Duration::from_secs(4), session.steer("steer after drop"))
+        .await
+        .expect("steer write timed out")
+        .expect("steer write");
+    session.close().await.expect("close");
+
+    let stdin = read_stdin_lines(&temp);
+    let user_frames = stdin
+        .iter()
+        .filter(|frame| frame["type"] == "user")
+        .collect::<Vec<_>>();
+    assert_eq!(user_frames.len(), 2, "recorded stdin frames: {stdin:?}");
+    assert_eq!(
+        user_frames[0]["message"]["content"].as_str().map(str::len),
+        Some(4 * 1024 * 1024),
+        "the dropped large prompt must remain first: {user_frames:?}"
+    );
+    assert_eq!(
+        user_frames[1]["message"]["content"].as_str(),
+        Some("steer after drop"),
+        "the steer must not overtake the first prompt: {user_frames:?}"
+    );
+    assert_eq!(user_frames[1]["priority"].as_str(), Some("next"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn untagged_first_result_does_not_settle_queued_steer() {
+    let (_temp, mut session) = start_fake("deferred-untagged-result").await;
+    session.send_prompt("first").await.expect("first prompt");
+    collect_until(&mut session, "turn_started").await;
+    session.steer("second").await.expect("steer");
+    collect_until(&mut session, "turn_completed").await;
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::InTurn { .. }),
+        "the untagged first result must leave the queued steer active: {:?}",
+        session.process_state()
+    );
+    collect_until(&mut session, "turn_completed").await;
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "the tagged second result must settle the queued steer: {:?}",
+        session.process_state()
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_acknowledgement_follows_active_turn_cleanup() {
+    let (_temp, mut session) = start_fake("interrupt").await;
+    session.send_prompt("first").await.expect("first prompt");
+    collect_until(&mut session, "turn_started").await;
+    session.interrupt(false).await.expect("interrupt receipt");
+    assert!(
+        matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+        "interrupt acknowledgement must not race ahead of turn cleanup: {:?}",
+        session.process_state()
+    );
+    session
+        .send_prompt("immediate next")
+        .await
+        .expect("next prompt after acknowledged interrupt");
+    collect_until(&mut session, "turn_completed").await;
+    session.close().await.expect("close");
+}
+
+fn copy_fake_claude(temp: &TempDir, name: &str) -> PathBuf {
+    let copy = temp
+        .path()
+        .join(format!("{}{}", name, std::env::consts::EXE_SUFFIX));
+    std::fs::copy(fake_claude_path(), &copy).expect("copy fake claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&copy)
+            .expect("copied fake metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&copy, permissions).expect("copied fake permissions");
+    }
+    copy
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn version_probe_waits_for_delayed_helper_output_within_original_budget() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let executable = copy_fake_claude(&temp, "fake-claude-version-helper-delayed");
+    let probe = tokio::time::timeout(
+        Duration::from_secs(1),
+        probe_executable_version(&executable, Duration::from_millis(500)),
+    )
+    .await
+    .expect("version probe exceeded its test deadline")
+    .expect("delayed helper version output must be captured");
+    assert_eq!(probe.version.as_deref(), Some("2.1.326"));
+    assert!(probe.version_output.contains("Claude Code"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nonzero_version_probe_with_descendant_held_pipes_preserves_exit_and_stderr() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let executable = copy_fake_claude(&temp, "fake-claude-version-nonzero-descendant-hold");
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        probe_executable_version(&executable, Duration::from_millis(250)),
+    )
+    .await
+    .expect("version probe exceeded its test deadline")
+    .expect_err("nonzero version probe must fail");
+    match error {
+        ClaudeError::VersionProbeFailed {
+            message,
+            stderr_tail,
+            ..
+        } => {
+            assert!(message.contains("exited with"), "{message}");
+            assert!(message.contains("7"), "{message}");
+            assert!(
+                stderr_tail.contains("fake version probe failure"),
+                "{stderr_tail}"
+            );
+        }
+        other => panic!(
+            "descendant-held pipes must not reclassify a known nonzero exit as a timeout: {other}"
+        ),
+    }
+}
+
+async fn yield_until_exists(path: &std::path::Path) {
+    while !path.exists() {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_version_probe_releases_descendant_pipes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let executable = copy_fake_claude(&temp, "fake-claude-version-cancel-descendant");
+    let mut probe = Box::pin(probe_executable_version(
+        &executable,
+        Duration::from_secs(5),
+    ));
+    let started_marker = executable.with_file_name("cancel-descendant-started.txt");
+    let release_marker = executable.with_file_name("cancel-write-release.txt");
+    let startup_deadline = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(startup_deadline);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut probe => {
+                let _ = std::fs::write(&release_marker, "release");
+                panic!("probe finished before descendant cancellation setup: {result:?}");
+            }
+            _ = &mut startup_deadline => {
+                let _ = std::fs::write(&release_marker, "release");
+                panic!("descendant did not start before the test deadline");
+            }
+            _ = tokio::task::yield_now() => {
+                if started_marker.exists() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(probe);
+    std::fs::write(&release_marker, "release").expect("release descendant write");
+    let outcome_path = executable.with_file_name("cancel-write-result.txt");
+    tokio::time::timeout(Duration::from_secs(2), yield_until_exists(&outcome_path))
+        .await
+        .expect("descendant write outcome timed out");
+    let outcome = std::fs::read_to_string(&outcome_path).expect("descendant write outcome");
+    assert!(
+        outcome.starts_with("error:"),
+        "the descendant must observe a closed pipe after probe cancellation: {outcome}"
+    );
+}

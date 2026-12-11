@@ -1,0 +1,785 @@
+use crate::error::{ClaudeControlError, ClaudeError};
+use crate::wire::{
+    ClaudeCancelAsyncMessageRequest, ClaudeControlRequest, ClaudeControlRequestInner,
+    ClaudeControlResponsePayload, ClaudeControlResponseSuccess, ClaudeInitializeRequest,
+    ClaudeInterruptRequest, ClaudeOutboundFrame, ClaudeWireCodec, json_map_to_btree,
+};
+use paseo_protocol::AgentPermissionResponse;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+pub(crate) type SharedStdin = Arc<StdinState>;
+
+type StdinWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+struct QueuedStdinFrame {
+    encoded: String,
+    completion: oneshot::Sender<Result<(), ClaudeError>>,
+}
+
+pub(crate) struct StdinState {
+    closing: Arc<AtomicBool>,
+    close_sender: watch::Sender<bool>,
+    submission: Arc<std::sync::Mutex<()>>,
+    queue: mpsc::UnboundedSender<QueuedStdinFrame>,
+    writer_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl StdinState {
+    pub(crate) fn new(writer: StdinWriter) -> Self {
+        let closing = Arc::new(AtomicBool::new(false));
+        let (close_sender, close_receiver) = watch::channel(false);
+        let (queue, queue_receiver) = mpsc::unbounded_channel();
+        let submission = Arc::new(std::sync::Mutex::new(()));
+        let writer_task = tokio::spawn(run_stdin_writer(
+            queue_receiver,
+            writer,
+            closing.clone(),
+            close_sender.clone(),
+            close_receiver,
+            submission.clone(),
+        ));
+        Self {
+            closing,
+            close_sender,
+            submission,
+            queue,
+            writer_task: std::sync::Mutex::new(Some(writer_task)),
+        }
+    }
+
+    pub(crate) fn begin_close(&self) {
+        mark_stdin_closed(&self.closing, &self.close_sender, &self.submission);
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    fn enqueue_frame(
+        &self,
+        encoded: String,
+        before_enqueue: impl FnOnce(),
+    ) -> Result<oneshot::Receiver<Result<(), ClaudeError>>, ClaudeError> {
+        let (completion_sender, completion) = oneshot::channel();
+        {
+            let _submission = self
+                .submission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.is_closing() {
+                return Err(ClaudeError::Closed);
+            }
+            before_enqueue();
+            self.queue
+                .send(QueuedStdinFrame {
+                    encoded,
+                    completion: completion_sender,
+                })
+                .map_err(|_| ClaudeError::Closed)?;
+        }
+        Ok(completion)
+    }
+}
+
+impl Drop for StdinState {
+    fn drop(&mut self) {
+        self.begin_close();
+        if let Some(task) = self
+            .writer_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingControlKind {
+    Initialize,
+    Interrupt,
+    CancelAsyncMessage,
+}
+
+impl PendingControlKind {
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Initialize => "req-init",
+            Self::Interrupt => "req-int",
+            Self::CancelAsyncMessage => "req-cancel",
+        }
+    }
+}
+
+struct PendingHostControl {
+    kind: PendingControlKind,
+    message_uuid: Option<String>,
+    sender: oneshot::Sender<Result<ClaudeControlResponseSuccess, ClaudeControlError>>,
+}
+
+pub(crate) struct CompletedHostControl {
+    pub(crate) request_id: String,
+    pub(crate) kind: PendingControlKind,
+    pub(crate) message_uuid: Option<String>,
+    pub(crate) sender: oneshot::Sender<Result<ClaudeControlResponseSuccess, ClaudeControlError>>,
+    pub(crate) result: Result<ClaudeControlResponseSuccess, ClaudeControlError>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingPermission {
+    pub control_request_id: String,
+    pub public_id: String,
+    pub tool_use_id: String,
+    pub input: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermissionReservationState {
+    Pending,
+    Responding,
+    CanceledWhileResponding,
+}
+
+pub(crate) type PermissionResponseCompletion = watch::Receiver<Option<Result<(), ClaudeError>>>;
+pub(crate) type PermissionResponseCompletionSender = watch::Sender<Option<Result<(), ClaudeError>>>;
+
+#[derive(Clone, Debug)]
+struct PermissionResponseOperation {
+    response: AgentPermissionResponse,
+    completion: PermissionResponseCompletion,
+}
+
+#[derive(Clone, Debug)]
+struct PermissionReservation {
+    permission: PendingPermission,
+    state: PermissionReservationState,
+    operation: Option<PermissionResponseOperation>,
+}
+
+pub(crate) enum PermissionResponseStart {
+    Unknown,
+    Write {
+        pending: PendingPermission,
+        completion: PermissionResponseCompletion,
+        completion_sender: PermissionResponseCompletionSender,
+    },
+    InFlight {
+        control_request_id: String,
+        response_matches: bool,
+        completion: PermissionResponseCompletion,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct ControlState {
+    next_ids: HashMap<&'static str, u64>,
+    pending_host: HashMap<String, PendingHostControl>,
+    permissions_by_control_id: HashMap<String, PermissionReservation>,
+    control_id_by_public_id: HashMap<String, String>,
+    failure: Option<String>,
+    pub(crate) ignored_unknown_responses: usize,
+}
+
+impl ControlState {
+    fn next_request_id(&mut self, kind: PendingControlKind) -> String {
+        let prefix = kind.id_prefix();
+        let next = self.next_ids.entry(prefix).or_insert(0);
+        *next += 1;
+        format!("{prefix}-{next:04}")
+    }
+
+    fn register_host(
+        &mut self,
+        kind: PendingControlKind,
+        message_uuid: Option<String>,
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Result<ClaudeControlResponseSuccess, ClaudeControlError>>,
+        ),
+        ClaudeError,
+    > {
+        if let Some(reason) = &self.failure {
+            return Err(ClaudeError::Control(ClaudeControlError::ChannelClosed {
+                request_id: "unassigned".to_string(),
+                reason: reason.clone(),
+            }));
+        }
+        let request_id = self.next_request_id(kind);
+        let (sender, receiver) = oneshot::channel();
+        self.pending_host.insert(
+            request_id.clone(),
+            PendingHostControl {
+                kind,
+                message_uuid,
+                sender,
+            },
+        );
+        Ok((request_id, receiver))
+    }
+
+    pub(crate) fn complete_host(
+        &mut self,
+        response: &ClaudeControlResponsePayload,
+    ) -> Option<CompletedHostControl> {
+        let request_id = response.request_id();
+        let pending = self.pending_host.remove(request_id)?;
+        let result = match response {
+            ClaudeControlResponsePayload::Success(success) => Ok(success.clone()),
+            ClaudeControlResponsePayload::Error(error) => Err(ClaudeControlError::Remote {
+                request_id: request_id.to_string(),
+                error: error.error.clone(),
+                error_code: error.error_code.clone(),
+            }),
+        };
+        Some(CompletedHostControl {
+            request_id: request_id.to_string(),
+            kind: pending.kind,
+            message_uuid: pending.message_uuid,
+            sender: pending.sender,
+            result,
+        })
+    }
+
+    pub(crate) fn ignore_unknown_response(&mut self) {
+        self.ignored_unknown_responses += 1;
+    }
+
+    pub(crate) fn cancel_host(&mut self, request_id: &str) -> Option<PendingControlKind> {
+        if let Some(pending) = self.pending_host.remove(request_id) {
+            let _ = pending.sender.send(Err(ClaudeControlError::Cancelled {
+                request_id: request_id.to_string(),
+            }));
+            Some(pending.kind)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn register_permission(&mut self, permission: PendingPermission) -> bool {
+        if self
+            .permissions_by_control_id
+            .contains_key(&permission.control_request_id)
+        {
+            return false;
+        }
+        self.control_id_by_public_id.insert(
+            permission.public_id.clone(),
+            permission.control_request_id.clone(),
+        );
+        self.permissions_by_control_id.insert(
+            permission.control_request_id.clone(),
+            PermissionReservation {
+                permission,
+                state: PermissionReservationState::Pending,
+                operation: None,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn begin_permission_response(
+        &mut self,
+        public_id: &str,
+        response: &AgentPermissionResponse,
+    ) -> PermissionResponseStart {
+        let Some(control_id) = self.control_id_by_public_id.get(public_id).cloned() else {
+            return PermissionResponseStart::Unknown;
+        };
+        let Some(reservation) = self.permissions_by_control_id.get_mut(&control_id) else {
+            return PermissionResponseStart::Unknown;
+        };
+        match reservation.state {
+            PermissionReservationState::Pending => {
+                reservation.state = PermissionReservationState::Responding;
+                let (completion_sender, completion) = watch::channel(None);
+                reservation.operation = Some(PermissionResponseOperation {
+                    response: response.clone(),
+                    completion: completion.clone(),
+                });
+                PermissionResponseStart::Write {
+                    pending: reservation.permission.clone(),
+                    completion,
+                    completion_sender,
+                }
+            }
+            PermissionReservationState::Responding => {
+                let Some(operation) = reservation.operation.as_ref() else {
+                    return PermissionResponseStart::Unknown;
+                };
+                PermissionResponseStart::InFlight {
+                    control_request_id: control_id,
+                    response_matches: operation.response.eq(response),
+                    completion: operation.completion.clone(),
+                }
+            }
+            PermissionReservationState::CanceledWhileResponding => PermissionResponseStart::Unknown,
+        }
+    }
+
+    pub(crate) fn finish_permission_response_success(
+        &mut self,
+        control_id: &str,
+    ) -> Option<PendingPermission> {
+        match self.permissions_by_control_id.get(control_id)?.state {
+            PermissionReservationState::Responding => {
+                let reservation = self.permissions_by_control_id.remove(control_id)?;
+                self.control_id_by_public_id
+                    .remove(&reservation.permission.public_id);
+                Some(reservation.permission)
+            }
+            PermissionReservationState::CanceledWhileResponding => {
+                let reservation = self.permissions_by_control_id.remove(control_id)?;
+                self.control_id_by_public_id
+                    .remove(&reservation.permission.public_id);
+                None
+            }
+            PermissionReservationState::Pending => None,
+        }
+    }
+
+    pub(crate) fn restore_permission_response(&mut self, control_id: &str) -> bool {
+        match self
+            .permissions_by_control_id
+            .get(control_id)
+            .map(|entry| entry.state)
+        {
+            Some(PermissionReservationState::Responding) => {
+                if let Some(reservation) = self.permissions_by_control_id.get_mut(control_id) {
+                    reservation.state = PermissionReservationState::Pending;
+                    reservation.operation = None;
+                }
+                true
+            }
+            Some(PermissionReservationState::CanceledWhileResponding) => {
+                if let Some(reservation) = self.permissions_by_control_id.remove(control_id) {
+                    self.control_id_by_public_id
+                        .remove(&reservation.permission.public_id);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn take_permission_by_control_id(
+        &mut self,
+        control_id: &str,
+    ) -> Option<PendingPermission> {
+        match self.permissions_by_control_id.get(control_id)?.state {
+            PermissionReservationState::Pending => {
+                let reservation = self.permissions_by_control_id.remove(control_id)?;
+                self.control_id_by_public_id
+                    .remove(&reservation.permission.public_id);
+                Some(reservation.permission)
+            }
+            PermissionReservationState::Responding => {
+                let reservation = self.permissions_by_control_id.get_mut(control_id)?;
+                reservation.state = PermissionReservationState::CanceledWhileResponding;
+                let permission = reservation.permission.clone();
+                self.control_id_by_public_id.remove(&permission.public_id);
+                Some(permission)
+            }
+            PermissionReservationState::CanceledWhileResponding => None,
+        }
+    }
+
+    pub(crate) fn take_all_permissions(&mut self) -> Vec<PendingPermission> {
+        let control_ids = self
+            .permissions_by_control_id
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut permissions = Vec::new();
+        for control_id in control_ids {
+            if let Some(permission) = self.take_permission_by_control_id(&control_id) {
+                permissions.push(permission);
+            }
+        }
+        permissions
+    }
+
+    pub(crate) fn take_permissions_excluding_tool_use_ids(
+        &mut self,
+        excluded_tool_use_ids: &[String],
+    ) -> Vec<PendingPermission> {
+        let control_ids = self
+            .permissions_by_control_id
+            .iter()
+            .filter(|(_, reservation)| {
+                !excluded_tool_use_ids
+                    .iter()
+                    .any(|tool_use_id| tool_use_id == &reservation.permission.tool_use_id)
+            })
+            .map(|(control_id, _)| control_id.clone())
+            .collect::<Vec<_>>();
+        let mut permissions = Vec::new();
+        for control_id in control_ids {
+            if let Some(permission) = self.take_permission_by_control_id(&control_id) {
+                permissions.push(permission);
+            }
+        }
+        permissions
+    }
+
+    pub(crate) fn take_permissions_by_tool_use_ids(
+        &mut self,
+        tool_use_ids: &[String],
+    ) -> Vec<PendingPermission> {
+        let control_ids = self
+            .permissions_by_control_id
+            .iter()
+            .filter(|(_, reservation)| {
+                tool_use_ids
+                    .iter()
+                    .any(|tool_use_id| tool_use_id == &reservation.permission.tool_use_id)
+            })
+            .map(|(control_id, _)| control_id.clone())
+            .collect::<Vec<_>>();
+        let mut permissions = Vec::new();
+        for control_id in control_ids {
+            if let Some(permission) = self.take_permission_by_control_id(&control_id) {
+                permissions.push(permission);
+            }
+        }
+        permissions
+    }
+
+    pub(crate) fn fail_all(&mut self, reason: &str) -> Vec<PendingPermission> {
+        self.failure = Some(reason.to_string());
+        let pending = std::mem::take(&mut self.pending_host);
+        for (request_id, control) in pending {
+            let _ = control.sender.send(Err(ClaudeControlError::ChannelClosed {
+                request_id,
+                reason: reason.to_string(),
+            }));
+        }
+        self.take_all_permissions()
+    }
+}
+
+pub(crate) fn lock_control(state: &Arc<Mutex<ControlState>>) -> MutexGuard<'_, ControlState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) enum ControlLifecycleEvent {
+    UserSubmitted(String),
+    InterruptStarted(String),
+    InterruptFailed(String),
+}
+
+type ControlLifecycleListener = Arc<dyn Fn(ControlLifecycleEvent) + Send + Sync>;
+
+/// Correlated client for host-originated control operations. It never exposes
+/// child-process handles; callers use the typed operations only.
+#[derive(Clone)]
+pub struct ClaudeControlClient {
+    state: Arc<Mutex<ControlState>>,
+    stdin: SharedStdin,
+    lifecycle_listener: Option<ControlLifecycleListener>,
+}
+
+impl ClaudeControlClient {
+    pub(crate) fn new(state: Arc<Mutex<ControlState>>, stdin: SharedStdin) -> Self {
+        Self {
+            state,
+            stdin,
+            lifecycle_listener: None,
+        }
+    }
+
+    pub(crate) fn with_lifecycle_listener(
+        mut self,
+        listener: impl Fn(ControlLifecycleEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.lifecycle_listener = Some(Arc::new(listener));
+        self
+    }
+
+    fn notify_lifecycle(&self, event: ControlLifecycleEvent) {
+        if let Some(listener) = &self.lifecycle_listener {
+            listener(event);
+        }
+    }
+
+    pub(crate) fn enqueue_frame(
+        &self,
+        frame: &ClaudeOutboundFrame,
+    ) -> Result<oneshot::Receiver<Result<(), ClaudeError>>, ClaudeError> {
+        let encoded = ClaudeWireCodec::encode_outbound(frame)?;
+        if self.stdin.is_closing() {
+            return Err(ClaudeError::Closed);
+        }
+        let mut lifecycle_event = match frame {
+            ClaudeOutboundFrame::User(message) => {
+                Some(ControlLifecycleEvent::UserSubmitted(message.uuid.clone()))
+            }
+            ClaudeOutboundFrame::ControlRequest(request)
+                if matches!(&request.request, ClaudeControlRequestInner::Interrupt(_)) =>
+            {
+                Some(ControlLifecycleEvent::InterruptStarted(
+                    request.request_id.clone(),
+                ))
+            }
+            _ => None,
+        };
+        self.stdin.enqueue_frame(encoded, || {
+            if let Some(event) = lifecycle_event.take() {
+                self.notify_lifecycle(event);
+            }
+        })
+    }
+
+    pub(crate) async fn write_frame(&self, frame: &ClaudeOutboundFrame) -> Result<(), ClaudeError> {
+        let completion = self.enqueue_frame(frame)?;
+        completion.await.map_err(|_| ClaudeError::Closed)?
+    }
+
+    async fn send_request(
+        &self,
+        kind: PendingControlKind,
+        inner: ClaudeControlRequestInner,
+    ) -> Result<ClaudeControlResponseSuccess, ClaudeError> {
+        let message_uuid = match &inner {
+            ClaudeControlRequestInner::CancelAsyncMessage(request) => {
+                Some(request.message_uuid.clone())
+            }
+            _ => None,
+        };
+        let (request_id, receiver) = {
+            let mut state = lock_control(&self.state);
+            state.register_host(kind, message_uuid)?
+        };
+        let request = ClaudeControlRequest {
+            request_id: request_id.clone(),
+            request: inner,
+        };
+        if let Err(error) = self
+            .write_frame(&ClaudeOutboundFrame::ControlRequest(request))
+            .await
+        {
+            {
+                let mut state = lock_control(&self.state);
+                let _ = state.cancel_host(&request_id);
+            }
+            if kind == PendingControlKind::Interrupt {
+                self.notify_lifecycle(ControlLifecycleEvent::InterruptFailed(request_id.clone()));
+            }
+            return Err(error);
+        }
+        let result = receiver.await.map_err(|_| {
+            ClaudeError::Control(ClaudeControlError::ChannelClosed {
+                request_id: request_id.clone(),
+                reason: "response waiter was dropped".to_string(),
+            })
+        })?;
+        if kind == PendingControlKind::Interrupt
+            && matches!(&result, Err(ClaudeControlError::Cancelled { .. }))
+        {
+            self.notify_lifecycle(ControlLifecycleEvent::InterruptFailed(request_id.clone()));
+        }
+        result.map_err(ClaudeError::Control)
+    }
+
+    pub async fn initialize(&self) -> Result<ClaudeInitializeResponse, ClaudeError> {
+        let success = self
+            .send_request(
+                PendingControlKind::Initialize,
+                ClaudeControlRequestInner::Initialize(ClaudeInitializeRequest::default()),
+            )
+            .await?;
+        let response = success.response.unwrap_or_default();
+        for field in [
+            "commands",
+            "agents",
+            "output_style",
+            "available_output_styles",
+            "models",
+            "account",
+        ] {
+            if !response.contains_key(field) {
+                return Err(ClaudeError::Control(
+                    ClaudeControlError::MalformedResponse {
+                        request_id: success.request_id.clone(),
+                        reason: format!("initialize response is missing required field `{field}`"),
+                    },
+                ));
+            }
+        }
+        let parsed = ClaudeInitializeResponse {
+            claude_code_version: response
+                .get("claude_code_version")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            raw: json_map_to_btree(&response),
+        };
+        Ok(parsed)
+    }
+
+    pub async fn interrupt(
+        &self,
+        cancel_queued: bool,
+    ) -> Result<ClaudeInterruptReceipt, ClaudeError> {
+        let success = self
+            .send_request(
+                PendingControlKind::Interrupt,
+                ClaudeControlRequestInner::Interrupt(ClaudeInterruptRequest {
+                    cancel_queued: cancel_queued.then_some(true),
+                    extra: Map::new(),
+                }),
+            )
+            .await?;
+        let response = success.response.unwrap_or_default();
+        let still_queued = response
+            .get("still_queued")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            });
+        let cancelled = response
+            .get("cancelled")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            });
+        Ok(ClaudeInterruptReceipt {
+            still_queued,
+            cancelled,
+        })
+    }
+
+    pub async fn cancel_message(
+        &self,
+        message_uuid: impl Into<String>,
+    ) -> Result<bool, ClaudeError> {
+        let success = self
+            .send_request(
+                PendingControlKind::CancelAsyncMessage,
+                ClaudeControlRequestInner::CancelAsyncMessage(ClaudeCancelAsyncMessageRequest {
+                    message_uuid: message_uuid.into(),
+                    extra: Map::new(),
+                }),
+            )
+            .await?;
+        let response = success.response.unwrap_or_default();
+        match response.get("cancelled") {
+            Some(Value::Bool(cancelled)) => Ok(*cancelled),
+            Some(_) => Err(ClaudeError::Control(
+                ClaudeControlError::MalformedResponse {
+                    request_id: success.request_id.clone(),
+                    reason: "cancel_async_message response field `cancelled` is not a boolean"
+                        .to_string(),
+                },
+            )),
+            None => Err(ClaudeError::Control(
+                ClaudeControlError::MalformedResponse {
+                    request_id: success.request_id.clone(),
+                    reason: "cancel_async_message response is missing required field `cancelled`"
+                        .to_string(),
+                },
+            )),
+        }
+    }
+}
+
+fn mark_stdin_closed(
+    closing: &Arc<AtomicBool>,
+    close_sender: &watch::Sender<bool>,
+    submission: &Arc<std::sync::Mutex<()>>,
+) {
+    let _submission = submission
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !closing.swap(true, Ordering::SeqCst) {
+        let _ = close_sender.send(true);
+    }
+}
+
+async fn run_stdin_writer(
+    mut queue: mpsc::UnboundedReceiver<QueuedStdinFrame>,
+    mut writer: StdinWriter,
+    closing: Arc<AtomicBool>,
+    close_sender: watch::Sender<bool>,
+    mut close_receiver: watch::Receiver<bool>,
+    submission: Arc<std::sync::Mutex<()>>,
+) {
+    loop {
+        if closing.load(Ordering::SeqCst) {
+            break;
+        }
+        let frame = tokio::select! {
+            _ = close_receiver.changed() => {
+                break;
+            }
+            frame = queue.recv() => {
+                let Some(frame) = frame else {
+                    break;
+                };
+                frame
+            }
+        };
+        let result = write_owned_stdin_frame(&mut writer, frame.encoded, &mut close_receiver).await;
+        if matches!(&result, Err(ClaudeError::Io { .. })) {
+            mark_stdin_closed(&closing, &close_sender, &submission);
+        }
+        let _ = frame.completion.send(result);
+    }
+    drop(writer);
+    while let Ok(frame) = queue.try_recv() {
+        let _ = frame.completion.send(Err(ClaudeError::Closed));
+    }
+}
+
+async fn write_owned_stdin_frame(
+    writer: &mut StdinWriter,
+    encoded: String,
+    close_receiver: &mut watch::Receiver<bool>,
+) -> Result<(), ClaudeError> {
+    if *close_receiver.borrow() {
+        return Err(ClaudeError::Closed);
+    }
+    tokio::select! {
+        result = async {
+            writer
+                .write_all(encoded.as_bytes())
+                .await
+                .map_err(|error| ClaudeError::io("write Claude stdin", error))?;
+            writer
+                .flush()
+                .await
+                .map_err(|error| ClaudeError::io("flush Claude stdin", error))
+        } => result,
+        _ = close_receiver.changed() => Err(ClaudeError::Closed),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaudeInitializeResponse {
+    pub claude_code_version: Option<String>,
+    pub raw: BTreeMap<String, Value>,
+}
+
+/// Receipt returned by the verified interrupt control response. `still_queued`
+/// is optional because older CLIs may return an empty success object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeInterruptReceipt {
+    pub still_queued: Option<Vec<String>>,
+    pub cancelled: Option<Vec<String>>,
+}
