@@ -1,0 +1,1494 @@
+use crate::bundle::ClientPluginBundle;
+use crate::host::{
+    ComponentInstance, HostStateHandle, PendingOperation, PluginClientHostState, RenderingState,
+    create_agents_list_result, create_client_context, dispatch_agent_event,
+    install_abort_controller, install_console, install_shallow_equal,
+};
+use crate::loader::ClientModuleLoader;
+use crate::render::neutralize_root;
+use crate::types::{
+    HostCallError, NeutralUiTree, PanelRenderInput, PluginAgentSubscriptionEvent, PluginClientHost,
+    PluginContributions, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
+    SharedPluginState, SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
+};
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::error::{EngineError, RuntimeLimitError};
+use boa_engine::job::JobExecutor;
+use boa_engine::object::builtins::{JsFunction, JsPromise};
+use boa_engine::object::{JsObject, ObjectInitializer};
+use boa_engine::property::Attribute;
+use boa_engine::{Context, JsError, JsNativeError, JsString, JsValue, NativeFunction, js_string};
+use paseo_plugin_compiler::CompiledPlugin;
+use paseo_plugin_runtime::{PluginError, PluginJobExecutor, validate_schema_value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+pub const PLUGIN_LOOP_ITERATION_LIMIT: u64 = 1_000_000;
+pub const PLUGIN_RECURSION_LIMIT: usize = 512;
+pub const PLUGIN_STACK_SIZE_LIMIT: usize = 1024 * 10;
+
+/// Result of graceful client-runtime teardown. Cleanup is invoked at most once.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginUiShutdownReport {
+    pub cleanup_invoked: bool,
+    pub cleanup_error: Option<PluginError>,
+    pub contributions_removed: bool,
+}
+
+pub(crate) enum WorkerCommand {
+    RenderPanel {
+        panel_id: String,
+        input: PanelRenderInput,
+        respond: Sender<Result<NeutralUiTree, PluginError>>,
+    },
+    DispatchUiEvent {
+        revision: u64,
+        handler_id: u64,
+        respond: Sender<Result<NeutralUiTree, PluginError>>,
+    },
+    SelectCommandCenterItem {
+        item_id: String,
+        respond: Sender<Result<(), PluginError>>,
+    },
+    PressComposerPill {
+        pill_key: String,
+        respond: Sender<Result<(), PluginError>>,
+    },
+    RpcCompleted {
+        operation_id: u64,
+        result: Result<Value, HostCallError>,
+    },
+    AgentsListCompleted {
+        operation_id: u64,
+        result: Result<(), HostCallError>,
+    },
+    AgentSubscriptionEvent {
+        operation_id: u64,
+        event: PluginAgentSubscriptionEvent,
+    },
+    Shutdown {
+        respond: Sender<Result<PluginUiShutdownReport, PluginError>>,
+    },
+}
+
+/// Thread-safe owner handle for one client compatibility runtime.
+///
+/// Boa contexts, modules, functions, promises, and JSX values are confined to
+/// the dedicated worker thread. This handle crosses only owned serializable
+/// commands, trees, diagnostics, and events.
+pub struct PluginUiRuntime {
+    plugin_id: String,
+    commands: Sender<WorkerCommand>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    shared: SharedStateHandle,
+    shutdown_report: Arc<Mutex<Option<PluginUiShutdownReport>>>,
+    shutdown_lock: Mutex<()>,
+    control_lock: Mutex<()>,
+    accepting_control: AtomicBool,
+}
+
+impl PluginUiRuntime {
+    /// Compile-time client graphs normally enter here. Only the client entry
+    /// and its compiler-resolved graph are used; the server graph is untouched.
+    pub fn start(
+        compiled: &CompiledPlugin,
+        host: impl PluginClientHost,
+    ) -> Result<Self, PluginError> {
+        Self::start_bundle(ClientPluginBundle::from_compiled(compiled)?, host)
+    }
+
+    pub fn start_bundle(
+        bundle: ClientPluginBundle,
+        host: impl PluginClientHost,
+    ) -> Result<Self, PluginError> {
+        Self::start_bundle_with_host(bundle, Arc::new(host))
+    }
+
+    pub fn start_bundle_with_host(
+        bundle: ClientPluginBundle,
+        host: Arc<dyn PluginClientHost>,
+    ) -> Result<Self, PluginError> {
+        let plugin_id = bundle.plugin_id.clone();
+        let (commands, command_rx) = channel::<WorkerCommand>();
+        let (initialize_tx, initialize_rx) = channel::<Result<(), PluginError>>();
+        let shared: SharedStateHandle = Arc::new(Mutex::new(SharedPluginState::default()));
+        let worker_shared = shared.clone();
+        let worker_commands = commands.clone();
+
+        let worker = thread::Builder::new()
+            .name(format!("paseo-plugin-ui-{plugin_id}"))
+            .spawn(move || {
+                worker_main(
+                    bundle,
+                    host,
+                    command_rx,
+                    initialize_tx,
+                    worker_commands,
+                    worker_shared,
+                )
+            })
+            .map_err(|error| {
+                PluginError::transport(format!(
+                    "failed to spawn dedicated plugin client runtime thread: {error}"
+                ))
+            })?;
+
+        let initialized = match initialize_rx.recv() {
+            Ok(initialized) => initialized,
+            Err(_) => {
+                let _ = worker.join();
+                return Err(PluginError::transport(
+                    "plugin client runtime thread exited before initialization",
+                ));
+            }
+        };
+        if let Err(error) = initialized {
+            let _ = worker.join();
+            return Err(error);
+        }
+
+        Ok(Self {
+            plugin_id,
+            commands,
+            worker: Mutex::new(Some(worker)),
+            shared,
+            shutdown_report: Arc::new(Mutex::new(None)),
+            shutdown_lock: Mutex::new(()),
+            control_lock: Mutex::new(()),
+            accepting_control: AtomicBool::new(true),
+        })
+    }
+
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    pub fn contributions(&self) -> PluginContributions {
+        lock_shared(&self.shared).contributions.clone()
+    }
+
+    pub fn diagnostics(&self) -> Vec<PluginUiDiagnostic> {
+        lock_shared(&self.shared).diagnostics.clone()
+    }
+
+    /// Drains owned events since the previous call. This polling API is
+    /// deliberately thread-safe and does not expose any Boa value.
+    pub fn drain_events(&self) -> Vec<PluginUiEvent> {
+        lock_shared(&self.shared).events.drain(..).collect()
+    }
+
+    pub fn render_workspace_panel(
+        &self,
+        panel_id: &str,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::RenderPanel {
+            panel_id: panel_id.to_owned(),
+            input,
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped during panel rendering")
+        })?
+    }
+
+    /// Dispatches a UI event handler from a specific render revision. Stale
+    /// revisions and unknown handler IDs are rejected instead of touching JS.
+    pub fn dispatch_ui_event(
+        &self,
+        revision: u64,
+        handler_id: u64,
+    ) -> Result<NeutralUiTree, PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::DispatchUiEvent {
+            revision,
+            handler_id,
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped during UI event dispatch")
+        })?
+    }
+
+    pub fn select_command_center_item(&self, item_id: &str) -> Result<(), PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::SelectCommandCenterItem {
+            item_id: item_id.to_owned(),
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped during command selection")
+        })?
+    }
+
+    pub fn press_composer_pill(&self, pill_key: &str) -> Result<(), PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::PressComposerPill {
+            pill_key: pill_key.to_owned(),
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped during composer pill press")
+        })?
+    }
+
+    fn send_control(&self, command: WorkerCommand) -> Result<(), PluginError> {
+        let _control = self
+            .control_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.accepting_control.load(Ordering::SeqCst) {
+            return Err(PluginError::transport("plugin client runtime is stopping"));
+        }
+        self.commands
+            .send(command)
+            .map_err(|_| PluginError::transport("plugin client runtime is stopped"))
+    }
+
+    pub fn shutdown(&self) -> Result<PluginUiShutdownReport, PluginError> {
+        let _guard = self
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(report) = self
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return Ok(report);
+        }
+
+        let (respond, response) = channel();
+        {
+            let _control = self
+                .control_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.accepting_control.store(false, Ordering::SeqCst);
+            self.commands
+                .send(WorkerCommand::Shutdown { respond })
+                .map_err(|_| PluginError::transport("plugin client runtime is already stopped"))?;
+        }
+        let report = response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped during shutdown")
+        })??;
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
+        *self
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report.clone());
+        Ok(report)
+    }
+}
+
+impl std::fmt::Debug for PluginUiRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginUiRuntime")
+            .field("plugin_id", &self.plugin_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PluginUiRuntime {
+    fn drop(&mut self) {
+        if self
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+        {
+            let (respond, response) = channel();
+            let sent = {
+                let _control = self
+                    .control_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.accepting_control.store(false, Ordering::SeqCst);
+                self.commands
+                    .send(WorkerCommand::Shutdown { respond })
+                    .is_ok()
+            };
+            if sent {
+                let _ = response.recv();
+            }
+        }
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn worker_main(
+    bundle: ClientPluginBundle,
+    host: Arc<dyn PluginClientHost>,
+    commands: Receiver<WorkerCommand>,
+    initialize: Sender<Result<(), PluginError>>,
+    command_sender: Sender<WorkerCommand>,
+    shared: SharedStateHandle,
+) {
+    let mut worker = match ClientWorker::new(bundle, host, command_sender, shared) {
+        Ok(worker) => worker,
+        Err(error) => {
+            let _ = initialize.send(Err(error));
+            return;
+        }
+    };
+    if initialize.send(Ok(())).is_err() {
+        return;
+    }
+
+    for command in commands {
+        match command {
+            WorkerCommand::RenderPanel {
+                panel_id,
+                input,
+                respond,
+            } => {
+                let _ = respond.send(worker.render_panel(&panel_id, input));
+            }
+            WorkerCommand::DispatchUiEvent {
+                revision,
+                handler_id,
+                respond,
+            } => {
+                let _ = respond.send(worker.dispatch_ui_event(revision, handler_id));
+            }
+            WorkerCommand::SelectCommandCenterItem { item_id, respond } => {
+                let _ = respond.send(worker.select_command_center_item(&item_id));
+            }
+            WorkerCommand::PressComposerPill { pill_key, respond } => {
+                let _ = respond.send(worker.press_composer_pill(&pill_key));
+            }
+            WorkerCommand::RpcCompleted {
+                operation_id,
+                result,
+            } => worker.complete_rpc(operation_id, result),
+            WorkerCommand::AgentsListCompleted {
+                operation_id,
+                result,
+            } => worker.complete_agents_list(operation_id, result),
+            WorkerCommand::AgentSubscriptionEvent {
+                operation_id,
+                event,
+            } => worker.agent_subscription_event(operation_id, event),
+            WorkerCommand::Shutdown { respond } => {
+                let _ = respond.send(worker.shutdown());
+                break;
+            }
+        }
+    }
+}
+
+struct ClientWorker {
+    context: Context,
+    executor: Rc<PluginJobExecutor>,
+    state: HostStateHandle,
+}
+
+enum DispatchError {
+    Unrecorded(PluginError),
+    Recorded(PluginError),
+}
+
+impl From<PluginError> for DispatchError {
+    fn from(error: PluginError) -> Self {
+        Self::Unrecorded(error)
+    }
+}
+
+impl ClientWorker {
+    fn new(
+        bundle: ClientPluginBundle,
+        host: Arc<dyn PluginClientHost>,
+        command_sender: Sender<WorkerCommand>,
+        shared: SharedStateHandle,
+    ) -> Result<Self, PluginError> {
+        let entry_key = bundle.client.entry.clone();
+        let loader = Rc::new(ClientModuleLoader::new(bundle.client));
+        let executor = Rc::new(PluginJobExecutor::new());
+        let mut context = Context::builder()
+            .module_loader(loader.clone())
+            .job_executor(executor.clone())
+            .build()
+            .map_err(|error| {
+                PluginError::invalid_bundle(format!("failed to initialize Boa context: {error}"))
+            })?;
+        {
+            let limits = context.runtime_limits_mut();
+            limits.set_loop_iteration_limit(PLUGIN_LOOP_ITERATION_LIMIT);
+            limits.set_recursion_limit(PLUGIN_RECURSION_LIMIT);
+            limits.set_stack_size_limit(PLUGIN_STACK_SIZE_LIMIT);
+        }
+        let shallow_equal = install_shallow_equal(&mut context).map_err(|error| {
+            PluginError::invalid_bundle(format!(
+                "failed to install shallow equality comparator: {error}"
+            ))
+        })?;
+        let state = HostStateHandle(Rc::new(std::cell::RefCell::new(
+            PluginClientHostState::new(host, command_sender, shared, shallow_equal),
+        )));
+        context.insert_data(state.clone());
+        install_console(&mut context).map_err(|error| {
+            PluginError::invalid_bundle(format!("failed to install plugin console: {error}"))
+        })?;
+        install_abort_controller(&mut context).map_err(|error| {
+            PluginError::invalid_bundle(format!("failed to install AbortController: {error}"))
+        })?;
+
+        let result = (|| {
+            let module =
+                loader
+                    .parse_entry(&mut context)
+                    .map_err(|error| PluginError::ModuleParse {
+                        module: entry_key.clone(),
+                        message: error.to_string(),
+                    })?;
+            load_link_evaluate(&module, &entry_key, &mut context, &executor)?;
+            initialize_contribution(&module, &entry_key, &mut context, &executor, &state)
+        })();
+        if let Err(error) = result {
+            state.0.borrow_mut().active = false;
+            cancel_pending_operations(&state, &mut context);
+            state.0.borrow_mut().rollback_contributions();
+            record_error(
+                &state,
+                PluginUiDiagnosticKind::Evaluation,
+                "client initialization",
+                &error,
+            );
+            return Err(error);
+        }
+
+        Ok(Self {
+            context,
+            executor,
+            state,
+        })
+    }
+
+    fn render_panel(
+        &mut self,
+        panel_id: &str,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        let result = self.render_panel_inner(panel_id, input);
+        if let Err(error) = &result {
+            record_error(
+                &self.state,
+                PluginUiDiagnosticKind::Render,
+                "workspace panel render",
+                error,
+            );
+        }
+        result
+    }
+
+    fn render_panel_inner(
+        &mut self,
+        panel_id: &str,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        let (component, existing) = {
+            let state = self.state.0.borrow();
+            let Some(panel) = state.workspace_panels.get(panel_id) else {
+                return Err(PluginError::ContributionValidation {
+                    message: format!("unknown workspace panel {panel_id:?}"),
+                });
+            };
+            let existing = state
+                .instances
+                .values()
+                .find(|instance| {
+                    instance.panel_id == panel_id
+                        && instance.input.workspace_id == input.workspace_id
+                })
+                .map(|instance| instance.id);
+            (panel.component.clone(), existing)
+        };
+        let instance_id = if let Some(instance_id) = existing {
+            let mut state = self.state.0.borrow_mut();
+            if let Some(instance) = state.instances.get_mut(&instance_id) {
+                instance.input = input;
+                instance.component = component;
+            }
+            instance_id
+        } else {
+            let mut state = self.state.0.borrow_mut();
+            let instance_id = state.allocate_instance_id();
+            state.instances.insert(
+                instance_id,
+                ComponentInstance {
+                    id: instance_id,
+                    panel_id: panel_id.to_owned(),
+                    component,
+                    input,
+                    revision: 0,
+                    hook_slots: Vec::new(),
+                    event_handlers: BTreeMap::new(),
+                    last_tree: None,
+                },
+            );
+            instance_id
+        };
+        self.render_instance(instance_id)
+    }
+
+    fn render_instance(&mut self, instance_id: u64) -> Result<NeutralUiTree, PluginError> {
+        let (component, input, panel_id, hook_snapshot) = {
+            let mut state = self.state.0.borrow_mut();
+            let (component, revision_input, panel_id, hook_snapshot) = {
+                let Some(instance) = state.instances.get_mut(&instance_id) else {
+                    return Err(PluginError::job(
+                        "workspace panel render",
+                        format!("component instance {instance_id} is unavailable"),
+                    ));
+                };
+                (
+                    instance.component.clone(),
+                    instance.input.clone(),
+                    instance.panel_id.clone(),
+                    instance.hook_slots.clone(),
+                )
+            };
+            state.rendering = Some(RenderingState {
+                instance_id,
+                hook_cursor: 0,
+                input: revision_input.clone(),
+            });
+            (component, revision_input, panel_id, hook_snapshot)
+        };
+
+        let props = create_panel_props(&input, &mut self.context);
+        let call_result = props.and_then(|props| {
+            component.call(&JsValue::undefined(), &[props.into()], &mut self.context)
+        });
+        let hook_count = {
+            let state = self.state.0.borrow();
+            state
+                .rendering
+                .as_ref()
+                .map(|rendering| rendering.hook_cursor)
+                .unwrap_or(0)
+        };
+        self.state.0.borrow_mut().rendering = None;
+
+        let mut event_handlers = BTreeMap::new();
+        let render_result = (|| {
+            let value = call_result.map_err(|error| {
+                js_error_as_plugin("workspace panel render", &error, |message| {
+                    PluginError::job("workspace panel render", message)
+                })
+            })?;
+            pump_jobs(&mut self.context, &self.executor, "workspace panel render")?;
+            neutralize_root(value, instance_id, &mut self.context, &mut event_handlers).map_err(
+                |error| {
+                    js_error_as_plugin("neutral UI conversion", &error, |message| {
+                        PluginError::job("neutral UI conversion", message)
+                    })
+                },
+            )
+        })();
+        let root = match render_result {
+            Ok(root) => root,
+            Err(error) => {
+                let mut state = self.state.0.borrow_mut();
+                if let Some(instance) = state.instances.get_mut(&instance_id) {
+                    instance.hook_slots = hook_snapshot;
+                }
+                return Err(error);
+            }
+        };
+
+        let tree = {
+            let mut state = self.state.0.borrow_mut();
+            let Some(instance) = state.instances.get_mut(&instance_id) else {
+                return Err(PluginError::job(
+                    "workspace panel render",
+                    format!("component instance {instance_id} is unavailable"),
+                ));
+            };
+            let revision = instance.revision + 1;
+            let tree = NeutralUiTree {
+                panel_id,
+                instance_id,
+                revision,
+                root,
+            };
+            let published_tree = tree.clone();
+            instance.hook_slots.truncate(hook_count);
+            instance.revision = revision;
+            instance.event_handlers = event_handlers;
+            instance.last_tree = Some(published_tree);
+            tree
+        };
+        let shared = self.state.0.borrow().shared.clone();
+        emit_event(&shared, PluginUiEvent::PanelRendered { tree: tree.clone() });
+        Ok(tree)
+    }
+
+    fn render_dirty_instances(
+        &mut self,
+    ) -> (BTreeMap<u64, NeutralUiTree>, BTreeMap<u64, PluginError>) {
+        let dirty = {
+            let mut state = self.state.0.borrow_mut();
+            std::mem::take(&mut state.dirty_instances)
+        };
+        let mut rendered = BTreeMap::new();
+        let mut failures = BTreeMap::new();
+        for instance_id in dirty {
+            match self.render_instance(instance_id) {
+                Ok(tree) => {
+                    rendered.insert(instance_id, tree);
+                }
+                Err(error) => {
+                    record_error(
+                        &self.state,
+                        PluginUiDiagnosticKind::Render,
+                        "reactive workspace panel render",
+                        &error,
+                    );
+                    failures.insert(instance_id, error);
+                }
+            }
+        }
+        (rendered, failures)
+    }
+
+    fn dispatch_ui_event(
+        &mut self,
+        revision: u64,
+        handler_id: u64,
+    ) -> Result<NeutralUiTree, PluginError> {
+        match self.dispatch_ui_event_inner(revision, handler_id) {
+            Ok(tree) => Ok(tree),
+            Err(DispatchError::Recorded(error)) => Err(error),
+            Err(DispatchError::Unrecorded(error)) => {
+                record_error(
+                    &self.state,
+                    PluginUiDiagnosticKind::Job,
+                    "UI event dispatch",
+                    &error,
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn dispatch_ui_event_inner(
+        &mut self,
+        revision: u64,
+        handler_id: u64,
+    ) -> Result<NeutralUiTree, DispatchError> {
+        let (instance_id, handler) = {
+            let state = self.state.0.borrow();
+            let mut found = None;
+            for instance in state.instances.values() {
+                if let Some(handler) = instance.event_handlers.get(&handler_id) {
+                    found = Some((instance.id, instance.revision, handler.clone()));
+                    break;
+                }
+            }
+            let Some((instance_id, current_revision, handler)) = found else {
+                return Err(DispatchError::Unrecorded(stale_event_error(
+                    revision, handler_id,
+                )));
+            };
+            if current_revision != revision {
+                return Err(DispatchError::Unrecorded(stale_event_error(
+                    revision, handler_id,
+                )));
+            }
+            (instance_id, handler)
+        };
+        let result = handler
+            .call(&JsValue::undefined(), &[], &mut self.context)
+            .map_err(|error| {
+                js_error_as_plugin("UI event dispatch", &error, |message| {
+                    PluginError::job("UI event dispatch", message)
+                })
+            })?;
+        observe_returned_promise(&result, "UI event dispatch", &mut self.context);
+        pump_jobs(&mut self.context, &self.executor, "UI event dispatch")?;
+        let (rendered, render_failures) = self.render_dirty_instances();
+        if let Some(tree) = rendered.get(&instance_id) {
+            return Ok(tree.clone());
+        }
+        if let Some(error) = render_failures.get(&instance_id) {
+            return Err(DispatchError::Recorded(error.clone()));
+        }
+        let state = self.state.0.borrow();
+        state
+            .instances
+            .get(&instance_id)
+            .and_then(|instance| instance.last_tree.clone())
+            .ok_or_else(|| {
+                DispatchError::Unrecorded(PluginError::job(
+                    "UI event dispatch",
+                    "component has no rendered tree",
+                ))
+            })
+    }
+
+    fn select_command_center_item(&mut self, item_id: &str) -> Result<(), PluginError> {
+        let on_select = {
+            let state = self.state.0.borrow();
+            let Some(item) = state.command_center_items.get(item_id) else {
+                return Err(PluginError::ContributionValidation {
+                    message: format!("unknown command-center item {item_id:?}"),
+                });
+            };
+            item.on_select.clone()
+        };
+        let helpers = {
+            let mut helpers = ObjectInitializer::new(&mut self.context);
+            helpers.function(
+                NativeFunction::from_copy_closure(crate::host::client_open_panel),
+                js_string!("openPanel"),
+                2,
+            );
+            helpers.build()
+        };
+        let result = on_select
+            .call(&JsValue::undefined(), &[helpers.into()], &mut self.context)
+            .map_err(|error| {
+                js_error_as_plugin("command-center selection", &error, |message| {
+                    PluginError::job("command-center selection", message)
+                })
+            })?;
+        observe_returned_promise(&result, "command-center selection", &mut self.context);
+        pump_jobs(
+            &mut self.context,
+            &self.executor,
+            "command-center selection",
+        )?;
+        self.render_dirty_instances();
+        Ok(())
+    }
+
+    fn press_composer_pill(&mut self, pill_key: &str) -> Result<(), PluginError> {
+        let on_press = {
+            let state = self.state.0.borrow();
+            let Some(pill) = state.composer_pills.get(pill_key) else {
+                return Err(PluginError::ContributionValidation {
+                    message: format!("unknown composer pill {pill_key:?}"),
+                });
+            };
+            pill.on_press.clone()
+        };
+        let result = on_press
+            .call(&JsValue::undefined(), &[], &mut self.context)
+            .map_err(|error| {
+                js_error_as_plugin("composer pill press", &error, |message| {
+                    PluginError::job("composer pill press", message)
+                })
+            })?;
+        observe_returned_promise(&result, "composer pill press", &mut self.context);
+        pump_jobs(&mut self.context, &self.executor, "composer pill press")?;
+        self.render_dirty_instances();
+        Ok(())
+    }
+
+    fn complete_rpc(&mut self, operation_id: u64, result: Result<Value, HostCallError>) {
+        let operation = {
+            let mut state = self.state.0.borrow_mut();
+            state.pending_operations.remove(&operation_id)
+        };
+        let Some(PendingOperation::Rpc {
+            resolvers,
+            output,
+            method,
+        }) = operation
+        else {
+            return;
+        };
+        let settle = match result {
+            Ok(value) => match validate_schema_value(&output, &value, "$") {
+                Ok(validated) => JsValue::from_json(&validated, &mut self.context)
+                    .map(|value| (true, value))
+                    .unwrap_or_else(|error| {
+                        (
+                            false,
+                            native_error_value(
+                                format!("failed to convert validated RPC output: {error}"),
+                                &mut self.context,
+                            ),
+                        )
+                    }),
+                Err(message) => (
+                    false,
+                    native_error_value(
+                        format!("plugin RPC {method:?} output validation failed: {message}"),
+                        &mut self.context,
+                    ),
+                ),
+            },
+            Err(error) => (
+                false,
+                native_error_value(
+                    format!("plugin RPC {method:?} host call failed: {error}"),
+                    &mut self.context,
+                ),
+            ),
+        };
+        let _ = match settle {
+            (true, value) => {
+                resolvers
+                    .resolve
+                    .call(&JsValue::undefined(), &[value], &mut self.context)
+            }
+            (false, value) => {
+                resolvers
+                    .reject
+                    .call(&JsValue::undefined(), &[value], &mut self.context)
+            }
+        };
+        if let Err(error) = pump_jobs(&mut self.context, &self.executor, "RPC completion") {
+            record_error(
+                &self.state,
+                PluginUiDiagnosticKind::Job,
+                "RPC completion",
+                &error,
+            );
+        }
+        self.render_dirty_instances();
+    }
+
+    fn complete_agents_list(&mut self, operation_id: u64, result: Result<(), HostCallError>) {
+        let (resolvers, subscription_requested) = {
+            let mut state = self.state.0.borrow_mut();
+            let Some(PendingOperation::Agents(operation)) =
+                state.pending_operations.get_mut(&operation_id)
+            else {
+                return;
+            };
+            (operation.resolvers.take(), operation.subscription_requested)
+        };
+        let Some(resolvers) = resolvers else {
+            return;
+        };
+        let mut remove_operation = result.is_err() || !subscription_requested;
+        match result {
+            Ok(()) => match create_agents_list_result(operation_id, &mut self.context) {
+                Ok(value) => {
+                    let _ =
+                        resolvers
+                            .resolve
+                            .call(&JsValue::undefined(), &[value], &mut self.context);
+                    if let Some(PendingOperation::Agents(operation)) = self
+                        .state
+                        .0
+                        .borrow_mut()
+                        .pending_operations
+                        .get_mut(&operation_id)
+                    {
+                        operation.resolved = true;
+                    }
+                }
+                Err(error) => {
+                    remove_operation = true;
+                    let opaque = error.into_opaque(&mut self.context).ok();
+                    if let Some(opaque) = opaque {
+                        let _ = resolvers.reject.call(
+                            &JsValue::undefined(),
+                            &[opaque],
+                            &mut self.context,
+                        );
+                    }
+                }
+            },
+            Err(error) => {
+                let value = native_error_value(
+                    format!("agents.list host call failed: {error}"),
+                    &mut self.context,
+                );
+                let _ = resolvers
+                    .reject
+                    .call(&JsValue::undefined(), &[value], &mut self.context);
+            }
+        }
+        if remove_operation {
+            self.state
+                .0
+                .borrow_mut()
+                .pending_operations
+                .remove(&operation_id);
+        }
+        if let Err(error) = pump_jobs(&mut self.context, &self.executor, "agents.list completion") {
+            record_error(
+                &self.state,
+                PluginUiDiagnosticKind::Job,
+                "agents.list completion",
+                &error,
+            );
+        }
+        self.render_dirty_instances();
+    }
+
+    fn agent_subscription_event(&mut self, operation_id: u64, event: PluginAgentSubscriptionEvent) {
+        let closed = matches!(&event, PluginAgentSubscriptionEvent::Closed { .. });
+        if let PluginAgentSubscriptionEvent::Closed { reason } = &event {
+            let resolvers = {
+                let mut state = self.state.0.borrow_mut();
+                match state.pending_operations.get_mut(&operation_id) {
+                    Some(PendingOperation::Agents(operation)) if !operation.resolved => {
+                        operation.resolvers.take()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(resolvers) = resolvers {
+                let message = reason
+                    .as_deref()
+                    .filter(|reason| !reason.is_empty())
+                    .map(|reason| format!("agents.list closed before completion: {reason}"))
+                    .unwrap_or_else(|| "agents.list closed before completion".to_owned());
+                let value = native_error_value(message, &mut self.context);
+                let _ = resolvers
+                    .reject
+                    .call(&JsValue::undefined(), &[value], &mut self.context);
+            }
+        }
+        if let Err(error) =
+            dispatch_agent_event(&self.state, operation_id, event, &mut self.context)
+        {
+            let plugin_error = js_error_as_plugin("agent subscription event", &error, |message| {
+                PluginError::job("agent subscription event", message)
+            });
+            record_error(
+                &self.state,
+                PluginUiDiagnosticKind::Job,
+                "agent subscription event",
+                &plugin_error,
+            );
+        }
+        if closed {
+            self.state
+                .0
+                .borrow_mut()
+                .pending_operations
+                .remove(&operation_id);
+        }
+        if let Err(error) = pump_jobs(
+            &mut self.context,
+            &self.executor,
+            "agent subscription event",
+        ) {
+            record_error(
+                &self.state,
+                PluginUiDiagnosticKind::Job,
+                "agent subscription event",
+                &error,
+            );
+        }
+        self.render_dirty_instances();
+    }
+
+    fn shutdown(&mut self) -> Result<PluginUiShutdownReport, PluginError> {
+        let (cleanup, already_invoked) = {
+            let mut state = self.state.0.borrow_mut();
+            state.active = false;
+            if state.cleanup_invoked {
+                (None, true)
+            } else {
+                state.cleanup_invoked = true;
+                (state.cleanup.take(), false)
+            }
+        };
+        if already_invoked {
+            return Ok(PluginUiShutdownReport {
+                cleanup_invoked: false,
+                cleanup_error: None,
+                contributions_removed: false,
+            });
+        }
+
+        cancel_pending_operations(&self.state, &mut self.context);
+        if let Err(error) = pump_jobs(&mut self.context, &self.executor, "shutdown cancellation") {
+            record_error(
+                &self.state,
+                PluginUiDiagnosticKind::Job,
+                "shutdown cancellation",
+                &error,
+            );
+        }
+        let cleanup_was_registered = cleanup.is_some();
+        let cleanup_error = if let Some(cleanup) = cleanup {
+            match cleanup.call(&JsValue::undefined(), &[], &mut self.context) {
+                Ok(value) => settle_maybe_promise(
+                    value,
+                    &mut self.context,
+                    &self.executor,
+                    "cleanup",
+                    |message| PluginError::Cleanup { message },
+                )
+                .err(),
+                Err(error) => Some(js_error_as_plugin("cleanup", &error, |message| {
+                    PluginError::Cleanup {
+                        message: format!("plugin cleanup threw: {message}"),
+                    }
+                })),
+            }
+        } else {
+            Some(PluginError::Cleanup {
+                message: "plugin cleanup function was not registered".to_owned(),
+            })
+        };
+        cancel_pending_operations(&self.state, &mut self.context);
+        {
+            let mut state = self.state.0.borrow_mut();
+            state.remove_all_contributions();
+            state.instances.clear();
+        }
+        Ok(PluginUiShutdownReport {
+            cleanup_invoked: cleanup_was_registered,
+            cleanup_error,
+            contributions_removed: true,
+        })
+    }
+}
+
+fn observe_returned_promise(value: &JsValue, phase: &'static str, context: &mut Context) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    let Ok(promise) = JsPromise::from_object(object) else {
+        return;
+    };
+    let rejected =
+        NativeFunction::from_copy_closure_with_captures(async_rejection_diagnostic, phase)
+            .to_js_function(context.realm());
+    let _ = promise.then(None, Some(rejected), context);
+}
+
+fn async_rejection_diagnostic(
+    _this: &JsValue,
+    args: &[JsValue],
+    phase: &&'static str,
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let reason = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let message = describe_js_value(&reason, context);
+    if let Ok(state) = HostStateHandle::get(context) {
+        let shared = state.0.borrow().shared.clone();
+        emit_diagnostic(
+            &shared,
+            PluginUiDiagnostic::new(
+                PluginUiDiagnosticKind::Job,
+                *phase,
+                format!("asynchronous rejection: {message}"),
+            ),
+        );
+    }
+    Ok(JsValue::undefined())
+}
+
+fn cancel_pending_operations(state: &HostStateHandle, context: &mut Context) {
+    let (host, operations) = {
+        let mut state = state.0.borrow_mut();
+        (
+            state.host.clone(),
+            std::mem::take(&mut state.pending_operations)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
+    };
+    for (operation_id, operation) in operations {
+        match operation {
+            PendingOperation::Rpc {
+                resolvers, method, ..
+            } => {
+                host.cancel_rpc(operation_id);
+                let value = native_error_value(
+                    format!(
+                        "plugin RPC {method:?} was cancelled because the plugin client runtime stopped"
+                    ),
+                    context,
+                );
+                let _ = resolvers
+                    .reject
+                    .call(&JsValue::undefined(), &[value], context);
+            }
+            PendingOperation::Agents(mut operation) => {
+                host.cancel_agents_list(operation_id);
+                if let Some(resolvers) = operation.resolvers.take() {
+                    let value = native_error_value(
+                        "agents.list was cancelled because the plugin client runtime stopped"
+                            .to_owned(),
+                        context,
+                    );
+                    let _ = resolvers
+                        .reject
+                        .call(&JsValue::undefined(), &[value], context);
+                }
+            }
+        }
+    }
+}
+
+fn create_panel_props(
+    input: &PanelRenderInput,
+    context: &mut Context,
+) -> Result<JsObject, JsError> {
+    let colors = {
+        let mut colors = ObjectInitializer::new(context);
+        for (name, value) in &input.theme.colors {
+            colors.property(
+                JsString::from(name.as_str()),
+                JsString::from(value.as_str()),
+                Attribute::all(),
+            );
+        }
+        colors.build()
+    };
+    let theme = {
+        let mut theme = ObjectInitializer::new(context);
+        theme.property(js_string!("colors"), colors, Attribute::all());
+        theme.build()
+    };
+    let layout = {
+        let mut layout = ObjectInitializer::new(context);
+        layout.property(
+            js_string!("compact"),
+            input.layout.compact,
+            Attribute::all(),
+        );
+        layout.build()
+    };
+    let navigation = input.browser_available.then(|| {
+        let mut navigation = ObjectInitializer::new(context);
+        navigation.function(
+            NativeFunction::from_copy_closure(navigation_open_browser),
+            js_string!("openBrowser"),
+            1,
+        );
+        navigation.build()
+    });
+
+    let mut props = ObjectInitializer::new(context);
+    props.property(
+        js_string!("workspaceId"),
+        JsString::from(input.workspace_id.as_str()),
+        Attribute::all(),
+    );
+    props.property(js_string!("theme"), theme, Attribute::all());
+    props.property(js_string!("layout"), layout, Attribute::all());
+    if let Some(navigation) = navigation {
+        props.property(js_string!("navigation"), navigation, Attribute::all());
+    }
+    Ok(props.build())
+}
+
+fn navigation_open_browser(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let options = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let Some(options) = options.as_object() else {
+        return Err(crate::host::type_error(
+            "navigation.openBrowser expects an options object",
+        ));
+    };
+    let url = options
+        .get(js_string!("url"), context)?
+        .as_string()
+        .map(|value| value.to_std_string_escaped())
+        .ok_or_else(|| crate::host::type_error("navigation.openBrowser requires a URL string"))?;
+    let workspace_id = options
+        .get(js_string!("workspaceId"), context)?
+        .as_string()
+        .map(|value| value.to_std_string_escaped());
+    let state = HostStateHandle::get(context)?;
+    let shared = state.0.borrow().shared.clone();
+    emit_event(
+        &shared,
+        PluginUiEvent::OpenBrowserRequested { url, workspace_id },
+    );
+    Ok(JsValue::undefined())
+}
+
+fn initialize_contribution(
+    module: &boa_engine::Module,
+    entry_key: &str,
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+    state: &HostStateHandle,
+) -> Result<(), PluginError> {
+    let namespace = module.namespace(context);
+    let default = namespace
+        .get(js_string!("default"), context)
+        .map_err(|error| PluginError::ModuleEvaluation {
+            module: entry_key.to_owned(),
+            message: format!("failed to read default export: {error}"),
+        })?;
+    if default.is_undefined() {
+        return Err(PluginError::MissingDefaultExport {
+            module: entry_key.to_owned(),
+        });
+    }
+    let Some(default_object) = default.as_object() else {
+        return Err(PluginError::InvalidDefaultExport {
+            module: entry_key.to_owned(),
+            message: "default export is not callable".to_owned(),
+        });
+    };
+    let Some(contribution) = JsFunction::from_object(default_object) else {
+        return Err(PluginError::InvalidDefaultExport {
+            module: entry_key.to_owned(),
+            message: "default export is not callable".to_owned(),
+        });
+    };
+    let client_context = create_client_context(context);
+    let cleanup_value = contribution
+        .call(&JsValue::undefined(), &[client_context.into()], context)
+        .map_err(|error| {
+            js_error_as_plugin("client contribution", &error, |message| {
+                contribution_validation_error(format!("client contribution threw: {message}"))
+            })
+        })?;
+    pump_jobs(context, executor, "client contribution")?;
+    if cleanup_value.is_undefined() || cleanup_value.is_null() {
+        return Err(PluginError::MissingCleanup);
+    }
+    let Some(cleanup_object) = cleanup_value.as_object() else {
+        return Err(PluginError::InvalidCleanup {
+            message: "client contribution did not return a function".to_owned(),
+        });
+    };
+    let Some(cleanup) = JsFunction::from_object(cleanup_object) else {
+        return Err(PluginError::InvalidCleanup {
+            message: "client contribution did not return a function".to_owned(),
+        });
+    };
+    state.0.borrow_mut().cleanup = Some(cleanup);
+    Ok(())
+}
+
+fn load_link_evaluate(
+    module: &boa_engine::Module,
+    entry_key: &str,
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+) -> Result<(), PluginError> {
+    let load_promise = module.load(context);
+    pump_jobs(context, executor, "module load")?;
+    match load_promise.state() {
+        PromiseState::Fulfilled(_) => {}
+        PromiseState::Rejected(reason) => {
+            return Err(classify_module_load_error(
+                entry_key,
+                describe_js_value(&reason, context),
+            ));
+        }
+        PromiseState::Pending => {
+            return Err(PluginError::ModuleLoad {
+                module: entry_key.to_owned(),
+                message: "module load promise remained pending after the job queue became idle"
+                    .to_owned(),
+            });
+        }
+    }
+    module.link(context).map_err(|error| {
+        js_error_as_plugin("module link", &error, |message| PluginError::ModuleLink {
+            module: entry_key.to_owned(),
+            message,
+        })
+    })?;
+    let evaluation = module.evaluate(context).map_err(|error| {
+        js_error_as_plugin("module evaluation", &error, |message| {
+            module_evaluation_error(entry_key, message)
+        })
+    })?;
+    pump_jobs(context, executor, "module evaluation")?;
+    match evaluation.state() {
+        PromiseState::Fulfilled(_) => Ok(()),
+        PromiseState::Rejected(reason) => Err(module_evaluation_error(
+            entry_key,
+            describe_js_value(&reason, context),
+        )),
+        PromiseState::Pending => Err(PluginError::ModuleEvaluation {
+            module: entry_key.to_owned(),
+            message: "module evaluation promise remained pending after the job queue became idle"
+                .to_owned(),
+        }),
+    }
+}
+
+fn settle_maybe_promise(
+    value: JsValue,
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+    phase: &str,
+    rejection_error: impl FnOnce(String) -> PluginError,
+) -> Result<JsValue, PluginError> {
+    pump_jobs(context, executor, phase)?;
+    let Some(object) = value.as_object() else {
+        return Ok(value);
+    };
+    let Ok(promise) = JsPromise::from_object(object) else {
+        return Ok(value);
+    };
+    match promise.state() {
+        PromiseState::Fulfilled(value) => Ok(value),
+        PromiseState::Rejected(reason) => Err(rejection_error(describe_js_value(&reason, context))),
+        PromiseState::Pending => Err(PluginError::job(
+            phase,
+            "promise remained pending after the explicit job queue became idle",
+        )),
+    }
+}
+
+fn pump_jobs(
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+    phase: &str,
+) -> Result<(), PluginError> {
+    let result = executor.clone().run_jobs(context);
+    if matches!(&result, Err(error) if error.as_engine().is_some()) {
+        executor.clear();
+    }
+    result.map_err(|error| {
+        js_error_as_plugin(phase, &error, |message| PluginError::job(phase, message))
+    })
+}
+
+fn native_error_value(message: String, context: &mut Context) -> JsValue {
+    let error: JsError = JsNativeError::error().with_message(message).into();
+    error
+        .into_opaque(context)
+        .unwrap_or_else(|_| JsValue::from(js_string!("plugin host error")))
+}
+
+fn record_error(
+    state: &HostStateHandle,
+    kind: PluginUiDiagnosticKind,
+    phase: &str,
+    error: &PluginError,
+) {
+    let shared = state.0.borrow().shared.clone();
+    emit_diagnostic(&shared, PluginUiDiagnostic::from_error(kind, phase, error));
+}
+
+fn stale_event_error(revision: u64, handler_id: u64) -> PluginError {
+    PluginError::job(
+        "UI event dispatch",
+        format!("stale or unknown UI event handler {handler_id} at render revision {revision}"),
+    )
+}
+
+fn runtime_limit_error(phase: impl Into<String>, error: &JsError) -> Option<PluginError> {
+    let Some(EngineError::RuntimeLimit(limit)) = error.as_engine() else {
+        return None;
+    };
+    let (limit_name, budget) = match *limit {
+        RuntimeLimitError::LoopIteration => (
+            "loopIteration",
+            format!(
+                "loop iteration budget of {PLUGIN_LOOP_ITERATION_LIMIT} iterations per Boa call frame"
+            ),
+        ),
+        RuntimeLimitError::Recursion => (
+            "recursion",
+            format!("recursion budget of {PLUGIN_RECURSION_LIMIT} calls"),
+        ),
+        RuntimeLimitError::StackSize => (
+            "stackSize",
+            format!("stack size budget of {PLUGIN_STACK_SIZE_LIMIT} values"),
+        ),
+    };
+    Some(PluginError::execution_limit(
+        phase,
+        limit_name,
+        format!("{limit}; configured {budget}"),
+    ))
+}
+
+fn js_error_as_plugin(
+    phase: impl Into<String>,
+    error: &JsError,
+    fallback: impl FnOnce(String) -> PluginError,
+) -> PluginError {
+    runtime_limit_error(phase, error).unwrap_or_else(|| fallback(describe_js_error(error)))
+}
+
+fn unsupported_module_error(message: &str) -> Option<PluginError> {
+    extract_quoted_after(message, "unsupported module ").map(|specifier| {
+        PluginError::UnsupportedModule {
+            specifier,
+            message: message.to_owned(),
+        }
+    })
+}
+
+fn classify_module_load_error(entry_key: &str, message: String) -> PluginError {
+    if let Some(error) = unsupported_module_error(&message) {
+        return error;
+    }
+    if let Some(specifier) = extract_quoted_after(&message, "module resolution failed for ") {
+        return PluginError::ModuleResolution {
+            specifier,
+            importer: Some(entry_key.to_owned()),
+            message,
+        };
+    }
+    PluginError::ModuleLoad {
+        module: entry_key.to_owned(),
+        message,
+    }
+}
+
+fn extract_quoted_after(message: &str, prefix: &str) -> Option<String> {
+    let rest = message.split_once(prefix)?.1;
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn module_evaluation_error(entry_key: &str, message: String) -> PluginError {
+    unsupported_module_error(&message).unwrap_or_else(|| PluginError::ModuleEvaluation {
+        module: entry_key.to_owned(),
+        message,
+    })
+}
+
+fn contribution_validation_error(message: String) -> PluginError {
+    unsupported_module_error(&message).unwrap_or(PluginError::ContributionValidation { message })
+}
+
+fn describe_js_error(error: &JsError) -> String {
+    error.to_string()
+}
+
+fn describe_js_value(value: &JsValue, context: &mut Context) -> String {
+    if let Some(object) = value.as_object()
+        && let Ok(message) = object.get(js_string!("message"), context)
+        && let Some(message) = message.as_string()
+    {
+        return message.to_std_string_escaped();
+    }
+    value
+        .to_string(context)
+        .map(|string| string.to_std_string_escaped())
+        .unwrap_or_else(|_| format!("{value:?}"))
+}

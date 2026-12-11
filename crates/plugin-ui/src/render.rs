@@ -1,0 +1,266 @@
+use crate::host::{HostStateHandle, type_error};
+use crate::types::{HostComponentKind, NeutralNode};
+use boa_engine::object::JsObject;
+use boa_engine::object::builtins::JsFunction;
+use boa_engine::property::PropertyKey;
+use boa_engine::{Context, JsError, JsValue, js_string};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const MAX_TREE_DEPTH: usize = 128;
+
+pub(crate) fn neutralize_root(
+    value: JsValue,
+    instance_id: u64,
+    context: &mut Context,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<NeutralNode, JsError> {
+    let mut children = Vec::new();
+    neutralize_child(
+        value,
+        instance_id,
+        context,
+        &mut children,
+        0,
+        event_handlers,
+    )?;
+    Ok(match children.len() {
+        0 => NeutralNode::Empty,
+        1 => children.remove(0),
+        _ => NeutralNode::Element {
+            component: HostComponentKind::View,
+            key: None,
+            props: BTreeMap::new(),
+            style: BTreeMap::new(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: BTreeMap::new(),
+            children,
+        },
+    })
+}
+
+fn neutralize_child(
+    value: JsValue,
+    instance_id: u64,
+    context: &mut Context,
+    output: &mut Vec<NeutralNode>,
+    depth: usize,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<(), JsError> {
+    if depth >= MAX_TREE_DEPTH {
+        return Err(type_error(
+            "plugin UI tree exceeded the neutral depth limit",
+        ));
+    }
+    if value.is_undefined() || value.is_null() {
+        return Ok(());
+    }
+    if let Some(boolean) = value.as_boolean() {
+        if !boolean {
+            return Ok(());
+        }
+        output.push(NeutralNode::Text {
+            text: boolean.to_string(),
+        });
+        return Ok(());
+    }
+    if let Some(string) = value.as_string() {
+        output.push(NeutralNode::Text {
+            text: string.to_std_string_escaped(),
+        });
+        return Ok(());
+    }
+    if let Some(number) = value.as_number() {
+        output.push(NeutralNode::Text {
+            text: number.to_string(),
+        });
+        return Ok(());
+    }
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    if object.is_array() {
+        let length = object
+            .get(js_string!("length"), context)?
+            .to_length(context)?;
+        for index in 0..length {
+            neutralize_child(
+                object.get(index, context)?,
+                instance_id,
+                context,
+                output,
+                depth + 1,
+                event_handlers,
+            )?;
+        }
+        return Ok(());
+    }
+    output.push(neutralize_element(
+        &object,
+        instance_id,
+        context,
+        depth + 1,
+        event_handlers,
+    )?);
+    Ok(())
+}
+
+fn neutralize_element(
+    object: &JsObject,
+    instance_id: u64,
+    context: &mut Context,
+    depth: usize,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<NeutralNode, JsError> {
+    let type_value = object.get(js_string!("type"), context)?;
+    let Some(type_name) = type_value.as_string() else {
+        return Err(type_error(
+            "unsupported component type in plugin UI: only host View/Text/Pressable/Markdown/ExternalLink components are supported",
+        ));
+    };
+    let component = match type_name.to_std_string_escaped().as_str() {
+        "View" => HostComponentKind::View,
+        "Text" => HostComponentKind::Text,
+        "Pressable" => HostComponentKind::Pressable,
+        "Markdown" => HostComponentKind::Markdown,
+        "ExternalLink" => HostComponentKind::ExternalLink,
+        other => {
+            return Err(type_error(format!(
+                "unsupported host component {other:?} in plugin UI"
+            )));
+        }
+    };
+    let key_value = object.get(js_string!("key"), context)?;
+    let key = key_value
+        .as_string()
+        .map(|value| value.to_std_string_escaped())
+        .filter(|_| !key_value.is_null() && !key_value.is_undefined());
+    let props_value = object.get(js_string!("props"), context)?;
+    let Some(props_object) = props_value.as_object() else {
+        return Ok(NeutralNode::Element {
+            component,
+            key,
+            props: BTreeMap::new(),
+            style: BTreeMap::new(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        });
+    };
+
+    let mut props = BTreeMap::new();
+    let mut style = BTreeMap::new();
+    let mut events = BTreeMap::new();
+    let mut accessibility_role = None;
+    let mut accessibility_label = None;
+    let mut children_values = Vec::new();
+
+    for key_name in props_object.own_property_keys(context)? {
+        let name = match &key_name {
+            PropertyKey::String(string) => string.to_std_string_escaped(),
+            PropertyKey::Index(index) => index.get().to_string(),
+            PropertyKey::Symbol(_) => continue,
+        };
+        let value = props_object.get(key_name, context)?;
+        match name.as_str() {
+            "children" => children_values.push(value),
+            "style" => {
+                if let Some(style_object) = value.as_object() {
+                    style = neutralize_style(&style_object, context)?;
+                }
+            }
+            "accessibilityRole" => {
+                accessibility_role = value.as_string().map(|value| value.to_std_string_escaped());
+            }
+            "accessibilityLabel" => {
+                accessibility_label = value.as_string().map(|value| value.to_std_string_escaped());
+            }
+            "key" | "ref" => {}
+            event_name if event_name.starts_with("on") => {
+                if let Some(function) = value.as_object().and_then(JsFunction::from_object) {
+                    let handler_id =
+                        register_event_handler(instance_id, function, context, event_handlers)?;
+                    events.insert(event_name.to_owned(), handler_id);
+                }
+            }
+            _ => {
+                if let Some(json) = json_property_value(&value, context)? {
+                    props.insert(name, json);
+                }
+            }
+        }
+    }
+
+    let mut children = Vec::new();
+    for child in children_values {
+        neutralize_child(
+            child,
+            instance_id,
+            context,
+            &mut children,
+            depth,
+            event_handlers,
+        )?;
+    }
+
+    Ok(NeutralNode::Element {
+        component,
+        key,
+        props,
+        style,
+        accessibility_role,
+        accessibility_label,
+        events,
+        children,
+    })
+}
+
+fn register_event_handler(
+    instance_id: u64,
+    function: JsFunction,
+    context: &mut Context,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<u64, JsError> {
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    if !state.instances.contains_key(&instance_id) {
+        return Err(type_error(
+            "component instance is unavailable for event registration",
+        ));
+    }
+    let id = state.allocate_event_handler_id();
+    event_handlers.insert(id, function);
+    Ok(id)
+}
+
+fn neutralize_style(
+    object: &JsObject,
+    context: &mut Context,
+) -> Result<BTreeMap<String, Value>, JsError> {
+    let mut result = BTreeMap::new();
+    for key in object.own_property_keys(context)? {
+        let name = match &key {
+            PropertyKey::String(string) => string.to_std_string_escaped(),
+            PropertyKey::Index(index) => index.get().to_string(),
+            PropertyKey::Symbol(_) => continue,
+        };
+        let value = object.get(key, context)?;
+        if let Some(json) = json_property_value(&value, context)? {
+            result.insert(name, json);
+        }
+    }
+    Ok(result)
+}
+
+fn json_property_value(value: &JsValue, context: &mut Context) -> Result<Option<Value>, JsError> {
+    if value.is_undefined() || value.as_object().is_some_and(|object| object.is_callable()) {
+        return Ok(None);
+    }
+    value.to_json(context).map_err(|error| {
+        type_error(format!(
+            "plugin UI property is not JSON-compatible: {error}"
+        ))
+    })
+}

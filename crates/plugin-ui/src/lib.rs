@@ -1,0 +1,29 @@
+//! Plugin host UI semantics and opaque view-tree bridging.
+//!
+//! This crate implements the local fixture's required client compatibility
+//! subset: workspace panels, command-center items, composer pills, fixture
+//! hooks, host components, accessibility metadata, inline SVG registration,
+//! event callback routing, subscriptions, and conversion into UI-thread-safe
+//! owned descriptions. Raw Boa objects never cross this crate's public API.
+//! General React, React Native, npm, Node, and community-plugin compatibility
+//! remain explicitly out of scope.
+#![forbid(unsafe_code)]
+
+mod bundle;
+mod host;
+mod loader;
+mod render;
+mod runtime;
+#[cfg(test)]
+mod tests;
+mod types;
+
+pub use bundle::ClientPluginBundle;
+pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
+pub use types::{
+    AgentEventSink, AgentListInvocation, CommandCenterItemContribution, ComposerPillContribution,
+    ConsoleStream, HostCallError, HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree,
+    PanelLayout, PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent,
+    PluginAgentUpdate, PluginClientHost, PluginContributions, PluginIcon, PluginUiDiagnostic,
+    PluginUiDiagnosticKind, PluginUiEvent, RpcInvocation, WorkspacePanelContribution,
+};

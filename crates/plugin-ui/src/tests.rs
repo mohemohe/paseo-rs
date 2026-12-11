@@ -1,0 +1,2496 @@
+use crate::{
+    AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
+    HostComponentKind, NeutralNode, NeutralUiTree, PanelRenderInput, PluginAgent,
+    PluginAgentUpdate, PluginClientHost, PluginIcon, PluginUiDiagnosticKind, PluginUiEvent,
+    PluginUiRuntime, RpcInvocation,
+};
+use paseo_plugin_compiler::compile_directory;
+use paseo_plugin_runtime::{PluginError, RuntimeCompiledModule, RuntimeModuleGraph};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+type RpcCompletion = HostCompletion<Result<Value, HostCallError>>;
+type RpcCall = (RpcInvocation, RpcCompletion);
+
+#[derive(Default)]
+struct FakeHost {
+    agents_sink: Mutex<Option<AgentEventSink>>,
+    agents_completion: Mutex<Option<HostCompletion<Result<(), HostCallError>>>>,
+    agents_invocations: Mutex<Vec<AgentListInvocation>>,
+    rpc_calls: Mutex<Vec<RpcCall>>,
+    cancelled_agents: Mutex<Vec<u64>>,
+}
+
+impl FakeHost {
+    fn complete_agents(&self) {
+        self.complete_agents_with(Ok(()));
+    }
+
+    fn complete_agents_error(&self, message: &str) {
+        self.complete_agents_with(Err(HostCallError::new(message)));
+    }
+
+    fn complete_agents_with(&self, result: Result<(), HostCallError>) {
+        let completion = self
+            .agents_completion
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .expect("agents completion");
+        completion.complete(result);
+    }
+
+    fn sink(&self) -> AgentEventSink {
+        self.agents_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .expect("agents sink")
+    }
+
+    fn complete_rpc(&self, result: Result<Value, HostCallError>) {
+        let (_, completion) = self
+            .rpc_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop()
+            .expect("rpc completion");
+        completion.complete(result);
+    }
+
+    fn rpc_inputs(&self) -> Vec<(String, Value)> {
+        self.rpc_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(call, _)| (call.method.clone(), call.input.clone()))
+            .collect()
+    }
+
+    fn rpc_operation_ids(&self) -> Vec<u64> {
+        self.rpc_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(call, _)| call.operation_id)
+            .collect()
+    }
+
+    fn agent_operation_ids(&self) -> Vec<u64> {
+        self.agents_invocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|invocation| invocation.operation_id)
+            .collect()
+    }
+
+    fn agents_list_calls(&self) -> usize {
+        self.agents_invocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    fn agent_cancellation_ids(&self) -> Vec<u64> {
+        self.cancelled_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn agent_cancellations(&self) -> usize {
+        self.cancelled_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+impl PluginClientHost for FakeHost {
+    fn invoke_rpc(&self, invocation: RpcInvocation, completion: RpcCompletion) {
+        self.rpc_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((invocation, completion));
+    }
+
+    fn list_agents(
+        &self,
+        invocation: AgentListInvocation,
+        events: AgentEventSink,
+        completion: HostCompletion<Result<(), HostCallError>>,
+    ) {
+        self.agents_invocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(invocation);
+        *self.agents_sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(events);
+        *self
+            .agents_completion
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(completion);
+    }
+
+    fn cancel_agents_list(&self, operation_id: u64) {
+        self.cancelled_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(operation_id);
+    }
+}
+
+fn start_fixture() -> (PluginUiRuntime, Arc<FakeHost>) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
+    let compiled = compile_directory(&fixture, None).expect("fixture compiles");
+    let host = Arc::new(FakeHost::default());
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        ClientPluginBundle::from_compiled(&compiled).expect("bundle converts"),
+        host.clone(),
+    )
+    .expect("runtime starts");
+    (runtime, host)
+}
+
+fn input() -> PanelRenderInput {
+    PanelRenderInput::new("workspace-1", "Fixture workspace")
+}
+
+fn walk<'a>(node: &'a NeutralNode, output: &mut Vec<&'a NeutralNode>) {
+    output.push(node);
+    if let NeutralNode::Element { children, .. } = node {
+        for child in children {
+            walk(child, output);
+        }
+    }
+}
+
+fn nodes(tree: &NeutralUiTree) -> Vec<&NeutralNode> {
+    let mut output = Vec::new();
+    walk(&tree.root, &mut output);
+    output
+}
+
+fn texts(tree: &NeutralUiTree) -> Vec<String> {
+    nodes(tree)
+        .into_iter()
+        .filter_map(|node| match node {
+            NeutralNode::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn increment_handler(tree: &NeutralUiTree) -> u64 {
+    nodes(tree)
+        .into_iter()
+        .find_map(|node| match node {
+            NeutralNode::Element {
+                component: HostComponentKind::Pressable,
+                accessibility_label: Some(label),
+                events,
+                ..
+            } if label.starts_with("Increment plugin counter") => events.get("onPress").copied(),
+            _ => None,
+        })
+        .expect("increment pressable")
+}
+
+fn labeled_press_handler(tree: &NeutralUiTree, label: &str) -> u64 {
+    nodes(tree)
+        .into_iter()
+        .find_map(|node| match node {
+            NeutralNode::Element {
+                component: HostComponentKind::Pressable,
+                accessibility_label: Some(accessibility_label),
+                events,
+                ..
+            } if accessibility_label == label => events.get("onPress").copied(),
+            _ => None,
+        })
+        .expect("labeled pressable")
+}
+
+fn pressable_with_text<'a>(tree: &'a NeutralUiTree, needle: &str) -> Option<&'a NeutralNode> {
+    fn contains_text(node: &NeutralNode, needle: &str) -> bool {
+        match node {
+            NeutralNode::Text { text } => text == needle,
+            NeutralNode::Element { children, .. } => {
+                children.iter().any(|child| contains_text(child, needle))
+            }
+            NeutralNode::Empty => false,
+        }
+    }
+    nodes(tree).into_iter().find(|node| {
+        matches!(
+            node,
+            NeutralNode::Element {
+                component: HostComponentKind::Pressable,
+                ..
+            }
+        ) && contains_text(node, needle)
+    })
+}
+
+fn subscribe_and_render(runtime: &PluginUiRuntime, host: &FakeHost) -> NeutralUiTree {
+    host.complete_agents();
+    runtime
+        .render_workspace_panel("counter", input())
+        .expect("panel renders")
+}
+
+fn drain_rendered_trees(runtime: &PluginUiRuntime) -> Vec<NeutralUiTree> {
+    runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::PanelRendered { tree } => Some(tree),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn fixture_contributes_panel_command_and_neutral_tree() {
+    let (runtime, host) = start_fixture();
+    let contributions = runtime.contributions();
+    assert_eq!(contributions.workspace_panels.len(), 1);
+    assert_eq!(contributions.workspace_panels[0].id, "counter");
+    assert_eq!(
+        contributions.workspace_panels[0].locations,
+        vec!["workspace".to_owned(), "explorer".to_owned()]
+    );
+    assert!(matches!(
+        &contributions.workspace_panels[0].icon,
+        Some(PluginIcon::InlineSvg(_))
+    ));
+    assert_eq!(contributions.command_center_items.len(), 1);
+
+    let tree = subscribe_and_render(&runtime, &host);
+    assert_eq!(tree.revision, 1);
+    assert!(matches!(
+        tree.root,
+        NeutralNode::Element {
+            component: HostComponentKind::View,
+            ..
+        }
+    ));
+    let text = texts(&tree).join("\n");
+    assert!(text.contains("Workspace plugin panel"));
+    assert!(text.contains("Fixture workspace"));
+    assert!(text.contains("The RPC has not run yet."));
+    assert!(text.contains("RPC counter: 0"));
+    assert!(nodes(&tree).iter().any(|node| matches!(
+        node,
+        NeutralNode::Element {
+            component: HostComponentKind::ExternalLink,
+            props,
+            ..
+        } if props.get("href") == Some(&json!("https://paseo.sh/docs/plugins"))
+    )));
+    let NeutralNode::Element { style, .. } = &tree.root else {
+        panic!("root must be an element");
+    };
+    assert_eq!(style.get("backgroundColor"), Some(&json!("#101418")));
+    assert_eq!(style.get("padding"), Some(&json!(24)));
+
+    runtime.drain_events();
+    runtime
+        .select_command_center_item("open-counter")
+        .expect("command-center item selects");
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::OpenPanelRequested { panel_id, .. } if panel_id == "counter"
+    )));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn navigation_open_browser_is_neutral_event_without_external_side_effect() {
+    let (runtime, host) = start_fixture();
+    host.complete_agents();
+    let mut browser_input = input();
+    browser_input.browser_available = true;
+    let tree = runtime
+        .render_workspace_panel("counter", browser_input)
+        .expect("browser-capable panel renders");
+    let browser_button =
+        pressable_with_text(&tree, "Read in workspace browser").expect("browser button exists");
+    let NeutralNode::Element { events, .. } = browser_button else {
+        panic!("browser button must be an element");
+    };
+    let handler = *events.get("onPress").expect("browser press handler");
+    runtime.drain_events();
+    runtime
+        .dispatch_ui_event(tree.revision, handler)
+        .expect("browser handler dispatches");
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::OpenBrowserRequested { url, workspace_id }
+            if url == "https://paseo.sh/docs/plugins" && workspace_id.as_deref() == Some("workspace-1")
+    )));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn increment_pending_success_and_validation_error_are_rendered() {
+    let (runtime, host) = start_fixture();
+    let initial = subscribe_and_render(&runtime, &host);
+    let pending = runtime
+        .dispatch_ui_event(initial.revision, increment_handler(&initial))
+        .expect("press succeeds");
+    assert!(pending.revision > initial.revision);
+    assert!(texts(&pending).iter().any(|text| text == "Calling daemon…"));
+    assert_eq!(
+        host.rpc_inputs(),
+        vec![("increment".to_owned(), json!({"value": 0}))]
+    );
+
+    host.complete_rpc(Ok(json!({"value": 1, "handledBy": "fake-daemon"})));
+    let success = runtime
+        .render_workspace_panel("counter", input())
+        .expect("completion barrier");
+    let success_text = texts(&success).join("\n");
+    assert!(success_text.contains("fake-daemon"));
+    assert!(success_text.contains("RPC counter: 1"));
+    runtime.shutdown().expect("shutdown");
+
+    let (runtime, host) = start_fixture();
+    let initial = subscribe_and_render(&runtime, &host);
+    runtime
+        .dispatch_ui_event(initial.revision, increment_handler(&initial))
+        .expect("press succeeds");
+    host.complete_rpc(Ok(json!({"value": "bad"})));
+    let failure = runtime
+        .render_workspace_panel("counter", input())
+        .expect("failure barrier");
+    assert!(
+        texts(&failure)
+            .join("\n")
+            .contains("output validation failed")
+    );
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn agent_subscription_drives_pills_open_panel_and_cleanup_abort() {
+    let (runtime, host) = start_fixture();
+    subscribe_and_render(&runtime, &host);
+    host.sink().snapshot(vec![
+        PluginAgent {
+            id: "agent-1".to_owned(),
+            workspace_id: Some("workspace-1".to_owned()),
+        },
+        PluginAgent {
+            id: "detached".to_owned(),
+            workspace_id: None,
+        },
+    ]);
+    runtime.render_workspace_panel("counter", input()).unwrap();
+    assert_eq!(runtime.contributions().composer_pills.len(), 1);
+
+    host.sink().update(PluginAgentUpdate::Upsert {
+        agent: PluginAgent {
+            id: "agent-2".to_owned(),
+            workspace_id: Some("workspace-1".to_owned()),
+        },
+    });
+    runtime.render_workspace_panel("counter", input()).unwrap();
+    assert_eq!(runtime.contributions().composer_pills.len(), 2);
+
+    host.sink().update(PluginAgentUpdate::Remove {
+        agent_id: "agent-1".to_owned(),
+    });
+    runtime.render_workspace_panel("counter", input()).unwrap();
+    let contributions = runtime.contributions();
+    assert_eq!(contributions.composer_pills.len(), 1);
+    assert_eq!(contributions.composer_pills[0].agent_id, "agent-2");
+
+    runtime.drain_events();
+    runtime
+        .press_composer_pill(&contributions.composer_pills[0].key)
+        .expect("pill press");
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::OpenPanelRequested { panel_id, workspace_id }
+            if panel_id == "counter" && workspace_id.as_deref() == Some("workspace-1")
+    )));
+
+    let report = runtime.shutdown().expect("shutdown");
+    assert!(report.cleanup_invoked);
+    assert!(report.cleanup_error.is_none());
+    assert!(runtime.contributions().composer_pills.is_empty());
+    assert_eq!(host.agent_cancellations(), 1);
+    host.sink().update(PluginAgentUpdate::Upsert {
+        agent: PluginAgent {
+            id: "late".to_owned(),
+            workspace_id: Some("workspace-1".to_owned()),
+        },
+    });
+    assert!(runtime.contributions().composer_pills.is_empty());
+}
+
+#[test]
+fn stale_revisions_are_rejected_and_shutdown_is_idempotent() {
+    let (runtime, host) = start_fixture();
+    let initial = subscribe_and_render(&runtime, &host);
+    let handler = increment_handler(&initial);
+    let pending = runtime
+        .dispatch_ui_event(initial.revision, handler)
+        .expect("first press");
+    assert!(
+        runtime
+            .dispatch_ui_event(initial.revision, handler)
+            .is_err()
+    );
+    let current_handler = increment_handler(&pending);
+    assert!(
+        runtime
+            .dispatch_ui_event(initial.revision, current_handler)
+            .is_err()
+    );
+    host.complete_rpc(Ok(json!({"value": 1, "handledBy": "fake"})));
+    runtime.render_workspace_panel("counter", input()).unwrap();
+    let first = runtime.shutdown().expect("shutdown");
+    let second = runtime.shutdown().expect("repeat shutdown");
+    assert_eq!(first, second);
+    assert!(first.cleanup_invoked);
+    assert!(runtime.contributions().workspace_panels.is_empty());
+    assert!(runtime.contributions().command_center_items.is_empty());
+}
+
+fn synthetic_bundle(source: &str) -> ClientPluginBundle {
+    ClientPluginBundle {
+        plugin_id: "synthetic".to_owned(),
+        client: RuntimeModuleGraph {
+            entry: "index.client.tsx".to_owned(),
+            modules: BTreeMap::from([(
+                "index.client.tsx".to_owned(),
+                RuntimeCompiledModule {
+                    source: source.to_owned(),
+                    resolved_imports: BTreeMap::new(),
+                    hash: "synthetic".to_owned(),
+                },
+            )]),
+        },
+    }
+}
+
+fn start_synthetic(source: &str) -> Result<PluginUiRuntime, PluginError> {
+    start_synthetic_with_host(source, Arc::new(FakeHost::default()))
+}
+
+fn start_synthetic_with_host(
+    source: &str,
+    host: Arc<FakeHost>,
+) -> Result<PluginUiRuntime, PluginError> {
+    PluginUiRuntime::start_bundle_with_host(synthetic_bundle(source), host)
+}
+
+#[test]
+fn render_throw_preserves_last_tree_and_event_handler() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { useMutation } from "@tanstack/react-query";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let fail = false;
+            function Panel() {
+                const mutation = useMutation({
+                    mutationFn() { return client.paseo.agents.list({}); },
+                });
+                if (fail) {
+                    throw new Error("intentional render failure");
+                }
+                return createElement("Pressable", {
+                    accessibilityLabel: "Toggle render failure",
+                    onPress() {
+                        fail = !fail;
+                        mutation.mutate();
+                    },
+                }, "stable");
+            }
+            client.addWorkspacePanel({
+                id: "render-throw-recovery", title: "Render throw recovery", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+        host.clone(),
+    )
+    .expect("runtime starts");
+    let initial = runtime
+        .render_workspace_panel("render-throw-recovery", input())
+        .expect("initial render");
+    let handler = labeled_press_handler(&initial, "Toggle render failure");
+    runtime.drain_events();
+
+    let error = runtime
+        .dispatch_ui_event(initial.revision, handler)
+        .expect_err("failed reactive render must not resolve to the previous tree");
+    assert!(error.to_string().contains("intentional render failure"));
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.phase == "reactive workspace panel render"
+            && diagnostic.message.contains("intentional render failure")
+    }));
+    assert!(drain_rendered_trees(&runtime).is_empty());
+
+    let recovered = runtime
+        .dispatch_ui_event(initial.revision, handler)
+        .expect("last published handler remains dispatchable after render failure");
+    assert_eq!(recovered.revision, initial.revision + 1);
+    assert!(texts(&recovered).iter().any(|text| text == "stable"));
+    assert_eq!(host.agents_list_calls(), 2);
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn conversion_failure_preserves_last_tree_and_event_handler() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { useMutation } from "@tanstack/react-query";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let fail = false;
+            function Panel() {
+                const mutation = useMutation({
+                    mutationFn() { return client.paseo.agents.list({}); },
+                });
+                if (fail) {
+                    return [
+                        createElement("Pressable", {
+                            accessibilityLabel: "Uncommitted partial handler",
+                            onPress() {},
+                        }, "partial"),
+                        createElement("Unsupported", null, "invalid"),
+                    ];
+                }
+                return createElement("Pressable", {
+                    accessibilityLabel: "Toggle conversion failure",
+                    onPress() {
+                        fail = !fail;
+                        mutation.mutate();
+                    },
+                }, "stable");
+            }
+            client.addWorkspacePanel({
+                id: "conversion-failure-recovery", title: "Conversion failure recovery", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+        host.clone(),
+    )
+    .expect("runtime starts");
+    let initial = runtime
+        .render_workspace_panel("conversion-failure-recovery", input())
+        .expect("initial render");
+    let handler = labeled_press_handler(&initial, "Toggle conversion failure");
+    runtime.drain_events();
+
+    let error = runtime
+        .dispatch_ui_event(initial.revision, handler)
+        .expect_err("failed neutral conversion must not resolve to the previous tree");
+    assert!(error.to_string().contains("unsupported host component"));
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.phase == "reactive workspace panel render"
+            && diagnostic.message.contains("unsupported host component")
+    }));
+    assert!(drain_rendered_trees(&runtime).is_empty());
+
+    let recovered = runtime
+        .dispatch_ui_event(initial.revision, handler)
+        .expect("last published handler remains dispatchable after conversion failure");
+    assert_eq!(recovered.revision, initial.revision + 1);
+    assert!(texts(&recovered).iter().any(|text| text == "stable"));
+    assert_eq!(host.agents_list_calls(), 2);
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn missing_default_cleanup_setup_failure_icon_and_module_errors_are_contained() {
+    assert!(matches!(
+        start_synthetic("export const value = 1;"),
+        Err(PluginError::MissingDefaultExport { .. })
+    ));
+    assert!(matches!(
+        start_synthetic("export default function contribute() { return undefined; }"),
+        Err(PluginError::MissingCleanup)
+    ));
+
+    let invalid_icon = start_synthetic(
+        r#"export default function contribute(client) {
+            client.addWorkspacePanel({ id: "bad-icon", title: "Bad", icon: { svg: "bad" },
+                locations: ["workspace"], Component() { return null; } });
+            return function cleanup() {};
+        }"#,
+    );
+    let Err(error) = invalid_icon else {
+        panic!("invalid inline icon started");
+    };
+    assert!(error.to_string().contains("invalid inline icon"));
+
+    let setup_throw = start_synthetic(
+        r#"export default function contribute(client) {
+            client.addWorkspacePanel({ id: "rolled-back", title: "Bad",
+                locations: ["workspace"], Component() { return null; } });
+            throw new Error("setup failed");
+        }"#,
+    );
+    assert!(matches!(
+        setup_throw,
+        Err(PluginError::ContributionValidation { .. })
+    ));
+
+    let unsupported = start_synthetic(
+        r#"import fs from "node:fs";
+        export default function contribute() { return function cleanup() {}; }"#,
+    );
+    assert!(matches!(
+        unsupported,
+        Err(PluginError::UnsupportedModule { .. } | PluginError::ModuleLoad { .. })
+    ));
+}
+
+#[test]
+fn restarted_runtime_rejects_pre_reload_handler() {
+    let (old_runtime, old_host) = start_fixture();
+    let old_tree = subscribe_and_render(&old_runtime, &old_host);
+    let old_handler = increment_handler(&old_tree);
+    old_runtime.shutdown().expect("old runtime shutdown");
+
+    let (runtime, host) = start_fixture();
+    let tree = subscribe_and_render(&runtime, &host);
+    assert_ne!(old_handler, increment_handler(&tree));
+    assert!(
+        runtime
+            .dispatch_ui_event(old_tree.revision, old_handler)
+            .is_err()
+    );
+    assert!(host.rpc_inputs().is_empty());
+    runtime.shutdown().expect("replacement runtime shutdown");
+}
+
+#[test]
+fn initialization_failure_cancels_outstanding_agents_list() {
+    for source in [
+        r#"export default function contribute(client) {
+            void client.paseo.agents.list({});
+            throw new Error("setup failed");
+        }"#,
+        r#"export default function contribute(client) {
+            void client.paseo.agents.list({});
+            return 1;
+        }"#,
+    ] {
+        let host = Arc::new(FakeHost::default());
+        assert!(start_synthetic_with_host(source, host.clone()).is_err());
+        assert_eq!(host.agent_cancellations(), 1);
+    }
+}
+
+#[test]
+fn close_before_agents_completion_rejects_promise_with_close_reason() {
+    let (runtime, host) = start_fixture();
+    host.sink()
+        .closed(Some("agent directory disconnected".to_owned()));
+    runtime
+        .render_workspace_panel("counter", input())
+        .expect("closed event barrier");
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::Console { message, .. }
+            if message.contains("agent directory disconnected")
+    )));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn failed_agents_list_rejects_and_late_events_are_not_buffered() {
+    let (runtime, host) = start_fixture();
+    host.complete_agents_error("agent directory unavailable");
+    runtime
+        .render_workspace_panel("counter", input())
+        .expect("failure barrier");
+    host.sink().snapshot(vec![PluginAgent {
+        id: "late-agent".to_owned(),
+        workspace_id: Some("workspace-1".to_owned()),
+    }]);
+    runtime
+        .render_workspace_panel("counter", input())
+        .expect("late event barrier");
+
+    assert!(runtime.contributions().composer_pills.is_empty());
+    let console_messages = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        console_messages
+            .iter()
+            .any(|message| message.contains("agent directory unavailable"))
+    );
+    runtime.shutdown().expect("shutdown");
+}
+
+fn agents_mutation_panel_source() -> &'static str {
+    r#"import { useMutation } from "@tanstack/react-query";
+    import { createElement } from "react";
+    export default function contribute(client) {
+        function Panel() {
+            const mutation = useMutation({
+                mutationFn() { return client.paseo.agents.list({}); },
+            });
+            const status = mutation.isPending
+                ? "pending"
+                : mutation.error
+                  ? "failure"
+                  : mutation.data
+                    ? "success"
+                    : "idle";
+            return createElement("Pressable", {
+                accessibilityLabel: "Load agents",
+                onPress() { mutation.mutate(); },
+            }, status);
+        }
+        client.addWorkspacePanel({
+            id: "agents-mutation", title: "Agents mutation", locations: ["workspace"], Component: Panel,
+        });
+        return function cleanup() {};
+    }"#
+}
+
+fn assert_agents_mutation_completion_flushes(
+    expected_status: &str,
+    complete: impl FnOnce(&FakeHost),
+) {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(agents_mutation_panel_source(), host.clone())
+        .expect("runtime starts");
+    let initial = runtime
+        .render_workspace_panel("agents-mutation", input())
+        .expect("initial render");
+    assert!(texts(&initial).iter().any(|text| text == "idle"));
+    runtime.drain_events();
+
+    let pending = runtime
+        .dispatch_ui_event(
+            initial.revision,
+            labeled_press_handler(&initial, "Load agents"),
+        )
+        .expect("mutation starts");
+    assert!(texts(&pending).iter().any(|text| text == "pending"));
+    assert_eq!(host.agents_list_calls(), 1);
+    runtime.drain_events();
+
+    complete(&host);
+    assert!(
+        runtime
+            .render_workspace_panel("missing-panel", input())
+            .is_err()
+    );
+    let flushed = drain_rendered_trees(&runtime);
+    assert_eq!(
+        flushed.len(),
+        1,
+        "agents completion must flush the dirty panel"
+    );
+    assert!(
+        texts(&flushed[0])
+            .iter()
+            .any(|text| text == expected_status)
+    );
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn successful_agents_list_completion_flushes_mutation_result() {
+    assert_agents_mutation_completion_flushes("success", |host| host.complete_agents());
+}
+
+#[test]
+fn failed_agents_list_completion_flushes_mutation_error() {
+    assert_agents_mutation_completion_flushes("failure", |host| {
+        host.complete_agents_error("agent directory unavailable")
+    });
+}
+
+#[test]
+fn one_shot_agents_list_operations_are_removed_after_successful_completion() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"export default function contribute(client) {
+            void client.paseo.agents.list({});
+            client.addCommandCenterItem({
+                id: "reload-agents",
+                title: "Reload agents",
+                onSelect() { void client.paseo.agents.list({}); },
+            });
+            return function cleanup() {};
+        }"#,
+        host.clone(),
+    )
+    .expect("runtime starts");
+
+    assert_eq!(host.agents_list_calls(), 1);
+    host.complete_agents();
+    runtime
+        .select_command_center_item("reload-agents")
+        .expect("second one-shot agents list starts");
+    assert_eq!(host.agents_list_calls(), 2);
+    host.complete_agents();
+    runtime.shutdown().expect("shutdown");
+    assert!(host.agent_cancellation_ids().is_empty());
+}
+
+#[test]
+fn callable_removers_dispose_panel_instances_and_are_cleanup_safe() {
+    let runtime = start_synthetic(
+        r#"export default function contribute(client) {
+            function Panel() { return null; }
+            let removePanel = client.addWorkspacePanel({
+                id: "disposable", title: "Disposable", locations: ["workspace"], Component: Panel,
+            });
+            const removeCommand = client.addCommandCenterItem({
+                id: "recreate-panel", title: "Recreate",
+                onSelect() {
+                    removePanel();
+                    removePanel();
+                    removePanel = client.addWorkspacePanel({
+                        id: "disposable", title: "Disposable", locations: ["workspace"], Component: Panel,
+                    });
+                },
+            });
+            return function cleanup() {
+                removePanel();
+                removePanel();
+                removeCommand();
+                removeCommand();
+            };
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("disposable", input())
+        .expect("first panel render");
+    runtime
+        .select_command_center_item("recreate-panel")
+        .expect("panel registration is recreated");
+    let second = runtime
+        .render_workspace_panel("disposable", input())
+        .expect("recreated panel render");
+    assert_ne!(first.instance_id, second.instance_id);
+    let report = runtime.shutdown().expect("shutdown");
+    assert!(report.cleanup_invoked);
+    assert!(report.cleanup_error.is_none());
+}
+
+#[test]
+fn recreated_pill_uses_new_object_and_repeated_remove_is_noop() {
+    let runtime = start_synthetic(
+        r#"export default function contribute(client) {
+            function add(label, message) {
+                return client.addComposerPill({
+                    id: "shared-pill", workspaceId: "workspace-1", agentId: "agent-1",
+                    button: {
+                        title: "Shared", label,
+                        behavior: { kind: "action", onPress() { console.log(message); } },
+                    },
+                });
+            }
+            const first = add("First", "first press");
+            first.remove();
+            first.remove();
+            const second = add("Second", "second press");
+            return function cleanup() {
+                second.remove();
+                second.remove();
+            };
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let contributions = runtime.contributions();
+    assert_eq!(contributions.composer_pills.len(), 1);
+    assert_eq!(
+        contributions.composer_pills[0].label.as_deref(),
+        Some("Second")
+    );
+    runtime
+        .press_composer_pill(&contributions.composer_pills[0].key)
+        .expect("recreated pill press");
+    let console_messages = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        console_messages
+            .iter()
+            .any(|message| message.as_str() == "second press")
+    );
+    assert!(
+        !console_messages
+            .iter()
+            .any(|message| message.as_str() == "first press")
+    );
+    let report = runtime.shutdown().expect("shutdown");
+    assert!(report.cleanup_error.is_none());
+}
+
+#[test]
+fn composer_pill_partial_button_update_merges_and_publishes_label() {
+    let runtime = start_synthetic(
+        r#"export default function contribute(client) {
+            const registration = client.addComposerPill({
+                id: "updatable-pill", workspaceId: "workspace-1", agentId: "agent-1",
+                button: {
+                    title: "Original title", icon: "Blocks", label: "Old label",
+                    behavior: { kind: "action", onPress() { console.log("update behavior retained"); } },
+                },
+            });
+            registration.update({ button: { label: "Updated label" } });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("partial pill update validates");
+
+    let contributions = runtime.contributions();
+    assert_eq!(contributions.composer_pills.len(), 1);
+    let pill = &contributions.composer_pills[0];
+    assert_eq!(pill.title, "Original title");
+    assert_eq!(pill.label.as_deref(), Some("Updated label"));
+    assert!(matches!(&pill.icon, Some(PluginIcon::Named(name)) if name == "Blocks"));
+    runtime.press_composer_pill(&pill.key).expect("pill press");
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::Console { message, .. } if message.as_str() == "update behavior retained"
+    )));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn async_command_and_pill_rejections_are_diagnosed() {
+    let runtime = start_synthetic(
+        r#"export default function contribute(client) {
+            client.addCommandCenterItem({
+                id: "async-command", title: "Async",
+                onSelect() { return Promise.reject(new Error("command async failure")); },
+            });
+            client.addComposerPill({
+                id: "async-pill", workspaceId: "workspace-1", agentId: "agent-1",
+                button: {
+                    title: "Async pill",
+                    behavior: {
+                        kind: "action",
+                        onPress() { return Promise.reject(new Error("pill async failure")); },
+                    },
+                },
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    runtime
+        .select_command_center_item("async-command")
+        .expect("command returns synchronously");
+    let pill_key = runtime.contributions().composer_pills[0].key.clone();
+    runtime
+        .press_composer_pill(&pill_key)
+        .expect("pill returns synchronously");
+    let diagnostics = runtime.diagnostics();
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Job
+            && diagnostic.phase == "command-center selection"
+            && diagnostic.message.contains("command async failure")
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Job
+            && diagnostic.phase == "composer pill press"
+            && diagnostic.message.contains("pill async failure")
+    }));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn async_command_rejection_after_host_completion_is_diagnosed() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"export default function contribute(client) {
+            client.addWorkspacePanel({
+                id: "barrier", title: "Barrier", locations: ["workspace"],
+                Component() { return null; },
+            });
+            client.addCommandCenterItem({
+                id: "deferred-command", title: "Deferred",
+                onSelect() {
+                    return client.paseo.agents.list({}).then(() => {
+                        throw new Error("deferred command failure");
+                    });
+                },
+            });
+            return function cleanup() {};
+        }"#,
+        host.clone(),
+    )
+    .expect("runtime starts with observable host");
+
+    runtime
+        .select_command_center_item("deferred-command")
+        .expect("command starts asynchronously");
+    host.complete_agents();
+    runtime
+        .render_workspace_panel("barrier", input())
+        .expect("host completion barrier");
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Job
+            && diagnostic.phase == "command-center selection"
+            && diagnostic.message.contains("deferred command failure")
+    }));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn inline_svg_validation_table() {
+    for svg in [
+        r#"<svg viewBox="0 0 24 24"><path d="M0 0"/></svg>"#,
+        r#"<?xml version="1.0"?><svg viewBox="0 0 24 24"><path d="M0 0"/></svg>"#,
+        r##"<svg><defs><linearGradient id="g"/></defs><rect fill="url(#g)"/><use href="#shape"/></svg>"##,
+        r#"<svg/>"#,
+    ] {
+        assert!(
+            crate::host::validate_inline_svg(svg).is_ok(),
+            "expected valid SVG: {svg}"
+        );
+    }
+
+    let oversized = format!("<svg>{}</svg>", "x".repeat(64 * 1024));
+    for (name, svg) in [
+        ("non-svg root", r#"<html></html>"#.to_owned()),
+        ("svg lookalike root", r#"<svgx></svgx>"#.to_owned()),
+        ("trailing root", r#"<svg></svg><svg></svg>"#.to_owned()),
+        ("oversize", oversized),
+        (
+            "script",
+            r#"<svg><script>alert(1)</script></svg>"#.to_owned(),
+        ),
+        (
+            "style",
+            r#"<svg><style>rect{fill:red}</style></svg>"#.to_owned(),
+        ),
+        (
+            "foreignObject",
+            r#"<svg><foreignObject><div>html</div></foreignObject></svg>"#.to_owned(),
+        ),
+        (
+            "event attribute",
+            r#"<svg onload="alert(1)"><rect/></svg>"#.to_owned(),
+        ),
+        (
+            "javascript href",
+            r#"<svg><a href="javascript:alert(1)">x</a></svg>"#.to_owned(),
+        ),
+        (
+            "entity-encoded javascript href",
+            r#"<svg><a href="java&#x73;cript:alert(1)">x</a></svg>"#.to_owned(),
+        ),
+        (
+            "uppercase event attribute",
+            r#"<svg ONCLICK="alert(1)"><rect/></svg>"#.to_owned(),
+        ),
+        (
+            "external xlink href",
+            r#"<svg><image xlink:href="https://example.com/icon.png"/></svg>"#.to_owned(),
+        ),
+        (
+            "external href",
+            r#"<svg><image href="https://example.com/icon.png"/></svg>"#.to_owned(),
+        ),
+        ("empty href", r#"<svg><image href=""/></svg>"#.to_owned()),
+        (
+            "empty xlink href",
+            r#"<svg><image xlink:href=""/></svg>"#.to_owned(),
+        ),
+        (
+            "data href",
+            r#"<svg><image href="data:image/png;base64,iVBORw0KGgo="/></svg>"#.to_owned(),
+        ),
+        (
+            "data xlink href",
+            r#"<svg><image xlink:href="data:image/png;base64,iVBORw0KGgo="/></svg>"#.to_owned(),
+        ),
+        (
+            "protocol-relative href",
+            r#"<svg><image href="//example.com/icon.png"/></svg>"#.to_owned(),
+        ),
+        (
+            "relative external href",
+            r#"<svg><image href="icons/logo.png"/></svg>"#.to_owned(),
+        ),
+        (
+            "external url reference",
+            r#"<svg><rect fill="url(https://example.com/pattern.svg#x)"/></svg>"#.to_owned(),
+        ),
+    ] {
+        assert!(
+            crate::host::validate_inline_svg(&svg).is_err(),
+            "expected invalid SVG case {name}: {svg}"
+        );
+    }
+}
+
+#[test]
+fn use_workspace_unknown_id_is_null_and_does_not_run_selector() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            function Panel() {
+                const missing = useWorkspace("missing-workspace", () => {
+                    throw new Error("unknown workspace selector ran");
+                });
+                const current = useWorkspace("workspace-1", (workspace) => ({ name: workspace.name }));
+                return createElement(
+                    "View",
+                    null,
+                    missing === null ? "missing:null" : "missing:unexpected",
+                    current && current.name ? current.name : "current:null",
+                );
+            }
+            client.addWorkspacePanel({
+                id: "workspace-hook", title: "Workspace hook", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+    let tree = runtime
+        .render_workspace_panel("workspace-hook", input())
+        .expect("panel renders");
+    let text = texts(&tree).join("\n");
+    assert!(text.contains("missing:null"));
+    assert!(text.contains("Fixture workspace"));
+    assert!(!text.contains("missing:unexpected"));
+    runtime.shutdown().expect("shutdown");
+}
+
+fn two_pill_source(second_agent: &str) -> String {
+    r#"export default function contribute(client) {
+        function add(agentId) {
+            client.addComposerPill({
+                id: "shared-id", workspaceId: "workspace-1", agentId,
+                button: {
+                    title: "Shared",
+                    behavior: { kind: "action", onPress() {} },
+                },
+            });
+        }
+        add("agent-1");
+        add("AGENT2");
+        return function cleanup() {};
+    }"#
+    .replace("AGENT2", second_agent)
+}
+
+#[test]
+fn duplicate_composer_pill_tuple_is_rejected_but_agent_scoping_is_allowed() {
+    let duplicate = start_synthetic(&two_pill_source("agent-1"));
+    let Err(error) = duplicate else {
+        panic!("duplicate pill tuple started");
+    };
+    assert!(error.to_string().contains("Duplicate composer pill"));
+
+    let runtime = start_synthetic(&two_pill_source("agent-2")).expect("agent-scoped pills start");
+    assert_eq!(runtime.contributions().composer_pills.len(), 2);
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn overlapping_runtimes_allocate_process_unique_operation_ids() {
+    let (first_runtime, first_host) = start_fixture();
+    let (second_runtime, second_host) = start_fixture();
+
+    let first_agent_ids = first_host.agent_operation_ids();
+    let second_agent_ids = second_host.agent_operation_ids();
+    let first_agents_id = first_agent_ids[0];
+    let second_agents_id = second_agent_ids[0];
+    assert_ne!(first_agents_id, second_agents_id);
+
+    let first_tree = subscribe_and_render(&first_runtime, &first_host);
+    let second_tree = subscribe_and_render(&second_runtime, &second_host);
+    first_runtime
+        .dispatch_ui_event(first_tree.revision, increment_handler(&first_tree))
+        .expect("first runtime RPC starts");
+    second_runtime
+        .dispatch_ui_event(second_tree.revision, increment_handler(&second_tree))
+        .expect("second runtime RPC starts");
+    let mut first_ids = first_host.agent_operation_ids();
+    first_ids.extend(first_host.rpc_operation_ids());
+    let mut second_ids = second_host.agent_operation_ids();
+    second_ids.extend(second_host.rpc_operation_ids());
+    assert!(!first_ids.is_empty());
+    assert!(!second_ids.is_empty());
+    for operation_id in &first_ids {
+        assert!(!second_ids.contains(operation_id));
+    }
+
+    first_runtime.shutdown().expect("first shutdown");
+    assert_eq!(first_host.agent_cancellation_ids(), vec![first_agents_id]);
+    assert!(second_host.agent_cancellation_ids().is_empty());
+
+    second_host.complete_rpc(Ok(json!({"value": 1, "handledBy": "second"})));
+    second_runtime
+        .render_workspace_panel("counter", input())
+        .expect("replacement runtime remains active");
+    second_runtime.shutdown().expect("second shutdown");
+}
+
+#[test]
+fn reloaded_runtime_rejects_pre_reload_composer_pill_key() {
+    let source = r#"export default function contribute(client) {
+        client.addComposerPill({
+            id: "reloadable-pill", workspaceId: "workspace-1", agentId: "agent-1",
+            button: {
+                title: "Reloadable",
+                behavior: { kind: "action", onPress() { console.log("replacement pill pressed"); } },
+            },
+        });
+        return function cleanup() {};
+    }"#;
+
+    let old_runtime = start_synthetic(source).expect("old runtime starts");
+    let old_pill = old_runtime.contributions().composer_pills[0].clone();
+    old_runtime.shutdown().expect("old shutdown");
+
+    let runtime = start_synthetic(source).expect("replacement runtime starts");
+    let pill = runtime.contributions().composer_pills[0].clone();
+    assert_eq!(pill.id, "reloadable-pill");
+    assert_eq!(old_pill.id, pill.id);
+    assert_ne!(old_pill.key, pill.key);
+    assert!(runtime.press_composer_pill(&old_pill.key).is_err());
+    runtime
+        .press_composer_pill(&pill.key)
+        .expect("replacement pill key presses");
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::Console { message, .. } if message.as_str() == "replacement pill pressed"
+    )));
+    runtime.shutdown().expect("replacement shutdown");
+}
+
+#[test]
+fn shutdown_rejects_pending_agents_list_and_cleanup_await_settles() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"export default function contribute(client) {
+            const pending = client.paseo.agents.list({});
+            pending.catch((error) => console.log("reaction " + error.message));
+            return async function cleanup() {
+                try {
+                    await pending;
+                    console.log("cleanup resolved unexpectedly");
+                } catch (error) {
+                    console.log("cleanup caught " + error.message);
+                }
+            };
+        }"#,
+        host.clone(),
+    )
+    .expect("runtime starts");
+
+    let report = runtime.shutdown().expect("shutdown");
+    assert!(report.cleanup_invoked);
+    assert!(report.cleanup_error.is_none());
+    assert_eq!(host.agent_cancellation_ids().len(), 1);
+    let messages = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.starts_with("cleanup caught ") && message.contains("cancelled"))
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message.as_str() == "cleanup resolved unexpectedly")
+    );
+}
+
+#[test]
+fn async_panel_event_rejection_after_rpc_is_diagnosed() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { useRpc } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const panelRpc = defineRpc({
+            name: "panel.async",
+            input: z.object({}),
+            output: z.object({}),
+        });
+        export default function contribute(client) {
+            function Panel() {
+                const callRpc = useRpc(panelRpc);
+                return createElement("Pressable", {
+                    accessibilityLabel: "Run panel RPC",
+                    onPress() {
+                        return callRpc({}).then(() => {
+                            throw new Error("panel RPC failure");
+                        });
+                    },
+                }, "Run");
+            }
+            client.addWorkspacePanel({
+                id: "panel-events", title: "Panel events", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+        host.clone(),
+    )
+    .expect("runtime starts");
+
+    let tree = runtime
+        .render_workspace_panel("panel-events", input())
+        .expect("panel renders");
+    runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Run panel RPC"))
+        .expect("panel event starts asynchronously");
+    assert_eq!(host.rpc_operation_ids().len(), 1);
+    host.complete_rpc(Ok(json!({})));
+    runtime
+        .render_workspace_panel("panel-events", input())
+        .expect("RPC completion barrier");
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Job
+            && diagnostic.phase == "UI event dispatch"
+            && diagnostic.message.contains("panel RPC failure")
+    }));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_selector_getter_reentrancy_returns_diagnostic_without_worker_panic() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let pill;
+            function Panel() {
+                const selected = useWorkspace("workspace-1", () => {
+                    const selection = {};
+                    Object.defineProperty(selection, "name", {
+                        enumerable: true,
+                        get() {
+                            pill.update({ button: { label: "reentrant" } });
+                            throw new Error("selector getter failed");
+                        },
+                    });
+                    return selection;
+                });
+                return createElement("Text", null, selected ? "selected" : "missing");
+            }
+            pill = client.addComposerPill({
+                id: "reentrant-pill", workspaceId: "workspace-1", agentId: "agent-1",
+                button: {
+                    title: "Reentrant",
+                    behavior: { kind: "action", onPress() {} },
+                },
+            });
+            client.addWorkspacePanel({
+                id: "reentrant-selector", title: "Reentrant", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    runtime
+        .render_workspace_panel("reentrant-selector", input())
+        .expect("first render stores the selection");
+    assert!(
+        runtime
+            .render_workspace_panel("reentrant-selector", input())
+            .is_err()
+    );
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.phase == "workspace panel render"
+            && diagnostic.message.contains("selector getter failed")
+    }));
+    runtime
+        .shutdown()
+        .expect("worker remains able to shut down");
+}
+
+#[test]
+fn cleanup_cannot_start_agents_list_after_runtime_deactivation() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"export default function contribute(client) {
+            return function cleanup() {
+                try {
+                    void client.paseo.agents.list({});
+                    console.log("cleanup agents started");
+                } catch (error) {
+                    console.log("cleanup agents rejected");
+                }
+            };
+        }"#,
+        host.clone(),
+    )
+    .expect("runtime starts");
+
+    let report = runtime.shutdown().expect("shutdown");
+    assert!(report.cleanup_error.is_none());
+    assert_eq!(host.agents_list_calls(), 0);
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::Console { message, .. } if message.as_str() == "cleanup agents rejected"
+    )));
+}
+
+#[test]
+fn workspace_shallow_equality_tracks_map_and_set_contents() {
+    let runtime = start_synthetic(
+        r##"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            let computations = 0;
+            function Panel() {
+                const mapSelection = useWorkspace("workspace-1", (workspace) =>
+                    new Map([["name", workspace.name]])
+                );
+                const setSelection = useWorkspace("workspace-1", (workspace) =>
+                    new Set([workspace.name])
+                );
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [mapSelection, setSelection]);
+                return createElement(
+                    "Text",
+                    null,
+                    mapSelection.get("name") + "|" + setSelection.values().next().value + "#" + identity,
+                );
+            }
+            client.addWorkspacePanel({
+                id: "collection-selection", title: "Collection selection", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"##,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("collection-selection", input())
+        .expect("first render");
+    assert!(
+        texts(&first)
+            .iter()
+            .any(|text| text == "Fixture workspace|Fixture workspace#1")
+    );
+    let second = runtime
+        .render_workspace_panel("collection-selection", input())
+        .expect("unchanged collection selections are reused");
+    assert!(
+        texts(&second)
+            .iter()
+            .any(|text| text == "Fixture workspace|Fixture workspace#1")
+    );
+    let mut renamed = input();
+    renamed.workspace_name = "Renamed workspace".to_owned();
+    let third = runtime
+        .render_workspace_panel("collection-selection", renamed)
+        .expect("changed collection contents select new objects");
+    assert!(
+        texts(&third)
+            .iter()
+            .any(|text| text == "Renamed workspace|Renamed workspace#2")
+    );
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_compares_object_prototypes() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            const firstPrototype = { kind: "first" };
+            const secondPrototype = { kind: "second" };
+            let computations = 0;
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => {
+                    const prototype = workspace.name === "Fixture workspace"
+                        ? firstPrototype
+                        : secondPrototype;
+                    const selection = Object.create(prototype);
+                    selection.label = "same";
+                    return selection;
+                });
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "prototype-selection", title: "Prototype selection", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("prototype-selection", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("prototype-selection", input())
+        .expect("unchanged selections are reused");
+    assert!(texts(&second).iter().any(|text| text == "computations:1"));
+    let mut renamed = input();
+    renamed.workspace_name = "Renamed workspace".to_owned();
+    let third = runtime
+        .render_workspace_panel("prototype-selection", renamed)
+        .expect("prototype change selects a new object");
+    assert!(texts(&third).iter().any(|text| text == "computations:2"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_requires_right_owned_key() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) =>
+                    workspace.name === "Fixture workspace" ? { a: undefined } : { b: undefined }
+                );
+                return createElement("Text", null, Object.keys(selected).join(","));
+            }
+            client.addWorkspacePanel({
+                id: "owned-keys", title: "Owned keys", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("owned-keys", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "a"));
+    let mut renamed = input();
+    renamed.workspace_name = "Renamed workspace".to_owned();
+    let second = runtime
+        .render_workspace_panel("owned-keys", renamed)
+        .expect("second render");
+    assert!(texts(&second).iter().any(|text| text == "b"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_uses_proxy_visible_prototypes() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            const fixturePrototype = { kind: "fixture" };
+            const renamedPrototype = { kind: "renamed" };
+            let pill;
+            let computations = 0;
+            function selectionFor(workspace) {
+                return new Proxy({ label: "same" }, {
+                    getPrototypeOf() {
+                        if (pill) {
+                            pill.update({ button: { label: "reentrant prototype" } });
+                        }
+                        return workspace.name === "Fixture workspace"
+                            ? fixturePrototype
+                            : renamedPrototype;
+                    },
+                });
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            pill = client.addComposerPill({
+                id: "proxy-prototype-pill", workspaceId: "workspace-1", agentId: "agent-1",
+                button: {
+                    title: "Proxy prototype",
+                    behavior: { kind: "action", onPress() {} },
+                },
+            });
+            client.addWorkspacePanel({
+                id: "proxy-prototype-selection", title: "Proxy prototype selection", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("proxy-prototype-selection", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("proxy-prototype-selection", input())
+        .expect("unchanged selections are reused");
+    assert!(texts(&second).iter().any(|text| text == "computations:1"));
+    let mut renamed = input();
+    renamed.workspace_name = "Renamed workspace".to_owned();
+    let third = runtime
+        .render_workspace_panel("proxy-prototype-selection", renamed)
+        .expect("proxy-visible prototype change selects a new object");
+    assert!(texts(&third).iter().any(|text| text == "computations:2"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_compares_custom_iterable_yields() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            const prototype = {};
+            const yields = new WeakMap();
+            prototype[Symbol.iterator] = function() {
+                const target = this;
+                let pending = true;
+                return {
+                    next() {
+                        if (pending) {
+                            pending = false;
+                            return { value: yields.get(target), done: false };
+                        }
+                        return { done: true };
+                    },
+                };
+            };
+            let computations = 0;
+            function selectionFor(workspace) {
+                const selection = Object.create(prototype);
+                selection.label = "same";
+                yields.set(selection, workspace.name);
+                return selection;
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "iterable-selection", title: "Iterable selection", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("iterable-selection", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("iterable-selection", input())
+        .expect("unchanged iterable selections are reused");
+    assert!(texts(&second).iter().any(|text| text == "computations:1"));
+    let mut renamed = input();
+    renamed.workspace_name = "Renamed workspace".to_owned();
+    let third = runtime
+        .render_workspace_panel("iterable-selection", renamed)
+        .expect("different iterable yields select a new object");
+    assert!(texts(&third).iter().any(|text| text == "computations:2"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_compares_large_maps_with_keyed_lookup() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            const size = 10000;
+            let computations = 0;
+            let selections = 0;
+            function selectionFor(workspace) {
+                selections += 1;
+                const entries = [];
+                for (let index = 0; index < size; index += 1) {
+                    entries.push([index, workspace.name]);
+                }
+                if (selections % 2 === 0) {
+                    entries.reverse();
+                }
+                return new Map(entries);
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "large-map-selection", title: "Large map selection", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("large-map-selection", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("large-map-selection", input())
+        .expect("equivalent large maps are reused without quadratic comparisons");
+    assert!(texts(&second).iter().any(|text| text == "computations:1"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_bounds_nonterminating_iterables() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            const prototype = {};
+            const iterator = { next: Object };
+            prototype[Symbol.iterator] = function() {
+                return iterator;
+            };
+            function Panel() {
+                const selected = useWorkspace("workspace-1", () => Object.create(prototype));
+                return createElement("Text", null, typeof selected);
+            }
+            client.addWorkspacePanel({
+                id: "nonterminating-iterable", title: "Nonterminating iterable", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    runtime
+        .render_workspace_panel("nonterminating-iterable", input())
+        .expect("first render stores the selection");
+    let error = runtime
+        .render_workspace_panel("nonterminating-iterable", input())
+        .expect_err("nonterminating iterator exhausts the iteration budget");
+    assert!(matches!(
+        error,
+        PluginError::ExecutionLimit { ref limit, .. } if limit.as_str() == "loopIteration"
+    ));
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.phase == "workspace panel render"
+            && diagnostic.message.contains("loop iteration budget")
+    }));
+    runtime
+        .shutdown()
+        .expect("worker remains able to shut down");
+}
+
+#[test]
+fn workspace_shallow_equality_bounds_nonterminating_entries_iterables() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            const pair = ["same", "same"];
+            const result = { value: pair, done: false };
+            const next = Object.bind(null, result);
+            const entries = {};
+            entries[Symbol.iterator] = function() {
+                return { next };
+            };
+            const prototype = {};
+            prototype[Symbol.iterator] = function() {
+                return { next };
+            };
+            prototype.entries = function() {
+                return entries;
+            };
+            function Panel() {
+                const selected = useWorkspace("workspace-1", () => Object.create(prototype));
+                return createElement("Text", null, typeof selected);
+            }
+            client.addWorkspacePanel({
+                id: "nonterminating-entries", title: "Nonterminating entries", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    runtime
+        .render_workspace_panel("nonterminating-entries", input())
+        .expect("first render stores the selection");
+    let error = runtime
+        .render_workspace_panel("nonterminating-entries", input())
+        .expect_err("nonterminating entries iterator exhausts the iteration budget");
+    assert!(matches!(
+        error,
+        PluginError::ExecutionLimit { ref limit, .. } if limit.as_str() == "loopIteration"
+    ));
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.phase == "workspace panel render"
+            && diagnostic.message.contains("loop iteration budget")
+    }));
+    runtime
+        .shutdown()
+        .expect("worker remains able to shut down");
+}
+
+#[test]
+fn workspace_shallow_equality_honors_set_entries_override() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            let computations = 0;
+            function selectionFor(workspace) {
+                const selection = new Set(["same"]);
+                if (workspace.name !== "Fixture workspace") {
+                    selection.entries = function() {
+                        return [["different", "different"]];
+                    };
+                }
+                return selection;
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "set-entries-override", title: "Set entries override", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("set-entries-override", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("set-entries-override", input())
+        .expect("unchanged sets are reused");
+    assert!(texts(&second).iter().any(|text| text == "computations:1"));
+    let mut renamed = input();
+    renamed.workspace_name = "Renamed workspace".to_owned();
+    let third = runtime
+        .render_workspace_panel("set-entries-override", renamed)
+        .expect("overridden entries select a new object");
+    assert!(texts(&third).iter().any(|text| text == "computations:2"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_honors_map_get_override() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            let computations = 0;
+            function selectionFor(workspace) {
+                const selection = new Map([["name", "same"]]);
+                if (workspace.name !== "Fixture workspace") {
+                    selection.get = function() {
+                        return "different";
+                    };
+                }
+                return selection;
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "map-get-override", title: "Map get override", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("map-get-override", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("map-get-override", input())
+        .expect("unchanged maps are reused");
+    assert!(texts(&second).iter().any(|text| text == "computations:1"));
+    let mut renamed = input();
+    renamed.workspace_name = "Renamed workspace".to_owned();
+    let third = runtime
+        .render_workspace_panel("map-get-override", renamed)
+        .expect("overridden get selects a new object");
+    assert!(texts(&third).iter().any(|text| text == "computations:2"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_honors_map_symbol_iterator_override() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            let selections = 0;
+            let computations = 0;
+            function selectionFor() {
+                const selection = new Map([["name", "same"]]);
+                selections += 1;
+                if (selections === 1) {
+                    selection[Symbol.iterator] = function() {
+                        let pending = true;
+                        return {
+                            next() {
+                                if (pending) {
+                                    pending = false;
+                                    return { value: ["missing", "same"], done: false };
+                                }
+                                return { done: true };
+                            },
+                        };
+                    };
+                }
+                return selection;
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "map-symbol-iterator-override", title: "Map Symbol.iterator override", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("map-symbol-iterator-override", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("map-symbol-iterator-override", input())
+        .expect("custom iterator output selects a new object");
+    assert!(texts(&second).iter().any(|text| text == "computations:2"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_rejects_shared_proxy_prototype_fast_path() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            const proxyTarget = Object.create(Map.prototype);
+            const sharedPrototype = new Proxy(proxyTarget, {
+                get(target, property, receiver) {
+                    if (property === "get") {
+                        return function() {
+                            return "different";
+                        };
+                    }
+                    return Reflect.get(target, property, receiver);
+                },
+            });
+            let computations = 0;
+            function selectionFor() {
+                const selection = new Map([["name", "same"]]);
+                Object.setPrototypeOf(selection, sharedPrototype);
+                return selection;
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "shared-proxy-prototype", title: "Shared proxy prototype", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("shared-proxy-prototype", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("shared-proxy-prototype", input())
+        .expect("proxy-observable get selects a new object");
+    assert!(texts(&second).iter().any(|text| text == "computations:2"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_uses_yielded_pair_key_when_array_iterator_overridden() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useMemo } from "react";
+        export default function contribute(client) {
+            let selections = 0;
+            let computations = 0;
+            function selectionFor() {
+                selections += 1;
+                const key = selections === 1 ? "name" : "lookup";
+                const selection = new Map([[key, "same"]]);
+                if (selections === 2) {
+                    Array.prototype[Symbol.iterator] = function() {
+                        const pair = this;
+                        let index = 0;
+                        return {
+                            next() {
+                                index += 1;
+                                if (index === 1) {
+                                    return { value: "lookup", done: false };
+                                }
+                                if (index === 2) {
+                                    return { value: pair[1], done: false };
+                                }
+                                return { done: true };
+                            },
+                        };
+                    };
+                }
+                return selection;
+            }
+            function Panel() {
+                const selected = useWorkspace("workspace-1", (workspace) => selectionFor(workspace));
+                const identity = useMemo(() => {
+                    computations += 1;
+                    return computations;
+                }, [selected]);
+                return createElement("Text", null, "computations:" + identity);
+            }
+            client.addWorkspacePanel({
+                id: "array-iterator-pair-key", title: "Array iterator pair key", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("array-iterator-pair-key", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "computations:1"));
+    let second = runtime
+        .render_workspace_panel("array-iterator-pair-key", input())
+        .expect("yielded pair key reuses the selection");
+    assert!(texts(&second).iter().any(|text| text == "computations:1"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_invokes_pair_return_hook_for_one_entry_map() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let pairReturns = 0;
+            const arrayIteratorPrototype = Object.getPrototypeOf([][Symbol.iterator]());
+            arrayIteratorPrototype.return = function() {
+                pairReturns += 1;
+                return {};
+            };
+            function Panel() {
+                const selected = useWorkspace("workspace-1", () =>
+                    new Map([["name", "same"]])
+                );
+                return createElement("Text", null, "returns:" + pairReturns + ":" + selected.get("name"));
+            }
+            client.addWorkspacePanel({
+                id: "one-entry-map-return-hook", title: "One entry Map return hook", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("one-entry-map-return-hook", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "returns:0:same"));
+    let second = runtime
+        .render_workspace_panel("one-entry-map-return-hook", input())
+        .expect("pair destructuring invokes the array iterator return hook");
+    assert!(texts(&second).iter().any(|text| text == "returns:1:same"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_does_not_close_pair_iterator_when_next_throws() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let pairReturns = 0;
+            const pair = {};
+            pair[Symbol.iterator] = function() {
+                return {
+                    next() {
+                        throw new Error("pair next failed");
+                    },
+                    return: function() {
+                        pairReturns += 1;
+                        return {};
+                    },
+                };
+            };
+            function selectionFor() {
+                const selection = new Map();
+                selection[Symbol.iterator] = function() {
+                    let pending = true;
+                    return {
+                        next() {
+                            if (pending) {
+                                pending = false;
+                                return { value: pair, done: false };
+                            }
+                            return { done: true };
+                        },
+                        return: function() {
+                            return {};
+                        },
+                    };
+                };
+                return selection;
+            }
+            function Panel() {
+                try {
+                    const selected = useWorkspace("workspace-1", () => selectionFor());
+                    return createElement("Text", null, typeof selected);
+                } finally {
+                    console.log("pair-next-returns:" + pairReturns);
+                }
+            }
+            client.addWorkspacePanel({
+                id: "pair-next-throw", title: "Pair next throw", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    runtime
+        .render_workspace_panel("pair-next-throw", input())
+        .expect("first render stores the selection");
+    runtime.drain_events();
+    runtime
+        .render_workspace_panel("pair-next-throw", input())
+        .expect_err("pair iterator next failure propagates");
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.message.contains("pair next failed")
+    }));
+    let messages = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "pair-next-returns:0")
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message == "pair-next-returns:1")
+    );
+    runtime
+        .shutdown()
+        .expect("worker remains able to shut down");
+}
+
+#[test]
+fn workspace_shallow_equality_does_not_close_outer_iterator_when_next_throws() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let outerReturns = 0;
+            function selectionFor() {
+                const selection = new Map();
+                selection[Symbol.iterator] = function() {
+                    return {
+                        next() {
+                            throw new Error("outer next failed");
+                        },
+                        return: function() {
+                            outerReturns += 1;
+                            return {};
+                        },
+                    };
+                };
+                return selection;
+            }
+            function Panel() {
+                try {
+                    const selected = useWorkspace("workspace-1", () => selectionFor());
+                    return createElement("Text", null, typeof selected);
+                } finally {
+                    console.log("outer-next-returns:" + outerReturns);
+                }
+            }
+            client.addWorkspacePanel({
+                id: "outer-next-throw", title: "Outer next throw", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    runtime
+        .render_workspace_panel("outer-next-throw", input())
+        .expect("first render stores the selection");
+    runtime.drain_events();
+    runtime
+        .render_workspace_panel("outer-next-throw", input())
+        .expect_err("outer iterator next failure propagates");
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.message.contains("outer next failed")
+    }));
+    let messages = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "outer-next-returns:0")
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message == "outer-next-returns:1")
+    );
+    runtime
+        .shutdown()
+        .expect("worker remains able to shut down");
+}
+
+#[test]
+fn workspace_shallow_equality_does_not_close_map_emulation_iterator_when_next_throws() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let emulationReturns = 0;
+            const prototype = {};
+            prototype[Symbol.iterator] = function() {
+                return {
+                    next() {
+                        return { done: true };
+                    },
+                };
+            };
+            prototype.entries = function() {
+                const iterator = {};
+                iterator[Symbol.iterator] = function() {
+                    return this;
+                };
+                iterator.next = function() {
+                    throw new Error("map emulation next failed");
+                };
+                iterator.return = function() {
+                    emulationReturns += 1;
+                    return {};
+                };
+                return iterator;
+            };
+            function Panel() {
+                try {
+                    const selected = useWorkspace("workspace-1", () => Object.create(prototype));
+                    return createElement("Text", null, typeof selected);
+                } finally {
+                    console.log("map-emulation-next-returns:" + emulationReturns);
+                }
+            }
+            client.addWorkspacePanel({
+                id: "map-emulation-next-throw", title: "Map emulation next throw", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    runtime
+        .render_workspace_panel("map-emulation-next-throw", input())
+        .expect("first render stores the selection");
+    runtime.drain_events();
+    runtime
+        .render_workspace_panel("map-emulation-next-throw", input())
+        .expect_err("Map emulation iterator next failure propagates");
+    assert!(runtime.diagnostics().iter().any(|diagnostic| {
+        diagnostic.kind == PluginUiDiagnosticKind::Render
+            && diagnostic.message.contains("map emulation next failed")
+    }));
+    let messages = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "map-emulation-next-returns:0")
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message == "map-emulation-next-returns:1")
+    );
+    runtime
+        .shutdown()
+        .expect("worker remains able to shut down");
+}
+
+#[test]
+fn workspace_shallow_equality_calls_map_has_instance_once_per_operand() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let calls = 0;
+            Object.defineProperty(Map, Symbol.hasInstance, {
+                configurable: true,
+                value(value) {
+                    calls += 1;
+                    return Object.getPrototypeOf(value) === Map.prototype;
+                },
+            });
+            function Panel() {
+                const selected = useWorkspace("workspace-1", () =>
+                    new Map([["name", "same"]])
+                );
+                return createElement("Text", null, "calls:" + calls + ":" + selected.get("name"));
+            }
+            client.addWorkspacePanel({
+                id: "map-has-instance-count", title: "Map hasInstance count", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("map-has-instance-count", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "calls:0:same"));
+    let second = runtime
+        .render_workspace_panel("map-has-instance-count", input())
+        .expect("Map classification hooks run before comparison");
+    assert!(texts(&second).iter().any(|text| text == "calls:2:same"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_shallow_equality_converts_when_map_has_instance_is_false() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            const nativeEntries = Map.prototype.entries;
+            let entriesCalls = 0;
+            Object.defineProperty(Map, Symbol.hasInstance, {
+                configurable: true,
+                value() {
+                    Map.prototype.entries = function() {
+                        entriesCalls += 1;
+                        return nativeEntries.call(this);
+                    };
+                    return false;
+                },
+            });
+            function Panel() {
+                const selected = useWorkspace("workspace-1", () =>
+                    new Map([["name", "same"]])
+                );
+                return createElement("Text", null, "entries:" + entriesCalls + ":" + selected.get("name"));
+            }
+            client.addWorkspacePanel({
+                id: "map-has-instance-false", title: "Map hasInstance false", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let first = runtime
+        .render_workspace_panel("map-has-instance-false", input())
+        .expect("first render");
+    assert!(texts(&first).iter().any(|text| text == "entries:0:same"));
+    let second = runtime
+        .render_workspace_panel("map-has-instance-false", input())
+        .expect("false Map classification requires entries conversion");
+    assert!(texts(&second).iter().any(|text| text == "entries:2:same"));
+    runtime.shutdown().expect("shutdown");
+}
