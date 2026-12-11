@@ -1,0 +1,6 @@
+{
+  "events": [
+    { "type": "tap", "key": "permission-deny", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "mark", "name": "answered", "t": 0.40 }
+  ]
+}

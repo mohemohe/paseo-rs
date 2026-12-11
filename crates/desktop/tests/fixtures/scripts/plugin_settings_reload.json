@@ -1,0 +1,9 @@
+{
+  "events": [
+    { "type": "tap", "key": "plugin-select-local-example", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "mark", "name": "selected", "t": 0.25 },
+    { "type": "tap", "key": "plugin-reload-local-example", "t": 0.30, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "mark", "name": "reload-pending", "t": 0.50 },
+    { "type": "mark", "name": "reloaded", "t": 0.80 }
+  ]
+}

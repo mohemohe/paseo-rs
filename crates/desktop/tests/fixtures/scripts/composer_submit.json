@@ -1,0 +1,9 @@
+{
+  "events": [
+    { "type": "tap", "key": "composer", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "type", "text": "hello from the script", "t": 0.20, "every": 0.01 },
+    { "type": "mark", "name": "typed", "t": 0.50 },
+    { "type": "key", "name": "Enter", "t": 0.60 },
+    { "type": "mark", "name": "submitted", "t": 0.80 }
+  ]
+}

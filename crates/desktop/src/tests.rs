@@ -1,0 +1,1688 @@
+//! Headless Runtime tests for the deterministic desktop MVP.
+
+use rune::accesskit::Toggled;
+use rune::{Env, Key, KeyEvent, Runtime, TextEdit};
+
+use crate::bridge::{BridgeCommand, BridgeEvent};
+use crate::scenes;
+use crate::state::{
+    AgentStatus, MockOutgoingAction, PluginActionKind, PluginActionOutcome, PluginActionStatus,
+    PluginEvent, PluginLogEntry, PluginLogStream, State, Workspace, interrupt_selected_agent,
+    reload_plugin, respond_to_permission, sample_permission, select_agent, select_plugin,
+    submit_prompt, toggle_plugin,
+};
+use crate::{spec, view};
+
+#[path = "../tests/support/rune_gpu.rs"]
+mod rune_gpu;
+
+fn runtime(state: State) -> Runtime<State> {
+    Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0))
+}
+
+fn type_text(rt: &mut Runtime<State>, value: &str) {
+    for ch in value.chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn prompt_submissions(state: &State) -> Vec<(&str, &str, &str)> {
+    state
+        .outgoing_actions
+        .iter()
+        .filter_map(|action| match action {
+            MockOutgoingAction::PromptSubmitted {
+                workspace_id,
+                agent_id,
+                prompt,
+            } => Some((workspace_id.as_str(), agent_id.as_str(), prompt.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pending_permission_state() -> State {
+    let mut state = State::default();
+    scenes::pending_permission_scene(&mut state);
+    state
+}
+
+fn pending_permission_state_with_empty_workspace() -> State {
+    let mut state = pending_permission_state();
+    state.workspaces.push(Workspace {
+        id: "ws-empty".to_owned(),
+        name: "empty workspace".to_owned(),
+        path: "/workspaces/empty".to_owned(),
+        agents: Vec::new(),
+    });
+    state
+}
+
+#[test]
+fn default_headless_state_keeps_mock_data_and_has_no_bridge_channels() {
+    let state = State::default();
+    assert!(!state.live_mode);
+    assert!(state.bridge_commands.is_none());
+    assert!(state.bridge_events.is_none());
+    assert!(state.bridge_done.is_none());
+    assert!(
+        state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == "ws-paseo")
+    );
+    assert!(
+        state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .any(|agent| agent.id == "agent-claude")
+    );
+    assert!(!state.workspaces.is_empty());
+}
+
+#[test]
+fn live_prompt_submission_uses_bridge_without_mock_echo() {
+    let mut rt = runtime(State::default());
+    let (commands, received) = std::sync::mpsc::channel();
+    rt.update(move |state, _| {
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state
+            .selected_composer_mut()
+            .replace_text("hello live".to_owned());
+    });
+
+    rt.update(submit_prompt);
+
+    match received.try_recv() {
+        Ok(BridgeCommand::SendPrompt { agent_id, text }) => {
+            assert_eq!(agent_id, "agent-claude");
+            assert_eq!(text, "hello live");
+        }
+        other => panic!("expected a live prompt bridge command, got {other:?}"),
+    }
+    assert!(rt.state.outgoing_actions.is_empty());
+    assert!(
+        !rt.state
+            .selected_agent()
+            .expect("selected agent")
+            .timeline
+            .iter()
+            .any(|entry| entry.body == "hello live")
+    );
+}
+
+#[test]
+fn live_permission_response_uses_bridge_without_mock_action_log() {
+    let mut rt = runtime(State::default());
+    let permission = sample_permission(&rt.state);
+    let (commands, received) = std::sync::mpsc::channel();
+    rt.update(move |state, _| {
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.workspaces[0].agents[0]
+            .pending_permissions
+            .push(permission);
+    });
+
+    rt.update(|state, _| respond_to_permission(state, true));
+
+    match received.try_recv() {
+        Ok(BridgeCommand::RespondPermission {
+            agent_id,
+            permission_id,
+            approved,
+        }) => {
+            assert_eq!(agent_id, "agent-claude");
+            assert_eq!(permission_id, "perm-001");
+            assert!(approved);
+        }
+        other => panic!("expected a live permission bridge command, got {other:?}"),
+    }
+    assert!(
+        !rt.state
+            .outgoing_actions
+            .iter()
+            .any(|action| matches!(action, MockOutgoingAction::PermissionResponded { .. }))
+    );
+}
+
+#[test]
+fn live_interrupt_uses_bridge_without_mock_action_log() {
+    let mut rt = runtime(State::default());
+    let (commands, received) = std::sync::mpsc::channel();
+    rt.update(move |state, _| {
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.workspaces[0].agents[0].status = AgentStatus::Streaming;
+    });
+
+    rt.update(|state, _| interrupt_selected_agent(state));
+
+    match received.try_recv() {
+        Ok(BridgeCommand::InterruptAgent { agent_id }) => {
+            assert_eq!(agent_id, "agent-claude");
+        }
+        other => panic!("expected a live interrupt bridge command, got {other:?}"),
+    }
+    assert!(
+        !rt.state
+            .outgoing_actions
+            .iter()
+            .any(|action| matches!(action, MockOutgoingAction::InterruptRequested { .. }))
+    );
+    assert_eq!(
+        rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::Streaming),
+        "live interrupt delivery is confirmed by daemon stream events, not optimistic mock state"
+    );
+}
+
+#[test]
+fn live_plugin_actions_use_bridge_commands_and_mock_mode_is_unchanged() {
+    let mut rt = runtime(State::default());
+    let (commands, received) = std::sync::mpsc::channel();
+    rt.update(move |state, _| {
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+    });
+
+    rt.update(|state, _| toggle_plugin(state, "local-example"));
+    match received.try_recv() {
+        Ok(BridgeCommand::DisablePlugin { plugin_id }) => {
+            assert_eq!(plugin_id, "local-example");
+        }
+        other => panic!("expected a live disable bridge command, got {other:?}"),
+    }
+    assert!(
+        rt.state
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id.as_str() == "local-example")
+            .expect("plugin")
+            .enabled,
+        "live disable must wait for the daemon-refreshed list"
+    );
+    assert!(
+        rt.state
+            .plugin_actions
+            .get("local-example")
+            .map(|action| &action.status)
+            == Some(&PluginActionStatus::InFlight)
+    );
+
+    rt.update(|state, _| {
+        state.finish_plugin_action(
+            "local-example",
+            PluginActionKind::Disable,
+            PluginActionOutcome::Succeeded,
+        );
+        state.plugins[0].enabled = false;
+        toggle_plugin(state, "local-example");
+    });
+    match received.try_recv() {
+        Ok(BridgeCommand::EnablePlugin { plugin_id }) => {
+            assert_eq!(plugin_id, "local-example");
+        }
+        other => panic!("expected a live enable bridge command, got {other:?}"),
+    }
+
+    rt.update(|state, _| {
+        state.finish_plugin_action(
+            "local-example",
+            PluginActionKind::Enable,
+            PluginActionOutcome::Succeeded,
+        );
+        reload_plugin(state, "local-example");
+    });
+    match received.try_recv() {
+        Ok(BridgeCommand::ReloadPlugin { plugin_id }) => {
+            assert_eq!(plugin_id, "local-example");
+        }
+        other => panic!("expected a live reload bridge command, got {other:?}"),
+    }
+
+    rt.update(|state, _| {
+        state.finish_plugin_action(
+            "local-example",
+            PluginActionKind::Reload,
+            PluginActionOutcome::Succeeded,
+        );
+        select_plugin(state, "local-example");
+    });
+    match received.try_recv() {
+        Ok(BridgeCommand::FetchPluginLogs { plugin_id }) => {
+            assert_eq!(plugin_id, "local-example");
+        }
+        other => panic!("expected a live plugin-logs bridge command, got {other:?}"),
+    }
+    assert!(rt.state.outgoing_actions.is_empty());
+
+    let mut mock = State::default();
+    toggle_plugin(&mut mock, "local-example");
+    reload_plugin(&mut mock, "local-example");
+    assert!(
+        !mock
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id.as_str() == "local-example")
+            .expect("plugin")
+            .enabled
+    );
+    assert!(mock.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PluginEnabledSet { plugin_id, enabled: false }
+            if plugin_id.as_str() == "local-example"
+    )));
+    assert!(mock.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PluginReloadRequested { plugin_id } if plugin_id.as_str() == "local-example"
+    )));
+}
+
+#[test]
+fn plugin_log_tail_is_bounded_to_the_newest_100_entries() {
+    let mut state = State::default();
+    let entries: Vec<PluginLogEntry> = (0..105)
+        .map(|sequence| PluginLogEntry {
+            sequence,
+            timestamp: "2026-01-01T00:00:00.000Z".to_owned(),
+            stream: PluginLogStream::Stdout,
+            message: format!("log {sequence}"),
+        })
+        .collect();
+
+    state.replace_plugin_logs("local-example", entries);
+
+    let entries = state
+        .plugin_logs
+        .get("local-example")
+        .expect("bounded plugin logs");
+    assert_eq!(entries.len(), 100);
+    assert_eq!(entries.first().map(|entry| entry.sequence), Some(5));
+    assert_eq!(entries.last().map(|entry| entry.sequence), Some(104));
+}
+
+#[test]
+fn all_named_scenes_are_registered_and_render_deterministically() {
+    let app = spec();
+    let names: Vec<&str> = app.scenes.iter().map(|scene| scene.0).collect();
+    assert_eq!(
+        names,
+        [
+            "default",
+            "session-streaming",
+            "pending-permission",
+            "plugin-counter",
+            "live-plugin-panel",
+            "disconnected",
+            "visible-error",
+        ]
+    );
+
+    for (name, apply) in app.scenes.iter().copied() {
+        let mut state = State::default();
+        apply(&mut state);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert!(rt.find("paseo-root").is_some(), "{name} renders the root");
+        assert!(
+            rt.find("navigation-pane").is_some(),
+            "{name} renders navigation"
+        );
+        assert!(
+            rt.find("timeline-scroll").is_some(),
+            "{name} renders the timeline"
+        );
+        assert!(
+            rt.find("plugin-panel").is_some(),
+            "{name} renders plugin settings"
+        );
+        match name {
+            "session-streaming" => assert!(rt.elements().iter().any(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("stream-indicator-"))
+            })),
+            "pending-permission" => assert!(rt.find("permission-approve").is_some()),
+            "plugin-counter" => assert_eq!(rt.state.counter.value, 7),
+            "live-plugin-panel" => {
+                assert!(rt.find("live-plugin-panels").is_some());
+                assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
+                assert!(rt.find("root-panel-0-heading").is_some());
+                assert!(rt.find("root-panel-1-status").is_some());
+                assert!(rt.find("root-panel-2-increment").is_some());
+                let elements = rt.elements();
+                let text_at = |key: &str| {
+                    elements
+                        .iter()
+                        .find(|element| element.key.as_deref() == Some(key))
+                        .and_then(|element| element.text.as_deref())
+                };
+                assert_eq!(
+                    text_at("root-panel-0-heading"),
+                    Some("Workspace plugin panel")
+                );
+                assert_eq!(
+                    text_at("root-panel-1-status"),
+                    Some("RPC counter: 0\nThe RPC has not run yet.")
+                );
+                assert!(rt.state.bridge_commands.is_none());
+            }
+            "disconnected" | "visible-error" => assert!(rt.find("visible-error").is_some()),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn navigation_composer_submission_and_interrupt_use_mock_state() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+    assert_eq!(rt.state.selected_agent, "agent-claude");
+
+    assert!(rt.find("agent-counter").is_some());
+    rt.click("agent-counter");
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    assert_eq!(rt.state.selected_agent, "agent-counter");
+
+    assert!(rt.find("agent-claude").is_some());
+    rt.click("agent-claude");
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+    assert_eq!(rt.state.selected_agent, "agent-claude");
+
+    rt.click("composer");
+    type_text(&mut rt, "hello");
+    assert_eq!(rt.state.composer.text, "hello");
+
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PromptSubmitted { workspace_id, agent_id, prompt }
+            if workspace_id.as_str() == "ws-paseo" && agent_id.as_str() == "agent-claude" && prompt.as_str() == "hello"
+    )));
+    assert_eq!(rt.state.composer.text, "");
+    let agent = rt.state.selected_agent().expect("selected agent");
+    assert_eq!(agent.status, AgentStatus::Streaming);
+    assert!(agent.timeline.iter().any(|entry| entry.body == "hello"));
+    assert!(
+        agent
+            .timeline
+            .iter()
+            .any(|entry| entry.body.contains("not sent to a daemon"))
+    );
+
+    rt.click("interrupt");
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::InterruptRequested { workspace_id, agent_id }
+            if workspace_id.as_str() == "ws-paseo" && agent_id.as_str() == "agent-claude"
+    )));
+    assert_eq!(
+        rt.state.selected_agent().expect("selected agent").status,
+        AgentStatus::Idle
+    );
+    assert!(
+        rt.state
+            .selected_agent()
+            .expect("selected agent")
+            .timeline
+            .iter()
+            .all(|entry| !entry.streaming)
+    );
+
+    rt.click("composer");
+    type_text(&mut rt, "again");
+    rt.click("send");
+    let prompt_actions = rt
+        .state
+        .outgoing_actions
+        .iter()
+        .filter(|action| matches!(action, MockOutgoingAction::PromptSubmitted { .. }))
+        .count();
+    assert_eq!(prompt_actions, 2);
+}
+
+#[test]
+fn composer_draft_does_not_follow_navigation_into_another_session() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+
+    rt.click("composer");
+    type_text(&mut rt, "claude draft");
+    assert_eq!(rt.state.composer.text, "claude draft");
+
+    rt.click("agent-counter");
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    assert_eq!(rt.state.selected_agent, "agent-counter");
+    assert_eq!(rt.state.composer.text, "");
+
+    rt.click("send");
+    assert!(prompt_submissions(&rt.state).is_empty());
+}
+
+#[test]
+fn composer_drafts_restore_independently_and_submit_only_their_owning_session() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+
+    rt.click("composer");
+    type_text(&mut rt, "claude draft");
+    rt.click("agent-review");
+    assert_eq!(rt.state.composer.text, "");
+    rt.click("agent-claude");
+    assert_eq!(rt.state.composer.text, "claude draft");
+    rt.click("agent-counter");
+    assert_eq!(rt.state.composer.text, "");
+
+    rt.click("composer");
+    type_text(&mut rt, "counter draft");
+    assert_eq!(rt.state.composer.text, "counter draft");
+
+    rt.click("agent-claude");
+    assert_eq!(rt.state.composer.text, "claude draft");
+    rt.click("agent-counter");
+    assert_eq!(rt.state.composer.text, "counter draft");
+    rt.click("agent-claude");
+    assert_eq!(rt.state.composer.text, "claude draft");
+
+    rt.click("send");
+    assert_eq!(
+        prompt_submissions(&rt.state),
+        vec![("ws-paseo", "agent-claude", "claude draft")]
+    );
+    assert_eq!(rt.state.composer.text, "");
+
+    rt.click("agent-counter");
+    assert_eq!(rt.state.composer.text, "counter draft");
+
+    rt.click("send");
+    assert_eq!(
+        prompt_submissions(&rt.state),
+        vec![
+            ("ws-paseo", "agent-claude", "claude draft"),
+            ("ws-plugins", "agent-counter", "counter draft"),
+        ]
+    );
+    assert_eq!(rt.state.composer.text, "");
+
+    rt.click("agent-claude");
+    assert_eq!(rt.state.composer.text, "");
+    rt.click("agent-counter");
+    assert_eq!(rt.state.composer.text, "");
+}
+
+#[test]
+fn composer_draft_scope_includes_both_workspace_and_agent() {
+    let mut state = State::default();
+    state.workspaces[1].agents[0].id = "agent-claude".to_owned();
+
+    state.composer.replace_text("first workspace draft");
+    select_agent(&mut state, "ws-plugins", "agent-claude");
+    assert_eq!(state.composer.text, "");
+
+    state.composer.replace_text("second workspace draft");
+    select_agent(&mut state, "ws-paseo", "agent-claude");
+    assert_eq!(state.composer.text, "first workspace draft");
+
+    select_agent(&mut state, "ws-plugins", "agent-claude");
+    assert_eq!(state.composer.text, "second workspace draft");
+}
+
+#[test]
+fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permission() {
+    let mut rt = runtime(pending_permission_state_with_empty_workspace());
+    rt.frame(0.0);
+
+    assert!(rt.find("workspace-ws-empty").is_some());
+    assert!(rt.find("permission-card").is_some());
+    rt.click("composer");
+    type_text(&mut rt, "claude draft");
+    assert_eq!(rt.state.composer.text, "claude draft");
+
+    rt.click("workspace-ws-empty");
+    assert_eq!(rt.state.selected_workspace, "ws-empty");
+    assert_eq!(rt.state.selected_agent, "");
+    assert!(rt.state.selected_agent().is_none());
+    assert_eq!(rt.state.composer.text, "");
+    assert!(rt.find("empty-session").is_some());
+    assert!(rt.find("timeline-scroll").is_none());
+    assert!(rt.find("timeline-entry-entry-1").is_none());
+    assert!(rt.find("composer").is_none());
+    assert!(rt.find("permission-card").is_none());
+    assert!(rt.state.pending_permission.is_some());
+
+    let action_count = rt.state.outgoing_actions.len();
+    rt.update(|state, _| respond_to_permission(state, true));
+    assert_eq!(rt.state.outgoing_actions.len(), action_count);
+    assert!(rt.state.pending_permission.is_some());
+
+    rt.click("workspace-ws-paseo");
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+    assert_eq!(rt.state.selected_agent, "agent-claude");
+    assert!(rt.find("empty-session").is_none());
+    assert!(rt.find("timeline-scroll").is_some());
+    assert!(rt.find("timeline-entry-entry-1").is_some());
+    assert_eq!(rt.state.composer.text, "claude draft");
+    assert!(rt.find("permission-card").is_some());
+
+    rt.click("agent-review");
+    assert_eq!(rt.state.composer.text, "");
+    assert!(rt.find("permission-card").is_none());
+    rt.click("agent-claude");
+    assert_eq!(rt.state.composer.text, "claude draft");
+    assert!(rt.find("permission-card").is_some());
+}
+
+#[test]
+fn permission_approve_and_deny_are_separate_mock_transitions() {
+    let mut approve_rt = runtime(pending_permission_state());
+    approve_rt.frame(0.0);
+    assert!(approve_rt.find("permission-card").is_some());
+    approve_rt.click("permission-approve");
+    assert!(approve_rt.state.pending_permission.is_none());
+    assert!(
+        approve_rt
+            .state
+            .outgoing_actions
+            .iter()
+            .any(|action| matches!(
+                action,
+                MockOutgoingAction::PermissionResponded { permission_id, approved: true }
+                    if permission_id.as_str() == "perm-001"
+            ))
+    );
+    assert_eq!(
+        approve_rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::Idle)
+    );
+
+    let mut deny_rt = runtime(pending_permission_state());
+    deny_rt.frame(0.0);
+    deny_rt.click("permission-deny");
+    assert!(deny_rt.state.pending_permission.is_none());
+    assert!(deny_rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PermissionResponded { permission_id, approved: false }
+            if permission_id.as_str() == "perm-001"
+    )));
+}
+
+#[test]
+fn approving_waiting_permission_returns_session_to_idle() {
+    let mut rt = runtime(pending_permission_state());
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::WaitingForPermission)
+    );
+
+    rt.click("permission-approve");
+
+    assert!(rt.state.pending_permission.is_none());
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PermissionResponded { permission_id, approved: true }
+            if permission_id.as_str() == "perm-001"
+    )));
+    assert_eq!(
+        rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::Idle)
+    );
+}
+
+#[test]
+fn approving_old_permission_after_new_prompt_keeps_streaming_interruptible() {
+    let mut rt = runtime(pending_permission_state());
+    rt.frame(0.0);
+
+    rt.click("composer");
+    type_text(&mut rt, "continue while approval is pending");
+    rt.click("send");
+    assert_eq!(
+        rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::Streaming)
+    );
+    assert!(
+        rt.state
+            .selected_agent()
+            .expect("selected agent")
+            .timeline
+            .iter()
+            .any(|entry| entry.streaming)
+    );
+
+    rt.click("permission-approve");
+
+    assert!(rt.state.pending_permission.is_none());
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PermissionResponded { permission_id, approved: true }
+            if permission_id.as_str() == "perm-001"
+    )));
+    assert_eq!(
+        rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::Streaming)
+    );
+    assert!(
+        rt.state
+            .selected_agent()
+            .expect("selected agent")
+            .timeline
+            .iter()
+            .any(|entry| entry.streaming)
+    );
+
+    rt.click("interrupt");
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::InterruptRequested { workspace_id, agent_id }
+            if workspace_id.as_str() == "ws-paseo" && agent_id.as_str() == "agent-claude"
+    )));
+    assert_eq!(
+        rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::Idle)
+    );
+}
+
+#[test]
+fn pending_permission_controls_follow_the_owning_session_selection() {
+    let mut rt = runtime(pending_permission_state());
+    rt.frame(0.0);
+
+    assert!(rt.find("permission-card").is_some());
+    rt.click("agent-review");
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+    assert_eq!(rt.state.selected_agent, "agent-review");
+    assert!(rt.find("permission-card").is_none());
+
+    rt.click("agent-claude");
+    assert_eq!(rt.state.selected_agent, "agent-claude");
+    assert!(rt.find("permission-card").is_some());
+
+    rt.click("agent-counter");
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    assert_eq!(rt.state.selected_agent, "agent-counter");
+    assert!(rt.find("permission-card").is_none());
+    assert!(rt.find("permission-approve").is_none());
+    assert!(rt.try_click("permission-approve").is_err());
+    rt.update(|state, _| respond_to_permission(state, true));
+    assert!(rt.state.pending_permission.is_some());
+    assert!(
+        !rt.state
+            .outgoing_actions
+            .iter()
+            .any(|action| matches!(action, MockOutgoingAction::PermissionResponded { .. }))
+    );
+
+    rt.click("agent-claude");
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+    assert_eq!(rt.state.selected_agent, "agent-claude");
+    assert!(rt.find("permission-card").is_some());
+
+    rt.click("permission-approve");
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PermissionResponded { permission_id, approved: true }
+            if permission_id.as_str() == "perm-001"
+    )));
+}
+
+#[test]
+fn interrupting_waiting_permission_clears_stale_actionable_request() {
+    let mut rt = runtime(pending_permission_state());
+    rt.frame(0.0);
+
+    assert!(rt.find("permission-approve").is_some());
+    rt.click("interrupt");
+    assert_eq!(
+        rt.state.agent_status("ws-paseo", "agent-claude"),
+        Some(AgentStatus::Idle)
+    );
+    assert!(rt.state.pending_permission.is_none());
+    assert!(rt.find("permission-card").is_none());
+    assert!(rt.find("permission-approve").is_none());
+
+    rt.update(|state, _| respond_to_permission(state, true));
+    assert!(
+        !rt.state
+            .outgoing_actions
+            .iter()
+            .any(|action| matches!(action, MockOutgoingAction::PermissionResponded { .. }))
+    );
+}
+
+#[test]
+fn plugin_counter_settings_and_reload_events_stay_inside_mock_state() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+
+    rt.click("plugin-select-local-example");
+    assert_eq!(rt.state.selected_plugin, "local-example");
+
+    rt.click("plugin-counter-increment");
+    assert_eq!(rt.state.counter.value, 1);
+    assert_eq!(
+        rt.state.counter.handled_by.as_deref(),
+        Some("mock UI state (no daemon RPC)")
+    );
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PluginCounterIncrementRequested { plugin_id, input_value: 0 }
+            if plugin_id.as_str() == "local-example"
+    )));
+    assert!(rt.state.plugin_events.iter().any(|event| matches!(
+        event,
+        PluginEvent::CounterIncremented { value: 1, handled_by }
+            if handled_by.as_str() == "mock UI state (no daemon RPC)"
+    )));
+
+    rt.click("plugin-toggle-local-example");
+    assert!(
+        !rt.state
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id.as_str() == "local-example")
+            .expect("plugin")
+            .enabled
+    );
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PluginEnabledSet { plugin_id, enabled: false }
+            if plugin_id.as_str() == "local-example"
+    )));
+
+    rt.click("plugin-reload-local-example");
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+        action,
+        MockOutgoingAction::PluginReloadRequested { plugin_id } if plugin_id.as_str() == "local-example"
+    )));
+    assert_eq!(rt.state.plugin_events.len(), 1);
+}
+
+#[test]
+fn interactive_controls_expose_stable_elements_roles_labels_and_accessibility_state() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let info = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    };
+
+    assert_eq!(info("navigation-pane").role, "navigation");
+    assert_eq!(info("workspace-agent-list").role, "listbox");
+    assert_eq!(info("workspace-ws-paseo").role, "option");
+    assert_eq!(info("agent-claude").role, "option");
+    assert_eq!(info("connection-status").role, "status");
+    assert_eq!(info("timeline-scroll").role, "log");
+    assert_eq!(info("composer").role, "textbox");
+    assert_eq!(info("composer").label.as_deref(), Some("Prompt composer"));
+    assert_eq!(info("send").role, "button");
+    assert_eq!(info("send").label.as_deref(), Some("Send prompt"));
+    assert!(
+        !info("send").focusable,
+        "empty composer keeps Send disabled"
+    );
+    assert_eq!(info("plugin-counter-increment").role, "button");
+    assert_eq!(
+        info("plugin-counter-increment").label.as_deref(),
+        Some("Increment plugin counter, currently 0")
+    );
+    assert!(info("plugin-counter-increment").focusable);
+    assert_eq!(info("plugin-toggle-local-example").role, "switch");
+
+    let tree = rt.accessibility_tree();
+    let node_label = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .and_then(|(_, node)| node.label().map(str::to_owned))
+    };
+    assert_eq!(node_label("composer").as_deref(), Some("Prompt composer"));
+    assert_eq!(node_label("send").as_deref(), Some("Send prompt"));
+    assert_eq!(
+        node_label("plugin-counter-increment").as_deref(),
+        Some("Increment plugin counter, currently 0")
+    );
+    let toggle_state = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("plugin-toggle-local-example"))
+        .and_then(|(_, node)| node.toggled());
+    assert_eq!(toggle_state, Some(Toggled::True));
+
+    let mut live_state = State::default();
+    scenes::live_plugin_panel_scene(&mut live_state);
+    let mut live_rt = runtime(live_state);
+    live_rt.frame(0.0);
+    let live_elements = live_rt.elements();
+    let live_info = |key: &str| {
+        live_elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing live plugin element {key}"))
+    };
+    assert_eq!(live_info("root-panel-2-increment").role, "button");
+    assert_eq!(
+        live_info("root-panel-2-increment").label.as_deref(),
+        Some("Increment plugin counter, currently 0")
+    );
+    assert!(live_info("root-panel-2-increment").focusable);
+
+    let live_tree = live_rt.accessibility_tree();
+    let live_label = live_tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("root-panel-2-increment"))
+        .and_then(|(_, node)| node.label().map(str::to_owned));
+    assert_eq!(
+        live_label.as_deref(),
+        Some("Increment plugin counter, currently 0")
+    );
+    assert!(live_rt.state.bridge_commands.is_none());
+}
+
+#[test]
+fn disconnected_and_error_scene_shows_banner_and_blocks_submission_without_daemon_claim() {
+    let mut state = State::default();
+    scenes::disconnected_scene(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let connection = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("connection-status"))
+        .expect("connection status");
+    assert_eq!(connection.role, "status");
+    assert!(
+        connection
+            .label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("Disconnected ·"))
+    );
+    assert!(rt.find("visible-error").is_some());
+
+    rt.update(|state, tx| {
+        state.composer = TextEdit::new("hello");
+        submit_prompt(state, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.outgoing_actions.is_empty());
+
+    rt.click("dismiss-error");
+    assert!(rt.state.visible_error.is_none());
+}
+
+#[test]
+fn pending_permission_scene_constructor_is_deterministic() {
+    let state = State::default();
+    let request = sample_permission(&state);
+    assert_eq!(request.id, "perm-001");
+    assert_eq!(request.workspace_id, "ws-paseo");
+    assert_eq!(request.agent_id, "agent-claude");
+    assert_eq!(request.tool_name, "Bash");
+}
+
+#[test]
+fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    let paseo_snapshot = state.plugin_runtime_snapshots.clone();
+    assert_eq!(state.selected_workspace, "ws-paseo");
+    assert_eq!(paseo_snapshot[0].panels[0].workspace_id, "ws-paseo");
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
+    assert!(rt.find("root-panel-2-increment").is_some());
+
+    // Switching A -> B must not leave A's panel tree (and its press targets) under B.
+    rt.click("agent-counter");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    assert!(rt.find("live-plugin-panel-local-example-counter").is_none());
+    assert!(rt.find("root-panel-2-increment").is_none());
+    assert!(
+        rt.state
+            .plugin_runtime_snapshots
+            .iter()
+            .all(|plugin| plugin.panels.is_empty())
+    );
+
+    // A snapshot rendered for A that was queued before the worker saw B is ignored.
+    events
+        .send(BridgeEvent::PluginPanelsUpdated {
+            plugins: paseo_snapshot.clone(),
+        })
+        .expect("queue stale snapshot");
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.plugin_runtime_snapshots.len(), 1);
+    assert!(rt.state.plugin_runtime_snapshots[0].panels.is_empty());
+    assert!(rt.find("live-plugin-panel-local-example-counter").is_none());
+    assert!(rt.find("root-panel-2-increment").is_none());
+
+    // The snapshot rendered for B is shown.
+    let mut plugins_snapshot = paseo_snapshot;
+    plugins_snapshot[0].panels[0].workspace_id = "ws-plugins".to_owned();
+    events
+        .send(BridgeEvent::PluginPanelsUpdated {
+            plugins: plugins_snapshot,
+        })
+        .expect("queue current snapshot");
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
+    assert!(rt.find("root-panel-2-increment").is_some());
+}
+
+/// Scripted-input tests that replay JSON fixtures through Rune's own headless `--script` runner
+/// (`App::args(..).try_run()`), so taps, typing and keys go through Rune's hit testing, focus and
+/// key routing rather than through our handlers. Assertions read Rune's `--tree`/`--tree-at`
+/// element dumps plus a copy of the final state taken by an observing `poll` hook.
+mod script_replay {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    use rune::{App, AppSpec, Tx, Waker};
+    use serde_json::Value;
+
+    use crate::bridge::{BridgeCommand, BridgeEvent};
+    use crate::scenes;
+    use crate::state::{
+        AgentStatus, ConnectionStatus, MockOutgoingAction, PluginActionKind, PluginActionOutcome,
+        PluginActionState, PluginActionStatus, PluginInstallation, PluginStatus, State,
+    };
+
+    use super::rune_gpu;
+
+    /// The parts of [`State`] the tests assert, copied after every poll of the scripted run.
+    #[derive(Clone, Debug, Default)]
+    struct Observed {
+        outgoing_actions: Vec<MockOutgoingAction>,
+        composer_text: String,
+        pending_permission: Option<String>,
+        visible_error: Option<String>,
+        counter_value: u32,
+        selected_workspace: String,
+        selected_agent: String,
+        selected_agent_status: Option<AgentStatus>,
+        selected_plugin: String,
+        plugin_actions: BTreeMap<String, PluginActionState>,
+    }
+
+    impl Observed {
+        fn of(state: &State) -> Self {
+            Self {
+                outgoing_actions: state.outgoing_actions.clone(),
+                composer_text: state.composer.text.clone(),
+                pending_permission: state
+                    .pending_permission
+                    .as_ref()
+                    .map(|request| request.id.clone()),
+                visible_error: state
+                    .visible_error
+                    .as_ref()
+                    .map(|error| error.title.clone()),
+                counter_value: state.counter.value,
+                selected_workspace: state.selected_workspace.clone(),
+                selected_agent: state.selected_agent.clone(),
+                selected_agent_status: state.selected_agent().map(|agent| agent.status),
+                selected_plugin: state.selected_plugin.clone(),
+                plugin_actions: state.plugin_actions.clone(),
+            }
+        }
+    }
+
+    /// Per-test-thread wiring between the test body and the hooks Rune calls during the run.
+    /// Rune renders a headless `try_run` on the calling thread, which `setup_ran` verifies.
+    #[derive(Default)]
+    struct Harness {
+        bridge: Option<(Sender<BridgeCommand>, Receiver<BridgeEvent>)>,
+        feed: Option<Sender<BridgeEvent>>,
+        timed_events: Vec<(f64, BridgeEvent)>,
+        /// Test-specific state adjustment applied by `setup`, after Rune applied the scene and
+        /// before the first poll drains the initial bridge events.
+        prepare: Option<fn(&mut State)>,
+        setup_ran: bool,
+        observed: Option<Observed>,
+    }
+
+    thread_local! {
+        static HARNESS: RefCell<Harness> = RefCell::new(Harness::default());
+    }
+
+    /// `AppSpec::setup` for scripted runs: installs in-memory bridge channels exactly where
+    /// `live::setup` installs the real bridge's, without spawning a bridge thread or daemon.
+    fn install_scripted_bridge(state: &mut State, _waker: Waker) {
+        HARNESS.with(|harness| {
+            let mut harness = harness.borrow_mut();
+            harness.setup_ran = true;
+            if let Some(prepare) = harness.prepare.take() {
+                prepare(state);
+            }
+            if let Some((commands, events)) = harness.bridge.take() {
+                state.bridge_commands = Some(commands);
+                state.bridge_events = Some(events);
+            }
+        });
+    }
+
+    /// `AppSpec::poll` for scripted runs: releases bridge events whose virtual time has come,
+    /// runs the real `live::poll`, and copies the resulting state out for the assertions.
+    fn observe_poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+        HARNESS.with(|harness| {
+            let mut harness = harness.borrow_mut();
+            let mut due = Vec::new();
+            let mut index = 0;
+            while index < harness.timed_events.len() {
+                if harness.timed_events[index].0 <= seconds {
+                    due.push(harness.timed_events.remove(index).1);
+                } else {
+                    index += 1;
+                }
+            }
+            if let Some(feed) = &harness.feed {
+                for event in due {
+                    feed.send(event)
+                        .expect("scripted bridge event receiver is alive");
+                }
+            }
+        });
+        let changed = crate::live::poll(state, seconds, tx);
+        HARNESS.with(|harness| harness.borrow_mut().observed = Some(Observed::of(state)));
+        changed
+    }
+
+    /// Arms a scripted bridge: `initial` events are queued before the first frame and `timed`
+    /// ones are delivered at their virtual time. Returns the UI → bridge command receiver.
+    fn arm_bridge(
+        initial: Vec<BridgeEvent>,
+        timed: Vec<(f64, BridgeEvent)>,
+    ) -> Receiver<BridgeCommand> {
+        let (commands, received) = channel();
+        let (feed, events) = channel();
+        for event in initial {
+            feed.send(event).expect("queue initial bridge event");
+        }
+        HARNESS.with(|harness| {
+            let mut harness = harness.borrow_mut();
+            harness.bridge = Some((commands, events));
+            harness.feed = Some(feed);
+            harness.timed_events = timed;
+        });
+        received
+    }
+
+    /// Registers a state adjustment that the scripted `setup` applies on top of the scene.
+    fn prepare_state(prepare: fn(&mut State)) {
+        HARNESS.with(|harness| harness.borrow_mut().prepare = Some(prepare));
+    }
+
+    struct Replay {
+        /// Rune's `--tree` dump, taken one second after the script's last event.
+        tree: Value,
+        /// Rune's `--tree-at` dumps, one per requested mark, in order.
+        trees_at: Vec<Value>,
+        observed: Observed,
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/scripts")
+            .join(name)
+    }
+
+    fn read_json(path: &Path) -> Value {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    /// Runs `scene` headlessly while Rune replays `script`, through the app's own view, scenes
+    /// and `live::poll`. `None` (after one skip line) when the host has no GPU adapter.
+    fn replay(scene: &str, script: &Path, tree_at_marks: &[&str]) -> Option<Replay> {
+        let dir = tempfile::tempdir().expect("temporary output directory");
+        let tree_path = dir.path().join("tree.json");
+        let mut args = vec![
+            "--scene".to_owned(),
+            scene.to_owned(),
+            "--script".to_owned(),
+            script.display().to_string(),
+            "--tree".to_owned(),
+            tree_path.display().to_string(),
+            "--scale".to_owned(),
+            "1".to_owned(),
+        ];
+        if !tree_at_marks.is_empty() {
+            args.push("--tree-at".to_owned());
+            args.push(
+                tree_at_marks
+                    .iter()
+                    .map(|mark| format!("mark:{mark}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        let spec = AppSpec::<State> {
+            setup: Some(install_scripted_bridge),
+            poll: Some(observe_poll),
+            ..crate::spec()
+        };
+        let run = App::new(spec).args(args).try_run();
+
+        let harness = HARNESS.with(|harness| std::mem::take(&mut *harness.borrow_mut()));
+        if let Err(error) = run {
+            rune_gpu::skip_without_gpu_adapter(&format!("headless replay of {scene}"), &error);
+            return None;
+        }
+        assert!(
+            harness.setup_ran,
+            "Rune must run the headless app on the test thread"
+        );
+        let observed = harness.observed.expect("poll observed the scripted run");
+        let trees_at = (0..tree_at_marks.len())
+            .map(|index| read_json(&dir.path().join(format!("tree.{index}.json"))))
+            .collect();
+        Some(Replay {
+            tree: read_json(&tree_path),
+            trees_at,
+            observed,
+        })
+    }
+
+    fn element<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
+        tree["elements"]
+            .as_array()
+            .expect("tree has an elements array")
+            .iter()
+            .find(|element| element["key"] == key)
+    }
+
+    fn has_element(tree: &Value, key: &str) -> bool {
+        element(tree, key).is_some()
+    }
+
+    fn focusable(tree: &Value, key: &str) -> bool {
+        element(tree, key).unwrap_or_else(|| panic!("missing element {key}"))["focusable"]
+            .as_bool()
+            .expect("focusable flag")
+    }
+
+    fn label<'a>(tree: &'a Value, key: &str) -> Option<&'a str> {
+        element(tree, key).and_then(|element| element["label"].as_str())
+    }
+
+    fn text<'a>(tree: &'a Value, key: &str) -> Option<&'a str> {
+        element(tree, key).and_then(|element| element["text"].as_str())
+    }
+
+    /// Elements other than `excluded_key` whose text is exactly `wanted`.
+    fn texts_equal_outside(tree: &Value, excluded_key: &str, wanted: &str) -> usize {
+        tree["elements"]
+            .as_array()
+            .expect("tree has an elements array")
+            .iter()
+            .filter(|element| element["key"] != excluded_key && element["text"] == wanted)
+            .count()
+    }
+
+    fn any_text(tree: &Value, predicate: impl Fn(&str) -> bool) -> bool {
+        tree["elements"]
+            .as_array()
+            .expect("tree has an elements array")
+            .iter()
+            .filter_map(|element| element["text"].as_str())
+            .any(predicate)
+    }
+
+    /// The GPU skip must match only Rune's missing-adapter error, and never when
+    /// `PASEO_REQUIRE_GPU_TESTS=1` asks for the GPU tests to be mandatory.
+    #[test]
+    fn gpu_tests_skip_only_when_rune_reports_no_adapter() {
+        let missing = "no GPU adapter: No suitable graphics adapter found";
+        assert!(rune_gpu::should_skip(missing, false));
+        assert!(!rune_gpu::should_skip(missing, true));
+        for other in [
+            r#"no GPU adapter matches WGPU_ADAPTER_NAME="Missing""#,
+            "no GPU device: Metal device does not support MTLSharedEvent",
+            "no software GPU adapter: No suitable graphics adapter found",
+            "the provided GPU device was lost before headless rendering started",
+            "unknown scene: nope",
+        ] {
+            assert!(!rune_gpu::should_skip(other, false), "{other}");
+            assert!(!rune_gpu::should_skip(other, true), "{other}");
+        }
+    }
+
+    #[test]
+    fn scripted_typing_and_enter_submit_the_composer_prompt() {
+        let Some(replay) = replay(
+            "default",
+            &fixture("composer_submit.json"),
+            &["typed", "submitted"],
+        ) else {
+            return;
+        };
+        const PROMPT: &str = "hello from the script";
+
+        let typed = &replay.trees_at[0];
+        assert!(
+            focusable(typed, "send"),
+            "typed text enables the Send button before Enter"
+        );
+        assert_eq!(text(typed, "composer"), Some(PROMPT));
+        assert_eq!(
+            texts_equal_outside(typed, "composer", PROMPT),
+            0,
+            "nothing is submitted before Enter"
+        );
+
+        let submitted = &replay.trees_at[1];
+        assert_ne!(text(submitted, "composer"), Some(PROMPT));
+        assert_eq!(
+            texts_equal_outside(submitted, "composer", PROMPT),
+            1,
+            "the submitted prompt is rendered once in the timeline"
+        );
+        assert!(
+            !focusable(submitted, "send"),
+            "the cleared composer disables Send again"
+        );
+        assert!(replay.tree["elements"].as_array().is_some_and(|elements| {
+            elements.iter().any(|element| {
+                element["key"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("stream-indicator-"))
+            })
+        }));
+
+        let observed = &replay.observed;
+        assert_eq!(
+            observed.outgoing_actions,
+            [MockOutgoingAction::PromptSubmitted {
+                workspace_id: "ws-paseo".to_owned(),
+                agent_id: "agent-claude".to_owned(),
+                prompt: PROMPT.to_owned(),
+            }]
+        );
+        assert!(observed.composer_text.is_empty());
+        assert_eq!(observed.selected_agent_status, Some(AgentStatus::Streaming));
+    }
+
+    #[test]
+    fn scripted_tap_approves_the_pending_permission_card() {
+        let Some(replay) = replay(
+            "pending-permission",
+            &fixture("permission_approve.json"),
+            &["card-shown"],
+        ) else {
+            return;
+        };
+
+        let shown = &replay.trees_at[0];
+        assert!(has_element(shown, "permission-approve"));
+        assert!(has_element(shown, "permission-deny"));
+
+        assert!(!has_element(&replay.tree, "permission-approve"));
+        assert!(!has_element(&replay.tree, "permission-deny"));
+        assert!(any_text(&replay.tree, |text| text
+            .starts_with("Permission approved for Bash")));
+
+        let observed = &replay.observed;
+        assert_eq!(
+            observed.outgoing_actions,
+            [MockOutgoingAction::PermissionResponded {
+                permission_id: "perm-001".to_owned(),
+                approved: true,
+            }]
+        );
+        assert_eq!(observed.pending_permission, None);
+        assert_eq!(observed.selected_agent_status, Some(AgentStatus::Idle));
+    }
+
+    #[test]
+    fn scripted_tap_denies_the_pending_permission_card() {
+        let Some(replay) = replay("pending-permission", &fixture("permission_deny.json"), &[])
+        else {
+            return;
+        };
+
+        assert!(!has_element(&replay.tree, "permission-approve"));
+        assert!(any_text(&replay.tree, |text| text
+            .starts_with("Permission denied for Bash")));
+        assert_eq!(
+            replay.observed.outgoing_actions,
+            [MockOutgoingAction::PermissionResponded {
+                permission_id: "perm-001".to_owned(),
+                approved: false,
+            }]
+        );
+        assert_eq!(replay.observed.pending_permission, None);
+    }
+
+    #[test]
+    fn scripted_press_on_live_plugin_counter_dispatches_the_latest_revision_and_handler() {
+        let mut scene_state = State::default();
+        scenes::live_plugin_panel_scene(&mut scene_state);
+        let mut rerendered = scene_state.plugin_runtime_snapshots.clone();
+        rerendered[0].panels[0].tree = Some(scenes::live_counter_tree(2, 1, 2));
+        let commands = arm_bridge(
+            vec![BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "scripted test bridge".to_owned(),
+                },
+            )],
+            vec![(
+                0.5,
+                BridgeEvent::PluginPanelsUpdated {
+                    plugins: rerendered,
+                },
+            )],
+        );
+
+        let Some(replay) = replay(
+            "live-plugin-panel",
+            &fixture("live_plugin_counter_press.json"),
+            &["first-press", "rerendered"],
+        ) else {
+            return;
+        };
+
+        let dispatched: Vec<(String, String, u64, u64)> = commands
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::DispatchPluginUiEvent {
+                    plugin_id,
+                    panel_id,
+                    revision,
+                    handler_id,
+                } => Some((plugin_id, panel_id, revision, handler_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dispatched,
+            [
+                ("local-example".to_owned(), "counter".to_owned(), 1, 1),
+                ("local-example".to_owned(), "counter".to_owned(), 2, 2),
+            ],
+            "each press carries the revision and handler id of the tree it was rendered from"
+        );
+
+        let first = &replay.trees_at[0];
+        assert_eq!(
+            label(first, "root-panel-2-increment"),
+            Some("Increment plugin counter, currently 0")
+        );
+        let rerendered = &replay.trees_at[1];
+        assert_eq!(
+            label(rerendered, "root-panel-2-increment"),
+            Some("Increment plugin counter, currently 1")
+        );
+        assert_eq!(
+            text(rerendered, "root-panel-1-status"),
+            Some("RPC counter: 1\nplugin subprocess")
+        );
+        assert_eq!(replay.observed.visible_error, None);
+    }
+
+    fn local_example_installation(version: &str) -> PluginInstallation {
+        PluginInstallation {
+            id: "local-example".to_owned(),
+            title: "Local example".to_owned(),
+            version: version.to_owned(),
+            source: "plugin-examples/local-plugin".to_owned(),
+            enabled: true,
+            status: PluginStatus::Running,
+            directory: "plugin-examples/local-plugin".to_owned(),
+            error: None,
+        }
+    }
+
+    fn scratch_notes_installation() -> PluginInstallation {
+        PluginInstallation {
+            id: "scratch-notes".to_owned(),
+            title: "Scratch notes".to_owned(),
+            version: "1.0.0".to_owned(),
+            source: "plugins/scratch-notes".to_owned(),
+            enabled: true,
+            status: PluginStatus::Running,
+            directory: "plugins/scratch-notes".to_owned(),
+            error: None,
+        }
+    }
+
+    /// Plugin settings commands (log reads and mutations) in the order the UI sent them.
+    fn plugin_settings_commands(commands: &Receiver<BridgeCommand>) -> Vec<(&'static str, String)> {
+        commands
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::FetchPluginLogs { plugin_id } => Some(("logs", plugin_id)),
+                BridgeCommand::EnablePlugin { plugin_id } => Some(("enable", plugin_id)),
+                BridgeCommand::DisablePlugin { plugin_id } => Some(("disable", plugin_id)),
+                BridgeCommand::ReloadPlugin { plugin_id } => Some(("reload", plugin_id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Selecting a plugin in the settings pane and tapping its Reload control sends exactly one
+    /// `ReloadPlugin` for that id, shows the reload as pending with the controls disabled, and
+    /// then shows the bridge's result: the action status, the daemon-refreshed list row, and the
+    /// restarted runtime's panel. This mirrors upstream's settings action, which marks the row
+    /// pending and disables the item while the reload runs (packages/app/src/plugins/gallery/
+    /// menus.tsx:300-306) and then replaces the row with the reloaded plugin and reports success
+    /// (packages/app/src/plugins/gallery/actions.ts:52-66).
+    #[test]
+    fn scripted_tap_on_plugin_settings_reload_sends_reload_and_shows_the_reloaded_plugin() {
+        let mut scene_state = State::default();
+        scenes::live_plugin_panel_scene(&mut scene_state);
+        let mut before_reload = scene_state.plugin_runtime_snapshots.clone();
+        before_reload[0].panels[0].tree = Some(scenes::live_counter_tree(3, 2, 3));
+        // The reload restarts the client runtime: a fresh first render, and the previous
+        // runtime's cleanup ran.
+        let mut after_reload = scene_state.plugin_runtime_snapshots;
+        after_reload[0].panels[0].tree = Some(scenes::live_counter_tree(1, 0, 1));
+        after_reload[0].last_shutdown_cleanup_invoked = true;
+
+        // Another plugin starts out selected, so the script has to select `local-example`.
+        prepare_state(|state| state.selected_plugin = "scratch-notes".to_owned());
+        let commands = arm_bridge(
+            vec![
+                BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
+                    endpoint: "scripted test bridge".to_owned(),
+                }),
+                BridgeEvent::PluginList {
+                    plugins: vec![
+                        local_example_installation("0.1.0"),
+                        scratch_notes_installation(),
+                    ],
+                },
+                BridgeEvent::PluginPanelsUpdated {
+                    plugins: before_reload,
+                },
+            ],
+            // The bridge reports the finished mutation, then the authoritative list refresh, and
+            // the panel supervisor republishes the restarted runtime.
+            vec![
+                (
+                    0.6,
+                    BridgeEvent::PluginActionFinished {
+                        plugin_id: "local-example".to_owned(),
+                        action: PluginActionKind::Reload,
+                        outcome: PluginActionOutcome::Succeeded,
+                    },
+                ),
+                (
+                    0.6,
+                    BridgeEvent::PluginList {
+                        plugins: vec![
+                            local_example_installation("0.2.0"),
+                            scratch_notes_installation(),
+                        ],
+                    },
+                ),
+                (
+                    0.6,
+                    BridgeEvent::PluginPanelsUpdated {
+                        plugins: after_reload,
+                    },
+                ),
+            ],
+        );
+
+        let Some(replay) = replay(
+            "live-plugin-panel",
+            &fixture("plugin_settings_reload.json"),
+            &["selected", "reload-pending", "reloaded"],
+        ) else {
+            return;
+        };
+
+        assert_eq!(
+            plugin_settings_commands(&commands),
+            [
+                ("logs", "scratch-notes".to_owned()),
+                ("logs", "local-example".to_owned()),
+                ("reload", "local-example".to_owned()),
+            ],
+            "selecting reads the plugin's logs and the Reload tap sends one reload for its id"
+        );
+
+        let selected = &replay.trees_at[0];
+        assert!(any_text(selected, |text| text == "Recent logs · Local example"));
+        assert!(has_element(selected, "plugin-logs-loading-local-example"));
+        assert!(!has_element(selected, "plugin-operation-local-example"));
+        assert!(focusable(selected, "plugin-reload-local-example"));
+
+        let pending = &replay.trees_at[1];
+        assert_eq!(
+            text(pending, "plugin-operation-local-example"),
+            Some("Reload in progress")
+        );
+        assert!(
+            !focusable(pending, "plugin-reload-local-example"),
+            "Reload is disabled while the reload is in flight"
+        );
+        assert!(!focusable(pending, "plugin-toggle-local-example"));
+        assert!(
+            focusable(pending, "plugin-reload-scratch-notes"),
+            "only the reloading plugin's controls are disabled"
+        );
+        assert_eq!(
+            label(pending, "plugin-select-local-example"),
+            Some("Local example · 0.1.0, plugin-examples/local-plugin")
+        );
+        assert_eq!(
+            text(pending, "root-panel-1-status"),
+            Some("RPC counter: 2\nplugin subprocess")
+        );
+
+        for (tree, when) in [
+            (&replay.trees_at[2], "reloaded mark"),
+            (&replay.tree, "end"),
+        ] {
+            assert_eq!(
+                text(tree, "plugin-operation-local-example"),
+                Some("Reload succeeded"),
+                "{when}"
+            );
+            assert!(focusable(tree, "plugin-reload-local-example"), "{when}");
+            assert_eq!(
+                label(tree, "plugin-select-local-example"),
+                Some("Local example · 0.2.0, plugin-examples/local-plugin"),
+                "{when}: the row shows the daemon-refreshed installation"
+            );
+            assert_eq!(
+                text(tree, "plugin-status-local-example"),
+                Some("ID: local-example · Status: Running · Enabled"),
+                "{when}"
+            );
+            assert_eq!(
+                text(tree, "root-panel-1-status"),
+                Some("RPC counter: 0\nThe RPC has not run yet."),
+                "{when}: the panel shows the restarted runtime's first render"
+            );
+            assert_eq!(
+                label(tree, "root-panel-2-increment"),
+                Some("Increment plugin counter, currently 0"),
+                "{when}"
+            );
+        }
+
+        let observed = &replay.observed;
+        assert_eq!(observed.selected_plugin, "local-example");
+        assert_eq!(
+            observed.plugin_actions.get("local-example"),
+            Some(&PluginActionState {
+                action: PluginActionKind::Reload,
+                status: PluginActionStatus::Succeeded,
+            })
+        );
+        assert_eq!(observed.visible_error, None);
+        assert!(
+            observed.outgoing_actions.is_empty(),
+            "live reload never records a mock action"
+        );
+    }
+
+    #[test]
+    fn primary_flow_fixture_replays_navigation_prompt_interrupt_and_counter() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ui/primary_flow.json");
+        let Some(replay) = replay("default", &script, &["primary-flow-complete"]) else {
+            return;
+        };
+
+        let observed = &replay.observed;
+        assert_eq!(observed.selected_workspace, "ws-paseo");
+        assert_eq!(observed.selected_agent, "agent-claude");
+        assert_eq!(
+            observed.outgoing_actions,
+            [
+                MockOutgoingAction::PromptSubmitted {
+                    workspace_id: "ws-paseo".to_owned(),
+                    agent_id: "agent-claude".to_owned(),
+                    prompt: "hello from headless".to_owned(),
+                },
+                MockOutgoingAction::InterruptRequested {
+                    workspace_id: "ws-paseo".to_owned(),
+                    agent_id: "agent-claude".to_owned(),
+                },
+                MockOutgoingAction::PluginCounterIncrementRequested {
+                    plugin_id: "local-example".to_owned(),
+                    input_value: 0,
+                },
+            ]
+        );
+        assert_eq!(observed.counter_value, 1);
+        assert!(observed.composer_text.is_empty());
+
+        let complete = &replay.trees_at[0];
+        assert!(any_text(complete, |text| text == "hello from headless"));
+        assert_eq!(
+            label(complete, "plugin-counter-increment"),
+            Some("Increment plugin counter, currently 1")
+        );
+    }
+}
