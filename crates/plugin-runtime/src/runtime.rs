@@ -1,0 +1,1507 @@
+use crate::host::{
+    HostStateHandle, PluginHostState, create_handler_context, create_server_context,
+    install_console,
+};
+use crate::jobs::PluginJobExecutor;
+use crate::loader::PluginModuleLoader;
+use crate::{
+    PluginError, PluginLogEntry, PluginLogSink, PluginLogStore, RpcMethodDescriptor,
+    RuntimePluginBundle,
+};
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::error::{EngineError, RuntimeLimitError};
+use boa_engine::job::JobExecutor;
+use boa_engine::object::builtins::{JsFunction, JsPromise};
+use boa_engine::string::CodePoint;
+use boa_engine::{
+    Context, JsBigInt, JsError, JsNativeError, JsObject, JsString, JsValue, js_string,
+};
+use paseo_plugin_compiler::CompiledPlugin;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+/// Maximum loop iterations that one Boa call frame in a plugin may execute.
+///
+/// Boa 0.22 enforces this budget from its `Opcode::IncrementLoopIteration`
+/// instruction and raises the uncatchable
+/// `RuntimeLimitError::LoopIteration` engine error when it is exceeded. The
+/// separate promise-job pump remains bounded at `MAX_JOBS_PER_PUMP`; together
+/// these finite budgets prevent synchronous `for`/`while` loops and endless
+/// promise reaction chains from blocking module evaluation, RPC invocation,
+/// cleanup, or host shutdown. One million iterations is deliberately generous
+/// for ordinary control flow while keeping a stuck plugin responsive in tests
+/// and process shutdown.
+pub const PLUGIN_LOOP_ITERATION_LIMIT: u64 = 1_000_000;
+
+/// Maximum JavaScript function recursion depth. This matches Boa 0.22's
+/// default, but is configured explicitly so plugin execution does not depend
+/// on upstream defaults remaining finite.
+pub const PLUGIN_RECURSION_LIMIT: usize = 512;
+
+/// Maximum Boa VM stack size. This matches Boa 0.22's default, but is
+/// configured explicitly for the same reason as the recursion limit.
+pub const PLUGIN_STACK_SIZE_LIMIT: usize = 1024 * 10;
+
+/// Depth ticket budget used by serde_json's framed decoder. Each object or
+/// array start consumes one ticket before its contents are parsed.
+const FRAMED_JSON_DECODER_DEPTH_LIMIT: usize = 128;
+
+/// serde_json reports `recursion limit exceeded` when the final depth ticket
+/// is consumed, so a valid frame can contain at most one fewer nested
+/// container than the decoder's configured ticket budget.
+const FRAMED_JSON_CONTAINER_CAPACITY: usize = FRAMED_JSON_DECODER_DEPTH_LIMIT - 1;
+
+/// The JSON-lines `PluginHostEvent` is itself one JSON object envelope around
+/// the RPC output payload.
+const PLUGIN_HOST_EVENT_ENVELOPE_DEPTH: usize = 1;
+
+/// Maximum nested object/array containers in plugin RPC output. This leaves
+/// enough serde_json recursion budget for the framed `PluginHostEvent`
+/// envelope, so every accepted success remains decodable by the parent.
+pub const PLUGIN_JSON_DEPTH_LIMIT: usize =
+    FRAMED_JSON_CONTAINER_CAPACITY - PLUGIN_HOST_EVENT_ENVELOPE_DEPTH;
+
+pub const PLUGIN_JSON_SERIALIZED_SIZE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Result of a graceful runtime shutdown. `cleanup_error` is structured
+/// evidence of failure; a completed process shutdown is not represented as a
+/// successful cleanup when this field is set.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginShutdownReport {
+    pub cleanup_invoked: bool,
+    pub cleanup_error: Option<PluginError>,
+}
+
+enum ControlMessage {
+    Invoke {
+        method: String,
+        input: Option<Value>,
+        respond: Sender<Result<Option<Value>, PluginError>>,
+    },
+    Shutdown {
+        respond: Sender<Result<PluginShutdownReport, PluginError>>,
+    },
+}
+
+/// Owner-side handle for one server plugin runtime.
+///
+/// Every Boa `Context`, module, function, and value is created, used, and
+/// dropped on the dedicated worker thread spawned by `start*`. This handle
+/// carries only owned serializable values and synchronization primitives.
+pub struct PluginRuntime {
+    plugin_id: String,
+    commands: Sender<ControlMessage>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    log_store: PluginLogStore,
+    methods: Arc<Mutex<Vec<RpcMethodDescriptor>>>,
+    shutdown_report: Arc<Mutex<Option<PluginShutdownReport>>>,
+    shutdown_lock: Mutex<()>,
+    control_lock: Mutex<()>,
+    accepting_control: AtomicBool,
+}
+
+impl PluginRuntime {
+    /// Starts a compiled plugin server contribution on a dedicated Boa thread.
+    pub fn start(compiled: &CompiledPlugin) -> Result<Self, PluginError> {
+        let bundle = RuntimePluginBundle::from_compiled(compiled)?;
+        Self::start_bundle(bundle)
+    }
+
+    /// Starts an owned serializable bundle with an in-memory bounded log tail.
+    pub fn start_bundle(bundle: RuntimePluginBundle) -> Result<Self, PluginError> {
+        let store = PluginLogStore::default();
+        let sink = PluginLogSink::memory(store.clone());
+        Self::start_bundle_with_log_sink(bundle, sink, store)
+    }
+
+    /// Starts a bundle with a custom owned log sink. Process hosts use this to
+    /// forward logs as protocol events while tests and the daemon can use the
+    /// memory sink.
+    pub fn start_bundle_with_log_sink(
+        bundle: RuntimePluginBundle,
+        log_sink: PluginLogSink,
+        log_store: PluginLogStore,
+    ) -> Result<Self, PluginError> {
+        let plugin_id = bundle.plugin_id.clone();
+        let (commands, command_rx) = channel::<ControlMessage>();
+        let (initialize_tx, initialize_rx) =
+            channel::<Result<Vec<RpcMethodDescriptor>, PluginError>>();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+
+        let worker = thread::Builder::new()
+            .name(format!("paseo-plugin-{plugin_id}"))
+            .spawn(move || worker_main(bundle, command_rx, initialize_tx, log_sink))
+            .map_err(|error| {
+                PluginError::transport(format!(
+                    "failed to spawn dedicated plugin runtime thread: {error}"
+                ))
+            })?;
+
+        let initialized = match initialize_rx.recv() {
+            Ok(initialized) => initialized,
+            Err(_) => {
+                let _ = worker.join();
+                return Err(PluginError::transport(
+                    "plugin runtime thread exited before initialization",
+                ));
+            }
+        };
+        let descriptors = match initialized {
+            Ok(descriptors) => descriptors,
+            Err(error) => {
+                let _ = worker.join();
+                return Err(error);
+            }
+        };
+        *methods
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = descriptors;
+
+        Ok(Self {
+            plugin_id,
+            commands,
+            worker: Mutex::new(Some(worker)),
+            log_store,
+            methods,
+            shutdown_report: Arc::new(Mutex::new(None)),
+            shutdown_lock: Mutex::new(()),
+            control_lock: Mutex::new(()),
+            accepting_control: AtomicBool::new(true),
+        })
+    }
+
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    /// RPC method metadata captured at initialization. Output schemas are for
+    /// caller-side validation; worker invocation returns handler output raw.
+    pub fn methods(&self) -> Vec<RpcMethodDescriptor> {
+        self.methods
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Bounded owned log tail for this runtime instance.
+    pub fn logs(&self) -> Vec<PluginLogEntry> {
+        self.log_store.snapshot()
+    }
+
+    /// Validates an output on the caller side using initialization metadata.
+    /// This does not execute JavaScript and is not part of worker-side RPC
+    /// input validation.
+    pub fn validate_output(&self, method: &str, output: &Value) -> Result<Value, PluginError> {
+        let methods = self.methods();
+        let Some(descriptor) = methods.iter().find(|descriptor| descriptor.name == method) else {
+            return Err(PluginError::RpcUnknownMethod {
+                method: method.to_owned(),
+            });
+        };
+        descriptor
+            .output
+            .validate(output)
+            .map_err(|message| PluginError::RpcSchema {
+                method: method.to_owned(),
+                message: format!("plugin {:?}: {message}", self.plugin_id),
+            })
+    }
+
+    /// Invokes a registered server RPC. The input is validated inside the
+    /// plugin worker before the JavaScript handler is called. The returned
+    /// output is raw handler output for caller-side validation.
+    pub fn invoke(&self, method: &str, input: Value) -> Result<Option<Value>, PluginError> {
+        let (respond, response) = channel();
+        {
+            let _control = self
+                .control_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.accepting_control.load(Ordering::SeqCst) {
+                return Err(PluginError::transport("plugin runtime is stopping"));
+            }
+            self.commands
+                .send(ControlMessage::Invoke {
+                    method: method.to_owned(),
+                    input: Some(input),
+                    respond,
+                })
+                .map_err(|_| PluginError::transport("plugin runtime is stopped"))?;
+        }
+        response
+            .recv()
+            .map_err(|_| PluginError::transport("plugin runtime stopped during RPC invocation"))?
+    }
+
+    /// Gracefully shuts the runtime down. Cleanup is invoked at most once;
+    /// repeated calls return the first report.
+    pub fn shutdown(&self) -> Result<PluginShutdownReport, PluginError> {
+        let _guard = self
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(report) = self
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return Ok(report);
+        }
+
+        let (respond, response) = channel();
+        {
+            let _control = self
+                .control_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.accepting_control.store(false, Ordering::SeqCst);
+            self.commands
+                .send(ControlMessage::Shutdown { respond })
+                .map_err(|_| PluginError::transport("plugin runtime is already stopped"))?;
+        }
+        let report = response
+            .recv()
+            .map_err(|_| PluginError::transport("plugin runtime stopped during shutdown"))??;
+
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
+        *self
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report.clone());
+        Ok(report)
+    }
+}
+
+impl std::fmt::Debug for PluginRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginRuntime")
+            .field("plugin_id", &self.plugin_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PluginRuntime {
+    fn drop(&mut self) {
+        if self
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+        {
+            let (respond, response) = channel();
+            let sent = {
+                let _control = self
+                    .control_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.accepting_control.store(false, Ordering::SeqCst);
+                self.commands
+                    .send(ControlMessage::Shutdown { respond })
+                    .is_ok()
+            };
+            if sent {
+                let _ = response.recv();
+            }
+        }
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn worker_main(
+    bundle: RuntimePluginBundle,
+    commands: Receiver<ControlMessage>,
+    initialize: Sender<Result<Vec<RpcMethodDescriptor>, PluginError>>,
+    log_sink: PluginLogSink,
+) {
+    let mut worker = match PluginWorker::new(bundle, log_sink) {
+        Ok(worker) => worker,
+        Err(error) => {
+            let _ = initialize.send(Err(error));
+            return;
+        }
+    };
+    let descriptors = worker.method_descriptors();
+    if initialize.send(Ok(descriptors)).is_err() {
+        return;
+    }
+
+    for command in commands {
+        match command {
+            ControlMessage::Invoke {
+                method,
+                input,
+                respond,
+            } => {
+                let _ = respond.send(worker.invoke(&method, input));
+            }
+            ControlMessage::Shutdown { respond } => {
+                let _ = respond.send(worker.shutdown());
+                break;
+            }
+        }
+    }
+}
+
+struct PluginWorker {
+    context: Context,
+    executor: Rc<PluginJobExecutor>,
+    state: HostStateHandle,
+    json_traversal: JsonTraversalIntrinsics,
+}
+
+impl PluginWorker {
+    fn new(bundle: RuntimePluginBundle, log_sink: PluginLogSink) -> Result<Self, PluginError> {
+        let entry_key = bundle.server.entry.clone();
+        let loader = Rc::new(PluginModuleLoader::new(bundle.server));
+        let executor = Rc::new(PluginJobExecutor::new());
+        let mut context = Context::builder()
+            .module_loader(loader.clone())
+            .job_executor(executor.clone())
+            .build()
+            .map_err(|error| {
+                PluginError::invalid_bundle(format!("failed to initialize Boa context: {error}"))
+            })?;
+        {
+            let limits = context.runtime_limits_mut();
+            limits.set_loop_iteration_limit(PLUGIN_LOOP_ITERATION_LIMIT);
+            limits.set_recursion_limit(PLUGIN_RECURSION_LIMIT);
+            limits.set_stack_size_limit(PLUGIN_STACK_SIZE_LIMIT);
+        }
+        let json_traversal = capture_json_traversal_intrinsics(&mut context)?;
+
+        let state = HostStateHandle(Rc::new(std::cell::RefCell::new(PluginHostState::new(
+            bundle.plugin_id,
+            log_sink,
+        ))));
+        context.insert_data(state.clone());
+        install_console(&mut context).map_err(|error| {
+            PluginError::invalid_bundle(format!("failed to install plugin console: {error}"))
+        })?;
+
+        let module =
+            loader
+                .parse_entry(&mut context)
+                .map_err(|error| PluginError::ModuleParse {
+                    module: entry_key.clone(),
+                    message: error.to_string(),
+                })?;
+        load_link_evaluate(&module, &entry_key, &mut context, &executor)?;
+        initialize_contribution(&module, &entry_key, &mut context, &executor, &state)?;
+
+        Ok(Self {
+            context,
+            executor,
+            state,
+            json_traversal,
+        })
+    }
+
+    fn method_descriptors(&self) -> Vec<RpcMethodDescriptor> {
+        self.state.0.borrow().method_descriptors()
+    }
+
+    fn invoke(&mut self, method: &str, input: Option<Value>) -> Result<Option<Value>, PluginError> {
+        let result = self.invoke_inner(method, input);
+        if result.is_err() {
+            self.executor.clear();
+        }
+        if let Err(error) = &result
+            && matches!(
+                error,
+                PluginError::RpcHandler { .. }
+                    | PluginError::UnsupportedModule { .. }
+                    | PluginError::ExecutionLimit { .. }
+                    | PluginError::Job { .. }
+            )
+        {
+            let (sink, plugin_id) = {
+                let state = self.state.0.borrow();
+                (state.log_sink.clone(), state.plugin_id.clone())
+            };
+            sink.emit(
+                crate::PluginLogStream::Runtime,
+                format!("plugin {plugin_id:?} RPC {method:?} failed: {error}"),
+            );
+        }
+        result
+    }
+
+    fn invoke_inner(
+        &mut self,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<Option<Value>, PluginError> {
+        let (input_shape, handler) = {
+            let state = self.state.0.borrow();
+            let Some(registration) = state.registrations.get(method) else {
+                return Err(PluginError::RpcUnknownMethod {
+                    method: method.to_owned(),
+                });
+            };
+            (registration.input.clone(), registration.handler.clone())
+        };
+
+        let input = input.unwrap_or(Value::Null);
+        let normalized =
+            input_shape
+                .validate(&input)
+                .map_err(|message| PluginError::RpcInputValidation {
+                    method: method.to_owned(),
+                    message,
+                })?;
+        let input_js = JsValue::from_json(&normalized, &mut self.context).map_err(|error| {
+            PluginError::RpcSchema {
+                method: method.to_owned(),
+                message: format!("failed to convert validated input to JavaScript: {error}"),
+            }
+        })?;
+        let handler_context = create_handler_context(&mut self.context);
+        let result = handler
+            .call(
+                &JsValue::undefined(),
+                &[input_js, handler_context.into()],
+                &mut self.context,
+            )
+            .map_err(|error| {
+                js_error_as_plugin("rpc invocation", &error, |message| {
+                    rpc_handler_error(method, message)
+                })
+            })?;
+
+        let method_for_rejection = method.to_owned();
+        let settled = settle_maybe_promise(
+            result,
+            &mut self.context,
+            &self.executor,
+            "rpc invocation",
+            move |message| rpc_handler_error(&method_for_rejection, message),
+        )?;
+        let serialization_result =
+            serialize_json_transport(settled, &self.json_traversal, &mut self.context)
+                .map_err(|error| serialization_error_as_plugin(method, error));
+        let drain_result = drain_serialization_jobs(&mut self.context, &self.executor);
+
+        match (serialization_result, drain_result) {
+            (Err(serialization_error), Err(_)) => Err(serialization_error),
+            (_, Err(job_error)) => Err(job_error),
+            (Err(serialization_error), Ok(())) => Err(serialization_error),
+            (Ok(output), Ok(())) => Ok(output),
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<PluginShutdownReport, PluginError> {
+        let cleanup = {
+            let mut state = self.state.0.borrow_mut();
+            if state.cleanup_invoked {
+                return Ok(PluginShutdownReport {
+                    cleanup_invoked: false,
+                    cleanup_error: None,
+                });
+            }
+            state.cleanup_invoked = true;
+            state.cleanup.take()
+        };
+
+        let Some(cleanup) = cleanup else {
+            return Ok(PluginShutdownReport {
+                cleanup_invoked: false,
+                cleanup_error: Some(PluginError::Cleanup {
+                    message: "plugin cleanup function was not registered".to_owned(),
+                }),
+            });
+        };
+
+        let result = cleanup
+            .call(&JsValue::undefined(), &[], &mut self.context)
+            .map_err(|error| {
+                runtime_limit_error("cleanup", &error).unwrap_or_else(|| PluginError::Cleanup {
+                    message: format!("plugin cleanup threw: {}", describe_js_error(&error)),
+                })
+            });
+        let cleanup_error = match result {
+            Err(error) => Some(error),
+            Ok(value) => settle_maybe_promise(
+                value,
+                &mut self.context,
+                &self.executor,
+                "cleanup",
+                |message| PluginError::Cleanup { message },
+            )
+            .err(),
+        };
+
+        if let Some(error) = &cleanup_error {
+            let (sink, plugin_id) = {
+                let state = self.state.0.borrow();
+                (state.log_sink.clone(), state.plugin_id.clone())
+            };
+            sink.emit(
+                crate::PluginLogStream::Runtime,
+                format!("plugin {plugin_id:?} cleanup failed: {error}"),
+            );
+        }
+
+        Ok(PluginShutdownReport {
+            cleanup_invoked: true,
+            cleanup_error,
+        })
+    }
+}
+
+struct JsonTraversalIntrinsics {
+    object_keys: JsFunction,
+    array_is_array: JsFunction,
+    json_is_raw_json: JsFunction,
+    reflect_get: JsFunction,
+}
+
+#[derive(Debug)]
+enum JsonSerializationError {
+    Js(JsError),
+    DepthLimit,
+    SizeLimit,
+}
+
+impl From<JsError> for JsonSerializationError {
+    fn from(error: JsError) -> Self {
+        Self::Js(error)
+    }
+}
+
+fn json_type_error(message: impl Into<String>) -> JsonSerializationError {
+    JsonSerializationError::Js(JsError::from_native(
+        JsNativeError::typ().with_message(message.into()),
+    ))
+}
+
+fn capture_json_traversal_intrinsics(
+    context: &mut Context,
+) -> Result<JsonTraversalIntrinsics, PluginError> {
+    let object = capture_global_object(context, "Object")?;
+    let array = capture_global_object(context, "Array")?;
+    let json = context.intrinsics().objects().json();
+    let reflect = context.intrinsics().objects().reflect();
+    Ok(JsonTraversalIntrinsics {
+        object_keys: capture_intrinsic_function(&object, "keys", context)?,
+        array_is_array: capture_intrinsic_function(&array, "isArray", context)?,
+        json_is_raw_json: capture_intrinsic_function(&json, "isRawJSON", context)?,
+        reflect_get: capture_intrinsic_function(&reflect, "get", context)?,
+    })
+}
+
+fn capture_global_object(
+    context: &mut Context,
+    name: &'static str,
+) -> Result<JsObject, PluginError> {
+    let value = context
+        .global_object()
+        .get(JsString::from(name), context)
+        .map_err(|error| {
+            PluginError::invalid_bundle(format!("failed to read Boa {name} intrinsic: {error}"))
+        })?;
+    value.as_object().ok_or_else(|| {
+        PluginError::invalid_bundle(format!("Boa {name} intrinsic is not an object"))
+    })
+}
+
+fn capture_intrinsic_function(
+    object: &JsObject,
+    name: &'static str,
+    context: &mut Context,
+) -> Result<JsFunction, PluginError> {
+    let value = object.get(JsString::from(name), context).map_err(|error| {
+        PluginError::invalid_bundle(format!("failed to read Boa {name} intrinsic: {error}"))
+    })?;
+    let Some(function) = value.as_object() else {
+        return Err(PluginError::invalid_bundle(format!(
+            "Boa {name} intrinsic is not an object"
+        )));
+    };
+    JsFunction::from_object(function)
+        .ok_or_else(|| PluginError::invalid_bundle(format!("Boa {name} intrinsic is not callable")))
+}
+
+enum ResolvedJsonValue {
+    Undefined,
+    Leaf { value: Value, serialized_len: usize },
+    Container(JsObject),
+}
+
+enum ContainerFrame {
+    Object {
+        holder: JsObject,
+        keys: Vec<JsString>,
+        next_key: usize,
+        pending_key: Option<JsString>,
+        members: serde_json::Map<String, Value>,
+        items_started: usize,
+    },
+    Array {
+        holder: JsObject,
+        len: u64,
+        next_index: u64,
+        items: Vec<Value>,
+        items_started: usize,
+    },
+}
+
+impl ContainerFrame {
+    fn object(&self) -> &JsObject {
+        match self {
+            Self::Object { holder, .. } | Self::Array { holder, .. } => holder,
+        }
+    }
+
+    fn next_item(&mut self) -> Option<(JsObject, JsString)> {
+        match self {
+            Self::Object {
+                holder,
+                keys,
+                next_key,
+                pending_key,
+                ..
+            } => {
+                let key = keys.get(*next_key)?.clone();
+                *next_key += 1;
+                *pending_key = Some(key.clone());
+                Some((holder.clone(), key))
+            }
+            Self::Array {
+                holder,
+                len,
+                next_index,
+                ..
+            } => {
+                if *next_index >= *len {
+                    return None;
+                }
+                let index = *next_index;
+                *next_index += 1;
+                Some((holder.clone(), JsString::from(index.to_string())))
+            }
+        }
+    }
+
+    fn begin_item(&mut self, serialized_size: &mut usize) -> Result<(), JsonSerializationError> {
+        let (items_started, key) = match self {
+            Self::Object {
+                pending_key,
+                items_started,
+                ..
+            } => (items_started, pending_key.as_ref()),
+            Self::Array { items_started, .. } => (items_started, None),
+        };
+        if *items_started > 0 {
+            add_json_size(serialized_size, 1)?;
+        }
+        if let Some(key) = key {
+            add_json_size(serialized_size, json_string_literal_len(key)?)?;
+            add_json_size(serialized_size, 1)?;
+        }
+        *items_started += 1;
+        Ok(())
+    }
+
+    fn finish_item(&mut self, value: Value) -> Result<(), JsonSerializationError> {
+        match self {
+            Self::Object {
+                pending_key,
+                members,
+                ..
+            } => {
+                let Some(key) = pending_key.take() else {
+                    return Err(json_type_error(
+                        "internal JSON serializer state is missing an object key",
+                    ));
+                };
+                let key = key.to_std_string().map_err(|error| {
+                    json_type_error(format!("object key is not valid UTF-16: {error}"))
+                })?;
+                members.insert(key, value);
+            }
+            Self::Array { items, .. } => items.push(value),
+        }
+        Ok(())
+    }
+
+    fn discard_pending_key(&mut self) {
+        if let Self::Object { pending_key, .. } = self {
+            *pending_key = None;
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Object { members, .. } => Value::Object(members),
+            Self::Array { items, .. } => Value::Array(items),
+        }
+    }
+}
+
+struct BoundedJsonSerializer<'a> {
+    intrinsics: &'a JsonTraversalIntrinsics,
+    active_objects: HashSet<JsObject>,
+    frames: Vec<ContainerFrame>,
+    serialized_size: usize,
+}
+
+impl<'a> BoundedJsonSerializer<'a> {
+    fn new(intrinsics: &'a JsonTraversalIntrinsics) -> Self {
+        Self {
+            intrinsics,
+            active_objects: HashSet::new(),
+            frames: Vec::new(),
+            serialized_size: 0,
+        }
+    }
+
+    fn serialize(
+        mut self,
+        value: JsValue,
+        context: &mut Context,
+    ) -> Result<Option<Value>, JsonSerializationError> {
+        let root_key = js_string!();
+        match self.resolve_value(value, &root_key, context)? {
+            ResolvedJsonValue::Undefined => Ok(None),
+            ResolvedJsonValue::Leaf {
+                value,
+                serialized_len,
+            } => {
+                self.add_size(serialized_len)?;
+                Ok(Some(value))
+            }
+            ResolvedJsonValue::Container(object) => {
+                self.push_container(object, context)?;
+                self.finish_containers(context).map(Some)
+            }
+        }
+    }
+
+    fn finish_containers(
+        &mut self,
+        context: &mut Context,
+    ) -> Result<Value, JsonSerializationError> {
+        loop {
+            let next = self
+                .frames
+                .last_mut()
+                .ok_or_else(|| json_type_error("internal JSON serializer frame stack is empty"))?
+                .next_item();
+            if let Some((holder, key)) = next {
+                match self.resolve_value(holder.get(key.clone(), context)?, &key, context)? {
+                    ResolvedJsonValue::Undefined => self.finish_undefined_item()?,
+                    ResolvedJsonValue::Leaf {
+                        value,
+                        serialized_len,
+                    } => self.finish_leaf_item(value, serialized_len)?,
+                    ResolvedJsonValue::Container(object) => {
+                        self.push_container(object, context)?;
+                    }
+                }
+                continue;
+            }
+
+            self.add_size(1)?;
+            let Some(frame) = self.frames.pop() else {
+                return Err(json_type_error(
+                    "internal JSON serializer frame stack is empty",
+                ));
+            };
+            let object = frame.object().clone();
+            self.active_objects.remove(&object);
+            let completed = frame.into_value();
+            if self.frames.is_empty() {
+                return Ok(completed);
+            }
+            self.finish_completed_container(completed)?;
+        }
+    }
+
+    fn finish_undefined_item(&mut self) -> Result<(), JsonSerializationError> {
+        let is_array = matches!(self.frames.last(), Some(ContainerFrame::Array { .. }));
+        if is_array {
+            return self.finish_leaf_item(Value::Null, 4);
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            frame.discard_pending_key();
+        }
+        Ok(())
+    }
+
+    fn finish_leaf_item(
+        &mut self,
+        value: Value,
+        serialized_len: usize,
+    ) -> Result<(), JsonSerializationError> {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.begin_item(&mut self.serialized_size)?;
+        }
+        self.add_size(serialized_len)?;
+        self.finish_completed_container(value)
+    }
+
+    fn finish_completed_container(&mut self, value: Value) -> Result<(), JsonSerializationError> {
+        let Some(frame) = self.frames.last_mut() else {
+            return Err(json_type_error(
+                "internal JSON serializer frame stack is empty",
+            ));
+        };
+        frame.finish_item(value)
+    }
+
+    fn push_container(
+        &mut self,
+        object: JsObject,
+        context: &mut Context,
+    ) -> Result<(), JsonSerializationError> {
+        if self.frames.len() >= PLUGIN_JSON_DEPTH_LIMIT {
+            return Err(JsonSerializationError::DepthLimit);
+        }
+        if !self.active_objects.insert(object.clone()) {
+            return Err(json_type_error("cyclic object value"));
+        }
+        let frame = match self.create_container_frame(&object, context) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.active_objects.remove(&object);
+                return Err(error);
+            }
+        };
+        if let Some(parent) = self.frames.last_mut() {
+            parent.begin_item(&mut self.serialized_size)?;
+        }
+        self.add_size(1)?;
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    fn create_container_frame(
+        &self,
+        object: &JsObject,
+        context: &mut Context,
+    ) -> Result<ContainerFrame, JsonSerializationError> {
+        if self.is_array(object, context)? {
+            let len = object
+                .get(js_string!("length"), context)?
+                .to_length(context)?;
+            Ok(ContainerFrame::Array {
+                holder: object.clone(),
+                len,
+                next_index: 0,
+                items: Vec::new(),
+                items_started: 0,
+            })
+        } else {
+            Ok(ContainerFrame::Object {
+                holder: object.clone(),
+                keys: self.object_keys(object, context)?,
+                next_key: 0,
+                pending_key: None,
+                members: serde_json::Map::new(),
+                items_started: 0,
+            })
+        }
+    }
+
+    fn is_array(
+        &self,
+        object: &JsObject,
+        context: &mut Context,
+    ) -> Result<bool, JsonSerializationError> {
+        let result = self.intrinsics.array_is_array.call(
+            &JsValue::undefined(),
+            &[object.clone().into()],
+            context,
+        )?;
+        result.as_boolean().ok_or_else(|| {
+            json_type_error("Array.isArray returned a non-boolean serialization helper result")
+        })
+    }
+
+    fn is_raw_json(
+        &self,
+        object: &JsObject,
+        context: &mut Context,
+    ) -> Result<bool, JsonSerializationError> {
+        let result = self.intrinsics.json_is_raw_json.call(
+            &JsValue::undefined(),
+            &[object.clone().into()],
+            context,
+        )?;
+        result.as_boolean().ok_or_else(|| {
+            json_type_error("JSON.isRawJSON returned a non-boolean serialization helper result")
+        })
+    }
+
+    fn object_keys(
+        &self,
+        object: &JsObject,
+        context: &mut Context,
+    ) -> Result<Vec<JsString>, JsonSerializationError> {
+        let keys = self.intrinsics.object_keys.call(
+            &JsValue::undefined(),
+            &[object.clone().into()],
+            context,
+        )?;
+        let Some(keys) = keys.as_object() else {
+            return Err(json_type_error(
+                "Object.keys returned a non-object serialization helper result",
+            ));
+        };
+        let len = keys
+            .get(js_string!("length"), context)?
+            .to_length(context)?;
+        let mut result = Vec::new();
+        for index in 0..len {
+            let key = keys.get(index, context)?;
+            let Some(key) = key.as_string() else {
+                return Err(json_type_error(
+                    "Object.keys returned a non-string property key",
+                ));
+            };
+            result.push(key);
+        }
+        Ok(result)
+    }
+
+    fn resolve_value(
+        &self,
+        initial: JsValue,
+        key: &JsString,
+        context: &mut Context,
+    ) -> Result<ResolvedJsonValue, JsonSerializationError> {
+        let mut value = initial;
+        if value.is_object() || value.is_bigint() {
+            let to_json = self.get_to_json_property(&value, context)?;
+            if let Some(callable) = to_json.as_callable() {
+                value = callable.call(&value, &[key.clone().into()], context)?;
+            }
+        }
+
+        if let Some(object) = value.as_object() {
+            if object.is::<f64>() {
+                value = value.to_number(context)?.into();
+            } else if object.is::<JsString>() {
+                value = value.to_string(context)?.into();
+            } else if let Some(boolean) = object.downcast_ref::<bool>() {
+                value = (*boolean).into();
+            } else if let Some(bigint) = object.downcast_ref::<JsBigInt>() {
+                value = bigint.clone().into();
+            } else if self.is_raw_json(&object, context)? {
+                return raw_json_leaf(&object, self.serialized_size, self.frames.len(), context);
+            }
+        }
+
+        if value.is_null() {
+            return Ok(ResolvedJsonValue::Leaf {
+                value: Value::Null,
+                serialized_len: 4,
+            });
+        }
+        if let Some(boolean) = value.as_boolean() {
+            return Ok(ResolvedJsonValue::Leaf {
+                value: Value::Bool(boolean),
+                serialized_len: if boolean { 4 } else { 5 },
+            });
+        }
+        if let Some(string) = value.as_string() {
+            return string_leaf(&string, self.serialized_size);
+        }
+        if let Some(number) = value.as_number() {
+            if number.is_finite() {
+                let rendered = value.to_string(context)?.to_std_string_escaped();
+                return json_text_leaf(&rendered);
+            }
+            return Ok(ResolvedJsonValue::Leaf {
+                value: Value::Null,
+                serialized_len: 4,
+            });
+        }
+        if value.is_bigint() {
+            return Err(json_type_error("cannot serialize bigint to JSON"));
+        }
+        if let Some(object) = value.as_object()
+            && !object.is_callable()
+        {
+            return Ok(ResolvedJsonValue::Container(object));
+        }
+        Ok(ResolvedJsonValue::Undefined)
+    }
+
+    fn get_to_json_property(
+        &self,
+        value: &JsValue,
+        context: &mut Context,
+    ) -> Result<JsValue, JsonSerializationError> {
+        let target = if let Some(object) = value.as_object() {
+            object.clone()
+        } else {
+            value.to_object(context)?
+        };
+        Ok(self.intrinsics.reflect_get.call(
+            &JsValue::undefined(),
+            &[target.into(), js_string!("toJSON").into(), value.clone()],
+            context,
+        )?)
+    }
+
+    fn add_size(&mut self, bytes: usize) -> Result<(), JsonSerializationError> {
+        add_json_size(&mut self.serialized_size, bytes)
+    }
+}
+
+fn string_leaf(
+    string: &JsString,
+    serialized_size: usize,
+) -> Result<ResolvedJsonValue, JsonSerializationError> {
+    let serialized_len = json_string_literal_len(string)?;
+    reject_oversized_leaf(serialized_len, serialized_size)?;
+    let value = string
+        .to_std_string()
+        .map_err(|error| json_type_error(format!("string output is not valid UTF-16: {error}")))?;
+    Ok(ResolvedJsonValue::Leaf {
+        value: Value::String(value),
+        serialized_len,
+    })
+}
+
+fn raw_json_leaf(
+    object: &JsObject,
+    serialized_size: usize,
+    container_depth: usize,
+    context: &mut Context,
+) -> Result<ResolvedJsonValue, JsonSerializationError> {
+    let raw = object.get(js_string!("rawJSON"), context)?;
+    let Some(raw) = raw.as_string() else {
+        return Err(json_type_error(
+            "rawJSON object did not contain a string payload",
+        ));
+    };
+    reject_oversized_leaf(js_string_utf8_len(&raw)?, serialized_size)?;
+    let raw = raw
+        .to_std_string()
+        .map_err(|error| json_type_error(format!("rawJSON output is not valid UTF-16: {error}")))?;
+    let nested_depth = json_text_container_depth(&raw);
+    if container_depth
+        .checked_add(nested_depth)
+        .ok_or(JsonSerializationError::DepthLimit)?
+        > PLUGIN_JSON_DEPTH_LIMIT
+    {
+        return Err(JsonSerializationError::DepthLimit);
+    }
+    json_text_leaf(&raw)
+}
+
+fn json_text_container_depth(text: &str) -> usize {
+    let mut depth = 0_usize;
+    let mut maximum = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                maximum = maximum.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    maximum
+}
+
+fn js_string_utf8_len(string: &JsString) -> Result<usize, JsonSerializationError> {
+    let mut len = 0_usize;
+    for code_point in string.code_points() {
+        let bytes = match code_point {
+            CodePoint::Unicode(c) => c.len_utf8(),
+            CodePoint::UnpairedSurrogate(_) => 6,
+        };
+        len = len
+            .checked_add(bytes)
+            .ok_or(JsonSerializationError::SizeLimit)?;
+    }
+    Ok(len)
+}
+
+fn reject_oversized_leaf(
+    serialized_len: usize,
+    serialized_size: usize,
+) -> Result<(), JsonSerializationError> {
+    if serialized_len > PLUGIN_JSON_SERIALIZED_SIZE_LIMIT.saturating_sub(serialized_size) {
+        return Err(JsonSerializationError::SizeLimit);
+    }
+    Ok(())
+}
+
+fn json_text_leaf(text: &str) -> Result<ResolvedJsonValue, JsonSerializationError> {
+    let value = serde_json::from_str::<Value>(text).map_err(|error| {
+        json_type_error(format!(
+            "serialized primitive could not be decoded as transport JSON: {error}"
+        ))
+    })?;
+    Ok(ResolvedJsonValue::Leaf {
+        value,
+        serialized_len: text.len(),
+    })
+}
+
+fn json_string_literal_len(string: &JsString) -> Result<usize, JsonSerializationError> {
+    let mut len = 2_usize;
+    for code_point in string.code_points() {
+        let bytes = match code_point {
+            CodePoint::Unicode(
+                '\u{0008}' | '\u{0009}' | '\u{000a}' | '\u{000c}' | '\u{000d}' | '"' | '\\',
+            ) => 2,
+            CodePoint::Unicode(c) if c < '\u{0020}' => 6,
+            CodePoint::Unicode(c) => c.len_utf8(),
+            CodePoint::UnpairedSurrogate(_) => 6,
+        };
+        len = len
+            .checked_add(bytes)
+            .ok_or(JsonSerializationError::SizeLimit)?;
+    }
+    Ok(len)
+}
+
+fn add_json_size(used: &mut usize, bytes: usize) -> Result<(), JsonSerializationError> {
+    let next = used
+        .checked_add(bytes)
+        .ok_or(JsonSerializationError::SizeLimit)?;
+    if next > PLUGIN_JSON_SERIALIZED_SIZE_LIMIT {
+        return Err(JsonSerializationError::SizeLimit);
+    }
+    *used = next;
+    Ok(())
+}
+
+fn serialize_json_transport(
+    value: JsValue,
+    intrinsics: &JsonTraversalIntrinsics,
+    context: &mut Context,
+) -> Result<Option<Value>, JsonSerializationError> {
+    BoundedJsonSerializer::new(intrinsics).serialize(value, context)
+}
+
+fn serialization_error_as_plugin(method: &str, error: JsonSerializationError) -> PluginError {
+    match error {
+        JsonSerializationError::DepthLimit => PluginError::execution_limit(
+            "rpc output serialization",
+            "jsonDepth",
+            format!(
+                "nested object/array output exceeded the configured depth budget of {PLUGIN_JSON_DEPTH_LIMIT} containers"
+            ),
+        ),
+        JsonSerializationError::SizeLimit => PluginError::execution_limit(
+            "rpc output serialization",
+            "jsonSerializedSize",
+            format!(
+                "output exceeded the configured serialized size budget of {PLUGIN_JSON_SERIALIZED_SIZE_LIMIT} bytes"
+            ),
+        ),
+        JsonSerializationError::Js(error) => {
+            js_error_as_plugin("rpc output serialization", &error, |message| {
+                PluginError::rpc_transport(
+                    method,
+                    format!("RPC output is not JSON-transportable: {message}"),
+                )
+            })
+        }
+    }
+}
+
+fn drain_serialization_jobs(
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+) -> Result<(), PluginError> {
+    let result = pump_jobs(context, executor, "rpc output serialization");
+    if result.is_err() {
+        executor.clear();
+    }
+    result
+}
+
+fn runtime_limit_error(phase: impl Into<String>, error: &JsError) -> Option<PluginError> {
+    let Some(EngineError::RuntimeLimit(limit)) = error.as_engine() else {
+        return None;
+    };
+    let (limit_name, budget) = match *limit {
+        RuntimeLimitError::LoopIteration => (
+            "loopIteration",
+            format!(
+                "loop iteration budget of {PLUGIN_LOOP_ITERATION_LIMIT} iterations per Boa call frame"
+            ),
+        ),
+        RuntimeLimitError::Recursion => (
+            "recursion",
+            format!("recursion budget of {PLUGIN_RECURSION_LIMIT} calls"),
+        ),
+        RuntimeLimitError::StackSize => (
+            "stackSize",
+            format!("stack size budget of {PLUGIN_STACK_SIZE_LIMIT} values"),
+        ),
+    };
+    Some(PluginError::execution_limit(
+        phase,
+        limit_name,
+        format!("{limit}; configured {budget}"),
+    ))
+}
+
+fn js_error_as_plugin(
+    phase: impl Into<String>,
+    error: &JsError,
+    fallback: impl FnOnce(String) -> PluginError,
+) -> PluginError {
+    runtime_limit_error(phase, error).unwrap_or_else(|| fallback(describe_js_error(error)))
+}
+
+fn unsupported_module_error(message: &str) -> Option<PluginError> {
+    extract_quoted_after(message, "unsupported module ").map(|specifier| {
+        PluginError::UnsupportedModule {
+            specifier,
+            message: message.to_owned(),
+        }
+    })
+}
+
+fn classify_module_load_error(entry_key: &str, message: String) -> PluginError {
+    if let Some(error) = unsupported_module_error(&message) {
+        return error;
+    }
+    if let Some(specifier) = extract_quoted_after(&message, "module resolution failed for ") {
+        return PluginError::ModuleResolution {
+            specifier,
+            importer: Some(entry_key.to_owned()),
+            message,
+        };
+    }
+    PluginError::ModuleLoad {
+        module: entry_key.to_owned(),
+        message,
+    }
+}
+
+fn extract_quoted_after(message: &str, prefix: &str) -> Option<String> {
+    let rest = message.split_once(prefix)?.1;
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn module_evaluation_error(entry_key: &str, message: String) -> PluginError {
+    unsupported_module_error(&message).unwrap_or_else(|| PluginError::ModuleEvaluation {
+        module: entry_key.to_owned(),
+        message,
+    })
+}
+
+fn contribution_validation_error(message: String) -> PluginError {
+    unsupported_module_error(&message).unwrap_or(PluginError::ContributionValidation { message })
+}
+
+fn rpc_handler_error(method: &str, message: String) -> PluginError {
+    unsupported_module_error(&message).unwrap_or_else(|| PluginError::RpcHandler {
+        method: method.to_owned(),
+        message,
+    })
+}
+
+fn initialize_contribution(
+    module: &boa_engine::Module,
+    entry_key: &str,
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+    state: &HostStateHandle,
+) -> Result<(), PluginError> {
+    let namespace = module.namespace(context);
+    let default = namespace
+        .get(js_string!("default"), context)
+        .map_err(|error| PluginError::ModuleEvaluation {
+            module: entry_key.to_owned(),
+            message: format!("failed to read default export: {error}"),
+        })?;
+    if default.is_undefined() {
+        return Err(PluginError::MissingDefaultExport {
+            module: entry_key.to_owned(),
+        });
+    }
+    let Some(default_object) = default.as_object() else {
+        return Err(PluginError::InvalidDefaultExport {
+            module: entry_key.to_owned(),
+            message: "default export is not callable".to_owned(),
+        });
+    };
+    let Some(contribution) = JsFunction::from_object(default_object) else {
+        return Err(PluginError::InvalidDefaultExport {
+            module: entry_key.to_owned(),
+            message: "default export is not callable".to_owned(),
+        });
+    };
+
+    let server_context = create_server_context(context);
+    let cleanup_value = contribution
+        .call(&JsValue::undefined(), &[server_context.into()], context)
+        .map_err(|error| {
+            js_error_as_plugin("server contribution", &error, |message| {
+                contribution_validation_error(format!("server contribution threw: {message}"))
+            })
+        })?;
+    pump_jobs(context, executor, "server contribution")?;
+
+    if cleanup_value.is_undefined() || cleanup_value.is_null() {
+        return Err(PluginError::MissingCleanup);
+    }
+    let Some(cleanup_object) = cleanup_value.as_object() else {
+        return Err(PluginError::InvalidCleanup {
+            message: "server contribution did not return a function".to_owned(),
+        });
+    };
+    let Some(cleanup) = JsFunction::from_object(cleanup_object) else {
+        return Err(PluginError::InvalidCleanup {
+            message: "server contribution did not return a function".to_owned(),
+        });
+    };
+    state.0.borrow_mut().cleanup = Some(cleanup);
+    Ok(())
+}
+
+fn load_link_evaluate(
+    module: &boa_engine::Module,
+    entry_key: &str,
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+) -> Result<(), PluginError> {
+    let load_promise = module.load(context);
+    pump_jobs(context, executor, "module load")?;
+    match load_promise.state() {
+        PromiseState::Fulfilled(_) => {}
+        PromiseState::Rejected(reason) => {
+            return Err(classify_module_load_error(
+                entry_key,
+                describe_js_value(&reason, context),
+            ));
+        }
+        PromiseState::Pending => {
+            return Err(PluginError::ModuleLoad {
+                module: entry_key.to_owned(),
+                message: "module load promise remained pending after the job queue became idle"
+                    .to_owned(),
+            });
+        }
+    }
+
+    module.link(context).map_err(|error| {
+        js_error_as_plugin("module link", &error, |message| PluginError::ModuleLink {
+            module: entry_key.to_owned(),
+            message,
+        })
+    })?;
+
+    let evaluation = module.evaluate(context).map_err(|error| {
+        js_error_as_plugin("module evaluation", &error, |message| {
+            module_evaluation_error(entry_key, message)
+        })
+    })?;
+    pump_jobs(context, executor, "module evaluation")?;
+    match evaluation.state() {
+        PromiseState::Fulfilled(_) => Ok(()),
+        PromiseState::Rejected(reason) => Err(module_evaluation_error(
+            entry_key,
+            describe_js_value(&reason, context),
+        )),
+        PromiseState::Pending => Err(PluginError::ModuleEvaluation {
+            module: entry_key.to_owned(),
+            message: "module evaluation promise remained pending after the job queue became idle"
+                .to_owned(),
+        }),
+    }
+}
+
+fn settle_maybe_promise(
+    value: JsValue,
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+    phase: &str,
+    rejection_error: impl FnOnce(String) -> PluginError,
+) -> Result<JsValue, PluginError> {
+    pump_jobs(context, executor, phase)?;
+    let Some(object) = value.as_object() else {
+        return Ok(value);
+    };
+    let Ok(promise) = JsPromise::from_object(object) else {
+        return Ok(value);
+    };
+    match promise.state() {
+        PromiseState::Fulfilled(value) => Ok(value),
+        PromiseState::Rejected(reason) => Err(rejection_error(describe_js_value(&reason, context))),
+        PromiseState::Pending => Err(PluginError::job(
+            phase,
+            "promise remained pending after the explicit job queue became idle",
+        )),
+    }
+}
+
+fn pump_jobs(
+    context: &mut Context,
+    executor: &Rc<PluginJobExecutor>,
+    phase: &str,
+) -> Result<(), PluginError> {
+    let result = executor.clone().run_jobs(context);
+    if matches!(&result, Err(error) if error.as_engine().is_some()) {
+        executor.clear();
+    }
+    result.map_err(|error| {
+        js_error_as_plugin(phase, &error, |message| PluginError::job(phase, message))
+    })
+}
+
+fn describe_js_error(error: &JsError) -> String {
+    error.to_string()
+}
+
+fn describe_js_value(value: &JsValue, context: &mut Context) -> String {
+    if let Some(object) = value.as_object()
+        && let Ok(message) = object.get(js_string!("message"), context)
+        && let Some(message) = message.as_string()
+    {
+        return message.to_std_string_escaped();
+    }
+    value
+        .to_string(context)
+        .map(|string| string.to_std_string_escaped())
+        .unwrap_or_else(|_| format!("{value:?}"))
+}
