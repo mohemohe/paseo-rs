@@ -1,0 +1,95 @@
+# Architecture
+
+This document describes the Rust MVP workspace as implemented under `crates/`. It is not a plan for the full upstream Paseo product.
+
+## Crate responsibilities
+
+| Crate (package) | Responsibility | Boundary |
+| --- | --- | --- |
+| `crates/protocol` (`paseo-protocol`) | Serde wire types for the implemented protocol-v1 subset: hello/server info, ping/pong, request/response envelopes, workspace and agent operations, subscriptions, plugin lifecycle/RPC messages, and the plugin catalog. | No transport or daemon state. Binary plugin/terminal frames, relay messages, password hashing, and the full upstream catalog are omitted. Messages outside the subset fail decoding instead of being silently accepted; some readers drop unknown/invalid elements of nested arrays. |
+| `crates/core` (`paseo-core`) | Synchronous local persistence: `PASEO_HOME` resolution, private and atomic files, `config.json`, listen-target parsing, the `paseo.pid` lock lifecycle, project/workspace registries, agent JSON records, git worktree placement primitives, and the SQLite timeline and queued-prompt stores in `paseo.db`. | No network service, process control, JavaScript, or UI. APIs are synchronous; pid-lock process/clock/host dependencies are injectable for tests. |
+| `crates/agent` (`paseo-agent`) | Claude Code CLI provider. Locates and probes the executable, spawns it directly, implements the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`, handles prompts, steering, interrupts, and permission responses, translates output into `paseo_protocol` events, and owns process cleanup. Also contains the test-only `paseo-agent-fake-claude` binary. | No Anthropic SDK or model API, no shell or Node sidecar, no non-Claude provider, and `bypassPermissions` is never enabled implicitly. Control subtypes other than `can_use_tool` are answered as unsupported. |
+| `crates/client` (`paseo-client`) | Shared daemon WebSocket client (`DaemonClient`, `ClientIdentity`) and target resolution (`DaemonTarget`, home/host selection, lock reading) used by the CLI and desktop. | No UI or service ownership. `wss://` (TLS) targets are rejected; only direct `ws://`/`tcp://`/`host:port` targets are accepted. A pending request fails at once with a protocol error when a frame cannot be tied to a request or its correlated response does not decode; events and answers to other requests are skipped. |
+| `crates/daemon` (`paseo-daemon`) | Loopback WebSocket daemon library (`start_daemon`). Acquires the home's pid lock, negotiates protocol-v1 sessions, routes workspace/agent/plugin requests, fans out subscriptions, drives Claude sessions through `paseo-agent`, persists state through `paseo-core`, runs plugin server runtimes, and serves plugin catalog entries. | No UI, relay/E2EE/pairing/Hub, or provider-specific process logic. It runs on the caller's Tokio runtime. |
+| `crates/plugin-compiler` (`paseo-plugin-compiler`) | Parses and validates `paseo-plugin.json`; discovers `index.client.ts[x]` and `index.server.ts[x]`; recursively loads relative `.ts`/`.tsx`/`.js`/`.jsx` modules under `client/`, `server/`, and `shared/`; enforces client/server boundaries and the host-module allowlist; transforms modules with Oxc into in-memory module graphs. | Never executes code. Manifest `build` commands are parsed but never run. No arbitrary npm, Node built-in, or CommonJS support. Nothing is cached in `PASEO_HOME`. |
+| `crates/plugin-runtime` (`paseo-plugin-runtime`) | Server-side Boa runtime (`PluginRuntime`). One dedicated worker thread per plugin instance runs the fixture's `@getpaseo/plugin` RPC definitions, the server context `handle` registration, the object/number/string `zod` subset for input validation, cleanup, and log capture. Also contains the `paseo-plugin-host` JSONL helper binary used by this crate's tests. | Not a general JavaScript package runtime; RPC subscription contracts are rejected. The daemon embeds `PluginRuntime` in-process and does not launch `paseo-plugin-host`. |
+| `crates/plugin-ui` (`paseo-plugin-ui`) | Client-side Boa runtime (`PluginUiRuntime`) for the fixture's host-UI subset: workspace panels, command-center items, composer pills, hooks, host components, accessibility metadata, inline SVG registration, event routing, agent observation, RPC calls with output validation, subscriptions, cleanup, and conversion to owned neutral UI trees. | No raw Boa value crosses its public API. Not a general React, React Native, npm, Node, or community-plugin runtime. |
+| `crates/desktop` (`paseo-desktop`) | Native Rune app. Owns UI state, views, and headless scenes; connects to or starts a daemon through a bridge thread; projects workspaces, agents, timeline, permissions, and plugins into Rune; renders plugin neutral trees and sends panel presses back to the plugin UI runtime. | Network, daemon, blocking, and Boa work stay off the Rune UI thread. Headless scenes never start live work. Several upstream desktop features are limited; see [`known-limitations.md`](known-limitations.md). |
+| `crates/cli` (`paseo-cli`) | `paseo-rs` executable with `daemon`, `workspace`, `agent`, and `plugin` commands and global `--home`, `--host`, and `--json` options. | Implements only that command subset. It is named `paseo-rs` and does not replace a `paseo` executable. |
+
+## Process and thread model
+
+### CLI
+
+Every `paseo-rs` invocation creates a Tokio multi-thread runtime in its own process.
+
+- `paseo-rs daemon run` starts `paseo-daemon` on that runtime and stays in the foreground until Ctrl-C or SIGTERM. This process owns the WebSocket listener and service tasks, and Claude sessions are its child processes (the native `claude` executable, spawned directly).
+- All other commands are short-lived clients: they connect to the selected daemon, send requests or subscriptions, print output, and exit.
+
+### Desktop
+
+The Rune UI thread only renders and drains in-memory channels in its `poll` hook. Live work runs elsewhere:
+
+1. `paseo-desktop-bridge`: an OS thread that owns a two-worker Tokio runtime (workers named `paseo-desktop-bridge-tokio`). It resolves the endpoint, optionally starts an in-process daemon, keeps the daemon connection and subscriptions, and carries agent commands and plugin catalog/RPC traffic.
+2. `paseo-desktop-plugin-panels`: an OS thread that supervises plugin client runtimes and decodes catalog bundles.
+3. `paseo-plugin-ui-<id>`: one Boa thread per plugin client runtime. Bounded runtime shutdown may use a short-lived `paseo-plugin-ui-shutdown` helper thread.
+
+The UI thread and bridge exchange owned messages over standard channels, with a Rune waker to schedule redraws. Plugin trees reach the UI as owned values; presses go back as handler IDs plus a tree revision, and stale revisions are rejected. When the desktop starts its own in-process daemon, that daemon's service tasks and any Claude child processes belong to the desktop process, and the daemon is shut down when the desktop quits.
+
+The live bridge is installed only in the non-headless startup path (`paseo_desktop::start`). The headless scene spec has no setup hook, so scene snapshots and tree dumps do no network, daemon, agent, or plugin work.
+
+### Plugin threads
+
+Server runtimes run on `paseo-plugin-<id>` threads; client UI runtimes on `paseo-plugin-ui-<id>` threads. Boa contexts, modules, values, promises, and job queues are created, used, and dropped on the single thread that owns that runtime. **Boa values never cross threads.** Other threads exchange serialized JSON, owned neutral UI trees, or control messages with it.
+
+Server plugin shutdown in the daemon is bounded (5 seconds). Rust threads cannot be force-killed, so a worker still stuck after the deadline is detached and logged, not terminated.
+
+### Blocking work
+
+Oxc compilation and `paseo-core` persistence are synchronous. The daemon runs them on Tokio blocking tasks (`spawn_blocking`), never on the desktop UI thread.
+
+## Runtime data flow
+
+### Agents
+
+1. The CLI (`agent run/send/stop/wait`) or the desktop (send, interrupt, permission response on existing agents) sends an agent request to the daemon.
+2. The daemon checks the request against the supported subset, persists agent records, timeline rows, and queued prompts, and drives a Claude session. Every session, new or resumed, is launched with `--include-partial-messages`. When a message (direct or queued) targets an agent with no live session, the daemon first resumes it from the stored record (upstream `ensureAgentLoaded`): `--resume <saved session id>` when one is stored, otherwise a fresh session, in the stored working directory with the stored model, last mode, and launch environment. Concurrent sends share one relaunch. A failed resume is answered with `accepted: false` and `Failed to resume agent: ...`, plus an `activity_log` error, and logged as one `code=agent_resume_failed reason=<reason>` line without provider stderr.
+3. `paseo-agent` translates Claude stream-json/control frames into provider-neutral events.
+4. The daemon fans snapshots and stream events out to subscribed clients.
+
+### Worktree workspaces
+
+1. A `workspace.create.request` with a `worktree` source (`branch-off` or `checkout-branch`), or an agent create with a `worktree` target, makes the daemon create a git worktree through `paseo-core` under `$PASEO_HOME/worktrees/<repo hash>/<slug>` and register it as a Paseo-owned `worktree` workspace in the source checkout's project.
+2. For an agent create, Claude is then launched with the worktree as its working directory. If the agent cannot be created, the worktree is removed and its workspace archived. If registration fails, the worktree is removed.
+
+### Plugin server
+
+1. `plugin install` compiles a local directory in memory, checks `requirements.paseo` against daemon compatibility version `0.19.3`, and records the directory path in `config.json`.
+2. When `pluginsEnabled` is `true` and the plugin is not disabled, the daemon starts a `PluginRuntime` worker for the server module graph.
+3. `plugin.rpc.invoke.request` input is serialized to the worker and validated there before the handler runs; the handler result is serialized back. An omitted input is passed as `null`. An invocation that has no result after 30 seconds fails with `Plugin RPC timed out: <plugin>.<method>`, and a worker that disappears during an invocation marks the plugin failed with `Plugin process exited: <plugin>`. Both are also written to the plugin's log (`plugin logs`) as `[paseo]` stderr entries, with plugin and method names only, never RPC input or output.
+4. Cleanup runs during bounded shutdown. `plugin.rpc.subscribe.request` always returns an error.
+
+### Plugin client
+
+1. The daemon serves catalog entries whose client bundle is the in-memory module graph encoded as the `paseo-rs.module-graph.v1` JSON envelope.
+2. The desktop panel supervisor decodes it and starts a `PluginUiRuntime` off the UI thread.
+3. The runtime registers contributions and renders owned neutral trees. The desktop shows workspace panels whose `locations` are empty or include `workspace`.
+4. The desktop maps the trees to Rune elements. A press sends the handler ID and revision back to the runtime.
+5. `useRpc` calls go from the plugin UI runtime through the desktop bridge to the daemon and the server worker; the client runtime validates the RPC output against the declared schema before settling.
+
+## Transport and state boundaries
+
+- The daemon binds a single loopback TCP address (`localhost`, `127.0.0.1`, or another loopback IP). Malformed listen values are rejected as invalid; Unix sockets, Windows pipes, multiple listeners, and non-loopback hosts are rejected as unsupported. Both checks run before the pid lock is taken or any socket is bound.
+- `paseo-rs daemon run` resolves its listen address with upstream's `resolveListenAddress` precedence (`paseo_core::config::resolve_listen_address`): `--listen`, `PASEO_LISTEN`, `config.json` `daemon.listen`, then `127.0.0.1:${PORT:-6767}`. The desktop's in-process daemon follows upstream's managed launch instead: it ignores `PASEO_LISTEN` and `PORT` and uses `config.json` `daemon.listen`, or `127.0.0.1:6767`. Clients (CLI and desktop) connect to the listen address published in the home's `paseo.pid` lock, or to `--host`/`PASEO_HOST`.
+- WebSocket sessions start with protocol-v1 hello negotiation (15-second hello timeout) and allow messages up to 100 MiB, matching upstream.
+- One daemon per `PASEO_HOME` is enforced by `paseo.pid` lock ownership with a heartbeat. The same lock is used whether the daemon runs under `paseo-rs daemon run` or inside the desktop.
+- `PASEO_HOME` defaults to `~/.paseo`; only an exact `~` or a leading `~/` is expanded, and resolution is lexical (no canonicalization).
+- The state root convention is shared with upstream Paseo, but only the formats and consumers listed above are implemented.
+
+## Oxc output rule
+
+Oxc output is handed to the runtimes as in-memory artifacts owned by paseo-rs. **Oxc output is not written into upstream caches**: nothing is written to upstream plugin bundle caches, reference checkouts, fixture directories, or `PASEO_HOME`. A future persistent cache would need its own versioned paseo-rs location under `PASEO_HOME`, atomic writes, and corruption detection, and must not claim upstream cache compatibility.
+
+## Headless desktop scenes
+
+`paseo-desktop` registers deterministic scenes with Rune's headless tooling. See [`development.md`](development.md#headless-desktop-scenes) for the scene list and commands.
