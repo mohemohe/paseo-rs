@@ -1,0 +1,32 @@
+[package]
+name = "paseo-plugin-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "paseo_plugin_compiler"
+path = "src/lib.rs"
+
+[dependencies]
+oxc_allocator = { workspace = true }
+oxc_ast = "=0.161.0"
+oxc_ast_visit = "=0.161.0"
+oxc_codegen = { workspace = true }
+oxc_diagnostics = "=0.161.0"
+oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_span = { workspace = true }
+oxc_transformer = { workspace = true }
+semver = "1.0"
+serde_json = "1.0"
+sha2 = "0.10"
+url = "2.5"
+
+[dev-dependencies]
+tempfile = "3.0"
+
+[lints]
+workspace = true
