@@ -1,0 +1,21 @@
+//! Loopback Paseo daemon service.
+//!
+//! Responsibility: enforce the upstream singleton pid-lock lifecycle, accept
+//! loopback WebSocket sessions, route protocol requests, fan out event
+//! subscriptions, and coordinate core state, agent sessions, and plugin RPC for
+//! the native MVP.
+//!
+//! MVP boundary: this crate does not render UI, implement protocol wire types,
+//! contain provider-specific process logic, execute JavaScript itself, or provide
+//! relay/E2EE/pairing/Hub behavior. Blocking network, agent, and plugin work must
+//! remain off the desktop UI thread.
+#![forbid(unsafe_code)]
+
+mod router;
+mod services;
+mod transport;
+
+pub use transport::{
+    DaemonConfig, DaemonError, DaemonHandle, start_daemon, start_daemon_with_hello_timeout,
+    start_daemon_with_pid_lock_heartbeat_interval, start_daemon_with_websocket_size_limit,
+};

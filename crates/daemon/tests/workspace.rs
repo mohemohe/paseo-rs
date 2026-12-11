@@ -1,0 +1,804 @@
+use std::fs;
+use std::future::Future;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
+use paseo_protocol::{
+    SessionOutboundMessage, WSOutboundMessage, WorkspaceCreateResponsePayload, WorkspaceUpdateKind,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+const NEGATIVE_TIMEOUT: Duration = Duration::from_millis(300);
+
+type ClientWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    timeout(TEST_TIMEOUT, future)
+        .await
+        .expect("test operation timed out")
+}
+
+async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
+    bounded(start_daemon(DaemonConfig {
+        paseo_home: home.path().to_path_buf(),
+        listen: "0".to_owned(),
+    }))
+    .await
+    .expect("daemon should start")
+}
+
+async fn connect_with_hello(handle: &DaemonHandle) -> ClientWebSocket {
+    let url = format!("ws://{}/ws", handle.local_addr());
+    let (mut client, _) = bounded(connect_async(url.as_str()))
+        .await
+        .expect("/ws handshake should succeed");
+    send_json(
+        &mut client,
+        json!({
+            "type": "hello",
+            "clientId": "workspace-test",
+            "clientType": "cli",
+            "protocolVersion": 1,
+        }),
+    )
+    .await;
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::Status { .. },
+        } => {}
+        other => panic!("expected server_info status first, received {other:?}"),
+    }
+    client
+}
+
+async fn send_json(client: &mut ClientWebSocket, value: Value) {
+    bounded(client.send(Message::text(value.to_string())))
+        .await
+        .expect("client write should succeed");
+}
+
+async fn receive_outbound(client: &mut ClientWebSocket) -> WSOutboundMessage {
+    let message = bounded(client.next())
+        .await
+        .expect("websocket closed before a message arrived")
+        .expect("websocket read should succeed");
+    match message {
+        Message::Text(text) => {
+            decode_ws_outbound_lenient(&text).expect("server sent a decodable outbound message")
+        }
+        other => panic!("expected a text message, received {other:?}"),
+    }
+}
+
+fn decode_ws_outbound_lenient(text: &str) -> Option<WSOutboundMessage> {
+    paseo_protocol::decode_ws_outbound(text).ok()
+}
+
+fn create_workspace_message(request_id: &str, path: &str) -> Value {
+    json!({
+        "type": "session",
+        "message": {
+            "type": "workspace.create.request",
+            "requestId": request_id,
+            "source": { "kind": "directory", "path": path },
+        },
+    })
+}
+
+fn fetch_workspaces_message(request_id: &str, subscribe: bool) -> Value {
+    let mut message = json!({
+        "type": "fetch_workspaces_request",
+        "requestId": request_id,
+    });
+    if subscribe {
+        message
+            .as_object_mut()
+            .expect("object")
+            .insert("subscribe".to_owned(), json!({}));
+    }
+    json!({
+        "type": "session",
+        "message": message,
+    })
+}
+
+fn fetch_workspaces_message_with_subscription(request_id: &str, subscription_id: &str) -> Value {
+    json!({
+        "type": "session",
+        "message": {
+            "type": "fetch_workspaces_request",
+            "requestId": request_id,
+            "subscribe": { "subscriptionId": subscription_id },
+        },
+    })
+}
+
+async fn create_workspace_and_wait(
+    client: &mut ClientWebSocket,
+    request_id: &str,
+    path: &str,
+) -> Box<WorkspaceCreateResponsePayload> {
+    send_json(client, create_workspace_message(request_id, path)).await;
+    loop {
+        match receive_outbound(client).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceCreateResponse { payload },
+            } => return payload,
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceUpdate { .. },
+            } => {}
+            other => panic!("unexpected frame while creating: {other:?}"),
+        }
+    }
+}
+
+async fn subscribe_with_id(client: &mut ClientWebSocket, request_id: &str, subscription_id: &str) {
+    send_json(
+        client,
+        fetch_workspaces_message_with_subscription(request_id, subscription_id),
+    )
+    .await;
+    match receive_outbound(client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::FetchWorkspacesResponse { payload },
+        } => {
+            assert_eq!(payload.request_id, request_id);
+            assert_eq!(
+                payload.subscription_id.as_value().map(String::as_str),
+                Some(subscription_id),
+                "subscribed fetch must echo the requested subscription id"
+            );
+        }
+        other => panic!("expected fetch_workspaces_response, received {other:?}"),
+    }
+}
+
+async fn release_subscription(
+    client: &mut ClientWebSocket,
+    request_id: &str,
+    subscription_id: &str,
+) {
+    send_json(
+        client,
+        json!({
+            "type": "session",
+            "message": {
+                "type": "subscription.release.request",
+                "requestId": request_id,
+                "subscriptionId": subscription_id,
+            },
+        }),
+    )
+    .await;
+    match receive_outbound(client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::SubscriptionReleaseResponse { payload },
+        } => {
+            assert_eq!(payload.request_id, request_id);
+            assert_eq!(payload.subscription_id.as_str(), subscription_id);
+        }
+        other => panic!("expected subscription.release.response, received {other:?}"),
+    }
+}
+
+fn rewind_creation_receipt_to_workspace_ready(home: &TempDir) {
+    let creations = home.path().join("creations");
+    let receipt_path = fs::read_dir(&creations)
+        .expect("creations directory should exist")
+        .map(|entry| entry.expect("creation entry").path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.to_str() == Some("json"))
+        })
+        .expect("a creation receipt should exist");
+    let text = fs::read_to_string(&receipt_path).expect("creation receipt should be readable");
+    let mut receipt: Value = serde_json::from_str(&text).expect("creation receipt JSON");
+    *receipt
+        .pointer_mut("/snapshot/phase")
+        .expect("creation receipt phase") = json!("workspace_ready");
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&receipt).expect("creation receipt serialization"),
+    )
+    .expect("creation receipt should be writable");
+}
+
+fn mark_committed_workspace_record(home: &TempDir) {
+    let path = home.path().join("projects").join("workspaces.json");
+    let text = fs::read_to_string(&path).expect("workspace registry should be readable");
+    let mut records: Value = serde_json::from_str(&text).expect("workspace registry JSON");
+    records[0]["title"] = json!("sentinel committed title");
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&records).expect("workspace registry serialization"),
+    )
+    .expect("workspace registry should be writable");
+}
+
+async fn shutdown_cleanly(handle: DaemonHandle) {
+    bounded(handle.shutdown())
+        .await
+        .expect("daemon shutdown should succeed");
+}
+
+fn read_workspaces_file(home: &TempDir) -> Value {
+    let path = home.path().join("projects").join("workspaces.json");
+    let text = fs::read_to_string(&path).expect("workspaces.json should exist");
+    serde_json::from_str(&text).expect("workspaces.json should be valid JSON")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_directory_workspace_responds_and_persists_records() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+
+    send_json(
+        &mut client,
+        create_workspace_message("create-1", &workspace_dir.path().to_string_lossy()),
+    )
+    .await;
+
+    // The causal unframed workspace_update precedes the response because the
+    // creating connection holds no subscription.
+    let mut response = None;
+    let mut saw_causal_update = false;
+    while response.is_none() {
+        match receive_outbound(&mut client).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceUpdate { payload },
+            } => {
+                if let WorkspaceUpdateKind::Upsert {
+                    subscription_id, ..
+                } = &*payload
+                {
+                    assert!(
+                        subscription_id.is_none(),
+                        "causal update must not carry a subscription id"
+                    );
+                    saw_causal_update = true;
+                }
+            }
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceCreateResponse { payload },
+            } => response = Some(payload),
+            other => panic!("unexpected frame while creating: {other:?}"),
+        }
+    }
+    assert!(
+        saw_causal_update,
+        "foreground creation must emit the causal workspace_update"
+    );
+
+    let response = response.expect("response present");
+    assert_eq!(response.request_id, "create-1");
+    assert!(response.error.is_null(), "creation error must be null");
+    let workspace = response
+        .workspace
+        .as_option()
+        .expect("workspace must be present");
+    assert!(workspace.id.starts_with("wks_"));
+    assert_eq!(
+        workspace.workspace_directory,
+        workspace_dir.path().to_string_lossy().as_ref()
+    );
+    assert_eq!(workspace.status, paseo_protocol::WorkspaceStatus::Done);
+    let creation = response.creation.expect("creation snapshot present");
+    assert_eq!(
+        creation.phase,
+        paseo_protocol::CreationPhase::Completed,
+        "creation must complete"
+    );
+    assert_eq!(
+        creation.workspace_id.as_option().map(String::as_str),
+        Some(workspace.id.as_str())
+    );
+
+    // Persisted workspace record in the temp home.
+    let records = read_workspaces_file(&home);
+    let records = records.as_array().expect("workspace records array");
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["workspaceId"], json!(workspace.id));
+    assert_eq!(
+        record["cwd"],
+        json!(workspace_dir.path().to_string_lossy().as_ref())
+    );
+    assert_eq!(record["archivedAt"], json!(null));
+    assert!(
+        record["createdAt"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "createdAt must be an ISO string"
+    );
+
+    // A project record joins the workspace.
+    let projects_text = fs::read_to_string(home.path().join("projects").join("projects.json"))
+        .expect("projects.json should exist");
+    let projects: Value = serde_json::from_str(&projects_text).expect("projects JSON");
+    let projects = projects.as_array().expect("project records array");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(
+        projects[0]["projectId"].as_str(),
+        Some(record["projectId"].as_str().expect("projectId"))
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_lists_created_workspace() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+
+    send_json(
+        &mut client,
+        create_workspace_message("create-1", &workspace_dir.path().to_string_lossy()),
+    )
+    .await;
+    let mut workspace_id = None;
+    while workspace_id.is_none() {
+        match receive_outbound(&mut client).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceCreateResponse { payload },
+            } => {
+                workspace_id = payload
+                    .workspace
+                    .as_option()
+                    .map(|workspace| workspace.id.clone());
+            }
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceUpdate { .. },
+            } => {}
+            other => panic!("unexpected frame while creating: {other:?}"),
+        }
+    }
+    let workspace_id = workspace_id.expect("created workspace id");
+
+    send_json(&mut client, fetch_workspaces_message("fetch-1", false)).await;
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::FetchWorkspacesResponse { payload },
+        } => {
+            assert_eq!(payload.request_id, "fetch-1");
+            assert!(
+                payload.subscription_id.is_missing(),
+                "unsubscribed fetch must omit subscriptionId"
+            );
+            assert_eq!(payload.entries.len(), 1);
+            assert_eq!(payload.entries[0].id, workspace_id);
+            assert!(!payload.page_info.has_more);
+            assert!(payload.page_info.next_cursor.is_null());
+            assert!(payload.page_info.prev_cursor.is_null());
+        }
+        other => panic!("expected fetch_workspaces_response, received {other:?}"),
+    }
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribed_connection_receives_workspace_update_for_other_connection_create() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+
+    let mut subscriber = connect_with_hello(&handle).await;
+    send_json(&mut subscriber, fetch_workspaces_message("fetch-sub", true)).await;
+    let subscription_id = match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::FetchWorkspacesResponse { payload },
+        } => match &payload.subscription_id {
+            paseo_protocol::OptionalNullable::Value(id) => id.clone(),
+            other => panic!("expected a subscription id, received {other:?}"),
+        },
+        other => panic!("expected fetch_workspaces_response, received {other:?}"),
+    };
+
+    let mut creator = connect_with_hello(&handle).await;
+    send_json(
+        &mut creator,
+        create_workspace_message("create-sub", &workspace_dir.path().to_string_lossy()),
+    )
+    .await;
+
+    // The subscriber receives the fanned-out upsert tagged with its
+    // subscription id.
+    match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceUpdate { payload },
+        } => match &*payload {
+            WorkspaceUpdateKind::Upsert {
+                subscription_id: frame_subscription,
+                workspace,
+                ..
+            } => {
+                assert_eq!(
+                    frame_subscription.as_deref(),
+                    Some(subscription_id.as_str())
+                );
+                assert_eq!(
+                    workspace.workspace_directory,
+                    workspace_dir.path().to_string_lossy().as_ref()
+                );
+            }
+            other => panic!("expected an upsert update, received {other:?}"),
+        },
+        other => panic!("expected workspace_update, received {other:?}"),
+    }
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn released_subscription_stops_workspace_updates() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let first_dir = tempfile::tempdir().expect("first workspace directory");
+    let second_dir = tempfile::tempdir().expect("second workspace directory");
+    let handle = start_test_daemon(&home).await;
+
+    let mut subscriber = connect_with_hello(&handle).await;
+    send_json(&mut subscriber, fetch_workspaces_message("fetch-sub", true)).await;
+    let subscription_id = match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::FetchWorkspacesResponse { payload },
+        } => match &payload.subscription_id {
+            paseo_protocol::OptionalNullable::Value(id) => id.clone(),
+            other => panic!("expected a subscription id, received {other:?}"),
+        },
+        other => panic!("expected fetch_workspaces_response, received {other:?}"),
+    };
+
+    // Sanity: an update arrives while subscribed.
+    let mut creator = connect_with_hello(&handle).await;
+    send_json(
+        &mut creator,
+        create_workspace_message("create-one", &first_dir.path().to_string_lossy()),
+    )
+    .await;
+    match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceUpdate { .. },
+        } => {}
+        other => panic!("expected workspace_update while subscribed, received {other:?}"),
+    }
+
+    // Release the subscription.
+    send_json(
+        &mut subscriber,
+        json!({
+            "type": "session",
+            "message": {
+                "type": "subscription.release.request",
+                "requestId": "release-1",
+                "subscriptionId": subscription_id,
+            },
+        }),
+    )
+    .await;
+    match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::SubscriptionReleaseResponse { payload },
+        } => {
+            assert_eq!(payload.subscription_id, subscription_id);
+        }
+        other => panic!("expected subscription.release.response, received {other:?}"),
+    }
+
+    // A second creation must no longer reach the released subscriber. Wait
+    // for the creator's own response first: at that point any fanout frame
+    // would already be queued on the subscriber connection.
+    send_json(
+        &mut creator,
+        create_workspace_message("create-two", &second_dir.path().to_string_lossy()),
+    )
+    .await;
+    loop {
+        match receive_outbound(&mut creator).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceCreateResponse { .. },
+            } => break,
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceUpdate { .. },
+            } => {}
+            other => panic!("unexpected frame on creator connection: {other:?}"),
+        }
+    }
+
+    let unexpected = timeout(NEGATIVE_TIMEOUT, async {
+        loop {
+            match receive_outbound(&mut subscriber).await {
+                WSOutboundMessage::Session {
+                    message: SessionOutboundMessage::WorkspaceUpdate { payload },
+                } => {
+                    if matches!(&*payload, WorkspaceUpdateKind::Upsert { .. }) {
+                        panic!("released subscription must not receive workspace_update");
+                    }
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "no workspace_update may arrive after release"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_ready_receipt_retry_after_restart_reuses_workspace_without_rewrite() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+
+    let first = create_workspace_and_wait(
+        &mut client,
+        "create-resume",
+        &workspace_dir.path().to_string_lossy(),
+    )
+    .await;
+    let workspace_id = first
+        .workspace
+        .as_option()
+        .expect("first creation must return a workspace")
+        .id
+        .clone();
+
+    shutdown_cleanly(handle).await;
+    rewind_creation_receipt_to_workspace_ready(&home);
+    mark_committed_workspace_record(&home);
+    let registry_path = home.path().join("projects").join("workspaces.json");
+    let registry_before = fs::read_to_string(&registry_path).expect("workspace registry");
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+    let retry = create_workspace_and_wait(
+        &mut client,
+        "create-resume",
+        &workspace_dir.path().to_string_lossy(),
+    )
+    .await;
+
+    assert!(retry.error.is_null(), "retry must complete successfully");
+    assert_eq!(
+        retry
+            .workspace
+            .as_option()
+            .expect("retry must return a workspace")
+            .id
+            .as_str(),
+        workspace_id.as_str()
+    );
+    let creation = retry.creation.as_ref().expect("retry creation snapshot");
+    assert_eq!(creation.phase, paseo_protocol::CreationPhase::Completed);
+    assert_eq!(
+        creation.workspace_id.as_option().map(String::as_str),
+        Some(workspace_id.as_str())
+    );
+
+    let records = read_workspaces_file(&home);
+    let records = records.as_array().expect("workspace records array");
+    assert_eq!(records.len(), 1, "retry must not provision a duplicate");
+    assert_eq!(records[0]["workspaceId"], json!(workspace_id.as_str()));
+    assert_eq!(
+        fs::read_to_string(&registry_path).expect("workspace registry"),
+        registry_before,
+        "retry must complete the receipt without rewriting the workspace record"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshed_same_subscription_id_keeps_receiving_workspace_updates() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+
+    let mut subscriber = connect_with_hello(&handle).await;
+    subscribe_with_id(&mut subscriber, "fetch-initial", "shared-workspaces").await;
+    subscribe_with_id(&mut subscriber, "fetch-refresh", "shared-workspaces").await;
+
+    let mut creator = connect_with_hello(&handle).await;
+    create_workspace_and_wait(
+        &mut creator,
+        "create-after-refresh",
+        &workspace_dir.path().to_string_lossy(),
+    )
+    .await;
+
+    match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceUpdate { payload },
+        } => match &*payload {
+            WorkspaceUpdateKind::Upsert {
+                subscription_id,
+                workspace,
+                ..
+            } => {
+                assert_eq!(subscription_id.as_deref(), Some("shared-workspaces"));
+                assert_eq!(
+                    workspace.workspace_directory,
+                    workspace_dir.path().to_string_lossy().as_ref()
+                );
+            }
+            other => panic!("expected an upsert update, received {other:?}"),
+        },
+        other => panic!("expected workspace_update, received {other:?}"),
+    }
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_subscription_id_on_two_connections_release_one_keeps_the_other() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+
+    let mut first = connect_with_hello(&handle).await;
+    let mut second = connect_with_hello(&handle).await;
+    subscribe_with_id(&mut first, "fetch-first", "shared-workspaces").await;
+    subscribe_with_id(&mut second, "fetch-second", "shared-workspaces").await;
+    release_subscription(&mut first, "release-first", "shared-workspaces").await;
+
+    let mut creator = connect_with_hello(&handle).await;
+    create_workspace_and_wait(
+        &mut creator,
+        "create-after-release",
+        &workspace_dir.path().to_string_lossy(),
+    )
+    .await;
+
+    match receive_outbound(&mut second).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceUpdate { payload },
+        } => match &*payload {
+            WorkspaceUpdateKind::Upsert {
+                subscription_id,
+                workspace,
+                ..
+            } => {
+                assert_eq!(subscription_id.as_deref(), Some("shared-workspaces"));
+                assert_eq!(
+                    workspace.workspace_directory,
+                    workspace_dir.path().to_string_lossy().as_ref()
+                );
+            }
+            other => panic!("expected an upsert update, received {other:?}"),
+        },
+        other => panic!("expected workspace_update, received {other:?}"),
+    }
+
+    let unexpected = timeout(NEGATIVE_TIMEOUT, async {
+        loop {
+            match receive_outbound(&mut first).await {
+                WSOutboundMessage::Session {
+                    message: SessionOutboundMessage::WorkspaceUpdate { payload },
+                } => {
+                    if matches!(&*payload, WorkspaceUpdateKind::Upsert { .. }) {
+                        panic!("released connection must not receive workspace_update");
+                    }
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "no workspace_update may arrive on the released connection"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nonexistent_directory_receives_rpc_error() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+
+    let missing = home.path().join("definitely-missing");
+    send_json(
+        &mut client,
+        create_workspace_message("create-missing", &missing.to_string_lossy()),
+    )
+    .await;
+
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::RpcError { payload },
+        } => {
+            assert_eq!(payload.request_id, "create-missing");
+            assert_eq!(payload.code.as_deref(), Some("directory_not_found"));
+            assert!(payload.error.contains("Directory not found"));
+        }
+        other => panic!("expected rpc_error, received {other:?}"),
+    }
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_request_worktree_source_receives_mvp_unsupported_rpc_error() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+
+    send_json(
+        &mut client,
+        json!({
+            "type": "session",
+            "message": {
+                "type": "workspace.create.request",
+                "requestId": "create-worktree",
+                "source": {
+                    "kind": "worktree",
+                    "cwd": workspace_dir.path().to_string_lossy(),
+                    "githubPrNumber": 12,
+                },
+            },
+        }),
+    )
+    .await;
+
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::RpcError { payload },
+        } => {
+            assert_eq!(payload.request_id, "create-worktree");
+            assert_eq!(payload.code.as_deref(), Some("mvp_unsupported"));
+            assert!(payload.error.contains("not supported by paseo-rs MVP"));
+        }
+        other => panic!("expected rpc_error, received {other:?}"),
+    }
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_workspace_registry_surfaces_error_and_stays_untouched() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let registry_dir = home.path().join("projects");
+    fs::create_dir_all(&registry_dir).expect("registry directory");
+    let registry_file = registry_dir.join("workspaces.json");
+    let malformed = "{ not valid json!!!";
+    fs::write(&registry_file, malformed).expect("seed malformed registry");
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+
+    send_json(&mut client, fetch_workspaces_message("fetch-broken", false)).await;
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::RpcError { payload },
+        } => {
+            assert_eq!(payload.request_id, "fetch-broken");
+            assert_eq!(payload.code.as_deref(), Some("fetch_workspaces_failed"));
+        }
+        other => panic!("expected rpc_error, received {other:?}"),
+    }
+
+    assert_eq!(
+        fs::read_to_string(&registry_file).expect("registry file still present"),
+        malformed,
+        "a malformed registry file must never be overwritten"
+    );
+
+    shutdown_cleanly(handle).await;
+}

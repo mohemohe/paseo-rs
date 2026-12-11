@@ -1,0 +1,1498 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use paseo_core::{
+    ListenTarget, NativePidLockSystem, PidLockError, PidLockHeartbeat, PidLockSystem,
+    PidLockUpdate, acquire_pid_lock, ensure_private_directory, ensure_private_file,
+    format_listen_target, get_pid_lock_info, parse_listen_string, release_pid_lock, split_listen,
+    start_pid_lock_heartbeat, update_pid_lock, write_new_private_file_atomic,
+};
+use paseo_protocol::{
+    DaemonPermission, NonEmptyString, OptionalNullable, RpcErrorPayload, ServerInfoStatusLiteral,
+    ServerInfoStatusPayload, SessionOutboundMessage, TrimmedNonEmptyString, WS_PROTOCOL_VERSION,
+    WSInboundMessage, WSOutboundMessage, decode_ws_inbound, encode_ws_outbound,
+};
+use serde_json::Value;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
+
+use crate::router::{
+    OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext, outbound_channel,
+};
+use crate::services::DaemonServices;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{self, Instant};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::accept_hdr_async_with_config;
+use tokio_tungstenite::tungstenite::error::CapacityError;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Request as HandshakeRequest, Response as HandshakeResponse,
+};
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{self, Error as WsError};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_SOCKET_CLOSE_GRACE: Duration = Duration::from_secs(1);
+const REQUEST_TASK_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+const WS_CLOSE_HELLO_TIMEOUT: u16 = 4001;
+const WS_CLOSE_INVALID_HELLO: u16 = 4002;
+const WS_CLOSE_INCOMPATIBLE_PROTOCOL: u16 = 4003;
+const WS_CLOSE_SERVER_SHUTDOWN: u16 = 1001;
+const WS_CLOSE_MESSAGE_TOO_LARGE: u16 = 1009;
+
+/// Matches upstream `MAX_WEBSOCKET_MESSAGE_BYTES` (`100 * 1024 * 1024`).
+const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaemonConfig {
+    pub paseo_home: PathBuf,
+    pub listen: String,
+}
+
+#[derive(Debug)]
+pub enum DaemonError {
+    AlreadyRunning,
+    Bind {
+        listen: String,
+        source: io::Error,
+    },
+    PidLockIo {
+        source: io::Error,
+    },
+    PidLockState {
+        message: String,
+    },
+    /// The listen string is malformed under upstream listen syntax
+    /// (`packages/server/src/server/listeners.ts` `parseListenString` /
+    /// `splitListen`), so upstream would reject it too.
+    InvalidListen {
+        listen: String,
+        reason: String,
+    },
+    /// The listen string is valid upstream syntax but names a transport that
+    /// paseo-rs deliberately does not implement (multiple listeners, Unix
+    /// sockets, Windows pipes, or a non-loopback host).
+    UnsupportedListen {
+        listen: String,
+        reason: String,
+    },
+    Internal {
+        message: String,
+    },
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning => formatter.write_str("another Paseo daemon is already running"),
+            Self::Bind { listen, source } => {
+                write!(
+                    formatter,
+                    "failed to bind daemon listener `{listen}`: {source}"
+                )
+            }
+            Self::PidLockIo { source } => write!(formatter, "pid lock I/O error: {source}"),
+            Self::PidLockState { message } => formatter.write_str(message),
+            Self::InvalidListen { listen, reason } => {
+                write!(
+                    formatter,
+                    "invalid daemon listen target `{listen}`: {reason}"
+                )
+            }
+            Self::UnsupportedListen { listen, reason } => {
+                write!(
+                    formatter,
+                    "unsupported daemon listen target `{listen}`: {reason}"
+                )
+            }
+            Self::Internal { message } => formatter.write_str(message),
+        }
+    }
+}
+
+impl Error for DaemonError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Bind { source, .. } => Some(source),
+            Self::PidLockIo { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+struct DaemonTasks {
+    accept_task: Option<JoinHandle<()>>,
+    heartbeat: Option<PidLockHeartbeat>,
+}
+
+struct DaemonRuntime {
+    ownership_lost: AtomicBool,
+    shutdown_tx: watch::Sender<bool>,
+    teardown_complete_tx: watch::Sender<bool>,
+    teardown_once: OnceCell<()>,
+    tasks: AsyncMutex<DaemonTasks>,
+    connections: Arc<AsyncMutex<JoinSet<()>>>,
+    services: Arc<DaemonServices>,
+    paseo_home: PathBuf,
+    lock_started_at: String,
+}
+
+pub struct DaemonHandle {
+    local_addr: SocketAddr,
+    runtime: Arc<DaemonRuntime>,
+}
+
+impl fmt::Debug for DaemonHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DaemonHandle")
+            .field("local_addr", &self.local_addr)
+            .field("paseo_home", &self.runtime.paseo_home)
+            .finish()
+    }
+}
+
+impl DaemonHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub async fn shutdown(self) -> Result<(), DaemonError> {
+        teardown_daemon(Arc::clone(&self.runtime)).await;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn wait_for_teardown(&self) {
+        let mut teardown_complete = self.runtime.teardown_complete_tx.subscribe();
+        let _ = teardown_complete.wait_for(|complete| *complete).await;
+    }
+}
+
+async fn teardown_daemon(runtime: Arc<DaemonRuntime>) {
+    let teardown_runtime = Arc::clone(&runtime);
+    runtime
+        .teardown_once
+        .get_or_init(move || perform_daemon_teardown(teardown_runtime))
+        .await;
+}
+
+async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
+    let _ = runtime.shutdown_tx.send_replace(true);
+
+    let (accept_task, heartbeat) = {
+        let mut tasks = runtime.tasks.lock().await;
+        (tasks.accept_task.take(), tasks.heartbeat.take())
+    };
+
+    if let Some(accept_task) = accept_task {
+        accept_task.abort();
+        let _ = accept_task.await;
+    }
+
+    let connections = Arc::clone(&runtime.connections);
+    let close_wait = time::timeout(SHUTDOWN_SOCKET_CLOSE_GRACE, async {
+        let mut tasks = connections.lock().await;
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if close_wait.is_err() {
+        let mut tasks = runtime.connections.lock().await;
+        tasks.abort_all();
+    }
+
+    runtime.services.shutdown_plugins().await;
+
+    if let Some(heartbeat) = heartbeat {
+        let _ = tokio::task::spawn_blocking(move || heartbeat.stop()).await;
+    }
+
+    if !runtime.ownership_lost.load(Ordering::SeqCst) {
+        let home = runtime.paseo_home.clone();
+        let started_at = runtime.lock_started_at.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_daemon_lock(&home, Some(&started_at));
+        })
+        .await;
+    }
+
+    let _ = runtime.teardown_complete_tx.send_replace(true);
+}
+
+pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_with_hello_timeout(config, HELLO_TIMEOUT).await
+}
+
+#[doc(hidden)]
+pub async fn start_daemon_with_hello_timeout(
+    config: DaemonConfig,
+    hello_timeout: Duration,
+) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_with_optional_pid_lock_heartbeat_interval(config, hello_timeout, None, None).await
+}
+
+#[doc(hidden)]
+pub async fn start_daemon_with_pid_lock_heartbeat_interval(
+    config: DaemonConfig,
+    pid_lock_heartbeat_interval: Duration,
+) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_with_optional_pid_lock_heartbeat_interval(
+        config,
+        HELLO_TIMEOUT,
+        Some(pid_lock_heartbeat_interval),
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn start_daemon_with_websocket_size_limit(
+    config: DaemonConfig,
+    max_websocket_bytes: usize,
+) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_with_optional_pid_lock_heartbeat_interval(
+        config,
+        HELLO_TIMEOUT,
+        None,
+        Some(max_websocket_bytes),
+    )
+    .await
+}
+
+async fn start_daemon_with_optional_pid_lock_heartbeat_interval(
+    config: DaemonConfig,
+    hello_timeout: Duration,
+    pid_lock_heartbeat_interval: Option<Duration>,
+    max_websocket_bytes: Option<usize>,
+) -> Result<DaemonHandle, DaemonError> {
+    let bind_addr = parse_loopback_tcp_listen(&config.listen)?;
+    let home = config.paseo_home.clone();
+
+    let acquisition_home = home.clone();
+    let acquisition = tokio::task::spawn_blocking(move || acquire_daemon_lock(&acquisition_home))
+        .await
+        .map_err(join_error)??;
+
+    let listener = match TcpListener::bind(bind_addr).await {
+        Ok(listener) => listener,
+        Err(source) => {
+            cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+            return Err(DaemonError::Bind {
+                listen: config.listen,
+                source,
+            });
+        }
+    };
+
+    let local_addr = match listener.local_addr() {
+        Ok(local_addr) => local_addr,
+        Err(source) => {
+            cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+            return Err(DaemonError::Internal {
+                message: format!("bound TCP listener did not expose a local address: {source}"),
+            });
+        }
+    };
+    let update_home = home.clone();
+    let update_listen = format_actual_listen(local_addr);
+    let update_server_id = acquisition.server_id.clone();
+    let update_result = tokio::task::spawn_blocking(move || {
+        update_pid_lock(
+            update_home,
+            PidLockUpdate::Ready {
+                listen: update_listen,
+                server_id: update_server_id,
+            },
+            None,
+        )
+    })
+    .await
+    .map_err(join_error)
+    .and_then(|result| result.map_err(map_pid_lock_error));
+
+    if let Err(error) = update_result {
+        cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+        return Err(error);
+    }
+
+    let server_info = Arc::new(build_server_info(&acquisition));
+    let services = Arc::new(DaemonServices::new(home.clone()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
+    let connections = Arc::new(AsyncMutex::new(JoinSet::new()));
+    let runtime = Arc::new(DaemonRuntime {
+        ownership_lost: AtomicBool::new(false),
+        shutdown_tx,
+        teardown_complete_tx,
+        teardown_once: OnceCell::new(),
+        tasks: AsyncMutex::new(DaemonTasks {
+            accept_task: None,
+            heartbeat: None,
+        }),
+        connections: Arc::clone(&connections),
+        services: Arc::clone(&services),
+        paseo_home: home.clone(),
+        lock_started_at: acquisition.lock_started_at.clone(),
+    });
+
+    let plugin_startup_services = Arc::clone(&services);
+    drop(tokio::spawn(async move {
+        plugin_startup_services.start_configured_plugins().await;
+    }));
+
+    let websocket_config =
+        max_websocket_bytes.map_or_else(websocket_config, websocket_config_with_max_size);
+    let mut tasks = runtime.tasks.lock().await;
+    let accept_connections = Arc::clone(&connections);
+    let accept_server_info = Arc::clone(&server_info);
+    let accept_services = Arc::clone(&services);
+    tasks.accept_task = Some(tokio::spawn(accept_loop(
+        listener,
+        accept_server_info,
+        accept_services,
+        hello_timeout,
+        shutdown_rx,
+        accept_connections,
+        websocket_config,
+    )));
+
+    let heartbeat_runtime = Arc::downgrade(&runtime);
+    let runtime_handle = tokio::runtime::Handle::current();
+    tasks.heartbeat = Some(start_pid_lock_heartbeat(
+        &home,
+        None,
+        pid_lock_heartbeat_interval,
+        Arc::new(NativePidLockSystem),
+        move |error| {
+            handle_pid_lock_heartbeat_error(error, &heartbeat_runtime, &runtime_handle);
+        },
+    ));
+    drop(tasks);
+
+    Ok(DaemonHandle {
+        local_addr,
+        runtime,
+    })
+}
+
+fn handle_pid_lock_heartbeat_error(
+    error: &PidLockError,
+    runtime: &Weak<DaemonRuntime>,
+    runtime_handle: &tokio::runtime::Handle,
+) {
+    eprintln!("PID lock heartbeat failed: {error}");
+    if !matches!(error, PidLockError::State { .. }) {
+        return;
+    }
+    let Some(runtime) = runtime.upgrade() else {
+        return;
+    };
+    if runtime.ownership_lost.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = runtime.shutdown_tx.send_replace(true);
+    drop(runtime_handle.spawn(teardown_daemon(runtime)));
+}
+
+fn join_error(error: tokio::task::JoinError) -> DaemonError {
+    DaemonError::Internal {
+        message: format!("daemon blocking task failed: {error}"),
+    }
+}
+
+fn map_pid_lock_error(error: PidLockError) -> DaemonError {
+    match error {
+        PidLockError::Io(source) => DaemonError::PidLockIo { source },
+        state => {
+            if state.existing_lock().is_some() {
+                DaemonError::AlreadyRunning
+            } else {
+                DaemonError::PidLockState {
+                    message: state.to_string(),
+                }
+            }
+        }
+    }
+}
+
+fn parse_loopback_tcp_listen(listen: &str) -> Result<SocketAddr, DaemonError> {
+    let invalid = |reason: String| DaemonError::InvalidListen {
+        listen: listen.to_owned(),
+        reason,
+    };
+    let unsupported = |reason: &str| DaemonError::UnsupportedListen {
+        listen: listen.to_owned(),
+        reason: reason.to_owned(),
+    };
+    let entries = split_listen(listen).map_err(|error| invalid(error.to_string()))?;
+    if entries.len() != 1 {
+        return Err(unsupported(
+            "multiple listen addresses are not supported by paseo-rs; \
+             configure exactly one loopback TCP host:port",
+        ));
+    }
+    let target = parse_listen_string(&entries[0]).map_err(|error| invalid(error.to_string()))?;
+    let (host, port) = match target {
+        ListenTarget::Tcp { host, port } => (host, port),
+        ListenTarget::Socket { .. } => {
+            return Err(unsupported(
+                "Unix socket listen targets are not supported by paseo-rs; \
+                 use a loopback TCP host:port such as 127.0.0.1:6767",
+            ));
+        }
+        ListenTarget::Pipe { .. } => {
+            return Err(unsupported(
+                "Windows named pipe listen targets are not supported by paseo-rs; \
+                 use a loopback TCP host:port such as 127.0.0.1:6767",
+            ));
+        }
+    };
+    if port.fract() != 0.0 || !(0.0..=65_535.0).contains(&port) {
+        return Err(invalid(format!("invalid TCP port {port}")));
+    }
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse::<IpAddr>()
+            .ok()
+            .filter(|ip| ip.is_loopback())
+            .ok_or_else(|| DaemonError::UnsupportedListen {
+                listen: listen.to_owned(),
+                reason: format!(
+                    "host `{host}` is not a loopback address; paseo-rs only listens on loopback"
+                ),
+            })?
+    };
+    Ok(SocketAddr::new(ip, port as u16))
+}
+
+fn format_actual_listen(addr: SocketAddr) -> String {
+    format_listen_target(Some(&ListenTarget::Tcp {
+        host: addr.ip().to_string(),
+        port: f64::from(addr.port()),
+    }))
+    .expect("TCP listen targets always format")
+}
+
+struct StartupLock {
+    lock_started_at: String,
+    server_id: String,
+    hostname: String,
+    desktop_managed: bool,
+}
+
+fn acquire_daemon_lock(home: &Path) -> Result<StartupLock, DaemonError> {
+    ensure_private_directory(home).map_err(|source| DaemonError::PidLockIo { source })?;
+    let system = NativePidLockSystem;
+    let hostname = system.hostname();
+    let desktop_managed = system.desktop_managed();
+
+    acquire_pid_lock(home, None, None).map_err(map_pid_lock_error)?;
+    let lock_result = (|| {
+        let lock = get_pid_lock_info(home)
+            .map_err(map_pid_lock_error)?
+            .ok_or_else(|| DaemonError::PidLockState {
+                message: "pid lock disappeared immediately after acquisition".to_owned(),
+            })?;
+        Ok::<_, DaemonError>(StartupLock {
+            lock_started_at: lock.started_at,
+            server_id: get_or_create_server_id(home),
+            hostname,
+            desktop_managed,
+        })
+    })();
+
+    match lock_result {
+        Ok(startup) => Ok(startup),
+        Err(error) => {
+            release_pid_lock(home, None, None);
+            Err(error)
+        }
+    }
+}
+
+fn cleanup_daemon_lock(home: &Path, started_at: Option<&str>) {
+    release_pid_lock(home, None, started_at);
+}
+
+async fn cleanup_daemon_lock_async(home: PathBuf, started_at: Option<String>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        cleanup_daemon_lock(&home, started_at.as_deref());
+    })
+    .await;
+}
+
+fn get_or_create_server_id(home: &Path) -> String {
+    let env_override = std::env::var("PASEO_SERVER_ID").ok();
+    get_or_create_server_id_with_env(home, env_override.as_deref())
+}
+
+fn get_or_create_server_id_with_env(home: &Path, env_override: Option<&str>) -> String {
+    let path = home.join("server-id");
+    let env_override = env_override
+        .map(trim_javascript_whitespace)
+        .filter(|value| !value.is_empty());
+    if let Some(server_id) = env_override {
+        if server_id_file_exists(&path) {
+            ensure_private_file(&path);
+        } else if let Err(error) =
+            write_new_private_file_atomic(&path, format!("{server_id}\n").into_bytes())
+        {
+            eprintln!(
+                "warning: failed to persist PASEO_SERVER_ID override at {}: {error}; continuing with an in-memory server id",
+                path.display()
+            );
+        }
+        return server_id.to_owned();
+    }
+
+    if server_id_file_exists(&path) {
+        ensure_private_file(&path);
+        if let Some(existing) = read_valid_server_id(&path) {
+            return existing;
+        }
+        warn_unusable_server_id_file(&path);
+        return generate_server_id();
+    }
+
+    let created = generate_server_id();
+    persist_new_server_id(&path, &created)
+}
+
+fn read_valid_server_id(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let existing = trim_javascript_whitespace(&raw);
+    if existing.is_empty() {
+        None
+    } else {
+        Some(existing.to_owned())
+    }
+}
+
+fn persist_new_server_id(path: &Path, created: &str) -> String {
+    match write_new_private_file_atomic(path, format!("{created}\n").into_bytes()) {
+        Ok(()) => created.to_owned(),
+        Err(error) => server_id_after_persist_failure(path, created, error),
+    }
+}
+
+fn server_id_after_persist_failure(path: &Path, created: &str, error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        ensure_private_file(path);
+        if let Some(existing) = read_valid_server_id(path) {
+            return existing;
+        }
+    }
+    eprintln!(
+        "warning: failed to persist server-id at {}: {error}; continuing with an in-memory server id",
+        path.display()
+    );
+    created.to_owned()
+}
+
+fn server_id_file_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn warn_unusable_server_id_file(path: &Path) {
+    eprintln!(
+        "warning: existing server-id file at {} is unreadable, empty, or not valid UTF-8; using an in-memory server id without modifying it",
+        path.display()
+    );
+}
+
+fn trim_javascript_whitespace(value: &str) -> &str {
+    value.trim_matches(|character| {
+        matches!(
+            character,
+            '\u{0009}'..='\u{000d}'
+                | '\u{0020}'
+                | '\u{00a0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+        )
+    })
+}
+
+fn generate_server_id() -> String {
+    let mut bytes = [0_u8; 9];
+    let random = File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !random {
+        static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let entropy = now
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(u64::from(std::process::id()).rotate_left(17))
+            .wrapping_add(FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed));
+        let entropy_bytes = entropy.to_be_bytes();
+        bytes[..8].copy_from_slice(&entropy_bytes);
+        bytes[8] = (entropy >> 32_u32) as u8;
+    }
+    format!("srv_{}", base64url_9_bytes(bytes))
+}
+
+fn base64url_9_bytes(bytes: [u8; 9]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut output = String::with_capacity(12);
+    for chunk in bytes.as_chunks::<3>().0 {
+        let value = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        for shift in [18_u32, 12, 6, 0] {
+            output.push(ALPHABET[((value >> shift) & 0x3f) as usize] as char);
+        }
+    }
+    output
+}
+
+fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
+    ServerInfoStatusPayload {
+        status: ServerInfoStatusLiteral,
+        protocol_version: Some(WS_PROTOCOL_VERSION),
+        server_id: TrimmedNonEmptyString::new(&startup.server_id)
+            .expect("generated or persisted server ids are non-empty"),
+        hostname: Some(startup.hostname.clone()),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        machine_kind: OptionalNullable::Missing,
+        source_id: Some("owner".to_owned()),
+        permissions: Some(vec![
+            DaemonPermission::DaemonRead,
+            DaemonPermission::DaemonManage,
+            DaemonPermission::TunnelManage,
+            DaemonPermission::AccessManage,
+            DaemonPermission::WorkspaceRead,
+            DaemonPermission::WorkspaceWrite,
+            DaemonPermission::WorkspaceManage,
+            DaemonPermission::AutomationManage,
+            DaemonPermission::HubExecute,
+        ]),
+        desktop_managed: Some(startup.desktop_managed),
+        password_configured: Some(false),
+        password_managed_by_env: Some(false),
+        local_credential_auth: Some(false),
+        capabilities: None,
+        features: Some(BTreeMap::new()),
+        extra: BTreeMap::new(),
+    }
+}
+
+fn effective_permissions(
+    base: &ServerInfoStatusPayload,
+    session_permissions: Option<&[DaemonPermission]>,
+) -> Vec<DaemonPermission> {
+    let permissions = base.permissions.clone().unwrap_or_default();
+    if let Some(ceiling) = session_permissions {
+        return permissions
+            .into_iter()
+            .filter(|permission| ceiling.contains(permission))
+            .collect();
+    }
+    permissions
+}
+
+fn encode_server_info(
+    base: &ServerInfoStatusPayload,
+    effective_permissions: &[DaemonPermission],
+) -> String {
+    let mut payload = base.clone();
+    payload.permissions = Some(effective_permissions.to_vec());
+    let message = WSOutboundMessage::Session {
+        message: SessionOutboundMessage::Status {
+            payload: Box::new(payload),
+        },
+    };
+    encode_ws_outbound(&message).expect("server_info is always JSON serializable")
+}
+
+type ServerWebSocket = WebSocketStream<TcpStream>;
+type ServerWriter = SplitSink<ServerWebSocket, Message>;
+
+fn websocket_config() -> WebSocketConfig {
+    websocket_config_with_max_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+}
+
+fn websocket_config_with_max_size(max_websocket_bytes: usize) -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(max_websocket_bytes))
+        .max_frame_size(Some(max_websocket_bytes))
+}
+
+fn first_offered_subprotocol(request: &HandshakeRequest) -> Option<HeaderValue> {
+    request
+        .headers()
+        .get_all("Sec-WebSocket-Protocol")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find(|protocol| !protocol.is_empty())
+        .and_then(|protocol| HeaderValue::from_str(protocol).ok())
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    server_info: Arc<ServerInfoStatusPayload>,
+    services: Arc<DaemonServices>,
+    hello_timeout: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+    connections: Arc<AsyncMutex<JoinSet<()>>>,
+    websocket_config: WebSocketConfig,
+) {
+    let mut shutdown_rx = shutdown_rx;
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                break;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let connection_info = Arc::clone(&server_info);
+                        let connection_services = Arc::clone(&services);
+                        let connection_shutdown = shutdown_rx.clone();
+                        let mut tasks = connections.lock().await;
+                        while tasks.try_join_next().is_some() {}
+                        tasks.spawn(run_connection(
+                            stream,
+                            connection_info,
+                            connection_services,
+                            connection_shutdown,
+                            hello_timeout,
+                            websocket_config,
+                        ));
+                    }
+                    Err(_) => {
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_connection(
+    stream: TcpStream,
+    server_info: Arc<ServerInfoStatusPayload>,
+    services: Arc<DaemonServices>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    hello_timeout: Duration,
+    websocket_config: WebSocketConfig,
+) {
+    let websocket = match accept_hdr_async_with_config(
+        stream,
+        |request: &HandshakeRequest, response: HandshakeResponse| {
+            if request.uri().path() != "/ws" {
+                return Err(tungstenite::http::Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Some("Not Found".to_owned()))
+                    .expect("static handshake rejection response is valid"));
+            }
+
+            let mut response = response;
+            if let Some(protocol) = first_offered_subprotocol(request) {
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", protocol);
+            }
+            Ok(response)
+        },
+        Some(websocket_config),
+    )
+    .await
+    {
+        Ok(websocket) => websocket,
+        Err(_) => return,
+    };
+
+    let (writer, mut reader) = websocket.split();
+    let (disconnect_tx, disconnect_rx) = watch::channel(false);
+    let (outbound, outbound_receiver) =
+        outbound_channel(OUTBOUND_QUEUE_CAPACITY, disconnect_rx.clone());
+    let writer_task = tokio::spawn(outbound_writer(
+        writer,
+        outbound_receiver,
+        disconnect_tx.clone(),
+    ));
+    let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+    let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
+    let mut disconnect_watch = disconnect_rx;
+    let mut request_tasks = JoinSet::new();
+    let mut helloed = false;
+    let hello_deadline = Instant::now() + hello_timeout;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            send_close(&outbound, WS_CLOSE_SERVER_SHUTDOWN, "Server shutting down").await;
+            break;
+        }
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                send_close(
+                    &outbound,
+                    WS_CLOSE_SERVER_SHUTDOWN,
+                    "Server shutting down",
+                )
+                .await;
+                break;
+            }
+            _ = disconnect_watch.changed() => {
+                break;
+            }
+            _ = time::sleep_until(hello_deadline), if !helloed => {
+                send_close(&outbound, WS_CLOSE_HELLO_TIMEOUT, "Hello timeout").await;
+                break;
+            }
+            incoming = reader.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if !handle_text_message(
+                            text.as_str(),
+                            &mut helloed,
+                            server_info.as_ref(),
+                            &outbound,
+                            &services,
+                            &ctx,
+                            &mut request_tasks,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Err(error)) => {
+                        if is_message_too_long(&error) {
+                            // Tungstenite reports capacity errors without closing the
+                            // connection or synthesizing a close frame, so the writer
+                            // can still send the upstream-compatible 1009 close here.
+                            send_close(
+                                &outbound,
+                                WS_CLOSE_MESSAGE_TOO_LARGE,
+                                "Message too large",
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    finish_connection(ctx, outbound, disconnect_tx, writer_task, request_tasks).await;
+}
+
+async fn outbound_writer(
+    mut writer: ServerWriter,
+    mut frames: mpsc::Receiver<OutboundFrame>,
+    disconnect_tx: watch::Sender<bool>,
+) {
+    while let Some(frame) = frames.recv().await {
+        match frame {
+            OutboundFrame::Text(text) => {
+                if writer.send(Message::text(text)).await.is_err() {
+                    break;
+                }
+            }
+            OutboundFrame::Close { code, reason } => {
+                let frame = CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: reason.into(),
+                };
+                let _ = writer.send(Message::Close(Some(frame))).await;
+                break;
+            }
+        }
+    }
+    let _ = disconnect_tx.send_replace(true);
+}
+
+async fn finish_connection(
+    ctx: SessionContext,
+    outbound: OutboundSender,
+    disconnect_tx: watch::Sender<bool>,
+    mut writer_task: JoinHandle<()>,
+    mut request_tasks: JoinSet<()>,
+) {
+    let close_queued = outbound.close_was_queued();
+    let _ = disconnect_tx.send_replace(true);
+
+    request_tasks.abort_all();
+    let _ = time::timeout(REQUEST_TASK_SHUTDOWN_GRACE, async {
+        while request_tasks.join_next().await.is_some() {}
+    })
+    .await;
+
+    drop(ctx);
+    drop(outbound);
+
+    let writer_completed = if close_queued {
+        time::timeout(SHUTDOWN_SOCKET_CLOSE_GRACE, &mut writer_task)
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    if !writer_completed {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
+}
+
+fn is_message_too_long(error: &WsError) -> bool {
+    matches!(
+        error,
+        WsError::Capacity(CapacityError::MessageTooLong { .. })
+    )
+}
+
+async fn handle_text_message(
+    text: &str,
+    helloed: &mut bool,
+    server_info: &ServerInfoStatusPayload,
+    outbound: &OutboundSender,
+    services: &Arc<DaemonServices>,
+    ctx: &SessionContext,
+    request_tasks: &mut JoinSet<()>,
+) -> bool {
+    match decode_ws_inbound(text) {
+        Ok(WSInboundMessage::Hello {
+            client_id,
+            protocol_version,
+            capabilities,
+            auth,
+            session_permissions,
+            ..
+        }) => {
+            if *helloed {
+                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello").await;
+                return false;
+            }
+            if protocol_version < WS_PROTOCOL_VERSION {
+                let hello_rejection = capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.hello_rejection)
+                    .unwrap_or(false)
+                    || capabilities
+                        .as_ref()
+                        .and_then(|caps| caps.evolvable_hello_rejection)
+                        .unwrap_or(false)
+                    || auth.is_some();
+                if hello_rejection {
+                    let rejection = WSOutboundMessage::HelloRejected {
+                        reason: NonEmptyString::new("incompatible_protocol")
+                            .expect("static reason is non-empty"),
+                        accepts: Some(Vec::new()),
+                        message: None,
+                    };
+                    if !send_outbound(outbound, &rejection).await {
+                        return false;
+                    }
+                }
+                send_close(
+                    outbound,
+                    WS_CLOSE_INCOMPATIBLE_PROTOCOL,
+                    "Incompatible protocol version",
+                )
+                .await;
+                return false;
+            }
+            if client_id.as_str().trim().is_empty() {
+                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
+                return false;
+            }
+            *helloed = true;
+            let negotiated_permissions =
+                effective_permissions(server_info, session_permissions.as_deref());
+            let server_info = encode_server_info(server_info, &negotiated_permissions);
+            ctx.set_effective_permissions(negotiated_permissions);
+            outbound.send_text(server_info).await
+        }
+        Ok(WSInboundMessage::Ping) => {
+            if !*helloed {
+                send_close(
+                    outbound,
+                    WS_CLOSE_INVALID_HELLO,
+                    "Session message before hello",
+                )
+                .await;
+                return false;
+            }
+            send_outbound(outbound, &WSOutboundMessage::Pong).await
+        }
+        Ok(WSInboundMessage::RecordingState { .. }) => {
+            if !*helloed {
+                send_close(
+                    outbound,
+                    WS_CLOSE_INVALID_HELLO,
+                    "Session message before hello",
+                )
+                .await;
+                return false;
+            }
+            true
+        }
+        Ok(WSInboundMessage::Session { message }) => {
+            if !*helloed {
+                send_close(
+                    outbound,
+                    WS_CLOSE_INVALID_HELLO,
+                    "Session message before hello",
+                )
+                .await;
+                return false;
+            }
+            while request_tasks.try_join_next().is_some() {}
+            request_tasks.spawn(crate::router::dispatch(
+                Arc::clone(services),
+                ctx.clone(),
+                message,
+            ));
+            true
+        }
+        Err(error) => {
+            if !*helloed {
+                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
+                false
+            } else {
+                send_invalid_message_error(outbound, text, &error.message).await
+            }
+        }
+    }
+}
+
+async fn send_invalid_message_error(
+    outbound: &OutboundSender,
+    text: &str,
+    decode_error: &str,
+) -> bool {
+    let (request_id, request_type, session_wrapped) = extract_session_request_info(text);
+    let unknown_schema = session_wrapped && request_id.is_some();
+    let error = if unknown_schema {
+        format!(
+            "Unknown request, try upgrading the daemon (currently v{})",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else {
+        format!("Invalid message: {decode_error}")
+    };
+    let code = if unknown_schema {
+        "unknown_schema"
+    } else {
+        "invalid_message"
+    };
+    if let Some(request_id) = request_id {
+        let response = WSOutboundMessage::Session {
+            message: SessionOutboundMessage::RpcError {
+                payload: Box::new(RpcErrorPayload {
+                    request_id,
+                    request_type,
+                    error,
+                    code: Some(code.to_owned()),
+                }),
+            },
+        };
+        return send_outbound(outbound, &response).await;
+    }
+
+    let response = serde_json::json!({
+        "type": "session",
+        "message": {
+            "type": "status",
+            "payload": {
+                "status": "error",
+                "message": error,
+            },
+        },
+    });
+    outbound.send_text(response.to_string()).await
+}
+
+fn extract_session_request_info(text: &str) -> (Option<String>, Option<String>, bool) {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
+        return (None, None, false);
+    };
+    if root.get("type").and_then(|value| value.as_str()) == Some("session")
+        && let Some(message) = root.get("message").and_then(|value| value.as_object())
+    {
+        let request_id = message
+            .get("requestId")
+            .and_then(|value| value.as_str())
+            .map(|value| value.to_owned());
+        let request_type = message
+            .get("type")
+            .and_then(|value| value.as_str())
+            .map(|value| value.to_owned());
+        return (request_id, request_type, true);
+    }
+    let request_id = root
+        .get("requestId")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_owned());
+    let request_type = root
+        .get("type")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_owned());
+    (request_id, request_type, false)
+}
+
+async fn send_outbound(outbound: &OutboundSender, message: &WSOutboundMessage) -> bool {
+    let text = encode_ws_outbound(message).expect("protocol outbound values serialize");
+    outbound.send_text(text).await
+}
+
+async fn send_close(outbound: &OutboundSender, code: u16, reason: &'static str) {
+    let _ = outbound.send_close(code, reason).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::iso8601_utc_from_unix_ms;
+    use std::fs;
+
+    fn listen_error(listen: &str) -> DaemonError {
+        parse_loopback_tcp_listen(listen).expect_err("listen target must be rejected")
+    }
+
+    fn assert_unsupported(listen: &str, needle: &str) {
+        match listen_error(listen) {
+            DaemonError::UnsupportedListen {
+                listen: reported,
+                reason,
+            } => {
+                assert_eq!(reported, listen);
+                assert!(
+                    reason.contains(needle),
+                    "reason for `{listen}` should mention `{needle}`: {reason}"
+                );
+            }
+            other => panic!("expected unsupported listen for `{listen}`, got {other:?}"),
+        }
+    }
+
+    fn assert_invalid(listen: &str, needle: &str) {
+        match listen_error(listen) {
+            DaemonError::InvalidListen {
+                listen: reported,
+                reason,
+            } => {
+                assert_eq!(reported, listen);
+                assert!(
+                    reason.contains(needle),
+                    "reason for `{listen}` should mention `{needle}`: {reason}"
+                );
+            }
+            other => panic!("expected invalid listen for `{listen}`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn loopback_tcp_listen_targets_are_accepted() {
+        assert_eq!(
+            parse_loopback_tcp_listen("127.0.0.1:6767").expect("ipv4 loopback"),
+            "127.0.0.1:6767".parse::<SocketAddr>().expect("addr")
+        );
+        assert_eq!(
+            parse_loopback_tcp_listen("[::1]:0").expect("ipv6 loopback"),
+            "[::1]:0".parse::<SocketAddr>().expect("addr")
+        );
+        assert_eq!(
+            parse_loopback_tcp_listen("localhost:7000").expect("localhost"),
+            "127.0.0.1:7000".parse::<SocketAddr>().expect("addr")
+        );
+        assert_eq!(
+            parse_loopback_tcp_listen("0").expect("bare port"),
+            "127.0.0.1:0".parse::<SocketAddr>().expect("addr")
+        );
+    }
+
+    #[test]
+    fn valid_upstream_listen_values_outside_mvp_scope_are_unsupported_with_distinct_reasons() {
+        assert_unsupported(
+            "127.0.0.1:6767,127.0.0.1:6768",
+            "multiple listen addresses are not supported",
+        );
+        assert_unsupported("unix:///tmp/paseo.sock", "Unix socket listen targets");
+        assert_unsupported("/tmp/paseo.sock", "Unix socket listen targets");
+        assert_unsupported("~/paseo.sock", "Unix socket listen targets");
+        assert_unsupported("pipe://paseo", "Windows named pipe listen targets");
+        assert_unsupported("0.0.0.0:6767", "is not a loopback address");
+    }
+
+    #[test]
+    fn malformed_listen_values_are_invalid_not_unsupported() {
+        assert_invalid("", "Invalid listen string");
+        assert_invalid("not-a-listener", "Invalid listen string");
+        assert_invalid("127.0.0.1:", "Invalid port in listen string");
+        assert_invalid("127.0.0.1:6767,nope", "Invalid listen string: nope");
+        assert_invalid(
+            "127.0.0.1:6767,example:0",
+            "Invalid extra TCP listen address",
+        );
+        assert_invalid("127.0.0.1:70000", "invalid TCP port 70000");
+        assert_invalid("127.0.0.1:-1", "invalid TCP port -1");
+        assert!(
+            listen_error("127.0.0.1:")
+                .to_string()
+                .starts_with("invalid daemon listen target `127.0.0.1:`")
+        );
+        assert!(
+            listen_error("/tmp/paseo.sock")
+                .to_string()
+                .starts_with("unsupported daemon listen target `/tmp/paseo.sock`")
+        );
+    }
+
+    #[test]
+    fn iso8601_conversion_formats_epoch_and_leap_day() {
+        assert_eq!(iso8601_utc_from_unix_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            iso8601_utc_from_unix_ms(951_782_400_000),
+            "2000-02-29T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn production_websocket_config_uses_100_mib_message_and_frame_limits() {
+        let config = websocket_config();
+        assert_eq!(MAX_WEBSOCKET_MESSAGE_BYTES, 100 * 1024 * 1024);
+        assert_eq!(config.max_message_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        assert_eq!(config.max_frame_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+    }
+
+    #[test]
+    fn javascript_trim_removes_unicode_whitespace_and_bom() {
+        assert_eq!(
+            trim_javascript_whitespace("\u{feff}\u{3000}srv_test\u{2028}\u{feff}"),
+            "srv_test"
+        );
+        assert_eq!(trim_javascript_whitespace("\u{feff}\u{2007}\u{feff}"), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_zero_existing_server_id_is_repaired_preserved_and_returned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        fs::write(&path, "srv_existing\n").expect("seed server-id");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))
+            .expect("make server-id unreadable");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), None);
+
+        assert_eq!(server_id, "srv_existing");
+        assert_eq!(
+            fs::read_to_string(&path).expect("preserved server-id"),
+            "srv_existing\n"
+        );
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("server-id metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn empty_existing_server_id_is_not_overwritten() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        fs::write(&path, "").expect("seed empty server-id");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), None);
+
+        assert!(server_id.starts_with("srv_"));
+        assert!(fs::read(&path).expect("preserved server-id").is_empty());
+    }
+
+    #[test]
+    fn invalid_utf8_existing_server_id_is_not_overwritten() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        fs::write(&path, [0xff_u8, 0xfe, 0xfd]).expect("seed invalid server-id");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), None);
+
+        assert!(server_id.starts_with("srv_"));
+        assert_eq!(
+            fs::read(&path).expect("preserved server-id").as_slice(),
+            &[0xff_u8, 0xfe, 0xfd][..]
+        );
+    }
+
+    #[test]
+    fn private_creation_refuses_to_replace_an_existing_server_id_file() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        fs::write(&path, "srv_existing\n").expect("seed server-id");
+
+        let error = write_new_private_file_atomic(&path, "srv_replacement\n")
+            .expect_err("creation must not replace an existing server-id");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(&path).expect("preserved server-id"),
+            "srv_existing\n"
+        );
+    }
+
+    #[test]
+    fn already_exists_persist_failure_rereads_a_valid_concurrent_server_id() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        fs::write(&path, "srv_concurrent\n").expect("seed concurrent server-id");
+
+        let server_id = server_id_after_persist_failure(
+            &path,
+            "srv_created",
+            io::Error::new(io::ErrorKind::AlreadyExists, "server-id already exists"),
+        );
+
+        assert_eq!(server_id, "srv_concurrent");
+    }
+
+    #[test]
+    fn bom_prefixed_server_id_is_normalized_without_rewriting_the_file() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        let contents = "\u{feff}\u{00a0}srv_bom\n\u{feff}";
+        fs::write(&path, contents).expect("seed BOM server-id");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), None);
+
+        assert_eq!(server_id, "srv_bom");
+        assert_eq!(
+            fs::read_to_string(&path).expect("preserved server-id"),
+            contents
+        );
+    }
+
+    #[test]
+    fn bom_only_server_id_is_not_returned_or_overwritten() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        let contents = "\u{feff}\n";
+        fs::write(&path, contents).expect("seed BOM-only server-id");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), None);
+
+        assert!(server_id.starts_with("srv_"));
+        assert_eq!(
+            fs::read_to_string(&path).expect("preserved server-id"),
+            contents
+        );
+    }
+
+    #[test]
+    fn env_override_is_javascript_trimmed_and_persisted_when_the_file_is_absent() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+
+        let server_id = get_or_create_server_id_with_env(
+            home.path(),
+            Some("\u{feff}\u{3000}srv_env\u{2028}\u{feff}"),
+        );
+
+        assert_eq!(server_id, "srv_env");
+        assert_eq!(
+            fs::read_to_string(home.path().join("server-id")).expect("persisted server-id"),
+            "srv_env\n"
+        );
+    }
+
+    #[test]
+    fn bom_only_env_override_is_ignored() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        fs::write(&path, "srv_file\n").expect("seed server-id");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), Some("\u{feff}\n"));
+
+        assert_eq!(server_id, "srv_file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_override_with_an_existing_file_only_repairs_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+        fs::write(&path, "srv_file\n").expect("seed server-id");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .expect("loosen server-id permissions");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), Some("srv_env"));
+
+        assert_eq!(server_id, "srv_env");
+        assert_eq!(
+            fs::read_to_string(&path).expect("preserved server-id"),
+            "srv_file\n"
+        );
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("server-id metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_server_id_is_created_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let path = home.path().join("server-id");
+
+        let server_id = get_or_create_server_id_with_env(home.path(), None);
+
+        assert!(server_id.starts_with("srv_"));
+        assert_eq!(
+            fs::read_to_string(&path).expect("persisted server-id"),
+            format!("{server_id}\n")
+        );
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("server-id metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}

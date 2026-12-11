@@ -1,0 +1,829 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use paseo_plugin_compiler::{CompiledPlugin, PluginRequirements};
+use paseo_plugin_runtime::{
+    PluginError, PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream, PluginRuntime,
+    RuntimeModuleGraph, RuntimePluginBundle,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
+
+use super::validate_manifest_compatibility;
+
+const PLUGIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const PLUGIN_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginRuntimeStatus {
+    Running,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PluginRuntimeStatusSnapshot {
+    pub(crate) status: PluginRuntimeStatus,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PluginCatalogData {
+    pub(crate) client_bundle: String,
+    pub(crate) client_bundle_hash: String,
+    pub(crate) requirements: Option<PluginRequirements>,
+}
+
+#[derive(Debug)]
+struct RunningPlugin {
+    runtime: Option<Arc<PluginRuntime>>,
+    catalog: PluginCatalogData,
+}
+
+enum PluginRuntimeState {
+    Running(RunningPlugin),
+    Stopping(RunningPlugin),
+    Stopped,
+    Failed(String),
+}
+
+struct PluginLogState {
+    store: PluginLogStore,
+    sink: PluginLogSink,
+}
+
+impl Default for PluginLogState {
+    fn default() -> Self {
+        let store = PluginLogStore::default();
+        let sink = PluginLogSink::memory(store.clone());
+        Self { store, sink }
+    }
+}
+
+type InvocationResult = Result<Option<Value>, String>;
+
+struct PendingInvocation {
+    plugin_id: String,
+    sender: oneshot::Sender<InvocationResult>,
+}
+
+#[derive(Clone)]
+struct InFlightStartTracker {
+    inner: Arc<InFlightStartTrackerInner>,
+}
+
+struct InFlightStartTrackerInner {
+    active: Mutex<HashMap<String, usize>>,
+    active_tx: watch::Sender<HashMap<String, usize>>,
+}
+
+impl Default for InFlightStartTracker {
+    fn default() -> Self {
+        let (active_tx, _) = watch::channel(HashMap::new());
+        Self {
+            inner: Arc::new(InFlightStartTrackerInner {
+                active: Mutex::new(HashMap::new()),
+                active_tx,
+            }),
+        }
+    }
+}
+
+struct InFlightStartGuard {
+    tracker: InFlightStartTracker,
+    plugin_id: String,
+}
+
+impl InFlightStartTracker {
+    fn begin(&self, plugin_id: &str) -> Result<InFlightStartGuard, String> {
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .expect("plugin start tracker mutex poisoned");
+        if active.contains_key(plugin_id) {
+            return Err(format!("Plugin is already starting: {plugin_id}"));
+        }
+        *active.entry(plugin_id.to_owned()).or_default() += 1;
+        self.publish_locked(&active);
+        Ok(InFlightStartGuard {
+            tracker: self.clone(),
+            plugin_id: plugin_id.to_owned(),
+        })
+    }
+
+    fn finish(&self, plugin_id: &str) {
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .expect("plugin start tracker mutex poisoned");
+        let remove_entry = if let Some(count) = active.get_mut(plugin_id) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove_entry {
+            active.remove(plugin_id);
+        }
+        self.publish_locked(&active);
+    }
+
+    fn publish_locked(&self, active: &HashMap<String, usize>) {
+        self.inner.active_tx.send_replace(active.clone());
+    }
+
+    async fn wait_empty_until(&self, deadline: Instant) -> bool {
+        let mut receiver = self.inner.active_tx.subscribe();
+        if receiver.borrow().is_empty() {
+            return true;
+        }
+        matches!(
+            tokio::time::timeout_at(deadline, receiver.wait_for(|active| active.is_empty()),).await,
+            Ok(Ok(_))
+        )
+    }
+
+    async fn wait_plugin_until(&self, plugin_id: &str, deadline: Instant) -> bool {
+        let mut receiver = self.inner.active_tx.subscribe();
+        if !receiver.borrow().contains_key(plugin_id) {
+            return true;
+        }
+        matches!(
+            tokio::time::timeout_at(
+                deadline,
+                receiver.wait_for(|active| !active.contains_key(plugin_id)),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+}
+
+impl Drop for InFlightStartGuard {
+    fn drop(&mut self) {
+        self.tracker.finish(&self.plugin_id);
+    }
+}
+
+// Rust threads cannot be force-killed. The bounded shutdown path therefore
+// waits for starts and worker shutdown only until PLUGIN_SHUTDOWN_TIMEOUT;
+// unlike upstream's child-process SIGTERM/SIGKILL fallback
+// (`plugins/runtime.ts:1839-1855`), a still-stuck Boa worker is detached
+// after that deadline rather than terminated.
+#[derive(Clone)]
+pub(crate) struct PluginRuntimeController {
+    states: Arc<Mutex<HashMap<String, PluginRuntimeState>>>,
+    logs: Arc<Mutex<HashMap<String, PluginLogState>>>,
+    pending: Arc<Mutex<HashMap<u64, PendingInvocation>>>,
+    next_invocation: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
+    inflight_starts: InFlightStartTracker,
+}
+
+impl Default for PluginRuntimeController {
+    fn default() -> Self {
+        Self {
+            states: Arc::new(Mutex::new(HashMap::new())),
+            logs: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_invocation: Arc::new(AtomicU64::new(1)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            inflight_starts: InFlightStartTracker::default(),
+        }
+    }
+}
+
+fn catalog_data(compiled: &CompiledPlugin) -> Result<PluginCatalogData, String> {
+    let client_bundle = match compiled.client.as_ref() {
+        Some(client_graph) => {
+            let graph = RuntimeModuleGraph::from_module_graph(client_graph)
+                .map_err(|error| error.to_string())?;
+            let bundle = json!({
+                "format": "paseo-rs.module-graph.v1",
+                "graph": graph,
+            });
+            serde_json::to_string(&bundle)
+                .map_err(|error| format!("failed to serialize client module graph: {error}"))?
+        }
+        None => String::new(),
+    };
+    Ok(PluginCatalogData {
+        client_bundle_hash: sha256_hex(client_bundle.as_bytes()),
+        client_bundle,
+        requirements: compiled.manifest.requirements.clone(),
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
+impl PluginRuntimeController {
+    pub(crate) async fn start(&self, plugin_id: &str, source_path: &Path) -> Result<(), String> {
+        let inflight_start = self.begin_start(plugin_id)?;
+        self.append_log(plugin_id, PluginLogStream::Stdout, "[paseo] Loading plugin");
+
+        let controller = self.clone();
+        let task_plugin_id = plugin_id.to_owned();
+        let directory = source_path.to_path_buf();
+        let (sender, receiver) = oneshot::channel();
+        drop(tokio::spawn(async move {
+            let result = controller.run_start(&task_plugin_id, &directory).await;
+            drop(inflight_start);
+            let _ = sender.send(result);
+        }));
+
+        receiver.await.unwrap_or_else(|_| {
+            Err(format!(
+                "plugin runtime start task stopped before producing a result: {plugin_id}"
+            ))
+        })
+    }
+
+    fn begin_start(&self, plugin_id: &str) -> Result<InFlightStartGuard, String> {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(format!("Plugin runtime is shutting down: {plugin_id}"));
+        }
+        if matches!(states.get(plugin_id), Some(PluginRuntimeState::Running(_))) {
+            return Err(format!("Plugin is already running: {plugin_id}"));
+        }
+        if matches!(states.get(plugin_id), Some(PluginRuntimeState::Stopping(_))) {
+            return Err(format!("Plugin is stopping: {plugin_id}"));
+        }
+        self.inflight_starts.begin(plugin_id)
+    }
+
+    async fn run_start(&self, plugin_id: &str, source_path: &Path) -> Result<(), String> {
+        let directory = source_path.to_path_buf();
+        let runtime_plugin_id = plugin_id.to_owned();
+        let (log_store, log_sink) = self.log_store_and_sink(plugin_id);
+        let shutdown_before_worker = Arc::clone(&self.shutting_down);
+        let started = match tokio::task::spawn_blocking(
+            move || -> Result<(Option<PluginRuntime>, PluginCatalogData), String> {
+                let compiled = paseo_plugin_compiler::compile_directory(&directory, None)
+                    .map_err(|error| error.to_string())?;
+                validate_manifest_compatibility(&compiled.manifest)
+                    .map_err(|error| error.message)?;
+                let catalog = catalog_data(&compiled)?;
+                if compiled.server.is_none() {
+                    return Ok((None, catalog));
+                }
+                let mut bundle = RuntimePluginBundle::from_compiled(&compiled)
+                    .map_err(|error| error.to_string())?;
+                let worker_plugin_id = runtime_plugin_id.clone();
+                bundle.plugin_id = runtime_plugin_id;
+                if shutdown_before_worker.load(Ordering::SeqCst) {
+                    return Err(format!(
+                        "Plugin runtime is shutting down: {worker_plugin_id}"
+                    ));
+                }
+                let runtime =
+                    PluginRuntime::start_bundle_with_log_sink(bundle, log_sink, log_store)
+                        .map_err(|error| error.to_string())?;
+                Ok((Some(runtime), catalog))
+            },
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(error) => Err(format!("plugin runtime start task failed: {error}")),
+        };
+
+        match started {
+            Ok((runtime, catalog)) => {
+                let mut runtime = runtime;
+                let reject_for_shutdown = {
+                    let mut states = self
+                        .states
+                        .lock()
+                        .expect("plugin runtime state mutex poisoned");
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        true
+                    } else {
+                        states.insert(
+                            plugin_id.to_owned(),
+                            PluginRuntimeState::Running(RunningPlugin {
+                                runtime: runtime.take().map(Arc::new),
+                                catalog,
+                            }),
+                        );
+                        false
+                    }
+                };
+                if reject_for_shutdown {
+                    if let Some(runtime) = runtime {
+                        let shutdown = tokio::task::spawn_blocking(move || runtime.shutdown());
+                        if tokio::time::timeout(PLUGIN_SHUTDOWN_TIMEOUT, shutdown)
+                            .await
+                            .is_err()
+                        {
+                            eprintln!(
+                                "plugin worker for {plugin_id} did not stop within the shutdown deadline"
+                            );
+                        }
+                    }
+                    return Err(format!("Plugin runtime is shutting down: {plugin_id}"));
+                }
+                self.append_log(plugin_id, PluginLogStream::Stdout, "[paseo] Plugin ready");
+                Ok(())
+            }
+            Err(error) => {
+                self.states
+                    .lock()
+                    .expect("plugin runtime state mutex poisoned")
+                    .insert(
+                        plugin_id.to_owned(),
+                        PluginRuntimeState::Failed(error.clone()),
+                    );
+                self.append_log(
+                    plugin_id,
+                    PluginLogStream::Stderr,
+                    format!("[paseo] Plugin failed to load: {error}"),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn stop(&self, plugin_id: &str) -> Result<(), String> {
+        let deadline = Instant::now() + PLUGIN_SHUTDOWN_TIMEOUT;
+        let controller = self.clone();
+        let task_plugin_id = plugin_id.to_owned();
+        let (sender, receiver) = oneshot::channel();
+        drop(tokio::spawn(async move {
+            let result = controller
+                .stop_with_deadline(&task_plugin_id, deadline)
+                .await;
+            let _ = sender.send(result);
+        }));
+        receiver.await.unwrap_or_else(|_| {
+            Err(format!(
+                "plugin runtime stop task stopped before producing a result: {plugin_id}"
+            ))
+        })
+    }
+
+    async fn stop_with_deadline(&self, plugin_id: &str, deadline: Instant) -> Result<(), String> {
+        if !self
+            .inflight_starts
+            .wait_plugin_until(plugin_id, deadline)
+            .await
+        {
+            return Err(format!(
+                "plugin start did not finish before the stop deadline: {plugin_id}"
+            ));
+        }
+        let runtime = {
+            let mut states = self
+                .states
+                .lock()
+                .expect("plugin runtime state mutex poisoned");
+            match states.remove(plugin_id) {
+                Some(PluginRuntimeState::Running(running))
+                | Some(PluginRuntimeState::Stopping(running)) => {
+                    let runtime = running.runtime.clone();
+                    states.insert(plugin_id.to_owned(), PluginRuntimeState::Stopping(running));
+                    runtime
+                }
+                Some(state) => {
+                    states.insert(plugin_id.to_owned(), state);
+                    return Ok(());
+                }
+                None => return Ok(()),
+            }
+        };
+
+        self.reject_pending(plugin_id, &format!("Plugin stopped: {plugin_id}"));
+        self.append_log(
+            plugin_id,
+            PluginLogStream::Stdout,
+            "[paseo] Stopping plugin",
+        );
+
+        let result = if let Some(runtime) = runtime {
+            let shutdown = tokio::task::spawn_blocking(move || runtime.shutdown());
+            match tokio::time::timeout_at(deadline, shutdown).await {
+                Ok(Ok(result)) => result.map(|_| ()).map_err(|error| error.to_string()),
+                Ok(Err(error)) => Err(format!("plugin shutdown task failed: {error}")),
+                Err(_) => {
+                    eprintln!(
+                        "plugin worker for {plugin_id} did not stop within the shutdown deadline"
+                    );
+                    Err(format!(
+                        "plugin shutdown timed out after {}ms",
+                        PLUGIN_SHUTDOWN_TIMEOUT.as_millis()
+                    ))
+                }
+            }
+        } else {
+            Ok(())
+        };
+
+        match result {
+            Ok(()) => {
+                self.states
+                    .lock()
+                    .expect("plugin runtime state mutex poisoned")
+                    .insert(plugin_id.to_owned(), PluginRuntimeState::Stopped);
+                self.append_log(plugin_id, PluginLogStream::Stdout, "[paseo] Plugin stopped");
+                Ok(())
+            }
+            Err(error) => {
+                self.states
+                    .lock()
+                    .expect("plugin runtime state mutex poisoned")
+                    .insert(
+                        plugin_id.to_owned(),
+                        PluginRuntimeState::Failed(error.clone()),
+                    );
+                self.append_log(
+                    plugin_id,
+                    PluginLogStream::Stderr,
+                    format!("[paseo] Plugin failed to stop: {error}"),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn stop_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + PLUGIN_SHUTDOWN_TIMEOUT;
+        let plugin_ids = {
+            let states = self
+                .states
+                .lock()
+                .expect("plugin runtime state mutex poisoned");
+            states
+                .iter()
+                .filter(|(_, state)| {
+                    matches!(
+                        state,
+                        PluginRuntimeState::Running(_) | PluginRuntimeState::Stopping(_)
+                    )
+                })
+                .map(|(plugin_id, _)| plugin_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let stop_running = async {
+            futures_util::future::join_all(plugin_ids.into_iter().map(|plugin_id| async move {
+                let _ = self.stop_with_deadline(&plugin_id, deadline).await;
+            }))
+            .await;
+        };
+        let starts_empty = self.inflight_starts.wait_empty_until(deadline);
+        let (starts_empty, _) = tokio::join!(starts_empty, stop_running);
+        if !starts_empty {
+            eprintln!(
+                "one or more plugin starts did not finish within the shutdown deadline; a plugin worker may still be stopping"
+            );
+        }
+    }
+
+    pub(crate) fn catalog(&self) -> Vec<(String, PluginCatalogData)> {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        let mut entries = states
+            .iter()
+            .filter_map(|(plugin_id, state)| match state {
+                PluginRuntimeState::Running(running) => {
+                    Some((plugin_id.clone(), running.catalog.clone()))
+                }
+                PluginRuntimeState::Stopping(_)
+                | PluginRuntimeState::Stopped
+                | PluginRuntimeState::Failed(_) => None,
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        entries
+    }
+
+    pub(crate) fn unsupported_subscription_error(&self, plugin_id: &str, method: &str) -> String {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        match states.get(plugin_id) {
+            Some(PluginRuntimeState::Running(_)) => {
+                format!("Plugin {plugin_id} does not contribute RPC {method}")
+            }
+            _ => format!("Plugin is not available: {plugin_id}"),
+        }
+    }
+
+    pub(crate) async fn invoke(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<Option<Value>, String> {
+        let runtime = {
+            let states = self
+                .states
+                .lock()
+                .expect("plugin runtime state mutex poisoned");
+            match states.get(plugin_id) {
+                Some(PluginRuntimeState::Running(running)) => match &running.runtime {
+                    Some(runtime) => Arc::clone(runtime),
+                    None => {
+                        return Err(format!(
+                            "Plugin {plugin_id} does not contribute RPC {method}"
+                        ));
+                    }
+                },
+                _ => return Err(format!("Plugin is not available: {plugin_id}")),
+            }
+        };
+        if !runtime
+            .methods()
+            .iter()
+            .any(|descriptor| descriptor.name == method)
+        {
+            return Err(format!(
+                "Plugin {plugin_id} does not contribute RPC {method}"
+            ));
+        }
+
+        let invocation_id = self.next_invocation.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .expect("plugin invocation mutex poisoned")
+            .insert(
+                invocation_id,
+                PendingInvocation {
+                    plugin_id: plugin_id.to_owned(),
+                    sender,
+                },
+            );
+
+        let controller = self.clone();
+        let plugin_id_for_worker = plugin_id.to_owned();
+        let method_for_worker = method.to_owned();
+        let input = input.unwrap_or(Value::Null);
+        drop(tokio::task::spawn_blocking(move || {
+            let result = runtime.invoke(&method_for_worker, input);
+            if matches!(result, Err(PluginError::Transport { .. })) {
+                controller.handle_worker_exit(&plugin_id_for_worker, &runtime);
+            }
+            let completion = controller
+                .pending
+                .lock()
+                .expect("plugin invocation mutex poisoned")
+                .remove(&invocation_id);
+            if let Some(completion) = completion {
+                let _ = completion
+                    .sender
+                    .send(result.map_err(|error| error.to_string()));
+            }
+        }));
+
+        match tokio::time::timeout(PLUGIN_RPC_TIMEOUT, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(format!(
+                "Plugin invocation task stopped before producing a result: {plugin_id}"
+            )),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .expect("plugin invocation mutex poisoned")
+                    .remove(&invocation_id);
+                // Same message as upstream `plugins/runtime.ts:1140`. Upstream
+                // only rejects the request there; the plugin log entry is the
+                // spec's "plugin RPC failure is visible in log" requirement,
+                // using the daemon-side `[paseo]` stderr convention of
+                // `plugins/runtime.ts:1390,1765`. Only plugin and method names
+                // are recorded, never the RPC input or output.
+                let message = format!("Plugin RPC timed out: {plugin_id}.{method}");
+                self.append_log(
+                    plugin_id,
+                    PluginLogStream::Stderr,
+                    format!("[paseo] {message}"),
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// Mirrors upstream `handleChildClose` (`plugins/runtime.ts:1793-1814`)
+    /// for a worker that disappeared while its plugin was still published:
+    /// the plugin is unpublished with `Plugin process exited: <id>` as its
+    /// error and in-flight requests are rejected with that message. Upstream's
+    /// plugin log receives the crashed child's stderr; the Boa worker has no
+    /// separate stderr, so the exit is recorded as a `[paseo]` stderr entry.
+    /// A worker stopped through `stop`/`stop_all` is already `Stopping` and is
+    /// not treated as an exit.
+    fn handle_worker_exit(&self, plugin_id: &str, runtime: &Arc<PluginRuntime>) {
+        let message = format!("Plugin process exited: {plugin_id}");
+        {
+            let mut states = self
+                .states
+                .lock()
+                .expect("plugin runtime state mutex poisoned");
+            let published = matches!(
+                states.get(plugin_id),
+                Some(PluginRuntimeState::Running(RunningPlugin {
+                    runtime: Some(current),
+                    ..
+                })) if Arc::ptr_eq(current, runtime)
+            );
+            if !published {
+                return;
+            }
+            states.insert(
+                plugin_id.to_owned(),
+                PluginRuntimeState::Failed(message.clone()),
+            );
+        }
+        self.reject_pending(plugin_id, &message);
+        self.append_log(
+            plugin_id,
+            PluginLogStream::Stderr,
+            format!("[paseo] {message}"),
+        );
+    }
+
+    pub(crate) fn status(&self, plugin_id: &str) -> PluginRuntimeStatusSnapshot {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        match states.get(plugin_id) {
+            Some(PluginRuntimeState::Running(_)) => PluginRuntimeStatusSnapshot {
+                status: PluginRuntimeStatus::Running,
+                error: None,
+            },
+            Some(PluginRuntimeState::Failed(error)) => PluginRuntimeStatusSnapshot {
+                status: PluginRuntimeStatus::Failed,
+                error: Some(error.clone()),
+            },
+            Some(PluginRuntimeState::Stopping(_)) | Some(PluginRuntimeState::Stopped) | None => {
+                PluginRuntimeStatusSnapshot {
+                    status: PluginRuntimeStatus::Stopped,
+                    error: None,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_failure(&self, plugin_id: &str) {
+        let mut states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        if matches!(states.get(plugin_id), Some(PluginRuntimeState::Failed(_))) {
+            states.insert(plugin_id.to_owned(), PluginRuntimeState::Stopped);
+        }
+    }
+
+    pub(crate) fn logs(&self, plugin_id: &str) -> Vec<PluginLogEntry> {
+        self.logs
+            .lock()
+            .expect("plugin log mutex poisoned")
+            .get(plugin_id)
+            .map(|state| state.store.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn clear_logs(&self, plugin_id: &str) {
+        self.logs
+            .lock()
+            .expect("plugin log mutex poisoned")
+            .remove(plugin_id);
+    }
+
+    fn reject_pending(&self, plugin_id: &str, message: &str) {
+        let completions = {
+            let mut pending = self
+                .pending
+                .lock()
+                .expect("plugin invocation mutex poisoned");
+            let invocation_ids = pending
+                .iter()
+                .filter_map(|(invocation_id, invocation)| {
+                    (invocation.plugin_id == plugin_id).then_some(*invocation_id)
+                })
+                .collect::<Vec<_>>();
+            invocation_ids
+                .into_iter()
+                .filter_map(|invocation_id| pending.remove(&invocation_id))
+                .collect::<Vec<_>>()
+        };
+        for completion in completions {
+            let _ = completion.sender.send(Err(message.to_owned()));
+        }
+    }
+
+    fn append_log(&self, plugin_id: &str, stream: PluginLogStream, message: impl Into<String>) {
+        let mut logs = self.logs.lock().expect("plugin log mutex poisoned");
+        logs.entry(plugin_id.to_owned())
+            .or_default()
+            .sink
+            .emit(stream, message);
+    }
+
+    fn log_store_and_sink(&self, plugin_id: &str) -> (PluginLogStore, PluginLogSink) {
+        let mut logs = self.logs.lock().expect("plugin log mutex poisoned");
+        let state = logs.entry(plugin_id.to_owned()).or_default();
+        (state.store.clone(), state.sink.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn local_plugin_fixture() -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
+        assert!(path.is_dir(), "local-plugin fixture should exist");
+        path
+    }
+
+    fn published_runtime(
+        controller: &PluginRuntimeController,
+        plugin_id: &str,
+    ) -> Arc<PluginRuntime> {
+        let states = controller
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        match states.get(plugin_id) {
+            Some(PluginRuntimeState::Running(RunningPlugin {
+                runtime: Some(runtime),
+                ..
+            })) => Arc::clone(runtime),
+            _ => panic!("plugin {plugin_id} should be running with a server worker"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_exit_during_rpc_fails_plugin_and_reaches_plugin_log() {
+        let controller = PluginRuntimeController::default();
+        controller
+            .start("local-example", &local_plugin_fixture())
+            .await
+            .expect("local plugin should start");
+        let runtime = published_runtime(&controller, "local-example");
+        // Take the worker away behind the controller's back, as a crashed
+        // worker thread would, instead of going through `stop`.
+        tokio::task::spawn_blocking(move || runtime.shutdown())
+            .await
+            .expect("shutdown task should finish")
+            .expect("worker should shut down");
+
+        let error = controller
+            .invoke("local-example", "increment", Some(json!({ "value": 41 })))
+            .await
+            .expect_err("an RPC to an exited worker should fail");
+        assert_eq!(error, "Plugin process exited: local-example");
+        assert_eq!(
+            controller.status("local-example"),
+            PluginRuntimeStatusSnapshot {
+                status: PluginRuntimeStatus::Failed,
+                error: Some("Plugin process exited: local-example".to_owned()),
+            }
+        );
+        let entries = controller
+            .logs("local-example")
+            .into_iter()
+            .map(|entry| (entry.stream, entry.message))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries.last(),
+            Some(&(
+                PluginLogStream::Stderr,
+                "[paseo] Plugin process exited: local-example".to_owned(),
+            ))
+        );
+        assert!(
+            entries.iter().all(|(_, message)| !message.contains("41")),
+            "plugin log must not contain RPC input: {entries:?}"
+        );
+        assert!(controller.catalog().is_empty());
+
+        controller.stop_all().await;
+    }
+}

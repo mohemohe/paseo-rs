@@ -1,0 +1,6046 @@
+use super::SharedRegistries;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use futures_util::future::BoxFuture;
+use paseo_agent::{
+    ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
+    ClaudePermissionMode, ClaudeProcessState, ClaudeSessionOptions, ClaudeSessionSelection,
+};
+use paseo_core::agent_message_queue::{
+    AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
+    QueuedMessageState, QueuedMessageUrgency, WithdrawStoreResult,
+    create_sqlite_agent_message_queue_store,
+};
+use paseo_core::agent_storage::{AgentStorage, SerializableAgentConfig, StoredAgentRecord};
+use paseo_core::atomic_file::write_json_file_atomic;
+use paseo_core::config::read_persisted_config;
+use paseo_core::database::{DaemonDatabase, open_paseo_database};
+use paseo_core::registry::{
+    CheckoutPlacementInput, ProjectRecord, ProjectRegistry, WorkspaceRecord, WorkspaceRegistry,
+    create_workspace_record, get_or_create_active_project, initial_checkout_workspace_placement,
+};
+use paseo_core::storage_json::{
+    OptionalNullable as StoredOptionalNullable, RequiredNullable as StoredRequiredNullable,
+};
+use paseo_core::timeline::{
+    TIMELINE_SCHEMA, TimelineEntry, TimelineScope, TimelineSeed, create_sqlite_timeline_backend,
+};
+use paseo_core::workspace_provisioning::{GitClient, SystemProcessRunner, expand_tilde};
+use paseo_core::{LosslessJson, Utf16Text};
+use paseo_protocol::{
+    AgentActiveTurn, AgentActiveTurnBehavior, AgentCapabilityFlags, AgentCreateFailedStatusLiteral,
+    AgentCreateFailedStatusPayload, AgentCreateRequest, AgentCreateResponsePayload,
+    AgentCreatedStatusLiteral, AgentCreatedStatusPayload, AgentDirectoryFilter,
+    AgentDirectoryResponseEntry, AgentMetricTone as WireMetricTone, AgentPermissionRequestPayload,
+    AgentPermissionResolvedPayload, AgentPermissionResponse as AgentPermissionResponsePayload,
+    AgentSnapshot, AgentStatus, AgentStatusPayload, AgentStreamEvent, AgentStreamPayload,
+    AgentTimelineItem, AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
+    FetchAgentResponsePayload, FetchAgentsRequestPayload, FetchAgentsResponsePayload,
+    NonEmptyString, OptionalNullable, PageInfo, QueuedDeliveryStatus, RequiredNullable,
+    SendAgentMessageRequestPayload, SendAgentMessageResponsePayload, SessionInboundMessage,
+    SessionOutboundMessage, SortDirection, WorktreeAction,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use super::workspace::WorkspaceUpdatePublisher;
+use super::workspace::worktree as workspace_worktree;
+use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
+
+/// Upstream launches every Claude query with `includePartialMessages: true`
+/// (packages/server/src/server/agent/providers/claude/agent.ts:4300), which the SDK passes to
+/// the CLI as `--include-partial-messages`. Without it the real CLI emits no `stream_event`
+/// frames and assistant text only arrives once a message is complete.
+const CLAUDE_INCLUDE_PARTIAL_MESSAGES: bool = true;
+
+/// Upstream's classification of a failed resume (session.ts:5458 and 5497: `agent_resume_failed`).
+const AGENT_RESUME_FAILED_CODE: &str = "agent_resume_failed";
+
+/// Client-facing prefix for resume failures, matching upstream's
+/// `Failed to resume agent: ${message}` (session.ts:5505).
+const AGENT_RESUME_FAILED_PREFIX: &str = "Failed to resume agent:";
+
+pub(crate) enum AgentRequest {
+    Create(Box<AgentCreateRequest>),
+    LegacyCreate(Box<AgentCreateRequest>),
+    Fetch {
+        request_id: String,
+        agent_id: String,
+    },
+    FetchList(Box<FetchAgentsRequestPayload>),
+    Send(Box<SendAgentMessageRequestPayload>),
+    Cancel {
+        request_id: Option<String>,
+        agent_id: String,
+    },
+    PermissionResponse {
+        agent_id: String,
+        request_id: String,
+        response: AgentPermissionResponsePayload,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum AgentCreateReplyKind {
+    Modern,
+    Legacy,
+}
+
+/// How many live sessions a queued send offers its queue to before it takes the message back:
+/// the session it found, and one re-resolved after that one stopped without taking the queue.
+const QUEUE_HANDOFF_ATTEMPTS: usize = 2;
+
+/// The outcome of loading an agent's live session, shared by every send waiting on that load.
+type AgentLoadOutcome = Result<mpsc::Sender<SessionCommand>, AgentResumeError>;
+
+/// Relaunches a stored agent's provider session (upstream `resumeAgentFromPersistence` /
+/// `createAgentFromRecord`). Production uses [`resume_agent_session`].
+type AgentResumer = Arc<
+    dyn Fn(Arc<AgentServiceInner>, String) -> BoxFuture<'static, AgentLoadOutcome> + Send + Sync,
+>;
+
+fn default_agent_resumer() -> AgentResumer {
+    Arc::new(|inner, agent_id| {
+        Box::pin(async move { resume_agent_session(inner, &agent_id).await })
+    })
+}
+
+struct AgentServiceInner {
+    paseo_home: PathBuf,
+    claude_executable: Option<PathBuf>,
+    storage: AgentStorage,
+    projects: ProjectRegistry,
+    workspaces: WorkspaceRegistry,
+    /// Publishes workspaces an agent create registered to workspace subscribers.
+    workspace_updates: WorkspaceUpdatePublisher,
+    state: Mutex<AgentServiceState>,
+    sessions: Mutex<HashMap<String, AgentSessionHandle>>,
+    resume: AgentResumer,
+    next_session_generation: AtomicU64,
+}
+
+impl Drop for AgentServiceInner {
+    fn drop(&mut self) {
+        for session in self.sessions.get_mut().values() {
+            session.join.abort();
+        }
+    }
+}
+
+struct AgentSessionHandle {
+    commands: mpsc::Sender<SessionCommand>,
+    join: JoinHandle<()>,
+    /// Identifies this session among the agent's successive sessions, so a stopped session's
+    /// teardown only ever removes its own handle.
+    generation: u64,
+    /// Turns true once the session's teardown (terminal status, handle removal) is done.
+    torn_down: watch::Receiver<bool>,
+}
+
+/// What a session actor did with a queue flush it was asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueueFlushOutcome {
+    /// The live actor owns the queue: it dispatched the next message, or the queue is waiting
+    /// for the running turn, held, or already being dispatched.
+    Owned,
+    /// The dispatch did not happen; its message is back in the queue.
+    DispatchFailed(String),
+}
+
+struct DispatchBoundary {
+    ready: oneshot::Sender<()>,
+    proceed: oneshot::Receiver<Result<(), String>>,
+}
+
+enum SessionCommand {
+    SendPrompt {
+        text: String,
+        behavior: AgentActiveTurnBehavior,
+        queue_stop_generation: u64,
+        before_dispatch: Option<DispatchBoundary>,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
+    /// Dispatch what the queue holds; the actor answers once it has taken the queue.
+    FlushQueue {
+        done: oneshot::Sender<QueueFlushOutcome>,
+    },
+    Interrupt {
+        respond: oneshot::Sender<Result<(), String>>,
+    },
+    Permission {
+        request_id: String,
+        response: AgentPermissionResponsePayload,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+#[derive(Default)]
+struct AgentServiceState {
+    subscribers: HashMap<String, AgentSubscriber>,
+    observers: HashMap<u64, AgentStreamObserver>,
+    agent_event_connections: HashMap<u64, AgentEventConnection>,
+    live: HashMap<String, LiveAgentState>,
+    message_receipt_locks: HashMap<String, Arc<Mutex<()>>>,
+    direct_message_claims: HashMap<String, DirectMessageClaim>,
+    /// Upstream `pendingAgentInitializations` (agent-loading.ts:111): the load in flight for an
+    /// agent, whose outcome (success or failure) every send already waiting on it receives.
+    pending_loads: HashMap<String, Arc<watch::Sender<Option<AgentLoadOutcome>>>>,
+    /// Queued messages whose hand-off to a live session is in flight, by receipt key. A
+    /// repeated send of the message shares the hand-off's outcome instead of starting its own.
+    queued_handoffs: HashMap<String, QueuedHandoff>,
+    /// How often each agent's queue was stopped, by agent id (upstream counts stops in the
+    /// recipient's inbox, delivery.ts:1134). It outlives the agent's provider sessions, so a
+    /// replacement session does not reset it.
+    queue_stop_generations: HashMap<String, u64>,
+}
+
+/// What a queued message's hand-off settled as: accepted once a live session took the queue.
+type QueuedHandoffOutcome = Result<(), SendAgentError>;
+
+struct QueuedHandoff {
+    fingerprint: String,
+    /// Published once the hand-off settles. The send running the hand-off owns the sender, so
+    /// a hand-off that ends without settling closes the channel instead of stranding waiters.
+    outcome: Weak<watch::Sender<Option<QueuedHandoffOutcome>>>,
+    /// Set by the session actor once it has submitted the message to the provider: a row that
+    /// left the queue counts as delivered only with this receipt.
+    delivered: bool,
+}
+
+#[derive(Clone, Copy)]
+struct AgentPermissionEventAccess {
+    request: bool,
+    resolution: bool,
+}
+
+struct AgentSubscriber {
+    connection_id: u64,
+    outbound: OutboundSender,
+    permission_access: AgentPermissionEventAccess,
+    filter: Option<AgentDirectoryFilter>,
+    include_background: bool,
+}
+
+struct AgentStreamObserver {
+    outbound: OutboundSender,
+    permission_access: AgentPermissionEventAccess,
+    agent_ids: HashSet<String>,
+}
+
+struct AgentEventConnection {
+    outbound: OutboundSender,
+    permission_access: AgentPermissionEventAccess,
+}
+
+#[derive(Clone, Default)]
+struct LiveAgentState {
+    active_turn: Option<AgentActiveTurn>,
+    pending_permissions: BTreeMap<String, paseo_protocol::AgentPermissionRequest>,
+    internal: bool,
+    reopen_queue_on_turn_started: bool,
+    queued_successor_turns: BTreeSet<String>,
+    /// The session generation this state belongs to.
+    session_generation: u64,
+}
+
+pub(crate) struct AgentService {
+    inner: Arc<AgentServiceInner>,
+}
+
+impl AgentService {
+    pub(crate) fn new(
+        paseo_home: PathBuf,
+        registries: &SharedRegistries,
+        workspace_updates: WorkspaceUpdatePublisher,
+    ) -> Self {
+        Self::with_claude_executable(paseo_home, registries, workspace_updates, None)
+    }
+
+    /// Test/daemon-internal override used when a caller must select a deterministic
+    /// Claude-compatible executable without changing daemon public configuration.
+    #[allow(dead_code)]
+    pub(crate) fn with_claude_executable(
+        paseo_home: PathBuf,
+        registries: &SharedRegistries,
+        workspace_updates: WorkspaceUpdatePublisher,
+        claude_executable: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(AgentServiceInner {
+                storage: AgentStorage::new(paseo_home.join("agents")),
+                projects: registries.projects.clone(),
+                workspaces: registries.workspaces.clone(),
+                workspace_updates,
+                paseo_home,
+                claude_executable,
+                state: Mutex::new(AgentServiceState::default()),
+                sessions: Mutex::new(HashMap::new()),
+                resume: default_agent_resumer(),
+                next_session_generation: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
+        register_agent_event_connection(
+            self.inner.clone(),
+            ctx.connection_id(),
+            ctx.outbound(),
+            agent_permission_event_access(ctx),
+            ctx.disconnect_watch(),
+        )
+        .await;
+        match message {
+            AgentRequest::Create(payload) => {
+                self.handle_create(ctx, *payload, AgentCreateReplyKind::Modern)
+                    .await;
+            }
+            AgentRequest::LegacyCreate(payload) => {
+                self.handle_create(ctx, *payload, AgentCreateReplyKind::Legacy)
+                    .await;
+            }
+            AgentRequest::Fetch {
+                request_id,
+                agent_id,
+            } => self.handle_fetch(ctx, request_id, agent_id).await,
+            AgentRequest::FetchList(payload) => self.handle_fetch_list(ctx, *payload).await,
+            AgentRequest::Send(payload) => self.handle_send(ctx, *payload).await,
+            AgentRequest::Cancel {
+                request_id,
+                agent_id,
+            } => self.handle_cancel(ctx, request_id, agent_id).await,
+            AgentRequest::PermissionResponse {
+                agent_id,
+                request_id,
+                response,
+            } => {
+                self.handle_permission_response(ctx, agent_id, request_id, response)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_create(
+        &self,
+        ctx: &SessionContext,
+        request: AgentCreateRequest,
+        reply: AgentCreateReplyKind,
+    ) {
+        let request_id = request.request_id.clone();
+        if request.fields.config.provider != "claude" {
+            let error = "provider not supported by paseo-rs MVP";
+            match reply {
+                AgentCreateReplyKind::Modern => {
+                    ctx.send_rpc_error(
+                        request_id,
+                        Some("agent.create.request".to_owned()),
+                        error,
+                        Some("provider_not_supported".to_owned()),
+                    )
+                    .await;
+                }
+                AgentCreateReplyKind::Legacy => {
+                    self.send_legacy_create_error(
+                        ctx,
+                        &request_id,
+                        error,
+                        "provider_not_supported",
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+
+        if let Err(error) = validate_create_request_supported(&request) {
+            self.send_create_error_for_reply(ctx, &request_id, error, reply)
+                .await;
+            return;
+        }
+
+        match self.create_agent(request).await {
+            Ok(snapshot) => match reply {
+                AgentCreateReplyKind::Modern => {
+                    ctx.send_session(SessionOutboundMessage::AgentCreateResponse {
+                        payload: Box::new(AgentCreateResponsePayload {
+                            request_id,
+                            agent: RequiredNullable::value(Box::new(snapshot)),
+                            error: RequiredNullable::null(),
+                            creation: None,
+                        }),
+                    })
+                    .await;
+                }
+                AgentCreateReplyKind::Legacy => {
+                    let agent_id = snapshot.id.clone();
+                    Self::send_legacy_create_status(
+                        ctx,
+                        AgentCreatedStatusPayload {
+                            status: AgentCreatedStatusLiteral,
+                            agent_id,
+                            request_id,
+                            agent: Box::new(snapshot),
+                        },
+                    )
+                    .await;
+                }
+            },
+            Err(error) => {
+                self.send_create_error_for_reply(ctx, &request_id, error, reply)
+                    .await;
+            }
+        }
+    }
+
+    async fn send_create_error_for_reply(
+        &self,
+        ctx: &SessionContext,
+        request_id: &str,
+        error: String,
+        reply: AgentCreateReplyKind,
+    ) {
+        match reply {
+            AgentCreateReplyKind::Modern => self.send_create_error(ctx, request_id, error).await,
+            AgentCreateReplyKind::Legacy => {
+                self.send_legacy_create_error(ctx, request_id, error, "unknown")
+                    .await;
+            }
+        }
+    }
+
+    async fn send_create_error(&self, ctx: &SessionContext, request_id: &str, error: String) {
+        // The modern upstream handler also records an activity-log error. Keep both
+        // side effects, while using the legacy response frame required by this slice.
+        ctx.send_activity_log_error(format!("Failed to create agent: {error}"))
+            .await;
+        ctx.send_session(SessionOutboundMessage::AgentCreateResponse {
+            payload: Box::new(AgentCreateResponsePayload {
+                request_id: request_id.to_owned(),
+                agent: RequiredNullable::null(),
+                error: RequiredNullable::value(error),
+                creation: None,
+            }),
+        })
+        .await;
+    }
+
+    async fn send_legacy_create_error(
+        &self,
+        ctx: &SessionContext,
+        request_id: &str,
+        error: impl Into<String> + Send,
+        error_code: &str,
+    ) {
+        let error = error.into();
+        Self::send_legacy_create_status(
+            ctx,
+            AgentCreateFailedStatusPayload {
+                status: AgentCreateFailedStatusLiteral,
+                request_id: request_id.to_owned(),
+                error: error.clone(),
+                error_code: Some(error_code.to_owned()),
+            },
+        )
+        .await;
+        ctx.send_activity_log_error(format!("Failed to create agent: {error}"))
+            .await;
+    }
+
+    async fn send_legacy_create_status(ctx: &SessionContext, payload: impl Serialize + Send) {
+        let payload =
+            serde_json::to_value(payload).expect("legacy agent create status payloads serialize");
+        let frame = json!({
+            "type": "session",
+            "message": {
+                "type": "status",
+                "payload": payload,
+            },
+        });
+        ctx.outbound().send_text(frame.to_string()).await;
+    }
+
+    async fn create_agent(&self, request: AgentCreateRequest) -> Result<AgentSnapshot, String> {
+        let Some(target) = request.worktree.clone() else {
+            let resolved = resolve_workspace_for_create(self.inner.clone(), &request).await?;
+            return self.create_agent_in_workspace(request, resolved).await;
+        };
+        // The worktree, its workspace, and the agent are created (or rolled back) by a daemon
+        // task: a requester that disconnects aborts only its wait for the outcome, never the
+        // creation half-way, which would strand a worktree workspace without its agent.
+        let service = Self {
+            inner: self.inner.clone(),
+        };
+        tokio::spawn(async move { service.create_agent_in_new_worktree(request, target).await })
+            .await
+            .map_err(|error| format!("agent creation task failed: {error}"))?
+    }
+
+    /// Upstream `createSessionAgent` (session.ts:5300-5380): create the worktree workspace
+    /// first, start the agent in it, and remove the worktree again when the agent fails.
+    async fn create_agent_in_new_worktree(
+        &self,
+        request: AgentCreateRequest,
+        target: CreateAgentWorktreeTarget,
+    ) -> Result<AgentSnapshot, String> {
+        let provisioned = provision_agent_worktree(self.inner.clone(), &request, target).await?;
+        let resolved = CreateResolution {
+            workspace_id: provisioned.workspace.workspace_id.clone(),
+            cwd: provisioned.workspace.cwd.clone(),
+            created_workspace: true,
+        };
+        let created = self.create_agent_in_workspace(request, resolved).await;
+        if created.is_err() {
+            rollback_agent_worktree(self.inner.clone(), provisioned).await;
+        }
+        created
+    }
+
+    async fn create_agent_in_workspace(
+        &self,
+        request: AgentCreateRequest,
+        resolved: CreateResolution,
+    ) -> Result<AgentSnapshot, String> {
+        let inner = self.inner.clone();
+        let now = iso8601_utc_now();
+        let cwd_path = PathBuf::from(resolved.cwd.clone());
+        if !cwd_path.is_dir() {
+            return Err(format!(
+                "Working directory does not exist or is not a directory: {}",
+                resolved.cwd
+            ));
+        }
+
+        let agent_id = request
+            .agent_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        // Upstream `createAgent` runs in the agent's lifecycle lane (agent-manager.ts:2115),
+        // which loads serialize with (agent-loading.ts:109). A send that sees the stored record
+        // before this create registers its session waits here instead of starting a second
+        // Claude child for the same agent.
+        let lifecycle = agent_lifecycle_lock(inner.clone(), &agent_id).await;
+        let guard = lifecycle.lock().await;
+        let created_workspace = resolved
+            .created_workspace
+            .then(|| resolved.workspace_id.clone());
+        let created = self
+            .create_agent_in_lifecycle(request, resolved, cwd_path, agent_id.clone(), now)
+            .await;
+        drop(guard);
+        release_agent_lifecycle_lock(inner.clone(), &agent_id, &lifecycle).await;
+        let (record, snapshot, monitor) = created?;
+        // Subscribers place the agent by its workspace, so a workspace this create registered
+        // reaches them before any agent upsert, and the created agent before the state its
+        // session monitor publishes once released (upstream publishes the workspace during
+        // registration, before the agent exists: workspace-provisioning-service.ts:356-359).
+        if let Some(workspace_id) = created_workspace {
+            inner.workspace_updates.publish_upsert(&workspace_id).await;
+        }
+        broadcast_agent_upsert(inner, record, None).await;
+        monitor.release();
+        Ok(snapshot)
+    }
+
+    /// Creates the agent while its lifecycle lock is held: the stored record and the live
+    /// session are registered together.
+    async fn create_agent_in_lifecycle(
+        &self,
+        request: AgentCreateRequest,
+        resolved: CreateResolution,
+        cwd_path: PathBuf,
+        agent_id: String,
+        now: String,
+    ) -> Result<(StoredAgentRecord, AgentSnapshot, SessionMonitorRelease), String> {
+        let inner = self.inner.clone();
+        if agent_exists(inner.clone(), agent_id.clone()).await? {
+            return Err(format!("Agent already exists: {agent_id}"));
+        }
+
+        let launch = resolve_claude_launch(inner.clone(), request.fields.env.as_ref()).await?;
+        let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
+        let probe = locator
+            .probe_version()
+            .await
+            .map_err(|error| format!("Failed to locate Claude Code CLI: {error}"))?;
+        let launcher = ClaudeCliLauncher::new(probe.executable);
+        let permission_mode = request
+            .fields
+            .config
+            .mode_id
+            .as_deref()
+            .map(parse_claude_permission_mode)
+            .transpose()?;
+        let spec = launcher
+            .build_spec(&ClaudeSessionOptions {
+                cwd: cwd_path,
+                model: request.fields.config.model.clone(),
+                permission_mode,
+                include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
+                session: ClaudeSessionSelection::New,
+                env: launch.env.clone(),
+            })
+            .map_err(|error| format!("Failed to build Claude launch command: {error}"))?;
+        let mut session = ClaudeAgentSession::start(spec)
+            .await
+            .map_err(|error| format!("Failed to start Claude session: {error}"))?;
+
+        let capabilities = claude_live_capabilities();
+        let explicit_title = request
+            .fields
+            .config
+            .title
+            .as_value()
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty());
+        let provisional_title = explicit_title.clone().or_else(|| {
+            request
+                .fields
+                .initial_prompt
+                .as_deref()
+                .and_then(derive_initial_agent_title)
+        });
+
+        let mut record = StoredAgentRecord::minimal(
+            agent_id.clone(),
+            "claude",
+            resolved.cwd.clone(),
+            now.clone(),
+        );
+        record.workspace_id = Some(resolved.workspace_id.clone());
+        record.last_status = paseo_core::agent_storage::AgentStatus::Initializing;
+        record.title = optional_string_to_stored(provisional_title);
+        record.labels = request.fields.labels.clone();
+        record.metadata =
+            sanitize_agent_metadata(request.fields.metadata.clone().unwrap_or_default())
+                .into_iter()
+                .collect();
+        record.config = StoredOptionalNullable::Value(serializable_config(&request.fields.config));
+        record.launch_env = Some(launch.env.clone());
+        record.internal = request.fields.internal.filter(|value| *value);
+        record.background = request.fields.background.filter(|value| *value);
+        record.archived_at = StoredOptionalNullable::Null;
+        record.last_error = StoredOptionalNullable::Null;
+        record.last_user_message_at = StoredOptionalNullable::Null;
+        record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
+
+        if let Some(prompt) = request
+            .fields
+            .initial_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+        {
+            match session.send_prompt(prompt).await {
+                Ok(_) => {
+                    let prompt_at = iso8601_utc_now();
+                    record.last_user_message_at = StoredOptionalNullable::Value(prompt_at.clone());
+                    record.last_activity_at = Some(prompt_at);
+                    record.last_status = paseo_core::agent_storage::AgentStatus::Running;
+                }
+                Err(error) => {
+                    // Upstream commits agent creation before starting the first turn:
+                    // initial-prompt failures belong to the created agent rather than
+                    // discarding it as a create failure.
+                    let prompt_error = format!("Failed to forward initial prompt: {error}");
+                    record.last_error = StoredOptionalNullable::Value(prompt_error);
+                    record.last_status = paseo_core::agent_storage::AgentStatus::Error;
+                    record.updated_at = iso8601_utc_now();
+                }
+            }
+        }
+
+        let storage_record = record.clone();
+        persist_agent_record(inner.clone(), storage_record).await?;
+        let snapshot = snapshot_from_record_with_live(
+            &record,
+            Some(capabilities),
+            request.fields.config.mode_id.clone(),
+        );
+        let (_, monitor) =
+            spawn_held_session_monitor(inner, agent_id, session, record.internal == Some(true))
+                .await;
+        Ok((record, snapshot, monitor))
+    }
+
+    async fn handle_fetch(&self, ctx: &SessionContext, request_id: String, agent_id: String) {
+        let inner = self.inner.clone();
+        let records = match load_agent_records(inner.clone()).await {
+            Ok(records) => records,
+            Err(error) => {
+                ctx.send_rpc_error(
+                    request_id,
+                    Some("fetch_agent_request".to_owned()),
+                    error,
+                    Some("fetch_agent_failed".to_owned()),
+                )
+                .await;
+                return;
+            }
+        };
+        let resolution = resolve_agent_identifier(&records, &agent_id);
+        let Some(resolved_id) = resolution.resolved else {
+            send_fetch_agent_response(
+                ctx,
+                request_id,
+                None,
+                None,
+                if resolution.not_found {
+                    None
+                } else {
+                    Some(resolution.error)
+                },
+            )
+            .await;
+            return;
+        };
+        let Some(record) = records
+            .iter()
+            .find(|record| record.id == resolved_id)
+            .cloned()
+        else {
+            send_fetch_agent_response(ctx, request_id, None, None, None).await;
+            return;
+        };
+        let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
+        let placement = match placement_for_record(inner, &record).await {
+            Ok(placement) => placement,
+            Err(error) => {
+                ctx.send_rpc_error(
+                    request_id,
+                    Some("fetch_agent_request".to_owned()),
+                    error,
+                    Some("fetch_agent_failed".to_owned()),
+                )
+                .await;
+                return;
+            }
+        };
+        send_fetch_agent_response(ctx, request_id, Some(snapshot), placement, None).await;
+    }
+
+    async fn handle_fetch_list(&self, ctx: &SessionContext, request: FetchAgentsRequestPayload) {
+        if request.sync.is_some() {
+            ctx.send_rpc_error(
+                request.request_id,
+                Some("fetch_agents_request".to_owned()),
+                "fetch_agents sync cursors are not supported by paseo-rs MVP",
+                Some("fetch_agents_failed".to_owned()),
+            )
+            .await;
+            return;
+        }
+
+        let subscription_id = request.subscribe.as_ref().map(|subscribe| {
+            subscribe
+                .subscription_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        });
+        if let Some(subscription_id) = subscription_id.clone()
+            && let Err(error) = self
+                .register_agent_subscriber(ctx, subscription_id.clone(), &request)
+                .await
+        {
+            ctx.send_rpc_error(
+                request.request_id,
+                Some("fetch_agents_request".to_owned()),
+                error,
+                Some("fetch_agents_failed".to_owned()),
+            )
+            .await;
+            return;
+        }
+
+        match self.fetch_agent_entries(&request).await {
+            Ok((entries, page_info)) => {
+                ctx.send_session(SessionOutboundMessage::FetchAgentsResponse {
+                    payload: Box::new(FetchAgentsResponsePayload {
+                        request_id: request.request_id,
+                        subscription_id: match subscription_id {
+                            Some(id) => OptionalNullable::Value(id),
+                            None => OptionalNullable::Null,
+                        },
+                        entries,
+                        page_info,
+                        sync: None,
+                    }),
+                })
+                .await;
+            }
+            Err(error) => {
+                if let Some(subscription_id) = subscription_id
+                    && let Some(release) = ctx.take_subscription_release(&subscription_id)
+                {
+                    release().await;
+                }
+                ctx.send_rpc_error(
+                    request.request_id,
+                    Some("fetch_agents_request".to_owned()),
+                    error,
+                    Some("fetch_agents_failed".to_owned()),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn handle_send(&self, ctx: &SessionContext, request: SendAgentMessageRequestPayload) {
+        let request_id = request.request_id.clone();
+        if let Err(error) = validate_send_request_supported(&request) {
+            send_agent_message_response(
+                ctx,
+                &request_id,
+                &request.agent_id,
+                false,
+                None,
+                RequiredNullable::value(error),
+            )
+            .await;
+            return;
+        }
+
+        let inner = self.inner.clone();
+        let records = match load_agent_records(inner.clone()).await {
+            Ok(records) => records,
+            Err(error) => {
+                send_agent_message_response(
+                    ctx,
+                    &request_id,
+                    &request.agent_id,
+                    false,
+                    None,
+                    RequiredNullable::value(error),
+                )
+                .await;
+                return;
+            }
+        };
+        let resolution = resolve_agent_identifier(&records, &request.agent_id);
+        let Some(agent_id) = resolution.resolved else {
+            send_agent_message_response(
+                ctx,
+                &request_id,
+                &request.agent_id,
+                false,
+                None,
+                RequiredNullable::value(resolution.error),
+            )
+            .await;
+            return;
+        };
+
+        register_agent_observer(
+            inner.clone(),
+            ctx.connection_id(),
+            ctx.outbound(),
+            agent_permission_event_access(ctx),
+            agent_id.clone(),
+            ctx.disconnect_watch(),
+        )
+        .await;
+        // Stored receipts and conflicts are answered before the agent is loaded
+        // (session.ts:10277 `messageReceipts.accept` / `send`): only a message that still has
+        // to be dispatched loads the stored agent (agent-prompt.ts:535 `ensureAgentLoaded`).
+        let queue_requested = request.source_agent_id.is_some()
+            || request.active_turn_behavior == Some(AgentActiveTurnBehavior::Queue);
+        let result = if queue_requested {
+            let behavior = if request.source_agent_id.is_some() {
+                request
+                    .active_turn_behavior
+                    .unwrap_or(AgentActiveTurnBehavior::Steer)
+            } else {
+                AgentActiveTurnBehavior::Queue
+            };
+            send_queued_message(inner.clone(), &agent_id, &request, behavior).await
+        } else {
+            let behavior = request
+                .active_turn_behavior
+                .unwrap_or(AgentActiveTurnBehavior::Interrupt);
+            send_direct_message(inner.clone(), &agent_id, &request, behavior).await
+        };
+        match result {
+            Ok(queued) => {
+                send_agent_message_response(
+                    ctx,
+                    &request_id,
+                    &agent_id,
+                    true,
+                    queued,
+                    RequiredNullable::null(),
+                )
+                .await;
+            }
+            Err(SendAgentError::Resume(error)) => {
+                error.log(&agent_id);
+                let message = error.client_message();
+                // Upstream `handleAgentRunError` (session.ts:2062) reports the failed send in
+                // the activity log as well as in the send response.
+                ctx.send_activity_log_error(format!("Failed to send agent message: {message}"))
+                    .await;
+                send_agent_message_response(
+                    ctx,
+                    &request_id,
+                    &agent_id,
+                    false,
+                    None,
+                    RequiredNullable::value(message),
+                )
+                .await;
+            }
+            Err(SendAgentError::Rejected(error)) => {
+                send_agent_message_response(
+                    ctx,
+                    &request_id,
+                    &agent_id,
+                    false,
+                    None,
+                    RequiredNullable::value(error),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn handle_cancel(
+        &self,
+        ctx: &SessionContext,
+        request_id: Option<String>,
+        agent_id: String,
+    ) {
+        let result = self.cancel_agent(ctx, &agent_id).await;
+        let Some(request_id) = request_id else {
+            if let Err(error) = result {
+                ctx.send_activity_log_error(format!("Failed to cancel agent: {error}"))
+                    .await;
+            }
+            return;
+        };
+        match result {
+            Ok(snapshot) => {
+                ctx.send_session(SessionOutboundMessage::CancelAgentResponse {
+                    payload: Box::new(CancelAgentResponsePayload {
+                        request_id,
+                        agent_id,
+                        agent: RequiredNullable::value(Box::new(snapshot)),
+                        error: OptionalNullable::Null,
+                    }),
+                })
+                .await;
+            }
+            Err(error) => {
+                ctx.send_activity_log_error(format!("Failed to cancel agent: {error}"))
+                    .await;
+                ctx.send_session(SessionOutboundMessage::CancelAgentResponse {
+                    payload: Box::new(CancelAgentResponsePayload {
+                        request_id,
+                        agent_id,
+                        agent: RequiredNullable::null(),
+                        error: OptionalNullable::Value(error),
+                    }),
+                })
+                .await;
+            }
+        }
+    }
+
+    async fn cancel_agent(
+        &self,
+        ctx: &SessionContext,
+        identifier: &str,
+    ) -> Result<AgentSnapshot, String> {
+        let inner = self.inner.clone();
+        let records = load_agent_records(inner.clone()).await?;
+        let resolution = resolve_agent_identifier(&records, identifier);
+        let agent_id = resolution.resolved.ok_or(resolution.error)?;
+        register_agent_observer(
+            inner.clone(),
+            ctx.connection_id(),
+            ctx.outbound(),
+            agent_permission_event_access(ctx),
+            agent_id.clone(),
+            ctx.disconnect_watch(),
+        )
+        .await;
+        let commands = session_command_sender(inner.clone(), &agent_id)
+            .await
+            .ok_or_else(|| format!("Agent {agent_id} is not running"))?;
+        let (respond, response) = oneshot::channel();
+        commands
+            .send(SessionCommand::Interrupt { respond })
+            .await
+            .map_err(|_| "Agent session is no longer running".to_owned())?;
+        response
+            .await
+            .map_err(|_| "Agent session stopped before the interrupt completed".to_owned())??;
+
+        let records = load_agent_records(inner.clone()).await?;
+        let record = records
+            .iter()
+            .find(|record| record.id == agent_id)
+            .cloned()
+            .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+        Ok(snapshot_from_record_live(inner.clone(), &record).await)
+    }
+
+    async fn handle_permission_response(
+        &self,
+        ctx: &SessionContext,
+        identifier: String,
+        request_id: String,
+        response: AgentPermissionResponsePayload,
+    ) {
+        if let Err(error) = self
+            .respond_to_permission(ctx, &identifier, &request_id, response)
+            .await
+        {
+            ctx.send_activity_log_error(format!("Failed to respond to agent permission: {error}"))
+                .await;
+        }
+    }
+
+    async fn respond_to_permission(
+        &self,
+        ctx: &SessionContext,
+        identifier: &str,
+        request_id: &str,
+        response: AgentPermissionResponsePayload,
+    ) -> Result<(), String> {
+        let inner = self.inner.clone();
+        let records = load_agent_records(inner.clone()).await?;
+        let resolution = resolve_agent_identifier(&records, identifier);
+        let agent_id = resolution.resolved.ok_or(resolution.error)?;
+        register_agent_observer(
+            inner.clone(),
+            ctx.connection_id(),
+            ctx.outbound(),
+            agent_permission_event_access(ctx),
+            agent_id.clone(),
+            ctx.disconnect_watch(),
+        )
+        .await;
+        let commands = session_command_sender(inner.clone(), &agent_id)
+            .await
+            .ok_or_else(|| format!("Agent {agent_id} is not running"))?;
+        let (respond, outcome) = oneshot::channel();
+        commands
+            .send(SessionCommand::Permission {
+                request_id: request_id.to_owned(),
+                response,
+                respond,
+            })
+            .await
+            .map_err(|_| "Agent session is no longer running".to_owned())?;
+        outcome.await.map_err(|_| {
+            "Agent session stopped before the permission response completed".to_owned()
+        })?
+    }
+
+    async fn register_agent_subscriber(
+        &self,
+        ctx: &SessionContext,
+        subscription_id: String,
+        request: &FetchAgentsRequestPayload,
+    ) -> Result<(), String> {
+        let include_background = effective_include_background(request);
+        let subscriber = AgentSubscriber {
+            connection_id: ctx.connection_id(),
+            outbound: ctx.outbound(),
+            permission_access: agent_permission_event_access(ctx),
+            filter: request.filter.clone(),
+            include_background,
+        };
+        {
+            let mut state = self.inner.state.lock().await;
+            if state.subscribers.contains_key(&subscription_id) {
+                return Err(format!("Duplicate subscription id: {subscription_id}"));
+            }
+            state
+                .subscribers
+                .insert(subscription_id.clone(), subscriber);
+        }
+
+        let inner = self.inner.clone();
+        let release_subscription_id = subscription_id.clone();
+        let release = move || -> crate::router::SubscriptionReleaseFuture {
+            let inner = inner.clone();
+            let subscription_id = release_subscription_id.clone();
+            Box::pin(async move {
+                inner
+                    .state
+                    .lock()
+                    .await
+                    .subscribers
+                    .remove(&subscription_id);
+            })
+        };
+        if let Some(previous_release) =
+            ctx.register_subscription(subscription_id.clone(), Box::new(release))
+        {
+            self.inner
+                .state
+                .lock()
+                .await
+                .subscribers
+                .remove(&subscription_id);
+            let _ = ctx.register_subscription(subscription_id.clone(), previous_release);
+            return Err(format!("Duplicate subscription id: {subscription_id}"));
+        }
+
+        let inner = self.inner.clone();
+        let disconnect_subscription_id = subscription_id.clone();
+        let disconnect_watch = ctx.disconnect_watch();
+        tokio::spawn(async move {
+            let mut disconnect_watch = disconnect_watch;
+            let _ = disconnect_watch
+                .wait_for(|disconnected| *disconnected)
+                .await;
+            inner
+                .state
+                .lock()
+                .await
+                .subscribers
+                .remove(&disconnect_subscription_id);
+        });
+        Ok(())
+    }
+
+    async fn fetch_agent_entries(
+        &self,
+        request: &FetchAgentsRequestPayload,
+    ) -> Result<(Vec<AgentDirectoryResponseEntry>, PageInfo), String> {
+        let inner = self.inner.clone();
+        let directory = load_directory(inner.clone()).await?;
+        let mut rows = directory_rows(
+            &directory,
+            request.filter.as_ref(),
+            effective_include_background(request),
+        );
+
+        let default_sort = [(paseo_protocol::AgentSortKey::UpdatedAt, SortDirection::Desc)];
+        let sort_specs: Vec<(paseo_protocol::AgentSortKey, SortDirection)> = request
+            .sort
+            .as_ref()
+            .filter(|sort| !sort.is_empty())
+            .map(|sort| sort.iter().map(|item| (item.key, item.direction)).collect())
+            .unwrap_or_else(|| default_sort.into_iter().collect());
+        rows.sort_by(|left, right| compare_directory_rows(left, right, &sort_specs));
+
+        if let Some(cursor) = request.page.as_ref().and_then(|page| page.cursor.as_ref()) {
+            let cursor = cursor.as_str();
+            let Some(position) = rows.iter().position(|row| row.record.id == cursor) else {
+                return Err(format!("invalid cursor: {cursor}"));
+            };
+            rows.drain(..=position);
+        }
+
+        let limit = request
+            .page
+            .as_ref()
+            .map(|page| page.limit.get() as usize)
+            .unwrap_or(200);
+        let has_more = rows.len() > limit;
+        let mut entries = Vec::new();
+        for row in rows.iter().take(limit) {
+            entries.push(AgentDirectoryResponseEntry {
+                agent: snapshot_from_record_live(inner.clone(), &row.record).await,
+                project: row.project.clone(),
+                search_score: None,
+                search_matches: None,
+                sync_seq: None,
+            });
+        }
+        let next_cursor = if has_more {
+            entries
+                .last()
+                .map(|entry| RequiredNullable::value(entry.agent.id.clone()))
+                .unwrap_or_else(RequiredNullable::null)
+        } else {
+            RequiredNullable::null()
+        };
+        Ok((
+            entries,
+            PageInfo {
+                next_cursor,
+                prev_cursor: RequiredNullable::from(
+                    request
+                        .page
+                        .as_ref()
+                        .and_then(|page| page.cursor.as_ref())
+                        .map(|cursor| cursor.as_str().to_owned()),
+                ),
+                has_more,
+            },
+        ))
+    }
+}
+
+/// Why a send was not accepted.
+#[derive(Clone, Debug)]
+enum SendAgentError {
+    /// The stored agent could not be loaded; reported like upstream `agent_resume_failed`.
+    Resume(AgentResumeError),
+    Rejected(String),
+}
+
+impl From<String> for SendAgentError {
+    fn from(error: String) -> Self {
+        Self::Rejected(error)
+    }
+}
+
+/// A queued send (upstream session.ts:10277): the receipt store admits the message, and only
+/// a message the queue now owns is handed to the agent's live session for dispatch.
+///
+/// Admission and the hand-off (or the withdrawal of a message no session took) run on a
+/// daemon task, as upstream schedules dispatch from admission itself (delivery.ts:982-1007):
+/// a sender that disconnects while the agent loads does not strand its durable row.
+async fn send_queued_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
+    let agent_id = agent_id.to_owned();
+    let request = request.clone();
+    tokio::spawn(async move { admit_queued_message(inner, &agent_id, &request, behavior).await })
+        .await
+        .map_err(|error| format!("agent message queue task failed: {error}"))?
+}
+
+async fn admit_queued_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
+    let message_id = request
+        .message_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let admission =
+        accept_queued_message_with_receipt(inner.clone(), agent_id, &message_id, request, behavior)
+            .await?;
+    match admission {
+        QueuedMessageAdmission::Inserted(outcome) => {
+            let receipt =
+                queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
+            let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
+            settle_queued_handoff(&inner, agent_id, &message_id, &outcome, result.clone()).await;
+            result.map(|()| Some(receipt))
+        }
+        QueuedMessageAdmission::HandingOff(mut outcome) => {
+            let receipt =
+                queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
+            let settled = outcome
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|settled| settled.clone());
+            settled
+                .unwrap_or_else(|| Err(SendAgentError::Rejected(agent_session_stopped_message())))
+                .map(|()| Some(receipt))
+        }
+        // Upstream answers a matching duplicate with the queue's existing receipt
+        // (delivery.ts:1259-1264): the earlier send already handed the message off. A row a
+        // daemon restart left unheld has no session to dispatch it, so the retry resumes one.
+        QueuedMessageAdmission::AlreadyQueued { held } => {
+            let receipt = queued_send_receipt(inner.clone(), agent_id, message_id, behavior).await;
+            if !held {
+                resume_queue_for_retry(inner, agent_id);
+            }
+            Ok(Some(receipt))
+        }
+        QueuedMessageAdmission::AlreadyDelivered => Ok(None),
+        QueuedMessageAdmission::Conflict => Err(SendAgentError::Rejected(
+            "agent_request_key_conflict".to_owned(),
+        )),
+        QueuedMessageAdmission::Full { limit } => Err(SendAgentError::Rejected(format!(
+            "Agent message queue is full (limit {limit})"
+        ))),
+    }
+}
+
+/// A direct send. With a message id the receipt store answers retries and conflicts first
+/// (`messageReceipts.send`); the agent is loaded only to dispatch a new message.
+async fn send_direct_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
+    if let Some(message_id) = request.message_id.as_deref() {
+        return match send_direct_with_receipt(inner, agent_id, message_id, request, behavior)
+            .await?
+        {
+            DirectSendAdmission::Delivered => Ok(None),
+            DirectSendAdmission::Queued(receipt) => Ok(Some(receipt)),
+        };
+    }
+    let commands = ensure_agent_session(inner.clone(), agent_id)
+        .await
+        .map_err(SendAgentError::Resume)?;
+    let queue_stop_generation = current_queue_stop_generation(inner, agent_id).await;
+    send_direct_prompt(
+        &commands,
+        request.text.clone(),
+        behavior,
+        queue_stop_generation,
+    )
+    .await?;
+    Ok(None)
+}
+
+/// Hands the agent's queue, which now holds `message_id`, to its live session, loading the
+/// stored agent when none is running (upstream dispatches queued messages through
+/// `ensureAgentLoaded`, agent-prompt.ts:535). The send is accepted only once a live actor has
+/// taken the queue. A session that stopped before taking it is re-resolved once; when no
+/// session takes the queue (or a live one fails to dispatch it), the message is taken back,
+/// so a rejected send leaves nothing queued. A row already gone counts as accepted only when
+/// the session actor recorded delivering it.
+async fn hand_queue_to_session(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<(), SendAgentError> {
+    let mut failure = SendAgentError::Rejected(agent_session_stopped_message());
+    for _ in 0..QUEUE_HANDOFF_ATTEMPTS {
+        let commands = match ensure_agent_session(inner.clone(), agent_id).await {
+            Ok(commands) => commands,
+            Err(error) => {
+                failure = SendAgentError::Resume(error);
+                break;
+            }
+        };
+        let (done, taken) = oneshot::channel();
+        if commands
+            .send(SessionCommand::FlushQueue { done })
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        match taken.await {
+            Ok(QueueFlushOutcome::Owned) => return Ok(()),
+            // A live actor could not dispatch the queue.
+            Ok(QueueFlushOutcome::DispatchFailed(error)) => {
+                failure = SendAgentError::Rejected(error);
+                break;
+            }
+            // The actor stopped before it took the queue: its teardown finishes before the
+            // next attempt loads the agent again.
+            Err(_) => failure = SendAgentError::Rejected(agent_session_stopped_message()),
+        }
+    }
+    match withdraw_queued_message(inner.clone(), agent_id, message_id).await? {
+        WithdrawStoreResult::Withdrawn { .. } => Err(failure),
+        // A dispatch already has the message: the queue owner took it.
+        WithdrawStoreResult::AlreadyDispatching => Ok(()),
+        // The row is gone: accepted only if a session actor recorded delivering it.
+        WithdrawStoreResult::NotFound => {
+            if queued_message_delivered(&inner, agent_id, message_id).await {
+                Ok(())
+            } else {
+                Err(failure)
+            }
+        }
+    }
+}
+
+/// Hands the agent's queue to a session for a retried message whose unheld row has no session
+/// dispatching it, as after a daemon restart: upstream releases a restored queue once its
+/// recipient resumes (delivery.ts:1222-1226), while here sends are the only resume path. It
+/// runs on a daemon task, so the retry is answered from the queue's receipt whatever happens
+/// here, and the row is never withdrawn: a failed load or dispatch holds the queue until the
+/// next prompt, as upstream `handleDispatchError` does (delivery.ts:757-760).
+fn resume_queue_for_retry(inner: Arc<AgentServiceInner>, agent_id: &str) {
+    let agent_id = agent_id.to_owned();
+    tokio::spawn(async move {
+        // A live session owns the queue: its running turn's end or its dispatch flushes it.
+        if matches!(live_session(&inner, &agent_id).await, LiveSession::Open(_)) {
+            return;
+        }
+        for _ in 0..QUEUE_HANDOFF_ATTEMPTS {
+            let commands = match ensure_agent_session(inner.clone(), &agent_id).await {
+                Ok(commands) => commands,
+                Err(error) => {
+                    error.log(&agent_id);
+                    hold_agent_queue(inner, &agent_id).await;
+                    return;
+                }
+            };
+            let (done, taken) = oneshot::channel();
+            if commands
+                .send(SessionCommand::FlushQueue { done })
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            match taken.await {
+                Ok(QueueFlushOutcome::Owned) => return,
+                // The actor put the row back; the detail can carry provider stderr.
+                Ok(QueueFlushOutcome::DispatchFailed(_)) => {
+                    eprintln!("queued message dispatch failed: agent_id={agent_id}");
+                    hold_agent_queue(inner, &agent_id).await;
+                    return;
+                }
+                // The actor stopped before it took the queue: the next attempt loads it again.
+                Err(_) => {}
+            }
+        }
+    });
+}
+
+async fn queued_message_delivered(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    message_id: &str,
+) -> bool {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    inner
+        .state
+        .lock()
+        .await
+        .queued_handoffs
+        .get(&key)
+        .is_some_and(|handoff| handoff.delivered)
+}
+
+/// Publishes a hand-off's outcome to the sends sharing it, then retires the hand-off. A send
+/// arriving later finds the row still queued (accepted) or gone (withdrawn) and admits itself.
+async fn settle_queued_handoff(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    message_id: &str,
+    outcome: &Arc<watch::Sender<Option<QueuedHandoffOutcome>>>,
+    result: QueuedHandoffOutcome,
+) {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    let mut state = inner.state.lock().await;
+    outcome.send_replace(Some(result));
+    if state
+        .queued_handoffs
+        .get(&key)
+        .is_some_and(|handoff| Weak::ptr_eq(&handoff.outcome, &Arc::downgrade(outcome)))
+    {
+        state.queued_handoffs.remove(&key);
+    }
+}
+
+async fn withdraw_queued_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<WithdrawStoreResult, String> {
+    let recipient_id = agent_id.to_owned();
+    let id = Utf16Text::from(message_id);
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .withdraw(&recipient_id, id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[derive(Debug)]
+struct QueuedSendReceipt {
+    message_id: String,
+    behavior: AgentActiveTurnBehavior,
+    guidance: String,
+}
+
+async fn queued_send_receipt(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: String,
+    behavior: AgentActiveTurnBehavior,
+) -> QueuedSendReceipt {
+    let running = agent_has_in_flight_run(inner, agent_id).await;
+    QueuedSendReceipt {
+        message_id,
+        behavior,
+        guidance: queued_guidance(behavior, running),
+    }
+}
+
+async fn agent_has_in_flight_run(inner: Arc<AgentServiceInner>, agent_id: &str) -> bool {
+    let live = inner.state.lock().await.live.get(agent_id).cloned();
+    let Some(live) = live else {
+        return false;
+    };
+    if live.active_turn.is_some() {
+        return true;
+    }
+    let storage = inner.storage.clone();
+    let agent_id = agent_id.to_owned();
+    match tokio::task::spawn_blocking(move || storage.get(&agent_id)).await {
+        Ok(Ok(Some(record))) => {
+            record.last_status == paseo_core::agent_storage::AgentStatus::Running
+        }
+        _ => false,
+    }
+}
+
+enum DirectSendAdmission {
+    Delivered,
+    Queued(QueuedSendReceipt),
+}
+
+enum QueuedMessageAdmission {
+    /// This send wrote the row and runs its hand-off, publishing the outcome here.
+    Inserted(Arc<watch::Sender<Option<QueuedHandoffOutcome>>>),
+    /// An earlier send of the message is handing it off: this send shares that outcome.
+    HandingOff(watch::Receiver<Option<QueuedHandoffOutcome>>),
+    /// The queue already owns the message from an earlier, accepted send; `held` is whether
+    /// its row waits, held, for the next prompt to reopen the queue.
+    AlreadyQueued {
+        held: bool,
+    },
+    AlreadyDelivered,
+    Conflict,
+    Full {
+        limit: i64,
+    },
+}
+
+async fn send_agent_message_response(
+    ctx: &SessionContext,
+    request_id: &str,
+    agent_id: &str,
+    accepted: bool,
+    queued: Option<QueuedSendReceipt>,
+    error: RequiredNullable<String>,
+) {
+    ctx.send_session(SessionOutboundMessage::SendAgentMessageResponse {
+        payload: Box::new(SendAgentMessageResponsePayload {
+            request_id: request_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            accepted,
+            delivery_status: queued.as_ref().map(|_| QueuedDeliveryStatus::Queued),
+            message_id: queued.as_ref().map(|receipt| receipt.message_id.clone()),
+            active_turn_behavior: queued.as_ref().map(|receipt| receipt.behavior),
+            guidance: queued.as_ref().map(|receipt| receipt.guidance.clone()),
+            error,
+        }),
+    })
+    .await;
+}
+
+fn validate_send_request_supported(request: &SendAgentMessageRequestPayload) -> Result<(), String> {
+    if request
+        .images
+        .as_ref()
+        .is_some_and(|images| !images.is_empty())
+    {
+        return Err("send agent images are not supported by paseo-rs MVP".into());
+    }
+    if request
+        .attachments
+        .as_ref()
+        .is_some_and(|attachments| !attachments.0.is_empty())
+    {
+        return Err("send agent attachments are not supported by paseo-rs MVP".into());
+    }
+    if request.session_mode.is_some() {
+        return Err("send agent session modes are not supported by paseo-rs MVP".into());
+    }
+    Ok(())
+}
+
+fn queued_guidance(behavior: AgentActiveTurnBehavior, running: bool) -> String {
+    const DO_NOT_REPEAT: &str =
+        "The follow-up carries this message ahead of it, so do not send this message again.";
+    if behavior == AgentActiveTurnBehavior::Queue {
+        if !running {
+            return "The agent is idle, so your message starts a turn now.".to_owned();
+        }
+        return format!(
+            "Queued, not delivered yet. The agent is working and reads your message when its current turn ends. If the message cannot wait, send a short follow-up with activeTurnBehavior \"steer\" (it joins the running turn) or \"interrupt\" (it stops the turn and starts a new one). {DO_NOT_REPEAT}"
+        );
+    }
+    if !running {
+        return "The agent is idle, so your message starts a turn now.".to_owned();
+    }
+    match behavior {
+        AgentActiveTurnBehavior::Interrupt => {
+            "Interrupting the running turn. A new turn starts with your message.".to_owned()
+        }
+        AgentActiveTurnBehavior::Steer => {
+            "Steering the running turn. The agent reads your message at its next step and keeps working."
+                .to_owned()
+        }
+        AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned above"),
+    }
+}
+
+fn agent_permission_event_access(ctx: &SessionContext) -> AgentPermissionEventAccess {
+    let read_probe = SessionInboundMessage::FetchAgent {
+        request_id: String::new(),
+        agent_id: String::new(),
+    };
+    let write_probe = SessionInboundMessage::CancelAgent {
+        request_id: None,
+        agent_id: String::new(),
+    };
+    AgentPermissionEventAccess {
+        request: ctx.allows_inbound(&read_probe),
+        resolution: ctx.allows_inbound(&write_probe),
+    }
+}
+
+async fn register_agent_observer(
+    inner: Arc<AgentServiceInner>,
+    connection_id: u64,
+    outbound: OutboundSender,
+    permission_access: AgentPermissionEventAccess,
+    agent_id: String,
+    disconnect_watch: tokio::sync::watch::Receiver<bool>,
+) {
+    {
+        let mut state = inner.state.lock().await;
+        state
+            .observers
+            .entry(connection_id)
+            .or_insert_with(|| AgentStreamObserver {
+                outbound,
+                permission_access,
+                agent_ids: HashSet::new(),
+            })
+            .agent_ids
+            .insert(agent_id.clone());
+    }
+    tokio::spawn(async move {
+        let mut disconnect_watch = disconnect_watch;
+        let _ = disconnect_watch
+            .wait_for(|disconnected| *disconnected)
+            .await;
+        let mut state = inner.state.lock().await;
+        let remove_observer = if let Some(observer) = state.observers.get_mut(&connection_id) {
+            observer.agent_ids.remove(&agent_id);
+            observer.agent_ids.is_empty()
+        } else {
+            false
+        };
+        if remove_observer {
+            state.observers.remove(&connection_id);
+        }
+    });
+}
+
+async fn register_agent_event_connection(
+    inner: Arc<AgentServiceInner>,
+    connection_id: u64,
+    outbound: OutboundSender,
+    permission_access: AgentPermissionEventAccess,
+    disconnect_watch: tokio::sync::watch::Receiver<bool>,
+) {
+    let should_watch = {
+        let mut state = inner.state.lock().await;
+        match state.agent_event_connections.entry(connection_id) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(AgentEventConnection {
+                    outbound,
+                    permission_access,
+                });
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(AgentEventConnection {
+                    outbound,
+                    permission_access,
+                });
+                false
+            }
+        }
+    };
+    if !should_watch {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut disconnect_watch = disconnect_watch;
+        let _ = disconnect_watch
+            .wait_for(|disconnected| *disconnected)
+            .await;
+        inner
+            .state
+            .lock()
+            .await
+            .agent_event_connections
+            .remove(&connection_id);
+    });
+}
+
+async fn send_direct_prompt(
+    commands: &mpsc::Sender<SessionCommand>,
+    text: String,
+    behavior: AgentActiveTurnBehavior,
+    queue_stop_generation: u64,
+) -> Result<(), String> {
+    let (respond, response) = oneshot::channel();
+    if commands
+        .send(SessionCommand::SendPrompt {
+            text,
+            behavior,
+            queue_stop_generation,
+            before_dispatch: None,
+            respond,
+        })
+        .await
+        .is_err()
+    {
+        return Err("Agent session is no longer running".to_owned());
+    }
+    response
+        .await
+        .unwrap_or_else(|_| Err(agent_session_stopped_message()))
+}
+
+fn agent_session_stopped_message() -> String {
+    "Agent session stopped before accepting the message".to_owned()
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum DirectMessageReceiptState {
+    Pending,
+    Completed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectMessageReceipt {
+    fingerprint: String,
+    agent_id: String,
+    state: DirectMessageReceiptState,
+}
+
+enum DirectPromptWait {
+    BoundaryReady,
+    BoundaryClosed,
+    Finished(Result<(), String>),
+    ResponseClosed,
+}
+
+struct DirectMessageClaim {
+    fingerprint: String,
+    agent_id: String,
+    completion: watch::Sender<bool>,
+}
+
+struct QueueOwnedMessage {
+    message_id: String,
+    behavior: AgentActiveTurnBehavior,
+    fingerprint: Option<String>,
+}
+
+enum DirectMessageClaimAdmission {
+    Claimed,
+    AlreadyOwned,
+    QueueOwned(QueuedSendReceipt),
+}
+
+enum DirectMessageClaimStep {
+    Admit(DirectMessageClaimAdmission),
+    Wait(watch::Receiver<bool>),
+}
+
+async fn send_direct_with_receipt(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+) -> Result<DirectSendAdmission, SendAgentError> {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    let fingerprint = send_message_fingerprint(request, behavior);
+    let queue_stop_generation = current_queue_stop_generation(inner.clone(), agent_id).await;
+    let admission =
+        claim_direct_message(inner.clone(), &key, &fingerprint, agent_id, message_id).await?;
+    match admission {
+        DirectMessageClaimAdmission::AlreadyOwned => {
+            return Ok(DirectSendAdmission::Delivered);
+        }
+        DirectMessageClaimAdmission::QueueOwned(receipt) => {
+            return Ok(DirectSendAdmission::Queued(receipt));
+        }
+        DirectMessageClaimAdmission::Claimed => {}
+    }
+    let dispatch_inner = inner;
+    let dispatch_agent_id = agent_id.to_owned();
+    let text = request.text.clone();
+    let dispatch = tokio::spawn(async move {
+        // The claimed message still has to be dispatched: only now is the agent loaded. A
+        // failed load leaves no receipt, so a retry tries again.
+        let dispatch_result =
+            match ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await {
+                Ok(commands) => dispatch_direct_with_receipt(
+                    dispatch_inner.clone(),
+                    &key,
+                    &fingerprint,
+                    &dispatch_agent_id,
+                    DirectPrompt {
+                        text,
+                        behavior,
+                        queue_stop_generation,
+                    },
+                    &commands,
+                )
+                .await
+                .map_err(SendAgentError::Rejected),
+                Err(error) => Err(SendAgentError::Resume(error)),
+            };
+        let receipt_result = finish_direct_message_claim(
+            dispatch_inner,
+            &key,
+            &dispatch_agent_id,
+            &fingerprint,
+            dispatch_result.is_ok(),
+        )
+        .await;
+        dispatch_result.and(receipt_result.map_err(SendAgentError::Rejected))
+    });
+    dispatch
+        .await
+        .map_err(|error| format!("agent message dispatch task failed: {error}"))?
+        .map(|()| DirectSendAdmission::Delivered)
+}
+
+async fn claim_direct_message(
+    inner: Arc<AgentServiceInner>,
+    key: &str,
+    fingerprint: &str,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<DirectMessageClaimAdmission, String> {
+    loop {
+        let lock = message_receipt_lock(inner.clone(), key).await;
+        let guard = lock.lock().await;
+        let step =
+            direct_message_claim_step_locked(inner.clone(), key, fingerprint, agent_id, message_id)
+                .await;
+        drop(guard);
+        release_message_receipt_lock(inner.clone(), key, &lock).await;
+        match step? {
+            DirectMessageClaimStep::Admit(admission) => return Ok(admission),
+            DirectMessageClaimStep::Wait(mut completion) => {
+                let _ = completion.wait_for(|finished| *finished).await;
+            }
+        }
+    }
+}
+
+async fn direct_message_claim_step_locked(
+    inner: Arc<AgentServiceInner>,
+    key: &str,
+    fingerprint: &str,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<DirectMessageClaimStep, String> {
+    let claim_wait = {
+        let state = inner.state.lock().await;
+        if let Some(claim) = state.direct_message_claims.get(key) {
+            if claim.agent_id != agent_id || claim.fingerprint != fingerprint {
+                return Err("agent_request_key_conflict".to_owned());
+            }
+            Some(claim.completion.subscribe())
+        } else {
+            None
+        }
+    };
+    if let Some(completion) = claim_wait {
+        return Ok(DirectMessageClaimStep::Wait(completion));
+    }
+
+    if let Some(existing) = read_direct_message_receipt(inner.paseo_home.clone(), key).await? {
+        if existing.agent_id != agent_id || existing.fingerprint != fingerprint {
+            return Err("agent_request_key_conflict".to_owned());
+        }
+        return match existing.state {
+            DirectMessageReceiptState::Completed => Ok(DirectMessageClaimStep::Admit(
+                DirectMessageClaimAdmission::AlreadyOwned,
+            )),
+            DirectMessageReceiptState::Pending => Err("agent_request_outcome_unknown".to_owned()),
+        };
+    }
+    if let Some(queue_owned) = queued_direct_message(inner.clone(), agent_id, message_id).await? {
+        return if queue_owned.fingerprint.as_deref() == Some(fingerprint) {
+            let receipt = queued_send_receipt(
+                inner.clone(),
+                agent_id,
+                queue_owned.message_id,
+                queue_owned.behavior,
+            )
+            .await;
+            Ok(DirectMessageClaimStep::Admit(
+                DirectMessageClaimAdmission::QueueOwned(receipt),
+            ))
+        } else {
+            Err("agent_request_key_conflict".to_owned())
+        };
+    }
+
+    let mut state = inner.state.lock().await;
+    let (completion, _) = watch::channel(false);
+    state.direct_message_claims.insert(
+        key.to_owned(),
+        DirectMessageClaim {
+            fingerprint: fingerprint.to_owned(),
+            agent_id: agent_id.to_owned(),
+            completion,
+        },
+    );
+    Ok(DirectMessageClaimStep::Admit(
+        DirectMessageClaimAdmission::Claimed,
+    ))
+}
+
+async fn queued_direct_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<Option<QueueOwnedMessage>, String> {
+    let items = list_agent_queue(inner, agent_id).await?;
+    Ok(items
+        .into_iter()
+        .find(|item| {
+            item.id.lossy() == message_id
+                && matches!(
+                    item.state,
+                    QueuedMessageState::Queued | QueuedMessageState::Dispatching
+                )
+        })
+        .map(|item| {
+            let message_id = item.id.lossy().to_owned();
+            let behavior = match item.urgency {
+                Some(QueuedMessageUrgency::Steer) => AgentActiveTurnBehavior::Steer,
+                Some(QueuedMessageUrgency::Interrupt) => AgentActiveTurnBehavior::Interrupt,
+                None => AgentActiveTurnBehavior::Queue,
+            };
+            let fingerprint = item
+                .fingerprint
+                .map(|fingerprint| fingerprint.lossy().to_owned());
+            QueueOwnedMessage {
+                message_id,
+                behavior,
+                fingerprint,
+            }
+        }))
+}
+
+/// Prompt content and queue-hold generation for one direct dispatch.
+struct DirectPrompt {
+    text: String,
+    behavior: AgentActiveTurnBehavior,
+    queue_stop_generation: u64,
+}
+
+async fn dispatch_direct_with_receipt(
+    inner: Arc<AgentServiceInner>,
+    key: &str,
+    fingerprint: &str,
+    agent_id: &str,
+    prompt: DirectPrompt,
+    commands: &mpsc::Sender<SessionCommand>,
+) -> Result<(), String> {
+    let DirectPrompt {
+        text,
+        behavior,
+        queue_stop_generation,
+    } = prompt;
+
+    let (boundary_ready, boundary_ready_rx) = oneshot::channel();
+    let (proceed, proceed_rx) = oneshot::channel();
+    let (respond, response) = oneshot::channel();
+    if commands
+        .send(SessionCommand::SendPrompt {
+            text,
+            behavior,
+            queue_stop_generation,
+            before_dispatch: Some(DispatchBoundary {
+                ready: boundary_ready,
+                proceed: proceed_rx,
+            }),
+            respond,
+        })
+        .await
+        .is_err()
+    {
+        return Err("Agent session is no longer running".to_owned());
+    }
+    tokio::pin!(boundary_ready_rx);
+    tokio::pin!(response);
+
+    let wait = tokio::select! {
+        biased;
+        boundary = boundary_ready_rx.as_mut() => {
+            if boundary.is_ok() {
+                DirectPromptWait::BoundaryReady
+            } else {
+                DirectPromptWait::BoundaryClosed
+            }
+        },
+        result = response.as_mut() => {
+            match result {
+                Ok(result) => DirectPromptWait::Finished(result),
+                Err(_) => DirectPromptWait::ResponseClosed,
+            }
+        },
+    };
+    match wait {
+        DirectPromptWait::Finished(result) => result,
+        DirectPromptWait::ResponseClosed => Err(agent_session_stopped_message()),
+        DirectPromptWait::BoundaryClosed => match response.as_mut().await {
+            Ok(result) => result,
+            Err(_) => Err(agent_session_stopped_message()),
+        },
+        DirectPromptWait::BoundaryReady => {
+            let pending = DirectMessageReceipt {
+                fingerprint: fingerprint.to_owned(),
+                agent_id: agent_id.to_owned(),
+                state: DirectMessageReceiptState::Pending,
+            };
+            let write_result =
+                write_direct_message_receipt(inner.paseo_home.clone(), key, &pending).await;
+            if proceed.send(write_result).is_err() {
+                return Err(agent_session_stopped_message());
+            }
+            match response.as_mut().await {
+                Ok(result) => result,
+                Err(_) => Err(agent_session_stopped_message()),
+            }
+        }
+    }
+}
+
+async fn finish_direct_message_claim(
+    inner: Arc<AgentServiceInner>,
+    key: &str,
+    agent_id: &str,
+    fingerprint: &str,
+    dispatched: bool,
+) -> Result<(), String> {
+    let lock = message_receipt_lock(inner.clone(), key).await;
+    let guard = lock.lock().await;
+    let write_result = if dispatched {
+        let completed = DirectMessageReceipt {
+            fingerprint: fingerprint.to_owned(),
+            agent_id: agent_id.to_owned(),
+            state: DirectMessageReceiptState::Completed,
+        };
+        write_direct_message_receipt(inner.paseo_home.clone(), key, &completed).await
+    } else {
+        Ok(())
+    };
+    {
+        let mut state = inner.state.lock().await;
+        if let Some(claim) = state.direct_message_claims.remove(key) {
+            let _ = claim.completion.send(true);
+        }
+    }
+    drop(guard);
+    release_message_receipt_lock(inner, key, &lock).await;
+    write_result
+}
+
+async fn message_receipt_lock(inner: Arc<AgentServiceInner>, key: &str) -> Arc<Mutex<()>> {
+    let mut state = inner.state.lock().await;
+    state
+        .message_receipt_locks
+        .entry(key.to_owned())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+async fn release_message_receipt_lock(
+    inner: Arc<AgentServiceInner>,
+    key: &str,
+    lock: &Arc<Mutex<()>>,
+) {
+    let mut state = inner.state.lock().await;
+    if Arc::strong_count(lock) == 2
+        && state
+            .message_receipt_locks
+            .get(key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, lock))
+    {
+        state.message_receipt_locks.remove(key);
+    }
+}
+
+async fn read_direct_message_receipt(
+    paseo_home: PathBuf,
+    key: &str,
+) -> Result<Option<DirectMessageReceipt>, String> {
+    let path = direct_message_receipt_path(&paseo_home, key);
+    tokio::task::spawn_blocking(move || match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
+            format!(
+                "failed to parse agent message receipt {}: {error}",
+                path.display()
+            )
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "failed to read agent message receipt {}: {error}",
+            path.display()
+        )),
+    })
+    .await
+    .map_err(|error| format!("agent message receipt task failed: {error}"))?
+}
+
+async fn write_direct_message_receipt(
+    paseo_home: PathBuf,
+    key: &str,
+    receipt: &DirectMessageReceipt,
+) -> Result<(), String> {
+    let path = direct_message_receipt_path(&paseo_home, key);
+    let receipt = receipt.clone();
+    tokio::task::spawn_blocking(move || {
+        write_json_file_atomic(&path, &receipt).map_err(|error| {
+            format!(
+                "failed to write agent message receipt {}: {error}",
+                path.display()
+            )
+        })
+    })
+    .await
+    .map_err(|error| format!("agent message receipt task failed: {error}"))?
+}
+
+async fn complete_agent_message_receipt(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+    fingerprint: &str,
+) -> Result<(), String> {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    let lock = message_receipt_lock(inner.clone(), &key).await;
+    let guard = lock.lock().await;
+    let completed = DirectMessageReceipt {
+        fingerprint: fingerprint.to_owned(),
+        agent_id: agent_id.to_owned(),
+        state: DirectMessageReceiptState::Completed,
+    };
+    let result = write_direct_message_receipt(inner.paseo_home.clone(), &key, &completed).await;
+    drop(guard);
+    release_message_receipt_lock(inner, &key, &lock).await;
+    result
+}
+
+fn direct_message_receipt_path(paseo_home: &Path, key: &str) -> PathBuf {
+    paseo_home
+        .join("agent-requests")
+        .join(format!("{key}.json"))
+}
+
+fn direct_message_receipt_key(agent_id: &str, message_id: &str) -> String {
+    digest_json(&json!(["send", agent_id, message_id]))
+}
+
+fn send_message_fingerprint(
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+) -> String {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "prompt".to_owned(),
+        Value::String(trim_javascript_whitespace(&request.text).to_owned()),
+    );
+    if let Some(source_agent_id) = request.source_agent_id.as_ref() {
+        object.insert(
+            "sourceAgentId".to_owned(),
+            Value::String(source_agent_id.as_str().to_owned()),
+        );
+    }
+    if let Some(source_agent_server_id) = request.source_agent_server_id.as_ref() {
+        object.insert(
+            "sourceAgentServerId".to_owned(),
+            Value::String(source_agent_server_id.as_str().to_owned()),
+        );
+    }
+    if let Some(session_mode) = request.session_mode.as_ref() {
+        object.insert(
+            "sessionMode".to_owned(),
+            Value::String(session_mode.clone()),
+        );
+    }
+    object.insert(
+        "activeTurnBehavior".to_owned(),
+        Value::String(active_turn_behavior_wire(behavior).to_owned()),
+    );
+    digest_json(&Value::Object(object))
+}
+
+fn is_javascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'..='\u{000d}'
+            | '\u{0020}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+fn trim_javascript_whitespace(value: &str) -> &str {
+    value.trim_matches(is_javascript_whitespace)
+}
+
+fn is_command_prompt(text: &str) -> bool {
+    let trimmed = trim_javascript_whitespace(text);
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    let mut characters = rest.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if first == '/' || is_javascript_whitespace(first) {
+        return false;
+    }
+    for character in characters {
+        if is_javascript_whitespace(character) {
+            return true;
+        }
+        if character == '/' {
+            return false;
+        }
+    }
+    true
+}
+
+fn active_turn_behavior_wire(behavior: AgentActiveTurnBehavior) -> &'static str {
+    match behavior {
+        AgentActiveTurnBehavior::Interrupt => "interrupt",
+        AgentActiveTurnBehavior::Steer => "steer",
+        AgentActiveTurnBehavior::Queue => "queue",
+    }
+}
+
+fn digest_json(value: &Value) -> String {
+    digest_bytes(canonical_json(value).as_bytes())
+}
+
+fn digest_bytes(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
+fn canonical_json(value: &Value) -> String {
+    let mut output = String::new();
+    write_canonical_json(value, &mut output);
+    output
+}
+
+fn write_canonical_json(value: &Value, output: &mut String) {
+    match value {
+        Value::Null => output.push_str("null"),
+        Value::Bool(flag) => output.push_str(if *flag { "true" } else { "false" }),
+        Value::Number(number) => output.push_str(&number.to_string()),
+        Value::String(text) => write_canonical_json_string(text, output),
+        Value::Array(items) => {
+            output.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_canonical_json(item, output);
+            }
+            output.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|entry| entry.0);
+            output.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_canonical_json_string(key, output);
+                output.push(':');
+                write_canonical_json(item, output);
+            }
+            output.push('}');
+        }
+    }
+}
+
+fn write_canonical_json_string(text: &str, output: &mut String) {
+    output.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\u{8}' => output.push_str("\\b"),
+            '\u{c}' => output.push_str("\\f"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                output.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => output.push(ch),
+        }
+    }
+    output.push('"');
+}
+
+async fn session_command_sender(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Option<mpsc::Sender<SessionCommand>> {
+    inner
+        .sessions
+        .lock()
+        .await
+        .get(agent_id)
+        .map(|session| session.commands.clone())
+}
+
+/// Why a stored agent could not be brought back. The reason is reported in the daemon log
+/// next to upstream's `agent_resume_failed` classification; clients receive the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentResumeFailureReason {
+    AgentNotFound,
+    ProviderUnavailable,
+    WorkingDirectoryMissing,
+    InvalidConfiguration,
+    Storage,
+    ClaudeCliUnavailable,
+    ClaudeExited,
+    ClaudeInitializeTimeout,
+    ClaudeLaunchFailed,
+}
+
+impl AgentResumeFailureReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentNotFound => "agent_not_found",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::WorkingDirectoryMissing => "working_directory_missing",
+            Self::InvalidConfiguration => "invalid_configuration",
+            Self::Storage => "storage",
+            Self::ClaudeCliUnavailable => "claude_cli_unavailable",
+            Self::ClaudeExited => "claude_exited",
+            Self::ClaudeInitializeTimeout => "claude_initialize_timeout",
+            Self::ClaudeLaunchFailed => "claude_launch_failed",
+        }
+    }
+
+    fn from_start_error(error: &ClaudeError) -> Self {
+        match error {
+            ClaudeError::ExecutableNotFound { .. } | ClaudeError::SpawnFailed { .. } => {
+                Self::ClaudeCliUnavailable
+            }
+            // A control channel that closes during the initialize handshake means the
+            // process went away before it answered.
+            ClaudeError::UnexpectedExit { .. }
+            | ClaudeError::UnexpectedEof { .. }
+            | ClaudeError::Control(ClaudeControlError::ChannelClosed { .. }) => Self::ClaudeExited,
+            ClaudeError::InitializeTimeout { .. } => Self::ClaudeInitializeTimeout,
+            _ => Self::ClaudeLaunchFailed,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AgentResumeError {
+    reason: AgentResumeFailureReason,
+    /// Whether the failed launch carried a provider session id (`--resume`).
+    resuming_session: bool,
+    message: String,
+}
+
+impl AgentResumeError {
+    fn new(reason: AgentResumeFailureReason, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            resuming_session: false,
+            message: message.into(),
+        }
+    }
+
+    fn resuming(mut self, resuming_session: bool) -> Self {
+        self.resuming_session = resuming_session;
+        self
+    }
+
+    fn client_message(&self) -> String {
+        format!("{AGENT_RESUME_FAILED_PREFIX} {}", self.message)
+    }
+
+    /// Logs only the classification: the detail can carry provider stderr, which stays out
+    /// of the daemon log.
+    fn log(&self, agent_id: &str) {
+        eprintln!(
+            "agent resume failed: code={AGENT_RESUME_FAILED_CODE} reason={} agent_id={agent_id} resume_session={}",
+            self.reason.as_str(),
+            self.resuming_session
+        );
+    }
+}
+
+/// The agent's registered session, if any.
+enum LiveSession {
+    Open(mpsc::Sender<SessionCommand>),
+    /// The actor stopped taking commands; its teardown has not finished yet.
+    Closing {
+        generation: u64,
+        torn_down: watch::Receiver<bool>,
+    },
+    Absent,
+}
+
+async fn live_session(inner: &AgentServiceInner, agent_id: &str) -> LiveSession {
+    match inner.sessions.lock().await.get(agent_id) {
+        Some(session) if !session.commands.is_closed() => {
+            LiveSession::Open(session.commands.clone())
+        }
+        Some(session) => LiveSession::Closing {
+            generation: session.generation,
+            torn_down: session.torn_down.clone(),
+        },
+        None => LiveSession::Absent,
+    }
+}
+
+/// Waits for a stopped session's teardown (upstream `waitForAgentClose`, agent-loading.ts:109),
+/// so its terminal status lands before a new session for the agent starts.
+async fn wait_for_session_teardown(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    generation: u64,
+    mut torn_down: watch::Receiver<bool>,
+) {
+    let _ = torn_down.wait_for(|done| *done).await;
+    // A monitor that ended without finishing its teardown leaves nothing to wait for.
+    remove_session_handle(inner, agent_id, generation).await;
+}
+
+/// Removes the agent's session handle only if it still belongs to `generation`: a stopped
+/// session never removes the handle of the session that replaced it.
+async fn remove_session_handle(inner: &AgentServiceInner, agent_id: &str, generation: u64) {
+    {
+        let mut sessions = inner.sessions.lock().await;
+        if sessions
+            .get(agent_id)
+            .is_some_and(|session| session.generation == generation)
+        {
+            sessions.remove(agent_id);
+        }
+    }
+    let mut state = inner.state.lock().await;
+    if state
+        .live
+        .get(agent_id)
+        .is_some_and(|live| live.session_generation == generation)
+    {
+        state.live.remove(agent_id);
+    }
+}
+
+/// The per-agent lifecycle lock that agent creation and loading share (upstream's lifecycle
+/// lane, agent-manager.ts:2115 `runLifecycleMutation`).
+async fn agent_lifecycle_lock(inner: Arc<AgentServiceInner>, agent_id: &str) -> Arc<Mutex<()>> {
+    message_receipt_lock(inner, &agent_lifecycle_key(agent_id)).await
+}
+
+async fn release_agent_lifecycle_lock(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    lock: &Arc<Mutex<()>>,
+) {
+    release_message_receipt_lock(inner, &agent_lifecycle_key(agent_id), lock).await;
+}
+
+/// Receipt lock keys are hex digests, so this key never names a message.
+fn agent_lifecycle_key(agent_id: &str) -> String {
+    format!("lifecycle:{agent_id}")
+}
+
+/// Upstream `ensureAgentLoaded` (agent-loading.ts:105): returns the live session, or loads the
+/// stored agent first. Every caller that arrives while a load is in flight shares that load
+/// and its outcome, failure included (agent-loading.ts:111, 163); a caller that arrives after
+/// it settled starts a new one.
+async fn ensure_agent_session(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Result<mpsc::Sender<SessionCommand>, AgentResumeError> {
+    loop {
+        match live_session(&inner, agent_id).await {
+            LiveSession::Open(commands) => return Ok(commands),
+            LiveSession::Closing {
+                generation,
+                torn_down,
+            } => {
+                wait_for_session_teardown(&inner, agent_id, generation, torn_down).await;
+                continue;
+            }
+            LiveSession::Absent => {}
+        }
+        let mut outcome = join_agent_load(inner.clone(), agent_id).await;
+        let settled = outcome
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone());
+        return settled.unwrap_or_else(|| {
+            Err(AgentResumeError::new(
+                AgentResumeFailureReason::ClaudeLaunchFailed,
+                "agent load stopped before it settled",
+            ))
+        });
+    }
+}
+
+/// Subscribes to the agent's load in flight, or starts one.
+async fn join_agent_load(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> watch::Receiver<Option<AgentLoadOutcome>> {
+    let mut state = inner.state.lock().await;
+    if let Some(pending) = state.pending_loads.get(agent_id) {
+        return pending.subscribe();
+    }
+    let (outcome, receiver) = watch::channel(None);
+    let outcome = Arc::new(outcome);
+    state
+        .pending_loads
+        .insert(agent_id.to_owned(), outcome.clone());
+    drop(state);
+    // The load runs on its own task: a caller that goes away does not abandon the callers
+    // that share its load.
+    tokio::spawn(run_agent_load(inner, agent_id.to_owned(), outcome));
+    receiver
+}
+
+async fn run_agent_load(
+    inner: Arc<AgentServiceInner>,
+    agent_id: String,
+    outcome: Arc<watch::Sender<Option<AgentLoadOutcome>>>,
+) {
+    let lifecycle = agent_lifecycle_lock(inner.clone(), &agent_id).await;
+    let guard = lifecycle.lock().await;
+    let loaded = loop {
+        // A create or an earlier load may have registered the session meanwhile.
+        match live_session(&inner, &agent_id).await {
+            LiveSession::Open(commands) => break Ok(commands),
+            LiveSession::Closing {
+                generation,
+                torn_down,
+            } => wait_for_session_teardown(&inner, &agent_id, generation, torn_down).await,
+            LiveSession::Absent => {
+                let resume = (inner.resume)(inner.clone(), agent_id.clone());
+                break tokio::spawn(resume).await.unwrap_or_else(|error| {
+                    Err(AgentResumeError::new(
+                        AgentResumeFailureReason::ClaudeLaunchFailed,
+                        format!("agent load task failed: {error}"),
+                    ))
+                });
+            }
+        }
+    };
+    drop(guard);
+    release_agent_lifecycle_lock(inner.clone(), &agent_id, &lifecycle).await;
+    // Settle and retire the load together: a caller that joined it receives this outcome,
+    // and a caller that arrives later starts its own load.
+    let mut state = inner.state.lock().await;
+    if state
+        .pending_loads
+        .get(&agent_id)
+        .is_some_and(|pending| Arc::ptr_eq(pending, &outcome))
+    {
+        state.pending_loads.remove(&agent_id);
+    }
+    outcome.send_replace(Some(loaded));
+}
+
+/// The provider session id a stored agent resumes with (upstream `toAgentPersistenceHandle`).
+fn stored_resume_session_id(record: &StoredAgentRecord) -> Option<String> {
+    record
+        .persistence
+        .as_option()
+        .filter(|handle| handle.provider == "claude")
+        .map(|handle| handle.session_id.trim().to_owned())
+        .filter(|session_id| !session_id.is_empty())
+}
+
+/// Upstream `resumeAgentFromPersistence` (agent-manager.ts:2268) for a stored record with a
+/// persistence handle, or `createAgentFromRecord` when it has none: relaunches Claude in the
+/// record's working directory with its stored config, resuming the provider session.
+async fn resume_agent_session(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Result<mpsc::Sender<SessionCommand>, AgentResumeError> {
+    use AgentResumeFailureReason as Reason;
+
+    let storage = inner.storage.clone();
+    let lookup_id = agent_id.to_owned();
+    let record = tokio::task::spawn_blocking(move || storage.get(&lookup_id))
+        .await
+        .map_err(|error| {
+            AgentResumeError::new(
+                Reason::Storage,
+                format!("agent storage task failed: {error}"),
+            )
+        })?
+        .map_err(|error| AgentResumeError::new(Reason::Storage, io_error_message(error)))?
+        .ok_or_else(|| {
+            AgentResumeError::new(
+                Reason::AgentNotFound,
+                format!("Agent not found: {agent_id}"),
+            )
+        })?;
+    // agent-loading.ts:77
+    if record.provider != "claude" {
+        return Err(AgentResumeError::new(
+            Reason::ProviderUnavailable,
+            format!(
+                "Agent {agent_id} references unavailable provider '{}'",
+                record.provider
+            ),
+        ));
+    }
+    let resume_session_id = stored_resume_session_id(&record);
+    let resuming = resume_session_id.is_some();
+    let cwd = PathBuf::from(&record.cwd);
+    if !cwd.is_dir() {
+        return Err(AgentResumeError::new(
+            Reason::WorkingDirectoryMissing,
+            format!(
+                "Working directory does not exist or is not a directory: {}",
+                record.cwd
+            ),
+        )
+        .resuming(resuming));
+    }
+
+    let config = record.config.as_option();
+    // persistence-hooks.ts:73: the last live mode wins over the configured one.
+    let mode_id = record
+        .last_mode_id
+        .as_option()
+        .or_else(|| config.and_then(|config| config.mode_id.as_option()))
+        .cloned();
+    let permission_mode = mode_id
+        .as_deref()
+        .map(parse_claude_permission_mode)
+        .transpose()
+        .map_err(|error| {
+            AgentResumeError::new(Reason::InvalidConfiguration, error).resuming(resuming)
+        })?;
+    let model = config.and_then(|config| config.model.as_option()).cloned();
+
+    let launch = resolve_claude_launch(inner.clone(), record.launch_env.as_ref())
+        .await
+        .map_err(|error| {
+            AgentResumeError::new(Reason::InvalidConfiguration, error).resuming(resuming)
+        })?;
+    let probe = ClaudeCliLocator::with_executable(launch.executable.clone())
+        .probe_version()
+        .await
+        .map_err(|error| {
+            AgentResumeError::new(
+                Reason::ClaudeCliUnavailable,
+                format!("Claude Code CLI is not available: {error}"),
+            )
+            .resuming(resuming)
+        })?;
+    let session_selection = match resume_session_id {
+        Some(session_id) => ClaudeSessionSelection::Resume(session_id),
+        None => ClaudeSessionSelection::New,
+    };
+    let spec = ClaudeCliLauncher::new(probe.executable)
+        .build_spec(&ClaudeSessionOptions {
+            cwd,
+            model,
+            permission_mode,
+            include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
+            session: session_selection,
+            env: launch.env,
+        })
+        .map_err(|error| {
+            AgentResumeError::new(
+                Reason::ClaudeLaunchFailed,
+                format!("Failed to build Claude launch command: {error}"),
+            )
+            .resuming(resuming)
+        })?;
+    let session = ClaudeAgentSession::start(spec).await.map_err(|error| {
+        AgentResumeError::new(
+            AgentResumeFailureReason::from_start_error(&error),
+            format!("Failed to start Claude session: {error}"),
+        )
+        .resuming(resuming)
+    })?;
+
+    // The resumed session is idle until a prompt arrives; record that before the monitor can
+    // report anything newer for it.
+    if let Some(record) = update_agent_status(
+        inner.clone(),
+        agent_id,
+        Some(paseo_core::agent_storage::AgentStatus::Idle),
+        None,
+        None,
+    )
+    .await
+    {
+        broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
+        broadcast_agent_status(inner.clone(), agent_id, record).await;
+    }
+    let commands = spawn_session_monitor(
+        inner,
+        agent_id.to_owned(),
+        session,
+        record.internal == Some(true),
+    )
+    .await;
+    eprintln!("agent resumed from persistence: agent_id={agent_id} resume_session={resuming}");
+    if commands.is_closed() {
+        return Err(AgentResumeError::new(
+            Reason::ClaudeExited,
+            "Claude session stopped right after it was resumed",
+        )
+        .resuming(resuming));
+    }
+    Ok(commands)
+}
+
+/// Upstream `readMissingResumedConversationError` (providers/claude/agent.ts:5958): Claude
+/// reports a resumed session it no longer has as a failed result whose errors include
+/// `No conversation found with session ID: <id>`.
+fn missing_resumed_conversation_error<'a>(error: &'a str, session_id: &str) -> Option<&'a str> {
+    error.lines().map(str::trim).find(|line| {
+        line.strip_prefix("No conversation found with session ID:")
+            .is_some_and(|rest| rest.trim() == session_id)
+    })
+}
+
+/// Upstream `handleMissingResumedConversation` (providers/claude/agent.ts:5110) invalidates
+/// the persisted session so the next prompt starts a new provider session instead of
+/// resuming the missing one again.
+async fn invalidate_missing_resumed_conversation(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    error: &str,
+) {
+    let storage = inner.storage.clone();
+    let update_agent_id = agent_id.to_owned();
+    let error = error.to_owned();
+    let invalidated = tokio::task::spawn_blocking(move || {
+        let names_stored_session = |record: &StoredAgentRecord| {
+            stored_resume_session_id(record).is_some_and(|session_id| {
+                missing_resumed_conversation_error(&error, &session_id).is_some()
+            })
+        };
+        if !storage
+            .get(&update_agent_id)?
+            .is_some_and(|record| names_stored_session(&record))
+        {
+            return Ok(false);
+        }
+        let mut invalidated = false;
+        storage.update_with(&update_agent_id, |record| {
+            if names_stored_session(record) {
+                record.persistence = StoredOptionalNullable::Null;
+                invalidated = true;
+            }
+        })?;
+        Ok::<bool, io::Error>(invalidated)
+    })
+    .await;
+    if let Ok(Ok(true)) = invalidated {
+        eprintln!(
+            "agent resume failed: code={AGENT_RESUME_FAILED_CODE} reason=session_not_found agent_id={agent_id} resume_session=true; invalidated persisted session"
+        );
+    }
+}
+
+async fn with_agent_database<T>(
+    paseo_home: PathBuf,
+    operation: impl FnOnce(&DaemonDatabase) -> Result<T, String> + Send + 'static,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let database =
+            open_paseo_database(paseo_home, &[TIMELINE_SCHEMA, AGENT_MESSAGE_QUEUE_SCHEMA])
+                .map_err(|error| error.to_string())?;
+        operation(&database)
+    })
+    .await
+    .map_err(|error| format!("SQLite worker failed: {error}"))?
+}
+
+async fn enqueue_agent_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    request: &SendAgentMessageRequestPayload,
+    message_id: &str,
+    behavior: AgentActiveTurnBehavior,
+) -> Result<EnqueueStoreResult, String> {
+    let source = request.source_agent_id.as_ref().map(|source_agent_id| {
+        let mut source = json!({
+            "kind": "agent-message",
+            "agentId": source_agent_id.as_str(),
+        });
+        if let Some(server_id) = request.source_agent_server_id.as_ref()
+            && let Some(object) = source.as_object_mut()
+        {
+            object.insert(
+                "serverId".to_owned(),
+                Value::String(server_id.as_str().to_owned()),
+            );
+        }
+        LosslessJson::from_value(source)
+    });
+    let fingerprint = request
+        .message_id
+        .as_ref()
+        .map(|_| Utf16Text::from(send_message_fingerprint(request, behavior)));
+    let input = EnqueueStoreInput {
+        id: Utf16Text::from(message_id),
+        recipient_id: agent_id.to_owned(),
+        enqueued_at: iso8601_utc_now(),
+        text: Utf16Text::from(request.text.clone()),
+        attachments: Vec::new(),
+        source,
+        session_mode: request
+            .session_mode
+            .as_ref()
+            .map(|mode| Utf16Text::from(mode.clone())),
+        provider_switch: None,
+        unarchive: false,
+        clear_pending_permissions: false,
+        urgency: match behavior {
+            AgentActiveTurnBehavior::Steer => {
+                Some(paseo_core::agent_message_queue::QueuedMessageUrgency::Steer)
+            }
+            AgentActiveTurnBehavior::Interrupt => {
+                Some(paseo_core::agent_message_queue::QueuedMessageUrgency::Interrupt)
+            }
+            AgentActiveTurnBehavior::Queue => None,
+        },
+        held: false,
+        fingerprint,
+        insert_before_id: None,
+    };
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .enqueue(&input)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+enum AcceptQueuedMessageStep {
+    Done(QueuedMessageAdmission),
+    Wait(watch::Receiver<bool>),
+}
+
+async fn accept_queued_message_with_receipt(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+) -> Result<QueuedMessageAdmission, String> {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    let fingerprint = send_message_fingerprint(request, behavior);
+    loop {
+        let lock = message_receipt_lock(inner.clone(), &key).await;
+        let guard = lock.lock().await;
+        let step = accept_queued_message_step_locked(
+            inner.clone(),
+            &key,
+            &fingerprint,
+            agent_id,
+            message_id,
+            request,
+            behavior,
+        )
+        .await;
+        drop(guard);
+        release_message_receipt_lock(inner.clone(), &key, &lock).await;
+        match step? {
+            AcceptQueuedMessageStep::Done(admission) => return Ok(admission),
+            AcceptQueuedMessageStep::Wait(mut completion) => {
+                let _ = completion.wait_for(|finished| *finished).await;
+            }
+        }
+    }
+}
+
+async fn accept_queued_message_step_locked(
+    inner: Arc<AgentServiceInner>,
+    key: &str,
+    fingerprint: &str,
+    agent_id: &str,
+    message_id: &str,
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+) -> Result<AcceptQueuedMessageStep, String> {
+    let claim_wait = {
+        let state = inner.state.lock().await;
+        if let Some(claim) = state.direct_message_claims.get(key) {
+            if claim.agent_id != agent_id || claim.fingerprint != fingerprint {
+                return Err("agent_request_key_conflict".to_owned());
+            }
+            Some(claim.completion.subscribe())
+        } else {
+            None
+        }
+    };
+    if let Some(completion) = claim_wait {
+        return Ok(AcceptQueuedMessageStep::Wait(completion));
+    }
+
+    if let Some(existing) = read_direct_message_receipt(inner.paseo_home.clone(), key).await? {
+        if existing.agent_id != agent_id || existing.fingerprint != fingerprint {
+            return Err("agent_request_key_conflict".to_owned());
+        }
+        return match existing.state {
+            DirectMessageReceiptState::Completed => Ok(AcceptQueuedMessageStep::Done(
+                QueuedMessageAdmission::AlreadyDelivered,
+            )),
+            DirectMessageReceiptState::Pending => Err("agent_request_outcome_unknown".to_owned()),
+        };
+    }
+
+    // The receipt lock keeps admissions of this message apart, and a hand-off publishes its
+    // outcome before it retires: a send that finds one in flight shares its outcome, and one
+    // that finds none sees the row it left behind (accepted) or no row (withdrawn).
+    let outcome = {
+        let mut state = inner.state.lock().await;
+        if let Some(handoff) = state.queued_handoffs.get(key)
+            && let Some(outcome) = handoff.outcome.upgrade()
+        {
+            if handoff.fingerprint != fingerprint {
+                return Err("agent_request_key_conflict".to_owned());
+            }
+            return Ok(AcceptQueuedMessageStep::Done(
+                QueuedMessageAdmission::HandingOff(outcome.subscribe()),
+            ));
+        }
+        // Registered before the row exists, so a session actor that delivers the row right
+        // after it is written still records the delivery for this hand-off.
+        let outcome = Arc::new(watch::channel(None).0);
+        state.queued_handoffs.insert(
+            key.to_owned(),
+            QueuedHandoff {
+                fingerprint: fingerprint.to_owned(),
+                outcome: Arc::downgrade(&outcome),
+                delivered: false,
+            },
+        );
+        outcome
+    };
+    let enqueued =
+        enqueue_agent_message(inner.clone(), agent_id, request, message_id, behavior).await;
+    let admission = match enqueued {
+        Ok(EnqueueStoreResult::Inserted { .. }) => {
+            return Ok(AcceptQueuedMessageStep::Done(
+                QueuedMessageAdmission::Inserted(outcome),
+            ));
+        }
+        Ok(EnqueueStoreResult::Duplicate { record }) => {
+            Ok(QueuedMessageAdmission::AlreadyQueued { held: record.held })
+        }
+        Ok(EnqueueStoreResult::Conflict) => Ok(QueuedMessageAdmission::Conflict),
+        Ok(EnqueueStoreResult::Full { limit }) => Ok(QueuedMessageAdmission::Full { limit }),
+        Err(error) => Err(error),
+    };
+    // This send wrote no row, so it has no hand-off to run.
+    let mut state = inner.state.lock().await;
+    if state
+        .queued_handoffs
+        .get(key)
+        .is_some_and(|handoff| Weak::ptr_eq(&handoff.outcome, &Arc::downgrade(&outcome)))
+    {
+        state.queued_handoffs.remove(key);
+    }
+    admission.map(AcceptQueuedMessageStep::Done)
+}
+
+async fn snapshot_from_record_live(
+    inner: Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+) -> AgentSnapshot {
+    let live = inner.state.lock().await.live.get(&record.id).cloned();
+    let mut snapshot = if live.is_some() {
+        snapshot_from_record_with_live(record, Some(claude_live_capabilities()), None)
+    } else {
+        snapshot_from_record(record)
+    };
+    if let Some(live) = live {
+        snapshot.active_turn = match live.active_turn {
+            Some(active_turn) => OptionalNullable::Value(active_turn),
+            None => OptionalNullable::Null,
+        };
+        snapshot.pending_permissions = live.pending_permissions.into_values().collect();
+    }
+    snapshot
+}
+
+struct CreateResolution {
+    workspace_id: String,
+    cwd: String,
+    /// The create registered this workspace, so its upsert is published with the agent's.
+    created_workspace: bool,
+}
+
+struct ClaudeLaunch {
+    executable: PathBuf,
+    env: BTreeMap<String, String>,
+}
+
+struct DirectoryData {
+    records: Vec<StoredAgentRecord>,
+    workspaces: HashMap<String, WorkspaceRecord>,
+    projects: HashMap<String, ProjectRecord>,
+}
+
+struct DirectoryRow {
+    record: StoredAgentRecord,
+    project: paseo_protocol::ProjectPlacement,
+}
+
+fn parse_claude_permission_mode(mode: &str) -> Result<ClaudePermissionMode, String> {
+    match mode {
+        "default" => Ok(ClaudePermissionMode::Default),
+        "acceptEdits" => Ok(ClaudePermissionMode::AcceptEdits),
+        "plan" => Ok(ClaudePermissionMode::Plan),
+        "dontAsk" => Ok(ClaudePermissionMode::DontAsk),
+        "auto" => Ok(ClaudePermissionMode::Auto),
+        "bypassPermissions" => {
+            Err("Claude permission mode bypassPermissions is not supported by paseo-rs MVP".into())
+        }
+        other => Err(format!("Unsupported Claude permission mode: {other}")),
+    }
+}
+
+fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(), String> {
+    if request.idempotency_key.is_some() {
+        return Err("create agent idempotency keys are not supported by paseo-rs MVP".into());
+    }
+    // Upstream `validatePublicAgentWorkspaceIntent` (session.ts:5233).
+    if request.worktree_name.is_some() || request.git.is_some() {
+        return Err("Legacy git/worktreeName agent placement was removed. Use createWorkspace({ source, agent, idempotencyKey }) to create a workspace with an agent, or create the workspace first and pass workspaceId.".into());
+    }
+    if matches!(
+        request.worktree,
+        Some(CreateAgentWorktreeTarget::CheckoutPr { .. })
+    ) {
+        return Err(workspace_worktree::change_request_unsupported().message);
+    }
+    if request.fields.output_schema.is_some() {
+        return Err("create agent output schemas are not supported by paseo-rs MVP".into());
+    }
+    if request.fields.config.thinking_option_id.is_some() {
+        return Err("Claude thinking options are not supported by paseo-rs MVP".into());
+    }
+    if request
+        .fields
+        .config
+        .feature_values
+        .as_ref()
+        .is_some_and(|values| !values.is_empty())
+        || request
+            .fields
+            .config
+            .provider_options
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+    {
+        return Err("Claude provider/feature options are not supported by paseo-rs MVP".into());
+    }
+    if request.fields.config.tool_policy.is_some() {
+        return Err("Claude tool policies are not supported by paseo-rs MVP".into());
+    }
+    if request.fields.config.system_prompt.is_some() {
+        return Err("Claude system prompt overrides are not supported by paseo-rs MVP".into());
+    }
+    if request
+        .fields
+        .config
+        .mcp_servers
+        .as_ref()
+        .is_some_and(|servers| !servers.is_empty())
+    {
+        return Err("Claude MCP server configuration is not supported by paseo-rs MVP".into());
+    }
+    if request
+        .fields
+        .images
+        .as_ref()
+        .is_some_and(|images| !images.is_empty())
+        || request
+            .attachments
+            .as_ref()
+            .is_some_and(|items| !items.is_empty())
+    {
+        return Err("create agent image/file attachments are not supported by paseo-rs MVP".into());
+    }
+    if request.fields.caller_agent_id.is_some() {
+        return Err(
+            "create agent caller-agent workspace inheritance is not supported by paseo-rs MVP"
+                .into(),
+        );
+    }
+    if request.fields.auto_archive == Some(true) {
+        return Err("create agent auto-archive is not supported by paseo-rs MVP".into());
+    }
+    if request.fields.internal == Some(true) {
+        return Err(
+            "Public internal agents were removed; create a background workspace instead.".into(),
+        );
+    }
+    if request.subscribe == Some(true) {
+        return Err("create agent stream subscriptions are not supported by paseo-rs MVP".into());
+    }
+    Ok(())
+}
+
+fn derive_initial_agent_title(prompt: &str) -> Option<String> {
+    let first = prompt
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let normalized = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clamped: String = normalized.chars().take(60).collect();
+    let trimmed = clamped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn sanitize_agent_metadata(metadata: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    metadata
+        .into_iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "mcpServers"
+                    | "pluginAppendSystemPrompt"
+                    | "daemonAppendSystemPrompt"
+                    | "paseoInstructionReceipt"
+            )
+        })
+        .collect()
+}
+
+fn optional_string_to_stored(value: Option<String>) -> StoredOptionalNullable<String> {
+    match value {
+        Some(value) => StoredOptionalNullable::Value(value),
+        None => StoredOptionalNullable::Null,
+    }
+}
+
+fn serializable_config(config: &paseo_protocol::AgentSessionConfig) -> SerializableAgentConfig {
+    SerializableAgentConfig {
+        mode_id: match &config.mode_id {
+            Some(value) => StoredOptionalNullable::Value(value.clone()),
+            None => StoredOptionalNullable::Missing,
+        },
+        model: match &config.model {
+            Some(value) => StoredOptionalNullable::Value(value.clone()),
+            None => StoredOptionalNullable::Missing,
+        },
+        thinking_option_id: match &config.thinking_option_id {
+            Some(value) => StoredOptionalNullable::Value(value.clone()),
+            None => StoredOptionalNullable::Missing,
+        },
+        provider_options: match &config.provider_options {
+            Some(values) => StoredOptionalNullable::Value(values.clone().into_iter().collect()),
+            None => StoredOptionalNullable::Missing,
+        },
+        tool_policy: match &config.tool_policy {
+            Some(policy) => serde_json::to_value(policy)
+                .ok()
+                .and_then(|value| {
+                    serde_json::from_value::<paseo_core::agent_storage::SerializableToolPolicy>(
+                        value,
+                    )
+                    .ok()
+                })
+                .map(StoredOptionalNullable::Value)
+                .unwrap_or(StoredOptionalNullable::Missing),
+            None => StoredOptionalNullable::Missing,
+        },
+        system_prompt: match &config.system_prompt {
+            Some(value) => StoredOptionalNullable::Value(value.clone()),
+            None => StoredOptionalNullable::Missing,
+        },
+        mcp_servers: match &config.mcp_servers {
+            Some(servers) => serde_json::to_value(servers)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .map(StoredOptionalNullable::Value)
+                .unwrap_or(StoredOptionalNullable::Missing),
+            None => StoredOptionalNullable::Missing,
+        },
+    }
+}
+
+/// Upstream `createWorktreeForRequest` (agent/create-agent-lifecycle-dispatch.ts:73): map the
+/// agent's worktree target onto a worktree source rooted at the requested cwd.
+async fn provision_agent_worktree(
+    inner: Arc<AgentServiceInner>,
+    request: &AgentCreateRequest,
+    target: CreateAgentWorktreeTarget,
+) -> Result<workspace_worktree::ProvisionedWorktree, String> {
+    let cwd = normalize_path(&expand_tilde(&request.fields.config.cwd));
+    if !Path::new(&cwd).is_dir() {
+        return Err(format!(
+            "Working directory does not exist or is not a directory: {cwd}"
+        ));
+    }
+    let (action, worktree_slug, ref_name, change_request) = match target {
+        CreateAgentWorktreeTarget::BranchOff { new_branch, base } => (
+            WorktreeAction::BranchOff,
+            Some(new_branch.into_string()),
+            base.map(NonEmptyString::into_string),
+            false,
+        ),
+        CreateAgentWorktreeTarget::CheckoutBranch { branch } => (
+            WorktreeAction::Checkout,
+            None,
+            Some(branch.into_string()),
+            false,
+        ),
+        CreateAgentWorktreeTarget::CheckoutPr { .. } => {
+            (WorktreeAction::Checkout, None, None, true)
+        }
+    };
+    let worktree_request = workspace_worktree::WorktreeRequest {
+        cwd: Some(cwd),
+        project_id: None,
+        worktree_slug,
+        action: Some(action),
+        ref_name,
+        base_branch: None,
+        branch_name: None,
+        change_request,
+        workspace_id: paseo_core::registry::generate_workspace_id(),
+        title: request
+            .fields
+            .initial_prompt
+            .as_deref()
+            .and_then(derive_initial_agent_title),
+        metadata: None,
+        background: request.fields.background.unwrap_or_default(),
+    };
+    tokio::task::spawn_blocking(move || {
+        workspace_worktree::provision_worktree_workspace(
+            &inner.paseo_home,
+            &inner.projects,
+            &inner.workspaces,
+            &worktree_request,
+        )
+        .map_err(|error| error.message)
+    })
+    .await
+    .map_err(|error| format!("worktree creation task failed: {error}"))?
+}
+
+async fn rollback_agent_worktree(
+    inner: Arc<AgentServiceInner>,
+    provisioned: workspace_worktree::ProvisionedWorktree,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        workspace_worktree::rollback_provisioned_worktree(&inner.workspaces, &provisioned)
+    })
+    .await;
+}
+
+async fn resolve_workspace_for_create(
+    inner: Arc<AgentServiceInner>,
+    request: &AgentCreateRequest,
+) -> Result<CreateResolution, String> {
+    let requested_workspace_id = request.workspace_id.clone();
+    let cwd = normalize_path(&expand_tilde(&request.fields.config.cwd));
+    let title = request
+        .fields
+        .initial_prompt
+        .as_deref()
+        .and_then(derive_initial_agent_title);
+    let background = request.fields.background.unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        if let Some(workspace_id) = requested_workspace_id {
+            let workspace = inner
+                .workspaces
+                .get(&workspace_id)
+                .map_err(io_error_message)?;
+            let Some(workspace) = workspace else {
+                return Err(format!("Workspace {workspace_id} not found"));
+            };
+            if workspace.archived_at.as_option().is_some() {
+                return Err(format!("Workspace {workspace_id} not found"));
+            }
+            return Ok(CreateResolution {
+                workspace_id,
+                cwd: workspace.cwd,
+                created_workspace: false,
+            });
+        }
+
+        if !Path::new(&cwd).is_dir() {
+            return Err(format!(
+                "Working directory does not exist or is not a directory: {cwd}"
+            ));
+        }
+        let checkout = observe_checkout(Path::new(&cwd));
+        let now = iso8601_utc_now();
+        let project = get_or_create_active_project(
+            &inner.projects,
+            paseo_core::registry::ProjectAllocationInput {
+                root_path: cwd.clone(),
+                kind: if checkout.is_git {
+                    paseo_core::registry::ProjectKind::Git
+                } else {
+                    paseo_core::registry::ProjectKind::NonGit
+                },
+                display_name: paseo_core::paths::last_path_segment(&cwd),
+                project_key: None,
+                timestamp: now.clone(),
+            },
+        )
+        .map_err(io_error_message)?;
+        let placement = initial_checkout_workspace_placement(&cwd, &checkout);
+        let mut workspace = create_workspace_record(
+            project.project_id,
+            cwd.clone(),
+            placement.kind,
+            placement.display_name,
+            now,
+        );
+        workspace.branch = placement.branch;
+        workspace.worktree_root = placement.worktree_root;
+        workspace.base_branch = placement.base_branch;
+        workspace.is_paseo_owned_worktree = placement.is_paseo_owned_worktree;
+        workspace.main_repo_root = placement.main_repo_root;
+        workspace.title = title.and_then(|title| {
+            let title = title.trim().to_owned();
+            (!title.is_empty()).then_some(title)
+        });
+        workspace.background = background;
+        inner
+            .workspaces
+            .upsert(workspace.clone())
+            .map_err(io_error_message)?;
+        Ok(CreateResolution {
+            workspace_id: workspace.workspace_id,
+            cwd,
+            created_workspace: true,
+        })
+    })
+    .await
+    .map_err(|error| format!("workspace creation task failed: {error}"))?
+}
+
+fn observe_checkout(cwd: &Path) -> CheckoutPlacementInput {
+    let client = GitClient {
+        runner: SystemProcessRunner,
+    };
+    match client.checkout(cwd) {
+        Ok(checkout) => CheckoutPlacementInput {
+            is_git: true,
+            current_branch: checkout.branch,
+            worktree_root: Some(checkout.root_path.clone()),
+            is_paseo_owned_worktree: false,
+            main_repo_root: checkout.main_repo_root,
+        },
+        Err(_) => CheckoutPlacementInput {
+            is_git: false,
+            current_branch: None,
+            worktree_root: None,
+            is_paseo_owned_worktree: false,
+            main_repo_root: None,
+        },
+    }
+}
+
+fn normalize_path(input: &str) -> String {
+    let path = PathBuf::from(input);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut output = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                output.pop();
+            }
+            other => output.push(other.as_os_str()),
+        }
+    }
+    output.to_string_lossy().into_owned()
+}
+
+fn io_error_message(error: io::Error) -> String {
+    error.to_string()
+}
+
+async fn agent_exists(inner: Arc<AgentServiceInner>, agent_id: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        inner
+            .storage
+            .get(&agent_id)
+            .map(|record| record.is_some())
+            .map_err(io_error_message)
+    })
+    .await
+    .map_err(|error| format!("agent storage task failed: {error}"))?
+}
+
+async fn resolve_claude_launch(
+    inner: Arc<AgentServiceInner>,
+    launch_env: Option<&BTreeMap<String, String>>,
+) -> Result<ClaudeLaunch, String> {
+    let inner_clone = inner.clone();
+    let persisted = tokio::task::spawn_blocking(move || {
+        read_persisted_config(&inner_clone.paseo_home, true).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("config read task failed: {error}"))??;
+
+    let provider_override = persisted
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.providers.as_ref())
+        .and_then(|providers| providers.get("claude"));
+    let mut executable = inner
+        .claude_executable
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("claude"));
+    if let Some(command) = provider_override.and_then(|provider| provider.command.as_ref()) {
+        if command.len() > 1 {
+            return Err(
+                "custom Claude command argv beyond the executable is not supported by paseo-rs MVP"
+                    .into(),
+            );
+        }
+        if let Some(custom) = command.first().filter(|value| !value.trim().is_empty()) {
+            executable = PathBuf::from(expand_tilde(custom));
+        }
+    }
+    let mut env = provider_override
+        .and_then(|provider| provider.env.clone())
+        .unwrap_or_default();
+    // Upstream `createProviderEnv` (providers/claude/agent.ts:1976) applies the provider's
+    // configured env first and the agent's launch env as an overlay.
+    if let Some(launch_env) = launch_env {
+        for (key, value) in launch_env {
+            env.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(ClaudeLaunch { executable, env })
+}
+
+async fn persist_agent_record(
+    inner: Arc<AgentServiceInner>,
+    record: StoredAgentRecord,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || inner.storage.upsert(record).map_err(io_error_message))
+        .await
+        .map_err(|error| format!("agent storage task failed: {error}"))?
+}
+
+async fn load_agent_records(
+    inner: Arc<AgentServiceInner>,
+) -> Result<Vec<StoredAgentRecord>, String> {
+    tokio::task::spawn_blocking(move || inner.storage.list_all().map_err(io_error_message))
+        .await
+        .map_err(|error| format!("agent storage task failed: {error}"))?
+}
+
+async fn load_directory(inner: Arc<AgentServiceInner>) -> Result<DirectoryData, String> {
+    tokio::task::spawn_blocking(move || {
+        let records = inner.storage.list_all().map_err(io_error_message)?;
+        let workspaces = inner
+            .workspaces
+            .list_all()
+            .map_err(io_error_message)?
+            .into_iter()
+            .map(|workspace| (workspace.workspace_id.clone(), workspace))
+            .collect();
+        let projects = inner
+            .projects
+            .list_all()
+            .map_err(io_error_message)?
+            .into_iter()
+            .map(|project| (project.project_id.clone(), project))
+            .collect();
+        Ok(DirectoryData {
+            records,
+            workspaces,
+            projects,
+        })
+    })
+    .await
+    .map_err(|error| format!("agent directory task failed: {error}"))?
+}
+
+async fn placement_for_record(
+    inner: Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+) -> Result<Option<paseo_protocol::ProjectPlacement>, String> {
+    let Some(workspace_id) = record.workspace_id.clone() else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let Some(workspace) = inner
+            .workspaces
+            .get(&workspace_id)
+            .map_err(io_error_message)?
+        else {
+            return Ok(None);
+        };
+        let Some(project) = inner
+            .projects
+            .get(&workspace.project_id)
+            .map_err(io_error_message)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(project_placement(&workspace, &project)))
+    })
+    .await
+    .map_err(|error| format!("workspace registry task failed: {error}"))?
+}
+
+fn project_placement(
+    workspace: &WorkspaceRecord,
+    project: &ProjectRecord,
+) -> paseo_protocol::ProjectPlacement {
+    let is_git = !matches!(
+        workspace.kind,
+        paseo_core::registry::WorkspaceKind::Directory
+    );
+    let checkout = if is_git {
+        paseo_protocol::ProjectCheckoutLite {
+            cwd: workspace.cwd.clone(),
+            is_git: true,
+            current_branch: RequiredNullable::from(workspace.branch.clone()),
+            remote_url: RequiredNullable::null(),
+            worktree_root: RequiredNullable::value(
+                workspace
+                    .worktree_root
+                    .clone()
+                    .unwrap_or_else(|| workspace.cwd.clone()),
+            ),
+            is_paseo_owned_worktree: workspace.is_paseo_owned_worktree
+                && workspace.main_repo_root.is_some(),
+            main_repo_root: RequiredNullable::from(workspace.main_repo_root.clone()),
+        }
+    } else {
+        paseo_protocol::ProjectCheckoutLite {
+            cwd: workspace.cwd.clone(),
+            is_git: false,
+            current_branch: RequiredNullable::null(),
+            remote_url: RequiredNullable::null(),
+            worktree_root: RequiredNullable::null(),
+            is_paseo_owned_worktree: false,
+            main_repo_root: RequiredNullable::null(),
+        }
+    };
+    paseo_protocol::ProjectPlacement {
+        project_key: project.project_id.clone(),
+        project_name: project
+            .custom_name
+            .clone()
+            .unwrap_or_else(|| project.display_name.clone()),
+        workspace_name: OptionalNullable::Value(
+            workspace
+                .title
+                .clone()
+                .unwrap_or_else(|| workspace.display_name.clone()),
+        ),
+        checkout,
+    }
+}
+
+struct IdentifierResolution {
+    resolved: Option<String>,
+    not_found: bool,
+    error: String,
+}
+
+fn is_full_agent_id_shape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
+            }
+        })
+}
+
+fn resolve_agent_identifier(
+    records: &[StoredAgentRecord],
+    identifier: &str,
+) -> IdentifierResolution {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return IdentifierResolution {
+            resolved: None,
+            not_found: false,
+            error: "Agent identifier cannot be empty".into(),
+        };
+    }
+    let non_internal: Vec<&StoredAgentRecord> = records
+        .iter()
+        .filter(|record| record.internal != Some(true))
+        .collect();
+    if records.iter().any(|record| record.id == trimmed) {
+        return IdentifierResolution {
+            resolved: Some(trimmed.to_owned()),
+            not_found: false,
+            error: String::new(),
+        };
+    }
+    if is_full_agent_id_shape(trimmed) {
+        return IdentifierResolution {
+            resolved: None,
+            not_found: true,
+            error: format!("Agent not found: {trimmed}"),
+        };
+    }
+    let prefix_matches: Vec<&str> = non_internal
+        .iter()
+        .map(|record| record.id.as_str())
+        .filter(|id| id.starts_with(trimmed))
+        .collect();
+    if prefix_matches.len() == 1 {
+        return IdentifierResolution {
+            resolved: Some(prefix_matches[0].to_owned()),
+            not_found: false,
+            error: String::new(),
+        };
+    }
+    if prefix_matches.len() > 1 {
+        let listed = prefix_matches
+            .iter()
+            .take(5)
+            .map(|id| &id[..8.min(id.len())])
+            .collect::<Vec<_>>()
+            .join(", ");
+        return IdentifierResolution {
+            resolved: None,
+            not_found: false,
+            error: format!(
+                "Agent identifier \"{trimmed}\" is ambiguous ({listed}{})",
+                if prefix_matches.len() > 5 {
+                    ", …"
+                } else {
+                    ""
+                }
+            ),
+        };
+    }
+    let title_matches: Vec<&StoredAgentRecord> = non_internal
+        .iter()
+        .copied()
+        .filter(|record| {
+            record
+                .title
+                .as_option()
+                .is_some_and(|title| title.as_str() == trimmed)
+        })
+        .collect();
+    if title_matches.len() == 1 {
+        return IdentifierResolution {
+            resolved: Some(title_matches[0].id.clone()),
+            not_found: false,
+            error: String::new(),
+        };
+    }
+    if title_matches.len() > 1 {
+        let listed = title_matches
+            .iter()
+            .take(5)
+            .map(|record| &record.id[..8.min(record.id.len())])
+            .collect::<Vec<_>>()
+            .join(", ");
+        return IdentifierResolution {
+            resolved: None,
+            not_found: false,
+            error: format!(
+                "Agent title \"{trimmed}\" is ambiguous ({listed}{})",
+                if title_matches.len() > 5 { ", …" } else { "" }
+            ),
+        };
+    }
+    IdentifierResolution {
+        resolved: None,
+        not_found: true,
+        error: format!("Agent not found: {trimmed}"),
+    }
+}
+
+async fn send_fetch_agent_response(
+    ctx: &SessionContext,
+    request_id: String,
+    agent: Option<AgentSnapshot>,
+    project: Option<paseo_protocol::ProjectPlacement>,
+    error: Option<String>,
+) {
+    ctx.send_session(SessionOutboundMessage::FetchAgentResponse {
+        payload: Box::new(FetchAgentResponsePayload {
+            request_id,
+            agent: match agent {
+                Some(agent) => RequiredNullable::value(Box::new(agent)),
+                None => RequiredNullable::null(),
+            },
+            project: match project {
+                Some(project) => OptionalNullable::Value(project),
+                None => OptionalNullable::Null,
+            },
+            error: RequiredNullable::from(error),
+        }),
+    })
+    .await;
+}
+
+fn effective_include_background(request: &FetchAgentsRequestPayload) -> bool {
+    request
+        .include_background
+        .or(request
+            .filter
+            .as_ref()
+            .and_then(|filter| filter.include_background))
+        .unwrap_or_default()
+}
+
+fn directory_rows(
+    directory: &DirectoryData,
+    filter: Option<&AgentDirectoryFilter>,
+    include_background: bool,
+) -> Vec<DirectoryRow> {
+    let include_archived = filter
+        .and_then(|filter| filter.include_archived)
+        .unwrap_or_default();
+    let include_internal = filter
+        .and_then(|filter| filter.include_internal)
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for record in &directory.records {
+        if record.internal == Some(true) && !include_internal {
+            continue;
+        }
+        if record.background == Some(true) && !include_background {
+            continue;
+        }
+        if record.archived_at.as_option().is_some() && !include_archived {
+            continue;
+        }
+        if let Some(statuses) = filter.and_then(|filter| filter.statuses.as_ref())
+            && !statuses.contains(&wire_status(record.last_status))
+        {
+            continue;
+        }
+        if let Some(required) = filter.and_then(|filter| filter.requires_attention)
+            && record.requires_attention.unwrap_or_default() != required
+        {
+            continue;
+        }
+        if let Some(labels) = filter.and_then(|filter| filter.labels.as_ref())
+            && !labels.iter().all(|(key, value)| {
+                record
+                    .labels
+                    .get(key)
+                    .is_some_and(|existing| existing == value)
+            })
+        {
+            continue;
+        }
+        if let Some(thinking) = filter.and_then(|filter| filter.thinking_option_id.as_value()) {
+            let configured = record
+                .config
+                .as_option()
+                .and_then(|config| config.thinking_option_id.as_option());
+            if configured != Some(thinking) {
+                continue;
+            }
+        }
+        let Some(workspace_id) = record.workspace_id.as_ref() else {
+            continue;
+        };
+        let Some(workspace) = directory.workspaces.get(workspace_id) else {
+            continue;
+        };
+        let Some(project) = directory.projects.get(&workspace.project_id) else {
+            continue;
+        };
+        let placement = project_placement(workspace, project);
+        if let Some(project_keys) = filter.and_then(|filter| filter.project_keys.as_ref())
+            && !project_keys.contains(&placement.project_key)
+        {
+            continue;
+        }
+        rows.push(DirectoryRow {
+            record: record.clone(),
+            project: placement,
+        });
+    }
+    rows
+}
+
+fn status_priority(status: AgentStatus) -> u8 {
+    match status {
+        AgentStatus::Running => 0,
+        AgentStatus::Initializing => 1,
+        AgentStatus::Idle => 2,
+        AgentStatus::Error => 3,
+        AgentStatus::Closed => 4,
+    }
+}
+
+fn compare_directory_rows(
+    left: &DirectoryRow,
+    right: &DirectoryRow,
+    sort: &[(paseo_protocol::AgentSortKey, SortDirection)],
+) -> std::cmp::Ordering {
+    for (key, direction) in sort {
+        let ordering = match key {
+            paseo_protocol::AgentSortKey::StatusPriority => {
+                status_priority(wire_status(left.record.last_status))
+                    .cmp(&status_priority(wire_status(right.record.last_status)))
+            }
+            paseo_protocol::AgentSortKey::CreatedAt => {
+                left.record.created_at.cmp(&right.record.created_at)
+            }
+            paseo_protocol::AgentSortKey::UpdatedAt => {
+                left.record.updated_at.cmp(&right.record.updated_at)
+            }
+            paseo_protocol::AgentSortKey::Title => left
+                .record
+                .title
+                .as_option()
+                .map(|title| title.to_lowercase())
+                .cmp(
+                    &right
+                        .record
+                        .title
+                        .as_option()
+                        .map(|title| title.to_lowercase()),
+                ),
+        };
+        let ordering = match direction {
+            SortDirection::Asc => ordering,
+            SortDirection::Desc => ordering.reverse(),
+        };
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.record.id.cmp(&right.record.id)
+}
+
+fn wire_status(status: paseo_core::agent_storage::AgentStatus) -> AgentStatus {
+    match status {
+        paseo_core::agent_storage::AgentStatus::Initializing => AgentStatus::Initializing,
+        paseo_core::agent_storage::AgentStatus::Idle => AgentStatus::Idle,
+        paseo_core::agent_storage::AgentStatus::Running => AgentStatus::Running,
+        paseo_core::agent_storage::AgentStatus::Error => AgentStatus::Error,
+        paseo_core::agent_storage::AgentStatus::Closed => AgentStatus::Closed,
+    }
+}
+
+fn wire_attention_reason(
+    reason: paseo_core::agent_storage::AttentionReason,
+) -> paseo_protocol::AttentionReason {
+    match reason {
+        paseo_core::agent_storage::AttentionReason::Finished => {
+            paseo_protocol::AttentionReason::Finished
+        }
+        paseo_core::agent_storage::AttentionReason::Error => paseo_protocol::AttentionReason::Error,
+        paseo_core::agent_storage::AttentionReason::Permission => {
+            paseo_protocol::AttentionReason::Permission
+        }
+    }
+}
+
+fn claude_live_capabilities() -> AgentCapabilityFlags {
+    AgentCapabilityFlags {
+        supports_streaming: true,
+        supports_session_persistence: true,
+        supports_session_listing: Some(true),
+        supports_dynamic_modes: true,
+        supports_mcp_servers: true,
+        supports_reasoning_stream: true,
+        supports_tool_invocations: true,
+        supports_rewind_conversation: true,
+        supports_rewind_files: true,
+        supports_rewind_both: true,
+        extra: BTreeMap::new(),
+    }
+}
+
+fn default_stored_capabilities() -> AgentCapabilityFlags {
+    AgentCapabilityFlags {
+        supports_streaming: false,
+        supports_session_persistence: true,
+        supports_session_listing: None,
+        supports_dynamic_modes: false,
+        supports_mcp_servers: false,
+        supports_reasoning_stream: false,
+        supports_tool_invocations: true,
+        supports_rewind_conversation: false,
+        supports_rewind_files: false,
+        supports_rewind_both: false,
+        extra: BTreeMap::new(),
+    }
+}
+
+fn stored_optional_string(value: &StoredOptionalNullable<String>) -> OptionalNullable<String> {
+    match value {
+        StoredOptionalNullable::Missing => OptionalNullable::Missing,
+        StoredOptionalNullable::Null => OptionalNullable::Null,
+        StoredOptionalNullable::Value(value) => OptionalNullable::Value(value.clone()),
+    }
+}
+
+fn stored_required_string(value: &StoredOptionalNullable<String>) -> RequiredNullable<String> {
+    RequiredNullable::from(value.as_option().cloned())
+}
+
+fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
+    snapshot_from_record_with_live(record, None, None)
+}
+
+fn snapshot_from_record_with_live(
+    record: &StoredAgentRecord,
+    capabilities: Option<AgentCapabilityFlags>,
+    live_mode_id: Option<String>,
+) -> AgentSnapshot {
+    let config = record.config.as_option();
+    let model = config.and_then(|config| config.model.as_option()).cloned();
+    let thinking = config
+        .and_then(|config| config.thinking_option_id.as_option())
+        .cloned();
+    let persistence = match &record.persistence {
+        StoredOptionalNullable::Value(handle) => {
+            RequiredNullable::value(paseo_protocol::AgentPersistenceHandle {
+                provider: handle.provider.clone(),
+                session_id: handle.session_id.clone(),
+                native_handle: match &handle.native_handle {
+                    StoredOptionalNullable::Value(Value::String(value)) => Some(value.clone()),
+                    _ => None,
+                },
+                metadata: handle
+                    .metadata
+                    .clone()
+                    .map(|metadata| metadata.into_iter().collect()),
+            })
+        }
+        StoredOptionalNullable::Missing | StoredOptionalNullable::Null => RequiredNullable::null(),
+    };
+    let runtime_info =
+        record
+            .runtime_info
+            .as_ref()
+            .map(|runtime| paseo_protocol::AgentRuntimeInfo {
+                provider: runtime.provider.clone(),
+                session_id: RequiredNullable::from(runtime.session_id.clone().into_option()),
+                model: stored_optional_string(&runtime.model),
+                thinking_option_id: stored_optional_string(&runtime.thinking_option_id),
+                mode_id: stored_optional_string(&runtime.mode_id),
+                extra: runtime
+                    .extra
+                    .clone()
+                    .map(|extra| extra.into_iter().collect()),
+            });
+    let effective_thinking = runtime_info
+        .as_ref()
+        .and_then(|runtime| runtime.thinking_option_id.as_value().cloned())
+        .or_else(|| thinking.clone());
+    AgentSnapshot {
+        id: record.id.clone(),
+        provider: record.provider.clone(),
+        cwd: record.cwd.clone(),
+        workspace_id: record.workspace_id.clone(),
+        model: RequiredNullable::from(model),
+        features: None,
+        options: config
+            .and_then(|config| config.provider_options.as_option())
+            .map(|options| options.clone().into_iter().collect()),
+        controls: None,
+        thinking_option_id: match thinking {
+            Some(value) => OptionalNullable::Value(value),
+            None => OptionalNullable::Null,
+        },
+        effective_thinking_option_id: match effective_thinking {
+            Some(value) => OptionalNullable::Value(value),
+            None => OptionalNullable::Null,
+        },
+        created_at: record.created_at.clone(),
+        updated_at: record.updated_at.clone(),
+        last_user_message_at: stored_required_string(&record.last_user_message_at),
+        status: wire_status(record.last_status),
+        background_work: None,
+        active_turn: OptionalNullable::Missing,
+        capabilities: capabilities.unwrap_or_else(default_stored_capabilities),
+        current_mode_id: RequiredNullable::from(
+            live_mode_id.or_else(|| record.last_mode_id.as_option().cloned()),
+        ),
+        available_modes: Vec::new(),
+        pending_permissions: Vec::new(),
+        persistence,
+        runtime_info,
+        usage_scope_key: None,
+        last_usage: None,
+        session_metrics: record.session_metrics.as_ref().map(|metrics| {
+            metrics
+                .iter()
+                .map(|metric| paseo_protocol::AgentMetric {
+                    label: metric.label.clone(),
+                    value: metric.value.clone(),
+                    tone: metric.tone.map(|tone| match tone {
+                        paseo_core::agent_storage::AgentMetricTone::Default => {
+                            WireMetricTone::Default
+                        }
+                        paseo_core::agent_storage::AgentMetricTone::Ok => WireMetricTone::Ok,
+                        paseo_core::agent_storage::AgentMetricTone::Warning => {
+                            WireMetricTone::Warning
+                        }
+                        paseo_core::agent_storage::AgentMetricTone::Danger => {
+                            WireMetricTone::Danger
+                        }
+                    }),
+                })
+                .collect()
+        }),
+        last_error: record.last_error.as_option().cloned(),
+        title: stored_required_string(&record.title),
+        labels: record.labels.clone(),
+        metadata: Some(record.metadata.clone().into_iter().collect()),
+        requires_attention: record.requires_attention,
+        attention_reason: match &record.attention_reason {
+            StoredOptionalNullable::Missing => OptionalNullable::Missing,
+            StoredOptionalNullable::Null => OptionalNullable::Null,
+            StoredOptionalNullable::Value(value) => {
+                OptionalNullable::Value(wire_attention_reason(*value))
+            }
+        },
+        attention_timestamp: stored_optional_string(&record.attention_timestamp),
+        archived_at: stored_optional_string(&record.archived_at),
+        provider_unavailable: None,
+        internal: record.internal.filter(|value| *value),
+        background: record.background.filter(|value| *value),
+    }
+}
+
+/// Lets a session monitor spawned by [`spawn_held_session_monitor`] start processing its
+/// session. Dropping it releases the monitor too, so a cancelled creation never strands the
+/// live session.
+struct SessionMonitorRelease(oneshot::Sender<()>);
+
+impl SessionMonitorRelease {
+    fn release(self) {
+        let _ = self.0.send(());
+    }
+}
+
+async fn spawn_session_monitor(
+    inner: Arc<AgentServiceInner>,
+    agent_id: String,
+    session: ClaudeAgentSession,
+    internal: bool,
+) -> mpsc::Sender<SessionCommand> {
+    let (commands, monitor) = spawn_held_session_monitor(inner, agent_id, session, internal).await;
+    monitor.release();
+    commands
+}
+
+/// Registers the live session and its monitor, which publishes nothing for the session until
+/// it is released: a creation publishes the agent's workspace and the created agent first.
+async fn spawn_held_session_monitor(
+    inner: Arc<AgentServiceInner>,
+    agent_id: String,
+    session: ClaudeAgentSession,
+    internal: bool,
+) -> (mpsc::Sender<SessionCommand>, SessionMonitorRelease) {
+    // The actor owns the live child session, but only weakly references the
+    // service. Client disconnects never own agent processes; when the daemon
+    // drops the service, `AgentServiceInner::drop` aborts these actors and
+    // the owned children are killed rather than being inherited by clients.
+    let (commands, receiver) = mpsc::channel(32);
+    let generation = inner
+        .next_session_generation
+        .fetch_add(1, Ordering::Relaxed);
+    let (torn_down, torn_down_receiver) = watch::channel(false);
+    let (registered, registration) = oneshot::channel::<()>();
+    {
+        let mut state = inner.state.lock().await;
+        state.live.insert(
+            agent_id.clone(),
+            LiveAgentState {
+                internal,
+                session_generation: generation,
+                ..LiveAgentState::default()
+            },
+        );
+    }
+    let monitor_inner = Arc::downgrade(&inner);
+    let monitor_agent_id = agent_id.clone();
+    let join = tokio::spawn(async move {
+        // The handle is registered before the actor is released, so its teardown always
+        // finds it.
+        let _ = registration.await;
+        monitor_session(
+            monitor_inner.clone(),
+            monitor_agent_id.clone(),
+            session,
+            receiver,
+        )
+        .await;
+        if let Some(inner) = monitor_inner.upgrade() {
+            remove_session_handle(&inner, &monitor_agent_id, generation).await;
+        }
+        let _ = torn_down.send(true);
+    });
+    inner.sessions.lock().await.insert(
+        agent_id,
+        AgentSessionHandle {
+            commands: commands.clone(),
+            join,
+            generation,
+            torn_down: torn_down_receiver,
+        },
+    );
+    (commands, SessionMonitorRelease(registered))
+}
+
+enum SessionIo {
+    Command(Option<SessionCommand>),
+    Event(Option<AgentStreamEvent>),
+}
+
+async fn monitor_session(
+    inner: Weak<AgentServiceInner>,
+    agent_id: String,
+    mut session: ClaudeAgentSession,
+    mut commands: mpsc::Receiver<SessionCommand>,
+) {
+    let mut accepting_commands = true;
+    loop {
+        let io = {
+            let next_event = session.next_event();
+            tokio::select! {
+                command = commands.recv(), if accepting_commands => SessionIo::Command(command),
+                event = next_event => SessionIo::Event(event),
+            }
+        };
+        let flush_queue = match io {
+            SessionIo::Command(Some(command)) => {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                handle_session_command(inner, &agent_id, &mut session, command).await
+            }
+            SessionIo::Command(None) => break,
+            SessionIo::Event(Some(event)) => {
+                let terminal = matches!(
+                    event,
+                    AgentStreamEvent::TurnCompleted { .. }
+                        | AgentStreamEvent::TurnFailed { .. }
+                        | AgentStreamEvent::TurnCanceled { .. }
+                );
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                if terminal {
+                    flush_agent_queue(inner.clone(), &agent_id, &mut session, &mut None).await;
+                }
+                let terminal_provider_in_turn = terminal
+                    && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+                handle_session_event(inner, &agent_id, event, terminal_provider_in_turn).await;
+                None
+            }
+            SessionIo::Event(None) => break,
+        };
+        if let Some(done) = flush_queue {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let mut ack = Some(done);
+            let outcome = flush_agent_queue(inner, &agent_id, &mut session, &mut ack).await;
+            if let Some(done) = ack {
+                if matches!(outcome, QueueFlushOutcome::DispatchFailed(_))
+                    && !provider_session_live(&session)
+                {
+                    // The provider is gone: stop taking commands and leave this flush untaken,
+                    // so its sender loads the agent again once this session is torn down.
+                    commands.close();
+                    accepting_commands = false;
+                    drop(done);
+                } else {
+                    let _ = done.send(outcome);
+                }
+            }
+        }
+    }
+
+    // Stop taking commands before the teardown: a flush still waiting in the channel is
+    // answered as not taken, so its sender reloads the agent instead of trusting this actor.
+    drop(commands);
+    let Some(inner) = inner.upgrade() else {
+        return;
+    };
+    let final_state = session.process_state();
+    let (terminal_status, terminal_error) = match final_state {
+        ClaudeProcessState::ProtocolFailed { error } => {
+            (paseo_core::agent_storage::AgentStatus::Error, Some(error))
+        }
+        ClaudeProcessState::Exited { code, .. } if code != Some(0) => (
+            paseo_core::agent_storage::AgentStatus::Error,
+            Some(format!("Claude process exited unsuccessfully ({code:?})")),
+        ),
+        _ => (paseo_core::agent_storage::AgentStatus::Closed, None),
+    };
+    if let Some(record) = update_agent_status(
+        inner.clone(),
+        &agent_id,
+        Some(terminal_status),
+        None,
+        terminal_error,
+    )
+    .await
+    {
+        broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
+        broadcast_agent_status(inner, &agent_id, record).await;
+    }
+}
+
+fn provider_session_live(session: &ClaudeAgentSession) -> bool {
+    !matches!(
+        session.process_state(),
+        ClaudeProcessState::Closing
+            | ClaudeProcessState::Exited { .. }
+            | ClaudeProcessState::ProtocolFailed { .. }
+    )
+}
+
+async fn handle_session_command(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    command: SessionCommand,
+) -> Option<oneshot::Sender<QueueFlushOutcome>> {
+    match command {
+        SessionCommand::SendPrompt {
+            text,
+            behavior,
+            queue_stop_generation,
+            before_dispatch,
+            respond,
+        } => {
+            let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+            let opens_turn = match behavior {
+                AgentActiveTurnBehavior::Steer => !in_turn,
+                AgentActiveTurnBehavior::Interrupt => true,
+                AgentActiveTurnBehavior::Queue => false,
+            };
+            let reopens_held_queue = !is_command_prompt(&text);
+            let result = dispatch_direct_prompt(session, text, behavior, before_dispatch).await;
+            if result.is_ok() {
+                let current_stop_generation =
+                    current_queue_stop_generation(inner.clone(), agent_id).await;
+                let stop_intervened = current_stop_generation != queue_stop_generation;
+                if reopens_held_queue && !stop_intervened {
+                    if opens_turn {
+                        mark_queue_reopen_on_turn_started(inner.clone(), agent_id).await;
+                    } else {
+                        let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
+                    }
+                }
+                record_user_message(inner, agent_id).await;
+            }
+            let _ = respond.send(result);
+            None
+        }
+        SessionCommand::FlushQueue { done } => Some(done),
+        SessionCommand::Interrupt { respond } => {
+            if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
+                note_queue_stop(inner.clone(), agent_id).await;
+                let _ = mark_agent_queue_held(inner.clone(), agent_id).await;
+            }
+            let result = interrupt_active_turn(session).await;
+            let _ = respond.send(result);
+            None
+        }
+        SessionCommand::Permission {
+            request_id,
+            response,
+            respond,
+        } => {
+            let result = session
+                .respond_permission(&request_id, response)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = respond.send(result);
+            None
+        }
+    }
+}
+
+async fn dispatch_direct_prompt(
+    session: &mut ClaudeAgentSession,
+    text: String,
+    behavior: AgentActiveTurnBehavior,
+    mut before_dispatch: Option<DispatchBoundary>,
+) -> Result<(), String> {
+    if behavior == AgentActiveTurnBehavior::Queue {
+        return Err("queue behavior must be admitted through the durable message queue".to_owned());
+    }
+    wait_for_dispatch_boundary(&mut before_dispatch).await?;
+    let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    match behavior {
+        AgentActiveTurnBehavior::Steer if in_turn => session
+            .steer(text)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        AgentActiveTurnBehavior::Steer => session
+            .send_prompt(text)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        AgentActiveTurnBehavior::Interrupt => {
+            if in_turn {
+                session
+                    .interrupt(false)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            session
+                .send_prompt(text)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
+    }
+}
+
+async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> Result<(), String> {
+    let Some(boundary) = boundary.take() else {
+        return Ok(());
+    };
+    if boundary.ready.send(()).is_err() {
+        return Err("Agent request receipt writer stopped before dispatch".to_owned());
+    }
+    match boundary.proceed.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("Agent request receipt writer stopped before dispatch".to_owned()),
+    }
+}
+
+async fn interrupt_active_turn(session: &mut ClaudeAgentSession) -> Result<(), String> {
+    if !matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
+        return Ok(());
+    }
+    session
+        .interrupt(false)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+async fn record_user_message(inner: Arc<AgentServiceInner>, agent_id: &str) {
+    let now = iso8601_utc_now();
+    let storage = inner.storage.clone();
+    let update_agent_id = agent_id.to_owned();
+    let updated = tokio::task::spawn_blocking(move || {
+        storage
+            .update_with(&update_agent_id, |record| {
+                record.last_status = paseo_core::agent_storage::AgentStatus::Running;
+                record.last_user_message_at = StoredOptionalNullable::Value(now.clone());
+                record.last_activity_at = Some(now.clone());
+                record.updated_at = now.clone();
+            })
+            .map_err(io_error_message)
+    })
+    .await;
+    if let Ok(Ok(Some(record))) = updated {
+        broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
+        broadcast_agent_status(inner, agent_id, record).await;
+    }
+}
+
+async fn note_queued_successor_dispatch(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    turn_id: String,
+) {
+    let mut state = inner.state.lock().await;
+    state
+        .live
+        .entry(agent_id.to_owned())
+        .or_default()
+        .queued_successor_turns
+        .insert(turn_id);
+}
+
+async fn mark_queue_reopen_on_turn_started(inner: Arc<AgentServiceInner>, agent_id: &str) {
+    let mut state = inner.state.lock().await;
+    if let Some(live) = state.live.get_mut(agent_id) {
+        live.reopen_queue_on_turn_started = true;
+    }
+}
+
+async fn current_queue_stop_generation(inner: Arc<AgentServiceInner>, agent_id: &str) -> u64 {
+    inner
+        .state
+        .lock()
+        .await
+        .queue_stop_generations
+        .get(agent_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Upstream `hold` (delivery.ts:1130): counts a stop of the agent's queue, which outlives the
+/// provider session it happened in.
+async fn note_queue_stop(inner: Arc<AgentServiceInner>, agent_id: &str) {
+    let mut state = inner.state.lock().await;
+    *state
+        .queue_stop_generations
+        .entry(agent_id.to_owned())
+        .or_default() += 1;
+    if let Some(live) = state.live.get_mut(agent_id) {
+        live.reopen_queue_on_turn_started = false;
+    }
+}
+
+async fn take_queue_reopen_on_turn_started(inner: Arc<AgentServiceInner>, agent_id: &str) -> bool {
+    let mut state = inner.state.lock().await;
+    state
+        .live
+        .get_mut(agent_id)
+        .is_some_and(|live| std::mem::take(&mut live.reopen_queue_on_turn_started))
+}
+
+async fn handle_session_event(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    event: AgentStreamEvent,
+    terminal_provider_in_turn: bool,
+) {
+    if matches!(&event, AgentStreamEvent::TurnStarted { .. })
+        && take_queue_reopen_on_turn_started(inner.clone(), agent_id).await
+    {
+        let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
+    }
+
+    let timestamp = iso8601_utc_now();
+    update_live_agent_state(inner.clone(), agent_id, &event, &timestamp).await;
+    let queued_successor_pending = inner
+        .state
+        .lock()
+        .await
+        .live
+        .get(agent_id)
+        .is_some_and(|live| !live.queued_successor_turns.is_empty());
+
+    let permission_attention = match &event {
+        AgentStreamEvent::PermissionRequested { .. } => Some(true),
+        AgentStreamEvent::PermissionResolved { .. } => {
+            let pending = inner
+                .state
+                .lock()
+                .await
+                .live
+                .get(agent_id)
+                .is_some_and(|live| !live.pending_permissions.is_empty());
+            (!pending).then_some(false)
+        }
+        _ => None,
+    };
+    if let Some(requires_attention) = permission_attention
+        && let Some(record) = update_agent_permission_attention(
+            inner.clone(),
+            agent_id,
+            requires_attention,
+            &timestamp,
+        )
+        .await
+    {
+        broadcast_agent_upsert(inner.clone(), record, None).await;
+    }
+
+    if let AgentStreamEvent::TurnFailed { error, .. } = &event {
+        invalidate_missing_resumed_conversation(inner.clone(), agent_id, error).await;
+    }
+
+    let mut updated_record = None;
+    if let Some((status, persistence_session_id, error)) = stream_event_projection(&event) {
+        // A dispatched queued successor keeps the lifecycle running past the
+        // predecessor's terminal event. A recoverable failure still records
+        // its error diagnostic and stream event, but must not report `error`
+        // while the successor turn is pending.
+        let status = match status {
+            Some(paseo_core::agent_storage::AgentStatus::Idle)
+                if terminal_provider_in_turn || queued_successor_pending =>
+            {
+                Some(paseo_core::agent_storage::AgentStatus::Running)
+            }
+            Some(paseo_core::agent_storage::AgentStatus::Error) if queued_successor_pending => {
+                Some(paseo_core::agent_storage::AgentStatus::Running)
+            }
+            status => status,
+        };
+        updated_record = update_agent_status(
+            inner.clone(),
+            agent_id,
+            status,
+            persistence_session_id,
+            error,
+        )
+        .await;
+        if let Some(record) = updated_record.clone() {
+            broadcast_agent_upsert(inner.clone(), record, None).await;
+        }
+    }
+
+    let (seq, epoch) = match &event {
+        AgentStreamEvent::Timeline {
+            provider,
+            item,
+            turn_id,
+            turn_metrics,
+        } => persist_timeline_event(
+            inner.clone(),
+            agent_id,
+            provider,
+            item,
+            turn_id.as_deref(),
+            turn_metrics.as_ref(),
+        )
+        .await
+        .map(|(seq, epoch)| (Some(seq), Some(epoch)))
+        .unwrap_or((None, None)),
+        _ => (None, None),
+    };
+    broadcast_session_message(
+        inner.clone(),
+        agent_id,
+        SessionOutboundMessage::AgentStream {
+            payload: Box::new(AgentStreamPayload {
+                subscription_id: None,
+                agent_id: agent_id.to_owned(),
+                event: event.clone(),
+                timestamp,
+                seq,
+                epoch,
+            }),
+        },
+    )
+    .await;
+
+    match event {
+        AgentStreamEvent::PermissionRequested { request, .. } => {
+            let internal = inner
+                .state
+                .lock()
+                .await
+                .live
+                .get(agent_id)
+                .is_some_and(|live| live.internal);
+            if !internal {
+                broadcast_agent_permission_message(
+                    inner.clone(),
+                    agent_id,
+                    SessionOutboundMessage::AgentPermissionRequest {
+                        payload: Box::new(AgentPermissionRequestPayload {
+                            subscription_id: None,
+                            agent_id: agent_id.to_owned(),
+                            request: (*request).clone(),
+                        }),
+                    },
+                )
+                .await;
+            }
+        }
+        AgentStreamEvent::PermissionResolved {
+            request_id,
+            resolution,
+            ..
+        } => {
+            broadcast_agent_permission_message(
+                inner.clone(),
+                agent_id,
+                SessionOutboundMessage::AgentPermissionResolved {
+                    payload: Box::new(AgentPermissionResolvedPayload {
+                        subscription_id: None,
+                        agent_id: agent_id.to_owned(),
+                        request_id,
+                        resolution,
+                    }),
+                },
+            )
+            .await;
+        }
+        _ => {}
+    }
+
+    if let Some(record) = updated_record {
+        broadcast_agent_status(inner, agent_id, record).await;
+    }
+}
+
+async fn update_live_agent_state(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    event: &AgentStreamEvent,
+    timestamp: &str,
+) {
+    let mut state = inner.state.lock().await;
+    let live = state.live.entry(agent_id.to_owned()).or_default();
+    match event {
+        AgentStreamEvent::TurnStarted { turn_id, .. } => {
+            live.active_turn = Some(AgentActiveTurn {
+                turn_id: turn_id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                started_at: RequiredNullable::value(timestamp.to_owned()),
+            });
+        }
+        AgentStreamEvent::TurnCompleted { turn_id, .. }
+        | AgentStreamEvent::TurnFailed { turn_id, .. }
+        | AgentStreamEvent::TurnCanceled { turn_id, .. } => {
+            let terminal_turn_id = turn_id.clone().or_else(|| {
+                live.active_turn
+                    .as_ref()
+                    .map(|active_turn| active_turn.turn_id.clone())
+            });
+            if let Some(terminal_turn_id) = terminal_turn_id {
+                live.queued_successor_turns.remove(&terminal_turn_id);
+            }
+            live.active_turn = None;
+        }
+        AgentStreamEvent::PermissionRequested { request, .. } => {
+            live.pending_permissions
+                .insert(request.id.clone(), (**request).clone());
+        }
+        AgentStreamEvent::PermissionResolved { request_id, .. } => {
+            live.pending_permissions.remove(request_id);
+        }
+        _ => {}
+    }
+}
+
+async fn update_agent_permission_attention(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    requires_attention: bool,
+    timestamp: &str,
+) -> Option<StoredAgentRecord> {
+    let storage = inner.storage.clone();
+    let update_agent_id = agent_id.to_owned();
+    let timestamp = timestamp.to_owned();
+    let updated = tokio::task::spawn_blocking(move || {
+        storage
+            .update_with(&update_agent_id, |record| {
+                record.requires_attention = Some(requires_attention);
+                record.attention_reason = if requires_attention {
+                    StoredOptionalNullable::Value(
+                        paseo_core::agent_storage::AttentionReason::Permission,
+                    )
+                } else {
+                    StoredOptionalNullable::Null
+                };
+                record.attention_timestamp = if requires_attention {
+                    StoredOptionalNullable::Value(timestamp.clone())
+                } else {
+                    StoredOptionalNullable::Null
+                };
+                record.updated_at = timestamp.clone();
+            })
+            .map_err(io_error_message)
+    })
+    .await;
+    match updated {
+        Ok(Ok(record)) => record,
+        _ => None,
+    }
+}
+
+async fn update_agent_status(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    status: Option<paseo_core::agent_storage::AgentStatus>,
+    persistence_session_id: Option<String>,
+    error: Option<String>,
+) -> Option<StoredAgentRecord> {
+    let now = iso8601_utc_now();
+    let storage = inner.storage.clone();
+    let update_agent_id = agent_id.to_owned();
+    let updated = tokio::task::spawn_blocking(move || {
+        storage
+            .update_with(&update_agent_id, |record| {
+                if let Some(status) = status {
+                    record.last_status = status;
+                }
+                record.updated_at = now.clone();
+                record.last_activity_at = Some(now.clone());
+                if let Some(session_id) = persistence_session_id.clone() {
+                    record.persistence = StoredOptionalNullable::Value(
+                        paseo_core::agent_storage::AgentPersistenceHandle::new(
+                            "claude", session_id,
+                        ),
+                    );
+                    record.runtime_info = Some(paseo_core::agent_storage::AgentRuntimeInfo {
+                        provider: "claude".into(),
+                        session_id: StoredRequiredNullable::from(persistence_session_id.clone()),
+                        model: StoredOptionalNullable::Missing,
+                        thinking_option_id: StoredOptionalNullable::Missing,
+                        mode_id: StoredOptionalNullable::Missing,
+                        extra: None,
+                    });
+                }
+                if let Some(error) = error.clone() {
+                    record.last_error = StoredOptionalNullable::Value(error);
+                }
+            })
+            .map_err(io_error_message)
+    })
+    .await;
+    match updated {
+        Ok(Ok(record)) => record,
+        _ => None,
+    }
+}
+
+async fn persist_timeline_event(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    provider: &str,
+    item: &AgentTimelineItem,
+    turn_id: Option<&str>,
+    turn_metrics: Option<&Vec<paseo_protocol::AgentMetric>>,
+) -> Option<(u64, String)> {
+    let item = serde_json::to_value(item).ok()?;
+    let turn_metrics = turn_metrics.map(serde_json::to_value).transpose().ok()?;
+    let mut entry = TimelineEntry::new(item);
+    entry.provider = Some(provider.to_owned());
+    entry.timestamp = Some(iso8601_utc_now());
+    entry.turn_id = turn_id.map(ToOwned::to_owned);
+    entry.turn_metrics = turn_metrics;
+    let scope = TimelineScope::root(agent_id.to_owned());
+    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
+        let backend = create_sqlite_timeline_backend(database);
+        if backend
+            .head(&scope)
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            backend
+                .create(&scope, &TimelineSeed::default())
+                .map_err(|error| error.to_string())?;
+        }
+        backend
+            .append(&scope, &[entry])
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .ok()?;
+    let row = result.rows.first()?;
+    let seq = u64::try_from(row.seq).ok()?;
+    Some((seq, result.head.epoch))
+}
+
+async fn broadcast_session_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message: SessionOutboundMessage,
+) {
+    let recipients = agent_event_recipients(inner, agent_id).await;
+    if recipients.is_empty() {
+        return;
+    }
+    let text =
+        paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session { message })
+            .expect("protocol outbound values serialize");
+    for outbound in recipients {
+        outbound.send_text(text.clone()).await;
+    }
+}
+
+async fn broadcast_agent_permission_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message: SessionOutboundMessage,
+) {
+    let recipients = agent_permission_event_recipients(inner, agent_id, &message).await;
+    if recipients.is_empty() {
+        return;
+    }
+    let text =
+        paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session { message })
+            .expect("protocol outbound values serialize");
+    for outbound in recipients {
+        outbound.send_text(text.clone()).await;
+    }
+}
+
+fn agent_permission_event_allowed(
+    access: AgentPermissionEventAccess,
+    message: &SessionOutboundMessage,
+) -> bool {
+    match message {
+        SessionOutboundMessage::AgentPermissionRequest { .. } => access.request,
+        SessionOutboundMessage::AgentPermissionResolved { .. } => access.resolution,
+        _ => false,
+    }
+}
+
+async fn agent_permission_event_recipients(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message: &SessionOutboundMessage,
+) -> Vec<OutboundSender> {
+    let state = inner.state.lock().await;
+    let mut by_connection: HashMap<u64, OutboundSender> = HashMap::new();
+    for (connection_id, connection) in &state.agent_event_connections {
+        if agent_permission_event_allowed(connection.permission_access, message) {
+            by_connection.insert(*connection_id, connection.outbound.clone());
+        }
+    }
+    for (connection_id, observer) in &state.observers {
+        if observer.agent_ids.contains(agent_id)
+            && agent_permission_event_allowed(observer.permission_access, message)
+        {
+            by_connection
+                .entry(*connection_id)
+                .or_insert_with(|| observer.outbound.clone());
+        }
+    }
+    for subscriber in state.subscribers.values() {
+        if agent_permission_event_allowed(subscriber.permission_access, message) {
+            by_connection
+                .entry(subscriber.connection_id)
+                .or_insert_with(|| subscriber.outbound.clone());
+        }
+    }
+    by_connection.into_values().collect()
+}
+
+async fn agent_event_recipients(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Vec<OutboundSender> {
+    let state = inner.state.lock().await;
+    let internal = state.live.get(agent_id).is_some_and(|live| live.internal);
+    let mut by_connection: HashMap<u64, OutboundSender> = HashMap::new();
+    for (connection_id, observer) in &state.observers {
+        if observer.agent_ids.contains(agent_id) && observer.permission_access.request {
+            by_connection.insert(*connection_id, observer.outbound.clone());
+        }
+    }
+    if !internal {
+        // Upstream legacy clients receive agent streams without an explicit
+        // selective timeline subscription. Directory subscribers are the only
+        // subscription-capable connections modeled by this MVP slice, so they
+        // stand in for that legacy fan-out; exact-id observers above remain
+        // the selective path and are also the only recipients for internal agents.
+        for subscriber in state.subscribers.values() {
+            if subscriber.permission_access.request {
+                by_connection
+                    .entry(subscriber.connection_id)
+                    .or_insert_with(|| subscriber.outbound.clone());
+            }
+        }
+    }
+    by_connection.into_values().collect()
+}
+
+async fn broadcast_agent_status(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    record: StoredAgentRecord,
+) {
+    let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
+    broadcast_session_message(
+        inner,
+        agent_id,
+        SessionOutboundMessage::AgentStatus {
+            payload: Box::new(AgentStatusPayload {
+                agent_id: agent_id.to_owned(),
+                status: wire_status_name(wire_status(record.last_status)).to_owned(),
+                info: Box::new(snapshot),
+            }),
+        },
+    )
+    .await;
+}
+
+fn wire_status_name(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Initializing => "initializing",
+        AgentStatus::Idle => "idle",
+        AgentStatus::Running => "running",
+        AgentStatus::Error => "error",
+        AgentStatus::Closed => "closed",
+    }
+}
+
+/// Dispatches the next queued message. `ack` answers a send waiting for the actor to take the
+/// queue: it is answered here, before waiting on the provider, when the dispatch must first
+/// interrupt the running turn; otherwise the caller answers it with the returned outcome. A
+/// dispatch that fails once no send waits on it is settled here (see
+/// [`settle_unanswered_queue_dispatch_failure`]).
+async fn flush_agent_queue(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
+) -> QueueFlushOutcome {
+    let items = match list_agent_queue(inner.clone(), agent_id).await {
+        Ok(items) => items,
+        Err(error) => return QueueFlushOutcome::DispatchFailed(error),
+    };
+    if items.iter().all(|item| item.held) {
+        return QueueFlushOutcome::Owned;
+    }
+    let Some(item) = items
+        .into_iter()
+        .find(|item| item.state == QueuedMessageState::Queued)
+    else {
+        return QueueFlushOutcome::Owned;
+    };
+    let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    if in_turn && item.urgency.is_none() {
+        // The running turn's end flushes the queue again.
+        return QueueFlushOutcome::Owned;
+    }
+    let ids = vec![item.id.clone()];
+    match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
+        Ok(marked) if marked.is_empty() => return QueueFlushOutcome::Owned,
+        Ok(_) => {}
+        Err(error) => return QueueFlushOutcome::DispatchFailed(error),
+    }
+    let text = item.text.lossy().to_owned();
+    let receipt = item
+        .fingerprint
+        .as_ref()
+        .map(|fingerprint| (item.id.lossy().to_owned(), fingerprint.lossy().to_owned()));
+    let result = match (in_turn, item.urgency) {
+        (true, Some(QueuedMessageUrgency::Steer)) => {
+            session.steer(text).await.map_err(|error| error.to_string())
+        }
+        (true, Some(QueuedMessageUrgency::Interrupt)) => {
+            // The dispatching row is this actor's now; the interrupt waits on the provider.
+            if let Some(done) = ack.take() {
+                let _ = done.send(QueueFlushOutcome::Owned);
+            }
+            match interrupt_active_turn(session).await {
+                Ok(()) => session
+                    .send_prompt(text)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            }
+        }
+        (true, None) => return QueueFlushOutcome::Owned,
+        (false, _) => session
+            .send_prompt(text)
+            .await
+            .map_err(|error| error.to_string()),
+    };
+    match result {
+        Ok(turn_id) => {
+            note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
+            // Recorded before the row leaves the queue, so a hand-off that then finds no row
+            // knows the message was delivered.
+            note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
+            if let Some((message_id, fingerprint)) = receipt
+                && complete_agent_message_receipt(
+                    inner.clone(),
+                    agent_id,
+                    &message_id,
+                    &fingerprint,
+                )
+                .await
+                .is_err()
+            {
+                return QueueFlushOutcome::Owned;
+            }
+            let _ = remove_agent_queue_items(inner.clone(), agent_id, ids).await;
+            record_user_message(inner, agent_id).await;
+            QueueFlushOutcome::Owned
+        }
+        Err(error) => {
+            if ack.is_some() {
+                // The waiting send is told of the failure and settles the row itself.
+                let _ = revert_agent_queue_dispatching(inner, agent_id, ids).await;
+            } else {
+                settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+            }
+            QueueFlushOutcome::DispatchFailed(error)
+        }
+    }
+}
+
+/// A queued dispatch failed after its send was already answered (a queued interrupt's early
+/// acknowledgement, or a turn-end flush): no sender will take the row back, so the actor
+/// settles it as upstream's `handleDispatchError` does (delivery.ts:757-760): the row goes
+/// back into the queue and the queue is held until the next prompt reopens it, which also
+/// loads the agent again when this session is gone.
+async fn settle_unanswered_queue_dispatch_failure(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+) {
+    let _ = revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await;
+    hold_agent_queue(inner, agent_id).await;
+}
+
+/// Holds the agent's queue after a dispatch failed with no sender to take its row back
+/// (upstream `hold`, delivery.ts:759): the next prompt reopens it.
+async fn hold_agent_queue(inner: Arc<AgentServiceInner>, agent_id: &str) {
+    note_queue_stop(inner.clone(), agent_id).await;
+    let _ = mark_agent_queue_held(inner, agent_id).await;
+}
+
+/// The session actor submitted `message_id`: a hand-off still waiting on it is accepted.
+async fn note_queued_message_delivered(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    message_id: &str,
+) {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    if let Some(handoff) = inner.state.lock().await.queued_handoffs.get_mut(&key) {
+        handoff.delivered = true;
+    }
+}
+
+async fn list_agent_queue(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Result<Vec<PersistedQueuedMessage>, String> {
+    let recipient_id = agent_id.to_owned();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .list_by_recipient(&recipient_id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn mark_agent_queue_held(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Result<Vec<PersistedQueuedMessage>, String> {
+    let recipient_id = agent_id.to_owned();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .mark_held(&recipient_id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn clear_agent_queue_held(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Result<(), String> {
+    let recipient_id = agent_id.to_owned();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .clear_held(&recipient_id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn mark_agent_queue_dispatching(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+) -> Result<Vec<PersistedQueuedMessage>, String> {
+    let recipient_id = agent_id.to_owned();
+    let attempted_at = iso8601_utc_now();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .mark_dispatching(&recipient_id, ids, &attempted_at)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn remove_agent_queue_items(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+) -> Result<(), String> {
+    let recipient_id = agent_id.to_owned();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .remove(&recipient_id, ids)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn revert_agent_queue_dispatching(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+) -> Result<(), String> {
+    let recipient_id = agent_id.to_owned();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .revert_dispatching(&recipient_id, ids)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// Persisted projection of a provider stream event: `(status, persistence session id, error)`.
+/// A `None` status keeps the current lifecycle status.
+fn stream_event_projection(
+    event: &AgentStreamEvent,
+) -> Option<(
+    Option<paseo_core::agent_storage::AgentStatus>,
+    Option<String>,
+    Option<String>,
+)> {
+    match event {
+        // Upstream `onStreamThreadStarted` only refreshes session persistence; the session init
+        // frame can arrive after a prompt was already dispatched, so it must not mark the agent idle.
+        AgentStreamEvent::ThreadStarted { session_id, .. } => {
+            Some((None, Some(session_id.clone()), None))
+        }
+        AgentStreamEvent::TurnStarted { .. } => Some((
+            Some(paseo_core::agent_storage::AgentStatus::Running),
+            None,
+            None,
+        )),
+        AgentStreamEvent::TurnCompleted { .. } | AgentStreamEvent::TurnCanceled { .. } => Some((
+            Some(paseo_core::agent_storage::AgentStatus::Idle),
+            None,
+            None,
+        )),
+        AgentStreamEvent::TurnFailed { error, .. } => Some((
+            Some(paseo_core::agent_storage::AgentStatus::Error),
+            None,
+            Some(error.clone()),
+        )),
+        _ => None,
+    }
+}
+
+async fn broadcast_agent_upsert(
+    inner: Arc<AgentServiceInner>,
+    record: StoredAgentRecord,
+    only_subscription: Option<String>,
+) {
+    let placement = placement_for_record(inner.clone(), &record)
+        .await
+        .unwrap_or_default();
+    let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
+    let subscribers: Vec<(String, AgentSubscriberSnapshot)> = {
+        let state = inner.state.lock().await;
+        state
+            .subscribers
+            .iter()
+            .filter(|(subscription_id, _)| {
+                only_subscription
+                    .as_ref()
+                    .is_none_or(|only| only.as_str() == subscription_id.as_str())
+            })
+            .map(|(subscription_id, subscriber)| {
+                (
+                    subscription_id.clone(),
+                    AgentSubscriberSnapshot {
+                        outbound: subscriber.outbound.clone(),
+                        filter: subscriber.filter.clone(),
+                        include_background: subscriber.include_background,
+                    },
+                )
+            })
+            .collect()
+    };
+    for (subscription_id, subscriber) in subscribers {
+        if !subscriber_accepts(&subscriber, &record, placement.as_ref()) {
+            continue;
+        }
+        let outbound = subscriber.outbound.clone();
+        let payload = AgentUpdatePayload::Upsert {
+            subscription_id: Some(subscription_id),
+            agent: Box::new(snapshot.clone()),
+            project: match placement.clone() {
+                Some(project) => OptionalNullable::Value(project),
+                None => OptionalNullable::Null,
+            },
+            generation: None,
+            seq: None,
+        };
+        let text =
+            paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session {
+                message: SessionOutboundMessage::AgentUpdate {
+                    payload: Box::new(payload),
+                },
+            })
+            .expect("protocol outbound values serialize");
+        outbound.send_text(text).await;
+    }
+}
+
+struct AgentSubscriberSnapshot {
+    outbound: OutboundSender,
+    filter: Option<AgentDirectoryFilter>,
+    include_background: bool,
+}
+
+fn subscriber_accepts(
+    subscriber: &AgentSubscriberSnapshot,
+    record: &StoredAgentRecord,
+    placement: Option<&paseo_protocol::ProjectPlacement>,
+) -> bool {
+    if record.internal == Some(true)
+        && !subscriber
+            .filter
+            .as_ref()
+            .and_then(|filter| filter.include_internal)
+            .unwrap_or_default()
+    {
+        return false;
+    }
+    if record.background == Some(true) && !subscriber.include_background {
+        return false;
+    }
+    if record.archived_at.as_option().is_some()
+        && !subscriber
+            .filter
+            .as_ref()
+            .and_then(|filter| filter.include_archived)
+            .unwrap_or_default()
+    {
+        return false;
+    }
+    let Some(filter) = subscriber.filter.as_ref() else {
+        return true;
+    };
+    if let Some(statuses) = filter.statuses.as_ref()
+        && !statuses.contains(&wire_status(record.last_status))
+    {
+        return false;
+    }
+    if let Some(required) = filter.requires_attention
+        && record.requires_attention.unwrap_or_default() != required
+    {
+        return false;
+    }
+    if let Some(labels) = filter.labels.as_ref()
+        && !labels.iter().all(|(key, value)| {
+            record
+                .labels
+                .get(key)
+                .is_some_and(|existing| existing == value)
+        })
+    {
+        return false;
+    }
+    if let Some(project_keys) = filter.project_keys.as_ref() {
+        let Some(placement) = placement else {
+            return false;
+        };
+        if !project_keys.contains(&placement.project_key) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn record_with_persistence(session_id: Option<&str>) -> StoredAgentRecord {
+        let mut record = StoredAgentRecord::minimal(
+            "agent-resume-test".to_owned(),
+            "claude",
+            "/tmp".to_owned(),
+            "2026-01-01T00:00:00.000Z".to_owned(),
+        );
+        if let Some(session_id) = session_id {
+            record.persistence = StoredOptionalNullable::Value(
+                paseo_core::agent_storage::AgentPersistenceHandle::new("claude", session_id),
+            );
+        }
+        record
+    }
+
+    #[test]
+    fn missing_resumed_conversation_matches_only_the_resumed_session() {
+        let error = format!("No conversation found with session ID: {SESSION_ID}");
+        assert_eq!(
+            missing_resumed_conversation_error(&error, SESSION_ID),
+            Some(error.as_str())
+        );
+        let joined = format!("rate limit exceeded\n  {error}  ");
+        assert_eq!(
+            missing_resumed_conversation_error(&joined, SESSION_ID),
+            Some(error.as_str())
+        );
+        assert_eq!(
+            missing_resumed_conversation_error(&error, "another-session"),
+            None
+        );
+        assert_eq!(
+            missing_resumed_conversation_error("permission denied", SESSION_ID),
+            None
+        );
+    }
+
+    #[test]
+    fn stored_resume_session_id_requires_a_claude_handle() {
+        assert_eq!(
+            stored_resume_session_id(&record_with_persistence(Some(SESSION_ID))).as_deref(),
+            Some(SESSION_ID)
+        );
+        assert_eq!(
+            stored_resume_session_id(&record_with_persistence(None)),
+            None
+        );
+        assert_eq!(
+            stored_resume_session_id(&record_with_persistence(Some("  "))),
+            None
+        );
+        let mut other_provider = record_with_persistence(None);
+        other_provider.persistence = StoredOptionalNullable::Value(
+            paseo_core::agent_storage::AgentPersistenceHandle::new("codex", SESSION_ID),
+        );
+        assert_eq!(stored_resume_session_id(&other_provider), None);
+    }
+
+    #[test]
+    fn resume_failure_reason_classifies_start_errors() {
+        let exited = ClaudeError::UnexpectedExit {
+            code: Some(1),
+            signal: None,
+            stderr_tail: String::new(),
+            message: "Claude exited".to_owned(),
+        };
+        assert_eq!(
+            AgentResumeFailureReason::from_start_error(&exited),
+            AgentResumeFailureReason::ClaudeExited
+        );
+        let closed = ClaudeError::Control(ClaudeControlError::ChannelClosed {
+            request_id: "req-init".to_owned(),
+            reason: "Claude exited before initialize completed (code: 7, signal: none)".to_owned(),
+        });
+        assert_eq!(
+            AgentResumeFailureReason::from_start_error(&closed),
+            AgentResumeFailureReason::ClaudeExited
+        );
+        let missing = ClaudeError::ExecutableNotFound {
+            program: "claude".to_owned(),
+        };
+        assert_eq!(
+            AgentResumeFailureReason::from_start_error(&missing),
+            AgentResumeFailureReason::ClaudeCliUnavailable
+        );
+        let error = AgentResumeError::new(AgentResumeFailureReason::ClaudeExited, "boom");
+        assert_eq!(error.client_message(), "Failed to resume agent: boom");
+    }
+
+    const LIFECYCLE_AGENT: &str = "agent-lifecycle-test";
+    const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(TEST_TIMEOUT, future)
+            .await
+            .expect("test operation timed out")
+    }
+
+    fn test_inner(home: &Path, resume: AgentResumer) -> Arc<AgentServiceInner> {
+        let registries = SharedRegistries::new(home);
+        let workspace_updates =
+            crate::services::workspace::WorkspaceService::new(home.to_path_buf(), &registries)
+                .update_publisher();
+        Arc::new(AgentServiceInner {
+            storage: AgentStorage::new(home.join("agents")),
+            projects: registries.projects.clone(),
+            workspaces: registries.workspaces.clone(),
+            workspace_updates,
+            paseo_home: home.to_path_buf(),
+            claude_executable: None,
+            state: Mutex::new(AgentServiceState::default()),
+            sessions: Mutex::new(HashMap::new()),
+            resume,
+            next_session_generation: AtomicU64::new(1),
+        })
+    }
+
+    /// A session registered the way `spawn_session_monitor` registers one, whose actor the
+    /// test drives by hand.
+    struct FakeSession {
+        commands: mpsc::Receiver<SessionCommand>,
+        generation: u64,
+        torn_down: watch::Sender<bool>,
+    }
+
+    impl FakeSession {
+        /// The actor stops taking commands, then finishes its teardown.
+        async fn stop(self, inner: &AgentServiceInner, agent_id: &str) {
+            drop(self.commands);
+            remove_session_handle(inner, agent_id, self.generation).await;
+            let _ = self.torn_down.send(true);
+        }
+    }
+
+    async fn register_fake_session(
+        inner: &AgentServiceInner,
+        agent_id: &str,
+    ) -> (mpsc::Sender<SessionCommand>, FakeSession) {
+        let (commands, receiver) = mpsc::channel(8);
+        let generation = inner
+            .next_session_generation
+            .fetch_add(1, Ordering::Relaxed);
+        let (torn_down, torn_down_receiver) = watch::channel(false);
+        inner.state.lock().await.live.insert(
+            agent_id.to_owned(),
+            LiveAgentState {
+                session_generation: generation,
+                ..LiveAgentState::default()
+            },
+        );
+        inner.sessions.lock().await.insert(
+            agent_id.to_owned(),
+            AgentSessionHandle {
+                commands: commands.clone(),
+                join: tokio::spawn(async {}),
+                generation,
+                torn_down: torn_down_receiver,
+            },
+        );
+        (
+            commands,
+            FakeSession {
+                commands: receiver,
+                generation,
+                torn_down,
+            },
+        )
+    }
+
+    /// A resumer whose every launch is counted and waits for the test to finish it.
+    fn gated_resumer(
+        launches: Arc<std::sync::atomic::AtomicUsize>,
+        launched: mpsc::UnboundedSender<oneshot::Sender<AgentLoadOutcome>>,
+    ) -> AgentResumer {
+        Arc::new(move |_inner, _agent_id| {
+            let launches = launches.clone();
+            let launched = launched.clone();
+            Box::pin(async move {
+                launches.fetch_add(1, Ordering::SeqCst);
+                let (finish, finished) = oneshot::channel();
+                launched.send(finish).expect("test receives launches");
+                finished.await.expect("test finishes every launch")
+            })
+        })
+    }
+
+    fn spawn_ensure(
+        inner: &Arc<AgentServiceInner>,
+    ) -> JoinHandle<Result<mpsc::Sender<SessionCommand>, AgentResumeError>> {
+        let inner = inner.clone();
+        tokio::spawn(async move { ensure_agent_session(inner, LIFECYCLE_AGENT).await })
+    }
+
+    /// Waits until the agent's load in flight has `receivers` callers waiting on it.
+    async fn wait_for_load_waiters(inner: &AgentServiceInner, receivers: usize) {
+        bounded(async {
+            loop {
+                if inner
+                    .state
+                    .lock()
+                    .await
+                    .pending_loads
+                    .get(LIFECYCLE_AGENT)
+                    .is_some_and(|pending| pending.receiver_count() == receivers)
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    fn failed_launch() -> AgentLoadOutcome {
+        Err(AgentResumeError::new(
+            AgentResumeFailureReason::ClaudeExited,
+            "Failed to start Claude session: exited",
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sends_waiting_on_a_relaunch_share_its_failure_and_a_later_send_retries() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (launched, mut launch_requests) = mpsc::unbounded_channel();
+        let inner = test_inner(home.path(), gated_resumer(launches.clone(), launched));
+
+        let first = spawn_ensure(&inner);
+        let finish_first = bounded(launch_requests.recv())
+            .await
+            .expect("the first send relaunches the agent");
+        let second = spawn_ensure(&inner);
+        wait_for_load_waiters(&inner, 2).await;
+        finish_first
+            .send(failed_launch())
+            .expect("the relaunch is still waited on");
+
+        for waiter in [first, second] {
+            let error = bounded(waiter)
+                .await
+                .expect("send task")
+                .expect_err("the shared relaunch failed");
+            assert_eq!(error.reason, AgentResumeFailureReason::ClaudeExited);
+            assert_eq!(
+                error.client_message(),
+                "Failed to resume agent: Failed to start Claude session: exited"
+            );
+        }
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            1,
+            "a send waiting on a failed relaunch must not start another Claude child"
+        );
+
+        // The failed load is settled: an independent send tries again.
+        let third = spawn_ensure(&inner);
+        let finish_third = bounded(launch_requests.recv())
+            .await
+            .expect("a later send relaunches the agent again");
+        finish_third
+            .send(failed_launch())
+            .expect("the retry is waited on");
+        assert!(bounded(third).await.expect("send task").is_err());
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_during_agent_creation_uses_the_created_session_instead_of_resuming() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (launched, _launch_requests) = mpsc::unbounded_channel();
+        let inner = test_inner(home.path(), gated_resumer(launches.clone(), launched));
+
+        // `create_agent` holds the agent's lifecycle lock from before its record is stored
+        // until its session is registered.
+        let lifecycle = agent_lifecycle_lock(inner.clone(), LIFECYCLE_AGENT).await;
+        let creating = lifecycle.lock().await;
+        let send = spawn_ensure(&inner);
+        // The send found no live session and is loading the agent.
+        wait_for_load_waiters(&inner, 1).await;
+        let (created, _session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        drop(creating);
+        release_agent_lifecycle_lock(inner.clone(), LIFECYCLE_AGENT, &lifecycle).await;
+
+        let commands = bounded(send)
+            .await
+            .expect("send task")
+            .expect("the send uses the created session");
+        assert!(commands.same_channel(&created));
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "a send racing agent creation must not start a second Claude child"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_displaced_session_teardown_keeps_its_replacements_handle() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let (launched, _launch_requests) = mpsc::unbounded_channel();
+        let inner = test_inner(
+            home.path(),
+            gated_resumer(Arc::new(std::sync::atomic::AtomicUsize::new(0)), launched),
+        );
+
+        let (_displaced_commands, displaced) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        let (replacement, replacement_session) =
+            register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        displaced.stop(&inner, LIFECYCLE_AGENT).await;
+
+        match live_session(&inner, LIFECYCLE_AGENT).await {
+            LiveSession::Open(commands) => assert!(commands.same_channel(&replacement)),
+            LiveSession::Closing { .. } | LiveSession::Absent => {
+                panic!("the displaced session removed its replacement's handle")
+            }
+        }
+        assert_eq!(
+            inner
+                .state
+                .lock()
+                .await
+                .live
+                .get(LIFECYCLE_AGENT)
+                .map(|live| live.session_generation),
+            Some(replacement_session.generation),
+            "the displaced session removed its replacement's live state"
+        );
+    }
+
+    fn queued_request(message_id: &str) -> SendAgentMessageRequestPayload {
+        serde_json::from_value(json!({
+            "requestId": "queued-request",
+            "agentId": LIFECYCLE_AGENT,
+            "text": "queued prompt",
+            "messageId": message_id,
+            "activeTurnBehavior": "queue",
+        }))
+        .expect("queued send request")
+    }
+
+    async fn enqueue_test_message(inner: &Arc<AgentServiceInner>, message_id: &str) {
+        let result = enqueue_agent_message(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            &queued_request(message_id),
+            message_id,
+            AgentActiveTurnBehavior::Queue,
+        )
+        .await
+        .expect("enqueue the test message");
+        assert!(matches!(result, EnqueueStoreResult::Inserted { .. }));
+    }
+
+    async fn queued_message_ids(inner: &Arc<AgentServiceInner>) -> Vec<String> {
+        list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
+            .await
+            .expect("list the queue")
+            .into_iter()
+            .map(|item| item.id.lossy().to_owned())
+            .collect()
+    }
+
+    /// The first session receives the flush and stops before taking the queue.
+    async fn stop_session_before_it_takes_the_queue(
+        inner: &AgentServiceInner,
+        mut session: FakeSession,
+    ) {
+        let command = bounded(session.commands.recv())
+            .await
+            .expect("the send asks the session to flush its queue");
+        let SessionCommand::FlushQueue { done } = command else {
+            panic!("expected a queue flush");
+        };
+        let FakeSession {
+            commands,
+            generation,
+            torn_down,
+        } = session;
+        drop(commands);
+        drop(done);
+        remove_session_handle(inner, LIFECYCLE_AGENT, generation).await;
+        let _ = torn_down.send(true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_work_is_handed_to_a_reloaded_session_when_the_first_stops_before_taking_it() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (flushed, flushes) = oneshot::channel::<()>();
+        let flushed = Arc::new(std::sync::Mutex::new(Some(flushed)));
+        let resume_launches = launches.clone();
+        let resume: AgentResumer = Arc::new(move |inner, agent_id| {
+            let launches = resume_launches.clone();
+            let flushed = flushed.clone();
+            Box::pin(async move {
+                launches.fetch_add(1, Ordering::SeqCst);
+                let (commands, mut session) = register_fake_session(&inner, &agent_id).await;
+                tokio::spawn(async move {
+                    while let Some(command) = session.commands.recv().await {
+                        if let SessionCommand::FlushQueue { done } = command {
+                            let _ = done.send(QueueFlushOutcome::Owned);
+                            if let Some(flushed) = flushed.lock().expect("flush signal lock").take()
+                            {
+                                let _ = flushed.send(());
+                            }
+                        }
+                    }
+                });
+                Ok(commands)
+            })
+        });
+        let inner = test_inner(home.path(), resume);
+        enqueue_test_message(&inner, "queued-message").await;
+        let (_commands, first) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+
+        let handoff_inner = inner.clone();
+        let handoff = tokio::spawn(async move {
+            hand_queue_to_session(handoff_inner, LIFECYCLE_AGENT, "queued-message").await
+        });
+        stop_session_before_it_takes_the_queue(&inner, first).await;
+
+        bounded(handoff)
+            .await
+            .expect("hand-off task")
+            .expect("the reloaded session takes the queue");
+        bounded(flushes)
+            .await
+            .expect("the reloaded session was asked to flush the queue");
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            queued_message_ids(&inner).await,
+            vec!["queued-message".to_owned()],
+            "the queue keeps the message for the session that took it"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_work_no_session_takes_is_withdrawn_and_the_send_rejected() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resume_launches = launches.clone();
+        let resume: AgentResumer = Arc::new(move |_inner, _agent_id| {
+            let launches = resume_launches.clone();
+            Box::pin(async move {
+                launches.fetch_add(1, Ordering::SeqCst);
+                failed_launch()
+            })
+        });
+        let inner = test_inner(home.path(), resume);
+        enqueue_test_message(&inner, "queued-message").await;
+        let (_commands, first) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+
+        let handoff_inner = inner.clone();
+        let handoff = tokio::spawn(async move {
+            hand_queue_to_session(handoff_inner, LIFECYCLE_AGENT, "queued-message").await
+        });
+        stop_session_before_it_takes_the_queue(&inner, first).await;
+
+        let error = bounded(handoff)
+            .await
+            .expect("hand-off task")
+            .expect_err("no session took the queue");
+        assert!(
+            matches!(&error, SendAgentError::Resume(error) if error.reason == AgentResumeFailureReason::ClaudeExited),
+            "{error:?}"
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(
+            queued_message_ids(&inner).await.is_empty(),
+            "a rejected send must not leave its message queued"
+        );
+    }
+
+    fn counting_failed_resumer(launches: Arc<std::sync::atomic::AtomicUsize>) -> AgentResumer {
+        Arc::new(move |_inner, _agent_id| {
+            let launches = launches.clone();
+            Box::pin(async move {
+                launches.fetch_add(1, Ordering::SeqCst);
+                failed_launch()
+            })
+        })
+    }
+
+    async fn send_queued_test_message(
+        inner: &Arc<AgentServiceInner>,
+        message_id: &str,
+    ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
+        send_queued_message(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            &queued_request(message_id),
+            AgentActiveTurnBehavior::Queue,
+        )
+        .await
+    }
+
+    /// The session stops taking commands, leaves `done` unanswered, and is torn down.
+    async fn stop_without_taking_the_queue(
+        inner: &AgentServiceInner,
+        session: FakeSession,
+        done: oneshot::Sender<QueueFlushOutcome>,
+    ) {
+        let FakeSession {
+            commands,
+            generation,
+            torn_down,
+        } = session;
+        drop(commands);
+        drop(done);
+        remove_session_handle(inner, LIFECYCLE_AGENT, generation).await;
+        let _ = torn_down.send(true);
+    }
+
+    /// Waits until `sharers` sends wait on the message's hand-off in flight.
+    async fn wait_for_handoff_sharers(inner: &AgentServiceInner, message_id: &str, sharers: usize) {
+        let key = direct_message_receipt_key(LIFECYCLE_AGENT, message_id);
+        bounded(async {
+            loop {
+                if inner
+                    .state
+                    .lock()
+                    .await
+                    .queued_handoffs
+                    .get(&key)
+                    .and_then(|handoff| handoff.outcome.upgrade())
+                    .is_some_and(|outcome| outcome.receiver_count() == sharers)
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retried_queued_send_returns_the_accepted_row_without_withdrawing_it() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = test_inner(home.path(), counting_failed_resumer(launches.clone()));
+        let (_commands, mut session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        // The session takes the first hand-off; a second one finds it stopping, and the agent
+        // cannot be loaded again.
+        let actor_inner = inner.clone();
+        let actor = tokio::spawn(async move {
+            let Some(SessionCommand::FlushQueue { done }) = session.commands.recv().await else {
+                panic!("expected a queue flush");
+            };
+            let _ = done.send(QueueFlushOutcome::Owned);
+            if let Some(SessionCommand::FlushQueue { done }) = session.commands.recv().await {
+                stop_without_taking_the_queue(&actor_inner, session, done).await;
+            }
+        });
+
+        let first = bounded(send_queued_test_message(&inner, "retried-message"))
+            .await
+            .expect("the session takes the queue");
+        assert_eq!(
+            first.map(|receipt| receipt.message_id).as_deref(),
+            Some("retried-message")
+        );
+        let retry = bounded(send_queued_test_message(&inner, "retried-message"))
+            .await
+            .expect("a retry of an accepted send is accepted");
+        assert_eq!(
+            retry.map(|receipt| receipt.message_id).as_deref(),
+            Some("retried-message"),
+            "the retry answers with the queue's existing receipt"
+        );
+        assert_eq!(
+            queued_message_ids(&inner).await,
+            vec!["retried-message".to_owned()],
+            "a retry must not withdraw the row an earlier send had accepted"
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        drop(inner);
+        actor.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_queued_sends_of_one_message_share_a_failed_hand_off() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (launched, mut launch_requests) = mpsc::unbounded_channel();
+        let inner = test_inner(home.path(), gated_resumer(launches.clone(), launched));
+
+        let first_inner = inner.clone();
+        let first =
+            tokio::spawn(async move { send_queued_test_message(&first_inner, "shared").await });
+        let finish = bounded(launch_requests.recv())
+            .await
+            .expect("the first send loads the agent");
+        let second_inner = inner.clone();
+        let second =
+            tokio::spawn(async move { send_queued_test_message(&second_inner, "shared").await });
+        wait_for_handoff_sharers(&inner, "shared", 1).await;
+        finish
+            .send(failed_launch())
+            .expect("the load is still waited on");
+
+        for send in [first, second] {
+            let error = bounded(send)
+                .await
+                .expect("send task")
+                .expect_err("no session took the queue");
+            assert!(
+                matches!(&error, SendAgentError::Resume(error) if error.reason == AgentResumeFailureReason::ClaudeExited),
+                "{error:?}"
+            );
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(queued_message_ids(&inner).await.is_empty());
+        assert!(inner.state.lock().await.queued_handoffs.is_empty());
+    }
+
+    /// Runs a queued send against a session that takes the row out of the queue, recording a
+    /// delivery or not, and then stops before it answers; the agent cannot be loaded again.
+    async fn send_to_a_session_that_removes_the_row(
+        message_id: &'static str,
+        delivered: bool,
+    ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = test_inner(home.path(), counting_failed_resumer(launches));
+        let (_commands, mut session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        let actor_inner = inner.clone();
+        tokio::spawn(async move {
+            let Some(SessionCommand::FlushQueue { done }) = session.commands.recv().await else {
+                panic!("expected a queue flush");
+            };
+            if delivered {
+                note_queued_message_delivered(&actor_inner, LIFECYCLE_AGENT, message_id).await;
+            }
+            remove_agent_queue_items(
+                actor_inner.clone(),
+                LIFECYCLE_AGENT,
+                vec![Utf16Text::from(message_id)],
+            )
+            .await
+            .expect("remove the row");
+            stop_without_taking_the_queue(&actor_inner, session, done).await;
+        });
+        let result = bounded(send_queued_test_message(&inner, message_id)).await;
+        assert!(queued_message_ids(&inner).await.is_empty());
+        result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_row_gone_without_a_delivery_receipt_is_not_reported_delivered() {
+        let undelivered = send_to_a_session_that_removes_the_row("undelivered", false).await;
+        assert!(
+            matches!(&undelivered, Err(SendAgentError::Resume(_))),
+            "a missing row without a delivery receipt was reported accepted"
+        );
+        let delivered = send_to_a_session_that_removes_the_row("delivered", true)
+            .await
+            .expect("a row the session delivered is accepted");
+        assert!(delivered.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_send_whose_sender_goes_away_still_hands_its_row_to_the_loaded_session() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (launched, mut launch_requests) = mpsc::unbounded_channel();
+        let inner = test_inner(home.path(), gated_resumer(launches, launched));
+
+        let request_inner = inner.clone();
+        let request = tokio::spawn(async move {
+            send_queued_test_message(&request_inner, "orphaned-message").await
+        });
+        let finish = bounded(launch_requests.recv())
+            .await
+            .expect("the send loads the agent");
+        wait_for_load_waiters(&inner, 1).await;
+        // The connection closes: the transport aborts the request future.
+        request.abort();
+        assert!(
+            bounded(request)
+                .await
+                .is_err_and(|error| error.is_cancelled())
+        );
+
+        let (commands, mut session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        finish
+            .send(Ok(commands))
+            .expect("the load is still waited on");
+        let Some(SessionCommand::FlushQueue { done }) = bounded(session.commands.recv()).await
+        else {
+            panic!("the loaded session was never asked to take the queue");
+        };
+        let _ = done.send(QueueFlushOutcome::Owned);
+        assert_eq!(
+            queued_message_ids(&inner).await,
+            vec!["orphaned-message".to_owned()]
+        );
+    }
+
+    /// Settling a queued dispatch that failed after its send was answered cannot be driven
+    /// end to end: it needs Claude to exit during the interrupt, and the frozen fake Claude CLI
+    /// has no script for that. This covers the settlement `flush_agent_queue` applies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_failed_queue_dispatch_hands_the_row_back_and_holds_the_queue() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(
+            home.path(),
+            counting_failed_resumer(Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+        );
+        enqueue_test_message(&inner, "interrupting").await;
+        let ids = vec![Utf16Text::from("interrupting")];
+        let marked = mark_agent_queue_dispatching(inner.clone(), LIFECYCLE_AGENT, ids.clone())
+            .await
+            .expect("mark the row dispatching");
+        assert_eq!(marked.len(), 1);
+
+        settle_unanswered_queue_dispatch_failure(inner.clone(), LIFECYCLE_AGENT, ids).await;
+
+        let items = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
+            .await
+            .expect("list the queue");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, QueuedMessageState::Queued);
+        assert!(
+            items[0].held,
+            "the row waits, held, for the next prompt to reopen the queue"
+        );
+        assert_eq!(
+            current_queue_stop_generation(inner.clone(), LIFECYCLE_AGENT).await,
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_queue_stop_generation_outlives_the_session_it_was_counted_in() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let (launched, _launch_requests) = mpsc::unbounded_channel();
+        let inner = test_inner(
+            home.path(),
+            gated_resumer(Arc::new(std::sync::atomic::AtomicUsize::new(0)), launched),
+        );
+        let (_stopped_commands, stopped) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        note_queue_stop(inner.clone(), LIFECYCLE_AGENT).await;
+        // A direct send reads the generation, then the interrupted session is replaced.
+        let seen = current_queue_stop_generation(inner.clone(), LIFECYCLE_AGENT).await;
+        assert_eq!(seen, 1);
+        stopped.stop(&inner, LIFECYCLE_AGENT).await;
+        let (_commands, _replacement) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+
+        assert_eq!(
+            current_queue_stop_generation(inner.clone(), LIFECYCLE_AGENT).await,
+            seen,
+            "a replacement session must not look like a new stop to a send that read the count"
+        );
+    }
+}

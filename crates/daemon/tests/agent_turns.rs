@@ -1,0 +1,2234 @@
+use std::fmt::Write as _;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use paseo_core::Utf16Text;
+use paseo_core::agent_message_queue::{
+    AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, QueuedMessageUrgency,
+    create_sqlite_agent_message_queue_store,
+};
+use paseo_core::database::open_paseo_database;
+use paseo_core::timeline::TIMELINE_SCHEMA;
+use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    timeout(TEST_TIMEOUT, future)
+        .await
+        .expect("test operation timed out")
+}
+
+fn fake_claude_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let target_profile = executable.parent()?.parent()?;
+    let binary = target_profile.join(format!(
+        "paseo-agent-fake-claude{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    binary.is_file().then_some(binary)
+}
+
+fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
+    let path = fake_claude_path();
+    if path.is_none() {
+        eprintln!(
+            "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
+        );
+    }
+    path
+}
+
+fn write_fake_claude_config(home: &TempDir, fake_claude: &std::path::Path) {
+    let config = json!({
+        "agents": {
+            "providers": {
+                "claude": {
+                    "command": [fake_claude.to_string_lossy()]
+                }
+            }
+        }
+    });
+    std::fs::write(home.path().join("config.json"), config.to_string())
+        .expect("write test daemon config");
+}
+
+async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
+    bounded(start_daemon(DaemonConfig {
+        paseo_home: home.path().to_path_buf(),
+        listen: "0".to_owned(),
+    }))
+    .await
+    .expect("daemon should start")
+}
+
+async fn shutdown_cleanly(handle: DaemonHandle) {
+    bounded(handle.shutdown())
+        .await
+        .expect("daemon shutdown should succeed");
+}
+
+async fn send_json(client: &mut ClientWebSocket, value: Value) {
+    bounded(client.send(Message::text(value.to_string())))
+        .await
+        .expect("client write should succeed");
+}
+
+async fn receive_json(client: &mut ClientWebSocket) -> Value {
+    loop {
+        let message = bounded(client.next())
+            .await
+            .expect("websocket closed before a message arrived")
+            .expect("websocket read should succeed");
+        match message {
+            Message::Text(text) => {
+                return serde_json::from_str(&text).expect("daemon emitted valid JSON");
+            }
+            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+            Message::Close(frame) => panic!("websocket closed unexpectedly: {frame:?}"),
+        }
+    }
+}
+
+fn hello_message(session_permissions: Option<Value>) -> Value {
+    let mut hello = json!({
+        "type": "hello",
+        "clientId": "agent-turns-test",
+        "clientType": "cli",
+        "protocolVersion": 1,
+    });
+    if let Some(session_permissions) = session_permissions {
+        hello
+            .as_object_mut()
+            .expect("hello is an object")
+            .insert("sessionPermissions".to_owned(), session_permissions);
+    }
+    hello
+}
+
+async fn connect_with_hello_message(addr: SocketAddr, hello: Value) -> ClientWebSocket {
+    let url = format!("ws://{addr}/ws");
+    let (mut client, _) = bounded(connect_async(url.as_str()))
+        .await
+        .expect("websocket handshake should succeed");
+    send_json(&mut client, hello).await;
+    let first = receive_json(&mut client).await;
+    assert_eq!(
+        first.pointer("/message/type").and_then(Value::as_str),
+        Some("status"),
+        "first session frame should be server status: {first}"
+    );
+    client
+}
+
+async fn connect_with_hello(addr: SocketAddr) -> ClientWebSocket {
+    connect_with_hello_message(addr, hello_message(None)).await
+}
+
+async fn connect_with_session_permissions(
+    addr: SocketAddr,
+    session_permissions: Value,
+) -> ClientWebSocket {
+    connect_with_hello_message(addr, hello_message(Some(session_permissions))).await
+}
+
+async fn send_session_message(client: &mut ClientWebSocket, message: Value) {
+    send_json(client, json!({ "type": "session", "message": message })).await;
+}
+
+async fn receive_session_message(client: &mut ClientWebSocket) -> Value {
+    for _ in 0..32 {
+        let root = receive_json(client).await;
+        if root.get("type").and_then(Value::as_str) == Some("session")
+            && let Some(message) = root.get("message")
+        {
+            return message.clone();
+        }
+    }
+    panic!("did not receive a session message");
+}
+
+async fn receive_session_type(client: &mut ClientWebSocket, expected_type: &str) -> Value {
+    for _ in 0..32 {
+        let message = receive_session_message(client).await;
+        if message.get("type").and_then(Value::as_str) == Some(expected_type) {
+            return message;
+        }
+    }
+    panic!("did not receive session message type {expected_type}");
+}
+
+fn create_agent_message(
+    request_id: &str,
+    cwd: &str,
+    fake_script: &str,
+    initial_prompt: Option<&str>,
+) -> Value {
+    let mut message = json!({
+        "type": "agent.create.request",
+        "requestId": request_id,
+        "config": {
+            "provider": "claude",
+            "cwd": cwd,
+        },
+        "env": {
+            "PASEO_FAKE_CLAUDE_SCRIPT": fake_script,
+        }
+    });
+    if let Some(prompt) = initial_prompt {
+        message
+            .as_object_mut()
+            .expect("create message is an object")
+            .insert("initialPrompt".to_owned(), Value::String(prompt.to_owned()));
+    }
+    message
+}
+
+async fn create_agent(
+    client: &mut ClientWebSocket,
+    request_id: &str,
+    cwd: &str,
+    fake_script: &str,
+) -> String {
+    create_agent_with_message(
+        client,
+        request_id,
+        create_agent_message(request_id, cwd, fake_script, None),
+    )
+    .await
+}
+
+async fn create_agent_with_message(
+    client: &mut ClientWebSocket,
+    request_id: &str,
+    message: Value,
+) -> String {
+    send_session_message(client, message).await;
+    for _ in 0..32 {
+        let message = receive_session_message(client).await;
+        if message.get("type").and_then(Value::as_str) != Some("agent.create.response") {
+            continue;
+        }
+        let payload = message.get("payload").expect("create response payload");
+        assert_eq!(
+            payload.get("requestId").and_then(Value::as_str),
+            Some(request_id)
+        );
+        assert!(
+            payload.get("error").is_some_and(Value::is_null),
+            "create should not fail: {payload}"
+        );
+        return payload
+            .pointer("/agent/id")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("create response should include an agent id: {payload}"))
+            .to_owned();
+    }
+    panic!("did not receive agent.create.response");
+}
+
+async fn start_fake_daemon() -> (TempDir, TempDir, DaemonHandle) {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workdir = tempfile::tempdir().expect("temp agent working directory");
+    let fake = require_fake_claude("agent turn integration test")
+        .expect("required after caller checked availability");
+    write_fake_claude_config(&home, &fake);
+    let handle = start_test_daemon(&home).await;
+    (home, workdir, handle)
+}
+
+async fn send_prompt(client: &mut ClientWebSocket, request_id: &str, agent_id: &str, text: &str) {
+    send_prompt_with_message_id(client, request_id, agent_id, text, None).await;
+}
+
+async fn send_prompt_with_message_id(
+    client: &mut ClientWebSocket,
+    request_id: &str,
+    agent_id: &str,
+    text: &str,
+    message_id: Option<&str>,
+) {
+    send_prompt_with_message_id_and_behavior(client, request_id, agent_id, text, message_id, None)
+        .await;
+}
+
+async fn send_prompt_with_message_id_and_behavior(
+    client: &mut ClientWebSocket,
+    request_id: &str,
+    agent_id: &str,
+    text: &str,
+    message_id: Option<&str>,
+    active_turn_behavior: Option<&str>,
+) {
+    let mut message = json!({
+        "type": "send_agent_message_request",
+        "requestId": request_id,
+        "agentId": agent_id,
+        "text": text,
+    });
+    if let Some(message_id) = message_id {
+        message
+            .as_object_mut()
+            .expect("send message is an object")
+            .insert("messageId".to_owned(), Value::String(message_id.to_owned()));
+    }
+    if let Some(active_turn_behavior) = active_turn_behavior {
+        message
+            .as_object_mut()
+            .expect("send message is an object")
+            .insert(
+                "activeTurnBehavior".to_owned(),
+                Value::String(active_turn_behavior.to_owned()),
+            );
+    }
+    send_session_message(client, message).await;
+}
+
+async fn receive_send_response(client: &mut ClientWebSocket, request_id: &str) -> Value {
+    for _ in 0..32 {
+        let message = receive_session_message(client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some(request_id)
+        {
+            return message;
+        }
+    }
+    panic!("did not receive send_agent_message_response for {request_id}");
+}
+
+async fn assert_direct_send_follows_queue_owner(
+    client: &mut ClientWebSocket,
+    agent_id: &str,
+    message_id: &str,
+    text: &str,
+    conflict_request_id: &str,
+    retry_request_id: &str,
+) {
+    send_prompt_with_message_id_and_behavior(
+        client,
+        conflict_request_id,
+        agent_id,
+        "changed direct prompt",
+        Some(message_id),
+        None,
+    )
+    .await;
+    let conflict = receive_send_response(client, conflict_request_id).await;
+    assert_eq!(
+        conflict
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(false),
+        "changed direct reuse should be rejected: {conflict}"
+    );
+    assert_eq!(
+        conflict.pointer("/payload/error").and_then(Value::as_str),
+        Some("agent_request_key_conflict")
+    );
+
+    send_prompt_with_message_id_and_behavior(
+        client,
+        retry_request_id,
+        agent_id,
+        text,
+        Some(message_id),
+        None,
+    )
+    .await;
+    let retry = receive_send_response(client, retry_request_id).await;
+    assert_eq!(
+        retry.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "matching direct retry should be accepted without dispatch: {retry}"
+    );
+    assert_eq!(
+        retry
+            .pointer("/payload/deliveryStatus")
+            .and_then(Value::as_str),
+        Some("queued"),
+        "matching direct retry should return the queued delivery status: {retry}"
+    );
+    assert_eq!(
+        retry.pointer("/payload/messageId").and_then(Value::as_str),
+        Some(message_id),
+        "matching direct retry should return the queued message id: {retry}"
+    );
+    assert_eq!(
+        retry
+            .pointer("/payload/activeTurnBehavior")
+            .and_then(Value::as_str),
+        Some("interrupt"),
+        "matching direct retry should return the queue row behavior: {retry}"
+    );
+    assert_eq!(
+        retry.pointer("/payload/guidance").and_then(Value::as_str),
+        Some("Interrupting the running turn. A new turn starts with your message."),
+        "matching direct retry should return the queued guidance: {retry}"
+    );
+    assert!(
+        retry.pointer("/payload/error").is_some_and(Value::is_null),
+        "matching direct retry should not report an error: {retry}"
+    );
+}
+
+fn is_stream_event(message: &Value, event_type: &str) -> bool {
+    message.get("type").and_then(Value::as_str) == Some("agent_stream")
+        && message
+            .pointer("/payload/event/type")
+            .and_then(Value::as_str)
+            == Some(event_type)
+}
+
+fn is_status(message: &Value, status: &str) -> bool {
+    message.get("type").and_then(Value::as_str) == Some("agent_status")
+        && message.pointer("/payload/status").and_then(Value::as_str) == Some(status)
+}
+
+fn recorded_frames(record_dir: &std::path::Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(record_dir.join("stdin.jsonl")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn recorded_user_frames(record_dir: &std::path::Path) -> Vec<Value> {
+    recorded_frames(record_dir)
+        .into_iter()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("user"))
+        .collect()
+}
+
+fn recorded_user_prompts(record_dir: &std::path::Path, text: &str) -> usize {
+    recorded_user_frames(record_dir)
+        .into_iter()
+        .filter(|frame| frame.pointer("/message/content").and_then(Value::as_str) == Some(text))
+        .count()
+}
+
+async fn wait_for_recorded_user_frames(record_dir: &std::path::Path, minimum: usize) {
+    bounded(async {
+        loop {
+            if recorded_user_frames(record_dir).len() >= minimum {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn wait_for_recorded_control_request(record_dir: &std::path::Path, subtype: &str) {
+    bounded(async {
+        loop {
+            let observed = recorded_frames(record_dir).into_iter().any(|frame| {
+                frame.get("type").and_then(Value::as_str) == Some("control_request")
+                    && frame.pointer("/request/subtype").and_then(Value::as_str) == Some(subtype)
+            });
+            if observed {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn wait_for_recorded_user_prompt(record_dir: &std::path::Path, text: &str) {
+    bounded(async {
+        loop {
+            if recorded_user_prompts(record_dir, text) >= 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+fn direct_interrupt_fingerprint(text: &str) -> String {
+    let prompt = serde_json::to_string(text).expect("test prompt serializes");
+    let canonical = format!("{{\"activeTurnBehavior\":\"interrupt\",\"prompt\":{prompt}}}");
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
+fn initialize_agent_database(home: &TempDir) {
+    let database = open_paseo_database(home.path(), &[TIMELINE_SCHEMA, AGENT_MESSAGE_QUEUE_SCHEMA])
+        .expect("initialize the agent database schemas");
+    database
+        .close()
+        .expect("close the initialized agent database");
+}
+
+fn enqueue_interrupt_owned_message(home: &TempDir, agent_id: &str, message_id: &str, text: &str) {
+    let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA])
+        .expect("open test agent queue database");
+    let result = create_sqlite_agent_message_queue_store(&database)
+        .enqueue(&EnqueueStoreInput {
+            id: Utf16Text::from(message_id),
+            recipient_id: agent_id.to_owned(),
+            enqueued_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            text: Utf16Text::from(text),
+            attachments: Vec::new(),
+            source: None,
+            session_mode: None,
+            provider_switch: None,
+            unarchive: false,
+            clear_pending_permissions: false,
+            urgency: Some(QueuedMessageUrgency::Interrupt),
+            held: false,
+            fingerprint: Some(Utf16Text::from(direct_interrupt_fingerprint(text))),
+            insert_before_id: None,
+        })
+        .expect("enqueue test-owned queue message");
+    assert!(
+        matches!(&result, EnqueueStoreResult::Inserted { .. }),
+        "test queue message should be inserted: {result:?}"
+    );
+}
+
+async fn wait_for_agent_status(client: &mut ClientWebSocket, agent_id: &str, expected: &str) {
+    bounded(async {
+        for attempt in 0..100 {
+            let request_id = format!("fetch-status-{attempt}");
+            send_session_message(
+                client,
+                json!({
+                    "type": "fetch_agent_request",
+                    "requestId": request_id.as_str(),
+                    "agentId": agent_id,
+                }),
+            )
+            .await;
+            for _ in 0..32 {
+                let message = receive_session_message(client).await;
+                if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
+                    && message
+                        .pointer("/payload/requestId")
+                        .and_then(Value::as_str)
+                        == Some(request_id.as_str())
+                {
+                    if message
+                        .pointer("/payload/agent/status")
+                        .and_then(Value::as_str)
+                        == Some(expected)
+                    {
+                        return;
+                    }
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("agent {agent_id} did not reach status {expected}");
+    })
+    .await;
+}
+
+async fn assert_no_permission_prompt_for_agent(client: &mut ClientWebSocket, agent_id: &str) {
+    let observed = timeout(Duration::from_millis(250), async {
+        loop {
+            let root = receive_json(client).await;
+            let message_type = root.pointer("/message/type").and_then(Value::as_str);
+            let for_agent = root
+                .pointer("/message/payload/agentId")
+                .and_then(Value::as_str)
+                == Some(agent_id);
+            let permission_envelope = message_type == Some("agent_permission_request");
+            let streamed_permission = message_type == Some("agent_stream")
+                && root
+                    .pointer("/message/payload/event/type")
+                    .and_then(Value::as_str)
+                    == Some("permission_requested");
+            if for_agent && (permission_envelope || streamed_permission) {
+                break root;
+            }
+        }
+    })
+    .await;
+    if let Ok(message) = observed {
+        panic!("unauthorized session received a permission prompt: {message}");
+    }
+}
+
+async fn assert_no_turn_started_for_agent(
+    client: &mut ClientWebSocket,
+    agent_id: &str,
+    window: Duration,
+) {
+    let observed = timeout(window, async {
+        loop {
+            let root = receive_json(client).await;
+            let for_agent = root
+                .pointer("/message/payload/agentId")
+                .and_then(Value::as_str)
+                == Some(agent_id);
+            let turn_started = root.pointer("/message/type").and_then(Value::as_str)
+                == Some("agent_stream")
+                && root
+                    .pointer("/message/payload/event/type")
+                    .and_then(Value::as_str)
+                    == Some("turn_started");
+            if for_agent && turn_started {
+                break root;
+            }
+        }
+    })
+    .await;
+    if let Ok(message) = observed {
+        panic!("queued message started a turn while it was held: {message}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_message_streams_frames_and_returns_to_idle() {
+    let Some(_) = require_fake_claude("send_message_streams_frames_and_returns_to_idle") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let agent_id = create_agent(&mut client, "create-stream", &cwd, "stream").await;
+
+    send_prompt(&mut client, "send-stream", &agent_id, "say hello").await;
+
+    let mut saw_response = false;
+    let mut saw_timeline = false;
+    let mut saw_turn_completed = false;
+    let mut saw_idle = false;
+    let mut saw_sequence_metadata = false;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("send-stream")
+        {
+            assert_eq!(
+                message
+                    .pointer("/payload/accepted")
+                    .and_then(Value::as_bool),
+                Some(true),
+                "send should be accepted: {message}"
+            );
+            assert!(
+                message
+                    .pointer("/payload/error")
+                    .is_some_and(Value::is_null)
+            );
+            saw_response = true;
+        }
+        if is_stream_event(&message, "timeline") {
+            saw_timeline = true;
+            saw_sequence_metadata |= message.pointer("/payload/seq").is_some_and(Value::is_u64)
+                && message
+                    .pointer("/payload/epoch")
+                    .is_some_and(Value::is_string);
+        }
+        saw_turn_completed |= is_stream_event(&message, "turn_completed");
+        saw_idle |= is_status(&message, "idle");
+        if saw_response && saw_timeline && saw_turn_completed && saw_idle {
+            break;
+        }
+    }
+
+    assert!(saw_response, "missing send_agent_message_response");
+    assert!(saw_timeline, "missing streamed timeline item");
+    assert!(saw_turn_completed, "missing turn_completed stream event");
+    assert!(saw_idle, "agent did not return to idle status");
+    assert!(
+        saw_sequence_metadata,
+        "streamed timeline items should carry authoritative sequence metadata"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_streaming_turn_cancels_turn_and_returns_to_idle() {
+    let Some(_) =
+        require_fake_claude("cancel_during_streaming_turn_cancels_turn_and_returns_to_idle")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let agent_id = create_agent(&mut client, "create-cancel", &cwd, "interrupt").await;
+
+    send_prompt(&mut client, "send-cancel", &agent_id, "hold a turn open").await;
+    let mut saw_turn_started = false;
+    for _ in 0..32 {
+        let message = receive_session_message(&mut client).await;
+        saw_turn_started |= is_stream_event(&message, "turn_started");
+        if saw_turn_started {
+            break;
+        }
+    }
+    assert!(saw_turn_started, "turn did not start before cancel");
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "cancel_agent_request",
+            "requestId": "cancel-1",
+            "agentId": agent_id,
+        }),
+    )
+    .await;
+
+    let mut saw_cancel_response = false;
+    let mut saw_turn_canceled = false;
+    let mut saw_idle = false;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("cancel-1")
+        {
+            assert!(
+                message
+                    .pointer("/payload/agent")
+                    .is_some_and(Value::is_object),
+                "correlated cancel should return an agent snapshot: {message}"
+            );
+            saw_cancel_response = true;
+        }
+        saw_turn_canceled |= is_stream_event(&message, "turn_canceled");
+        saw_idle |= is_status(&message, "idle");
+        if saw_cancel_response && saw_turn_canceled && saw_idle {
+            break;
+        }
+    }
+
+    assert!(saw_cancel_response, "missing cancel_agent_response");
+    assert!(saw_turn_canceled, "missing turn_canceled stream event");
+    assert!(saw_idle, "agent did not return to idle after cancellation");
+
+    shutdown_cleanly(handle).await;
+}
+
+async fn run_permission_scenario(script: &str, behavior: &str) {
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let agent_id = create_agent(&mut client, "create-permission", &cwd, script).await;
+
+    send_prompt(
+        &mut client,
+        "send-permission",
+        &agent_id,
+        "run a tool that needs permission",
+    )
+    .await;
+
+    let mut permission_request_id = None;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("agent_permission_request") {
+            assert_eq!(
+                message.pointer("/payload/agentId").and_then(Value::as_str),
+                Some(agent_id.as_str())
+            );
+            assert_eq!(
+                message
+                    .pointer("/payload/request/name")
+                    .and_then(Value::as_str),
+                Some("Bash")
+            );
+            permission_request_id = message
+                .pointer("/payload/request/id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            break;
+        }
+    }
+    let permission_request_id = permission_request_id
+        .expect("permission-requesting turn should emit agent_permission_request");
+
+    let response = if behavior == "allow" {
+        json!({"behavior": "allow"})
+    } else {
+        json!({"behavior": "deny", "message": "denied by test"})
+    };
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "agent_permission_response",
+            "agentId": agent_id,
+            "requestId": permission_request_id,
+            "response": response,
+        }),
+    )
+    .await;
+
+    let mut saw_resolved = false;
+    let mut saw_expected_terminal = false;
+    let mut saw_expected_status = false;
+    let (terminal_event, terminal_status) = if behavior == "allow" {
+        ("turn_completed", "idle")
+    } else {
+        ("turn_failed", "error")
+    };
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("agent_permission_resolved") {
+            assert_eq!(
+                message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str),
+                Some(permission_request_id.as_str())
+            );
+            assert_eq!(
+                message
+                    .pointer("/payload/resolution/behavior")
+                    .and_then(Value::as_str),
+                Some(behavior)
+            );
+            saw_resolved = true;
+        }
+        saw_expected_terminal |= is_stream_event(&message, terminal_event);
+        saw_expected_status |= is_status(&message, terminal_status);
+        if saw_resolved && saw_expected_terminal && saw_expected_status {
+            break;
+        }
+    }
+
+    assert!(saw_resolved, "missing agent_permission_resolved");
+    assert!(
+        saw_expected_terminal,
+        "permission turn did not emit {terminal_event}"
+    );
+    assert!(
+        saw_expected_status,
+        "permission turn did not reach {terminal_status} status"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_allow_resolves_request_and_completes_turn() {
+    let Some(_) = require_fake_claude("permission_allow_resolves_request_and_completes_turn")
+    else {
+        return;
+    };
+    run_permission_scenario("permission-allow", "allow").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_deny_resolves_request_and_fails_turn() {
+    let Some(_) = require_fake_claude("permission_deny_resolves_request_and_fails_turn") else {
+        return;
+    };
+    run_permission_scenario("permission-deny", "deny").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_prompt_permission_reaches_creator_without_directory_subscription() {
+    let Some(_) = require_fake_claude(
+        "initial_prompt_permission_reaches_creator_without_directory_subscription",
+    ) else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+
+    send_session_message(
+        &mut client,
+        create_agent_message(
+            "create-initial-permission",
+            &cwd,
+            "permission-allow",
+            Some("run a tool that needs permission"),
+        ),
+    )
+    .await;
+
+    let mut created_agent_id = None;
+    let mut permission_message = None;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        let message_type = message
+            .get("type")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        match message_type.as_deref() {
+            Some("agent.create.response")
+                if message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("create-initial-permission") =>
+            {
+                let payload = message.get("payload").expect("create response payload");
+                assert!(
+                    payload.get("error").is_some_and(Value::is_null),
+                    "create should not fail: {payload}"
+                );
+                created_agent_id = payload
+                    .pointer("/agent/id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            Some("agent_permission_request") => {
+                permission_message = Some(message);
+            }
+            _ => {}
+        }
+        if created_agent_id.is_some() && permission_message.is_some() {
+            break;
+        }
+    }
+
+    let agent_id = created_agent_id.expect("missing initial-prompt create response");
+    let permission = permission_message
+        .expect("initial-prompt permission did not reach the unsubscribed creator");
+    assert_eq!(
+        permission
+            .pointer("/payload/agentId")
+            .and_then(Value::as_str),
+        Some(agent_id.as_str())
+    );
+    assert_eq!(
+        permission
+            .pointer("/payload/request/name")
+            .and_then(Value::as_str),
+        Some("Bash")
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_write_only_session_does_not_receive_other_agent_permission_requests() {
+    let Some(_) = require_fake_claude(
+        "workspace_write_only_session_does_not_receive_other_agent_permission_requests",
+    ) else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let mut writer =
+        connect_with_session_permissions(handle.local_addr(), json!(["workspace.write"])).await;
+    let _writer_agent_id = create_agent(&mut writer, "create-write-only", &cwd, "stream").await;
+
+    let mut creator = connect_with_hello(handle.local_addr()).await;
+    let agent_id = create_agent(
+        &mut creator,
+        "create-permission-audience",
+        &cwd,
+        "permission-allow",
+    )
+    .await;
+    send_prompt(
+        &mut writer,
+        "send-permission-audience",
+        &agent_id,
+        "run a tool that needs permission",
+    )
+    .await;
+
+    let permission = receive_session_type(&mut creator, "agent_permission_request").await;
+    assert_eq!(
+        permission
+            .pointer("/payload/agentId")
+            .and_then(Value::as_str),
+        Some(agent_id.as_str())
+    );
+    assert_no_permission_prompt_for_agent(&mut writer, &agent_id).await;
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsubscribed_creator_receives_permission_resolution_answered_by_another_connection() {
+    let Some(_) = require_fake_claude(
+        "unsubscribed_creator_receives_permission_resolution_answered_by_another_connection",
+    ) else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut creator = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+
+    send_session_message(
+        &mut creator,
+        create_agent_message(
+            "create-resolution-audience",
+            &cwd,
+            "permission-allow",
+            Some("run a tool that needs permission"),
+        ),
+    )
+    .await;
+
+    let mut created_agent_id = None;
+    let mut permission_request_id = None;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut creator).await;
+        match message.get("type").and_then(Value::as_str) {
+            Some("agent.create.response")
+                if message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("create-resolution-audience") =>
+            {
+                created_agent_id = message
+                    .pointer("/payload/agent/id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            Some("agent_permission_request") => {
+                permission_request_id = message
+                    .pointer("/payload/request/id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            _ => {}
+        }
+        if created_agent_id.is_some() && permission_request_id.is_some() {
+            break;
+        }
+    }
+    let agent_id = created_agent_id.expect("missing create response");
+    let permission_request_id = permission_request_id.expect("missing permission request");
+
+    let mut answerer = connect_with_hello(handle.local_addr()).await;
+    send_session_message(
+        &mut answerer,
+        json!({
+            "type": "agent_permission_response",
+            "agentId": agent_id.as_str(),
+            "requestId": permission_request_id.as_str(),
+            "response": {"behavior": "allow"},
+        }),
+    )
+    .await;
+
+    let resolved = receive_session_type(&mut creator, "agent_permission_resolved").await;
+    assert_eq!(
+        resolved
+            .pointer("/payload/requestId")
+            .and_then(Value::as_str),
+        Some(permission_request_id.as_str())
+    );
+    assert_eq!(
+        resolved
+            .pointer("/payload/resolution/behavior")
+            .and_then(Value::as_str),
+        Some("allow")
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_follow_up_dispatches_before_terminal_idle_signal() {
+    let Some(_) = require_fake_claude("queued_follow_up_dispatches_before_terminal_idle_signal")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let agent_id = create_agent(
+        &mut client,
+        "create-queued-follow-up",
+        &cwd,
+        "permission-allow",
+    )
+    .await;
+
+    send_prompt(
+        &mut client,
+        "send-queued-follow-up-initial",
+        &agent_id,
+        "run a tool that needs permission",
+    )
+    .await;
+    let mut initial_accepted = false;
+    let mut permission_request_id = None;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("send-queued-follow-up-initial")
+        {
+            initial_accepted = message
+                .pointer("/payload/accepted")
+                .and_then(Value::as_bool)
+                == Some(true);
+        }
+        if message.get("type").and_then(Value::as_str) == Some("agent_permission_request") {
+            permission_request_id = message
+                .pointer("/payload/request/id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        if initial_accepted && permission_request_id.is_some() {
+            break;
+        }
+    }
+    assert!(initial_accepted, "initial send should be accepted");
+    let permission_request_id = permission_request_id.expect("missing permission request");
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-queued-follow-up",
+        &agent_id,
+        "finish the queued follow-up",
+        Some("plain-queued-follow-up"),
+        Some("queue"),
+    )
+    .await;
+    let queued = receive_send_response(&mut client, "send-queued-follow-up").await;
+    assert_eq!(
+        queued.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "queued follow-up should be accepted: {queued}"
+    );
+    assert_eq!(
+        queued
+            .pointer("/payload/deliveryStatus")
+            .and_then(Value::as_str),
+        Some("queued"),
+        "follow-up should remain queued while the first turn runs: {queued}"
+    );
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "agent_permission_response",
+            "agentId": agent_id.as_str(),
+            "requestId": permission_request_id.as_str(),
+            "response": {"behavior": "allow"},
+        }),
+    )
+    .await;
+
+    let mut saw_initial_terminal = false;
+    let mut saw_followup_started = false;
+    let mut allowed_followup_permission = false;
+    let mut saw_followup_completed = false;
+    let mut saw_final_idle = false;
+    for _ in 0..128 {
+        let message = receive_session_message(&mut client).await;
+        if saw_initial_terminal && !saw_followup_completed {
+            assert!(
+                !is_status(&message, "idle"),
+                "daemon reported idle while the queued follow-up was still pending: {message}"
+            );
+        }
+        if !saw_initial_terminal && is_stream_event(&message, "turn_completed") {
+            saw_initial_terminal = true;
+            continue;
+        }
+        saw_followup_started |= saw_initial_terminal && is_stream_event(&message, "turn_started");
+        if saw_initial_terminal
+            && !allowed_followup_permission
+            && message.get("type").and_then(Value::as_str) == Some("agent_permission_request")
+        {
+            allowed_followup_permission = true;
+            let followup_request_id = message
+                .pointer("/payload/request/id")
+                .and_then(Value::as_str)
+                .expect("follow-up permission request id")
+                .to_owned();
+            send_session_message(
+                &mut client,
+                json!({
+                    "type": "agent_permission_response",
+                    "agentId": agent_id.as_str(),
+                    "requestId": followup_request_id.as_str(),
+                    "response": {"behavior": "allow"},
+                }),
+            )
+            .await;
+        }
+        saw_followup_completed |=
+            saw_followup_started && is_stream_event(&message, "turn_completed");
+        if saw_followup_completed && is_status(&message, "idle") {
+            saw_final_idle = true;
+            break;
+        }
+    }
+
+    assert!(saw_initial_terminal, "missing initial turn completion");
+    assert!(saw_followup_started, "queued follow-up turn did not start");
+    assert!(
+        allowed_followup_permission,
+        "queued follow-up did not request permission"
+    );
+    assert!(
+        saw_followup_completed,
+        "queued follow-up turn did not complete"
+    );
+    assert!(
+        saw_final_idle,
+        "agent did not become idle after the queued follow-up completed"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recoverable_turn_failure_keeps_running_while_queued_successor_is_pending() {
+    let Some(_) = require_fake_claude(
+        "recoverable_turn_failure_keeps_running_while_queued_successor_is_pending",
+    ) else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let agent_id = create_agent(
+        &mut client,
+        "create-failed-turn-successor",
+        &cwd,
+        "permission-deny",
+    )
+    .await;
+
+    send_prompt(
+        &mut client,
+        "send-failed-turn-initial",
+        &agent_id,
+        "run a tool that needs permission",
+    )
+    .await;
+    let mut initial_accepted = false;
+    let mut permission_request_id = None;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("send-failed-turn-initial")
+        {
+            initial_accepted = message
+                .pointer("/payload/accepted")
+                .and_then(Value::as_bool)
+                == Some(true);
+        }
+        if message.get("type").and_then(Value::as_str) == Some("agent_permission_request") {
+            permission_request_id = message
+                .pointer("/payload/request/id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        if initial_accepted && permission_request_id.is_some() {
+            break;
+        }
+    }
+    assert!(initial_accepted, "initial send should be accepted");
+    let permission_request_id = permission_request_id.expect("missing permission request");
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-failed-turn-successor",
+        &agent_id,
+        "continue after the failed turn",
+        Some("failed-turn-successor"),
+        Some("queue"),
+    )
+    .await;
+    let queued = receive_send_response(&mut client, "send-failed-turn-successor").await;
+    assert_eq!(
+        queued.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "queued successor should be accepted: {queued}"
+    );
+    assert_eq!(
+        queued
+            .pointer("/payload/deliveryStatus")
+            .and_then(Value::as_str),
+        Some("queued"),
+        "successor should remain queued while the failing turn runs: {queued}"
+    );
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "agent_permission_response",
+            "agentId": agent_id.as_str(),
+            "requestId": permission_request_id.as_str(),
+            "response": {"behavior": "deny", "message": "denied by test"},
+        }),
+    )
+    .await;
+
+    let mut saw_initial_failed = false;
+    let mut status_after_failure = None;
+    let mut saw_successor_started = false;
+    let mut denied_successor_permission = false;
+    let mut saw_successor_failed = false;
+    let mut saw_final_error = false;
+    for _ in 0..128 {
+        let message = receive_session_message(&mut client).await;
+        if saw_initial_failed && !saw_successor_failed {
+            assert!(
+                !is_status(&message, "error"),
+                "daemon reported error while the dispatched queued successor was pending: {message}"
+            );
+        }
+        if !saw_initial_failed && is_stream_event(&message, "turn_failed") {
+            saw_initial_failed = true;
+            continue;
+        }
+        if saw_initial_failed
+            && status_after_failure.is_none()
+            && message.get("type").and_then(Value::as_str) == Some("agent_status")
+        {
+            status_after_failure = Some(message.clone());
+        }
+        saw_successor_started |= saw_initial_failed && is_stream_event(&message, "turn_started");
+        if saw_successor_started
+            && !denied_successor_permission
+            && message.get("type").and_then(Value::as_str) == Some("agent_permission_request")
+        {
+            denied_successor_permission = true;
+            let successor_request_id = message
+                .pointer("/payload/request/id")
+                .and_then(Value::as_str)
+                .expect("successor permission request id")
+                .to_owned();
+            send_session_message(
+                &mut client,
+                json!({
+                    "type": "agent_permission_response",
+                    "agentId": agent_id.as_str(),
+                    "requestId": successor_request_id.as_str(),
+                    "response": {"behavior": "deny", "message": "denied by test"},
+                }),
+            )
+            .await;
+        }
+        saw_successor_failed |= saw_successor_started && is_stream_event(&message, "turn_failed");
+        if saw_successor_failed && is_status(&message, "error") {
+            saw_final_error = true;
+            break;
+        }
+    }
+
+    assert!(saw_initial_failed, "missing failed turn event");
+    let status_after_failure =
+        status_after_failure.expect("missing agent status after the failed turn");
+    assert!(
+        is_status(&status_after_failure, "running"),
+        "failed turn with a dispatched successor should keep the agent running: {status_after_failure}"
+    );
+    assert!(
+        status_after_failure
+            .pointer("/payload/info/lastError")
+            .and_then(Value::as_str)
+            .is_some_and(|error| !error.is_empty()),
+        "failed turn should still record its error diagnostic: {status_after_failure}"
+    );
+    assert!(saw_successor_started, "queued successor turn did not start");
+    assert!(
+        denied_successor_permission,
+        "queued successor did not request permission"
+    );
+    assert!(saw_successor_failed, "queued successor turn did not fail");
+    assert!(
+        saw_final_error,
+        "agent did not report error after the queued successor itself failed"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_queued_successor_keeps_lifecycle_running_until_own_terminal() {
+    let Some(_) =
+        require_fake_claude("fast_queued_successor_keeps_lifecycle_running_until_own_terminal")
+    else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record_dir = workdir.path().join("fake-claude-record");
+    let interrupt_text = "fast interrupt trigger";
+    let queued_text = "fast queued successor";
+
+    initialize_agent_database(&home);
+    let mut create_message =
+        create_agent_message("create-fast-queued-successor", &cwd, "interrupt", None);
+    let env = create_message
+        .get_mut("env")
+        .and_then(Value::as_object_mut)
+        .expect("create message includes env");
+    env.insert(
+        "PASEO_FAKE_CLAUDE_RECORD_DIR".to_owned(),
+        Value::String(record_dir.to_string_lossy().into_owned()),
+    );
+    env.insert(
+        "PASEO_FAKE_CLAUDE_PARTIAL".to_owned(),
+        Value::String("0".to_owned()),
+    );
+    let agent_id =
+        create_agent_with_message(&mut client, "create-fast-queued-successor", create_message)
+            .await;
+
+    send_prompt(
+        &mut client,
+        "send-fast-successor-initial",
+        &agent_id,
+        "hold a turn open",
+    )
+    .await;
+    let initial = receive_send_response(&mut client, "send-fast-successor-initial").await;
+    assert_eq!(
+        initial
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "initial send should be accepted: {initial}"
+    );
+    wait_for_recorded_user_frames(&record_dir, 1).await;
+
+    enqueue_interrupt_owned_message(
+        &home,
+        &agent_id,
+        "fast-interrupt-trigger-message",
+        interrupt_text,
+    );
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "send_agent_message_request",
+            "requestId": "send-fast-queued-successor",
+            "agentId": agent_id.as_str(),
+            "text": queued_text,
+            "messageId": "fast-queued-successor-message",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    let mut queued_response = None;
+    let mut successful_completions = 0_u32;
+    let mut saw_initial_canceled = false;
+    let mut successor_starts = 0_u32;
+    let mut saw_final_idle = false;
+    for _ in 0..192 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("send-fast-queued-successor")
+        {
+            queued_response = Some(message.clone());
+        }
+        saw_initial_canceled |= is_stream_event(&message, "turn_canceled");
+        if saw_initial_canceled && is_stream_event(&message, "turn_started") {
+            successor_starts += 1;
+        }
+        if is_stream_event(&message, "turn_completed") {
+            successful_completions += 1;
+        }
+        if saw_initial_canceled && successful_completions < 2 {
+            assert!(
+                !is_status(&message, "idle"),
+                "daemon reported idle while a fast queued successor was still buffered: {message}"
+            );
+        }
+        saw_final_idle |= successful_completions == 2 && is_status(&message, "idle");
+        if queued_response.is_some()
+            && saw_initial_canceled
+            && successor_starts == 2
+            && successful_completions == 2
+            && saw_final_idle
+        {
+            break;
+        }
+    }
+
+    let queued = queued_response.expect("missing queued successor send response");
+    assert_eq!(
+        queued.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "queued successor should be accepted: {queued}"
+    );
+    assert_eq!(
+        queued
+            .pointer("/payload/deliveryStatus")
+            .and_then(Value::as_str),
+        Some("queued"),
+        "successor should be admitted through the queue: {queued}"
+    );
+    assert_eq!(
+        queued
+            .pointer("/payload/activeTurnBehavior")
+            .and_then(Value::as_str),
+        Some("queue"),
+        "successor should keep ordinary queue behavior: {queued}"
+    );
+    assert!(saw_initial_canceled, "missing initial turn cancellation");
+    assert_eq!(
+        successor_starts, 2,
+        "interrupt trigger and queued successor turns should both start"
+    );
+    assert_eq!(
+        successful_completions, 2,
+        "interrupt trigger and queued successor turns should both complete"
+    );
+    assert!(
+        saw_final_idle,
+        "agent did not become idle after the fast queued successor completed"
+    );
+    assert_eq!(
+        recorded_user_prompts(&record_dir, interrupt_text),
+        1,
+        "interrupt trigger should reach the fake CLI exactly once"
+    );
+    assert_eq!(
+        recorded_user_prompts(&record_dir, queued_text),
+        1,
+        "fast queued successor should reach the fake CLI exactly once"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_holds_queued_follow_up_until_next_direct_prompt() {
+    let Some(_) = require_fake_claude("cancel_holds_queued_follow_up_until_next_direct_prompt")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record_dir = workdir.path().join("fake-claude-record");
+
+    let mut create_message = create_agent_message("create-held-follow-up", &cwd, "interrupt", None);
+    create_message
+        .get_mut("env")
+        .and_then(Value::as_object_mut)
+        .expect("create message includes env")
+        .insert(
+            "PASEO_FAKE_CLAUDE_RECORD_DIR".to_owned(),
+            Value::String(record_dir.to_string_lossy().into_owned()),
+        );
+    let agent_id =
+        create_agent_with_message(&mut client, "create-held-follow-up", create_message).await;
+
+    send_prompt(
+        &mut client,
+        "send-held-follow-up-initial",
+        &agent_id,
+        "hold a turn open",
+    )
+    .await;
+    let mut initial_accepted = false;
+    let mut saw_initial_turn_started = false;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("send-held-follow-up-initial")
+        {
+            initial_accepted = message
+                .pointer("/payload/accepted")
+                .and_then(Value::as_bool)
+                == Some(true);
+        }
+        saw_initial_turn_started |= is_stream_event(&message, "turn_started");
+        if initial_accepted && saw_initial_turn_started {
+            break;
+        }
+    }
+    assert!(initial_accepted, "initial send should be accepted");
+    assert!(
+        saw_initial_turn_started,
+        "turn did not start before cancellation"
+    );
+    wait_for_recorded_user_frames(&record_dir, 1).await;
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-held-follow-up",
+        &agent_id,
+        "held follow-up",
+        Some("held-follow-up-message"),
+        Some("queue"),
+    )
+    .await;
+    let queued = receive_send_response(&mut client, "send-held-follow-up").await;
+    assert_eq!(
+        queued.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "queued follow-up should be accepted: {queued}"
+    );
+    assert_eq!(
+        queued
+            .pointer("/payload/deliveryStatus")
+            .and_then(Value::as_str),
+        Some("queued"),
+        "follow-up should remain queued while the first turn runs: {queued}"
+    );
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "cancel_agent_request",
+            "requestId": "cancel-held-follow-up",
+            "agentId": agent_id.as_str(),
+        }),
+    )
+    .await;
+
+    let mut saw_cancel_response = false;
+    let mut saw_turn_canceled = false;
+    let mut saw_idle = false;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("cancel-held-follow-up")
+        {
+            saw_cancel_response = true;
+        }
+        saw_turn_canceled |= is_stream_event(&message, "turn_canceled");
+        saw_idle |= is_status(&message, "idle");
+        if saw_cancel_response && saw_turn_canceled && saw_idle {
+            break;
+        }
+    }
+    assert!(saw_cancel_response, "missing cancel_agent_response");
+    assert!(saw_turn_canceled, "missing turn_canceled stream event");
+    assert!(saw_idle, "agent did not become idle after cancellation");
+
+    assert_no_turn_started_for_agent(&mut client, &agent_id, Duration::from_millis(250)).await;
+    assert_eq!(
+        recorded_user_frames(&record_dir).len(),
+        1,
+        "the canceled turn must not flush the held follow-up"
+    );
+
+    send_prompt(
+        &mut client,
+        "send-held-follow-up-release",
+        &agent_id,
+        "release with a direct prompt",
+    )
+    .await;
+    wait_for_recorded_user_frames(&record_dir, 3).await;
+    let prompts = recorded_user_frames(&record_dir)
+        .iter()
+        .filter_map(|frame| {
+            frame
+                .pointer("/message/content")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prompts.len(),
+        3,
+        "unexpected provider prompt order: {prompts:?}"
+    );
+    assert_eq!(prompts[0].as_str(), "hold a turn open");
+    assert_eq!(prompts[1].as_str(), "release with a direct prompt");
+    assert_eq!(prompts[2].as_str(), "held follow-up");
+
+    let mut direct_accepted = false;
+    let mut turn_started_count = 0usize;
+    let mut turn_completed_count = 0usize;
+    let mut saw_final_idle = false;
+    for _ in 0..128 {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("send-held-follow-up-release")
+        {
+            direct_accepted = message
+                .pointer("/payload/accepted")
+                .and_then(Value::as_bool)
+                == Some(true);
+        }
+        if is_stream_event(&message, "turn_started") {
+            turn_started_count += 1;
+        }
+        if is_stream_event(&message, "turn_completed") {
+            turn_completed_count += 1;
+        }
+        if direct_accepted && turn_completed_count >= 2 && is_status(&message, "idle") {
+            saw_final_idle = true;
+            break;
+        }
+    }
+
+    assert!(direct_accepted, "direct release prompt should be accepted");
+    assert!(
+        turn_started_count >= 2,
+        "direct and released follow-up turns should both start"
+    );
+    assert!(
+        turn_completed_count >= 2,
+        "direct and released follow-up turns should both complete"
+    );
+    assert!(
+        saw_final_idle,
+        "agent did not become idle after the released follow-up completed"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_send_uses_direct_receipt_and_queue_dispatch_completes_receipt() {
+    let Some(_) =
+        require_fake_claude("queued_send_uses_direct_receipt_and_queue_dispatch_completes_receipt")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record_dir = workdir.path().join("fake-claude-record");
+
+    let mut create_message = create_agent_message("create-shared-receipt", &cwd, "stream", None);
+    create_message
+        .get_mut("env")
+        .and_then(Value::as_object_mut)
+        .expect("create message includes env")
+        .insert(
+            "PASEO_FAKE_CLAUDE_RECORD_DIR".to_owned(),
+            Value::String(record_dir.to_string_lossy().into_owned()),
+        );
+    let agent_id =
+        create_agent_with_message(&mut client, "create-shared-receipt", create_message).await;
+
+    send_prompt_with_message_id(
+        &mut client,
+        "send-shared-direct",
+        &agent_id,
+        "say hello once",
+        Some("shared-receipt-direct"),
+    )
+    .await;
+    let direct = receive_send_response(&mut client, "send-shared-direct").await;
+    assert_eq!(
+        direct.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "direct send should be accepted: {direct}"
+    );
+    wait_for_recorded_user_frames(&record_dir, 1).await;
+    wait_for_agent_status(&mut client, &agent_id, "idle").await;
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-shared-conflict",
+        &agent_id,
+        "say something different",
+        Some("shared-receipt-direct"),
+        Some("queue"),
+    )
+    .await;
+    let conflict = receive_send_response(&mut client, "send-shared-conflict").await;
+    assert_eq!(
+        conflict
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(false),
+        "changed queued reuse should be rejected: {conflict}"
+    );
+    assert_eq!(
+        conflict.pointer("/payload/error").and_then(Value::as_str),
+        Some("agent_request_key_conflict")
+    );
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-shared-queued",
+        &agent_id,
+        "queued hello",
+        Some("shared-receipt-queued"),
+        Some("queue"),
+    )
+    .await;
+    let queued = receive_send_response(&mut client, "send-shared-queued").await;
+    assert_eq!(
+        queued.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "first queued send should be accepted: {queued}"
+    );
+    wait_for_recorded_user_frames(&record_dir, 2).await;
+    wait_for_agent_status(&mut client, &agent_id, "idle").await;
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-shared-queued-retry",
+        &agent_id,
+        "queued hello",
+        Some("shared-receipt-queued"),
+        Some("queue"),
+    )
+    .await;
+    let retry = receive_send_response(&mut client, "send-shared-queued-retry").await;
+    assert_eq!(
+        retry.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "completed queued retry should be accepted without dispatch: {retry}"
+    );
+
+    let duplicate_observed = timeout(
+        Duration::from_millis(200),
+        wait_for_recorded_user_frames(&record_dir, 3),
+    )
+    .await
+    .is_ok();
+    assert!(
+        !duplicate_observed,
+        "reused message ids dispatched another prompt"
+    );
+    assert_eq!(
+        recorded_user_frames(&record_dir).len(),
+        2,
+        "only the direct original and first queued send should reach the fake CLI"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_send_reuses_queue_owned_message_without_second_dispatch() {
+    let Some(_) =
+        require_fake_claude("direct_send_reuses_queue_owned_message_without_second_dispatch")
+    else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record_dir = workdir.path().join("fake-claude-record");
+    let queue_message_id = "queue-owned-direct-message";
+    let queue_text = "queued direct prompt";
+
+    initialize_agent_database(&home);
+    let mut create_message = create_agent_message(
+        "create-queue-owned-direct",
+        &cwd,
+        "interrupt-delayed-receipt",
+        None,
+    );
+    create_message
+        .get_mut("env")
+        .and_then(Value::as_object_mut)
+        .expect("create message includes env")
+        .insert(
+            "PASEO_FAKE_CLAUDE_RECORD_DIR".to_owned(),
+            Value::String(record_dir.to_string_lossy().into_owned()),
+        );
+    let agent_id =
+        create_agent_with_message(&mut client, "create-queue-owned-direct", create_message).await;
+
+    send_prompt(
+        &mut client,
+        "send-queue-owned-initial",
+        &agent_id,
+        "hold a turn open",
+    )
+    .await;
+    let initial = receive_send_response(&mut client, "send-queue-owned-initial").await;
+    assert_eq!(
+        initial
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "initial send should be accepted: {initial}"
+    );
+    wait_for_agent_status(&mut client, &agent_id, "running").await;
+
+    enqueue_interrupt_owned_message(&home, &agent_id, queue_message_id, queue_text);
+    assert_direct_send_follows_queue_owner(
+        &mut client,
+        &agent_id,
+        queue_message_id,
+        queue_text,
+        "send-queue-owned-conflict-queued",
+        "send-queue-owned-retry-queued",
+    )
+    .await;
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-queue-flush-trigger",
+        &agent_id,
+        "queue flush trigger",
+        Some("queue-flush-trigger"),
+        Some("queue"),
+    )
+    .await;
+    let trigger = receive_send_response(&mut client, "send-queue-flush-trigger").await;
+    assert_eq!(
+        trigger
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "queue flush trigger should be accepted: {trigger}"
+    );
+    wait_for_recorded_control_request(&record_dir, "interrupt").await;
+
+    assert_direct_send_follows_queue_owner(
+        &mut client,
+        &agent_id,
+        queue_message_id,
+        queue_text,
+        "send-queue-owned-conflict-dispatching",
+        "send-queue-owned-retry-dispatching",
+    )
+    .await;
+    assert_eq!(
+        recorded_user_prompts(&record_dir, queue_text),
+        0,
+        "the dispatching queue row should still own the prompt before the interrupt is released"
+    );
+
+    std::fs::write(record_dir.join("release-interrupt-receipt"), "release")
+        .expect("release the fake Claude interrupt receipt");
+    wait_for_recorded_user_prompt(&record_dir, queue_text).await;
+    let duplicate_observed = timeout(Duration::from_millis(200), async {
+        loop {
+            if recorded_user_prompts(&record_dir, queue_text) >= 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        !duplicate_observed,
+        "matching direct retry dispatched a second copy of the queue-owned prompt"
+    );
+    assert_eq!(
+        recorded_user_prompts(&record_dir, queue_text),
+        1,
+        "queue-owned prompt should reach the fake CLI exactly once"
+    );
+    assert_eq!(
+        recorded_user_prompts(&record_dir, "changed direct prompt"),
+        0,
+        "conflicting direct prompt should never reach the fake CLI"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_id_retry_with_only_surrounding_whitespace_difference_replays_without_dispatch() {
+    let Some(_) = require_fake_claude(
+        "message_id_retry_with_only_surrounding_whitespace_difference_replays_without_dispatch",
+    ) else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record_dir = workdir.path().join("fake-claude-record");
+
+    let mut create_message =
+        create_agent_message("create-whitespace-receipt", &cwd, "stream", None);
+    create_message
+        .get_mut("env")
+        .and_then(Value::as_object_mut)
+        .expect("create message includes env")
+        .insert(
+            "PASEO_FAKE_CLAUDE_RECORD_DIR".to_owned(),
+            Value::String(record_dir.to_string_lossy().into_owned()),
+        );
+    let agent_id =
+        create_agent_with_message(&mut client, "create-whitespace-receipt", create_message).await;
+
+    send_prompt_with_message_id(
+        &mut client,
+        "send-whitespace-original",
+        &agent_id,
+        "\u{feff}\u{3000}say hello once\u{2028}\n",
+        Some("whitespace-message-1"),
+    )
+    .await;
+    let original = receive_send_response(&mut client, "send-whitespace-original").await;
+    assert_eq!(
+        original
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "original send should be accepted: {original}"
+    );
+    wait_for_recorded_user_frames(&record_dir, 1).await;
+
+    send_prompt_with_message_id(
+        &mut client,
+        "send-whitespace-retry",
+        &agent_id,
+        "\t say hello once\u{feff}",
+        Some("whitespace-message-1"),
+    )
+    .await;
+    let retry = receive_send_response(&mut client, "send-whitespace-retry").await;
+    assert_eq!(
+        retry.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "whitespace-equivalent retry should replay the accepted outcome: {retry}"
+    );
+
+    let duplicate_observed = timeout(
+        Duration::from_millis(200),
+        wait_for_recorded_user_frames(&record_dir, 2),
+    )
+    .await
+    .is_ok();
+    assert!(
+        !duplicate_observed,
+        "whitespace-equivalent retry dispatched a second prompt"
+    );
+    assert_eq!(
+        recorded_user_frames(&record_dir).len(),
+        1,
+        "whitespace-equivalent retry must not dispatch another prompt"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_message_id_replays_without_second_dispatch_and_rejects_conflicts() {
+    let Some(_) = require_fake_claude(
+        "direct_message_id_replays_without_second_dispatch_and_rejects_conflicts",
+    ) else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record_dir = workdir.path().join("fake-claude-record");
+
+    let mut create_message = create_agent_message("create-dedupe", &cwd, "stream", None);
+    create_message
+        .get_mut("env")
+        .and_then(Value::as_object_mut)
+        .expect("create message includes env")
+        .insert(
+            "PASEO_FAKE_CLAUDE_RECORD_DIR".to_owned(),
+            Value::String(record_dir.to_string_lossy().into_owned()),
+        );
+    let agent_id = create_agent_with_message(&mut client, "create-dedupe", create_message).await;
+
+    send_prompt_with_message_id(
+        &mut client,
+        "send-dedupe-original",
+        &agent_id,
+        "say hello once",
+        Some("dedupe-message-1"),
+    )
+    .await;
+    let original = receive_send_response(&mut client, "send-dedupe-original").await;
+    assert_eq!(
+        original
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "original send should be accepted: {original}"
+    );
+    wait_for_recorded_user_frames(&record_dir, 1).await;
+
+    send_prompt_with_message_id(
+        &mut client,
+        "send-dedupe-retry",
+        &agent_id,
+        "say hello once",
+        Some("dedupe-message-1"),
+    )
+    .await;
+    let retry = receive_send_response(&mut client, "send-dedupe-retry").await;
+    assert_eq!(
+        retry.pointer("/payload/accepted").and_then(Value::as_bool),
+        Some(true),
+        "matching retry should replay the accepted outcome: {retry}"
+    );
+
+    send_prompt_with_message_id(
+        &mut client,
+        "send-dedupe-conflict",
+        &agent_id,
+        "say something different",
+        Some("dedupe-message-1"),
+    )
+    .await;
+    let conflict = receive_send_response(&mut client, "send-dedupe-conflict").await;
+    assert_eq!(
+        conflict
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(false),
+        "conflicting reuse should be rejected: {conflict}"
+    );
+    assert_eq!(
+        conflict.pointer("/payload/error").and_then(Value::as_str),
+        Some("agent_request_key_conflict")
+    );
+
+    let duplicate_observed = timeout(
+        Duration::from_millis(200),
+        wait_for_recorded_user_frames(&record_dir, 2),
+    )
+    .await
+    .is_ok();
+    assert!(
+        !duplicate_observed,
+        "matching retry or conflicting reuse dispatched a second prompt"
+    );
+    let user_frames = recorded_user_frames(&record_dir);
+    assert_eq!(
+        user_frames.len(),
+        1,
+        "matching retry and conflicting reuse must not dispatch another prompt: {user_frames:?}"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_fetch_agent_and_fetch_agents_include_live_permission_state() {
+    let Some(_) =
+        require_fake_claude("late_fetch_agent_and_fetch_agents_include_live_permission_state")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut creator = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let agent_id = create_agent(
+        &mut creator,
+        "create-live-permission",
+        &cwd,
+        "permission-allow",
+    )
+    .await;
+
+    send_prompt(
+        &mut creator,
+        "send-live-permission",
+        &agent_id,
+        "run a tool that needs permission",
+    )
+    .await;
+    let mut permission_request_id = None;
+    for _ in 0..64 {
+        let message = receive_session_message(&mut creator).await;
+        if message.get("type").and_then(Value::as_str) == Some("agent_permission_request") {
+            permission_request_id = message
+                .pointer("/payload/request/id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            break;
+        }
+    }
+    let permission_request_id =
+        permission_request_id.expect("permission request should be pending before the late fetch");
+
+    let mut late_client = connect_with_hello(handle.local_addr()).await;
+    send_session_message(
+        &mut late_client,
+        json!({
+            "type": "fetch_agent_request",
+            "requestId": "fetch-live-permission",
+            "agentId": agent_id,
+        }),
+    )
+    .await;
+    let fetch = receive_session_type(&mut late_client, "fetch_agent_response").await;
+    let agent = fetch
+        .pointer("/payload/agent")
+        .expect("fetch_agent response should include the agent");
+    assert!(
+        agent
+            .pointer("/activeTurn/turnId")
+            .is_some_and(Value::is_string),
+        "fetch_agent should include the live active turn: {agent}"
+    );
+    assert!(
+        agent
+            .pointer("/pendingPermissions")
+            .and_then(Value::as_array)
+            .is_some_and(|permissions| permissions.iter().any(|permission| {
+                permission.get("id").and_then(Value::as_str) == Some(permission_request_id.as_str())
+            })),
+        "fetch_agent should include the pending permission: {agent}"
+    );
+
+    send_session_message(
+        &mut late_client,
+        json!({
+            "type": "fetch_agents_request",
+            "requestId": "list-live-permission",
+            "page": {"limit": 20}
+        }),
+    )
+    .await;
+    let list = receive_session_type(&mut late_client, "fetch_agents_response").await;
+    let entries = list
+        .pointer("/payload/entries")
+        .and_then(Value::as_array)
+        .expect("fetch_agents response should include entries");
+    let entry = entries
+        .iter()
+        .find(|entry| entry.pointer("/agent/id").and_then(Value::as_str) == Some(agent_id.as_str()))
+        .expect("created agent should appear in fetch_agents");
+    assert!(
+        entry
+            .pointer("/agent/activeTurn/turnId")
+            .is_some_and(Value::is_string),
+        "fetch_agents should include the live active turn: {entry}"
+    );
+    assert!(
+        entry
+            .pointer("/agent/pendingPermissions")
+            .and_then(Value::as_array)
+            .is_some_and(|permissions| permissions.iter().any(|permission| {
+                permission.get("id").and_then(Value::as_str) == Some(permission_request_id.as_str())
+            })),
+        "fetch_agents should include the pending permission: {entry}"
+    );
+
+    shutdown_cleanly(handle).await;
+}

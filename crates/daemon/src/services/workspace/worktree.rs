@@ -1,0 +1,1159 @@
+//! Worktree-backed workspace provisioning: the local-git subset of upstream
+//! `createPaseoWorktree` (packages/server/src/server/paseo-worktree-service.ts:79) and
+//! `createWorktreeCore` (packages/server/src/server/worktree-core.ts:95).
+//!
+//! The worktree itself is created by `paseo_core::workspace_provisioning::create_paseo_worktree`
+//! at the upstream layout `$PASEO_HOME/worktrees/<project hash>/<slug>`, then registered as a
+//! Paseo-owned `worktree` workspace. Change-request (pull request) sources need a forge and a
+//! remote fetch, and are rejected as unsupported before any git work starts.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use paseo_core::get_pid_lock_info;
+use paseo_core::paths::{are_equivalent_paths, last_path_segment};
+use paseo_core::registry::{
+    ProjectAllocationInput, ProjectKind, ProjectRecord, ProjectRegistry, WorkspaceKind,
+    WorkspaceRecord, WorkspaceRegistry, apply_metadata_patch, create_workspace_record,
+    get_or_create_active_project,
+};
+use paseo_core::workspace_provisioning::{
+    GitClient, SystemProcessRunner, WorktreeSource, create_paseo_worktree_from_source,
+    expand_tilde, is_paseo_owned_worktree_path, slugify, validate_branch_slug,
+};
+use paseo_protocol::{EntityMetadata, WorktreeAction};
+
+use super::{MVP_UNSUPPORTED_CODE, MVP_UNSUPPORTED_MESSAGE, derive_project_key_for_checkout};
+use crate::router::iso8601_utc_now;
+
+/// Upstream `WorktreeWireErrorCode` (packages/server/src/server/worktree-errors.ts:4).
+const UNKNOWN_CODE: &str = "unknown";
+const UNKNOWN_BRANCH_CODE: &str = "unknown_branch";
+const MISSING_CHECKOUT_TARGET_CODE: &str = "missing_checkout_target";
+/// Upstream `SessionRequestError("source_required")` (session.ts:8206).
+const SOURCE_REQUIRED_CODE: &str = "source_required";
+const PROJECT_NOT_FOUND_CODE: &str = "project_not_found";
+
+/// Upstream `conventional` default-branch candidates (utils/worktree-base-ref.ts:5).
+const CONVENTIONAL_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
+
+/// One request to create a worktree-backed workspace, from either a `workspace.create.request`
+/// worktree source or an agent-create `worktree` target.
+pub(crate) struct WorktreeRequest {
+    pub cwd: Option<String>,
+    pub project_id: Option<String>,
+    pub worktree_slug: Option<String>,
+    pub action: Option<WorktreeAction>,
+    pub ref_name: Option<String>,
+    pub base_branch: Option<String>,
+    pub branch_name: Option<String>,
+    /// The request names a change request (`checkoutSource` / `githubPrNumber`).
+    pub change_request: bool,
+    pub workspace_id: String,
+    pub title: Option<String>,
+    pub metadata: Option<EntityMetadata>,
+    pub background: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct WorktreeError {
+    pub message: String,
+    pub code: &'static str,
+}
+
+impl WorktreeError {
+    fn new(message: impl Into<String>, code: &'static str) -> Self {
+        Self {
+            message: message.into(),
+            code,
+        }
+    }
+
+    fn unknown(message: impl Into<String>) -> Self {
+        Self::new(message, UNKNOWN_CODE)
+    }
+}
+
+/// A created worktree and the workspace registered for it.
+#[derive(Clone, Debug)]
+pub(crate) struct ProvisionedWorktree {
+    pub workspace: WorkspaceRecord,
+    pub project: ProjectRecord,
+    repo_cwd: PathBuf,
+    worktree_root: PathBuf,
+}
+
+/// The request names a change request, which the MVP does not check out.
+pub(crate) fn change_request_unsupported() -> WorktreeError {
+    WorktreeError::new(
+        format!("change-request worktree checkout is {MVP_UNSUPPORTED_MESSAGE}"),
+        MVP_UNSUPPORTED_CODE,
+    )
+}
+
+/// Create the worktree and register its workspace. A failure after the worktree exists removes
+/// it again, like upstream `rollbackCreatedPaseoWorktree` (paseo-worktree-service.ts:138).
+pub(crate) fn provision_worktree_workspace(
+    paseo_home: &Path,
+    projects: &ProjectRegistry,
+    workspaces: &WorkspaceRegistry,
+    request: &WorktreeRequest,
+) -> Result<ProvisionedWorktree, WorktreeError> {
+    if request.change_request {
+        return Err(change_request_unsupported());
+    }
+    let source_cwd = resolve_source_cwd(projects, request)?;
+    let git = GitClient {
+        runner: SystemProcessRunner,
+    };
+    // Upstream `WorkspaceGitService.resolveRepoRoot` (workspace-git-service.ts:1107).
+    let checkout = git
+        .checkout(&source_cwd)
+        .map_err(|_| WorktreeError::unknown("Create worktree requires a git repository"))?;
+    let repo_root = if is_paseo_owned_worktree_path(&checkout.root_path, paseo_home, None) {
+        checkout
+            .main_repo_root
+            .clone()
+            .unwrap_or_else(|| checkout.root_path.clone())
+    } else {
+        checkout.root_path.clone()
+    };
+
+    // Upstream resolves the creation intent, and with it the default base, from the repository
+    // root (worktree-core.ts:85-110) and runs the git provisioning there too (worktree-core.ts:
+    // 169-179); the source cwd only selects the mapped subdirectory and the seeded config.
+    let repo_cwd = PathBuf::from(&repo_root);
+    let (slug, source) = resolve_creation_intent(&repo_cwd, request)?;
+    let created = create_paseo_worktree_from_source(
+        &git,
+        &repo_cwd,
+        &source_cwd,
+        paseo_home,
+        None,
+        &slug,
+        source,
+    )
+    .map_err(map_create_error)?;
+
+    let registered = register_worktree_workspace(
+        paseo_home,
+        projects,
+        workspaces,
+        request,
+        &source_cwd,
+        &repo_root,
+        &created,
+    );
+    match registered {
+        Ok((workspace, project)) => Ok(ProvisionedWorktree {
+            workspace,
+            project,
+            repo_cwd,
+            worktree_root: created.worktree_root,
+        }),
+        Err(error) => {
+            remove_worktree(&repo_cwd, &created.worktree_root);
+            Err(error)
+        }
+    }
+}
+
+/// Undo a provisioned worktree whose agent could not be created: remove the worktree and
+/// archive its workspace, like upstream `cleanupCreatedWorktreeAfterFailedAgentCreate`
+/// (agent/create-agent-lifecycle-dispatch.ts:122).
+pub(crate) fn rollback_provisioned_worktree(
+    workspaces: &WorkspaceRegistry,
+    provisioned: &ProvisionedWorktree,
+) -> io::Result<()> {
+    remove_worktree(&provisioned.repo_cwd, &provisioned.worktree_root);
+    workspaces
+        .archive(&provisioned.workspace.workspace_id, iso8601_utc_now())
+        .map(|_| ())
+}
+
+fn remove_worktree(repo_cwd: &Path, worktree_root: &Path) {
+    let path = worktree_root.to_string_lossy().into_owned();
+    let _ = run_git(repo_cwd, &["worktree", "remove", "--force", &path]);
+    if worktree_root.exists() {
+        let _ = std::fs::remove_dir_all(worktree_root);
+    }
+    let _ = run_git(repo_cwd, &["worktree", "prune"]);
+}
+
+/// Upstream `resolveWorktreeSourceCwd` (packages/server/src/server/workspace-source.ts:9).
+fn resolve_source_cwd(
+    projects: &ProjectRegistry,
+    request: &WorktreeRequest,
+) -> Result<PathBuf, WorktreeError> {
+    if let Some(cwd) = request.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+        return Ok(PathBuf::from(super::resolve_directory_path(cwd)));
+    }
+    let Some(project_id) = request.project_id.as_deref() else {
+        return Err(WorktreeError::new(
+            "cwd or projectId is required for a worktree-backed workspace",
+            SOURCE_REQUIRED_CODE,
+        ));
+    };
+    let project = projects
+        .get(project_id)
+        .map_err(|error| {
+            WorktreeError::unknown(format!("failed to read project registry: {error}"))
+        })?
+        .filter(|project| project.archived_at.as_option().is_none())
+        .ok_or_else(|| {
+            WorktreeError::new(
+                format!("Project not found: {project_id}"),
+                PROJECT_NOT_FOUND_CODE,
+            )
+        })?;
+    Ok(PathBuf::from(expand_tilde(&project.root_path)))
+}
+
+/// Upstream `toIntentInput` + `resolveWorktreeCreationIntent` + slug selection
+/// (worktree-core.ts:100-135, 192-224; resolve-worktree-creation-intent.ts:95-165) for sources
+/// without a change request.
+fn resolve_creation_intent(
+    repo_root: &Path,
+    request: &WorktreeRequest,
+) -> Result<(String, WorktreeSource), WorktreeError> {
+    let requested_slug = request
+        .worktree_slug
+        .as_deref()
+        .filter(|slug| !slug.is_empty())
+        .map(normalize_worktree_slug)
+        .transpose()?;
+
+    if request.action == Some(WorktreeAction::Checkout) {
+        let branch_name = request
+            .ref_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                WorktreeError::new(
+                    "action \"checkout\" requires refName or checkoutSource",
+                    MISSING_CHECKOUT_TARGET_CODE,
+                )
+            })?
+            .to_owned();
+        let slug = match requested_slug {
+            Some(slug) => slug,
+            None => normalize_worktree_slug(&branch_name)?,
+        };
+        return Ok((slug, WorktreeSource::CheckoutBranch { branch_name }));
+    }
+
+    let requested_branch = request
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_owned);
+    let name_seed = match &requested_slug {
+        Some(slug) => slug.clone(),
+        None => normalize_worktree_slug(&create_name_id())?,
+    };
+    let branch_name = requested_branch.unwrap_or(name_seed);
+    let slug = match requested_slug {
+        Some(slug) => slug,
+        None => normalize_worktree_slug(&branch_name)?,
+    };
+    // A supplied base, even a blank one, is validated by the core; only an omitted one defaults.
+    let base_ref = match request.ref_name.clone().or(request.base_branch.clone()) {
+        Some(base) => base,
+        None => resolve_repository_default_base_ref(repo_root)
+            .map_err(|error| WorktreeError::unknown(error.to_string()))?
+            .ok_or_else(|| WorktreeError::unknown("Unable to resolve repository default branch"))?,
+    };
+    Ok((
+        slug,
+        WorktreeSource::BranchOff {
+            base_ref,
+            branch_name,
+            start_point: None,
+        },
+    ))
+}
+
+/// Upstream `normalizeWorktreeSlug` (worktree-core.ts:359-369).
+fn normalize_worktree_slug(value: &str) -> Result<String, WorktreeError> {
+    let slug = slugify(value);
+    validate_branch_slug(&slug)
+        .map_err(|error| WorktreeError::unknown(format!("Invalid worktree name: {error}")))?;
+    Ok(slug)
+}
+
+const NAME_ADJECTIVES: [&str; 16] = [
+    "amber", "brave", "calm", "clever", "eager", "gentle", "happy", "jolly", "lively", "lucky",
+    "mellow", "nimble", "proud", "quiet", "rapid", "sunny",
+];
+const NAME_NOUNS: [&str; 16] = [
+    "badger", "comet", "falcon", "forest", "harbor", "lynx", "meadow", "otter", "panda", "pebble",
+    "river", "robin", "spruce", "tiger", "valley", "willow",
+];
+
+/// A random two-word name, standing in for upstream's `createNameId()` (mnemonic-id) when a
+/// branch-off names neither a slug nor a branch. Collisions resolve to unique names in the core.
+fn create_name_id() -> String {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    format!(
+        "{}-{}",
+        NAME_ADJECTIVES[usize::from(bytes[0]) % NAME_ADJECTIVES.len()],
+        NAME_NOUNS[usize::from(bytes[1]) % NAME_NOUNS.len()]
+    )
+}
+
+fn map_create_error(error: io::Error) -> WorktreeError {
+    let message = error.to_string();
+    if error.kind() == io::ErrorKind::NotFound && message.starts_with("unknown branch") {
+        WorktreeError::new(message, UNKNOWN_BRANCH_CODE)
+    } else {
+        WorktreeError::unknown(message)
+    }
+}
+
+/// Upstream `createWorkspaceForWorktree` (workspace-provisioning-service.ts:324) with the
+/// `created_worktree` placement (workspace-registry-model.ts:83).
+fn register_worktree_workspace(
+    paseo_home: &Path,
+    projects: &ProjectRegistry,
+    workspaces: &WorkspaceRegistry,
+    request: &WorktreeRequest,
+    source_cwd: &Path,
+    repo_root: &str,
+    created: &paseo_core::workspace_provisioning::CreatedWorktree,
+) -> Result<(WorkspaceRecord, ProjectRecord), WorktreeError> {
+    let project = resolve_source_project(
+        paseo_home,
+        projects,
+        workspaces,
+        request.project_id.as_deref(),
+        &source_cwd.to_string_lossy(),
+        repo_root,
+    )?;
+    let now = iso8601_utc_now();
+    let cwd = created.workspace_cwd.to_string_lossy().into_owned();
+    let branch = Some(created.branch_name.clone()).filter(|branch| !branch.is_empty());
+    let display_name = branch.clone().unwrap_or_else(|| cwd.clone());
+    let mut record = create_workspace_record(
+        project.project_id.clone(),
+        cwd,
+        WorkspaceKind::Worktree,
+        display_name,
+        now,
+    );
+    record.workspace_id = request.workspace_id.clone();
+    record.branch = branch;
+    record.worktree_root = Some(created.worktree_root.to_string_lossy().into_owned());
+    record.base_branch = created.base_ref.clone();
+    record.is_paseo_owned_worktree = true;
+    record.main_repo_root = Some(repo_root.to_owned());
+    record.title = request
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
+    record.background = request.background;
+    if let Some(metadata) = &request.metadata {
+        let patch: paseo_core::registry::JsonObject = metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        apply_metadata_patch(&mut record.metadata, patch);
+    }
+    workspaces.upsert(record.clone()).map_err(|error| {
+        WorktreeError::unknown(format!("failed to update workspace registry: {error}"))
+    })?;
+    Ok((record, project))
+}
+
+/// Upstream `resolveSourceProjectForWorktree` (workspace-provisioning-service.ts:369).
+fn resolve_source_project(
+    paseo_home: &Path,
+    projects: &ProjectRegistry,
+    workspaces: &WorkspaceRegistry,
+    project_id: Option<&str>,
+    source_cwd: &str,
+    repo_root: &str,
+) -> Result<ProjectRecord, WorktreeError> {
+    let registry_error = |error: io::Error| {
+        WorktreeError::unknown(format!("failed to update project registry: {error}"))
+    };
+    if let Some(project_id) = project_id {
+        let project = projects
+            .get(project_id)
+            .map_err(registry_error)?
+            .ok_or_else(|| {
+                WorktreeError::new(
+                    format!("Unknown project: {project_id}"),
+                    PROJECT_NOT_FOUND_CODE,
+                )
+            })?;
+        if project.archived_at.as_option().is_some() {
+            return Err(WorktreeError::new(
+                format!("Archived project: {project_id}"),
+                PROJECT_NOT_FOUND_CODE,
+            ));
+        }
+        return refresh_project(paseo_home, projects, project);
+    }
+
+    let active = workspaces.list_active().map_err(|error| {
+        WorktreeError::unknown(format!("failed to read workspace registry: {error}"))
+    })?;
+    let source_workspace = active
+        .iter()
+        .find(|workspace| are_equivalent_paths(&workspace.cwd, source_cwd))
+        .or_else(|| {
+            active
+                .iter()
+                .find(|workspace| are_equivalent_paths(&workspace.cwd, repo_root))
+        });
+    if let Some(workspace) = source_workspace
+        && let Some(project) = projects
+            .get(&workspace.project_id)
+            .map_err(registry_error)?
+    {
+        return refresh_project(paseo_home, projects, project);
+    }
+
+    get_or_create_active_project(
+        projects,
+        ProjectAllocationInput {
+            root_path: repo_root.to_owned(),
+            kind: ProjectKind::Git,
+            display_name: last_path_segment(repo_root),
+            project_key: project_key_for_root(paseo_home, repo_root),
+            timestamp: iso8601_utc_now(),
+        },
+    )
+    .map_err(registry_error)
+}
+
+/// Upstream `refreshProjectKind` (workspace-provisioning-service.ts:638).
+fn refresh_project(
+    paseo_home: &Path,
+    projects: &ProjectRegistry,
+    project: ProjectRecord,
+) -> Result<ProjectRecord, WorktreeError> {
+    let git = GitClient {
+        runner: SystemProcessRunner,
+    };
+    let is_git = git.checkout(Path::new(&project.root_path)).is_ok();
+    let kind = if is_git {
+        ProjectKind::Git
+    } else {
+        ProjectKind::NonGit
+    };
+    let project_key = project_key_for_root(paseo_home, &project.root_path);
+    if project.kind == kind && project.project_key == project_key {
+        return Ok(project);
+    }
+    let now = iso8601_utc_now();
+    projects
+        .update_with(&project.project_id, |record| {
+            record.kind = kind;
+            record.project_key = project_key.clone();
+            record.updated_at = now.clone();
+        })
+        .map_err(|error| {
+            WorktreeError::unknown(format!("failed to update project registry: {error}"))
+        })?
+        .ok_or_else(|| WorktreeError::new("Project not found", PROJECT_NOT_FOUND_CODE))
+}
+
+fn project_key_for_root(paseo_home: &Path, root: &str) -> Option<String> {
+    let git = GitClient {
+        runner: SystemProcessRunner,
+    };
+    let checkout = git.checkout(Path::new(root)).ok();
+    let server_id = get_pid_lock_info(paseo_home)
+        .ok()
+        .flatten()
+        .and_then(|info| info.server_id)
+        .flatten();
+    derive_project_key_for_checkout(root, checkout.as_ref(), server_id.as_deref())
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> io::Result<Output> {
+    Command::new("git").args(args).current_dir(cwd).output()
+}
+
+fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {
+    let output = run_git(cwd, args)?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Upstream `readRefs` snapshot (utils/worktree-base-ref.ts:22).
+struct RefSnapshot {
+    refs: HashSet<String>,
+    upstreams: HashMap<String, String>,
+    /// Remote name to the ref its `HEAD` points at, ordered by remote name.
+    heads: BTreeMap<String, String>,
+    remotes: Vec<String>,
+}
+
+impl RefSnapshot {
+    fn read(cwd: &Path) -> io::Result<Self> {
+        let listing = git_stdout(
+            cwd,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(symref)%00%(upstream)%00%(upstream:remoteref)",
+                "refs/heads/",
+                "refs/remotes/",
+            ],
+        )?;
+        let mut remotes: Vec<String> = git_stdout(cwd, &["remote"])?
+            .lines()
+            .filter(|remote| !remote.is_empty())
+            .map(str::to_owned)
+            .collect();
+        remotes.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        let mut refs = HashSet::new();
+        let mut upstreams = HashMap::new();
+        let mut symrefs = Vec::new();
+        for line in listing.lines().filter(|line| !line.is_empty()) {
+            let mut fields = line.split('\0');
+            let reference = fields.next().unwrap_or_default().to_owned();
+            let symref = fields.next().unwrap_or_default();
+            let upstream = fields.next().unwrap_or_default();
+            let upstream_source = fields.next().unwrap_or_default();
+            if !symref.is_empty() {
+                symrefs.push((reference.clone(), symref.to_owned()));
+            }
+            // A branch stands for its upstream only when the remote branch has the same name.
+            if !upstream.is_empty() && upstream_source == reference {
+                upstreams.insert(reference.clone(), upstream.to_owned());
+            }
+            refs.insert(reference);
+        }
+        let mut heads = BTreeMap::new();
+        for (reference, target) in symrefs {
+            let Some(remote) = reference
+                .strip_prefix("refs/remotes/")
+                .and_then(|rest| rest.strip_suffix("/HEAD"))
+            else {
+                continue;
+            };
+            if target.starts_with("refs/remotes/") && refs.contains(&target) {
+                heads.insert(remote.to_owned(), target);
+            }
+        }
+        Ok(Self {
+            refs,
+            upstreams,
+            heads,
+            remotes,
+        })
+    }
+
+    fn tracked(&self, branch: &str) -> Option<String> {
+        self.upstreams
+            .get(&format!("refs/heads/{branch}"))
+            .filter(|upstream| {
+                upstream.starts_with("refs/remotes/") && self.refs.contains(*upstream)
+            })
+            .cloned()
+    }
+
+    fn remote_for_branch(&self, branch: &str) -> Option<String> {
+        let cached = |remote: &str| {
+            let reference = format!("refs/remotes/{remote}/{branch}");
+            self.refs.contains(&reference).then_some(reference)
+        };
+        if let Some(origin) = cached("origin") {
+            return Some(origin);
+        }
+        let matches: Vec<String> = self
+            .remotes
+            .iter()
+            .filter_map(|remote| cached(remote))
+            .collect();
+        (matches.len() == 1).then(|| matches[0].clone())
+    }
+}
+
+fn current_branch(cwd: &Path) -> io::Result<Option<String>> {
+    let output = run_git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!branch.is_empty()).then_some(branch))
+}
+
+/// Upstream `resolveRepositoryDefaultBaseRef` / `defaultRef` (utils/worktree-base-ref.ts:76-121):
+/// the ref a new branch starts from when the request names no base.
+fn resolve_repository_default_base_ref(cwd: &Path) -> io::Result<Option<String>> {
+    let snapshot = RefSnapshot::read(cwd)?;
+    if let Some(origin) = snapshot.heads.get("origin") {
+        let branch = origin
+            .strip_prefix("refs/remotes/origin/")
+            .unwrap_or(origin);
+        return Ok(Some(
+            snapshot.tracked(branch).unwrap_or_else(|| origin.clone()),
+        ));
+    }
+    if snapshot.heads.len() == 1 {
+        return Ok(snapshot.heads.values().next().cloned());
+    }
+    if snapshot.heads.len() > 1 {
+        let current = current_branch(cwd)?;
+        let preferred: HashSet<String> = CONVENTIONAL_BRANCHES
+            .iter()
+            .map(|branch| (*branch).to_owned())
+            .chain(current)
+            .filter_map(|branch| snapshot.tracked(&branch))
+            .filter_map(|reference| {
+                snapshot
+                    .heads
+                    .iter()
+                    .find(|(remote, _)| reference.starts_with(&format!("refs/remotes/{remote}/")))
+                    .map(|(_, target)| target.clone())
+            })
+            .collect();
+        if preferred.len() == 1 {
+            return Ok(preferred.into_iter().next());
+        }
+        return Ok(snapshot
+            .heads
+            .get("upstream")
+            .or_else(|| snapshot.heads.values().next())
+            .cloned());
+    }
+    for branch in CONVENTIONAL_BRANCHES {
+        if let Some(reference) = snapshot
+            .tracked(branch)
+            .or_else(|| snapshot.remote_for_branch(branch))
+        {
+            return Ok(Some(reference));
+        }
+    }
+    let locals: Vec<&String> = snapshot
+        .refs
+        .iter()
+        .filter(|reference| reference.starts_with("refs/heads/"))
+        .collect();
+    let conventional_local = CONVENTIONAL_BRANCHES
+        .iter()
+        .find(|branch| snapshot.refs.contains(&format!("refs/heads/{branch}")));
+    let selected = if let Some(branch) = conventional_local {
+        Some(format!("refs/heads/{branch}"))
+    } else if locals.len() == 1 {
+        Some(locals[0].clone())
+    } else {
+        current_branch(cwd)?
+            .map(|branch| format!("refs/heads/{branch}"))
+            .filter(|reference| snapshot.refs.contains(reference))
+    };
+    Ok(selected.map(|selected| {
+        let branch = selected.strip_prefix("refs/heads/").unwrap_or(&selected);
+        snapshot.tracked(branch).unwrap_or_else(|| selected.clone())
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = run_git(dir, args).expect("git must run");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo(dir: &Path, branch: &str) {
+        git(dir, &["init", "-b", branch]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        std::fs::write(dir.join("README.md"), "root").expect("write README");
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "init"]);
+    }
+
+    #[test]
+    fn default_base_ref_prefers_conventional_local_branch() {
+        let repo = tempfile::tempdir().expect("temp repo");
+        init_repo(repo.path(), "main");
+        git(repo.path(), &["checkout", "-b", "feature"]);
+        assert_eq!(
+            resolve_repository_default_base_ref(repo.path()).expect("default base"),
+            Some("refs/heads/main".to_owned())
+        );
+    }
+
+    #[test]
+    fn default_base_ref_uses_current_branch_without_conventional_name() {
+        let repo = tempfile::tempdir().expect("temp repo");
+        init_repo(repo.path(), "work");
+        git(repo.path(), &["branch", "other"]);
+        assert_eq!(
+            resolve_repository_default_base_ref(repo.path()).expect("default base"),
+            Some("refs/heads/work".to_owned())
+        );
+    }
+
+    #[test]
+    fn default_base_ref_prefers_origin_head() {
+        let origin = tempfile::tempdir().expect("temp origin");
+        let repo = tempfile::tempdir().expect("temp repo");
+        git(origin.path(), &["init", "--bare", "-b", "trunk"]);
+        init_repo(repo.path(), "trunk");
+        let origin_path = origin.path().to_string_lossy().into_owned();
+        git(repo.path(), &["remote", "add", "origin", &origin_path]);
+        git(repo.path(), &["push", "origin", "trunk"]);
+        git(repo.path(), &["remote", "set-head", "origin", "trunk"]);
+        assert_eq!(
+            resolve_repository_default_base_ref(repo.path()).expect("default base"),
+            Some("refs/remotes/origin/trunk".to_owned())
+        );
+    }
+
+    fn git_output(dir: &Path, args: &[&str]) -> String {
+        String::from_utf8_lossy(
+            run_git(dir, args)
+                .expect("git must run")
+                .stdout
+                .trim_ascii(),
+        )
+        .into_owned()
+    }
+
+    fn worktree_request(cwd: &Path, slug: &str) -> WorktreeRequest {
+        WorktreeRequest {
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            project_id: None,
+            worktree_slug: Some(slug.to_owned()),
+            action: None,
+            ref_name: None,
+            base_branch: None,
+            branch_name: None,
+            change_request: false,
+            workspace_id: paseo_core::registry::generate_workspace_id(),
+            title: None,
+            metadata: None,
+            background: false,
+        }
+    }
+
+    fn provision(
+        home: &Path,
+        registries: &crate::services::SharedRegistries,
+        request: &WorktreeRequest,
+    ) -> Result<ProvisionedWorktree, WorktreeError> {
+        provision_worktree_workspace(home, &registries.projects, &registries.workspaces, request)
+    }
+
+    fn registered_worktree_count(repo: &Path) -> usize {
+        git_output(repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subdirectory_symlinked_outside_on_target_branch_is_rejected_before_seeding() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let repo = tempfile::tempdir().expect("temp repo");
+        let outside = tempfile::tempdir().expect("temp outside directory");
+        init_repo(repo.path(), "main");
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).expect("create subdirectory");
+        std::fs::write(sub.join("paseo.json"), "{}").expect("write paseo.json");
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-m", "sub"]);
+        git(repo.path(), &["checkout", "-b", "escape"]);
+        git(repo.path(), &["rm", "-r", "-q", "sub"]);
+        std::os::unix::fs::symlink(outside.path(), &sub).expect("symlink subdirectory");
+        git(repo.path(), &["add", "sub"]);
+        git(repo.path(), &["commit", "-m", "escape"]);
+        git(repo.path(), &["checkout", "main"]);
+        assert!(sub.join("paseo.json").is_file(), "main keeps the real dir");
+
+        let registries = crate::services::SharedRegistries::new(home.path());
+        let mut request = worktree_request(&sub, "escape");
+        request.action = Some(WorktreeAction::Checkout);
+        request.ref_name = Some("escape".to_owned());
+        let error = provision(home.path(), &registries, &request)
+            .expect_err("a subdirectory resolving outside the worktree must be rejected");
+
+        assert!(
+            error.message.contains("resolves outside the new worktree"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path())
+                .expect("read outside directory")
+                .count(),
+            0,
+            "nothing may be written outside the worktree"
+        );
+        assert!(
+            registries
+                .workspaces
+                .list_active()
+                .expect("list workspaces")
+                .is_empty(),
+            "no workspace may be registered"
+        );
+        assert_eq!(registered_worktree_count(repo.path()), 1);
+        let worktrees = home.path().join("worktrees");
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(&worktrees)
+            .map(|projects| {
+                projects
+                    .flat_map(|project| {
+                        std::fs::read_dir(project.expect("project entry").path())
+                            .expect("project dir")
+                    })
+                    .map(|entry| entry.expect("worktree entry").path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "worktree must be rolled back: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn branch_off_from_owned_worktree_defaults_to_main_checkout_base() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let repo = tempfile::tempdir().expect("temp repo");
+        init_repo(repo.path(), "work");
+        git(repo.path(), &["branch", "other"]);
+        let registries = crate::services::SharedRegistries::new(home.path());
+
+        let first = provision(
+            home.path(),
+            &registries,
+            &worktree_request(repo.path(), "feat-one"),
+        )
+        .expect("first worktree");
+        assert_eq!(
+            first.workspace.base_branch.as_deref(),
+            Some("refs/heads/work")
+        );
+        let first_cwd = PathBuf::from(&first.workspace.cwd);
+        std::fs::write(first_cwd.join("feature.txt"), "feature").expect("write feature");
+        git(&first_cwd, &["add", "."]);
+        git(&first_cwd, &["commit", "-m", "feature"]);
+
+        let second = provision(
+            home.path(),
+            &registries,
+            &worktree_request(&first_cwd, "feat-two"),
+        )
+        .expect("second worktree");
+        assert_eq!(
+            second.workspace.base_branch.as_deref(),
+            Some("refs/heads/work"),
+            "the default base comes from the main checkout, not the source worktree"
+        );
+        assert_eq!(
+            git_output(Path::new(&second.workspace.cwd), &["rev-parse", "HEAD"]),
+            git_output(repo.path(), &["rev-parse", "refs/heads/work"])
+        );
+    }
+
+    /// A clone of a bare origin whose `main` advanced after the clone's last fetch.
+    /// Returns (origin, pusher, clone parent) and the clone path.
+    fn clone_behind_origin() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        PathBuf,
+        String,
+    ) {
+        let origin = tempfile::tempdir().expect("temp origin");
+        let pusher = tempfile::tempdir().expect("temp pusher");
+        let parent = tempfile::tempdir().expect("temp clone parent");
+        git(origin.path(), &["init", "--bare", "-b", "main"]);
+        init_repo(pusher.path(), "main");
+        let origin_path = origin.path().to_string_lossy().into_owned();
+        git(pusher.path(), &["remote", "add", "origin", &origin_path]);
+        git(pusher.path(), &["push", "origin", "main"]);
+        git(parent.path(), &["clone", "-q", &origin_path, "clone"]);
+        let clone = parent.path().join("clone");
+        let cached = git_output(&clone, &["rev-parse", "refs/remotes/origin/main"]);
+        std::fs::write(pusher.path().join("next.txt"), "next").expect("write next");
+        git(pusher.path(), &["add", "."]);
+        git(pusher.path(), &["commit", "-m", "advance"]);
+        git(pusher.path(), &["push", "origin", "main"]);
+        (origin, pusher, parent, clone, cached)
+    }
+
+    #[test]
+    fn remote_tracking_base_is_refreshed_before_branching_off() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let (_origin, pusher, _parent, clone, cached) = clone_behind_origin();
+        let advanced = git_output(pusher.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(cached, advanced);
+        let registries = crate::services::SharedRegistries::new(home.path());
+
+        let created = provision(home.path(), &registries, &worktree_request(&clone, "fresh"))
+            .expect("worktree from the refreshed remote base");
+        assert_eq!(
+            created.workspace.base_branch.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(
+            git_output(Path::new(&created.workspace.cwd), &["rev-parse", "HEAD"]),
+            advanced,
+            "the new branch starts at the remote's current tip"
+        );
+    }
+
+    #[test]
+    fn branch_off_from_owned_worktree_refreshes_base_from_main_checkout_remote() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let (origin, pusher, parent, clone, _cached) = clone_behind_origin();
+        let registries = crate::services::SharedRegistries::new(home.path());
+        let source = provision(
+            home.path(),
+            &registries,
+            &worktree_request(&clone, "source"),
+        )
+        .expect("source worktree");
+        let source_cwd = PathBuf::from(&source.workspace.cwd);
+
+        // A different server whose `main` is unrelated to origin's.
+        let decoy = parent.path().join("decoy.git");
+        let decoy_path = decoy.to_string_lossy().into_owned();
+        git(
+            parent.path(),
+            &["init", "-q", "--bare", "-b", "main", &decoy_path],
+        );
+        let decoy_seed = parent.path().join("decoy-seed");
+        std::fs::create_dir(&decoy_seed).expect("create decoy seed");
+        init_repo(&decoy_seed, "main");
+        git(&decoy_seed, &["remote", "add", "origin", &decoy_path]);
+        git(&decoy_seed, &["push", "-q", "origin", "main"]);
+        let decoy_tip = git_output(&decoy_seed, &["rev-parse", "HEAD"]);
+
+        // Origin advances after the source worktree was created.
+        std::fs::write(pusher.path().join("latest.txt"), "latest").expect("write latest");
+        git(pusher.path(), &["add", "."]);
+        git(pusher.path(), &["commit", "-m", "latest"]);
+        git(pusher.path(), &["push", "origin", "main"]);
+        let latest = git_output(pusher.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(latest, decoy_tip);
+
+        // Only the source worktree's checkout rewrites origin's URL to the decoy server.
+        let origin_path = origin.path().to_string_lossy().into_owned();
+        git(&clone, &["config", "extensions.worktreeConfig", "true"]);
+        git(
+            &source_cwd,
+            &[
+                "config",
+                "--worktree",
+                &format!("url.{decoy_path}.insteadOf"),
+                &origin_path,
+            ],
+        );
+        assert_eq!(
+            git_output(&source_cwd, &["remote", "get-url", "origin"]),
+            decoy_path
+        );
+        assert_eq!(
+            git_output(&clone, &["remote", "get-url", "origin"]),
+            origin_path
+        );
+
+        let created = provision(
+            home.path(),
+            &registries,
+            &worktree_request(&source_cwd, "from-source"),
+        )
+        .expect("worktree branched off from the owned worktree");
+        assert_eq!(
+            created.workspace.base_branch.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(
+            git_output(Path::new(&created.workspace.cwd), &["rev-parse", "HEAD"]),
+            latest,
+            "the base is refreshed from the main checkout's remote, not the source worktree's"
+        );
+    }
+
+    /// Upstream worktree-core.posix.test.ts:481-509: a bare repository whose only checkouts are
+    /// Paseo-owned provisions at the bare git directory.
+    #[test]
+    fn worktree_from_owned_checkout_of_bare_repository_provisions_at_bare_root() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let parent = tempfile::tempdir().expect("temp parent");
+        let seed = parent.path().join("seed");
+        std::fs::create_dir(&seed).expect("create seed");
+        init_repo(&seed, "main");
+        let bare = parent.path().join("repo.git");
+        git(
+            parent.path(),
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                &seed.to_string_lossy(),
+                &bare.to_string_lossy(),
+            ],
+        );
+        git(&bare, &["config", "user.email", "test@example.com"]);
+        git(&bare, &["config", "user.name", "Test"]);
+        let bare = std::fs::canonicalize(&bare).expect("canonical bare repository");
+        let main_tip = git_output(&bare, &["rev-parse", "refs/heads/main"]);
+
+        let git_client = GitClient {
+            runner: SystemProcessRunner,
+        };
+        let first = paseo_core::workspace_provisioning::create_paseo_worktree(
+            &git_client,
+            &bare,
+            home.path(),
+            None,
+            "first",
+            WorktreeSource::BranchOff {
+                base_ref: "refs/heads/main".to_owned(),
+                branch_name: "first".to_owned(),
+                start_point: None,
+            },
+        )
+        .expect("first worktree from the bare repository");
+        let first_cwd = first.workspace_cwd.clone();
+        std::fs::create_dir(first_cwd.join("sub")).expect("create sub");
+        std::fs::write(first_cwd.join("sub").join("feature.txt"), "feature")
+            .expect("write feature");
+        git(&first_cwd, &["add", "."]);
+        git(&first_cwd, &["commit", "-q", "-m", "feature"]);
+        assert_eq!(registered_worktree_count(&bare), 2);
+
+        let registries = crate::services::SharedRegistries::new(home.path());
+        let second = provision(
+            home.path(),
+            &registries,
+            &worktree_request(&first_cwd, "second"),
+        )
+        .expect("worktree from a checkout of a bare repository");
+        let second_root = second.worktree_root.clone();
+        assert_eq!(
+            second
+                .workspace
+                .main_repo_root
+                .as_deref()
+                .map(PathBuf::from),
+            Some(bare.clone()),
+            "the bare git directory is the repository root"
+        );
+        assert_eq!(
+            second.workspace.base_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(
+            git_output(Path::new(&second.workspace.cwd), &["rev-parse", "HEAD"]),
+            main_tip,
+            "the new branch starts at the bare repository's main"
+        );
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&second.workspace.cwd).join("README.md"))
+                .expect("read README"),
+            "root"
+        );
+        assert!(!Path::new(&second.workspace.cwd).join("sub").exists());
+        assert_eq!(registered_worktree_count(&bare), 3);
+
+        rollback_provisioned_worktree(&registries.workspaces, &second).expect("rollback");
+        assert!(!second_root.exists(), "the rolled back worktree is removed");
+        assert_eq!(registered_worktree_count(&bare), 2);
+        assert!(
+            registries
+                .workspaces
+                .list_active()
+                .expect("list workspaces")
+                .is_empty(),
+            "the rolled back workspace is archived"
+        );
+
+        // A failure after `git worktree add` at the bare root rolls the worktree and branch back.
+        let error = provision(
+            home.path(),
+            &registries,
+            &worktree_request(&first_cwd.join("sub"), "third"),
+        )
+        .expect_err("the subdirectory is missing on the base branch");
+        assert!(
+            error
+                .message
+                .contains("selected project subdirectory does not exist"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert_eq!(registered_worktree_count(&bare), 2);
+        assert!(
+            !run_git(
+                &bare,
+                &["show-ref", "--verify", "--quiet", "refs/heads/third"]
+            )
+            .expect("git must run")
+            .status
+            .success(),
+            "the branch created for the failed worktree is deleted"
+        );
+        let project_dir = first.worktree_root.parent().expect("project directory");
+        assert!(!project_dir.join("third").exists());
+    }
+
+    #[test]
+    fn unreachable_remote_falls_back_to_cached_tracking_ref() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let (_origin, _pusher, parent, clone, cached) = clone_behind_origin();
+        let missing = parent.path().join("missing-origin.git");
+        git(
+            &clone,
+            &["remote", "set-url", "origin", &missing.to_string_lossy()],
+        );
+        let registries = crate::services::SharedRegistries::new(home.path());
+
+        let created = provision(
+            home.path(),
+            &registries,
+            &worktree_request(&clone, "cached"),
+        )
+        .expect("worktree from the cached remote base");
+        assert_eq!(
+            git_output(Path::new(&created.workspace.cwd), &["rev-parse", "HEAD"]),
+            cached
+        );
+    }
+
+    #[test]
+    fn checkout_without_ref_is_a_missing_checkout_target() {
+        let request = WorktreeRequest {
+            cwd: None,
+            project_id: None,
+            worktree_slug: None,
+            action: Some(WorktreeAction::Checkout),
+            ref_name: Some("  ".to_owned()),
+            base_branch: None,
+            branch_name: None,
+            change_request: false,
+            workspace_id: "wks_0000000000000000".to_owned(),
+            title: None,
+            metadata: None,
+            background: false,
+        };
+        let error =
+            resolve_creation_intent(Path::new("/"), &request).expect_err("checkout needs a branch");
+        assert_eq!(error.code, MISSING_CHECKOUT_TARGET_CODE);
+    }
+}

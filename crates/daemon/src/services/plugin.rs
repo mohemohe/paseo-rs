@@ -1,0 +1,1343 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use paseo_core::paths::{get_relative_path_inside_root, resolve_path_string};
+use paseo_core::{
+    PersistedConfig, PluginSourceConfig, read_persisted_config, save_persisted_config,
+};
+use paseo_plugin_compiler::{
+    CompiledPlugin, PluginManifest, PluginMedia, PluginRequirements as CompilerPluginRequirements,
+    SemverRequirement,
+};
+use paseo_plugin_runtime::{
+    PluginLogEntry as RuntimePluginLogEntry, PluginLogStream as RuntimePluginLogStream,
+};
+use paseo_protocol::{
+    IsoDateTimeString, OptionalNullable, PluginCatalogEntry, PluginCatalogGetRequestPayload,
+    PluginCatalogGetResponsePayload, PluginDirectoryInspectRequestPayload,
+    PluginDirectoryInspectResponsePayload, PluginDirectoryInstallRequestPayload,
+    PluginIdRequestPayload, PluginInstallation, PluginListItem, PluginListRequestPayload,
+    PluginListResponsePayload, PluginLogEntry as ProtocolPluginLogEntry,
+    PluginLogStream as ProtocolPluginLogStream, PluginLogsGetRequestPayload,
+    PluginLogsGetResponsePayload, PluginMutationResponsePayload, PluginRemoveResponsePayload,
+    PluginRequirements as ProtocolPluginRequirements, PluginRpcInvokeRequestPayload,
+    PluginRpcInvokeResponsePayload, PluginRpcSubscribeRequestPayload, PluginSourceIdentity,
+    PluginSourceInstallRequestPayload, PluginStatus, SessionOutboundMessage,
+};
+use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
+
+mod runtime_controller;
+use runtime_controller::{PluginRuntimeController, PluginRuntimeStatus};
+
+const MVP_SOURCE_UNSUPPORTED: &str = "not supported by paseo-rs MVP";
+const PLUGIN_DAEMON_COMPATIBILITY_VERSION: &str = "0.19.3";
+
+pub(crate) enum PluginRequest {
+    List(Box<PluginListRequestPayload>),
+    LogsGet(Box<PluginLogsGetRequestPayload>),
+    DirectoryInstall(Box<PluginDirectoryInstallRequestPayload>),
+    DirectoryInspect(Box<PluginDirectoryInspectRequestPayload>),
+    SourceInstall(Box<PluginSourceInstallRequestPayload>),
+    CatalogGet(Box<PluginCatalogGetRequestPayload>),
+    Enable(Box<PluginIdRequestPayload>),
+    Disable(Box<PluginIdRequestPayload>),
+    Reload(Box<PluginIdRequestPayload>),
+    Remove(Box<PluginIdRequestPayload>),
+    RpcInvoke(Box<PluginRpcInvokeRequestPayload>),
+    RpcSubscribe(Box<PluginRpcSubscribeRequestPayload>),
+}
+
+#[derive(Clone, Debug)]
+struct OperationError {
+    message: String,
+}
+
+impl OperationError {
+    fn upstream(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+pub(crate) struct PluginService {
+    paseo_home: PathBuf,
+    config_lifecycle: AsyncMutex<()>,
+    plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    runtime: PluginRuntimeController,
+    shutting_down: AtomicBool,
+}
+
+impl PluginService {
+    pub(crate) fn new(paseo_home: PathBuf) -> Self {
+        Self {
+            paseo_home,
+            config_lifecycle: AsyncMutex::new(()),
+            plugin_lifecycles: StdMutex::new(HashMap::new()),
+            runtime: PluginRuntimeController::default(),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) async fn handle(&self, ctx: &SessionContext, message: PluginRequest) {
+        match message {
+            PluginRequest::List(payload) => {
+                let request_id = payload.request_id.clone();
+                match self.list_plugins().await {
+                    Ok(plugins) => {
+                        ctx.send_session(SessionOutboundMessage::PluginListResponse {
+                            payload: Box::new(PluginListResponsePayload {
+                                request_id,
+                                plugins,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.list.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::LogsGet(payload) => {
+                let plugin_id = payload.plugin_id.to_string();
+                match self.logs_get(&plugin_id).await {
+                    Ok(entries) => {
+                        ctx.send_session(SessionOutboundMessage::PluginLogsGetResponse {
+                            payload: Box::new(PluginLogsGetResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                plugin_id: payload.plugin_id.clone(),
+                                entries,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.logs.get.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::DirectoryInstall(payload) => {
+                let id = payload.id.as_ref().map(|id| id.as_str().to_owned());
+                match self
+                    .install_directory(payload.path.as_str(), id.as_deref())
+                    .await
+                {
+                    Ok(plugin) => {
+                        ctx.send_session(SessionOutboundMessage::PluginDirectoryInstallResponse {
+                            payload: Box::new(PluginMutationResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                plugin,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.directory.install.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::DirectoryInspect(payload) => {
+                match self.inspect_directory(payload.path.as_str()).await {
+                    Ok(id) => {
+                        let id = paseo_protocol::PluginId::new(id)
+                            .expect("validated plugin manifests contain valid ids");
+                        ctx.send_session(SessionOutboundMessage::PluginDirectoryInspectResponse {
+                            payload: Box::new(PluginDirectoryInspectResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                id,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.directory.inspect.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::SourceInstall(payload) => match self.install_source(&payload).await {
+                Ok(plugin) => {
+                    ctx.send_session(SessionOutboundMessage::PluginSourceInstallResponse {
+                        payload: Box::new(PluginMutationResponsePayload {
+                            request_id: payload.request_id.clone(),
+                            plugin,
+                        }),
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    send_operation_error(
+                        ctx,
+                        "plugin.source.install.request",
+                        &payload.request_id,
+                        error,
+                    )
+                    .await;
+                }
+            },
+            PluginRequest::Enable(payload) => {
+                let plugin_id = payload.plugin_id.to_string();
+                match self.enable_plugin(&plugin_id).await {
+                    Ok(plugin) => {
+                        ctx.send_session(SessionOutboundMessage::PluginEnableResponse {
+                            payload: Box::new(PluginMutationResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                plugin,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.enable.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::Disable(payload) => {
+                let plugin_id = payload.plugin_id.to_string();
+                match self.disable_plugin(&plugin_id).await {
+                    Ok(plugin) => {
+                        ctx.send_session(SessionOutboundMessage::PluginDisableResponse {
+                            payload: Box::new(PluginMutationResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                plugin,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.disable.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::Remove(payload) => {
+                let plugin_id = payload.plugin_id.to_string();
+                match self.remove_plugin(&plugin_id).await {
+                    Ok(()) => {
+                        ctx.send_session(SessionOutboundMessage::PluginRemoveResponse {
+                            payload: Box::new(PluginRemoveResponsePayload {
+                                request_id: payload.request_id.clone(),
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.remove.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::Reload(payload) => {
+                let plugin_id = payload.plugin_id.to_string();
+                match self.reload_plugin(&plugin_id).await {
+                    Ok(plugin) => {
+                        ctx.send_session(SessionOutboundMessage::PluginReloadResponse {
+                            payload: Box::new(PluginMutationResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                plugin,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.reload.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::RpcInvoke(payload) => {
+                let plugin_id = payload.plugin_id.to_string();
+                let method = payload.method.as_str().to_owned();
+                let input = payload.input.clone().into_option();
+                match self.invoke_plugin_rpc(&plugin_id, &method, input).await {
+                    Ok(output) => {
+                        ctx.send_session(SessionOutboundMessage::PluginRpcInvokeResponse {
+                            payload: Box::new(PluginRpcInvokeResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                output: protocol_invoke_output(output),
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.rpc.invoke.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::CatalogGet(payload) => match self.catalog_plugins(&payload) {
+                Ok(plugins) => {
+                    ctx.send_session(SessionOutboundMessage::PluginCatalogGetResponse {
+                        payload: Box::new(PluginCatalogGetResponsePayload {
+                            request_id: payload.request_id.clone(),
+                            plugins,
+                        }),
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    send_operation_error(
+                        ctx,
+                        "plugin.catalog.get.request",
+                        &payload.request_id,
+                        error,
+                    )
+                    .await;
+                }
+            },
+            PluginRequest::RpcSubscribe(payload) => {
+                let error = self.runtime.unsupported_subscription_error(
+                    payload.plugin_id.as_str(),
+                    payload.method.as_str(),
+                );
+                send_operation_error(
+                    ctx,
+                    "plugin.rpc.subscribe.request",
+                    &payload.request_id,
+                    OperationError::upstream(error),
+                )
+                .await;
+            }
+        }
+    }
+
+    pub(crate) async fn start_configured_plugins(&self) {
+        if self.shutting_down.load(AtomicOrdering::SeqCst) {
+            return;
+        }
+        let config = match self.read_config().await {
+            Ok(config) => config,
+            Err(_) => {
+                eprintln!("failed to read plugin configuration for startup");
+                return;
+            }
+        };
+        if config.plugins_enabled != Some(true) {
+            return;
+        }
+        let configured = config
+            .plugins
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, source)| source.enabled != Some(false))
+            .map(|(plugin_id, _)| plugin_id)
+            .collect::<Vec<_>>();
+        futures_util::future::join_all(configured.into_iter().map(|plugin_id| async move {
+            if self.shutting_down.load(AtomicOrdering::SeqCst) {
+                return;
+            }
+            let lifecycle = self.plugin_lifecycle(&plugin_id);
+            let _operation = lifecycle.lock().await;
+            if self.shutting_down.load(AtomicOrdering::SeqCst) {
+                return;
+            }
+            let current_source_path = {
+                let _config_write = self.config_lifecycle.lock().await;
+                match self.read_config().await {
+                    Ok(config) if config.plugins_enabled == Some(true) => config
+                        .plugins
+                        .as_ref()
+                        .and_then(|plugins| plugins.get(&plugin_id))
+                        .filter(|source| source.enabled != Some(false))
+                        .map(|source| PathBuf::from(source.path.as_str())),
+                    _ => None,
+                }
+            };
+            let Some(source_path) = current_source_path else {
+                return;
+            };
+            if self
+                .start_plugin_runtime(&plugin_id, &source_path)
+                .await
+                .is_err()
+            {
+                eprintln!("failed to start configured plugin {plugin_id}");
+            }
+        }))
+        .await;
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.shutting_down.store(true, AtomicOrdering::SeqCst);
+        self.runtime.stop_all().await;
+    }
+
+    fn plugin_lifecycle(&self, plugin_id: &str) -> Arc<AsyncMutex<()>> {
+        self.plugin_lifecycles
+            .lock()
+            .expect("plugin lifecycle mutex poisoned")
+            .entry(plugin_id.to_owned())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn catalog_plugins(
+        &self,
+        payload: &PluginCatalogGetRequestPayload,
+    ) -> Result<Vec<PluginCatalogEntry>, OperationError> {
+        let cached = payload.cached_client_bundles.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.client_bundle_hash.as_str()))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let mut plugins = Vec::new();
+        for (plugin_id, data) in self.runtime.catalog() {
+            let id = paseo_protocol::PluginId::new(plugin_id.as_str()).map_err(|error| {
+                OperationError::upstream(format!(
+                    "invalid running plugin id {plugin_id:?}: {error}"
+                ))
+            })?;
+            let cache_hit = cached
+                .as_ref()
+                .and_then(|entries| entries.get(plugin_id.as_str()))
+                .is_some_and(|hash| *hash == data.client_bundle_hash.as_str());
+            plugins.push(PluginCatalogEntry {
+                id,
+                client_bundle: if cache_hit {
+                    None
+                } else {
+                    Some(data.client_bundle)
+                },
+                client_bundle_hash: Some(data.client_bundle_hash),
+                requirements: data.requirements.as_ref().map(protocol_plugin_requirements),
+            });
+        }
+        Ok(plugins)
+    }
+
+    async fn start_plugin_runtime(
+        &self,
+        plugin_id: &str,
+        source_path: &Path,
+    ) -> Result<(), OperationError> {
+        if self.shutting_down.load(AtomicOrdering::SeqCst) {
+            return Err(OperationError::upstream(format!(
+                "Plugin service is shutting down: {plugin_id}"
+            )));
+        }
+        self.runtime.clear_failure(plugin_id);
+        self.runtime
+            .start(plugin_id, source_path)
+            .await
+            .map_err(OperationError::upstream)
+    }
+
+    async fn list_plugins(&self) -> Result<Vec<PluginListItem>, OperationError> {
+        let config = self.read_config().await?;
+        let globally_enabled = config.plugins_enabled == Some(true);
+        let configured = config
+            .plugins
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let manifests = futures_util::future::join_all(
+            configured
+                .iter()
+                .map(|(_, source)| self.read_manifest_for_list(&source.path)),
+        )
+        .await;
+        let mut plugins = Vec::new();
+        for ((id, source), manifest) in configured.into_iter().zip(manifests) {
+            plugins.push(self.list_item_for(&id, &source, globally_enabled, manifest.as_ref())?);
+        }
+        Ok(plugins)
+    }
+
+    async fn logs_get(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<ProtocolPluginLogEntry>, OperationError> {
+        let config = self.read_config().await?;
+        require_source(&config, plugin_id)?;
+        Ok(self
+            .runtime
+            .logs(plugin_id)
+            .into_iter()
+            .map(protocol_log_entry)
+            .collect())
+    }
+
+    async fn inspect_directory(&self, path: &str) -> Result<String, OperationError> {
+        let directory = resolve_path_string(path);
+        let compiled = compile_plugin(&directory).await?;
+        Ok(compiled.manifest.id.to_string())
+    }
+
+    async fn install_directory(
+        &self,
+        path: &str,
+        id: Option<&str>,
+    ) -> Result<PluginListItem, OperationError> {
+        self.install_directory_inner(path, id).await
+    }
+
+    async fn install_directory_inner(
+        &self,
+        path: &str,
+        id: Option<&str>,
+    ) -> Result<PluginListItem, OperationError> {
+        let directory = resolve_path_string(path);
+        let compiled = compile_plugin(&directory).await?;
+        validate_manifest_compatibility(&compiled.manifest)?;
+        let plugin_id = id.unwrap_or(compiled.manifest.id.as_str()).to_owned();
+        assert_plugin_id_not_reserved(&plugin_id)?;
+
+        let lifecycle = self.plugin_lifecycle(&plugin_id);
+        let _operation = lifecycle.lock().await;
+        let (config, source) = {
+            let _config_write = self.config_lifecycle.lock().await;
+            let mut config = self.read_config().await?;
+            if config
+                .plugins
+                .as_ref()
+                .is_some_and(|plugins| plugins.contains_key(&plugin_id))
+            {
+                return Err(OperationError::upstream(format!(
+                    "Plugin ID \"{plugin_id}\" is already configured; choose another ID with --id"
+                )));
+            }
+
+            let source = PluginSourceConfig {
+                source: "directory".to_owned(),
+                path: directory.clone(),
+                enabled: Some(true),
+            };
+            config
+                .plugins
+                .get_or_insert_with(BTreeMap::new)
+                .insert(plugin_id.clone(), source.clone());
+            self.save_config(&config).await?;
+            (config, source)
+        };
+
+        if config.plugins_enabled == Some(true) {
+            self.start_plugin_runtime(&plugin_id, Path::new(&directory))
+                .await?;
+        }
+
+        let manifest = self.read_manifest_for_list(&directory).await;
+        let item = self.list_item_for(
+            &plugin_id,
+            &source,
+            config.plugins_enabled == Some(true),
+            manifest.as_ref(),
+        )?;
+        if item.status == PluginStatus::Failed {
+            return Err(OperationError::upstream(
+                item.error
+                    .clone()
+                    .unwrap_or_else(|| format!("Plugin failed to start: {plugin_id}")),
+            ));
+        }
+        Ok(item)
+    }
+
+    async fn install_source(
+        &self,
+        payload: &PluginSourceInstallRequestPayload,
+    ) -> Result<PluginListItem, OperationError> {
+        let formatted = format_plugin_source_reference(
+            payload.source.as_str(),
+            payload.plugin_path.as_ref().map(|path| path.as_str()),
+        )?;
+        if let Some(id) = &payload.id {
+            assert_plugin_id_not_reserved(id.as_str())?;
+        }
+        let reference = parse_plugin_source_reference(&formatted);
+        if reference.kind != PluginSourceReferenceKind::Directory {
+            return Err(OperationError::upstream(MVP_SOURCE_UNSUPPORTED));
+        }
+
+        let directory = resolve_path_string(&expand_tilde(&reference.source));
+        if !path_is_directory(directory.clone()).await {
+            return Err(OperationError::upstream(format!(
+                "Plugin directory does not exist: {directory}"
+            )));
+        }
+        if payload.r#ref.is_some() {
+            return Err(OperationError::upstream(
+                "Plugin --ref is only valid for Git sources",
+            ));
+        }
+        let plugin_directory =
+            resolve_local_plugin_path(&directory, reference.plugin_path.as_deref())?;
+        self.install_directory_inner(&plugin_directory, payload.id.as_ref().map(|id| id.as_str()))
+            .await
+    }
+
+    async fn enable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
+        let lifecycle = self.plugin_lifecycle(plugin_id);
+        let _operation = lifecycle.lock().await;
+        let (config, source) = {
+            let _config_write = self.config_lifecycle.lock().await;
+            let mut config = self.read_config().await?;
+            let mut source = require_source(&config, plugin_id)?;
+            source.enabled = Some(true);
+            config
+                .plugins
+                .as_mut()
+                .expect("required plugin sources contain the plugin")
+                .insert(plugin_id.to_owned(), source.clone());
+            self.save_config(&config).await?;
+            (config, source)
+        };
+
+        if config.plugins_enabled == Some(true) {
+            self.start_plugin_runtime(plugin_id, Path::new(&source.path))
+                .await?;
+        } else {
+            self.runtime.clear_failure(plugin_id);
+        }
+        let manifest = self.read_manifest_for_list(&source.path).await;
+        self.list_item_for(
+            plugin_id,
+            &source,
+            config.plugins_enabled == Some(true),
+            manifest.as_ref(),
+        )
+    }
+
+    async fn disable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
+        let lifecycle = self.plugin_lifecycle(plugin_id);
+        let _operation = lifecycle.lock().await;
+        let (config, source) = {
+            let _config_write = self.config_lifecycle.lock().await;
+            let mut config = self.read_config().await?;
+            let mut source = require_source(&config, plugin_id)?;
+            source.enabled = Some(false);
+            config
+                .plugins
+                .as_mut()
+                .expect("required plugin sources contain the plugin")
+                .insert(plugin_id.to_owned(), source.clone());
+            self.save_config(&config).await?;
+            (config, source)
+        };
+        self.runtime
+            .stop(plugin_id)
+            .await
+            .map_err(OperationError::upstream)?;
+        self.runtime.clear_failure(plugin_id);
+        let manifest = self.read_manifest_for_list(&source.path).await;
+        self.list_item_for(
+            plugin_id,
+            &source,
+            config.plugins_enabled == Some(true),
+            manifest.as_ref(),
+        )
+    }
+
+    async fn remove_plugin(&self, plugin_id: &str) -> Result<(), OperationError> {
+        let lifecycle = self.plugin_lifecycle(plugin_id);
+        let _operation = lifecycle.lock().await;
+        {
+            let _config_write = self.config_lifecycle.lock().await;
+            let mut config = self.read_config().await?;
+            require_source(&config, plugin_id)?;
+            config
+                .plugins
+                .as_mut()
+                .expect("required plugin sources contain the plugin")
+                .remove(plugin_id);
+            self.save_config(&config).await?;
+        }
+        self.runtime
+            .stop(plugin_id)
+            .await
+            .map_err(OperationError::upstream)?;
+        self.runtime.clear_failure(plugin_id);
+        self.runtime.clear_logs(plugin_id);
+        self.remove_plugin_settings(plugin_id).await
+    }
+
+    async fn reload_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
+        let lifecycle = self.plugin_lifecycle(plugin_id);
+        let _operation = lifecycle.lock().await;
+        let config = self.read_config().await?;
+        let source = require_enabled_source(&config, plugin_id)?;
+        if config.plugins_enabled != Some(true) {
+            return Err(OperationError::upstream("Plugins are globally disabled"));
+        }
+
+        self.runtime.clear_failure(plugin_id);
+        self.runtime
+            .stop(plugin_id)
+            .await
+            .map_err(OperationError::upstream)?;
+        self.start_plugin_runtime(plugin_id, Path::new(&source.path))
+            .await?;
+        let manifest = self.read_manifest_for_list(&source.path).await;
+        self.list_item_for(
+            plugin_id,
+            &source,
+            config.plugins_enabled == Some(true),
+            manifest.as_ref(),
+        )
+    }
+
+    async fn invoke_plugin_rpc(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<Option<Value>, OperationError> {
+        self.runtime
+            .invoke(plugin_id, method, input)
+            .await
+            .map_err(OperationError::upstream)
+    }
+
+    async fn remove_plugin_settings(&self, plugin_id: &str) -> Result<(), OperationError> {
+        let root = self.paseo_home.join("plugin-settings");
+        let path = root.join(plugin_id);
+        let display = path.display().to_string();
+        tokio::task::spawn_blocking(move || {
+            let root_metadata = match std::fs::symlink_metadata(&root) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if !root_metadata.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!(
+                        "plugin settings root is not a real directory: {}",
+                        root.display()
+                    ),
+                ));
+            }
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if metadata.file_type().is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+        })
+        .await
+        .map_err(|error| {
+            OperationError::upstream(format!("plugin settings removal task failed: {error}"))
+        })?
+        .map_err(|error| {
+            OperationError::upstream(format!(
+                "failed to remove plugin settings directory {display}: {error}"
+            ))
+        })
+    }
+
+    async fn read_manifest_for_list(&self, path: &str) -> Option<PluginManifest> {
+        let path = PathBuf::from(path);
+        tokio::task::spawn_blocking(move || {
+            paseo_plugin_compiler::read_directory_manifest(&path, None).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn list_item_for(
+        &self,
+        id: &str,
+        source: &PluginSourceConfig,
+        globally_enabled: bool,
+        manifest: Option<&PluginManifest>,
+    ) -> Result<PluginListItem, OperationError> {
+        let wire_id = paseo_protocol::PluginId::new(id).map_err(|error| {
+            OperationError::upstream(format!(
+                "invalid plugin id in configuration {id:?}: {error}"
+            ))
+        })?;
+        let enabled = source.enabled != Some(false);
+        let runtime = self.runtime.status(id);
+        let status = if !enabled || !globally_enabled {
+            PluginStatus::Disabled
+        } else if runtime.status == PluginRuntimeStatus::Running {
+            PluginStatus::Running
+        } else {
+            PluginStatus::Failed
+        };
+        let error = if status == PluginStatus::Failed {
+            runtime.error
+        } else {
+            None
+        };
+        let installation_path = resolve_path_string(&source.path);
+        Ok(PluginListItem {
+            id: wire_id,
+            name: manifest.and_then(|manifest| manifest.name.clone()),
+            icon: manifest.and_then(|manifest| manifest.icon.clone()),
+            media: manifest.and_then(|manifest| {
+                manifest.media.as_ref().map(|media| {
+                    media
+                        .iter()
+                        .map(|medium| match medium {
+                            PluginMedia::PackagePath(path) | PluginMedia::HttpsUrl(path) => {
+                                path.clone()
+                            }
+                        })
+                        .collect()
+                })
+            }),
+            description: manifest.and_then(|manifest| manifest.description.clone()),
+            path: source.path.clone(),
+            enabled,
+            status,
+            source: None,
+            npm: None,
+            installation: Some(PluginInstallation {
+                identity: PluginSourceIdentity::Directory {
+                    path: installation_path,
+                },
+                current_revision: None,
+            }),
+            remote: None,
+            r#ref: None,
+            commit: None,
+            error,
+        })
+    }
+
+    async fn read_config(&self) -> Result<PersistedConfig, OperationError> {
+        let home = self.paseo_home.clone();
+        tokio::task::spawn_blocking(move || read_persisted_config(home, true))
+            .await
+            .map_err(|error| {
+                OperationError::upstream(format!("plugin configuration task failed: {error}"))
+            })?
+            .map_err(|error| OperationError::upstream(error.to_string()))
+    }
+
+    async fn save_config(&self, config: &PersistedConfig) -> Result<(), OperationError> {
+        let home = self.paseo_home.clone();
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || save_persisted_config(home, &config))
+            .await
+            .map_err(|error| {
+                OperationError::upstream(format!("plugin configuration task failed: {error}"))
+            })?
+            .map_err(|error| OperationError::upstream(error.to_string()))
+    }
+}
+
+fn protocol_plugin_requirements(
+    requirements: &CompilerPluginRequirements,
+) -> ProtocolPluginRequirements {
+    ProtocolPluginRequirements {
+        paseo: requirements
+            .paseo
+            .as_ref()
+            .map(|requirement| requirement.as_str().to_owned()),
+        app: requirements
+            .app
+            .as_ref()
+            .map(|requirement| requirement.as_str().to_owned()),
+    }
+}
+
+async fn send_operation_error(
+    ctx: &SessionContext,
+    request_type: &'static str,
+    request_id: &str,
+    error: OperationError,
+) {
+    let message = format!("Request failed: {}", error.message);
+    ctx.send_rpc_error(
+        request_id.to_owned(),
+        Some(request_type.to_owned()),
+        message,
+        Some("handler_error".to_owned()),
+    )
+    .await;
+    ctx.send_activity_log_error(format!("Error: {}", error.message))
+        .await;
+}
+
+fn require_source(
+    config: &PersistedConfig,
+    plugin_id: &str,
+) -> Result<PluginSourceConfig, OperationError> {
+    config
+        .plugins
+        .as_ref()
+        .and_then(|plugins| plugins.get(plugin_id))
+        .cloned()
+        .ok_or_else(|| OperationError::upstream(format!("Plugin is not configured: {plugin_id}")))
+}
+
+fn require_enabled_source(
+    config: &PersistedConfig,
+    plugin_id: &str,
+) -> Result<PluginSourceConfig, OperationError> {
+    let source = require_source(config, plugin_id)?;
+    if source.enabled == Some(false) {
+        return Err(OperationError::upstream(format!(
+            "Plugin is disabled: {plugin_id}"
+        )));
+    }
+    Ok(source)
+}
+
+fn assert_plugin_id_not_reserved(plugin_id: &str) -> Result<(), OperationError> {
+    if plugin_id == "paseo" {
+        return Err(OperationError::upstream(format!(
+            "Plugin ID \"{plugin_id}\" is reserved for Paseo"
+        )));
+    }
+    Ok(())
+}
+
+async fn compile_plugin(path: &str) -> Result<CompiledPlugin, OperationError> {
+    let path = PathBuf::from(path);
+    tokio::task::spawn_blocking(move || paseo_plugin_compiler::compile_directory(&path, None))
+        .await
+        .map_err(|error| {
+            OperationError::upstream(format!("plugin compilation task failed: {error}"))
+        })?
+        .map_err(|error| OperationError::upstream(error.to_string()))
+}
+
+async fn path_is_directory(path: String) -> bool {
+    tokio::task::spawn_blocking(move || Path::new(&path).is_dir())
+        .await
+        .unwrap_or(false)
+}
+
+fn validate_manifest_compatibility(manifest: &PluginManifest) -> Result<(), OperationError> {
+    let Some(requirement) = manifest
+        .requirements
+        .as_ref()
+        .and_then(|requirements| requirements.paseo.as_ref())
+    else {
+        return Err(OperationError::upstream(format!(
+            "Plugin \"{}\" requires Paseo <0.8.0. Your daemon is {}. This plugin has no requirements.paseo and targets Paseo before 0.8. Ask its author to migrate it: https://paseo.sh/docs/plugins/migration",
+            manifest.id, PLUGIN_DAEMON_COMPATIBILITY_VERSION
+        )));
+    };
+    let version = SemverVersion::parse(PLUGIN_DAEMON_COMPATIBILITY_VERSION)
+        .expect("the pinned plugin compatibility version is valid semver");
+    if semver_requirement_matches(requirement, &version) {
+        return Ok(());
+    }
+    Err(OperationError::upstream(format!(
+        "Plugin \"{}\" requires Paseo {}. Your daemon is {}. Use a compatible plugin version or update the daemon.",
+        manifest.id,
+        requirement.as_str(),
+        PLUGIN_DAEMON_COMPATIBILITY_VERSION
+    )))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrereleaseIdentifier {
+    Numeric(u64),
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemverVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PrereleaseIdentifier>,
+}
+
+impl SemverVersion {
+    fn parse(input: &str) -> Result<Self, String> {
+        let without_build = input.split('+').next().unwrap_or(input);
+        let (core, prerelease) = without_build
+            .split_once('-')
+            .map_or((without_build, ""), |(core, prerelease)| (core, prerelease));
+        let mut components = core.split('.');
+        let parse_component = |component: Option<&str>, name: &str| -> Result<u64, String> {
+            let component = component.ok_or_else(|| format!("missing {name} version"))?;
+            if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(format!("invalid {name} version {component:?}"));
+            }
+            component
+                .parse::<u64>()
+                .map_err(|error| format!("invalid {name} version {component:?}: {error}"))
+        };
+        let major = parse_component(components.next(), "major")?;
+        let minor = parse_component(components.next(), "minor")?;
+        let patch = parse_component(components.next(), "patch")?;
+        if components.next().is_some() {
+            return Err("too many version components".to_owned());
+        }
+        let prerelease = if prerelease.is_empty() {
+            Vec::new()
+        } else {
+            prerelease
+                .split('.')
+                .map(|identifier| {
+                    if identifier.is_empty() {
+                        return Err("empty prerelease identifier".to_owned());
+                    }
+                    if identifier.bytes().all(|byte| byte.is_ascii_digit()) {
+                        identifier
+                            .parse::<u64>()
+                            .map(PrereleaseIdentifier::Numeric)
+                            .map_err(|error| format!("invalid prerelease identifier: {error}"))
+                    } else {
+                        Ok(PrereleaseIdentifier::Text(identifier.to_owned()))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+}
+
+fn compare_semver_versions(left: &SemverVersion, right: &SemverVersion) -> Ordering {
+    (left.major, left.minor, left.patch)
+        .cmp(&(right.major, right.minor, right.patch))
+        .then_with(|| compare_prerelease(&left.prerelease, &right.prerelease))
+}
+
+fn compare_prerelease(left: &[PrereleaseIdentifier], right: &[PrereleaseIdentifier]) -> Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    for (left_identifier, right_identifier) in left.iter().zip(right.iter()) {
+        let ordering = match (left_identifier, right_identifier) {
+            (PrereleaseIdentifier::Numeric(left), PrereleaseIdentifier::Numeric(right)) => {
+                left.cmp(right)
+            }
+            (PrereleaseIdentifier::Text(left), PrereleaseIdentifier::Text(right)) => {
+                left.cmp(right)
+            }
+            (PrereleaseIdentifier::Numeric(_), PrereleaseIdentifier::Text(_)) => Ordering::Less,
+            (PrereleaseIdentifier::Text(_), PrereleaseIdentifier::Numeric(_)) => Ordering::Greater,
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+fn semver_requirement_matches(requirement: &SemverRequirement, version: &SemverVersion) -> bool {
+    requirement
+        .alternatives()
+        .iter()
+        .any(|alternative| version_requirement_text_matches(&alternative.to_string(), version))
+}
+
+fn version_requirement_text_matches(text: &str, version: &SemverVersion) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    trimmed
+        .split(',')
+        .all(|comparator| comparator_matches(comparator.trim(), version))
+}
+
+fn comparator_matches(comparator: &str, version: &SemverVersion) -> bool {
+    if comparator == "*" {
+        return true;
+    }
+    let (operator, version_text) = if let Some(rest) = comparator.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = comparator.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = comparator.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = comparator.strip_prefix('<') {
+        ("<", rest)
+    } else if let Some(rest) = comparator.strip_prefix('=') {
+        ("=", rest)
+    } else {
+        ("=", comparator)
+    };
+    let Ok(required) = SemverVersion::parse(version_text.trim()) else {
+        return false;
+    };
+    let ordering = compare_semver_versions(version, &required);
+    match operator {
+        "=" => ordering == Ordering::Equal,
+        ">" => ordering == Ordering::Greater,
+        ">=" => ordering != Ordering::Less,
+        "<" => ordering == Ordering::Less,
+        "<=" => ordering != Ordering::Greater,
+        _ => false,
+    }
+}
+
+fn protocol_invoke_output(output: Option<Value>) -> OptionalNullable<Value> {
+    match output {
+        Some(Value::Null) => OptionalNullable::Null,
+        Some(value) => OptionalNullable::Value(value),
+        None => OptionalNullable::Missing,
+    }
+}
+
+fn protocol_log_entry(entry: RuntimePluginLogEntry) -> ProtocolPluginLogEntry {
+    let timestamp_ms = entry.timestamp_ms.min(i64::MAX as u64) as i64;
+    ProtocolPluginLogEntry {
+        sequence: entry.sequence,
+        timestamp: IsoDateTimeString::new(iso8601_utc_from_unix_ms(timestamp_ms))
+            .expect("plugin log timestamps are valid ISO datetimes"),
+        stream: match entry.stream {
+            RuntimePluginLogStream::Stdout | RuntimePluginLogStream::Runtime => {
+                ProtocolPluginLogStream::Stdout
+            }
+            RuntimePluginLogStream::Stderr => ProtocolPluginLogStream::Stderr,
+        },
+        message: entry.message,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginSourceReferenceKind {
+    Directory,
+    Managed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedPluginSourceReference {
+    kind: PluginSourceReferenceKind,
+    source: String,
+    plugin_path: Option<String>,
+}
+
+fn format_plugin_source_reference(
+    source: &str,
+    plugin_path: Option<&str>,
+) -> Result<String, OperationError> {
+    let Some(plugin_path) = plugin_path else {
+        return Ok(source.to_owned());
+    };
+    if !is_portable_relative_plugin_path(plugin_path) {
+        return Err(OperationError::upstream(
+            "Plugin path must be a portable path relative to the repository",
+        ));
+    }
+    Ok(format!("{source}:{plugin_path}"))
+}
+
+fn parse_plugin_source_reference(reference: &str) -> ParsedPluginSourceReference {
+    let prefix = if reference.starts_with("npm:") {
+        Some("npm:")
+    } else if reference.starts_with("github:") {
+        Some("github:")
+    } else if reference.starts_with("git:") && !reference.starts_with("git://") {
+        Some("git:")
+    } else {
+        None
+    };
+    let source_without_prefix = prefix.map_or(reference, |prefix| &reference[prefix.len()..]);
+    let parsed = split_plugin_path(source_without_prefix, prefix != Some("npm:"));
+    if prefix.is_none() && looks_like_directory_source(&parsed.source) {
+        return ParsedPluginSourceReference {
+            kind: PluginSourceReferenceKind::Directory,
+            source: parsed.source,
+            plugin_path: parsed.plugin_path,
+        };
+    }
+    ParsedPluginSourceReference {
+        kind: PluginSourceReferenceKind::Managed,
+        source: format!("{}{}", prefix.unwrap_or_default(), parsed.source),
+        plugin_path: parsed.plugin_path,
+    }
+}
+
+fn split_plugin_path(reference: &str, scp: bool) -> ParsedPluginSourceReference {
+    let Some(separator) = reference.rfind(':') else {
+        return ParsedPluginSourceReference {
+            kind: PluginSourceReferenceKind::Managed,
+            source: reference.to_owned(),
+            plugin_path: None,
+        };
+    };
+    let plugin_path = &reference[separator + 1..];
+    if !is_portable_relative_plugin_path(plugin_path) {
+        return ParsedPluginSourceReference {
+            kind: PluginSourceReferenceKind::Managed,
+            source: reference.to_owned(),
+            plugin_path: None,
+        };
+    }
+
+    if let Some(scheme) = reference.find("://") {
+        let path_start = reference[scheme + 3..]
+            .find('/')
+            .map(|index| scheme + 3 + index);
+        if path_start.is_none_or(|path_start| separator < path_start) {
+            return ParsedPluginSourceReference {
+                kind: PluginSourceReferenceKind::Managed,
+                source: reference.to_owned(),
+                plugin_path: None,
+            };
+        }
+    } else if scp && scp_separator_length(reference).is_some_and(|length| separator == length - 1) {
+        return ParsedPluginSourceReference {
+            kind: PluginSourceReferenceKind::Managed,
+            source: reference.to_owned(),
+            plugin_path: None,
+        };
+    }
+
+    ParsedPluginSourceReference {
+        kind: PluginSourceReferenceKind::Managed,
+        source: reference[..separator].to_owned(),
+        plugin_path: Some(plugin_path.to_owned()),
+    }
+}
+
+fn scp_separator_length(reference: &str) -> Option<usize> {
+    let colon = reference.find(':')?;
+    let at = reference[..colon].find('@')?;
+    if at == 0
+        || reference[..at]
+            .chars()
+            .any(|character| character == '/' || character.is_whitespace())
+        || reference[at + 1..colon].chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if at + 1 == colon {
+        return None;
+    }
+    Some(colon + 1)
+}
+
+fn is_portable_relative_plugin_path(plugin_path: &str) -> bool {
+    if plugin_path == "." {
+        return true;
+    }
+    if plugin_path.is_empty()
+        || plugin_path.starts_with('/')
+        || plugin_path.starts_with('\\')
+        || plugin_path.contains(':')
+    {
+        return false;
+    }
+    plugin_path
+        .split(['/', '\\'])
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn looks_like_directory_source(source: &str) -> bool {
+    source == "."
+        || source == ".."
+        || source.starts_with("./")
+        || source.starts_with(".\\")
+        || source.starts_with("../")
+        || source.starts_with("..\\")
+        || source.starts_with('/')
+        || source.starts_with('~')
+        || source.starts_with("\\\\")
+        || (source.len() >= 3
+            && source.as_bytes()[0].is_ascii_alphabetic()
+            && source.as_bytes()[1] == b':'
+            && matches!(source.as_bytes()[2], b'/' | b'\\'))
+}
+
+fn expand_tilde(path: &str) -> String {
+    if path == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return home;
+        }
+    } else if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}/{rest}");
+    }
+    path.to_owned()
+}
+
+fn resolve_local_plugin_path(
+    directory: &str,
+    plugin_path: Option<&str>,
+) -> Result<String, OperationError> {
+    let Some(plugin_path) = plugin_path else {
+        return Ok(directory.to_owned());
+    };
+    if Path::new(plugin_path).is_absolute() {
+        return Err(OperationError::upstream(
+            "Plugin path must be relative to the source",
+        ));
+    }
+    let combined = if plugin_path == "." {
+        directory.to_owned()
+    } else {
+        Path::new(directory)
+            .join(plugin_path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let resolved = resolve_path_string(&combined);
+    if get_relative_path_inside_root(directory, &resolved).is_none() {
+        return Err(OperationError::upstream(
+            "Plugin path must stay inside the source directory",
+        ));
+    }
+    Ok(resolved)
+}
