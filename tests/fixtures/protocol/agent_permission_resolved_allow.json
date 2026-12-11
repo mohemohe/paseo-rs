@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"agent_permission_resolved","payload":{"subscriptionId":"sub_1","agentId":"agt_1","requestId":"perm_1","resolution":{"behavior":"allow","selectedActionId":"approve","updatedInput":{"command":"npm test"},"updatedPermissions":[{"kind":"tool","tool":"Bash","scope":"session"}]}}}}

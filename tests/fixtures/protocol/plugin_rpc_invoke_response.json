@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.rpc.invoke.response","payload":{"requestId":"pr1","output":{"y":2}}}}

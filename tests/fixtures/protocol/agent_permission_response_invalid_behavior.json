@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"agent_permission_response","agentId":"agt_1","requestId":"perm_bad","response":{"behavior":"ask"}}}

@@ -1,0 +1,154 @@
+{
+  "type": "session",
+  "message": {
+    "type": "fetch_agents_response",
+    "payload": {
+      "requestId": "fetch-search-matches",
+      "entries": [
+        {
+          "agent": {
+            "id": "agt_search_before",
+            "provider": "claude",
+            "cwd": "/repo",
+            "model": null,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "lastUserMessageAt": null,
+            "status": "idle",
+            "capabilities": {
+              "supportsStreaming": true,
+              "supportsSessionPersistence": true,
+              "supportsDynamicModes": true,
+              "supportsMcpServers": true,
+              "supportsReasoningStream": true,
+              "supportsToolInvocations": true
+            },
+            "currentModeId": null,
+            "availableModes": [],
+            "pendingPermissions": [],
+            "persistence": null,
+            "title": null
+          },
+          "project": {
+            "projectKey": "project",
+            "projectName": "Project",
+            "checkout": {
+              "cwd": "/repo",
+              "isGit": false,
+              "currentBranch": null,
+              "remoteUrl": null,
+              "worktreeRoot": null,
+              "isPaseoOwnedWorktree": false,
+              "mainRepoRoot": null
+            }
+          },
+          "searchMatches": [
+            {
+              "field": "title",
+              "ranges": [{ "start": 0, "length": 4 }]
+            },
+            {
+              "field": "future_field",
+              "ranges": [{ "start": 4, "length": 6 }]
+            },
+            {
+              "field": "branch",
+              "ranges": [{ "start": 1, "length": 2 }]
+            }
+          ]
+        },
+        {
+          "agent": {
+            "id": "agt_future_status",
+            "provider": "claude",
+            "cwd": "/repo",
+            "model": null,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "lastUserMessageAt": null,
+            "status": "future_status",
+            "capabilities": {
+              "supportsStreaming": true,
+              "supportsSessionPersistence": true,
+              "supportsDynamicModes": true,
+              "supportsMcpServers": true,
+              "supportsReasoningStream": true,
+              "supportsToolInvocations": true
+            },
+            "currentModeId": null,
+            "availableModes": [],
+            "pendingPermissions": [],
+            "persistence": null,
+            "title": null
+          },
+          "project": {
+            "projectKey": "project",
+            "projectName": "Project",
+            "checkout": {
+              "cwd": "/repo",
+              "isGit": false,
+              "currentBranch": null,
+              "remoteUrl": null,
+              "worktreeRoot": null,
+              "isPaseoOwnedWorktree": false,
+              "mainRepoRoot": null
+            }
+          }
+        },
+        {
+          "agent": {
+            "id": "agt_search_after",
+            "provider": "claude",
+            "cwd": "/repo",
+            "model": null,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "lastUserMessageAt": null,
+            "status": "running",
+            "capabilities": {
+              "supportsStreaming": true,
+              "supportsSessionPersistence": true,
+              "supportsDynamicModes": true,
+              "supportsMcpServers": true,
+              "supportsReasoningStream": true,
+              "supportsToolInvocations": true
+            },
+            "currentModeId": null,
+            "availableModes": [],
+            "pendingPermissions": [],
+            "persistence": null,
+            "title": null
+          },
+          "project": {
+            "projectKey": "project",
+            "projectName": "Project",
+            "checkout": {
+              "cwd": "/repo",
+              "isGit": false,
+              "currentBranch": null,
+              "remoteUrl": null,
+              "worktreeRoot": null,
+              "isPaseoOwnedWorktree": false,
+              "mainRepoRoot": null
+            }
+          },
+          "searchMatches": [
+            {
+              "field": "future_other_field",
+              "ranges": [{ "start": 0, "length": 3 }]
+            },
+            {
+              "field": "project",
+              "ranges": [{ "start": 2, "length": 5 }]
+            }
+          ]
+        }
+      ],
+      "pageInfo": {
+        "nextCursor": "cursor-2",
+        "prevCursor": null,
+        "hasMore": true
+      }
+    }
+  }
+}

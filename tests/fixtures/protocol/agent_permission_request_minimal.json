@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"agent_permission_request","payload":{"agentId":"agt_1","request":{"id":"perm_min","provider":"claude","name":"Bash","kind":"tool"}}}}

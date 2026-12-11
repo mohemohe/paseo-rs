@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "providers": {
+    "openai": {
+      "apiKey": "shared-secret",
+      "baseUrl": "https://api.example.test/v1",
+      "stt": {
+        "apiKey": "stt-secret"
+      },
+      "tts": {
+        "apiKey": "tts-secret"
+      }
+    },
+    "local": {
+      "autoDownload": true,
+      "modelsDir": "/models"
+    }
+  },
+  "features": {
+    "dictation": {
+      "stt": {
+        "provider": " OpenAI ",
+        "model": "whisper-1",
+        "confidenceThreshold": 0.4
+      }
+    },
+    "voiceMode": {
+      "tts": {
+        "provider": "openai",
+        "model": "gpt-4o-mini-tts",
+        "voice": "alloy",
+        "speakerId": 7,
+        "speed": 1.2
+      }
+    }
+  }
+}

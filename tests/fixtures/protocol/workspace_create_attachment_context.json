@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.create.request","requestId":"w-attachments","source":{"kind":"directory","path":"/repo"},"firstAgentContext":{"attachments":[{"type":"github_issue","mimeType":"application/github-issue","number":55,"title":"Improve startup error details","url":"https://github.com/getpaseo/paseo/issues/55"}]}}}

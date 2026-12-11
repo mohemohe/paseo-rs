@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.rpc.subscribe.request","requestId":"ps1","pluginId":"example","method":"watch","input":{}}}

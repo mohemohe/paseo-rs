@@ -1,0 +1,41 @@
+{
+  "upstream": {
+    "repository": "https://github.com/getpaseo/paseo",
+    "commit": "becf09459737a086d8af4b8d5e6e009317ccb101",
+    "license": "Apache-2.0"
+  },
+  "fixtures": [
+    {"file":"ws_ping.json","direction":"inbound","description":"upstream ws-ping frame"},
+    {"file":"ws_pong.json","direction":"outbound","description":"upstream ws-pong frame"},
+    {"file":"session_ping.json","direction":"inbound","description":"upstream session ping"},
+    {"file":"session_pong.json","direction":"outbound","description":"upstream session pong"},
+    {"file":"hello_password.json","direction":"inbound","description":"upstream hello with password credential"},
+    {"file":"hello_populated_client_info.json","direction":"inbound","description":"hello with populated upstream clientInfo keys"},
+    {"file":"hello_rejected.json","direction":"outbound","description":"upstream hello rejection"},
+    {"file":"server_info_session.json","direction":"outbound","description":"upstream server_info status frame"},
+    {"file":"server_info_extra.json","direction":"outbound","description":"server_info with typed known fields and passthrough extras"},
+    {"file":"agent_create_request.json","direction":"inbound","description":"upstream agent create request preserving default transform input"},
+    {"file":"agent_create_request.canonical.json","direction":"inbound","description":"agent create request after upstream labels default transform"},
+    {"file":"agent_create_response.json","direction":"outbound","description":"upstream agent create response"},
+    {"file":"workspace_create_request.json","direction":"inbound","description":"upstream directory workspace create request"},
+    {"file":"workspace_create_attachment_context.json","direction":"inbound","description":"workspace create firstAgentContext with attachments and no prompt"},
+    {"file":"rpc_error.json","direction":"outbound","description":"upstream rpc error"},
+    {"file":"subscription_release.json","direction":"both","description":"upstream subscription release request/response pair"},
+    {"file":"agent_status_snapshot.json","direction":"outbound","description":"upstream agent status snapshot"},
+    {"file":"agent_stream_snapshot.json","direction":"outbound","description":"upstream agent stream snapshot"},
+    {"file":"send_agent_message_text.json","direction":"inbound","description":"upstream send agent message request"},
+    {"file":"send_agent_message_response.json","direction":"outbound","description":"upstream send agent message response"},
+    {"file":"fetch_agents_request.json","direction":"inbound","description":"upstream fetch agents request"},
+    {"file":"fetch_agents_response.json","direction":"outbound","description":"upstream fetch agents response"},
+    {"file":"fetch_agents_response_mixed_unknown_status.json","direction":"outbound","description":"repository-local mixed valid/unknown agent status compatibility example"},
+    {"file":"fetch_agents_response_nested_multi_error.json","direction":"outbound","description":"repository-local nested multi-error agent entry compatibility example"},
+    {"file":"plugin_rpc_invoke_request.json","direction":"inbound","description":"upstream plugin RPC invoke request"},
+    {"file":"plugin_rpc_invoke_response.json","direction":"outbound","description":"upstream plugin RPC invoke response"},
+    {"file":"plugin_rpc_subscribe_request.json","direction":"inbound","description":"upstream plugin RPC subscribe request"},
+    {"file":"plugin_rpc_subscribe_response.json","direction":"outbound","description":"upstream plugin RPC subscribe response"},
+    {"file":"plugin_rpc_event.json","direction":"outbound","description":"upstream plugin RPC event"},
+    {"file":"plugin_rpc_closed.json","direction":"outbound","description":"upstream plugin RPC closed"},
+    {"file":"plugin_reload_request.json","direction":"inbound","description":"upstream plugin reload request"},
+    {"file":"plugin_reload_response.json","direction":"outbound","description":"upstream plugin reload response"}
+  ]
+}

@@ -1,0 +1,1 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"req-int-0002","response":{"still_queued":[],"cancelled":["queued-user-uuid"]}}}

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.logs.get.response","payload":{"requestId":"plg1","pluginId":"example","entries":[{"sequence":1,"timestamp":"2026-01-01T00:00:00.000Z","stream":"stdout","message":"[paseo] Plugin ready"},{"sequence":2,"timestamp":"2026-01-01T00:00:01.000Z","stream":"stderr","message":"[paseo] Plugin failed to load: boom"}]}}}

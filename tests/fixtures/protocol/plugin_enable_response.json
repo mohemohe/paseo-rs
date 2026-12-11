@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.enable.response","payload":{"requestId":"pe1","plugin":{"id":"example","path":"/plugins/example","enabled":true,"status":"running"}}}}

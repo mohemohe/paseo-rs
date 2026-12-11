@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"agent_permission_resolved","payload":{"agentId":"agt_1","requestId":"perm_2","resolution":{"behavior":"deny","selectedActionId":"deny","message":"Not safe","interrupt":true}}}}

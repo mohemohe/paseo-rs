@@ -1,0 +1,1 @@
+{"type":"hello","clientId":"mobile-1","clientType":"mobile","protocolVersion":1,"clientInfo":{"name":"Mo's iPhone","platform":"ios","appKind":"mobile","osName":"iOS","osVersion":"26.1","deviceModel":"iPhone17,2","browserName":"Safari"},"capabilities":{"hello_rejection":true,"evolvable_hello_rejection":true}}

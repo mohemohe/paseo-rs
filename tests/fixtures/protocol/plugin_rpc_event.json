@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.rpc.event","payload":{"subscriptionId":"sub1","event":{"n":1}}}}

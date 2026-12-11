@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.catalog.get.request","requestId":"pcg1","cachedClientBundles":[{"id":"example","clientBundleHash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"id":"other-plugin","clientBundleHash":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}]}}

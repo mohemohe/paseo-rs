@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"agent.create.request","requestId":"a1","config":{"provider":"claude","cwd":"/repo"}}}

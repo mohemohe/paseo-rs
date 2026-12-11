@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"create_agent_request","requestId":"legacy-a1","config":{"provider":"claude","cwd":"/repo"},"initialPrompt":"hello","labels":{}}}

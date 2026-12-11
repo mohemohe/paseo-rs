@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"activity_log","payload":{"subscriptionId":"sub-activity-1","id":"activity-2","timestamp":"2026-12-07T10:41:58.000Z","type":"tool_call","content":"Read README.md","metadata":{"toolName":"Read","durationMs":12,"nested":{"ok":true}}}}}

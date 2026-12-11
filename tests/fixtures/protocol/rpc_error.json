@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"rpc_error","payload":{"requestId":"req-missing","requestType":"fetch_agent_request","error":"agent not found","code":"not_found"}}}

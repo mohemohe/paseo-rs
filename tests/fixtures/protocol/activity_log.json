@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"activity_log","payload":{"id":"0b7d3f9e-2c4a-4e61-9a8b-5f1d2e3c4b5a","timestamp":"2026-12-07T10:41:57.123Z","type":"error","content":"Failed to send agent message: Agent agt_1 not found"}}}

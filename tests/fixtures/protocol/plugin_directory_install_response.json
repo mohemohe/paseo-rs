@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.directory.install.response","payload":{"requestId":"pdi1","plugin":{"id":"example","path":"/plugins/example","enabled":true,"status":"running","source":"directory"}}}}

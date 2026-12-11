@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.catalog.get.response","payload":{"requestId":"pcg3","plugins":[{"id":"example","clientBundle":"export default function example() {}","clientBundleHash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","requirements":{"paseo":">=0.8.0","app":">=1.0.0"}}]}}}

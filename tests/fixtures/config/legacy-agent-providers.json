@@ -1,0 +1,28 @@
+{
+  "agents": {
+    "providers": {
+      "goose": {
+        "extends": "acp",
+        "description": "legacy description",
+        "command": ["goose", "acp"],
+        "label": "Goose"
+      },
+      "hermes": {
+        "extends": "acp",
+        "description": "legacy description",
+        "command": ["custom-hermes", "acp", "--flag"],
+        "label": "Hermes"
+      },
+      "codex": {
+        "command": {
+          "mode": "replace",
+          "argv": ["codex-custom", "--fast"]
+        },
+        "env": {
+          "A": "B"
+        },
+        "disallowedTools": ["shell"]
+      }
+    }
+  }
+}

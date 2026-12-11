@@ -1,0 +1,1 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"req-perm-0001","response":{"behavior":"deny","message":"do not run","interrupt":false,"toolUseID":"toolu_fake000000000000000001"}}}
