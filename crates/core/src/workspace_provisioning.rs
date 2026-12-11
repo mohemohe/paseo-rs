@@ -1,0 +1,1962 @@
+use crate::atomic_file::write_json_file_atomic;
+use crate::paths::{
+    get_realpath_aware_relative_path, get_relative_path_inside_root, is_realpath_inside_root,
+    last_path_segment, normalize_path_for_identity,
+};
+use crate::registry::{
+    ProjectKind, WorkspaceKind, WorkspaceRecord, create_workspace_record,
+    derive_workspace_display_name,
+};
+use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
+use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering};
+use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
+use icu_locale_core::locale;
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::OnceLock;
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// Upstream bounds the background refresh of a remote base ref to 15 seconds
+/// (utils/worktree-base-ref.ts:354).
+pub const REMOTE_BASE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Upstream `buildBackgroundFetchEnvOverlay` (workspace-git-fetch.ts:50): a background fetch
+/// never prompts for credentials.
+const BACKGROUND_FETCH_ENV: [(&str, &str); 5] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", ""),
+    ("GCM_INTERACTIVE", "0"),
+    ("SSH_ASKPASS", ""),
+    ("SSH_ASKPASS_REQUIRE", "never"),
+];
+
+pub trait ProcessRunner: Send + Sync {
+    fn run(&self, program: &str, args: &[&str], cwd: &Path) -> io::Result<Output>;
+
+    /// Runs a non-interactive background command that must finish within `timeout`. Its output
+    /// is discarded, never logged.
+    fn run_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        timeout: Duration,
+    ) -> io::Result<ExitStatus> {
+        run_bounded_discarding_output(program, args, cwd, timeout)
+    }
+}
+
+/// Spawns `program` without a terminal in its own process group, discards its output, and kills
+/// the whole group once `timeout` passes, so a transport helper it started (an SSH client stalled
+/// in a handshake, for example) cannot outlive the deadline. A command still running at the
+/// deadline is reported as `TimedOut`.
+pub fn run_bounded_discarding_output(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> io::Result<ExitStatus> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .envs(BACKGROUND_FETCH_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let pid = Pid::from_child(&child);
+    // The watcher only observes the exit (`WNOWAIT`): the child stays unreaped until
+    // `child.wait()`, so its pid, which is also the group id, cannot be reused before the group
+    // is killed.
+    let (exited, wait_exited) = mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            match waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            ) {
+                Err(Errno::INTR) => {}
+                Ok(_) => {
+                    let _ = exited.send(());
+                    return;
+                }
+                // Dropping the sender reports that the exit cannot be observed.
+                Err(_) => return,
+            }
+        }
+    });
+    match wait_exited.recv_timeout(timeout) {
+        Ok(()) => child.wait(),
+        Err(error) => {
+            let _ = kill_process_group(pid, Signal::KILL);
+            let _ = child.wait();
+            Err(match error {
+                mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{program} did not finish within {timeout:?}"),
+                ),
+                mpsc::RecvTimeoutError::Disconnected => {
+                    io::Error::other(format!("could not observe {program} exiting"))
+                }
+            })
+        }
+    }
+}
+
+pub struct SystemProcessRunner;
+impl ProcessRunner for SystemProcessRunner {
+    fn run(&self, program: &str, args: &[&str], cwd: &Path) -> io::Result<Output> {
+        Command::new(program).args(args).current_dir(cwd).output()
+    }
+}
+
+pub struct GitClient<R: ProcessRunner> {
+    pub runner: R,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpstreamTrackingRef {
+    local_ref: String,
+    remote_ref: String,
+    remote_name: String,
+}
+
+impl<R: ProcessRunner> GitClient<R> {
+    fn git_output(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+        self.runner.run("git", args, cwd)
+    }
+
+    fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<String> {
+        let output = self.git_output(cwd, args)?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn git_ok(&self, cwd: &Path, args: &[&str]) -> io::Result<bool> {
+        Ok(self.git_output(cwd, args)?.status.success())
+    }
+
+    fn git_optional(&self, cwd: &Path, args: &[&str]) -> io::Result<Option<String>> {
+        let output = self.git_output(cwd, args)?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let mut value = String::from_utf8_lossy(&output.stdout).into_owned();
+        if value.ends_with('\n') {
+            value.pop();
+            if value.ends_with('\r') {
+                value.pop();
+            }
+        }
+        Ok((!value.is_empty()).then_some(value))
+    }
+
+    /// Upstream `refreshRemoteBaseRef` (utils/worktree-base-ref.ts:345-366): fetch the branch a
+    /// remote-tracking base ref stands for into that ref, with a bounded, non-interactive fetch.
+    /// Local branches, tags, commits, and refs of remotes that are no longer configured are left
+    /// alone, and a failed fetch keeps the cached ref usable.
+    fn refresh_remote_base_ref(&self, repo_cwd: &Path, reference: &str) -> io::Result<()> {
+        let Some(name) = reference.strip_prefix("refs/remotes/") else {
+            return Ok(());
+        };
+        let mut remotes = self.remote_names(repo_cwd)?;
+        remotes.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        let Some((remote, branch)) = remotes.iter().find_map(|remote| {
+            name.strip_prefix(remote.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .filter(|branch| !branch.is_empty())
+                .map(|branch| (remote.as_str(), branch))
+        }) else {
+            return Ok(());
+        };
+        if remote.starts_with('-') {
+            return Ok(());
+        }
+        let refspec = format!("+refs/heads/{branch}:{reference}");
+        // Offline and authentication failures leave the cached ref usable.
+        let _ = self.runner.run_bounded(
+            "git",
+            &["fetch", remote, &refspec],
+            repo_cwd,
+            REMOTE_BASE_FETCH_TIMEOUT,
+        );
+        Ok(())
+    }
+
+    fn worktree_entries(&self, cwd: &Path) -> io::Result<Vec<GitWorktreeEntry>> {
+        let output = self.git(cwd, &["worktree", "list", "--porcelain"])?;
+        Ok(parse_git_worktree_entries(&output))
+    }
+
+    pub fn checkout(&self, cwd: &Path) -> io::Result<GitCheckout> {
+        let root = self.git(cwd, &["rev-parse", "--show-toplevel"])?;
+        let common = self.git(cwd, &["rev-parse", "--git-common-dir"])?;
+        let branch = self
+            .git(cwd, &["branch", "--show-current"])
+            .ok()
+            .filter(|value| !value.is_empty());
+        let remote = self
+            .git(cwd, &["config", "--get", "remote.origin.url"])
+            .ok()
+            .filter(|value| !value.is_empty());
+        let root_identity = normalize_path_for_identity(&root);
+        let common_path = resolve_git_rev_parse_path(cwd, &common);
+        let common_identity = normalize_path_for_identity(&common_path.to_string_lossy());
+        let common_path = PathBuf::from(&common_identity);
+        let main = if common_path.file_name().and_then(|value| value.to_str()) == Some(".git") {
+            common_path
+                .parent()
+                .map(|value| normalize_path_for_identity(&value.to_string_lossy()))
+                .filter(|main| main != &root_identity)
+        } else {
+            let selected = select_main_checkout(&self.worktree_entries(cwd)?, &common_identity);
+            (selected != root_identity).then_some(selected)
+        };
+        Ok(GitCheckout {
+            root_path: root_identity,
+            branch,
+            remote_url: remote,
+            main_repo_root: main,
+        })
+    }
+
+    /// The git directory of a bare repository when `cwd` is that directory itself; `None` for a
+    /// checkout, a subdirectory of a git directory, or a path git does not recognize.
+    fn verified_bare_git_dir(&self, cwd: &Path) -> io::Result<Option<String>> {
+        let is_bare = self.git_optional(cwd, &["rev-parse", "--is-bare-repository"])?;
+        if is_bare.as_deref() != Some("true") {
+            return Ok(None);
+        }
+        let Some(git_dir) = self.git_optional(cwd, &["rev-parse", "--absolute-git-dir"])? else {
+            return Ok(None);
+        };
+        let git_dir = normalize_path_for_identity(&git_dir);
+        let cwd = normalize_path_for_identity(&cwd.to_string_lossy());
+        Ok((git_dir == cwd).then_some(git_dir))
+    }
+
+    /// Upstream `createWorktree({ cwd: repoRoot })` runs at the main repository root, which
+    /// `getMainRepoRoot` (utils/checkout-git.ts:1130-1180) resolves to the bare git directory
+    /// when only linked checkouts exist. A verified bare git directory therefore stands as its own
+    /// root; any other path must be a checkout.
+    fn provisioning_root(&self, repo_root: &Path) -> io::Result<ProvisioningRoot> {
+        if let Some(bare) = self.verified_bare_git_dir(repo_root)? {
+            return Ok(ProvisioningRoot {
+                root_path: bare.clone(),
+                main_checkout_root: bare,
+            });
+        }
+        let checkout = self.checkout(repo_root)?;
+        let main_checkout_root = checkout
+            .main_repo_root
+            .unwrap_or_else(|| checkout.root_path.clone());
+        Ok(ProvisioningRoot {
+            root_path: checkout.root_path,
+            main_checkout_root,
+        })
+    }
+
+    pub fn validate_branch_name(&self, repo_cwd: &Path, branch: &str) -> io::Result<()> {
+        if self.git_ok(repo_cwd, &["check-ref-format", "--branch", branch])? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid git branch name: {branch}"),
+            ))
+        }
+    }
+
+    pub fn local_branch_exists(&self, repo_cwd: &Path, branch: &str) -> io::Result<bool> {
+        let reference = format!("refs/heads/{branch}");
+        self.ref_exists(repo_cwd, &reference)
+    }
+
+    fn ref_exists(&self, repo_cwd: &Path, reference: &str) -> io::Result<bool> {
+        self.git_ok(repo_cwd, &["show-ref", "--verify", "--quiet", reference])
+    }
+
+    fn symbolic_ref(&self, repo_cwd: &Path, reference: &str) -> io::Result<Option<String>> {
+        self.git_optional(repo_cwd, &["symbolic-ref", "--quiet", reference])
+    }
+
+    fn current_branch(&self, repo_cwd: &Path) -> io::Result<Option<String>> {
+        self.git_optional(repo_cwd, &["branch", "--show-current"])
+    }
+
+    pub fn local_branches(&self, repo_cwd: &Path) -> io::Result<HashSet<String>> {
+        let output = self.git(
+            repo_cwd,
+            &["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"],
+        )?;
+        Ok(output
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub fn branch_is_checked_out(&self, repo_cwd: &Path, branch: &str) -> io::Result<bool> {
+        let output = self.git(repo_cwd, &["worktree", "list", "--porcelain"])?;
+        let branch_line = format!("branch refs/heads/{branch}");
+        let mut is_worktree = false;
+        for line in output.lines() {
+            if line.starts_with("worktree ") {
+                is_worktree = true;
+            } else if is_worktree && line == branch_line.as_str() {
+                return Ok(true);
+            } else if line.is_empty() {
+                is_worktree = false;
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn resolve_unique_local_branch_name(
+        &self,
+        repo_cwd: &Path,
+        desired: &str,
+    ) -> io::Result<String> {
+        let branches = self.local_branches(repo_cwd)?;
+        Ok(resolve_unique_branch_name_from_set(desired, &branches))
+    }
+
+    pub fn local_branch_tip(&self, repo_cwd: &Path, branch: &str) -> io::Result<String> {
+        self.git(repo_cwd, &["rev-parse", branch])
+    }
+
+    fn commit_tip(&self, repo_cwd: &Path, reference: &str) -> io::Result<String> {
+        let revision = format!("{reference}^{{commit}}");
+        self.git(repo_cwd, &["rev-parse", &revision])
+    }
+
+    fn commit_tip_optional(&self, repo_cwd: &Path, reference: &str) -> io::Result<Option<String>> {
+        let revision = format!("{reference}^{{commit}}");
+        self.git_optional(repo_cwd, &["rev-parse", "--verify", "--quiet", &revision])
+    }
+
+    fn remote_names(&self, repo_cwd: &Path) -> io::Result<Vec<String>> {
+        let output = self.git_output(repo_cwd, &["remote"])?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .filter(|remote| !remote.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn cached_remote_head_remotes(&self, repo_cwd: &Path) -> io::Result<Vec<String>> {
+        let output = self.git(
+            repo_cwd,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(symref)",
+                "refs/remotes/",
+            ],
+        )?;
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                let (reference, symref) = line.split_once('\0')?;
+                if symref.is_empty() {
+                    return None;
+                }
+                reference
+                    .strip_prefix("refs/remotes/")
+                    .and_then(|name| name.strip_suffix("/HEAD"))
+                    .filter(|remote| !remote.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect())
+    }
+
+    fn upstream_tracking_ref(
+        &self,
+        repo_cwd: &Path,
+        branch: &str,
+    ) -> io::Result<Option<UpstreamTrackingRef>> {
+        let local_branch_ref = format!("refs/heads/{branch}");
+        let output = self.git_optional(
+            repo_cwd,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(upstream)%00%(upstream:remoteref)%00%(upstream:remotename)",
+                &local_branch_ref,
+            ],
+        )?;
+        let Some(output) = output else {
+            return Ok(None);
+        };
+        for line in output.lines() {
+            let mut fields = line.split('\0');
+            if fields.next().unwrap_or_default() != local_branch_ref.as_str() {
+                continue;
+            }
+            let local_ref = fields.next().unwrap_or_default();
+            if !local_ref.starts_with("refs/remotes/") {
+                return Ok(None);
+            }
+            let remote_ref = fields.next().unwrap_or_default().to_owned();
+            let remote_name = fields.next().unwrap_or_default().to_owned();
+            return Ok(Some(UpstreamTrackingRef {
+                local_ref: local_ref.to_owned(),
+                remote_ref,
+                remote_name,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn unique_remote_tracking_branch(
+        &self,
+        repo_cwd: &Path,
+        branch: &str,
+    ) -> io::Result<Option<String>> {
+        let mut candidates = Vec::new();
+        for remote in self.remote_names(repo_cwd)? {
+            let reference = format!("refs/remotes/{remote}/{branch}");
+            if self.git_ok(repo_cwd, &["show-ref", "--verify", "--quiet", &reference])? {
+                candidates.push(reference);
+            }
+        }
+        Ok((candidates.len() == 1).then(|| candidates.remove(0)))
+    }
+
+    pub fn worktree_project_hash(&self, cwd: &Path) -> String {
+        let fallback =
+            || derive_short_alphanumeric_hash(&normalize_path_for_identity(&cwd.to_string_lossy()));
+        let Ok(common) = self.git(cwd, &["rev-parse", "--git-common-dir"]) else {
+            return fallback();
+        };
+        let common_path = resolve_git_rev_parse_path(cwd, &common);
+        let common_identity = normalize_path_for_identity(&common_path.to_string_lossy());
+        let common_path = PathBuf::from(&common_identity);
+        let repository_root =
+            if common_path.file_name().and_then(|value| value.to_str()) == Some(".git") {
+                common_path
+                    .parent()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or(common_identity)
+            } else {
+                common_identity
+            };
+        derive_short_alphanumeric_hash(&repository_root)
+    }
+
+    pub fn create_worktree(
+        &self,
+        repo_cwd: &Path,
+        path: &Path,
+        add_arguments: &[String],
+    ) -> io::Result<()> {
+        let path_text = path.to_string_lossy().into_owned();
+        let mut args = vec!["worktree", "add", &path_text];
+        args.extend(add_arguments.iter().map(String::as_str));
+        self.git(repo_cwd, &args)?;
+        Ok(())
+    }
+}
+
+fn resolve_git_rev_parse_path(cwd: &Path, value: &str) -> PathBuf {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GitWorktreeEntry {
+    path: String,
+    is_bare: bool,
+}
+
+fn parse_git_worktree_entries(output: &str) -> Vec<GitWorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<GitWorktreeEntry> = None;
+    for line in output.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(GitWorktreeEntry {
+                path: path.to_owned(),
+                is_bare: false,
+            });
+        } else if line == "bare"
+            && let Some(entry) = current.as_mut()
+        {
+            entry.is_bare = true;
+        }
+    }
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn has_paseo_worktree_metadata(worktree_root: &Path) -> bool {
+    let Ok(git_dir) = git_dir_for_worktree_root(worktree_root) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(git_dir.join("paseo").join("worktree.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let valid_version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| matches!(version, 1 | 2));
+    let valid_base_ref = value
+        .get("baseRefName")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|base_ref| !base_ref.is_empty());
+    valid_version && valid_base_ref
+}
+
+fn is_default_paseo_worktree_path(path: &str) -> bool {
+    path.replace('\\', "/").contains("/.paseo/worktrees/")
+}
+
+fn is_strictly_inside_path(root: &str, candidate: &str) -> bool {
+    get_relative_path_inside_root(root, candidate).is_some_and(|relative| !relative.is_empty())
+}
+
+fn select_main_checkout(entries: &[GitWorktreeEntry], normalized_common_dir: &str) -> String {
+    let non_bare_non_paseo: Vec<String> = entries
+        .iter()
+        .filter(|entry| !entry.is_bare)
+        .filter(|entry| !has_paseo_worktree_metadata(Path::new(&entry.path)))
+        .filter(|entry| !is_default_paseo_worktree_path(&entry.path))
+        .map(|entry| normalize_path_for_identity(&entry.path))
+        .collect();
+    let children_of_bare_repo: Vec<String> = non_bare_non_paseo
+        .iter()
+        .filter(|path| is_strictly_inside_path(normalized_common_dir, path))
+        .cloned()
+        .collect();
+    if let Some(main_child) = children_of_bare_repo
+        .iter()
+        .find(|path| last_path_segment(path) == "main")
+    {
+        return main_child.clone();
+    }
+    if let Some(child) = children_of_bare_repo.first() {
+        return child.clone();
+    }
+    if let Some(path) = non_bare_non_paseo.first() {
+        return path.clone();
+    }
+    normalized_common_dir.to_owned()
+}
+
+fn normalized_worktree_identity(path: &Path) -> String {
+    normalize_path_for_identity(&path.to_string_lossy())
+}
+
+fn newly_registered_worktree_path(
+    entries: &[GitWorktreeEntry],
+    registered_before: &HashSet<String>,
+    destination: &Path,
+) -> Option<String> {
+    let destination_identity = normalized_worktree_identity(destination);
+    entries.iter().find_map(|entry| {
+        let identity = normalize_path_for_identity(&entry.path);
+        if identity == destination_identity && !registered_before.contains(&identity) {
+            Some(entry.path.clone())
+        } else {
+            None
+        }
+    })
+}
+
+/// Where worktree provisioning runs: a checkout root, or a verified bare git directory.
+struct ProvisioningRoot {
+    root_path: String,
+    /// The main checkout, or the bare git directory when the repository has none.
+    main_checkout_root: String,
+}
+
+pub struct GitCheckout {
+    pub root_path: String,
+    pub branch: Option<String>,
+    pub remote_url: Option<String>,
+    pub main_repo_root: Option<String>,
+}
+
+pub fn ensure_local_directory(cwd: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let path = cwd.as_ref();
+    if !path.exists() {
+        fs::create_dir_all(path)?;
+    }
+    if !path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "workspace path exists and is not a directory",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+pub fn directory_workspace_record(project_id: String, cwd: String, now: String) -> WorkspaceRecord {
+    let display_name = derive_workspace_display_name(&cwd, None);
+    create_workspace_record(project_id, cwd, WorkspaceKind::Directory, display_name, now)
+}
+
+pub fn checkout_workspace_record(
+    project_id: String,
+    checkout: &GitCheckout,
+    now: String,
+) -> WorkspaceRecord {
+    let is_worktree = checkout
+        .main_repo_root
+        .as_ref()
+        .is_some_and(|main| main != &checkout.root_path);
+    let kind = if is_worktree {
+        WorkspaceKind::Worktree
+    } else {
+        WorkspaceKind::LocalCheckout
+    };
+    let display_name =
+        derive_workspace_display_name(&checkout.root_path, checkout.branch.as_deref());
+    let mut record = create_workspace_record(
+        project_id,
+        checkout.root_path.clone(),
+        kind,
+        display_name,
+        now,
+    );
+    record.branch = checkout.branch.clone();
+    record.worktree_root = Some(checkout.root_path.clone());
+    record.main_repo_root = checkout.main_repo_root.clone();
+    record
+}
+
+pub fn project_kind_for_checkout(git: bool) -> ProjectKind {
+    if git {
+        ProjectKind::Git
+    } else {
+        ProjectKind::NonGit
+    }
+}
+
+pub fn derive_short_alphanumeric_hash(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let mut number = u64::from_be_bytes(bytes);
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut encoded = Vec::new();
+    loop {
+        encoded.push(DIGITS[(number % 36) as usize]);
+        number /= 36;
+        if number == 0 {
+            break;
+        }
+    }
+    let encoded: String = encoded.iter().rev().map(|byte| *byte as char).collect();
+    let padded = format!("{encoded:0>13}");
+    padded.chars().take(8).collect()
+}
+
+pub fn validate_branch_slug(slug: &str) -> Result<(), String> {
+    if slug.is_empty() {
+        return Err("Branch name cannot be empty".into());
+    }
+    if slug.chars().count() > 100 {
+        return Err("Branch name too long (max 100 characters)".into());
+    }
+    if !slug
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '/'))
+    {
+        return Err(
+            "Branch name must contain only lowercase letters, numbers, hyphens, and forward slashes"
+                .into(),
+        );
+    }
+    if slug.starts_with('-') || slug.ends_with('-') {
+        return Err("Branch name cannot start or end with a hyphen".into());
+    }
+    if Path::new(slug).is_absolute()
+        || Path::new(slug)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("Branch name must be a relative path".into());
+    }
+    if slug.contains("--") {
+        return Err("Branch name cannot have consecutive hyphens".into());
+    }
+    Ok(())
+}
+
+pub const MAX_SLUG_LENGTH: usize = 50;
+
+pub fn slugify(input: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.chars().count() <= MAX_SLUG_LENGTH {
+        return slug;
+    }
+    let truncated: String = slug.chars().take(MAX_SLUG_LENGTH).collect();
+    if let Some(last_hyphen) = truncated.rfind('-')
+        && last_hyphen > MAX_SLUG_LENGTH / 2
+    {
+        return truncated[..last_hyphen].to_owned();
+    }
+    truncated.trim_end_matches('-').to_owned()
+}
+
+pub fn expand_tilde(path: &str) -> String {
+    if path == "~" {
+        return dirs::home_dir()
+            .map(|home| home.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.into());
+    }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    path.into()
+}
+
+pub fn resolve_paseo_worktrees_base_root(
+    paseo_home: &Path,
+    worktrees_root: Option<&str>,
+) -> PathBuf {
+    let Some(configured) = worktrees_root.filter(|value| !value.trim().is_empty()) else {
+        return paseo_home.join("worktrees");
+    };
+    let expanded = expand_tilde(configured.trim());
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() {
+        path
+    } else {
+        paseo_home.join(path)
+    }
+}
+
+pub fn default_worktree_path(paseo_home: &Path, repo_root: &str, slug: &str) -> PathBuf {
+    default_worktree_path_in_root(
+        &resolve_paseo_worktrees_base_root(paseo_home, None),
+        repo_root,
+        slug,
+    )
+}
+
+pub fn default_worktree_path_in_root(
+    worktrees_root: &Path,
+    repo_root: &str,
+    slug: &str,
+) -> PathBuf {
+    let identity = normalize_path_for_identity(repo_root);
+    let base = worktrees_root.join(derive_short_alphanumeric_hash(&identity));
+    let original = base.join(slug);
+    let mut candidate = original.clone();
+    let mut suffix = 1;
+    while candidate.exists() {
+        candidate = PathBuf::from(format!("{}-{suffix}", original.display()));
+        suffix += 1;
+    }
+    candidate
+}
+
+pub fn resolve_unique_branch_name_from_set(desired: &str, branches: &HashSet<String>) -> String {
+    let candidate_segments: Vec<String> = desired.split('/').map(str::to_owned).collect();
+    let mut segments = candidate_segments.clone();
+    let mut suffix = 1_u64;
+    loop {
+        let branch_name = segments.join("/");
+        let parent_conflict =
+            (0..segments.len()).find(|index| branches.contains(&segments[..=*index].join("/")));
+        let child_conflict = branches
+            .iter()
+            .any(|branch| branch.starts_with(&format!("{branch_name}/")));
+        if parent_conflict.is_none() && !child_conflict {
+            return branch_name;
+        }
+        let conflict_index = parent_conflict.unwrap_or(segments.len() - 1);
+        segments[conflict_index] = format!("{}-{suffix}", candidate_segments[conflict_index]);
+        suffix += 1;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeSource {
+    BranchOff {
+        base_ref: String,
+        branch_name: String,
+        start_point: Option<String>,
+    },
+    CheckoutBranch {
+        branch_name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedWorktree {
+    /// Backwards-compatible worktree root field.
+    pub path: PathBuf,
+    pub worktree_root: PathBuf,
+    pub workspace_cwd: PathBuf,
+    pub branch_name: String,
+    pub base_ref: Option<String>,
+    pub base_ref_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorktreeAddPlan {
+    branch_name: String,
+    add_arguments: Vec<String>,
+    created_branch_tip: Option<String>,
+    base_ref: Option<String>,
+    base_ref_name: Option<String>,
+}
+
+fn branch_name_from_ref(reference: &str) -> String {
+    let trimmed = reference.trim();
+    if let Some(rest) = trimmed.strip_prefix("refs/heads/") {
+        return rest.to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix("refs/remotes/") {
+        return rest
+            .split_once('/')
+            .map(|(_, branch)| branch.to_owned())
+            .unwrap_or_else(|| rest.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("refs/tags/") {
+        return rest.to_owned();
+    }
+    trimmed
+        .strip_prefix("origin/")
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn validate_base_ref_name(value: &str) -> io::Result<&str> {
+    let name = value.trim();
+    if name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Base branch is required",
+        ));
+    }
+    if name == "HEAD" || name.contains("..") || name.contains("@{") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid base branch: {name}"),
+        ));
+    }
+    Ok(name)
+}
+
+fn validated_branch_name_from_ref(reference: &str) -> io::Result<String> {
+    let name = branch_name_from_ref(reference);
+    validate_base_ref_name(&name)?;
+    Ok(name)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedComparisonBase {
+    reference: String,
+    name: String,
+}
+
+fn comparison_base_from_reference(reference: &str) -> io::Result<ResolvedComparisonBase> {
+    Ok(ResolvedComparisonBase {
+        reference: reference.to_owned(),
+        name: validated_branch_name_from_ref(reference)?,
+    })
+}
+
+fn local_comparison_base(branch: &str) -> io::Result<ResolvedComparisonBase> {
+    let reference = format!("refs/heads/{branch}");
+    comparison_base_from_reference(&reference)
+}
+
+fn configured_remote_prefix_len(name: &str, remotes: &[String]) -> Option<usize> {
+    let mut longest: Option<usize> = None;
+    for remote in remotes {
+        if name.len() > remote.len() + 1
+            && name.starts_with(remote.as_str())
+            && name.as_bytes()[remote.len()] == b'/'
+            && longest.is_none_or(|len| remote.len() > len)
+        {
+            longest = Some(remote.len());
+        }
+    }
+    longest
+}
+
+fn same_name_upstream_tracking_ref<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    branch: &str,
+) -> io::Result<Option<UpstreamTrackingRef>> {
+    let Some(upstream) = git.upstream_tracking_ref(repo_cwd, branch)? else {
+        return Ok(None);
+    };
+    if upstream.remote_ref != format!("refs/heads/{branch}") {
+        return Ok(None);
+    }
+    if git.ref_exists(repo_cwd, &upstream.local_ref)? {
+        Ok(Some(upstream))
+    } else {
+        Ok(None)
+    }
+}
+
+fn same_name_upstream_ref<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    branch: &str,
+) -> io::Result<Option<String>> {
+    Ok(same_name_upstream_tracking_ref(git, repo_cwd, branch)?.map(|upstream| upstream.local_ref))
+}
+
+fn preferred_tracked_remote<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    valid_candidate_remotes: &HashSet<String>,
+) -> io::Result<Option<String>> {
+    let mut branches: Vec<String> = ["main", "master", "trunk", "develop"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if let Some(current) = git.current_branch(repo_cwd)?
+        && !branches.iter().any(|branch| branch == &current)
+    {
+        branches.push(current);
+    }
+
+    let mut tracked_remotes = HashSet::new();
+    for branch in branches {
+        let Some(upstream) = same_name_upstream_tracking_ref(git, repo_cwd, &branch)? else {
+            continue;
+        };
+        if git
+            .commit_tip_optional(repo_cwd, &upstream.local_ref)?
+            .is_none()
+        {
+            continue;
+        }
+        if valid_candidate_remotes.contains(&upstream.remote_name) {
+            tracked_remotes.insert(upstream.remote_name);
+        }
+    }
+    if tracked_remotes.len() == 1 {
+        Ok(tracked_remotes.into_iter().next())
+    } else {
+        Ok(None)
+    }
+}
+
+fn select_remote_branch_ref<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    branch: &str,
+    remotes: &[String],
+) -> io::Result<Option<String>> {
+    if let Some(upstream) = same_name_upstream_ref(git, repo_cwd, branch)? {
+        return Ok(Some(upstream));
+    }
+
+    let mut candidates = Vec::new();
+    for remote in remotes {
+        let reference = format!("refs/remotes/{remote}/{branch}");
+        if git.ref_exists(repo_cwd, &reference)? {
+            candidates.push(reference);
+        }
+    }
+    let origin_reference = format!("refs/remotes/origin/{branch}");
+    if candidates
+        .iter()
+        .any(|reference| reference == &origin_reference)
+    {
+        return Ok(Some(origin_reference));
+    }
+    if candidates.len() == 1 {
+        return Ok(Some(candidates.remove(0)));
+    }
+    Ok(None)
+}
+
+fn missing_base_ref_error(requested: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("unable to resolve base ref '{requested}'"),
+    )
+}
+
+fn invalid_base_ref_error(requested: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("Invalid base branch: {requested}"),
+    )
+}
+
+fn validate_comparison_base_input(reference: &str) -> io::Result<()> {
+    if reference == "@"
+        || reference.contains('~')
+        || reference.contains('^')
+        || reference.ends_with("/HEAD")
+    {
+        return Err(invalid_base_ref_error(reference));
+    }
+    if reference.starts_with("refs/")
+        && !["refs/heads/", "refs/remotes/", "refs/tags/"]
+            .into_iter()
+            .any(|prefix| {
+                reference
+                    .strip_prefix(prefix)
+                    .is_some_and(|name| !name.is_empty())
+            })
+    {
+        return Err(invalid_base_ref_error(reference));
+    }
+    Ok(())
+}
+
+fn is_ref_namespace_shorthand(reference: &str) -> bool {
+    reference.starts_with("heads/") || reference.starts_with("remotes/")
+}
+
+fn resolve_exact_local_comparison_base<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    requested: &str,
+) -> io::Result<Option<ResolvedComparisonBase>> {
+    let branch_reference = format!("refs/heads/{requested}");
+    if git.ref_exists(repo_cwd, &branch_reference)? {
+        return validated_comparison_base_from_reference(git, repo_cwd, &branch_reference)
+            .map(Some);
+    }
+    let tag_reference = format!("refs/tags/{requested}");
+    if git.ref_exists(repo_cwd, &tag_reference)? {
+        return validated_comparison_base_from_reference(git, repo_cwd, &tag_reference).map(Some);
+    }
+    Ok(None)
+}
+
+fn is_hexadecimal_commit_id(value: &str) -> bool {
+    (4..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_reference_is_commit<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    reference: &str,
+) -> io::Result<()> {
+    if git.commit_tip_optional(repo_cwd, reference)?.is_some() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("base ref does not name a commit: {reference}"),
+        ))
+    }
+}
+
+fn validated_comparison_base_from_reference<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    reference: &str,
+) -> io::Result<ResolvedComparisonBase> {
+    validate_reference_is_commit(git, repo_cwd, reference)?;
+    comparison_base_from_reference(reference)
+}
+
+fn resolve_explicit_comparison_base<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    requested: &str,
+) -> io::Result<ResolvedComparisonBase> {
+    if !git.ref_exists(repo_cwd, requested)? {
+        return Err(missing_base_ref_error(requested));
+    }
+    validated_comparison_base_from_reference(git, repo_cwd, requested)
+}
+
+fn resolve_exact_remote_comparison_base<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    requested: &str,
+    remotes: &[String],
+) -> io::Result<Option<ResolvedComparisonBase>> {
+    if configured_remote_prefix_len(requested, remotes).is_none() {
+        return Ok(None);
+    }
+    let reference = format!("refs/remotes/{requested}");
+    if git.ref_exists(repo_cwd, &reference)? {
+        return validated_comparison_base_from_reference(git, repo_cwd, &reference).map(Some);
+    }
+    Ok(None)
+}
+
+fn resolve_branch_off_comparison_base<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    base_ref: &str,
+) -> io::Result<ResolvedComparisonBase> {
+    let requested = base_ref.trim();
+    validate_comparison_base_input(requested)?;
+    validated_branch_name_from_ref(requested)?;
+    if requested.starts_with("refs/") {
+        return resolve_explicit_comparison_base(git, repo_cwd, requested);
+    }
+
+    let remotes = git.remote_names(repo_cwd)?;
+    if is_ref_namespace_shorthand(requested) {
+        if let Some(base) =
+            resolve_exact_remote_comparison_base(git, repo_cwd, requested, &remotes)?
+        {
+            return Ok(base);
+        }
+        if let Some(base) = resolve_exact_local_comparison_base(git, repo_cwd, requested)? {
+            return Ok(base);
+        }
+        return Err(invalid_base_ref_error(requested));
+    }
+
+    if remotes.iter().any(|remote| remote.as_str() == requested) {
+        return Err(invalid_base_ref_error(requested));
+    }
+    if let Some(base) = resolve_exact_remote_comparison_base(git, repo_cwd, requested, &remotes)? {
+        return Ok(base);
+    }
+    if let Some(remote_ref) = select_remote_branch_ref(git, repo_cwd, requested, &remotes)? {
+        return validated_comparison_base_from_reference(git, repo_cwd, &remote_ref);
+    }
+    if git.local_branch_exists(repo_cwd, requested)? {
+        let reference = format!("refs/heads/{requested}");
+        return validated_comparison_base_from_reference(git, repo_cwd, &reference);
+    }
+
+    let tag_reference = format!("refs/tags/{requested}");
+    if git.ref_exists(repo_cwd, &tag_reference)? {
+        return validated_comparison_base_from_reference(git, repo_cwd, &tag_reference);
+    }
+    if is_hexadecimal_commit_id(requested)
+        && let Some(commit) = git.commit_tip_optional(repo_cwd, requested)?
+    {
+        return comparison_base_from_reference(&commit);
+    }
+    Err(missing_base_ref_error(requested))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteHeadCandidate {
+    remote: String,
+    remote_ref: String,
+}
+
+fn remote_head_candidate<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    remote: &str,
+    remotes: &[String],
+) -> io::Result<Option<RemoteHeadCandidate>> {
+    let head_reference = remote_head_refname(remote);
+    let Some(remote_ref) = git.symbolic_ref(repo_cwd, &head_reference)? else {
+        return Ok(None);
+    };
+    let Some(remote_name) = remote_ref.strip_prefix("refs/remotes/") else {
+        return Ok(None);
+    };
+    let remote_prefix = format!("{remote}/");
+    if !remote_name.starts_with(&remote_prefix) {
+        return Ok(None);
+    }
+    if remotes
+        .iter()
+        .any(|configured| configured.as_str() == remote)
+        && configured_remote_prefix_len(remote_name, remotes) != Some(remote.len())
+    {
+        return Ok(None);
+    }
+    if remote_name.len() == remote_prefix.len()
+        || git.commit_tip_optional(repo_cwd, &remote_ref)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(RemoteHeadCandidate {
+        remote: remote.to_owned(),
+        remote_ref,
+    }))
+}
+
+fn push_unique_remote(remotes: &mut Vec<String>, remote: &str) {
+    if !remotes.iter().any(|known| known.as_str() == remote) {
+        remotes.push(remote.to_owned());
+    }
+}
+
+fn en_us_collator() -> &'static CollatorBorrowed<'static> {
+    static COLLATOR: OnceLock<CollatorBorrowed<'static>> = OnceLock::new();
+    COLLATOR.get_or_init(|| {
+        let mut preferences: CollatorPreferences = locale!("en-US").into();
+        preferences.case_first = Some(CollationCaseFirst::False);
+        preferences.numeric_ordering = Some(CollationNumericOrdering::False);
+        let mut options = CollatorOptions::default();
+        options.strength = Some(Strength::Tertiary);
+        options.alternate_handling = Some(AlternateHandling::NonIgnorable);
+        options.case_level = Some(CaseLevel::Off);
+        Collator::try_new(preferences, options)
+            .expect("compiled en-US collation data must be available")
+    })
+}
+
+fn fixed_locale_compare(left: &str, right: &str) -> Ordering {
+    en_us_collator().compare(left, right)
+}
+
+fn remote_head_refname(remote: &str) -> String {
+    format!("refs/remotes/{remote}/HEAD")
+}
+
+fn compare_remote_head_fallback_names(left: &str, right: &str) -> Ordering {
+    fn pinned(remote: &str) -> u8 {
+        match remote {
+            "origin" => 0,
+            "upstream" => 1,
+            _ => 2,
+        }
+    }
+    pinned(left)
+        .cmp(&pinned(right))
+        .then_with(|| fixed_locale_compare(left, right))
+        .then_with(|| {
+            let left_refname = remote_head_refname(left);
+            let right_refname = remote_head_refname(right);
+            left_refname.as_bytes().cmp(right_refname.as_bytes())
+        })
+}
+
+fn select_remote_head_comparison_base<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    remotes: &[String],
+) -> io::Result<Option<ResolvedComparisonBase>> {
+    let mut candidate_remotes = Vec::new();
+    push_unique_remote(&mut candidate_remotes, "origin");
+    for remote in remotes {
+        push_unique_remote(&mut candidate_remotes, remote);
+    }
+    for remote in git.cached_remote_head_remotes(repo_cwd)? {
+        push_unique_remote(&mut candidate_remotes, &remote);
+    }
+
+    let mut candidates = Vec::new();
+    for remote in &candidate_remotes {
+        if let Some(candidate) = remote_head_candidate(git, repo_cwd, remote, remotes)? {
+            candidates.push(candidate);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    candidates
+        .sort_by(|left, right| compare_remote_head_fallback_names(&left.remote, &right.remote));
+    let valid_candidate_remotes: HashSet<String> = candidates
+        .iter()
+        .map(|candidate| candidate.remote.clone())
+        .collect();
+
+    if let Some(candidate) = candidates
+        .iter()
+        .find(|candidate| candidate.remote.as_str() == "origin")
+    {
+        return comparison_base_from_reference(&candidate.remote_ref).map(Some);
+    }
+    let preferred_remote = preferred_tracked_remote(git, repo_cwd, &valid_candidate_remotes)?;
+    if let Some(preferred_remote) = preferred_remote
+        && let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| candidate.remote.as_str() == preferred_remote.as_str())
+    {
+        return comparison_base_from_reference(&candidate.remote_ref).map(Some);
+    }
+    if let Some(candidate) = candidates
+        .iter()
+        .find(|candidate| candidate.remote.as_str() == "upstream")
+    {
+        return comparison_base_from_reference(&candidate.remote_ref).map(Some);
+    }
+    if let Some(candidate) = candidates.first() {
+        return comparison_base_from_reference(&candidate.remote_ref).map(Some);
+    }
+    Ok(None)
+}
+
+fn resolve_repository_default_comparison_base<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+) -> io::Result<Option<ResolvedComparisonBase>> {
+    let remotes = git.remote_names(repo_cwd)?;
+    if let Some(base) = select_remote_head_comparison_base(git, repo_cwd, &remotes)? {
+        return Ok(Some(base));
+    }
+
+    for branch in ["main", "master", "trunk", "develop"] {
+        if let Some(remote_ref) = select_remote_branch_ref(git, repo_cwd, branch, &remotes)? {
+            return comparison_base_from_reference(&remote_ref).map(Some);
+        }
+    }
+    let branches = git.local_branches(repo_cwd)?;
+    for branch in ["main", "master", "trunk", "develop"] {
+        if branches.contains(branch) {
+            return local_comparison_base(branch).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_checkout_branch_comparison_base<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    fallback_cwd: &Path,
+    branch_name: &str,
+) -> io::Result<ResolvedComparisonBase> {
+    if let Some(base) = resolve_repository_default_comparison_base(git, repo_cwd)? {
+        return Ok(base);
+    }
+    let current_branch = git.current_branch(fallback_cwd)?;
+    let fallback = current_branch
+        .filter(|branch| branch.as_str() != branch_name)
+        .unwrap_or_else(|| branch_name.to_owned());
+    if git.local_branch_exists(repo_cwd, &fallback)? {
+        return local_comparison_base(&fallback);
+    }
+    comparison_base_from_reference(&fallback)
+}
+
+fn prepare_branch_off_plan<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    base_ref: &str,
+    branch_name: &str,
+    start_point: Option<&str>,
+    desired_slug: &str,
+) -> io::Result<WorktreeAddPlan> {
+    git.validate_branch_name(repo_cwd, branch_name)?;
+    let comparison_base = resolve_branch_off_comparison_base(git, repo_cwd, base_ref)?;
+    // Upstream `prepareWorktreeBranchOff` (utils/worktree.ts:2645-2653) refreshes the selected
+    // remote base, and a distinct start point, before the checkout reads their tips.
+    git.refresh_remote_base_ref(repo_cwd, &comparison_base.reference)?;
+    if let Some(start_point) = start_point
+        && start_point != comparison_base.reference
+    {
+        git.refresh_remote_base_ref(repo_cwd, start_point)?;
+    }
+    let branch_exists = git.local_branch_exists(repo_cwd, branch_name)?;
+    let candidate_branch = if branch_exists {
+        desired_slug
+    } else {
+        branch_name
+    };
+    let unique_branch = git.resolve_unique_local_branch_name(repo_cwd, candidate_branch)?;
+    let checkout_ref = if branch_exists {
+        format!("refs/heads/{branch_name}")
+    } else {
+        start_point
+            .map(str::to_owned)
+            .unwrap_or_else(|| comparison_base.reference.clone())
+    };
+    let created_branch_tip = git.commit_tip(repo_cwd, &checkout_ref)?;
+    Ok(WorktreeAddPlan {
+        branch_name: unique_branch.clone(),
+        add_arguments: vec![
+            "-b".into(),
+            unique_branch,
+            "--no-track".into(),
+            checkout_ref,
+        ],
+        created_branch_tip: Some(created_branch_tip),
+        base_ref: Some(comparison_base.reference),
+        base_ref_name: Some(comparison_base.name),
+    })
+}
+
+fn prepare_checkout_branch_plan<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    fallback_cwd: &Path,
+    branch_name: &str,
+) -> io::Result<WorktreeAddPlan> {
+    git.validate_branch_name(repo_cwd, branch_name)?;
+    if !git.local_branch_exists(repo_cwd, branch_name)? {
+        let refspec = format!("{branch_name}:{branch_name}");
+        if git.git(repo_cwd, &["fetch", "origin", &refspec]).is_err() {
+            let Some(remote_branch) = git.unique_remote_tracking_branch(repo_cwd, branch_name)?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("unknown branch '{branch_name}'"),
+                ));
+            };
+            git.git(
+                repo_cwd,
+                &["branch", "--track", branch_name, &remote_branch],
+            )?;
+        }
+    }
+    let comparison_base =
+        resolve_checkout_branch_comparison_base(git, repo_cwd, fallback_cwd, branch_name)?;
+    if git.branch_is_checked_out(repo_cwd, branch_name)? {
+        let unique = git.resolve_unique_local_branch_name(repo_cwd, branch_name)?;
+        let checkout_ref = format!("refs/heads/{branch_name}");
+        let created_branch_tip = git.commit_tip(repo_cwd, &checkout_ref)?;
+        return Ok(WorktreeAddPlan {
+            branch_name: unique.clone(),
+            add_arguments: vec!["-b".into(), unique, "--no-track".into(), checkout_ref],
+            created_branch_tip: Some(created_branch_tip),
+            base_ref: Some(comparison_base.reference.clone()),
+            base_ref_name: Some(comparison_base.name.clone()),
+        });
+    }
+    Ok(WorktreeAddPlan {
+        branch_name: branch_name.to_owned(),
+        add_arguments: vec![branch_name.to_owned()],
+        created_branch_tip: None,
+        base_ref: Some(comparison_base.reference),
+        base_ref_name: Some(comparison_base.name),
+    })
+}
+
+fn git_dir_for_worktree_root(worktree_root: &Path) -> io::Result<PathBuf> {
+    let git_path = worktree_root.join(".git");
+    let metadata = fs::metadata(&git_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Not a git repository: {}: {error}", worktree_root.display()),
+        )
+    })?;
+    if metadata.is_dir() {
+        return Ok(git_path);
+    }
+    let content = fs::read_to_string(&git_path)?;
+    for line in content.lines() {
+        if let Some(raw) = line.strip_prefix("gitdir:") {
+            let raw = raw.trim();
+            let path = PathBuf::from(raw);
+            return Ok(if path.is_absolute() {
+                path
+            } else {
+                worktree_root.join(path)
+            });
+        }
+    }
+    Ok(git_path)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaseoWorktreeMetadata<'a> {
+    version: u8,
+    base_ref_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_ref: Option<&'a str>,
+}
+
+pub fn write_paseo_worktree_metadata(
+    worktree_root: &Path,
+    base_ref_name: &str,
+    base_ref: Option<&str>,
+) -> io::Result<()> {
+    let base_ref_name = validate_base_ref_name(base_ref_name)?;
+    if let Some(base_ref) = base_ref {
+        validated_branch_name_from_ref(base_ref)?;
+    }
+    let git_dir = git_dir_for_worktree_root(worktree_root)?;
+    let metadata = PaseoWorktreeMetadata {
+        version: 1,
+        base_ref_name,
+        base_ref,
+    };
+    write_json_file_atomic(&git_dir.join("paseo").join("worktree.json"), &metadata)
+}
+
+fn resolve_worktree_workspace_cwd(
+    repo_cwd: &Path,
+    repo_root: &str,
+    worktree_root: &Path,
+) -> PathBuf {
+    let Some(relative) = get_realpath_aware_relative_path(repo_root, &repo_cwd.to_string_lossy())
+    else {
+        return worktree_root.to_path_buf();
+    };
+    if relative.is_empty()
+        || relative
+            .split(['/', '\\'])
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return worktree_root.to_path_buf();
+    }
+    worktree_root.join(Path::new(&relative))
+}
+
+fn validate_worktree_destination_inside_project_root(
+    project_worktrees_root: &Path,
+    candidate: &Path,
+) -> io::Result<()> {
+    let root_identity = normalize_path_for_identity(&project_worktrees_root.to_string_lossy());
+    let candidate_identity = normalize_path_for_identity(&candidate.to_string_lossy());
+    let inside = is_strictly_inside_path(&root_identity, &candidate_identity);
+    if candidate.starts_with(project_worktrees_root) && inside {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "worktree destination escapes the project worktrees root: {}",
+                candidate.display()
+            ),
+        ))
+    }
+}
+
+struct WorktreePathReservation {
+    path: PathBuf,
+    disarmed: bool,
+}
+
+impl WorktreePathReservation {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorktreePathReservation {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+fn reserve_unique_worktree_path(
+    project_worktrees_root: &Path,
+    repo_root: &str,
+    slug: &str,
+) -> io::Result<WorktreePathReservation> {
+    let original = project_worktrees_root.join(slug);
+    let mut suffix = 0_u64;
+    loop {
+        let candidate = if suffix == 0 {
+            original.clone()
+        } else {
+            PathBuf::from(format!("{}-{suffix}", original.display()))
+        };
+        match validate_new_worktree_path(&candidate, repo_root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        validate_worktree_destination_inside_project_root(project_worktrees_root, &candidate)?;
+        if let Some(parent) = candidate.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                return Ok(WorktreePathReservation {
+                    path: candidate,
+                    disarmed: false,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Creates a Paseo-owned worktree with every git command run in `repo_cwd`; the subdirectory
+/// of `repo_cwd` is mapped into the new worktree and its `paseo.json` seeds the new checkout.
+pub fn create_paseo_worktree<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    paseo_home: &Path,
+    worktrees_root: Option<&str>,
+    slug: &str,
+    source: WorktreeSource,
+) -> io::Result<CreatedWorktree> {
+    create_paseo_worktree_from_source(
+        git,
+        repo_cwd,
+        repo_cwd,
+        paseo_home,
+        worktrees_root,
+        slug,
+        source,
+    )
+}
+
+/// Upstream `createWorktree({ cwd: repoRoot })` (worktree-core.ts:169-179) with the workspace cwd
+/// plan of `createPaseoWorktree` (paseo-worktree-service.ts:83-110): git provisioning, including
+/// the base refresh fetch and `worktree add`, runs at `repo_root`, so checkout-specific git
+/// configuration of `source_cwd` cannot change which remote the base comes from. `repo_root` is a
+/// checkout root or the git directory of a bare repository. `source_cwd` only selects the
+/// subdirectory mapped into the new worktree and the `paseo.json` seeded into it.
+pub fn create_paseo_worktree_from_source<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_root: &Path,
+    source_cwd: &Path,
+    paseo_home: &Path,
+    worktrees_root: Option<&str>,
+    slug: &str,
+    source: WorktreeSource,
+) -> io::Result<CreatedWorktree> {
+    validate_branch_slug(slug)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    let provisioning_root = git.provisioning_root(repo_root)?;
+    // The source is always a checkout: a bare provisioning root maps no subdirectory.
+    let source_checkout_root = if source_cwd == repo_root {
+        provisioning_root.root_path.clone()
+    } else {
+        git.checkout(source_cwd)?.root_path
+    };
+    let base_root = resolve_paseo_worktrees_base_root(paseo_home, worktrees_root);
+    let project_hash = git.worktree_project_hash(repo_root);
+    let mut reservation = reserve_unique_worktree_path(
+        &base_root.join(project_hash),
+        &provisioning_root.root_path,
+        slug,
+    )?;
+    let path = reservation.path.clone();
+
+    let registered_before = git
+        .worktree_entries(repo_root)?
+        .iter()
+        .map(|entry| normalize_path_for_identity(&entry.path))
+        .collect::<HashSet<_>>();
+
+    let branches_before = git.local_branches(repo_root)?;
+    let main_checkout_root = provisioning_root.main_checkout_root.as_str();
+    let plan = match &source {
+        WorktreeSource::BranchOff {
+            base_ref,
+            branch_name,
+            start_point,
+        } => prepare_branch_off_plan(
+            git,
+            repo_root,
+            base_ref,
+            branch_name,
+            start_point.as_deref(),
+            slug,
+        )?,
+        WorktreeSource::CheckoutBranch { branch_name } => prepare_checkout_branch_plan(
+            git,
+            repo_root,
+            Path::new(main_checkout_root),
+            branch_name,
+        )?,
+    };
+    let created_branch =
+        (!branches_before.contains(&plan.branch_name)).then(|| plan.branch_name.clone());
+    let pre_add_created_tip = created_branch
+        .as_deref()
+        .and_then(|branch| git.local_branch_tip(repo_root, branch).ok());
+    let expected_created_tip = pre_add_created_tip.or_else(|| plan.created_branch_tip.clone());
+
+    reservation.disarm();
+    let mut created = false;
+    let result = (|| {
+        git.create_worktree(repo_root, &path, &plan.add_arguments)?;
+        created = true;
+        let normalized = normalize_path_for_identity(&path.to_string_lossy());
+        let normalized_path = PathBuf::from(normalized);
+        let workspace_cwd =
+            resolve_worktree_workspace_cwd(source_cwd, &source_checkout_root, &normalized_path);
+        if workspace_cwd != normalized_path && !workspace_cwd.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "selected project subdirectory does not exist in the new worktree: {}",
+                    workspace_cwd.display()
+                ),
+            ));
+        }
+        if workspace_cwd != normalized_path {
+            ensure_workspace_cwd_inside_worktree(&normalized_path, &workspace_cwd)?;
+        }
+        write_paseo_worktree_metadata(
+            &normalized_path,
+            plan.base_ref_name.as_deref().unwrap_or(slug),
+            plan.base_ref.as_deref(),
+        )?;
+        seed_paseo_config_file(source_cwd, &workspace_cwd)?;
+        Ok(CreatedWorktree {
+            path: normalized_path.clone(),
+            worktree_root: normalized_path,
+            workspace_cwd,
+            branch_name: plan.branch_name.clone(),
+            base_ref: plan.base_ref.clone(),
+            base_ref_name: plan.base_ref_name.clone(),
+        })
+    })();
+    if result.is_err() {
+        let registered_by_attempt = if created {
+            None
+        } else {
+            git.worktree_entries(repo_root).ok().and_then(|entries| {
+                newly_registered_worktree_path(&entries, &registered_before, &path)
+            })
+        };
+        if created || registered_by_attempt.is_some() {
+            let path_text = path.to_string_lossy().into_owned();
+            let removal_path = registered_by_attempt
+                .as_deref()
+                .unwrap_or(path_text.as_str());
+            let _ = git.git(repo_root, &["worktree", "remove", "--force", removal_path]);
+            if path.exists() {
+                let _ = fs::remove_dir_all(&path);
+            }
+        } else {
+            let _ = fs::remove_dir(&path);
+        }
+        if let (Some(branch), Some(original_tip)) = (&created_branch, &expected_created_tip)
+            && git.local_branch_tip(repo_root, branch).ok().as_deref()
+                == Some(original_tip.as_str())
+        {
+            let _ = git.git(repo_root, &["branch", "-D", branch]);
+        }
+    }
+    result
+}
+
+/// The selected project subdirectory, mapped into a new worktree, must stay inside it: a
+/// symlink on the checked-out branch must not point config seeding, registration, or the
+/// agent launch at a directory outside the isolated checkout.
+fn ensure_workspace_cwd_inside_worktree(
+    worktree_root: &Path,
+    workspace_cwd: &Path,
+) -> io::Result<()> {
+    let root = fs::canonicalize(worktree_root)?;
+    let cwd = fs::canonicalize(workspace_cwd)?;
+    if cwd.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "selected project subdirectory resolves outside the new worktree: {}",
+                workspace_cwd.display()
+            ),
+        ))
+    }
+}
+
+fn seed_paseo_config_file(source_cwd: &Path, target_cwd: &Path) -> io::Result<()> {
+    let source = source_cwd.join("paseo.json");
+    let destination = target_cwd.join("paseo.json");
+    let mut input = match fs::File::open(&source) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    let source_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        input.metadata()?.permissions().mode() & 0o7777
+    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(source_mode);
+    }
+    let mut output = match options.open(&destination) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    io::copy(&mut input, &mut output)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        output.set_permissions(fs::Permissions::from_mode(source_mode))?;
+    }
+    Ok(())
+}
+
+pub fn validate_new_worktree_path(path: &Path, repo_root: &str) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worktree path must be absolute",
+        ));
+    }
+    let candidate = normalize_path_for_identity(&path.to_string_lossy());
+    let repository = normalize_path_for_identity(repo_root);
+    if candidate == "/" || candidate == repository {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe worktree path",
+        ));
+    }
+    if path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "worktree path already exists",
+        ));
+    }
+    if is_realpath_inside_root(&repository, &candidate)
+        || is_realpath_inside_root(&candidate, &repository)
+        || is_realpath_inside_root(&format!("{repository}/.git"), &candidate)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worktree path overlaps the source repository",
+        ));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home = home.to_string_lossy().into_owned();
+        if crate::paths::are_equivalent_paths(&candidate, &home) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worktree path cannot be the home directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_paseo_owned_worktree_path(
+    cwd: &str,
+    paseo_home: &Path,
+    worktrees_root: Option<&str>,
+) -> bool {
+    let base = resolve_paseo_worktrees_base_root(paseo_home, worktrees_root);
+    let Some(relative) = get_realpath_aware_relative_path(&base.to_string_lossy(), cwd) else {
+        return false;
+    };
+    let parts: Vec<&str> = relative
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.len() >= 2
+        && parts[0].len() == 8
+        && parts[0]
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        && validate_branch_slug(parts[1]).is_ok()
+}
+
+pub fn create_git_worktree<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_cwd: &Path,
+    paseo_home: &Path,
+    slug: &str,
+    branch: &str,
+    base_ref: Option<&str>,
+) -> io::Result<PathBuf> {
+    let resolved_base = match base_ref {
+        Some(base) => base.to_owned(),
+        None => {
+            let checkout = git.checkout(repo_cwd)?;
+            checkout
+                .branch
+                .map(|branch| format!("refs/heads/{branch}"))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "base ref is required for a detached HEAD",
+                    )
+                })?
+        }
+    };
+    let created = create_paseo_worktree(
+        git,
+        repo_cwd,
+        paseo_home,
+        None,
+        slug,
+        WorktreeSource::BranchOff {
+            base_ref: resolved_base,
+            branch_name: branch.to_owned(),
+            start_point: None,
+        },
+    )?;
+    Ok(created.path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compare_remote_head_fallback_names, fixed_locale_compare};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn fixed_locale_collation_matches_en_us_punctuation_and_case_order() {
+        assert_eq!(
+            fixed_locale_compare("alpha\u{2013}team", "alpha.team"),
+            Ordering::Less
+        );
+        assert_eq!(
+            fixed_locale_compare("alpha.team", "alpha\u{2013}team"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            fixed_locale_compare("Alpha_Team", "alpha-team"),
+            Ordering::Less
+        );
+        assert_eq!(fixed_locale_compare("ab", "AB"), Ordering::Less);
+    }
+
+    #[test]
+    fn remote_head_fallback_collation_ties_use_git_refname_order() {
+        let alpha_zwsp = "alpha\u{200b}";
+        assert_eq!(fixed_locale_compare("alpha", alpha_zwsp), Ordering::Equal);
+        assert_eq!(
+            compare_remote_head_fallback_names("alpha", alpha_zwsp),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_remote_head_fallback_names(alpha_zwsp, "alpha"),
+            Ordering::Greater
+        );
+    }
+}
