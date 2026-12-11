@@ -1,0 +1,968 @@
+//! Workspace wire types for the native MVP subset.
+
+use crate::agent::{
+    AgentCreateFields, AgentSnapshot, ChangeRequestCheckoutSource, DirectorySyncMetadata,
+    DirectorySyncRequest, EntityMetadata, PageInfo, SortDirection, SubscribeRequest,
+    WorktreeAction,
+};
+use crate::json::{OptionalNullable, RequiredNullable};
+use crate::validated::{NonEmptyString, PageLimit, UuidString, WorkspaceId};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+fn opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    crate::json::deserialize_optional_nonnull(deserializer)
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStatus {
+    NeedsInput,
+    Failed,
+    Running,
+    Attention,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    Git,
+    NonGit,
+    Directory,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    Directory,
+    LocalCheckout,
+    Checkout,
+    Worktree,
+}
+
+/// Normalized project checkout shape. The three upstream union branches share
+/// this serialized shape; deserialization validates the conditional invariants
+/// that distinguish non-git, ordinary git, and Paseo-owned-worktree placements.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCheckoutLite {
+    pub cwd: String,
+    pub is_git: bool,
+    pub current_branch: RequiredNullable<String>,
+    pub remote_url: RequiredNullable<String>,
+    pub worktree_root: RequiredNullable<String>,
+    pub is_paseo_owned_worktree: bool,
+    pub main_repo_root: RequiredNullable<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectCheckoutLiteWire {
+    cwd: String,
+    is_git: bool,
+    current_branch: RequiredNullable<String>,
+    remote_url: RequiredNullable<String>,
+    #[serde(default)]
+    worktree_root: OptionalNullable<String>,
+    is_paseo_owned_worktree: bool,
+    #[serde(default)]
+    main_repo_root: OptionalNullable<String>,
+}
+
+impl<'de> Deserialize<'de> for ProjectCheckoutLite {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom(
+                "expected a project checkout object",
+            ));
+        }
+        let wire = serde_json::from_value::<ProjectCheckoutLiteWire>(value)
+            .map_err(serde::de::Error::custom)?;
+        let error = |message: &'static str| -> D::Error { serde::de::Error::custom(message) };
+        if !wire.is_git {
+            if wire.main_repo_root.is_missing() {
+                return Err(error(
+                    "non-git project checkouts require explicit null mainRepoRoot",
+                ));
+            }
+            if wire.is_paseo_owned_worktree
+                || !wire.current_branch.is_null()
+                || !wire.remote_url.is_null()
+                || !wire.main_repo_root.is_null()
+                || matches!(wire.worktree_root, OptionalNullable::Value(_))
+            {
+                return Err(error("invalid non-git project checkout"));
+            }
+            return Ok(Self {
+                cwd: wire.cwd,
+                is_git: false,
+                current_branch: RequiredNullable::null(),
+                remote_url: RequiredNullable::null(),
+                worktree_root: RequiredNullable::null(),
+                is_paseo_owned_worktree: false,
+                main_repo_root: RequiredNullable::null(),
+            });
+        }
+        let root = match wire.worktree_root {
+            OptionalNullable::Value(root) => root,
+            OptionalNullable::Missing => wire.cwd.clone(),
+            OptionalNullable::Null => {
+                return Err(error(
+                    "git checkout worktreeRoot must be a string when present",
+                ));
+            }
+        };
+        let main_repo_root = if wire.is_paseo_owned_worktree {
+            match wire.main_repo_root {
+                OptionalNullable::Value(root) => RequiredNullable::value(root),
+                OptionalNullable::Missing | OptionalNullable::Null => {
+                    return Err(error("Paseo-owned worktrees require a string mainRepoRoot"));
+                }
+            }
+        } else {
+            match wire.main_repo_root {
+                OptionalNullable::Value(root) => RequiredNullable::value(root),
+                OptionalNullable::Missing | OptionalNullable::Null => RequiredNullable::null(),
+            }
+        };
+        Ok(Self {
+            cwd: wire.cwd,
+            is_git: true,
+            current_branch: wire.current_branch,
+            remote_url: wire.remote_url,
+            worktree_root: RequiredNullable::value(root),
+            is_paseo_owned_worktree: wire.is_paseo_owned_worktree,
+            main_repo_root,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPlacement {
+    pub project_key: String,
+    pub project_name: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub workspace_name: OptionalNullable<String>,
+    pub checkout: ProjectCheckoutLite,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceScriptLifecycle {
+    Running,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceScriptHealth {
+    Healthy,
+    Unhealthy,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceScriptType {
+    Script,
+    Service,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScript {
+    pub script_name: String,
+    #[serde(rename = "type", default = "default_script_type")]
+    pub kind: WorkspaceScriptType,
+    pub hostname: String,
+    pub port: RequiredNullable<u64>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub local_proxy_url: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub public_proxy_url: OptionalNullable<String>,
+    pub proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub tunnel: OptionalNullable<Value>,
+    pub lifecycle: WorkspaceScriptLifecycle,
+    pub health: RequiredNullable<WorkspaceScriptHealth>,
+    pub exit_code: Option<f64>,
+    pub terminal_id: Option<String>,
+}
+
+fn default_script_type() -> WorkspaceScriptType {
+    WorkspaceScriptType::Service
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AheadBehind {
+    pub ahead: f64,
+    pub behind: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitRuntime {
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub current_branch: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub remote_url: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_paseo_owned_worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub is_dirty: OptionalNullable<bool>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub ahead_behind: OptionalNullable<AheadBehind>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub ahead_of_origin: OptionalNullable<f64>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub behind_of_origin: OptionalNullable<f64>,
+}
+
+/// Forge runtime data is large and additive. The vertical slice preserves the
+/// upstream object as JSON while retaining the outer optional/null distinction.
+pub type WorkspaceGitHubRuntime = Value;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffStat {
+    pub additions: f64,
+    pub deletions: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeWeb {
+    pub host: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference_repository: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDescriptor {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_workspace_id: Option<String>,
+    pub id: String,
+    pub project_id: String,
+    pub project_display_name: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub project_custom_name: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub project_custom_icon_revision: OptionalNullable<String>,
+    pub project_root_path: String,
+    pub workspace_directory: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub setup_status: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub worktree_slug: Option<String>,
+    pub project_kind: ProjectKind,
+    pub workspace_kind: WorkspaceKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub title: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub pinned_at: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub labels: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metadata: Option<EntityMetadata>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub internal: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub background: Option<bool>,
+    pub archiving_at: Option<String>,
+    pub status: WorkspaceStatus,
+    pub status_entered_at: Option<String>,
+    pub activity_at: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub last_user_message_at: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub diff_stat: OptionalNullable<DiffStat>,
+    #[serde(default)]
+    pub scripts: Vec<WorkspaceScript>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub git_runtime: OptionalNullable<WorkspaceGitRuntime>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub github_runtime: OptionalNullable<WorkspaceGitHubRuntime>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forge: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forge_web: Option<ForgeWeb>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project: Option<ProjectPlacement>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sync_seq: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceDescriptorWire {
+    #[serde(default, deserialize_with = "opt")]
+    parent_workspace_id: Option<String>,
+    id: String,
+    project_id: String,
+    project_display_name: String,
+    #[serde(default)]
+    project_custom_name: OptionalNullable<String>,
+    #[serde(default)]
+    project_custom_icon_revision: OptionalNullable<String>,
+    project_root_path: String,
+    #[serde(default, deserialize_with = "opt")]
+    workspace_directory: Option<String>,
+    #[serde(default)]
+    setup_status: OptionalNullable<String>,
+    #[serde(default, deserialize_with = "opt")]
+    worktree_slug: Option<String>,
+    project_kind: ProjectKind,
+    workspace_kind: WorkspaceKind,
+    name: String,
+    #[serde(default)]
+    title: OptionalNullable<String>,
+    #[serde(default)]
+    pinned_at: OptionalNullable<String>,
+    #[serde(default, deserialize_with = "opt")]
+    labels: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "opt")]
+    metadata: Option<EntityMetadata>,
+    #[serde(default, deserialize_with = "opt")]
+    internal: Option<bool>,
+    #[serde(default, deserialize_with = "opt")]
+    background: Option<bool>,
+    #[serde(default)]
+    archiving_at: Option<String>,
+    status: WorkspaceStatus,
+    #[serde(default)]
+    status_entered_at: Option<String>,
+    activity_at: RequiredNullable<String>,
+    #[serde(default, deserialize_with = "opt")]
+    created_at: Option<String>,
+    #[serde(default)]
+    last_user_message_at: OptionalNullable<String>,
+    #[serde(default)]
+    diff_stat: OptionalNullable<DiffStat>,
+    #[serde(default)]
+    scripts: Vec<WorkspaceScript>,
+    #[serde(default)]
+    git_runtime: OptionalNullable<WorkspaceGitRuntime>,
+    #[serde(default)]
+    github_runtime: OptionalNullable<WorkspaceGitHubRuntime>,
+    #[serde(default, deserialize_with = "opt")]
+    forge: Option<String>,
+    #[serde(default, deserialize_with = "opt")]
+    forge_web: Option<ForgeWeb>,
+    #[serde(default, deserialize_with = "opt")]
+    project: Option<ProjectPlacement>,
+    #[serde(default, deserialize_with = "opt")]
+    sync_seq: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for WorkspaceDescriptor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let w = WorkspaceDescriptorWire::deserialize(deserializer)?;
+        let workspace_directory = w
+            .workspace_directory
+            .unwrap_or_else(|| w.project_root_path.clone());
+        Ok(Self {
+            parent_workspace_id: w.parent_workspace_id,
+            id: w.id,
+            project_id: w.project_id,
+            project_display_name: w.project_display_name,
+            project_custom_name: w.project_custom_name,
+            project_custom_icon_revision: w.project_custom_icon_revision,
+            project_root_path: w.project_root_path,
+            workspace_directory,
+            setup_status: w.setup_status,
+            worktree_slug: w.worktree_slug,
+            project_kind: w.project_kind,
+            workspace_kind: w.workspace_kind,
+            name: w.name,
+            title: w.title,
+            pinned_at: w.pinned_at,
+            labels: w.labels,
+            metadata: w.metadata,
+            internal: w.internal,
+            background: w.background,
+            archiving_at: w.archiving_at,
+            status: w.status,
+            status_entered_at: w.status_entered_at,
+            activity_at: w.activity_at,
+            created_at: w.created_at,
+            last_user_message_at: w.last_user_message_at,
+            diff_stat: w.diff_stat,
+            scripts: w.scripts,
+            git_runtime: w.git_runtime,
+            github_runtime: w.github_runtime,
+            forge: w.forge,
+            forge_web: w.forge_web,
+            project: w.project,
+            sync_seq: w.sync_seq,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstAgentContext {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent::deserialize_normalized_attachments",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attachments: Option<crate::agent::NormalizedAttachments>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceInitialAgent {
+    #[serde(flatten)]
+    pub fields: AgentCreateFields,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attachments: Option<Vec<crate::agent::AgentAttachment>>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_id: Option<UuidString>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all_fields = "camelCase")]
+pub enum WorkspaceCreateSource {
+    #[serde(rename = "directory")]
+    Directory {
+        path: String,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        project_id: Option<String>,
+    },
+    #[serde(rename = "worktree")]
+    Worktree {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        cwd: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        project_id: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        action: Option<WorktreeAction>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        ref_name: Option<NonEmptyString>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        base_branch: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        branch_name: Option<NonEmptyString>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        checkout_source: Option<ChangeRequestCheckoutSource>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        github_pr_number: Option<u64>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        worktree_slug: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCreateRequestPayload {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent: Option<WorkspaceInitialAgent>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscribe: Option<bool>,
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idempotency_key: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metadata: Option<EntityMetadata>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub first_agent_context: Option<FirstAgentContext>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub internal: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub background: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub caller_agent_id: Option<String>,
+    pub source: WorkspaceCreateSource,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CreationKind {
+    Workspace,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CreationPhase {
+    Accepted,
+    WorkspaceReady,
+    AgentReady,
+    PromptStarted,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CreationFailedStage {
+    Workspace,
+    Agent,
+    Prompt,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreationSnapshot {
+    pub kind: CreationKind,
+    pub idempotency_key: String,
+    pub revision: u64,
+    pub phase: CreationPhase,
+    pub workspace_id: RequiredNullable<String>,
+    pub agent_id: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace: Option<Box<WorkspaceDescriptor>>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent: Option<Box<AgentSnapshot>>,
+    pub error: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub setup_skipped_reason: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error_code: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failed_stage: Option<CreationFailedStage>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outcome_unknown: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCreateResponsePayload {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent: Option<Box<AgentSnapshot>>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub creation: Option<CreationSnapshot>,
+    pub workspace: RequiredNullable<Box<WorkspaceDescriptor>>,
+    pub setup_terminal_id: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub setup_skipped_reason: Option<String>,
+    pub error: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error_code: Option<String>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceCreateErrorCode {
+    ExistsInWorktree,
+    Locked,
+    GitCheckoutFailed,
+    WorktreeCreateFailed,
+    ScriptFailed,
+    AgentCreateFailed,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSortKey {
+    StatusPriority,
+    ActivityAt,
+    Name,
+    ProjectId,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSort {
+    pub key: WorkspaceSortKey,
+    pub direction: SortDirection,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDirectoryFilter {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub query: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub id_prefix: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_internal: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_background: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspacePageRequest {
+    pub limit: PageLimit,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<NonEmptyString>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchWorkspacesRequestPayload {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_background: Option<bool>,
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filter: Option<WorkspaceDirectoryFilter>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sort: Option<Vec<WorkspaceSort>>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub page: Option<WorkspacePageRequest>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscribe: Option<SubscribeRequest>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sync: Option<DirectorySyncRequest>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceProjectDescriptor {
+    pub project_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_key: Option<String>,
+    pub project_display_name: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub project_custom_name: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub project_custom_icon_revision: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_icon_revision: Option<String>,
+    pub project_root_path: String,
+    pub project_kind: ProjectKind,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sync_seq: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchWorkspacesResponsePayload {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub subscription_id: OptionalNullable<String>,
+    pub entries: Vec<WorkspaceDescriptor>,
+    #[serde(default)]
+    pub empty_projects: Vec<WorkspaceProjectDescriptor>,
+    pub page_info: PageInfo,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sync: Option<DirectorySyncMetadata>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all_fields = "camelCase")]
+pub enum WorkspaceUpdateKind {
+    #[serde(rename = "upsert")]
+    Upsert {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        workspace: Box<WorkspaceDescriptor>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        generation: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        seq: Option<u64>,
+    },
+    #[serde(rename = "remove")]
+    Remove {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        id: String,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        empty_project: Option<Box<WorkspaceProjectDescriptor>>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        removed_project_id: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        generation: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        seq: Option<u64>,
+    },
+}

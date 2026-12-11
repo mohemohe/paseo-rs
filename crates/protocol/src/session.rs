@@ -1,0 +1,2515 @@
+//! Session and WebSocket envelopes plus codec entry points.
+
+use crate::agent::*;
+use crate::json::{OptionalNullable, RequiredNullable};
+use crate::plugin::*;
+use crate::validated::{MaxUtf16String, NonEmptyString, TrimmedNonEmptyString};
+use crate::workspace::*;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+
+pub const WS_PROTOCOL_VERSION: i64 = 1;
+
+const MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+fn safe_integer_error<E: serde::de::Error>() -> E {
+    E::custom("expected a JSON safe integer")
+}
+
+fn parse_safe_integer<E: serde::de::Error>(number: serde_json::Number) -> Result<i64, E> {
+    if let Some(value) = number.as_i64() {
+        if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+            return Ok(value);
+        }
+        return Err(safe_integer_error());
+    }
+    if let Some(value) = number.as_u64() {
+        if value <= MAX_SAFE_INTEGER as u64 {
+            return Ok(value as i64);
+        }
+        return Err(safe_integer_error());
+    }
+    let value = number.as_f64().ok_or_else(safe_integer_error::<E>)?;
+    if value.fract().abs().to_bits() == 0
+        && value >= MIN_SAFE_INTEGER as f64
+        && value <= MAX_SAFE_INTEGER as f64
+    {
+        Ok(value as i64)
+    } else {
+        Err(safe_integer_error())
+    }
+}
+
+fn deserialize_safe_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    parse_safe_integer(serde_json::Number::deserialize(deserializer)?)
+}
+
+fn deserialize_optional_safe_integer<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    match Option::<serde_json::Number>::deserialize(deserializer)? {
+        Some(number) => parse_safe_integer(number).map(Some),
+        None => Err(serde::de::Error::custom("expected a non-null value")),
+    }
+}
+
+fn deserialize_optional_nonnegative_js_safe_u64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    match Option::<serde_json::Number>::deserialize(deserializer)? {
+        Some(number) => crate::json::nonnegative_js_safe_u64(&number)
+            .map(Some)
+            .ok_or_else(|| {
+                serde::de::Error::custom("expected a nonnegative JavaScript-safe integer")
+            }),
+        None => Err(serde::de::Error::custom("expected a non-null value")),
+    }
+}
+
+fn serialize_optional_nonnegative_js_safe_u64<S: serde::Serializer>(
+    value: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) if *value <= crate::json::MAX_JS_SAFE_INTEGER_U64 => {
+            serializer.serialize_some(value)
+        }
+        Some(_) => Err(<S::Error as serde::ser::Error>::custom(
+            "expected a nonnegative JavaScript-safe integer",
+        )),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_optional_positive_js_safe_u64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    match Option::<serde_json::Number>::deserialize(deserializer)? {
+        Some(number) => crate::json::positive_js_safe_u64(&number)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("expected a positive JavaScript-safe integer")),
+        None => Err(serde::de::Error::custom("expected a non-null value")),
+    }
+}
+
+fn serialize_optional_positive_js_safe_u64<S: serde::Serializer>(
+    value: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) if (1..=crate::json::MAX_JS_SAFE_INTEGER_U64).contains(value) => {
+            serializer.serialize_some(value)
+        }
+        Some(_) => Err(<S::Error as serde::ser::Error>::custom(
+            "expected a positive JavaScript-safe integer",
+        )),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientType {
+    Mobile,
+    Browser,
+    Cli,
+    Mcp,
+    Hub,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DaemonPermission {
+    #[serde(rename = "daemon.read")]
+    DaemonRead,
+    #[serde(rename = "daemon.manage")]
+    DaemonManage,
+    #[serde(rename = "tunnel.manage")]
+    TunnelManage,
+    #[serde(rename = "access.manage")]
+    AccessManage,
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead,
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite,
+    #[serde(rename = "workspace.manage")]
+    WorkspaceManage,
+    #[serde(rename = "automation.manage")]
+    AutomationManage,
+    #[serde(rename = "hub.execute")]
+    HubExecute,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloProducer {
+    pub server_id: NonEmptyString,
+    pub source_id: NonEmptyString,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HelloClientPlatform {
+    Macos,
+    Linux,
+    Windows,
+    Ios,
+    Android,
+    Web,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloClientInfo {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<MaxUtf16String<128>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub platform: Option<HelloClientPlatform>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub app_kind: Option<MaxUtf16String<32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub os_name: Option<MaxUtf16String<48>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub os_version: Option<MaxUtf16String<48>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_model: Option<MaxUtf16String<96>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub browser_name: Option<MaxUtf16String<48>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind")]
+pub enum HelloAuth {
+    #[serde(rename = "password")]
+    Password { password: String },
+    #[serde(rename = "localCredential")]
+    LocalCredential { token: String },
+}
+
+/// Hello capability object. Named booleans are validated while unknown/future
+/// capability keys are preserved because upstream uses `.passthrough()`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct HelloCapabilities {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub voice: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hello_rejection: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evolvable_hello_rejection: Option<bool>,
+    #[serde(
+        rename = "pushNotifications",
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub push_notifications: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub explicit_event_subscriptions: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub all_providers: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_merge_enum: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub selective_agent_timeline: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_mode_icons: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminal_reflowable_snapshot: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_subagents: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_updates: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub compact_provider_snapshots: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_snapshot_references: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeline_replacement_invalidation: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeline_rewind_operations: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeline_notifications: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plugin_timeline_items: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeline_provider_switches: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub background_agents: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub browser_host: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frame_codecs: Option<Vec<NonEmptyString>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum WSInboundMessage {
+    #[serde(rename = "ping")]
+    Ping,
+    #[serde(rename = "hello")]
+    Hello {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        session_permissions: Option<Vec<DaemonPermission>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        routed: Option<bool>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        host_link: Option<bool>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        producer: Option<HelloProducer>,
+        client_id: NonEmptyString,
+        client_type: ClientType,
+        #[serde(deserialize_with = "deserialize_safe_integer")]
+        protocol_version: i64,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        auth: Option<HelloAuth>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        app_version: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_object",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_info: Option<Box<HelloClientInfo>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_object",
+            skip_serializing_if = "Option::is_none"
+        )]
+        capabilities: Option<Box<HelloCapabilities>>,
+    },
+    #[serde(rename = "recording_state")]
+    RecordingState { is_recording: bool },
+    #[serde(rename = "session")]
+    Session { message: SessionInboundMessage },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum WSOutboundMessage {
+    #[serde(rename = "pong")]
+    Pong,
+    #[serde(rename = "hello.rejected")]
+    HelloRejected {
+        reason: NonEmptyString,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        accepts: Option<Vec<NonEmptyString>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        message: Option<String>,
+    },
+    #[serde(rename = "session")]
+    Session { message: SessionOutboundMessage },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum SessionInboundMessage {
+    #[serde(rename = "ping")]
+    Ping {
+        request_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_sent_at: Option<i64>,
+    },
+    #[serde(rename = "subscription.release.request")]
+    SubscriptionRelease {
+        request_id: String,
+        subscription_id: String,
+    },
+    #[serde(rename = "create_agent_request")]
+    LegacyAgentCreate(Box<AgentCreateRequest>),
+    #[serde(rename = "agent.create.request")]
+    AgentCreate(Box<AgentCreateRequest>),
+    #[serde(rename = "workspace.create.request")]
+    WorkspaceCreate(Box<WorkspaceCreateRequestPayload>),
+    #[serde(rename = "fetch_agents_request")]
+    FetchAgents(Box<FetchAgentsRequestPayload>),
+    #[serde(rename = "fetch_workspaces_request")]
+    FetchWorkspaces(Box<FetchWorkspacesRequestPayload>),
+    #[serde(rename = "fetch_agent_request")]
+    FetchAgent {
+        request_id: String,
+        agent_id: String,
+    },
+    #[serde(rename = "send_agent_message_request")]
+    SendAgentMessage(Box<SendAgentMessageRequestPayload>),
+    #[serde(rename = "cancel_agent_request")]
+    CancelAgent {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        request_id: Option<String>,
+        agent_id: String,
+    },
+    #[serde(rename = "agent_permission_response")]
+    AgentPermissionResponse {
+        agent_id: String,
+        request_id: String,
+        response: AgentPermissionResponse,
+    },
+    #[serde(rename = "plugin.catalog.get.request")]
+    PluginCatalogGet(Box<PluginCatalogGetRequestPayload>),
+    #[serde(rename = "plugin.list.request")]
+    PluginList(Box<PluginListRequestPayload>),
+    #[serde(rename = "plugin.logs.get.request")]
+    PluginLogsGet(Box<PluginLogsGetRequestPayload>),
+    #[serde(rename = "plugin.directory.install.request")]
+    PluginDirectoryInstall(Box<PluginDirectoryInstallRequestPayload>),
+    #[serde(rename = "plugin.directory.inspect.request")]
+    PluginDirectoryInspect(Box<PluginDirectoryInspectRequestPayload>),
+    #[serde(rename = "plugin.source.install.request")]
+    PluginSourceInstall(Box<PluginSourceInstallRequestPayload>),
+    #[serde(rename = "plugin.rpc.invoke.request")]
+    PluginRpcInvoke(Box<PluginRpcInvokeRequestPayload>),
+    #[serde(rename = "plugin.rpc.subscribe.request")]
+    PluginRpcSubscribe(Box<PluginRpcSubscribeRequestPayload>),
+    #[serde(rename = "plugin.reload.request")]
+    PluginReload(Box<PluginIdRequestPayload>),
+    #[serde(rename = "plugin.enable.request")]
+    PluginEnable(Box<PluginIdRequestPayload>),
+    #[serde(rename = "plugin.disable.request")]
+    PluginDisable(Box<PluginIdRequestPayload>),
+    #[serde(rename = "plugin.remove.request")]
+    PluginRemove(Box<PluginIdRequestPayload>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum SessionOutboundMessage {
+    #[serde(rename = "pong")]
+    Pong { payload: Box<SessionPongPayload> },
+    #[serde(rename = "status")]
+    Status { payload: Box<StatusPayload> },
+    #[serde(rename = "rpc_error")]
+    RpcError { payload: Box<RpcErrorPayload> },
+    #[serde(rename = "activity_log")]
+    ActivityLog { payload: Box<ActivityLogPayload> },
+    #[serde(rename = "subscription.release.response")]
+    SubscriptionReleaseResponse {
+        payload: Box<SubscriptionReleaseResponsePayload>,
+    },
+    #[serde(rename = "agent.create.response")]
+    AgentCreateResponse {
+        payload: Box<AgentCreateResponsePayload>,
+    },
+    #[serde(rename = "workspace.create.response")]
+    WorkspaceCreateResponse {
+        payload: Box<WorkspaceCreateResponsePayload>,
+    },
+    #[serde(rename = "fetch_agent_response")]
+    FetchAgentResponse {
+        payload: Box<FetchAgentResponsePayload>,
+    },
+    #[serde(rename = "fetch_agents_response")]
+    FetchAgentsResponse {
+        payload: Box<FetchAgentsResponsePayload>,
+    },
+    #[serde(rename = "fetch_workspaces_response")]
+    FetchWorkspacesResponse {
+        payload: Box<FetchWorkspacesResponsePayload>,
+    },
+    #[serde(rename = "send_agent_message_response")]
+    SendAgentMessageResponse {
+        payload: Box<SendAgentMessageResponsePayload>,
+    },
+    #[serde(rename = "cancel_agent_response")]
+    CancelAgentResponse {
+        payload: Box<CancelAgentResponsePayload>,
+    },
+    #[serde(rename = "set_agent_mode_response")]
+    SetAgentModeResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "set_agent_model_response")]
+    SetAgentModelResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "set_agent_thinking_response")]
+    SetAgentThinkingResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "set_agent_feature_response")]
+    SetAgentFeatureResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent.config.apply.response")]
+    AgentConfigApplyResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent.detach.response")]
+    AgentDetachResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "update_agent_response")]
+    UpdateAgentResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent_update")]
+    AgentUpdate { payload: Box<AgentUpdatePayload> },
+    #[serde(rename = "agent_stream")]
+    AgentStream { payload: Box<AgentStreamPayload> },
+    #[serde(rename = "agent_permission_request")]
+    AgentPermissionRequest {
+        payload: Box<AgentPermissionRequestPayload>,
+    },
+    #[serde(rename = "agent_permission_resolved")]
+    AgentPermissionResolved {
+        payload: Box<AgentPermissionResolvedPayload>,
+    },
+    #[serde(rename = "agent_status")]
+    AgentStatus { payload: Box<AgentStatusPayload> },
+    #[serde(rename = "workspace_update")]
+    WorkspaceUpdate { payload: Box<WorkspaceUpdateKind> },
+    #[serde(rename = "plugin.catalog.get.response")]
+    PluginCatalogGetResponse {
+        payload: Box<PluginCatalogGetResponsePayload>,
+    },
+    #[serde(rename = "plugin.list.response")]
+    PluginListResponse {
+        payload: Box<PluginListResponsePayload>,
+    },
+    #[serde(rename = "plugin.logs.get.response")]
+    PluginLogsGetResponse {
+        payload: Box<PluginLogsGetResponsePayload>,
+    },
+    #[serde(rename = "plugin.directory.install.response")]
+    PluginDirectoryInstallResponse {
+        payload: Box<PluginMutationResponsePayload>,
+    },
+    #[serde(rename = "plugin.directory.inspect.response")]
+    PluginDirectoryInspectResponse {
+        payload: Box<PluginDirectoryInspectResponsePayload>,
+    },
+    #[serde(rename = "plugin.source.install.response")]
+    PluginSourceInstallResponse {
+        payload: Box<PluginMutationResponsePayload>,
+    },
+    #[serde(rename = "plugin.rpc.invoke.response")]
+    PluginRpcInvokeResponse {
+        payload: Box<PluginRpcInvokeResponsePayload>,
+    },
+    #[serde(rename = "plugin.rpc.subscribe.response")]
+    PluginRpcSubscribeResponse {
+        payload: Box<PluginRpcSubscribeResponsePayload>,
+    },
+    #[serde(rename = "plugin.rpc.event")]
+    PluginRpcEvent { payload: Box<PluginRpcEventPayload> },
+    #[serde(rename = "plugin.rpc.closed")]
+    PluginRpcClosed {
+        payload: Box<PluginRpcClosedPayload>,
+    },
+    #[serde(rename = "plugin.reload.response")]
+    PluginReloadResponse {
+        payload: Box<PluginMutationResponsePayload>,
+    },
+    #[serde(rename = "plugin.enable.response")]
+    PluginEnableResponse {
+        payload: Box<PluginMutationResponsePayload>,
+    },
+    #[serde(rename = "plugin.disable.response")]
+    PluginDisableResponse {
+        payload: Box<PluginMutationResponsePayload>,
+    },
+    #[serde(rename = "plugin.remove.response")]
+    PluginRemoveResponse {
+        payload: Box<PluginRemoveResponsePayload>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPongPayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_sent_at: Option<i64>,
+    pub server_received_at: i64,
+    pub server_sent_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionReleaseResponsePayload {
+    pub request_id: String,
+    pub subscription_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCreateResponsePayload {
+    pub request_id: String,
+    pub agent: RequiredNullable<Box<AgentSnapshot>>,
+    pub error: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub creation: Option<crate::workspace::CreationSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all_fields = "camelCase")]
+pub enum AgentUpdatePayload {
+    #[serde(rename = "upsert")]
+    Upsert {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        agent: Box<AgentSnapshot>,
+        #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+        project: OptionalNullable<crate::workspace::ProjectPlacement>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        generation: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_positive_js_safe_u64",
+            serialize_with = "serialize_optional_positive_js_safe_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        seq: Option<u64>,
+    },
+    #[serde(rename = "remove")]
+    Remove {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        agent_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        generation: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_positive_js_safe_u64",
+            serialize_with = "serialize_optional_positive_js_safe_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        seq: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStreamPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    pub agent_id: String,
+    pub event: AgentStreamEvent,
+    pub timestamp: String,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_nonnegative_js_safe_u64"
+    )]
+    pub seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for AgentStreamPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AgentStreamPayloadObject {
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            subscription_id: Option<String>,
+            agent_id: String,
+            event: AgentStreamEvent,
+            timestamp: String,
+            #[serde(
+                default,
+                deserialize_with = "deserialize_optional_nonnegative_js_safe_u64"
+            )]
+            seq: Option<u64>,
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            epoch: Option<String>,
+        }
+
+        let wire: AgentStreamPayloadObject = crate::json::deserialize_object(deserializer)?;
+        Ok(Self {
+            subscription_id: wire.subscription_id,
+            agent_id: wire.agent_id,
+            event: wire.event,
+            timestamp: wire.timestamp,
+            seq: wire.seq,
+            epoch: wire.epoch,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPermissionRequestPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    pub agent_id: String,
+    pub request: AgentPermissionRequest,
+}
+
+impl<'de> Deserialize<'de> for AgentPermissionRequestPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AgentPermissionRequestPayloadObject {
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            subscription_id: Option<String>,
+            agent_id: String,
+            #[serde(deserialize_with = "crate::json::deserialize_object")]
+            request: AgentPermissionRequest,
+        }
+
+        let wire: AgentPermissionRequestPayloadObject =
+            crate::json::deserialize_object(deserializer)?;
+        Ok(Self {
+            subscription_id: wire.subscription_id,
+            agent_id: wire.agent_id,
+            request: wire.request,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPermissionResolvedPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    pub agent_id: String,
+    pub request_id: String,
+    pub resolution: AgentPermissionResponse,
+}
+
+impl<'de> Deserialize<'de> for AgentPermissionResolvedPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AgentPermissionResolvedPayloadObject {
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            subscription_id: Option<String>,
+            agent_id: String,
+            request_id: String,
+            resolution: AgentPermissionResponse,
+        }
+
+        let wire: AgentPermissionResolvedPayloadObject =
+            crate::json::deserialize_object(deserializer)?;
+        Ok(Self {
+            subscription_id: wire.subscription_id,
+            agent_id: wire.agent_id,
+            request_id: wire.request_id,
+            resolution: wire.resolution,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatusPayload {
+    pub agent_id: String,
+    pub status: String,
+    pub info: Box<AgentSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcErrorPayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_type: Option<String>,
+    pub error: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub code: Option<String>,
+}
+
+/// Upstream `ActivityLogPayloadSchema.type`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityLogEntryType {
+    Transcript,
+    Assistant,
+    ToolCall,
+    ToolResult,
+    Error,
+    System,
+}
+
+/// Upstream `ActivityLogPayloadSchema` (`packages/protocol/src/messages.ts`).
+///
+/// Upstream parses `timestamp` with `z.coerce.date()`; its daemon always emits
+/// `new Date()`, which JSON-serializes as an ISO UTC string, so this codec keeps
+/// the wire string and validates that ISO form.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityLogPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    pub id: String,
+    pub timestamp: crate::validated::IsoDateTimeString,
+    #[serde(rename = "type")]
+    pub kind: ActivityLogEntryType,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+impl<'de> Deserialize<'de> for ActivityLogPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ActivityLogPayloadObject {
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            subscription_id: Option<String>,
+            id: String,
+            timestamp: crate::validated::IsoDateTimeString,
+            #[serde(rename = "type")]
+            kind: ActivityLogEntryType,
+            content: String,
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            metadata: Option<BTreeMap<String, Value>>,
+        }
+
+        let wire: ActivityLogPayloadObject = crate::json::deserialize_object(deserializer)?;
+        Ok(Self {
+            subscription_id: wire.subscription_id,
+            id: wire.id,
+            timestamp: wire.timestamp,
+            kind: wire.kind,
+            content: wire.content,
+            metadata: wire.metadata,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ServerCapabilityState {
+    pub enabled: bool,
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+struct ServerCapabilityStateWire {
+    enabled: bool,
+    reason: String,
+}
+
+impl<'de> Deserialize<'de> for ServerCapabilityState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom("expected an object"));
+        }
+        let wire =
+            ServerCapabilityStateWire::deserialize(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            enabled: wire.enabled,
+            reason: wire.reason,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ServerVoiceCapabilities {
+    pub dictation: ServerCapabilityState,
+    pub voice: ServerCapabilityState,
+}
+
+#[derive(Deserialize)]
+struct ServerVoiceCapabilitiesWire {
+    dictation: ServerCapabilityState,
+    voice: ServerCapabilityState,
+}
+
+impl<'de> Deserialize<'de> for ServerVoiceCapabilities {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom("expected an object"));
+        }
+        let wire =
+            ServerVoiceCapabilitiesWire::deserialize(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            dictation: wire.dictation,
+            voice: wire.voice,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCapabilities {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub voice: Option<ServerVoiceCapabilities>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentCreatedStatusLiteral;
+impl Serialize for AgentCreatedStatusLiteral {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("agent_created")
+    }
+}
+impl<'de> Deserialize<'de> for AgentCreatedStatusLiteral {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "agent_created" {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom("expected agent_created"))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentCreateFailedStatusLiteral;
+impl Serialize for AgentCreateFailedStatusLiteral {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("agent_create_failed")
+    }
+}
+impl<'de> Deserialize<'de> for AgentCreateFailedStatusLiteral {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "agent_create_failed" {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom("expected agent_create_failed"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCreatedStatusPayload {
+    pub status: AgentCreatedStatusLiteral,
+    pub agent_id: String,
+    pub request_id: String,
+    pub agent: Box<AgentSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCreateFailedStatusPayload {
+    pub status: AgentCreateFailedStatusLiteral,
+    pub request_id: String,
+    pub error: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error_code: Option<String>,
+}
+
+/// The server-info payload is intentionally passthrough in upstream. Core fields
+/// are typed here; every additional current/future field is retained in `extra`.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfoStatusPayload {
+    pub status: ServerInfoStatusLiteral,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub protocol_version: Option<i64>,
+    pub server_id: TrimmedNonEmptyString,
+    pub hostname: Option<String>,
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub machine_kind: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub permissions: Option<Vec<DaemonPermission>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub desktop_managed: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password_configured: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password_managed_by_env: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_credential_auth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ServerCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<BTreeMap<String, Value>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerInfoStatusLiteral;
+impl Serialize for ServerInfoStatusLiteral {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("server_info")
+    }
+}
+impl<'de> Deserialize<'de> for ServerInfoStatusLiteral {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "server_info" {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom("expected server_info"))
+        }
+    }
+}
+
+fn is_known_boolean_server_feature(key: &str) -> bool {
+    matches!(
+        key,
+        "agentRequestReceipts"
+            | "workspaceRequestReceipts"
+            | "creationLifecycle"
+            | "hubAgentRpc"
+            | "internalAgents"
+            | "internalWorkspaces"
+            | "backgroundWorkspaces"
+            | "backgroundAgents"
+            | "providersSnapshot"
+            | "connectedHosts"
+            | "hostMultiplexing"
+            | "usageSetting"
+            | "usageSources"
+            | "daemonToolsConfig"
+            | "providerInstallation"
+            | "providersSnapshotCwd"
+            | "directorySync"
+            | "workspaceLabels"
+            | "terminalCollection"
+            | "workspaceBaseBranch"
+            | "checkoutWorktreeList"
+            | "worktreeRefActions"
+            | "workspaceSetupRun"
+            | "workspaceTerminals"
+            | "checkoutForgeSetAutoMerge"
+            | "checkoutGithubSetAutoMerge"
+            | "githubCheckDetails"
+            | "forgeCheckDetails"
+            | "forgeSearch"
+            | "daemonStatusRpc"
+            | "tailscale"
+            | "connectedClients"
+            | "daemonConfigReload"
+            | "daemonPasswordManagement"
+            | "speechSettings"
+            | "relayConfig"
+            | "pushTokenRevocation"
+            | "pushNotificationPreferences"
+            | "plugins"
+            | "pluginManagement"
+            | "pluginLogs"
+            | "pluginGitManagement"
+            | "pluginSourceInstallation"
+            | "pluginSourceUpdates"
+            | "pluginRegistry"
+            | "pluginRegistryScorecards"
+            | "pluginThemes"
+            | "pluginSettings"
+            | "pluginTimelineItems"
+            | "pluginSubscriptions"
+            | "pluginNotifications"
+            | "tunnelProviders"
+            | "workspaceScriptTunnels"
+            | "usageReportUpdates"
+            | "skillManagement"
+            | "idleRuntimeCleanupSetting"
+            | "resumeOnStartupSetting"
+            | "metadataGenerationInstructions"
+            | "terminal-restore-modes"
+            | "terminal-input-mode-replay"
+            | "terminal-size-ownership"
+            | "terminal-palette-ownership"
+            | "terminal-grapheme-widths"
+            | "rewind"
+            | "timelineRewindOperations"
+            | "providerSwitching"
+            | "agentTimelinePromptIndex"
+            | "agentHistorySearch"
+            | "checkoutRefresh"
+            | "workspaceMultiplicity"
+            | "projectRemove"
+            | "projectAdd"
+            | "worktreeRestore"
+            | "workspaceRecovery"
+            | "workspaceArchiveUndo"
+            | "workspaceFileEditing"
+            | "fileByteWrites"
+            | "providerUsageList"
+            | "agentDetach"
+            | "agentThinkingUpdate"
+            | "daemonDiagnostics"
+            | "daemonSelfUpdate"
+            | "terminalsSurviveRestart"
+            | "agentForkContext"
+            | "agentForkContextCursor"
+            | "providerSubagents"
+            | "agentBackgroundWork"
+            | "agentBackgroundWorkStop"
+            | "projectedSubagentTimeline"
+            | "wholeTurnTimeline"
+            | "providerSubagentNesting"
+            | "workspacePinning"
+            | "workspaceMarkUnread"
+            | "hubRelationship"
+            | "relayProtectedSecurity"
+            | "projectGithubClone"
+            | "workspaceGithubRepositorySearch"
+            | "projectCreateDirectory"
+            | "projectList"
+            | "projectSuggestions"
+            | "commitsList"
+            | "commitBaseClassification"
+            | "providerRemoval"
+            | "hopliteProvider"
+            | "fxProvider"
+            | "gooseProvider"
+            | "hermesProvider"
+            | "importSessionWorkspaceTarget"
+            | "importSessionSearch"
+            | "forgeProviders"
+            | "selectiveAgentTimeline"
+            | "timelineFreshnessCheck"
+            | "explicitEventSubscriptions"
+            | "ownedSubscriptions"
+            | "providerOptionControls"
+            | "entityMetadata"
+            | "diffSubscription"
+            | "binaryChunkingV1"
+            | "workspaceSetupObservation"
+            | "workspaceSortTimes"
+            | "canonicalSubmittedPrompts"
+            | "agentMessageProvenance"
+            | "agentMessageBatching"
+            | "agentActiveTurnBehaviors"
+            | "nonAgentMessageQueue"
+            | "agentMessageQueue"
+            | "agentTurnIdentity"
+            | "stableProjectIdentity"
+            | "workspaceScriptManagement"
+            | "projectCustomIcon"
+            | "fsEntryOps"
+            | "fsEntryDuplicate"
+            | "checkoutDiscardChanges"
+            | "checkoutDiffAll"
+            | "agentProfiles"
+            | "agentConfigApply"
+            | "networkTunnel"
+            | "routedNetworkTunnel"
+            | "providerShownModels"
+            | "uploadedImageAttachments"
+    )
+}
+
+fn normalize_server_features<E: serde::de::Error>(
+    value: Option<Value>,
+) -> Result<Option<BTreeMap<String, Value>>, E> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Value::Object(map) = value else {
+        return Err(E::custom("expected server features to be an object"));
+    };
+    let mut normalized = BTreeMap::new();
+    for (key, value) in map {
+        if key == "frameCodecs" {
+            let valid = value.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(|item| !item.is_empty()))
+            });
+            if !valid {
+                return Err(E::custom(
+                    "expected frameCodecs to contain non-empty strings",
+                ));
+            }
+            normalized.insert(key, value);
+        } else if is_known_boolean_server_feature(&key) {
+            if !value.is_boolean() {
+                return Err(E::custom("expected a boolean server feature value"));
+            }
+            normalized.insert(key, value);
+        }
+    }
+    Ok(Some(normalized))
+}
+
+fn parse_server_voice_capabilities(value: Value) -> Option<ServerVoiceCapabilities> {
+    serde_json::from_value(value).ok()
+}
+
+fn normalize_server_capabilities(value: Option<Value>) -> Option<ServerCapabilities> {
+    let Some(Value::Object(map)) = value else {
+        return None;
+    };
+    let mut voice = None;
+    let mut extra = BTreeMap::new();
+    for (key, value) in map {
+        if key == "voice" {
+            voice = Some(parse_server_voice_capabilities(value)?);
+        } else {
+            extra.insert(key, value);
+        }
+    }
+    Some(ServerCapabilities { voice, extra })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerInfoWire {
+    status: ServerInfoStatusLiteral,
+    #[serde(default, deserialize_with = "deserialize_optional_safe_integer")]
+    protocol_version: Option<i64>,
+    server_id: TrimmedNonEmptyString,
+    #[serde(default)]
+    hostname: Option<Value>,
+    #[serde(default)]
+    version: Option<Value>,
+    #[serde(default)]
+    machine_kind: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull"
+    )]
+    source_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull"
+    )]
+    permissions: Option<Vec<DaemonPermission>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull"
+    )]
+    desktop_managed: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull"
+    )]
+    password_configured: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull"
+    )]
+    password_managed_by_env: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull"
+    )]
+    local_credential_auth: Option<bool>,
+    #[serde(default)]
+    capabilities: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull"
+    )]
+    features: Option<Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for ServerInfoStatusPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ServerInfoWire::deserialize(deserializer)?;
+        fn nullable_trimmed_string(value: Option<Value>) -> Option<String> {
+            match value {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                _ => None,
+            }
+        }
+        Ok(Self {
+            status: wire.status,
+            protocol_version: wire.protocol_version,
+            server_id: wire.server_id,
+            hostname: nullable_trimmed_string(wire.hostname),
+            version: nullable_trimmed_string(wire.version),
+            machine_kind: wire.machine_kind,
+            source_id: wire.source_id,
+            permissions: wire.permissions,
+            desktop_managed: wire.desktop_managed,
+            password_configured: wire.password_configured,
+            password_managed_by_env: wire.password_managed_by_env,
+            local_credential_auth: wire.local_credential_auth,
+            capabilities: normalize_server_capabilities(wire.capabilities),
+            features: normalize_server_features(wire.features)?,
+            extra: wire.extra,
+        })
+    }
+}
+
+/// Only the `server_info` status payload is in the MVP subset.
+pub type StatusPayload = ServerInfoStatusPayload;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireDecodeError {
+    pub message: String,
+    pub unknown_variant: bool,
+    pub skipped: Vec<WirePath>,
+}
+
+pub type WirePath = Vec<WirePathSegment>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WirePathSegment {
+    Key(String),
+    Index(usize),
+}
+
+impl fmt::Display for WireDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WireDecodeError {}
+
+impl WireDecodeError {
+    fn malformed(error: impl fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            unknown_variant: false,
+            skipped: Vec::new(),
+        }
+    }
+
+    fn unknown(type_name: impl Into<String>) -> Self {
+        Self {
+            message: format!("unknown message variant `{}`", type_name.into()),
+            unknown_variant: true,
+            skipped: Vec::new(),
+        }
+    }
+
+    fn unknown_enum_value(enum_name: &str, value: &Value) -> Self {
+        let value = value.as_str().unwrap_or("<non-string>");
+        Self {
+            message: format!("unknown {enum_name} `{value}`"),
+            unknown_variant: true,
+            skipped: Vec::new(),
+        }
+    }
+}
+
+pub type WireDecodeResult<T> = Result<T, WireDecodeError>;
+
+/// Successful wire read plus the array elements dropped because their variant is
+/// unknown to this protocol version. Paths use the upstream wire-path shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireRead<T> {
+    pub data: T,
+    pub skipped: Vec<WirePath>,
+}
+
+fn wire_key(key: &str) -> WirePathSegment {
+    WirePathSegment::Key(key.to_owned())
+}
+
+fn wire_child(path: &WirePath, key: &str) -> WirePath {
+    let mut child = path.clone();
+    child.push(wire_key(key));
+    child
+}
+
+fn wire_segment_text<'a>(segment: &'a WirePathSegment) -> Cow<'a, str> {
+    match segment {
+        WirePathSegment::Key(key) => Cow::Borrowed(key.as_str()),
+        WirePathSegment::Index(index) => Cow::Owned(index.to_string()),
+    }
+}
+
+fn compare_wire_path_segments(left: &WirePathSegment, right: &WirePathSegment) -> Ordering {
+    if left == right {
+        return Ordering::Equal;
+    }
+    if let (WirePathSegment::Index(left), WirePathSegment::Index(right)) = (left, right) {
+        return left.cmp(right);
+    }
+    let left_text = wire_segment_text(left);
+    let right_text = wire_segment_text(right);
+    left_text
+        .as_ref()
+        .cmp(right_text.as_ref())
+        .then_with(|| match (left, right) {
+            (WirePathSegment::Key(_), WirePathSegment::Index(_)) => Ordering::Less,
+            (WirePathSegment::Index(_), WirePathSegment::Key(_)) => Ordering::Greater,
+            _ => Ordering::Equal,
+        })
+}
+
+fn compare_wire_paths(left: &WirePath, right: &WirePath) -> Ordering {
+    for (left_segment, right_segment) in left.iter().zip(right) {
+        let ordering = compare_wire_path_segments(left_segment, right_segment);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+fn is_wire_path_prefix(prefix: &WirePath, path: &WirePath) -> bool {
+    prefix.len() <= path.len() && prefix.iter().zip(path).all(|(left, right)| left == right)
+}
+
+fn outermost_wire_paths(mut elements: Vec<WirePath>) -> Vec<WirePath> {
+    elements.sort_by(compare_wire_paths);
+    let mut kept: Vec<WirePath> = Vec::new();
+    for element in elements {
+        if kept
+            .last()
+            .is_some_and(|previous| is_wire_path_prefix(previous, &element))
+        {
+            continue;
+        }
+        kept.push(element);
+    }
+    kept
+}
+
+fn prune_array_elements(
+    items: &mut Vec<Value>,
+    path: &WirePath,
+    output: &mut Vec<WirePath>,
+    mut should_prune: impl FnMut(&Value) -> bool,
+) {
+    let indexes: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| should_prune(item).then_some(index))
+        .collect();
+    for index in indexes.iter().rev() {
+        items.remove(*index);
+    }
+    for index in indexes {
+        let mut skipped = path.clone();
+        skipped.push(WirePathSegment::Index(index));
+        output.push(skipped);
+    }
+}
+
+fn prune_array_field(
+    value: &mut Value,
+    key: &str,
+    path: &WirePath,
+    output: &mut Vec<WirePath>,
+    should_prune: impl FnMut(&Value) -> bool,
+) {
+    if let Some(items) = value.get_mut(key).and_then(Value::as_array_mut) {
+        prune_array_elements(items, &wire_child(path, key), output, should_prune);
+    }
+}
+
+fn has_unknown_enum_value(value: &Value, known_values: &[&str]) -> bool {
+    !value
+        .as_str()
+        .is_some_and(|value| known_values.contains(&value))
+}
+
+fn prune_enum_array_field(
+    value: &mut Value,
+    key: &str,
+    path: &WirePath,
+    output: &mut Vec<WirePath>,
+    known_values: &'static [&'static str],
+) {
+    prune_array_field(value, key, path, output, |item| {
+        has_unknown_enum_value(item, known_values)
+    });
+}
+
+fn prune_variant_array_field(
+    value: &mut Value,
+    key: &str,
+    discriminator: &str,
+    path: &WirePath,
+    output: &mut Vec<WirePath>,
+    known_tags: &'static [&'static str],
+) {
+    prune_array_field(value, key, path, output, |item| {
+        crate::json::has_unknown_variant_discriminator(item, discriminator, known_tags)
+    });
+}
+
+fn prune_agent_session_config(value: &mut Value, path: &WirePath, output: &mut Vec<WirePath>) {
+    let tool_policy_path = wire_child(path, "toolPolicy");
+    if let Some(tool_policy) = value.get_mut("toolPolicy") {
+        prune_variant_array_field(
+            tool_policy,
+            "preapproved",
+            "kind",
+            &tool_policy_path,
+            output,
+            &["mcp"],
+        );
+    }
+}
+
+fn prune_agent_create_fields(value: &mut Value, path: &WirePath, output: &mut Vec<WirePath>) {
+    if let Some(config) = value.get_mut("config") {
+        prune_agent_session_config(config, &wire_child(path, "config"), output);
+    }
+    prune_variant_array_field(
+        value,
+        "attachments",
+        "type",
+        path,
+        output,
+        &[
+            "forge_change_request",
+            "forge_issue",
+            "github_pr",
+            "github_issue",
+            "text",
+            "review",
+            "uploaded_file",
+        ],
+    );
+}
+
+fn prune_permission_request_actions(
+    permission: &mut Value,
+    permission_path: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    prune_array_field(
+        permission,
+        "actions",
+        permission_path,
+        output,
+        permission_action_has_prunable_unknown_enum,
+    );
+}
+
+fn prune_permission_request_detail_commands(
+    permission: &mut Value,
+    permission_path: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    let detail_path = wire_child(permission_path, "detail");
+    let Some(detail) = permission.get_mut("detail") else {
+        return;
+    };
+    if detail.get("type").and_then(Value::as_str) != Some("worktree_setup") {
+        return;
+    }
+    prune_array_field(
+        detail,
+        "commands",
+        &detail_path,
+        output,
+        worktree_setup_command_has_prunable_unknown_status,
+    );
+}
+
+fn prune_agent_pending_permissions(value: &mut Value, path: &WirePath, output: &mut Vec<WirePath>) {
+    let permissions_path = wire_child(path, "pendingPermissions");
+    let Some(permissions) = value
+        .get_mut("pendingPermissions")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for (index, permission) in permissions.iter_mut().enumerate() {
+        let mut permission_path = permissions_path.clone();
+        permission_path.push(WirePathSegment::Index(index));
+        prune_permission_request_actions(permission, &permission_path, output);
+        prune_permission_request_detail_commands(permission, &permission_path, output);
+    }
+    prune_array_elements(
+        permissions,
+        &permissions_path,
+        output,
+        permission_request_has_prunable_unknown_kind,
+    );
+}
+
+fn prune_agent_snapshot(value: &mut Value, path: &WirePath, output: &mut Vec<WirePath>) {
+    prune_array_field(value, "features", path, output, |item| {
+        crate::json::has_unknown_variant_discriminator(item, "type", &["toggle", "select"])
+            || feature_select_has_prunable_unknown_desktop_trigger(item)
+    });
+    prune_array_field(value, "controls", path, output, |item| {
+        crate::json::has_unknown_variant_discriminator(item, "type", &["toggle", "select"])
+            || control_select_has_prunable_unknown_desktop_trigger(item)
+    });
+    prune_agent_pending_permissions(value, path, output);
+    prune_array_field(
+        value,
+        "sessionMetrics",
+        path,
+        output,
+        metric_has_prunable_unknown_tone,
+    );
+}
+
+fn prune_agent_snapshot_field(
+    value: &mut Value,
+    key: &str,
+    path: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    if let Some(snapshot) = value.get_mut(key).filter(|snapshot| snapshot.is_object()) {
+        prune_agent_snapshot(snapshot, &wire_child(path, key), output);
+    }
+}
+
+const AGENT_STATUS_VALUES: &[&str] = &["initializing", "idle", "running", "error", "closed"];
+const ATTENTION_REASON_VALUES: &[&str] = &["finished", "error", "permission"];
+const AGENT_SEARCH_MATCH_FIELD_VALUES: &[&str] = &["workspace", "title", "branch", "project"];
+const AGENT_METRIC_TONE_VALUES: &[&str] = &["default", "ok", "warning", "danger"];
+
+fn search_match_has_prunable_unknown_field(item: &Value) -> bool {
+    if !item.is_object()
+        || !has_unknown_present_enum_value(item.get("field"), AGENT_SEARCH_MATCH_FIELD_VALUES)
+    {
+        return false;
+    }
+    let Some(ranges) = item.get("ranges").and_then(Value::as_array) else {
+        return true;
+    };
+    ranges
+        .iter()
+        .all(|range| serde_json::from_value::<AgentSearchMatchRange>((*range).clone()).is_ok())
+}
+
+fn search_match_is_malformed(item: &Value) -> bool {
+    if search_match_has_prunable_unknown_field(item) {
+        return false;
+    }
+    !item.is_object() || serde_json::from_value::<AgentSearchMatch>((*item).clone()).is_err()
+}
+
+fn entry_has_malformed_search_match_element(entry: &Value) -> bool {
+    entry
+        .get("searchMatches")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(search_match_is_malformed))
+}
+
+fn array_has_malformed_unprunable_object_element<T>(
+    value: Option<&Value>,
+    is_prunable: impl Fn(&Value) -> bool,
+) -> bool
+where
+    T: for<'de> Deserialize<'de>,
+{
+    value.and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            if is_prunable(item) {
+                false
+            } else {
+                !item.is_object() || serde_json::from_value::<T>((*item).clone()).is_err()
+            }
+        })
+    })
+}
+
+fn array_has_malformed_object_element<T>(value: Option<&Value>) -> bool
+where
+    T: for<'de> Deserialize<'de>,
+{
+    array_has_malformed_unprunable_object_element::<T>(value, |_| false)
+}
+
+fn variant_array_has_malformed_known_element<T>(
+    value: Option<&Value>,
+    known_tags: &'static [&'static str],
+    has_additional_prunable_element: fn(&Value) -> bool,
+) -> bool
+where
+    T: for<'de> Deserialize<'de>,
+{
+    array_has_malformed_unprunable_object_element::<T>(value, |item| {
+        crate::json::has_unknown_variant_discriminator(item, "type", known_tags)
+            || has_additional_prunable_element(item)
+    })
+}
+
+fn metric_array_has_malformed_element(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            if metric_has_prunable_unknown_tone(item) {
+                false
+            } else {
+                !item.is_object() || serde_json::from_value::<AgentMetric>((*item).clone()).is_err()
+            }
+        })
+    })
+}
+
+fn entry_has_malformed_nested_array_element(entry: &Value) -> bool {
+    if entry_has_malformed_search_match_element(entry) {
+        return true;
+    }
+    let Some(agent) = entry.get("agent") else {
+        return false;
+    };
+    array_has_malformed_object_element::<AgentMode>(agent.get("availableModes"))
+        || array_has_malformed_unprunable_object_element::<AgentPermissionRequest>(
+            agent.get("pendingPermissions"),
+            permission_request_has_prunable_unknown_kind,
+        )
+        || metric_array_has_malformed_element(agent.get("sessionMetrics"))
+        || variant_array_has_malformed_known_element::<AgentFeature>(
+            agent.get("features"),
+            &["toggle", "select"],
+            feature_select_has_prunable_unknown_desktop_trigger,
+        )
+        || variant_array_has_malformed_known_element::<AgentOptionControl>(
+            agent.get("controls"),
+            &["toggle", "select"],
+            control_select_has_prunable_unknown_desktop_trigger,
+        )
+}
+
+fn metric_has_prunable_unknown_tone(item: &Value) -> bool {
+    item.is_object() && has_unknown_present_enum_value(item.get("tone"), AGENT_METRIC_TONE_VALUES)
+}
+
+fn prune_agent_search_matches(
+    entry: &mut Value,
+    entry_path: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    prune_array_field(
+        entry,
+        "searchMatches",
+        entry_path,
+        output,
+        search_match_has_prunable_unknown_field,
+    );
+}
+
+fn has_unknown_present_enum_value(value: Option<&Value>, known_values: &[&str]) -> bool {
+    value.is_some_and(|value| has_unknown_enum_value(value, known_values))
+}
+
+fn has_unknown_nullable_enum_value(value: Option<&Value>, known_values: &[&str]) -> bool {
+    value.is_some_and(|value| !value.is_null() && has_unknown_enum_value(value, known_values))
+}
+
+fn fetch_agents_entry_has_unknown_enum_failure(entry: &Value) -> bool {
+    let Some(agent) = entry.get("agent") else {
+        return false;
+    };
+    has_unknown_present_enum_value(agent.get("status"), AGENT_STATUS_VALUES)
+        || has_unknown_nullable_enum_value(agent.get("attentionReason"), ATTENTION_REASON_VALUES)
+}
+
+fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
+    let mut output = Vec::new();
+    if type_tag(value) == Some("hello") {
+        let root = Vec::new();
+        prune_enum_array_field(
+            value,
+            "sessionPermissions",
+            &root,
+            &mut output,
+            &[
+                "daemon.read",
+                "daemon.manage",
+                "tunnel.manage",
+                "access.manage",
+                "workspace.read",
+                "workspace.write",
+                "workspace.manage",
+                "automation.manage",
+                "hub.execute",
+            ],
+        );
+        return output;
+    }
+    if type_tag(value) != Some("session") {
+        return output;
+    }
+    let message_type = value.get("message").and_then(type_tag).map(str::to_owned);
+    let base = vec![wire_key("message")];
+    match message_type.as_deref() {
+        Some("agent.create.request") | Some("create_agent_request") => {
+            if let Some(message) = value.get_mut("message") {
+                prune_agent_create_fields(message, &base, &mut output);
+            }
+        }
+        Some("workspace.create.request") => {
+            if let Some(agent) = value
+                .get_mut("message")
+                .and_then(|message| message.get_mut("agent"))
+            {
+                prune_agent_create_fields(agent, &wire_child(&base, "agent"), &mut output);
+            }
+        }
+        Some("fetch_agents_request") => {
+            if let Some(filter) = value
+                .get_mut("message")
+                .and_then(|message| message.get_mut("filter"))
+            {
+                prune_enum_array_field(
+                    filter,
+                    "statuses",
+                    &wire_child(&base, "filter"),
+                    &mut output,
+                    &["initializing", "idle", "running", "error", "closed"],
+                );
+            }
+        }
+        _ => {}
+    }
+    output
+}
+
+fn prune_stream_todo_items(message: &mut Value, base: &WirePath, output: &mut Vec<WirePath>) {
+    let item_path = base
+        .iter()
+        .cloned()
+        .chain([wire_key("payload"), wire_key("event"), wire_key("item")])
+        .collect::<Vec<_>>();
+    let Some(event) = message
+        .get_mut("payload")
+        .and_then(|payload| payload.get_mut("event"))
+    else {
+        return;
+    };
+    if event.get("type").and_then(Value::as_str) != Some("timeline") {
+        return;
+    }
+    let Some(item) = event.get_mut("item") else {
+        return;
+    };
+    if item.get("type").and_then(Value::as_str) != Some("todo") {
+        return;
+    }
+    prune_array_field(item, "items", &item_path, output, |todo| {
+        crate::agent::has_unknown_todo_status(todo)
+    });
+}
+
+fn prune_stream_event_metrics(message: &mut Value, base: &WirePath, output: &mut Vec<WirePath>) {
+    let event_path = base
+        .iter()
+        .cloned()
+        .chain([wire_key("payload"), wire_key("event")])
+        .collect::<Vec<_>>();
+    let Some(event) = message
+        .get_mut("payload")
+        .and_then(|payload| payload.get_mut("event"))
+    else {
+        return;
+    };
+    let metrics_key = match event.get("type").and_then(Value::as_str) {
+        Some("turn_completed") => "metrics",
+        Some("timeline") => "turnMetrics",
+        _ => return,
+    };
+    prune_array_field(
+        event,
+        metrics_key,
+        &event_path,
+        output,
+        metric_has_prunable_unknown_tone,
+    );
+}
+
+fn prune_stream_permission_requested_fields(
+    message: &mut Value,
+    base: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    let request_path = base
+        .iter()
+        .cloned()
+        .chain([wire_key("payload"), wire_key("event"), wire_key("request")])
+        .collect::<Vec<_>>();
+    let Some(event) = message
+        .get_mut("payload")
+        .and_then(|payload| payload.get_mut("event"))
+    else {
+        return;
+    };
+    if event.get("type").and_then(Value::as_str) != Some("permission_requested") {
+        return;
+    }
+    if let Some(request) = event.get_mut("request") {
+        prune_permission_request_actions(request, &request_path, output);
+        prune_permission_request_detail_commands(request, &request_path, output);
+    }
+}
+
+fn prune_agent_permission_request_fields(
+    message: &mut Value,
+    base: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    let request_path = base
+        .iter()
+        .cloned()
+        .chain([wire_key("payload"), wire_key("request")])
+        .collect::<Vec<_>>();
+    if let Some(request) = message
+        .get_mut("payload")
+        .and_then(|payload| payload.get_mut("request"))
+    {
+        prune_permission_request_actions(request, &request_path, output);
+        prune_permission_request_detail_commands(request, &request_path, output);
+    }
+}
+
+fn outbound_permission_request(frame: &Value) -> Option<&Value> {
+    if type_tag(frame) != Some("session") {
+        return None;
+    }
+    let message = frame.get("message")?;
+    match type_tag(message)? {
+        "agent_stream" => {
+            let event = message.get("payload")?.get("event")?;
+            if type_tag(event) != Some("permission_requested") {
+                return None;
+            }
+            event.get("request")
+        }
+        "agent_permission_request" => message.get("payload")?.get("request"),
+        _ => None,
+    }
+}
+
+fn outbound_permission_request_json_pointer(frame: &Value) -> Option<&'static str> {
+    if type_tag(frame) != Some("session") {
+        return None;
+    }
+    let message = frame.get("message")?;
+    match type_tag(message)? {
+        "agent_stream" => {
+            let event = message.get("payload")?.get("event")?;
+            (type_tag(event) == Some("permission_requested"))
+                .then_some("/message/payload/event/request")
+        }
+        "agent_permission_request" => Some("/message/payload/request"),
+        _ => None,
+    }
+}
+
+fn outbound_permission_request_kind_is_missing_or_nonstring(frame: &Value) -> bool {
+    outbound_permission_request(frame).is_some_and(|request| {
+        request.is_object() && !request.get("kind").is_some_and(Value::is_string)
+    })
+}
+
+fn outbound_permission_request_unknown_kind(frame: &Value) -> Option<Value> {
+    let request = outbound_permission_request(frame)?;
+    if !permission_request_has_skippable_unknown_kind(request) {
+        return None;
+    }
+    let unknown_kind = request.get("kind")?.clone();
+
+    let mut validation_frame = frame.clone();
+    let validation_request =
+        validation_frame.pointer_mut(outbound_permission_request_json_pointer(frame)?)?;
+    validation_request["kind"] = Value::String("other".to_owned());
+    if permission_detail_has_unknown_string_type(validation_request) {
+        validation_request.as_object_mut()?.remove("detail");
+    }
+    prune_outbound_unknown_variants(&mut validation_frame);
+    serde_json::from_value::<WSOutboundMessage>(validation_frame)
+        .is_ok()
+        .then_some(unknown_kind)
+}
+
+fn timeline_tool_call_unknown_worktree_command_status(frame: &Value) -> Option<Value> {
+    if type_tag(frame) != Some("session") {
+        return None;
+    }
+    let message = frame.get("message")?;
+    if type_tag(message) != Some("agent_stream") {
+        return None;
+    }
+    let event = message.get("payload")?.get("event")?;
+    if type_tag(event) != Some("timeline") {
+        return None;
+    }
+    let item = event.get("item")?;
+    if type_tag(item) != Some("tool_call") {
+        return None;
+    }
+    let detail = item.get("detail")?;
+    if type_tag(detail) != Some("worktree_setup") {
+        return None;
+    }
+    let commands = detail.get("commands")?.as_array()?;
+    if !commands
+        .iter()
+        .any(worktree_setup_command_has_unknown_string_status)
+    {
+        return None;
+    }
+
+    let mut validation_frame = frame.clone();
+    prune_outbound_unknown_variants(&mut validation_frame);
+    let mut first_unknown = None;
+    if let Some(commands) = validation_frame
+        .pointer_mut("/message/payload/event/item/detail/commands")
+        .and_then(Value::as_array_mut)
+    {
+        for command in commands {
+            if worktree_setup_command_has_unknown_string_status(command) {
+                if first_unknown.is_none() {
+                    first_unknown = command.get("status").cloned();
+                }
+                command["status"] = Value::String("completed".to_owned());
+            }
+        }
+    }
+    if first_unknown.is_some()
+        && serde_json::from_value::<WSOutboundMessage>(validation_frame).is_ok()
+    {
+        first_unknown
+    } else {
+        None
+    }
+}
+
+fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
+    let mut output = Vec::new();
+    if type_tag(value) != Some("session") {
+        return output;
+    }
+    let message_type = value.get("message").and_then(type_tag).map(str::to_owned);
+    let base = vec![wire_key("message")];
+    let Some(message) = value.get_mut("message") else {
+        return output;
+    };
+    match message_type.as_deref() {
+        Some("agent_stream") => {
+            prune_stream_todo_items(message, &base, &mut output);
+            prune_stream_event_metrics(message, &base, &mut output);
+            prune_stream_permission_requested_fields(message, &base, &mut output);
+        }
+        Some("agent_permission_request") => {
+            prune_agent_permission_request_fields(message, &base, &mut output);
+        }
+        Some("agent_status") => {
+            if let Some(payload) = message.get_mut("payload") {
+                prune_agent_snapshot_field(
+                    payload,
+                    "info",
+                    &wire_child(&base, "payload"),
+                    &mut output,
+                );
+            }
+        }
+        Some("agent_update") => {
+            if let Some(payload) = message.get_mut("payload")
+                && payload.get("kind").and_then(Value::as_str) == Some("upsert")
+            {
+                prune_agent_snapshot_field(
+                    payload,
+                    "agent",
+                    &wire_child(&base, "payload"),
+                    &mut output,
+                );
+            }
+        }
+        Some("agent.create.response" | "workspace.create.response") => {
+            if let Some(payload) = message.get_mut("payload") {
+                let payload_path = wire_child(&base, "payload");
+                prune_agent_snapshot_field(payload, "agent", &payload_path, &mut output);
+                if let Some(creation) = payload.get_mut("creation") {
+                    prune_agent_snapshot_field(
+                        creation,
+                        "agent",
+                        &wire_child(&payload_path, "creation"),
+                        &mut output,
+                    );
+                }
+            }
+        }
+        Some("cancel_agent_response" | "fetch_agent_response") => {
+            if let Some(payload) = message.get_mut("payload") {
+                prune_agent_snapshot_field(
+                    payload,
+                    "agent",
+                    &wire_child(&base, "payload"),
+                    &mut output,
+                );
+            }
+        }
+        Some("fetch_agents_response") => {
+            if let Some(entries) = message
+                .get_mut("payload")
+                .and_then(|payload| payload.get_mut("entries"))
+                .and_then(Value::as_array_mut)
+            {
+                let payload_path = wire_child(&base, "payload");
+                let entries_path = wire_child(&payload_path, "entries");
+                let mut skipped_indexes = Vec::new();
+                for (index, entry) in entries.iter_mut().enumerate() {
+                    let mut entry_path = entries_path.clone();
+                    entry_path.push(WirePathSegment::Index(index));
+                    let skip_entry = fetch_agents_entry_has_unknown_enum_failure(entry)
+                        && !entry_has_malformed_nested_array_element(entry);
+                    let mut nested_output = Vec::new();
+                    prune_agent_search_matches(entry, &entry_path, &mut nested_output);
+                    prune_agent_snapshot_field(entry, "agent", &entry_path, &mut nested_output);
+                    if skip_entry {
+                        skipped_indexes.push(index);
+                        output.push(entry_path);
+                    }
+                    output.append(&mut nested_output);
+                }
+                for index in skipped_indexes.iter().rev() {
+                    entries.remove(*index);
+                }
+            }
+        }
+        Some("status") => {
+            if let Some(payload) = message.get_mut("payload") {
+                prune_enum_array_field(
+                    payload,
+                    "permissions",
+                    &wire_child(&base, "payload"),
+                    &mut output,
+                    &[
+                        "daemon.read",
+                        "daemon.manage",
+                        "tunnel.manage",
+                        "access.manage",
+                        "workspace.read",
+                        "workspace.write",
+                        "workspace.manage",
+                        "automation.manage",
+                        "hub.execute",
+                    ],
+                );
+            }
+        }
+        _ => {}
+    }
+    outermost_wire_paths(output)
+}
+
+pub fn encode_ws_inbound(message: &WSInboundMessage) -> Result<String, serde_json::Error> {
+    serde_json::to_string(message)
+}
+
+pub fn encode_ws_outbound(message: &WSOutboundMessage) -> Result<String, serde_json::Error> {
+    serde_json::to_string(message)
+}
+
+fn type_tag(value: &Value) -> Option<&str> {
+    value.get("type").and_then(Value::as_str)
+}
+
+fn decode_json_value<T: for<'de> Deserialize<'de>>(value: Value) -> WireDecodeResult<T> {
+    serde_json::from_value(value).map_err(WireDecodeError::malformed)
+}
+
+pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
+    let value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
+    match type_tag(&value) {
+        Some("ping" | "hello" | "recording_state" | "session") => {
+            if type_tag(&value) == Some("session")
+                && let Some(message) = value.get("message")
+            {
+                match type_tag(message) {
+                    Some(
+                        "ping"
+                        | "subscription.release.request"
+                        | "create_agent_request"
+                        | "agent.create.request"
+                        | "workspace.create.request"
+                        | "fetch_agents_request"
+                        | "fetch_workspaces_request"
+                        | "fetch_agent_request"
+                        | "send_agent_message_request"
+                        | "cancel_agent_request"
+                        | "agent_permission_response"
+                        | "plugin.catalog.get.request"
+                        | "plugin.list.request"
+                        | "plugin.logs.get.request"
+                        | "plugin.directory.install.request"
+                        | "plugin.directory.inspect.request"
+                        | "plugin.source.install.request"
+                        | "plugin.rpc.invoke.request"
+                        | "plugin.rpc.subscribe.request"
+                        | "plugin.reload.request"
+                        | "plugin.enable.request"
+                        | "plugin.disable.request"
+                        | "plugin.remove.request",
+                    ) => {}
+                    Some(other) => return Err(WireDecodeError::unknown(other)),
+                    None => return Err(WireDecodeError::malformed("missing session message type")),
+                }
+            }
+            let mut pruned = value;
+            prune_inbound_unknown_variants(&mut pruned);
+            decode_json_value(pruned)
+        }
+        Some(other) => Err(WireDecodeError::unknown(other)),
+        None => Err(WireDecodeError::malformed("missing or non-string type")),
+    }
+}
+
+pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
+    let value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
+    match type_tag(&value) {
+        Some("pong" | "hello.rejected") => decode_json_value(value),
+        Some("session") => {
+            let Some(message) = value.get("message") else {
+                return Err(WireDecodeError::malformed("missing session message"));
+            };
+            match type_tag(message) {
+                Some(
+                    "pong"
+                    | "status"
+                    | "rpc_error"
+                    | "activity_log"
+                    | "subscription.release.response"
+                    | "agent.create.response"
+                    | "workspace.create.response"
+                    | "fetch_agent_response"
+                    | "fetch_agents_response"
+                    | "fetch_workspaces_response"
+                    | "send_agent_message_response"
+                    | "cancel_agent_response"
+                    | "set_agent_mode_response"
+                    | "set_agent_model_response"
+                    | "set_agent_thinking_response"
+                    | "set_agent_feature_response"
+                    | "agent.config.apply.response"
+                    | "agent.detach.response"
+                    | "update_agent_response"
+                    | "agent_update"
+                    | "agent_stream"
+                    | "agent_permission_request"
+                    | "agent_permission_resolved"
+                    | "agent_status"
+                    | "workspace_update"
+                    | "plugin.catalog.get.response"
+                    | "plugin.list.response"
+                    | "plugin.logs.get.response"
+                    | "plugin.directory.install.response"
+                    | "plugin.directory.inspect.response"
+                    | "plugin.source.install.response"
+                    | "plugin.rpc.invoke.response"
+                    | "plugin.rpc.subscribe.response"
+                    | "plugin.rpc.event"
+                    | "plugin.rpc.closed"
+                    | "plugin.reload.response"
+                    | "plugin.enable.response"
+                    | "plugin.disable.response"
+                    | "plugin.remove.response",
+                ) => {}
+                Some(other) => return Err(WireDecodeError::unknown(other)),
+                None => return Err(WireDecodeError::malformed("missing session message type")),
+            }
+            // An unknown stream event is a variant error outside a list. Known-but-malformed
+            // events remain malformed rather than being misclassified.
+            if type_tag(message) == Some("agent_stream")
+                && let Some(event_type) = message
+                    .get("payload")
+                    .and_then(|p| p.get("event"))
+                    .and_then(type_tag)
+            {
+                const EVENTS: &[&str] = &[
+                    "thread_started",
+                    "turn_started",
+                    "turn_completed",
+                    "turn_failed",
+                    "turn_canceled",
+                    "timeline",
+                    "permission_requested",
+                    "permission_resolved",
+                    "attention_required",
+                ];
+                if !EVENTS.contains(&event_type) {
+                    return Err(WireDecodeError::unknown(event_type));
+                }
+            }
+            if outbound_permission_request_kind_is_missing_or_nonstring(&value) {
+                return Err(WireDecodeError::malformed(
+                    "missing or non-string permission request kind",
+                ));
+            }
+            if let Some(kind) = outbound_permission_request_unknown_kind(&value) {
+                return Err(WireDecodeError::unknown_enum_value(
+                    "permission request kind",
+                    &kind,
+                ));
+            }
+            if let Some(status) = timeline_tool_call_unknown_worktree_command_status(&value) {
+                return Err(WireDecodeError::unknown_enum_value(
+                    "worktree setup command status",
+                    &status,
+                ));
+            }
+            let mut pruned = value;
+            prune_outbound_unknown_variants(&mut pruned);
+            decode_json_value(pruned)
+        }
+        Some(other) => Err(WireDecodeError::unknown(other)),
+        None => Err(WireDecodeError::malformed("missing or non-string type")),
+    }
+}
+
+/// Decode inbound JSON and report unknown array variants skipped by the wire readers.
+pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage>> {
+    let data = decode_ws_inbound(text)?;
+    let mut value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
+    let skipped = prune_inbound_unknown_variants(&mut value);
+    Ok(WireRead { data, skipped })
+}
+
+/// Decode outbound JSON and report unknown array variants skipped by the wire readers.
+pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessage>> {
+    let data = decode_ws_outbound(text)?;
+    let mut value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
+    let skipped = prune_outbound_unknown_variants(&mut value);
+    Ok(WireRead { data, skipped })
+}
+
+/// Returns the request-correlation id carried by an inbound session message.
+///
+/// Most variants use this id for client-initiated RPC correlation. Upstream's
+/// `agent_permission_response` instead uses it to correlate with the permission
+/// request being answered; it is not an RPC correlation id and does not by
+/// itself imply a paired RPC response. The helper still exposes that wire
+/// correlation id for callers matching permission responses.
+pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
+    match message {
+        SessionInboundMessage::Ping { request_id, .. }
+        | SessionInboundMessage::SubscriptionRelease { request_id, .. }
+        | SessionInboundMessage::FetchAgent { request_id, .. }
+        | SessionInboundMessage::AgentPermissionResponse { request_id, .. } => Some(request_id),
+        SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
+        SessionInboundMessage::LegacyAgentCreate(payload)
+        | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FetchAgents(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FetchWorkspaces(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SendAgentMessage(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginCatalogGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginLogsGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginDirectoryInstall(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginDirectoryInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginSourceInstall(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginRpcInvoke(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginRpcSubscribe(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginReload(payload)
+        | SessionInboundMessage::PluginEnable(payload)
+        | SessionInboundMessage::PluginDisable(payload)
+        | SessionInboundMessage::PluginRemove(payload) => Some(&payload.request_id),
+    }
+}
