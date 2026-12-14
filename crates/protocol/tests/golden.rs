@@ -5735,3 +5735,14 @@ fn workspace_creation_key_is_optional_and_counts_utf16_units() {
         assert_eq!(serde_json::to_value(decoded).unwrap(), frame);
     }
 }
+
+#[test]
+fn agent_directory_search_fields_are_optional_nonnull_strings() {
+    let wire =
+        json!({"query":" model ", "workspaceId":"ws", "cwd":"~/src", "thinkingOptionId":null});
+    let filter: AgentDirectoryFilter = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(filter).unwrap(), wire);
+    for field in ["query", "workspaceId", "cwd"] {
+        assert!(serde_json::from_value::<AgentDirectoryFilter>(json!({(field):null})).is_err());
+    }
+}

@@ -143,6 +143,9 @@ impl SidebarRequests {
             scope: None,
             include_background: None,
             filter: Some(AgentDirectoryFilter {
+                query: None,
+                workspace_id: None,
+                cwd: None,
                 labels: None,
                 project_keys: None,
                 statuses: None,

@@ -61,6 +61,15 @@ impl Client {
     }
 
     async fn connect_as(daemon: &DaemonHandle, permissions: Option<Value>, owned: bool) -> Self {
+        Self::connect_with_capabilities(daemon, permissions, json!({"owned_subscriptions": owned}))
+            .await
+    }
+
+    async fn connect_with_capabilities(
+        daemon: &DaemonHandle,
+        permissions: Option<Value>,
+        capabilities: Value,
+    ) -> Self {
         let (socket, _) = connect_async(format!("ws://{}/ws", daemon.local_addr()))
             .await
             .unwrap();
@@ -70,7 +79,7 @@ impl Client {
         };
         let mut hello = json!({
             "type":"hello","protocolVersion":1,"clientType":"cli","clientId":"actions",
-            "capabilities":{"owned_subscriptions":owned}
+            "capabilities":capabilities
         });
         if let Some(permissions) = permissions {
             hello["sessionPermissions"] = permissions;
@@ -449,6 +458,155 @@ async fn label_assignments_catalog_events_and_cursor_recovery() {
         result["labels"],
         read(projects.join("workspace-labels.json"))
     );
+    daemon.shutdown().await.unwrap();
+}
+
+fn seed_agent_directory(home: &Path) {
+    use paseo_core::registry::{
+        ProjectKind, ProjectRegistry, RegistryPaths, WorkspaceKind, WorkspaceRegistry,
+        create_project_record, create_workspace_record,
+    };
+    use paseo_core::storage_json::RequiredNullable;
+
+    let paths = RegistryPaths::new(home);
+    let stamp = "2026-01-01T00:00:00.000Z";
+    let cwd = home.to_str().unwrap();
+    let project = create_project_record(cwd.into(), ProjectKind::NonGit, stamp.into());
+    let workspaces = WorkspaceRegistry::new(paths.workspaces_file);
+    for id in ["public", "hidden", "archived"] {
+        let mut workspace = create_workspace_record(
+            project.project_id.clone(),
+            cwd.into(),
+            WorkspaceKind::Directory,
+            id.into(),
+            stamp.into(),
+        );
+        workspace.workspace_id = id.into();
+        workspace.background = id == "hidden";
+        if id == "archived" {
+            workspace.archived_at = RequiredNullable::value(stamp.into());
+        }
+        workspaces.upsert(workspace).unwrap();
+    }
+    ProjectRegistry::new(paths.projects_file)
+        .upsert(project)
+        .unwrap();
+    let storage = AgentStorage::new(home.join("agents"));
+    for (second, id, workspace) in [
+        (0, "normal", "public"),
+        (1, "worker", "hidden"),
+        (2, "background", "hidden"),
+        (3, "private", "public"),
+        (4, "old", "archived"),
+        (5, "retired", "public"),
+    ] {
+        let mut agent = StoredAgentRecord::minimal(
+            id,
+            "claude",
+            cwd,
+            format!("2026-01-01T00:00:0{second}.000Z"),
+        );
+        agent.workspace_id = Some(workspace.into());
+        agent.internal = Some(id == "private");
+        agent.background = Some(id == "background");
+        if id == "retired" {
+            agent.archived_at = OptionalNullable::Value(stamp.into());
+        }
+        if id == "worker" {
+            agent.runtime_info = Some(
+                serde_json::from_value(json!({
+                    "provider":"claude","sessionId":null,"model":"haiku","thinkingOptionId":" high "
+                }))
+                .unwrap(),
+            );
+        }
+        storage.upsert(agent).unwrap();
+    }
+    storage.flush().unwrap();
+}
+
+#[tokio::test]
+async fn agent_directory_applies_visibility_and_active_scope_before_pagination() {
+    let home = tempfile::tempdir().unwrap();
+    seed_agent_directory(home.path());
+    let daemon = start(home.path()).await;
+    for (capable, limit, expected) in [
+        (false, 2, vec!["worker", "normal"]),
+        (true, 3, vec!["background", "worker", "normal"]),
+    ] {
+        let mut caps = json!({"owned_subscriptions":true});
+        if capable {
+            caps["background_agents"] = json!(true);
+        }
+        let mut client = Client::connect_with_capabilities(&daemon, None, caps).await;
+        let page = client.request(json!({
+            "type":"fetch_agents_request","scope":"active","page":{"limit":limit},
+            "includeBackground":false,
+            "filter":{"includeBackground":true,"includeInternal":true,"includeArchived":true,
+                      "statuses":[],"projectKeys":[" "]}
+        }), "fetch_agents_response").await;
+        let ids: Vec<_> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["agent"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected, "{page}");
+        assert_eq!(page["pageInfo"]["hasMore"], false);
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_directory_updates_follow_runtime_thinking_and_workspace_visibility() {
+    let home = tempfile::tempdir().unwrap();
+    seed_agent_directory(home.path());
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let mut matching = Value::Null;
+    for (inclusive, thinking, matches) in [
+        (true, Value::Null, false),
+        (false, json!("high"), false),
+        (true, json!(" high "), true),
+    ] {
+        let page = client
+            .request(
+                json!({
+                    "type":"fetch_agents_request","subscribe":{},"includeBackground":inclusive,
+                    "filter":{"workspaceId":" hidden ","query":" claude/haiku ","cwd":home.path(),
+                              "thinkingOptionId":thinking}
+                }),
+                "fetch_agents_response",
+            )
+            .await;
+        assert_eq!(
+            page["entries"].as_array().unwrap().len(),
+            usize::from(matches),
+            "{page}"
+        );
+        if matches {
+            assert_eq!(
+                page["entries"][0]["agent"]["effectiveThinkingOptionId"],
+                "high"
+            );
+            matching = page["subscriptionId"].clone();
+        }
+    }
+    // The mark handler awaits all agent broadcasts before replying on this socket.
+    assert_eq!(
+        client.mark(&json!("hidden")).await["markedAgentId"],
+        "worker"
+    );
+    let updates: Vec<_> = client
+        .events
+        .iter()
+        .filter(|m| m["type"] == "agent_update")
+        .map(|m| &m["payload"])
+        .collect();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["subscriptionId"], matching);
+    assert_eq!(updates[0]["agent"]["id"], "worker");
+    assert_eq!(updates[0]["agent"]["requiresAttention"], true);
     daemon.shutdown().await.unwrap();
 }
 

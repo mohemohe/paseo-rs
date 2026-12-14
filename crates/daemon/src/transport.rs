@@ -1205,6 +1205,10 @@ async fn handle_text_message(
                     == Some(&Value::Bool(true)),
             );
             ctx.set_delivery_capabilities(DeliveryCapabilities {
+                background_agents: capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.background_agents)
+                    == Some(true),
                 selective_agent_timeline: capabilities
                     .as_ref()
                     .and_then(|caps| caps.selective_agent_timeline)
