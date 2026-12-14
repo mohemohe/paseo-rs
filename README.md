@@ -93,6 +93,8 @@ target/debug/paseo-rs agent stop <agent-id>
 
 The daemon launches Claude with `--include-partial-messages`, so assistant text streams as it is generated. Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, effort, permission mode, Fast/Ultracode options and launch environment, and then delivers the message. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id so the next message starts a new session.
 
+Use `paseo-rs agent reload <id>` to resume a stopped agent without sending a prompt. This requires a saved Claude session id. For a live agent, reload interrupts any running turn and restarts Claude on the same session, keeping the agent id and timeline. Queued prompts wait until the restart finishes.
+
 Install the pinned local plugin fixture and inspect it:
 
 ```sh
@@ -159,6 +161,7 @@ Subcommands:
 - `agent ls [-g|--global]`
 - `agent run <prompt> [--cwd <path>] [--title <title>] [--mode <mode>] [--provider claude] [--no-wait] [--timeout <seconds>]`, plus `--new-workspace local|worktree` with `--worktree-mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge` to create a workspace first and start the agent in it
 - `agent send <id> [prompt] [--prompt-file <path>] [--no-wait] [--timeout <seconds>]`
+- `agent reload <id>`
 - `agent stop <id>`, `agent wait <id> [--timeout <seconds>]`
 - `plugin ls [id]`, `plugin logs <id>`, `plugin install <source> [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
 
@@ -174,7 +177,10 @@ Errors are printed to stderr as `Error [CODE]: message`, or with `--json` as `{"
 - `CONFIG_INVALID` (`daemon run`): `config.json` could not be read or parsed.
 - `LISTEN_INVALID` (`daemon run`): a malformed listen value, such as a bad or out-of-range port, an invalid extra listener, or an unparseable string.
 - `LISTEN_UNSUPPORTED` (`daemon run`): a listen value upstream accepts but paseo-rs does not: multiple addresses, Unix sockets, Windows named pipes, or non-loopback hosts. The message names the loopback `host:port` alternative.
-- `AGENT_RESUME_FAILED` (`agent send`): the agent had no live session and could not be resumed; the message starts with `Failed to resume agent:`. Other rejected sends use `SEND_FAILED`.
+- `AGENT_RESUME_FAILED` (`agent send`): the daemon could not resume the agent. The CLI checks `errorCode: "agent_resume_failed"` first and falls back to the `Failed to resume agent:` prefix for upstream and older daemons. Other rejected sends use `SEND_FAILED`.
+- `MISSING_AGENT_ID` (`agent reload`): the id is missing or blank.
+- `AGENT_NOT_FOUND` (`agent reload`): the id, prefix or title did not match an agent.
+- `RELOAD_FAILED` (`agent reload`): other failures, including connection errors and rejected refresh requests.
 
 ## State and coexistence with upstream Paseo
 
