@@ -365,10 +365,8 @@ async fn agent_run_ls_send_wait_flow() {
     let run_output = run_cli_async(home.path(), &args, None).await;
     assert_success(&run_output, &args);
     let stdout = stdout_text(&run_output);
-    assert!(
-        stdout.contains("Hello world"),
-        "agent run should stream the fake assistant text: {stdout}"
-    );
+    assert!(stdout.starts_with("AGENT ID"), "{stdout}");
+    assert!(!stdout.contains("Hello world"), "{stdout}");
 
     let args = ["--json", "agent", "ls"];
     let list_output = run_cli_async(home.path(), &args, Some(workdir.clone())).await;
@@ -386,6 +384,10 @@ async fn agent_run_ls_send_wait_flow() {
         .as_str()
         .expect("agent list entries should include the full id")
         .to_owned();
+    assert_eq!(
+        stdout.lines().nth(1).unwrap().split_whitespace().next(),
+        Some(agent_id.as_str())
+    );
     assert_eq!(
         entries[0]["status"],
         json!("idle"),
@@ -420,6 +422,13 @@ async fn agent_run_ls_send_wait_flow() {
     let wait_output = run_cli_async(home.path(), &args, None).await;
     assert_success(&wait_output, &args);
     let waited = parse_json_stdout(&wait_output, "agent wait --json");
+    assert!(
+        waited["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Agent is idle.\nLast 5 activity items:\n"),
+        "{waited}"
+    );
     assert_eq!(
         waited["status"],
         json!("idle"),
@@ -430,9 +439,8 @@ async fn agent_run_ls_send_wait_flow() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agent_run_permission_exits_nonzero_and_stays_pending() {
-    let Some(fake_claude) =
-        require_fake_claude("agent_run_permission_exits_nonzero_and_stays_pending")
+async fn agent_run_permission_succeeds_and_stays_pending() {
+    let Some(fake_claude) = require_fake_claude("agent_run_permission_succeeds_and_stays_pending")
     else {
         return;
     };
@@ -456,22 +464,8 @@ async fn agent_run_permission_exits_nonzero_and_stays_pending() {
         "run a tool",
     ];
     let run_output = run_cli_async(home.path(), &args, None).await;
-    assert_eq!(
-        run_output.status.code(),
-        Some(1),
-        "agent run with a pending permission should exit 1\nstdout:\n{}\nstderr:\n{}",
-        stdout_text(&run_output),
-        stderr_text(&run_output)
-    );
-    let stderr = stderr_text(&run_output);
-    assert!(
-        stderr.contains("Permission requested"),
-        "run should print the permission request to stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("Bash"),
-        "run should name the permission tool: {stderr}"
-    );
+    assert_success(&run_output, &args);
+    assert!(!stderr_text(&run_output).contains("Permission requested"));
     let run_json = parse_json_stdout(&run_output, "agent run --json");
     assert_eq!(
         run_json["status"],
@@ -493,14 +487,13 @@ async fn agent_run_permission_exits_nonzero_and_stays_pending() {
         "5",
     ];
     let wait_output = run_cli_async(home.path(), &args, None).await;
-    assert_eq!(
-        wait_output.status.code(),
-        Some(1),
-        "agent wait should exit 1 while the permission is pending\nstdout:\n{}\nstderr:\n{}",
-        stdout_text(&wait_output),
-        stderr_text(&wait_output)
-    );
+    assert_success(&wait_output, &args);
+    assert!(wait_output.stderr.is_empty());
     let wait_json = parse_json_stdout(&wait_output, "agent wait --json");
+    assert_eq!(
+        wait_json["message"],
+        "Agent is waiting for permission: tool"
+    );
     assert_eq!(
         wait_json["status"],
         json!("permission"),
@@ -1045,46 +1038,45 @@ mod upstream_wait_for_finish {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_steered_into_the_running_turn_finishes_with_that_turn() {
         let home = tempfile::tempdir().expect("temporary CLI home");
-        let (received, host) =
-            start_host_with_provenance(&home, Some(true), |request| {
-                match request["type"].as_str() {
-                    Some("fetch_agent_request") => vec![session(json!({
-                        "type": "fetch_agent_response",
+        let (received, host) = start_host_with_provenance(&home, Some(true), |request| {
+            match request["type"].as_str() {
+                Some("fetch_agent_request") => vec![session(json!({
+                    "type": "fetch_agent_response",
+                    "payload": {
+                        "requestId": request_id(request),
+                        "agent": snapshot(AGENT_ID, "running", json!([])),
+                        "error": null
+                    }
+                }))],
+                Some("send_agent_message_request") => vec![
+                    session(json!({
+                        "type": "send_agent_message_response",
                         "payload": {
-                            "requestId": request_id(request),
-                            "agent": snapshot(AGENT_ID, "running", json!([])),
-                            "error": null
+                            "requestId": request_id(request), "agentId": AGENT_ID,
+                            "accepted": true, "error": null
                         }
-                    }))],
-                    Some("send_agent_message_request") => vec![
-                        session(json!({
-                            "type": "send_agent_message_response",
-                            "payload": {
-                                "requestId": request_id(request), "agentId": AGENT_ID,
-                                "accepted": true, "error": null
-                            }
-                        })),
-                        // The running turn takes the message: no `turn_started`, only its text and end.
-                        session(assistant_text(AGENT_ID, "steered reply")),
-                        session(json!({
-                            "type": "agent_stream",
-                            "payload": {
-                                "agentId": AGENT_ID, "timestamp": "2026-01-01T00:00:02.000Z",
-                                "event": { "type": "turn_completed", "provider": "claude" }
-                            }
-                        })),
-                        session(agent_upsert(snapshot(AGENT_ID, "idle", json!([])))),
-                    ],
-                    Some("wait_for_finish_request") => vec![session(wait_response(
-                        &request_id(request),
-                        "idle",
-                        snapshot(AGENT_ID, "idle", json!([])),
-                        json!("steered reply"),
-                    ))],
-                    _ => Vec::new(),
-                }
-            })
-            .await;
+                    })),
+                    // The running turn takes the message: no `turn_started`, only its text and end.
+                    session(assistant_text(AGENT_ID, "steered reply")),
+                    session(json!({
+                        "type": "agent_stream",
+                        "payload": {
+                            "agentId": AGENT_ID, "timestamp": "2026-01-01T00:00:02.000Z",
+                            "event": { "type": "turn_completed", "provider": "claude" }
+                        }
+                    })),
+                    session(agent_upsert(snapshot(AGENT_ID, "idle", json!([])))),
+                ],
+                Some("wait_for_finish_request") => vec![session(wait_response(
+                    &request_id(request),
+                    "idle",
+                    snapshot(AGENT_ID, "idle", json!([])),
+                    json!("steered reply"),
+                ))],
+                _ => Vec::new(),
+            }
+        })
+        .await;
 
         let output = run_cli(
             &home,
@@ -1196,11 +1188,7 @@ mod upstream_wait_for_finish {
             "run completes from the wait reply: {result}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(
-            result["text"],
-            json!("the first turn's answer"),
-            "run reports the first turn's text, not the idle row before it: {result}"
-        );
+        assert!(result.get("text").is_none(), "{result}");
         let agent_id = created_agent.lock().expect("created lock").clone();
         assert_eq!(result["agentId"], json!(agent_id));
         let waits = wait_requests(&received);
@@ -1209,13 +1197,9 @@ mod upstream_wait_for_finish {
         host.abort();
     }
 
-    /// Upstream queues a turn's `agent_stream` frames behind pending `agent_update`s
-    /// (`session.ts:2504-2506`) but sends `wait_for_finish_response` at once
-    /// (`session.ts:10555-10558`), so the reply can overtake the assistant text and `agent run`
-    /// closes the connection before the rest arrives. The final output still carries the whole
-    /// message, from the reply's `lastMessage`, in human and JSON modes.
+    /// The wait reply can overtake streamed text. Neither source belongs in stdout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_completes_text_the_wait_reply_overtook() {
+    async fn run_omits_text_the_wait_reply_overtook() {
         const FINAL: &str = "The final answer is 42.";
         for json_mode in [false, true] {
             for streamed in ["", "The final"] {
@@ -1288,29 +1272,20 @@ mod upstream_wait_for_finish {
                 if json_mode {
                     let result = stdout_json(&output);
                     assert_eq!(result["status"], json!("completed"), "{context}");
-                    assert_eq!(result["text"], json!(FINAL), "the full message: {context}");
+                    assert!(result.get("text").is_none(), "{context}");
                 } else {
-                    assert_eq!(
-                        stdout.matches(FINAL).count(),
-                        1,
-                        "the full message is printed once: {context}"
-                    );
-                    assert!(
-                        stdout.starts_with(&format!("{FINAL}\n")),
-                        "the message precedes the result table: {context}"
-                    );
+                    assert!(stdout.starts_with("AGENT ID"), "{context}");
+                    assert_eq!(stdout.lines().count(), 2, "{context}");
                 }
+                assert!(!stdout.contains("The final"), "{context}");
                 host.abort();
             }
         }
     }
 
-    /// Upstream's `lastMessage` is only the turn's latest assistant message
-    /// (`assistant-message.ts:34-59`): a tool call ends the message before it. When a tool-using
-    /// turn streams an opening message and a tool call before the reply overtakes the final
-    /// answer, the answer is still completed from `lastMessage`, once, after the opening message.
+    /// Tool calls must not expose either assistant message on stdout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_completes_the_final_message_after_a_tool_call() {
+    async fn run_omits_messages_around_a_tool_call() {
         const OPENING: &str = "I'll inspect the files. ";
         const FINAL: &str = "The final answer is 42.";
         for json_mode in [false, true] {
@@ -1387,33 +1362,155 @@ mod upstream_wait_for_finish {
                 if json_mode {
                     let result = stdout_json(&output);
                     assert_eq!(result["status"], json!("completed"), "{context}");
-                    assert_eq!(
-                        result["text"],
-                        json!(format!("{OPENING}{FINAL}")),
-                        "the turn's text, as printed in human mode: {context}"
-                    );
+                    assert!(result.get("text").is_none(), "{context}");
                 } else {
-                    assert_eq!(
-                        stdout.matches(FINAL).count(),
-                        1,
-                        "the final answer is printed once: {context}"
-                    );
-                    assert_eq!(
-                        stdout.matches(OPENING).count(),
-                        1,
-                        "the opening message is printed once: {context}"
-                    );
-                    assert!(
-                        stdout.starts_with(&format!("{OPENING}{FINAL}\n")),
-                        "the answer follows the opening message, before the table: {context}"
-                    );
+                    assert!(stdout.starts_with("AGENT ID"), "{context}");
+                    assert_eq!(stdout.lines().count(), 2, "{context}");
                 }
+                assert!(!stdout.contains("The final"), "{context}");
+                assert!(!stdout.contains(OPENING), "{context}");
                 host.abort();
             }
         }
     }
 
-    /// A permission the turn stops on is still reported, with the request the daemon names.
+    #[tokio::test]
+    async fn wait_rejects_fractional_duration_before_connecting() {
+        let home = tempfile::tempdir().unwrap();
+        let output = run_cli(
+            &home,
+            &["--json", "agent", "wait", AGENT_ID, "--timeout", "1.5m"],
+            &[],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "INVALID_TIMEOUT");
+        assert_eq!(error["error"]["message"], "Invalid timeout value");
+    }
+
+    #[tokio::test]
+    async fn wait_timeout_uses_duration_and_resolved_id_even_when_preview_fails() {
+        for (duration, seconds) in [("30s", 30), ("2m", 120)] {
+            let home = tempfile::tempdir().unwrap();
+            let (received, host) = start_host(&home, |request| match request["type"].as_str() {
+                Some("wait_for_finish_request") => vec![session(wait_response(
+                    &request_id(request),
+                    "timeout",
+                    snapshot(AGENT_ID, "running", json!([])),
+                    Value::Null,
+                ))],
+                Some("fetch_agent_timeline_request") => vec![Message::Close(None)],
+                _ => vec![],
+            })
+            .await;
+            let output = run_cli(
+                &home,
+                &["--json", "agent", "wait", "agt_wait", "--timeout", duration],
+                &[],
+            )
+            .await;
+            host.await.unwrap();
+            super::assert_success(&output, &["wait", duration]);
+            assert_eq!(
+                stdout_json(&output),
+                json!({
+                    "agentId": AGENT_ID, "status": "timeout",
+                    "message": format!("Agent did not finish within {seconds} seconds. Run `paseo wait {AGENT_ID}` again to keep waiting.")
+                })
+            );
+            assert_eq!(wait_requests(&received)[0]["timeoutMs"], seconds * 1000);
+            let requests = received.lock().unwrap();
+            let preview = requests.last().unwrap();
+            assert_eq!(preview["agentId"], AGENT_ID);
+            assert_eq!(preview["direction"], "tail");
+            assert_eq!(preview["projection"], "projected");
+            assert_eq!(preview["limit"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_preserves_target_and_connection_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let args = ["--json", "agent", "wait", AGENT_ID];
+        let output = run_cli(&home, &args, &[]).await;
+        let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(result["error"]["code"], "DAEMON_NOT_RUNNING");
+
+        // Close before the WebSocket handshake, unlike a disconnect during the wait RPC.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        paseo_core::acquire_pid_lock(
+            home.path(),
+            Some(&address),
+            Some(u64::from(std::process::id())),
+        )
+        .unwrap();
+        let host = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+        });
+        let output = run_cli(&home, &args, &[]).await;
+        host.await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let error = &result["error"];
+        assert_eq!(error["code"], "DAEMON_UNREACHABLE");
+        assert!(
+            !error["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to wait for agent: ")
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_distinguishes_agent_error_missing_agent_and_transport_failure() {
+        for case in ["error", "missing", "disconnect"] {
+            let home = tempfile::tempdir().unwrap();
+            let (_, host) = start_host(&home, move |request| {
+                if case == "disconnect" {
+                    return vec![Message::Close(None)];
+                }
+                let agent = if case == "missing" {
+                    Value::Null
+                } else {
+                    snapshot(AGENT_ID, "error", json!([]))
+                };
+                let mut response = wait_response(&request_id(request), "error", agent, Value::Null);
+                response["payload"]["error"] = json!("turn failed");
+                vec![session(response)]
+            })
+            .await;
+            let output = run_cli(&home, &["--json", "agent", "wait", AGENT_ID], &[]).await;
+            host.await.unwrap();
+            if case == "error" {
+                super::assert_success(&output, &["wait"]);
+                assert_eq!(
+                    stdout_json(&output),
+                    json!({"agentId": AGENT_ID, "status": "error", "message": "turn failed"})
+                );
+            } else {
+                assert_eq!(output.status.code(), Some(1));
+                let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+                let error = &result["error"];
+                if case == "missing" {
+                    assert_eq!(
+                        error,
+                        &json!({"code":"AGENT_NOT_FOUND", "message":format!("Agent not found: {AGENT_ID}"), "details":"Use `paseo ls` to list available agents"})
+                    );
+                } else {
+                    assert_eq!(error["code"], "WAIT_FAILED");
+                    assert!(
+                        error["message"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("Failed to wait for agent: ")
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn send_reports_the_permission_the_turn_waits_for() {
         let home = tempfile::tempdir().expect("temporary CLI home");
@@ -1461,20 +1558,11 @@ mod upstream_wait_for_finish {
             &[],
         )
         .await;
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "a pending permission exits 1\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        super::assert_success(&output, &["send"]);
         let result = stdout_json(&output);
-        assert_eq!(result["status"], json!("permission"), "{result}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("Permission requested: Bash") && stderr.contains("perm-1"),
-            "the permission is named on stderr: {stderr}"
-        );
+        assert_eq!(result["status"], "permission");
+        assert_eq!(result["message"], "Agent is waiting for permission");
+        assert!(output.stderr.is_empty());
         assert_eq!(wait_requests(&received).len(), 1);
         host.abort();
     }

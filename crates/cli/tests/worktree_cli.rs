@@ -3,7 +3,7 @@
 //! repository, a port-0 listener, and the fake Claude CLI.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use paseo_core::paths::normalize_path_for_identity;
@@ -15,15 +15,8 @@ use tokio::time::{Duration, timeout};
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(8);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 
 fn write_fake_claude_config(home: &Path, fake_claude: &Path) {
     let config = json!({
@@ -188,7 +181,7 @@ async fn workspace_create_worktree_isolation_creates_worktree() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_run_new_worktree_workspace_runs_in_worktree() {
-    let Some(fake_claude) = fake_claude_path() else {
+    let Ok(fake_claude) = fake_claude::find() else {
         eprintln!("skipping agent_run_new_worktree_workspace_runs_in_worktree: no fake Claude CLI");
         return;
     };
