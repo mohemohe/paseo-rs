@@ -1033,6 +1033,12 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
                 ))
             })?;
             match outbound {
+                // The subscription and the direct reply share the permission id.
+                WSOutboundMessage::Session {
+                    message: SessionOutboundMessage::AgentPermissionResolved { payload },
+                } if payload.subscription_id.is_some() => Ok(ResponseFrame::Event(
+                    SessionOutboundMessage::AgentPermissionResolved { payload },
+                )),
                 WSOutboundMessage::Session { message } => Ok(ResponseFrame::Matched(message)),
                 WSOutboundMessage::Pong | WSOutboundMessage::HelloRejected { .. } => {
                     Ok(ResponseFrame::Unrelated)
@@ -1550,6 +1556,40 @@ mod tests {
             .await
             .expect("event arrives")
             .expect("event decodes")
+    }
+
+    #[tokio::test]
+    async fn tagged_permission_resolution_is_queued_before_the_matching_reply() {
+        let resolution = serde_json::json!({ "behavior": "allow" });
+        let reply = serde_json::json!({
+            "type": "agent_permission_resolved",
+            "payload": { "agentId": "a", "requestId": REQUEST_ID, "resolution": resolution }
+        });
+        let mut event = reply.clone();
+        event["payload"]["subscriptionId"] = "sub-events".into();
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = fake_daemon(vec![session_frame(event), session_frame(reply)]).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let request = SessionInboundMessage::AgentPermissionResponse {
+            agent_id: "a".into(),
+            request_id: REQUEST_ID.into(),
+            response: serde_json::from_value(resolution).unwrap(),
+        };
+        let response = client.request(request, REQUEST_ID).await.unwrap();
+        assert!(
+            matches!(response, SessionOutboundMessage::AgentPermissionResolved { payload }
+            if payload.subscription_id.is_none())
+        );
+        let queued = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(queued, SessionOutboundMessage::AgentPermissionResolved { payload }
+            if payload.subscription_id.as_deref() == Some("sub-events"))
+        );
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]
