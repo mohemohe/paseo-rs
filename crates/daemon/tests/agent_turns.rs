@@ -1042,6 +1042,59 @@ async fn unsubscribed_creator_receives_permission_resolution_answered_by_another
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_finish_includes_a_queue_restored_at_startup() {
+    let Some(_) = require_fake_claude("wait_for_finish_includes_a_queue_restored_at_startup")
+    else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy();
+    let record_dir = workdir.path().join("fake-claude-record");
+    // Give the first client time to issue its wait while the new session is still loading.
+    let mut create = create_agent_message("create", &cwd, "initialize-delayed", None);
+    create["env"]["PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS"] = json!("250");
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record_dir);
+    create["env"]["PASEO_FAKE_CLAUDE_REPLY"] = json!("finished after restart");
+    let agent_id = create_agent_with_message(&mut client, "create", create).await;
+    drop(client);
+    shutdown_cleanly(handle).await;
+
+    // Simulate shutdown between admission and dispatch. No client retries the send.
+    let prompt = "queued before restart";
+    enqueue_interrupt_owned_message(&home, &agent_id, "restart-message", prompt);
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "wait_for_finish_request",
+            "requestId": "wait-restored",
+            "agentId": agent_id,
+            "timeoutMs": 4000,
+        }),
+    )
+    .await;
+    let waited = receive_session_type(&mut client, "wait_for_finish_response").await;
+    let payload = &waited["payload"];
+    assert_eq!(payload["requestId"], "wait-restored");
+    assert_eq!(payload["status"], "idle", "{waited}");
+    assert_eq!(payload["lastMessage"], "finished after restart", "{waited}");
+    assert_eq!(recorded_user_prompts(&record_dir, prompt), 1);
+
+    drop(client);
+    shutdown_cleanly(handle).await;
+    let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA])
+        .expect("open restored queue");
+    assert!(
+        create_sqlite_agent_message_queue_store(&database)
+            .list_by_recipient(&agent_id)
+            .expect("read restored queue")
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_follow_up_dispatches_before_terminal_idle_signal() {
     let Some(_) = require_fake_claude("queued_follow_up_dispatches_before_terminal_idle_signal")
     else {

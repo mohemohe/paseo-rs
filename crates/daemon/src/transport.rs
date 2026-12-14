@@ -387,6 +387,15 @@ async fn start_daemon_with_options(
             return Err(error);
         }
     };
+    // Claim every restored queue before advertising readiness. No provider is launched
+    // until we know the pid lock update succeeded.
+    let recovery = match services.agent.prepare_queue_recovery().await {
+        Ok(recovery) => recovery,
+        Err(message) => {
+            cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+            return Err(DaemonError::Internal { message });
+        }
+    };
     let update_home = home.clone();
     let update_listen = format_actual_listen(local_addr);
     let update_server_id = acquisition.server_id.clone();
@@ -409,6 +418,7 @@ async fn start_daemon_with_options(
         return Err(error);
     }
 
+    recovery.start();
     let server_info = Arc::new(build_server_info(&acquisition));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
