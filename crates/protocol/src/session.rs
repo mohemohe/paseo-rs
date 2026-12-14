@@ -637,6 +637,26 @@ pub enum SessionInboundMessage {
         )]
         sync: Option<DirectorySyncRequest>,
     },
+    #[serde(rename = "restart_server_request")]
+    RestartServer {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reason: Option<String>,
+        request_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        kill_terminals: Option<bool>,
+    },
+    #[serde(rename = "daemon.update.request")]
+    DaemonUpdate { request_id: String },
+    #[serde(rename = "provider.usage.list.request")]
+    ProviderUsageList { request_id: String },
     #[serde(rename = "usage.list_reports.request")]
     UsageListReports(Box<UsageListReportsRequestPayload>),
     #[serde(rename = "checkout_status_request")]
@@ -889,6 +909,16 @@ pub enum SessionOutboundMessage {
     /// Session event `project.update`.
     #[serde(rename = "project.update")]
     ProjectUpdate { payload: Box<ProjectUpdatePayload> },
+    #[serde(rename = "daemon.update.progress")]
+    DaemonUpdateProgress {
+        payload: Box<DaemonUpdateProgressPayload>,
+    },
+    #[serde(rename = "daemon.update.response")]
+    DaemonUpdateResponse { payload: Box<DaemonUpdateResult> },
+    #[serde(rename = "provider.usage.list.response")]
+    ProviderUsageListResponse {
+        payload: Box<ProviderUsageListResponse>,
+    },
     /// One report of a pending `usage.list_reports.request`.
     #[serde(rename = "usage.list_reports.update")]
     UsageListReportsUpdate {
@@ -1833,6 +1863,64 @@ impl<'de> Deserialize<'de> for ServerInfoStatusPayload {
 /// [`SessionOutboundMessage::OtherStatus`] with an [`OtherStatusPayload`].
 pub type StatusPayload = ServerInfoStatusPayload;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DaemonUpdatePhase {
+    Starting,
+    Downloading,
+    Installing,
+    Complete,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonUpdateProgressPayload {
+    pub request_id: String,
+    pub phase: DaemonUpdatePhase,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonUpdateResult {
+    pub request_id: String,
+    pub success: bool,
+    pub error: RequiredNullable<String>,
+    pub previous_version: RequiredNullable<String>,
+    pub new_version: RequiredNullable<String>,
+}
+
+wire_literal!(RestartRequestedStatusLiteral, "restart_requested");
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartRequestedAck {
+    pub status: RestartRequestedStatusLiteral,
+    pub client_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<String>,
+    pub request_id: String,
+}
+
+impl From<RestartRequestedAck> for OtherStatusPayload {
+    fn from(ack: RestartRequestedAck) -> Self {
+        let mut fields = BTreeMap::from([
+            ("clientId".to_owned(), Value::String(ack.client_id)),
+            ("requestId".to_owned(), Value::String(ack.request_id)),
+        ]);
+        if let Some(reason) = ack.reason {
+            fields.insert("reason".to_owned(), Value::String(reason));
+        }
+        Self {
+            status: "restart_requested".to_owned(),
+            fields,
+        }
+    }
+}
+
 /// A non-`server_info` status payload, kept verbatim.
 ///
 /// Upstream `StatusMessageSchema` is `{ status: string }.passthrough()`: every
@@ -1861,6 +1949,11 @@ impl OtherStatusPayload {
     /// A string field such as `message` on `status/error`.
     pub fn str_field(&self, key: &str) -> Option<&str> {
         self.fields.get(key).and_then(Value::as_str)
+    }
+
+    /// Typed view of a restart acknowledgement, if this is one.
+    pub fn restart_requested(&self) -> Option<Result<RestartRequestedAck, serde_json::Error>> {
+        (self.status == "restart_requested").then(|| serde_json::from_value(self.to_value()))
     }
 
     /// The `usage_report_changed` status for `report` (upstream
@@ -2974,6 +3067,9 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "workspace.archive.undo.request"
                         | "agent.fork_context.request"
                         | "project.list.request"
+                        | "restart_server_request"
+                        | "daemon.update.request"
+                        | "provider.usage.list.request"
                         | "usage.list_reports.request"
                         | "checkout_status_request"
                         | "checkout_pr_status_request"
@@ -3073,6 +3169,9 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "agent.fork_context.response"
                     | "project.list.response"
                     | "project.update"
+                    | "daemon.update.progress"
+                    | "daemon.update.response"
+                    | "provider.usage.list.response"
                     | "usage.list_reports.update"
                     | "usage.list_reports.response"
                     | "checkout_status_response"
@@ -3325,6 +3424,9 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::ArchiveWorkspace { request_id, .. }
         | SessionInboundMessage::WorkspaceArchiveUndo { request_id, .. }
         | SessionInboundMessage::AgentForkContext { request_id, .. }
+        | SessionInboundMessage::RestartServer { request_id, .. }
+        | SessionInboundMessage::DaemonUpdate { request_id }
+        | SessionInboundMessage::ProviderUsageList { request_id }
         | SessionInboundMessage::ProjectList { request_id, .. }
         | SessionInboundMessage::CheckoutStatus { request_id, .. }
         | SessionInboundMessage::CheckoutPrStatus { request_id, .. }

@@ -180,7 +180,20 @@ struct DaemonRuntime {
     lock_started_at: String,
 }
 
+/// An acknowledged restart request for the daemon owner.
+#[derive(Clone, Debug)]
+pub struct RestartRequest {
+    pub reason: Option<String>,
+}
+
+#[derive(Clone)]
+struct DaemonSignals {
+    shutdown: watch::Receiver<bool>,
+    restart: watch::Sender<Option<RestartRequest>>,
+}
+
 pub struct DaemonHandle {
+    restart: watch::Sender<Option<RestartRequest>>,
     local_addr: SocketAddr,
     runtime: Arc<DaemonRuntime>,
 }
@@ -198,6 +211,19 @@ impl fmt::Debug for DaemonHandle {
 impl DaemonHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Wait for a restart acknowledgement to be flushed to a client. The latest
+    /// request remains available until shutdown. Only the owner decides whether
+    /// to shut down this daemon and start a replacement.
+    pub async fn wait_restart_request(&self) -> RestartRequest {
+        let mut requests = self.restart.subscribe();
+        requests
+            .wait_for(Option::is_some)
+            .await
+            .expect("the handle keeps the restart channel open")
+            .clone()
+            .expect("wait_for matched a restart request")
     }
 
     pub async fn shutdown(self) -> Result<(), DaemonError> {
@@ -421,6 +447,7 @@ async fn start_daemon_with_options(
     recovery.start();
     let server_info = Arc::new(build_server_info(&acquisition));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (restart, _) = watch::channel(None);
     let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
     let connections = Arc::new(AsyncMutex::new(JoinSet::new()));
     let runtime = Arc::new(DaemonRuntime {
@@ -454,7 +481,10 @@ async fn start_daemon_with_options(
         accept_server_info,
         accept_services,
         hello_timeout,
-        shutdown_rx,
+        DaemonSignals {
+            shutdown: shutdown_rx,
+            restart: restart.clone(),
+        },
         accept_connections,
         websocket_config,
     )));
@@ -473,6 +503,7 @@ async fn start_daemon_with_options(
     drop(tasks);
 
     Ok(DaemonHandle {
+        restart,
         local_addr,
         runtime,
     })
@@ -901,14 +932,13 @@ async fn accept_loop(
     server_info: Arc<ServerInfoStatusPayload>,
     services: Arc<DaemonServices>,
     hello_timeout: Duration,
-    shutdown_rx: watch::Receiver<bool>,
+    mut signals: DaemonSignals,
     connections: Arc<AsyncMutex<JoinSet<()>>>,
     websocket_config: WebSocketConfig,
 ) {
-    let mut shutdown_rx = shutdown_rx;
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
+            _ = signals.shutdown.changed() => {
                 break;
             }
             accepted = listener.accept() => {
@@ -917,14 +947,13 @@ async fn accept_loop(
                         let _ = stream.set_nodelay(true);
                         let connection_info = Arc::clone(&server_info);
                         let connection_services = Arc::clone(&services);
-                        let connection_shutdown = shutdown_rx.clone();
                         let mut tasks = connections.lock().await;
                         while tasks.try_join_next().is_some() {}
                         tasks.spawn(run_connection(
                             stream,
                             connection_info,
                             connection_services,
-                            connection_shutdown,
+                            signals.clone(),
                             hello_timeout,
                             websocket_config,
                         ));
@@ -942,10 +971,11 @@ async fn run_connection(
     stream: TcpStream,
     server_info: Arc<ServerInfoStatusPayload>,
     services: Arc<DaemonServices>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    signals: DaemonSignals,
     hello_timeout: Duration,
     websocket_config: WebSocketConfig,
 ) {
+    let mut shutdown_rx = signals.shutdown;
     let websocket = match accept_hdr_async_with_config(
         stream,
         |request: &HandshakeRequest, response: HandshakeResponse| {
@@ -979,6 +1009,7 @@ async fn run_connection(
     let writer_task = tokio::spawn(outbound_writer(
         writer,
         outbound_receiver,
+        signals.restart,
         disconnect_tx.clone(),
     ));
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -1108,6 +1139,7 @@ async fn handle_binary_message(
 async fn outbound_writer(
     mut writer: ServerWriter,
     mut frames: mpsc::Receiver<OutboundFrame>,
+    restart: watch::Sender<Option<RestartRequest>>,
     disconnect_tx: watch::Sender<bool>,
 ) {
     while let Some(frame) = frames.recv().await {
@@ -1116,6 +1148,23 @@ async fn outbound_writer(
                 if writer.send(Message::text(text)).await.is_err() {
                     break;
                 }
+            }
+            OutboundFrame::RestartAck(ack) => {
+                let request = RestartRequest {
+                    reason: ack.reason.clone(),
+                };
+                let message = WSOutboundMessage::Session {
+                    message: SessionOutboundMessage::OtherStatus {
+                        payload: Box::new(ack.into()),
+                    },
+                };
+                let text =
+                    encode_ws_outbound(&message).expect("restart acknowledgement serializes");
+                if writer.send(Message::text(text)).await.is_err() {
+                    break;
+                }
+                // An owner can tear down every connection immediately upon notification.
+                restart.send_replace(Some(request));
             }
             OutboundFrame::Close { code, reason } => {
                 let frame = CloseFrame {
@@ -1232,6 +1281,7 @@ async fn handle_text_message(
                 return false;
             }
             connection.helloed = true;
+            ctx.set_client_id(client_id.as_str().to_owned());
             ctx.set_owned_subscriptions(
                 capabilities
                     .as_ref()

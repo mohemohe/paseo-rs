@@ -11,9 +11,10 @@ use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
 use paseo_protocol::{
-    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, ClientType, FileBeginMetadata,
-    FileTransferEncodeError, FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities,
-    HelloClientInfo, HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead,
+    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, ClientType, DaemonUpdatePhase,
+    DaemonUpdateResult, FileBeginMetadata, FileTransferEncodeError, FileTransferEncoding,
+    FileUploadRequestPayload, HelloCapabilities, HelloClientInfo, HelloClientPlatform,
+    MaxUtf16String, NonEmptyString, OutboundRead, ProviderUsageListResponse, RestartRequestedAck,
     RpcErrorPayload, ServerInfoStatusPayload, SessionEventSubscription,
     SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage, SessionOutboundMessage,
     SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest, UploadedFileAttachment,
@@ -52,6 +53,7 @@ const USAGE_SOURCES_FEATURE: &str = "usageSources";
 const PROJECT_LIST_FEATURE: &str = "projectList";
 /// Upstream server_info feature: the host serves the legacy `provider.usage.list.request`.
 const PROVIDER_USAGE_LIST_FEATURE: &str = "providerUsageList";
+const DAEMON_SELF_UPDATE_FEATURE: &str = "daemonSelfUpdate";
 /// Upstream server_info feature: the host accepts the
 /// `status.usage_report_changed` event subscription.
 const USAGE_REPORT_UPDATES_FEATURE: &str = "usageReportUpdates";
@@ -371,8 +373,15 @@ impl DaemonClient {
     /// Whether the host serves usage reports (upstream `supportsUsageReports`:
     /// the `usageSources` or legacy `providerUsageList` feature).
     pub fn supports_usage_reports(&self) -> bool {
-        server_feature(&self.server_info, USAGE_SOURCES_FEATURE)
-            || server_feature(&self.server_info, PROVIDER_USAGE_LIST_FEATURE)
+        self.supports_usage_sources() || self.supports_provider_usage_list()
+    }
+
+    pub fn supports_provider_usage_list(&self) -> bool {
+        server_feature(&self.server_info, PROVIDER_USAGE_LIST_FEATURE)
+    }
+
+    pub fn supports_daemon_self_update(&self) -> bool {
+        server_feature(&self.server_info, DAEMON_SELF_UPDATE_FEATURE)
     }
 
     /// Whether the host serves `usage.list_reports.request` (feature `usageSources`), the only
@@ -425,11 +434,82 @@ impl DaemonClient {
         server_feature(&self.server_info, CREATION_LIFECYCLE_FEATURE)
     }
 
+    /// Returns as soon as the host acknowledges the restart. It may close
+    /// this connection immediately afterwards.
+    pub async fn restart_server(
+        &mut self,
+        reason: Option<String>,
+    ) -> Result<RestartRequestedAck, ClientError> {
+        let request_id = new_request_id();
+        let reason = reason.filter(|reason| !reason.trim().is_empty());
+        let message = crate::restart_server_request(&request_id, reason, None);
+        if let SessionOutboundMessage::OtherStatus { payload } =
+            self.request(message, &request_id).await?
+            && let Some(ack) = payload.restart_requested()
+        {
+            return ack.map_err(|error| {
+                ClientError::protocol(format!("invalid restart_requested status: {error}"))
+            });
+        }
+        Err(ClientError::protocol(
+            "expected restart_requested status from daemon",
+        ))
+    }
+
+    /// Progress frames are queued for [`Self::next_session_message`] while
+    /// the five-minute deadline covers the entire update.
+    pub async fn daemon_update(&mut self) -> Result<DaemonUpdateResult, ClientError> {
+        self.run_daemon_update(None).await
+    }
+
+    /// Deliver correlated progress immediately instead of queuing it for the session reader.
+    pub async fn daemon_update_with_progress(
+        &mut self,
+        mut on_progress: impl FnMut(DaemonUpdatePhase) + Send,
+    ) -> Result<DaemonUpdateResult, ClientError> {
+        self.run_daemon_update(Some(&mut on_progress)).await
+    }
+
+    async fn run_daemon_update(
+        &mut self,
+        on_progress: Option<&mut (dyn FnMut(DaemonUpdatePhase) + Send)>,
+    ) -> Result<DaemonUpdateResult, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::daemon_update_request(&request_id);
+        let deadline = response_timeout(&message, self.request_timeout);
+        self.send(message).await?;
+        let result = self
+            .read_response_within(&request_id, deadline, on_progress)
+            .await;
+        let SessionOutboundMessage::DaemonUpdateResponse { payload } =
+            self.note_transport(result)?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.update.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    /// Fetch the legacy provider snapshot from hosts with `providerUsageList`.
+    pub async fn provider_usage_list(&mut self) -> Result<ProviderUsageListResponse, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::provider_usage_list_request(&request_id);
+        let SessionOutboundMessage::ProviderUsageListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected provider.usage.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
     /// Upstream `listUsageReports` against a host with `usageSources`: sends
     /// `usage.list_reports.request` and collects every
     /// `usage.list_reports.update` until `usage.list_reports.response`.
-    /// A response `error` is returned as [`ClientError::Protocol`]. Hosts that
-    /// only offer the legacy `provider.usage.list.request` are not supported.
+    /// A response `error` is returned as [`ClientError::Protocol`]. For hosts
+    /// only offering legacy usage, use [`Self::provider_usage_list`].
     pub async fn list_usage_reports(
         &mut self,
         request: UsageListReportsRequestPayload,
@@ -442,9 +522,9 @@ impl DaemonClient {
                 "agentId and reportIds cannot be combined",
             ));
         }
-        if !server_feature(&self.server_info, USAGE_SOURCES_FEATURE) {
+        if !self.supports_usage_sources() {
             return Err(ClientError::protocol(
-                "this host only offers legacy provider usage, which this client does not read",
+                "this host only offers legacy provider usage",
             ));
         }
         let request_id = request.request_id.clone();
@@ -840,7 +920,7 @@ impl DaemonClient {
         request_id: &str,
         deadline: Option<Duration>,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        let result = self.read_response_within(request_id, deadline).await;
+        let result = self.read_response_within(request_id, deadline, None).await;
         self.note_transport(result)
     }
 
@@ -848,6 +928,7 @@ impl DaemonClient {
         &mut self,
         request_id: &str,
         deadline: Option<Duration>,
+        mut on_progress: Option<&mut (dyn FnMut(DaemonUpdatePhase) + Send)>,
     ) -> Result<SessionOutboundMessage, ClientError> {
         let reader = self
             .reader
@@ -870,7 +951,15 @@ impl DaemonClient {
                         let message = match classify_response_frame(text.as_str(), request_id)? {
                             ResponseFrame::Matched(message) => message,
                             ResponseFrame::Event(event) => {
-                                self.pending_events.push_back(event);
+                                if let (
+                                    Some(callback),
+                                    SessionOutboundMessage::DaemonUpdateProgress { payload },
+                                ) = (&mut on_progress, &event)
+                                {
+                                    callback(payload.phase);
+                                } else {
+                                    self.pending_events.push_back(event);
+                                }
                                 continue;
                             }
                             ResponseFrame::Unrelated => continue,
@@ -982,6 +1071,7 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
         // Upstream waits for queued checkout and teardown until the response or disconnect.
         SessionInboundMessage::ArchiveWorkspace { .. } => None,
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
+        SessionInboundMessage::DaemonUpdate { .. } => Some(Duration::from_secs(300)),
         _ => Some(default),
     }
 }
@@ -1033,6 +1123,9 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
                 ))
             })?;
             match outbound {
+                WSOutboundMessage::Session {
+                    message: progress @ SessionOutboundMessage::DaemonUpdateProgress { .. },
+                } => Ok(ResponseFrame::Event(progress)),
                 // The subscription and the direct reply share the permission id.
                 WSOutboundMessage::Session {
                     message: SessionOutboundMessage::AgentPermissionResolved { payload },
@@ -1048,7 +1141,10 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
         // Events such as agent_permission_resolved carry their own requestId.
         // Pong and streaming usage updates are replies without a response suffix.
         _ if !is_response_message_type(message_type)
-            && !matches!(message_type, "pong" | "usage.list_reports.update") =>
+            && !matches!(
+                message_type,
+                "pong" | "usage.list_reports.update" | "daemon.update.progress"
+            ) =>
         {
             Ok(match decode_ws_outbound(text) {
                 Ok(WSOutboundMessage::Session { message }) => ResponseFrame::Event(message),
@@ -2194,6 +2290,78 @@ mod tests {
             client.close().await;
             server.await.expect("fake daemon task");
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_controls_and_legacy_usage_correlate_replies_and_queue_progress() {
+        use serde_json::json;
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = scripted_daemon(
+            r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"providerUsageList":true,"daemonSelfUpdate":true}}}}"#,
+            |request| {
+                let (kind, id) = request_message(request);
+                assert!(!id.is_empty());
+                match kind {
+                    "daemon.update.request" => {
+                        let progress = |request_id: &str, phase: &str| session_frame(json!({"type":"daemon.update.progress","payload":{"requestId":request_id,"phase":phase}}));
+                        vec![
+                            progress("other", "starting"),
+                            progress(id, "starting"),
+                            progress(id, "downloading"),
+                            progress(id, "installing"),
+                            progress(id, "complete"),
+                            session_frame(json!({"type":"daemon.update.response","payload":{
+                                "requestId":id,"success":true,"error":null,"previousVersion":"1","newVersion":"2"
+                            }})),
+                        ]
+                    }
+                    "provider.usage.list.request" => vec![session_frame(json!({
+                        "type":"provider.usage.list.response",
+                        "payload":{"requestId":id,"fetchedAt":"2026-01-01T00:00:00Z","providers":[]}
+                    }))],
+                    "restart_server_request" => {
+                        assert_eq!(request["message"], json!({"type":kind,"requestId":id,"reason":"settings"}));
+                        ["other", id].into_iter().map(|request_id| session_frame(json!({
+                            "type":"status","payload":{"status":"restart_requested","clientId":"cli","requestId":request_id,"reason":"settings"}
+                        }))).collect()
+                    }
+                    _ => panic!("unexpected request {kind}"),
+                }
+            },
+        ).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(client.supports_daemon_self_update());
+        assert!(client.supports_provider_usage_list());
+        assert!(client.supports_usage_reports());
+        assert!(!client.supports_usage_sources());
+        use paseo_protocol::DaemonUpdatePhase::*;
+        let mut phases = Vec::new();
+        let streamed = client
+            .daemon_update_with_progress(|phase| phases.push(phase))
+            .await
+            .expect("streamed update");
+        assert!(streamed.success);
+        assert_eq!(phases, [Starting, Downloading, Installing, Complete]);
+        let update = client.daemon_update().await.expect("update");
+        assert!(update.success);
+        assert!(matches!(
+            timeout(TEST_TIMEOUT, client.next_session_message())
+                .await
+                .expect("queued progress"),
+            Ok(SessionOutboundMessage::DaemonUpdateProgress { payload })
+                if payload.request_id == update.request_id
+                    && payload.phase == Starting
+        ));
+        let usage = client.provider_usage_list().await.expect("usage");
+        assert!(usage.providers.is_empty());
+        let ack = client
+            .restart_server(Some("settings".to_owned()))
+            .await
+            .expect("restart");
+        assert_eq!(ack.reason.as_deref(), Some("settings"));
+        client.close().await;
+        let requests = server.await.expect("fake daemon task");
+        assert_eq!(ack.request_id, request_message(&requests[3]).1);
     }
 
     #[tokio::test]

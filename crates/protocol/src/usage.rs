@@ -384,3 +384,50 @@ pub struct UsageListReportsResponsePayload {
     pub request_id: String,
     pub error: crate::json::RequiredNullable<String>,
 }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderUsageStatus {
+    Available,
+    Unavailable,
+    Error,
+}
+
+/// Legacy provider meter returned by daemons with `providerUsageList`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsage {
+    pub provider_id: String,
+    pub display_name: String,
+    pub status: ProviderUsageStatus,
+    pub plan_label: crate::json::RequiredNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub source_label: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub fetched_at: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub next_refresh_at: OptionalNullable<String>,
+    pub windows: Vec<UsageWindow>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub balances: Option<Vec<UsageBalance>>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub details: Option<Vec<UsageDetail>>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub error: OptionalNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsageListResponse {
+    pub request_id: String,
+    pub fetched_at: String,
+    pub providers: Vec<ProviderUsage>,
+}

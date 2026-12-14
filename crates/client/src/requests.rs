@@ -1,4 +1,4 @@
-//! Builders for the sidebar, git and usage session requests, matching the
+//! Builders for session requests, matching the
 //! messages upstream's `DaemonClient` sends (`packages/client/src/daemon-client-core.ts`).
 
 use paseo_protocol::{
@@ -150,6 +150,30 @@ pub fn project_list_request(
     SessionInboundMessage::ProjectList {
         request_id: request_id.to_owned(),
         sync,
+    }
+}
+
+pub fn restart_server_request(
+    request_id: &str,
+    reason: Option<String>,
+    kill_terminals: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::RestartServer {
+        reason,
+        request_id: request_id.to_owned(),
+        kill_terminals,
+    }
+}
+
+pub fn daemon_update_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::DaemonUpdate {
+        request_id: request_id.to_owned(),
+    }
+}
+
+pub fn provider_usage_list_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ProviderUsageList {
+        request_id: request_id.to_owned(),
     }
 }
 
