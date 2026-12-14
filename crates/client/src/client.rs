@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -184,6 +184,7 @@ impl std::error::Error for ClientError {}
 pub struct DaemonClient {
     writer: Option<DaemonWriter>,
     reader: Option<DaemonReader>,
+    pending_events: VecDeque<SessionOutboundMessage>,
     server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
     unrecognized_frames: u64,
@@ -264,6 +265,7 @@ impl DaemonClient {
                                 reader: Some(reader),
                                 server_info: *payload,
                                 request_timeout,
+                                pending_events: VecDeque::new(),
                                 unrecognized_frames: 0,
                                 transport_lost: false,
                             });
@@ -743,6 +745,9 @@ impl DaemonClient {
     }
 
     async fn read_session_message(&mut self) -> Result<SessionOutboundMessage, ClientError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(event);
+        }
         let reader = self
             .reader
             .as_mut()
@@ -862,10 +867,13 @@ impl DaemonClient {
                 })?;
                 match frame {
                     Message::Text(text) => {
-                        let ResponseFrame::Matched(message) =
-                            classify_response_frame(text.as_str(), request_id)?
-                        else {
-                            continue;
+                        let message = match classify_response_frame(text.as_str(), request_id)? {
+                            ResponseFrame::Matched(message) => message,
+                            ResponseFrame::Event(event) => {
+                                self.pending_events.push_back(event);
+                                continue;
+                            }
+                            ResponseFrame::Unrelated => continue,
                         };
                         if let SessionOutboundMessage::RpcError { payload } = message {
                             let payload = *payload;
@@ -923,7 +931,8 @@ impl Drop for DaemonClient {
 enum ResponseFrame {
     /// The frame answers the pending request.
     Matched(SessionOutboundMessage),
-    /// The frame is an event, answers another request, or uses an envelope type
+    Event(SessionOutboundMessage),
+    /// The frame answers another request or uses an envelope type
     /// from a newer daemon; keep waiting.
     Unrelated,
 }
@@ -986,8 +995,8 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
 /// only traced or logged upstream and the request runs into its timeout. This
 /// client reads one connection serially with a single request in flight, so
 /// such a frame fails the pending request immediately with a protocol error
-/// instead of surfacing later as a timeout. Well-formed events and responses to
-/// other requests are skipped, as upstream does.
+/// instead of surfacing later as a timeout. Queue events for the session reader and
+/// skip responses to other requests.
 fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame, ClientError> {
     // Same normalization as the protocol readers: upstream can send lone surrogate escapes.
     let value = paseo_protocol::json::parse_wire_json(text).map_err(|error| {
@@ -1029,6 +1038,16 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
                     Ok(ResponseFrame::Unrelated)
                 }
             }
+        }
+        // Events such as agent_permission_resolved carry their own requestId.
+        // Pong and streaming usage updates are replies without a response suffix.
+        _ if !is_response_message_type(message_type)
+            && !matches!(message_type, "pong" | "usage.list_reports.update") =>
+        {
+            Ok(match decode_ws_outbound(text) {
+                Ok(WSOutboundMessage::Session { message }) => ResponseFrame::Event(message),
+                _ => ResponseFrame::Unrelated,
+            })
         }
         Some(Value::String(_)) => Ok(ResponseFrame::Unrelated),
         _ if is_response_message_type(message_type) => match decode_ws_outbound(text) {
@@ -1526,8 +1545,15 @@ mod tests {
         .await;
     }
 
+    async fn next_event(client: &mut DaemonClient) -> SessionOutboundMessage {
+        timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("event arrives")
+            .expect("event decodes")
+    }
+
     #[tokio::test]
-    async fn events_and_other_responses_are_skipped_until_the_matching_response() {
+    async fn events_are_retained_and_other_responses_skipped_while_waiting() {
         let frames = vec![
             ACTIVITY_LOG_FRAME.trim().to_owned(),
             r#"{"type":"session","message":{"type":"future.event","payload":{}}}"#.to_owned(),
@@ -1537,13 +1563,82 @@ mod tests {
             pong("req-other"),
             pong(REQUEST_ID),
         ];
-        let response = request_with_frames(frames)
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = fake_daemon(frames).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let response = client
+            .request(ping(), REQUEST_ID)
             .await
             .expect("matching response");
         let SessionOutboundMessage::Pong { payload } = response else {
             panic!("expected pong, got {response:?}");
         };
         assert_eq!(payload.request_id, REQUEST_ID);
+        assert!(matches!(
+            next_event(&mut client).await,
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
+        assert!(matches!(
+            next_event(&mut client).await,
+            SessionOutboundMessage::OtherStatus { .. }
+        ));
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn events_remain_fifo_across_requests_even_after_rpc_error() {
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = scripted_daemon(SERVER_INFO_FRAME, |request| {
+            let (_, id) = request_message(request);
+            if id == REQUEST_ID {
+                vec![
+                    ACTIVITY_LOG_FRAME.trim().to_owned(),
+                    pong("other"),
+                    pong(id),
+                ]
+            } else {
+                vec![
+                    session_frame(serde_json::json!({
+                        "type": "status", "payload": {"status": "error", "message": "notice"}
+                    })),
+                    session_frame(serde_json::json!({
+                        "type": "rpc_error",
+                        "payload": {"requestId": id, "requestType": "ping",
+                                    "error": "rejected", "code": "handler_error"}
+                    })),
+                    ACTIVITY_LOG_FRAME.trim().to_owned(),
+                ]
+            }
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        client
+            .request(ping(), REQUEST_ID)
+            .await
+            .expect("first pong");
+        let second = SessionInboundMessage::Ping {
+            request_id: "second".to_owned(),
+            client_sent_at: None,
+        };
+        assert!(matches!(
+            client.request(second, "second").await,
+            Err(ClientError::Rpc { request_id, .. }) if request_id == "second"
+        ));
+        assert!(matches!(
+            next_event(&mut client).await,
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
+        assert!(matches!(
+            next_event(&mut client).await,
+            SessionOutboundMessage::OtherStatus { .. }
+        ));
+        assert!(matches!(
+            next_event(&mut client).await,
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
+        client.close().await;
+        server.await.expect("fake daemon task");
     }
 
     /// Upstream truncates long tool output by UTF-16 units and keeps an unmatched
