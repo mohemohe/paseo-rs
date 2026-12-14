@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+const DRAFTS_KEY: &str = "paseo-drafts";
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
 pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
@@ -64,6 +65,56 @@ impl PreferenceStore {
             Err(e) => eprintln!("paseo-desktop: cannot write {}: {e}", path.display()),
         }
     }
+    // Zustand's AsyncStorage entry is itself a JSON string. Leave unreadable or
+    // newer data untouched, even when another preference could be saved.
+    fn draft_document(&self) -> Option<Value> {
+        if self.corrupt {
+            return None;
+        }
+        let doc: Value = match self.get(DRAFTS_KEY) {
+            None => json!({"version":5,"state":{"drafts":{},"createModalDraft":null}}),
+            Some(raw) => serde_json::from_str(raw.as_str()?).ok()?,
+        };
+        (doc["version"] == 5 && doc["state"]["drafts"].is_object()).then_some(doc)
+    }
+
+    pub(crate) fn agent_draft(&self, key: &str) -> Option<String> {
+        let doc = self.draft_document()?;
+        let record = &doc["state"]["drafts"][key];
+        if record["lifecycle"] != "active" {
+            return None;
+        }
+        record["input"]["text"].as_str().map(str::to_owned)
+    }
+
+    pub(crate) fn save_agent_draft(&mut self, key: &str, text: &str) {
+        let Some(mut doc) = self.draft_document() else {
+            return;
+        };
+        let drafts = doc["state"]["drafts"].as_object_mut().unwrap();
+        if text.is_empty() {
+            if drafts.remove(key).is_none() {
+                return;
+            }
+        } else {
+            let version = drafts
+                .get(key)
+                .and_then(|r| r["version"].as_u64())
+                .unwrap_or(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            drafts.insert(
+                key.to_owned(),
+                json!({
+                    "input":{"text":text,"attachments":[]}, "lifecycle":"active",
+                    "updatedAt":now.as_millis(), "version":version.saturating_add(1)
+                }),
+            );
+        }
+        self.set(DRAFTS_KEY, Value::String(doc.to_string()));
+    }
+
     pub fn app_settings(&self) -> AppSettings {
         AppSettings::parse(self.get(APP_SETTINGS_KEY).unwrap_or(&Value::Null))
     }
@@ -575,6 +626,8 @@ mod tests {
             fs::write(&path, raw).unwrap();
             let mut p = PreferenceStore::load(path.clone());
             assert!(p.corrupt);
+            p.save_agent_draft("agent:server:id", "unsent");
+            assert!(p.get(DRAFTS_KEY).is_none());
             assert_eq!(p.app_settings(), AppSettings::default());
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
             p.set("x", json!(1));

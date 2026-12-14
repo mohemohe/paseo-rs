@@ -1,6 +1,8 @@
 //! Desktop shortcut dispatch, shared by root preview and the application fallback.
 use crate::{
-    State, sidebar_actions,
+    State,
+    composer::{self, ConfigChange},
+    sidebar_actions,
     sidebar_model::{group_visibility, sidebar_groups},
     state::{self, ActiveTab, Page, ShellMenu, WorkspaceTab},
     workspace_switcher,
@@ -60,6 +62,9 @@ enum Action {
     Tab(usize),
     Close,
     Focus,
+    ModelMenu,
+    CycleThinking,
+    CycleMode,
 }
 
 use Action::*;
@@ -79,6 +84,9 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
         ("mod+shift+]", AdjacentTab(1)),
         ("mod+w", Close),
         ("mod+shift+f", Focus),
+        ("mod+/", ModelMenu),
+        ("mod+shift+/", CycleThinking),
+        ("shift+tab", CycleMode),
     ]
     .into_iter()
     .map(|(spec, action)| (Chord::parse(spec).unwrap(), action))
@@ -93,6 +101,19 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
 pub(crate) fn tab_confirming(tx: &Tx) -> bool {
     // Rune traps focus in the mounted tab archive dialog.
     tx.focus_within("tab-confirm-layer")
+}
+
+// Upstream resolveNextChoiceId treats a missing selection as the first choice.
+fn next_choice<'a>(
+    mut ids: impl ExactSizeIterator<Item = &'a str> + Clone,
+    selected: Option<&str>,
+) -> Option<String> {
+    let count = ids.len();
+    if count < 2 {
+        return None;
+    }
+    let current = ids.clone().position(|id| Some(id) == selected).unwrap_or(0);
+    ids.nth((current + 1) % count).map(str::to_owned)
 }
 
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -148,6 +169,50 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Theme => state.cycle_theme_preference(),
         Focus => state.toggle_focus_mode(),
         _ if state.page != Page::Workspace => return false,
+        // The menu itself owns focus once open. Allow a second press to dismiss it.
+        ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => {
+            if !tx.key_repeat() {
+                state::set_open_menu(state, None);
+                tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+            }
+        }
+        ModelMenu | CycleThinking | CycleMode => {
+            if !tx.focus_within(crate::view::COMPOSER_INPUT_KEY) || state.open_menu.is_some() {
+                return false;
+            }
+            if tx.key_repeat() {
+                return true;
+            }
+            let Some(view) = composer::controls_view(state) else {
+                return false;
+            };
+            if matches!(&view.target, composer::ControlTarget::Draft(key) if state.compose.creating.contains_key(key))
+            {
+                return true;
+            }
+            match action {
+                ModelMenu if !view.models.is_empty() => {
+                    state::set_open_menu(state, Some(ShellMenu::ComposerModel))
+                }
+                CycleThinking if !view.model_loading && !view.models.is_empty() => {
+                    if let Some(id) = next_choice(
+                        view.thinking.iter().map(|item| item.id.as_str()),
+                        view.thinking_id.as_deref(),
+                    ) {
+                        composer::apply_change(state, ConfigChange::Thinking(Some(id)));
+                    }
+                }
+                CycleMode => {
+                    if let Some(id) = next_choice(
+                        view.modes.iter().map(|item| item.id.as_str()),
+                        view.mode_id.as_deref(),
+                    ) {
+                        composer::apply_change(state, ConfigChange::Mode(id));
+                    }
+                }
+                _ => {}
+            }
+        }
         NewTab
             if state.selected_workspace().is_none()
                 || matches!(

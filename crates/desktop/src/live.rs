@@ -70,6 +70,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
         return false;
     }
+    state.poll_composer_draft(tx);
     let mut changed = composer::drain_picked_files(state);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
@@ -124,6 +125,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 server_id,
                 endpoint,
             } => {
+                state.connect_drafts(&server_id, &endpoint);
                 state.connect_layout(&server_id, &endpoint);
             }
             BridgeEvent::ServerInfo(info) => crate::state::apply_server_info(state, info),
@@ -565,6 +567,7 @@ pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
 /// Bounded application-quit cleanup. The wait itself happens on a short-lived waiter thread, not
 /// the Rune UI thread; Rune also enforces the outer cleanup deadline.
 pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, _tx: &mut Tx) {
+    state.flush_composer();
     state.flush_layout();
     if let Some(commands) = state.bridge_commands.take() {
         let _ = commands.send(BridgeCommand::Shutdown);

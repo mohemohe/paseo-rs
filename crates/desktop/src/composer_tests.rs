@@ -2278,6 +2278,36 @@ fn tiny_png() -> Vec<u8> {
 }
 
 #[test]
+fn linked_paste_only_converts_when_a_destination_is_missing() {
+    let html = r#"<p>See <a href="https://a.test/?x=1&amp;y=2"><b>日本語</b></a><br>next</p><p><a href='/b'>[B]</a></p>"#;
+    assert_eq!(linked_paste_markdown("text", "<p>text</p>"), None);
+    assert_eq!(
+        linked_paste_markdown("[A](https://a.test/?x=1&y=2) /b", html),
+        None
+    );
+    assert_eq!(
+        linked_paste_markdown("https://a.test/?x=1&y=2 B", html).as_deref(),
+        Some("See [日本語](https://a.test/?x=1&y=2)\nnext\n\n[\\[B\\]](/b)")
+    );
+}
+
+#[test]
+fn linked_paste_replaces_the_selection_as_one_undo_step() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click(view::COMPOSER_INPUT_KEY);
+    rt.paste("before old after");
+    rt.frame(0.02);
+    rt.state.composer.anchor = 7;
+    rt.state.composer.focus = 10;
+    rt.paste_content(ClipboardContent::new("new").with_html("<a href='/new'>new</a>"));
+    rt.frame(0.02);
+    assert_eq!(rt.state.composer.text, "before [new](/new) after");
+    rt.state.composer.undo();
+    assert_eq!(rt.state.composer.text, "before old after");
+}
+
+#[test]
 fn pasting_an_image_or_files_into_the_composer_attaches_them() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
@@ -2285,7 +2315,11 @@ fn pasting_an_image_or_files_into_the_composer_attaches_them() {
     let key = rt.state.selected_composer_key().expect("key");
     rt.click(view::COMPOSER_INPUT_KEY);
     let image = ClipboardImage::from_png(tiny_png()).expect("a valid PNG header");
-    rt.paste_content(ClipboardContent::new("").with_image(image));
+    rt.paste_content(
+        ClipboardContent::new("image")
+            .with_html("<a href='/image'>image</a>")
+            .with_image(image),
+    );
     rt.frame(1.0 / 60.0);
     let attachments = &rt.state.compose.attachments[&key];
     assert_eq!(attachments.len(), 1);
@@ -2840,4 +2874,134 @@ fn a_creating_draft_shows_its_prompt_and_a_running_tab() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find(&tab_key).is_none());
     assert!(rt.find("draft-pending-prompt").is_none());
+}
+
+#[test]
+fn prompt_recall_walks_sent_rows_only_at_line_boundaries() {
+    let mut state = State::default();
+    let id = state.selected_agent().unwrap().id.clone();
+    let rows = &mut state.agent_by_id_mut(&id).unwrap().timeline;
+    let template = rows[0].clone();
+    *rows = ["old", "new\n続き", "answer", "  ", "new\n続き"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, body)| {
+            let mut row = template.clone();
+            row.id = i.to_string();
+            row.kind = if i == 2 {
+                TimelineKind::Assistant
+            } else {
+                TimelineKind::User
+            };
+            row.body = body.into();
+            row
+        })
+        .collect();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus(crate::view::COMPOSER_INPUT_KEY, false));
+    rt.frame(0.01);
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.02);
+    assert!(rt.state.composer.text.is_empty());
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.03);
+    assert_eq!(rt.state.composer.text, "new\n続き");
+    rt.update(|s, tx| {
+        assert!(!recall_prompt(s, &Key::Up.into(), tx));
+        s.composer.set_selection(0, 1);
+        assert!(!recall_prompt(s, &Key::Up.into(), tx));
+        s.composer.set_selection(0, 0);
+        assert!(!recall_prompt(s, &Key::Down.into(), tx));
+        assert!(recall_prompt(s, &Key::Up.into(), tx));
+        assert_eq!(s.composer.text, "old");
+        assert!(!recall_prompt(s, &Key::Up.into(), tx));
+        assert!(recall_prompt(s, &Key::Down.into(), tx));
+        assert_eq!(s.composer.text, "new\n続き");
+        assert!(recall_prompt(s, &Key::Down.into(), tx));
+        assert!(s.composer.text.is_empty());
+    });
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.03);
+    rt.key(KeyEvent::from(Key::Text("!".into())));
+    rt.key(KeyEvent::from(Key::Down));
+    rt.frame(0.04);
+    assert_eq!(rt.state.composer.text, "new\n続き!");
+    assert!(rt.state.recalled_prompt.is_none());
+}
+
+#[test]
+fn agent_draft_round_trip_switch_clear_and_failed_send_restore() {
+    let mut state = State::default();
+    state.connect_drafts("server", "endpoint");
+    state.sync_composer_owner();
+    let key = state.selected_composer_key().unwrap();
+    let name = format!("agent:server:{}", key.agent_id);
+    state.prefs.set("paseo-drafts", serde_json::Value::String(serde_json::json!({
+        "version":5,"state":{"drafts":{"other":{"opaque":42}},"createModalDraft":{"keep":true}}
+    }).to_string()));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus(crate::view::COMPOSER_INPUT_KEY, false));
+    rt.frame(0.01);
+    rt.key(KeyEvent::from(Key::Text("未送信".into())));
+    rt.frame(0.02);
+    assert_eq!(rt.state.prefs.agent_draft(&name), None);
+    rt.update(|s, _| {
+        open_new_agent_tab(s);
+        let draft = s.selected_composer_key().unwrap();
+        assert!(draft.is_draft());
+        s.set_composer_text(&draft, "temporary".into());
+    });
+    let mut restored = State::default();
+    restored.prefs = std::mem::take(&mut rt.state.prefs);
+    let doc: serde_json::Value = serde_json::from_str(
+        restored
+            .prefs
+            .get("paseo-drafts")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let drafts = &doc["state"]["drafts"];
+    assert_eq!(drafts.as_object().unwrap().len(), 2);
+    assert_eq!(drafts["other"]["opaque"], 42);
+    assert_eq!(doc["state"]["createModalDraft"]["keep"], true);
+    assert_eq!(drafts[&name]["input"]["attachments"], serde_json::json!([]));
+    assert!(drafts[&name]["updatedAt"].as_u64().unwrap() > 0);
+    restored.connect_drafts("server", "changed-endpoint");
+    restored.sync_composer_owner();
+    assert_eq!(restored.composer.text, "未送信");
+    restored.clear_composer_draft(&key);
+    assert_eq!(restored.prefs.agent_draft(&name), None);
+    restored.set_composer_text(&key, "retry".into());
+    assert_eq!(restored.prefs.agent_draft(&name).as_deref(), Some("retry"));
+    restored.connect_drafts("", "endpoint");
+    restored.sync_composer_owner();
+    assert!(restored.composer.text.is_empty());
+    restored.set_composer_text(&key, "fallback".into());
+    assert_eq!(
+        restored
+            .prefs
+            .agent_draft(&format!("agent:endpoint:{}", key.agent_id))
+            .as_deref(),
+        Some("fallback")
+    );
+}
+
+#[test]
+fn malformed_drafts_are_never_replaced() {
+    let mut prefs = crate::preferences::PreferenceStore::in_memory();
+    for raw in ["broken", r#"{"version":6,"state":{"drafts":{}}}"#] {
+        prefs.set("paseo-drafts", raw.into());
+        prefs.save_agent_draft("agent:s:a", "edit");
+        assert_eq!(prefs.get("paseo-drafts").unwrap(), raw);
+    }
 }

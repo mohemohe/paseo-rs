@@ -1005,6 +1005,9 @@ pub struct State {
     pub composer: TextEdit,
     composer_drafts: BTreeMap<ComposerDraftKey, String>,
     composer_owner: Option<ComposerDraftKey>,
+    draft_server: Option<String>,
+    draft_deadline: Option<std::time::Instant>,
+    pub(crate) recalled_prompt: Option<usize>,
     pub pending_permission: Option<PendingPermission>,
     pub(crate) permission_responses: BTreeSet<PermissionKey>,
     pub(crate) permission_drafts: BTreeMap<PermissionKey, PermissionDraft>,
@@ -1312,6 +1315,9 @@ impl Default for State {
             selected_agent: "agent-claude".to_owned(),
             composer: TextEdit::new(""),
             composer_drafts: BTreeMap::new(),
+            draft_server: None,
+            draft_deadline: None,
+            recalled_prompt: None,
             composer_owner: Some(ComposerDraftKey::new("ws-paseo", "agent-claude")),
             pending_permission: None,
             permission_responses: BTreeSet::new(),
@@ -2205,8 +2211,89 @@ impl State {
         }
     }
 
+    // ServerIdentity precedes the directory. Match connect_layout's endpoint
+    // fallback and retain the namespace during a disconnect.
+    pub(crate) fn connect_drafts(&mut self, server_id: &str, endpoint: &str) {
+        let server = if server_id.is_empty() {
+            endpoint
+        } else {
+            server_id
+        };
+        if self.draft_server.as_deref() == Some(server) {
+            return;
+        }
+        self.flush_composer();
+        self.composer_drafts.retain(|key, _| key.is_draft());
+        if self
+            .composer_owner
+            .as_ref()
+            .is_some_and(|key| !key.is_draft())
+        {
+            self.composer_owner = None;
+            self.composer.clear();
+            self.recalled_prompt = None;
+        }
+        self.draft_server = Some(server.to_owned());
+    }
+
+    fn storage_key(&self, key: &ComposerDraftKey) -> Option<String> {
+        if key.is_draft() {
+            return None;
+        }
+        Some(format!(
+            "agent:{}:{}",
+            self.draft_server.as_ref()?,
+            key.agent_id
+        ))
+    }
+
+    pub(crate) fn composer_changed(&mut self, tx: &mut rune::Tx) {
+        self.recalled_prompt = None;
+        if self
+            .composer_owner
+            .as_ref()
+            .is_some_and(|key| !key.is_draft())
+        {
+            let delay = std::time::Duration::from_millis(400);
+            self.draft_deadline = Some(std::time::Instant::now() + delay);
+            tx.wake_after(delay);
+        }
+    }
+
+    pub(crate) fn poll_composer_draft(&mut self, tx: &mut rune::Tx) {
+        if let Some(deadline) = self.draft_deadline {
+            if let Some(delay) = deadline.checked_duration_since(std::time::Instant::now()) {
+                tx.wake_after(delay);
+            } else {
+                self.flush_composer();
+            }
+        }
+    }
+
+    pub(crate) fn flush_composer(&mut self) {
+        if self.draft_deadline.take().is_some()
+            && let Some(key) = self
+                .composer_owner
+                .as_ref()
+                .and_then(|k| self.storage_key(k))
+        {
+            self.prefs.save_agent_draft(&key, &self.composer.text);
+        }
+    }
+
+    fn persist_composer_replacement(&mut self, key: &ComposerDraftKey, text: &str) {
+        if self.composer_owner.as_ref() == Some(key) {
+            self.recalled_prompt = None;
+            self.draft_deadline = None;
+        }
+        if let Some(storage_key) = self.storage_key(key) {
+            self.prefs.save_agent_draft(&storage_key, text);
+        }
+    }
+
     /// Clears a sent composer's text and attachments.
     pub(crate) fn clear_composer_draft(&mut self, key: &ComposerDraftKey) {
+        self.persist_composer_replacement(key, "");
         self.composer_drafts.remove(key);
         if self.composer_owner.as_ref() == Some(key) {
             self.composer.clear();
@@ -2235,6 +2322,7 @@ impl State {
 
     /// Replaces `key`'s composer text, shown or stored.
     pub(crate) fn set_composer_text(&mut self, key: &ComposerDraftKey, text: String) {
+        self.persist_composer_replacement(key, &text);
         if self.composer_owner.as_ref() == Some(key) {
             self.composer.replace_text(text);
         } else if text.is_empty() {
@@ -2271,10 +2359,16 @@ impl State {
         }
         self.close_child();
         self.turn_overlay.dismiss();
+        self.flush_composer();
+        self.recalled_prompt = None;
         self.store_active_composer_draft();
         let restored = selected
             .as_ref()
-            .and_then(|selected| self.composer_drafts.remove(selected))
+            .and_then(|key| {
+                self.composer_drafts
+                    .remove(key)
+                    .or_else(|| self.prefs.agent_draft(&self.storage_key(key)?))
+            })
             .unwrap_or_default();
         self.composer.replace_text(restored);
         self.composer_owner = selected;

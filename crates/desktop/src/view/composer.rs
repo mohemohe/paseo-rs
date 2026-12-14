@@ -451,6 +451,7 @@ fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) ->
             state.settings.send_shortcut == crate::preferences::SendShortcut::ModEnter,
         )
         .on_edit(|state: &mut State| state.selected_composer_mut())
+        .on_change(State::composer_changed)
         .on_submit(|state: &mut State, tx: &mut Tx| composer::submit(state, tx))
         .on_key_preview(composer_key_preview)
         .on_input_paste(composer::paste)
@@ -482,6 +483,10 @@ fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) ->
 /// Mod+Enter sends like Enter (upstream's alternate send queues while a turn runs, which the
 /// desktop does not offer without a queued-messages track); Escape interrupts.
 fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // Give autocomplete first refusal here, before history navigation.
+    if state.open_menu.is_none() && composer::recall_prompt(state, event, tx) {
+        return true;
+    }
     if matches!(event.key, Key::Enter) && (event.mods.cmd || event.mods.ctrl) && !event.mods.shift {
         composer::submit(state, tx);
         return true;

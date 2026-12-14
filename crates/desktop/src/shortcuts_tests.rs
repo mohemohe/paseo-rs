@@ -162,6 +162,7 @@ fn tab_shortcuts_and_close_consumption() {
 #[test]
 fn exact_modifiers_and_command_center_guard() {
     let mut rt = runtime(State::default());
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
     rt.update(|s, tx| {
         for e in [alt('w'), alt('P'), cmd('W'), cmd('O'), cmd('T')] {
             assert!(!crate::on_key(s, &e, tx));
@@ -170,7 +171,7 @@ fn exact_modifiers_and_command_center_guard() {
         let tabs = s.selected_workspace_tabs().to_vec();
         assert!(crate::on_key(s, &cmd('w'), tx));
         assert_eq!(s.selected_workspace_tabs(), tabs);
-        for e in "12[]Po,tA{}F"
+        for e in "12[]Po,tA{}F/"
             .chars()
             .map(cmd)
             .chain([alt('t'), alt('1'), tab(false), tab(true)])
@@ -301,6 +302,60 @@ fn new_tab_requires_a_mounted_rail() {
         s.active_tab = ActiveTab::Agent;
         assert!(!crate::on_key(s, &cmd('t'), tx));
     });
+}
+
+#[test]
+fn model_shortcut_toggles_the_menu_without_repeating() {
+    let mut rt = runtime(State::default());
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    press(&mut rt, cmd('/'));
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+    rt.repeat_key(cmd('/'));
+    rt.frame(0.);
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+    press(&mut rt, cmd('/'));
+    assert_eq!(rt.state.open_menu, None);
+}
+
+#[test]
+fn effort_shortcut_accepts_shifted_and_unshifted_slash_and_wraps() {
+    use crate::composer::{ConfigChange, apply_change, controls_view};
+    for draft in [false, true] {
+        let mut state = State::default();
+        if draft {
+            crate::state::open_new_agent_tab(&mut state);
+        }
+        apply_change(&mut state, ConfigChange::Thinking(Some("max".into())));
+        let mut rt = runtime(state);
+        rt.click(crate::view::COMPOSER_INPUT_KEY);
+        for (character, expected) in [('?', "low"), ('/', "medium")] {
+            let mut event = cmd(character);
+            event.mods.shift = true;
+            rt.repeat_key(event.clone());
+            press(&mut rt, event);
+            let view = controls_view(&rt.state).unwrap();
+            assert_eq!(view.thinking_id.as_deref(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn shift_tab_cycles_only_in_the_composer_and_keeps_focus() {
+    let mut rt = runtime(State::default());
+    let mut event = tab(true);
+    event.mods.ctrl = false;
+    rt.update(|s, tx| {
+        assert!(!crate::shortcuts::on_key(s, &event, tx));
+    });
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    for expected in ["plan", "default", "acceptEdits", "auto"] {
+        press(&mut rt, event.clone());
+        rt.repeat_key(event.clone());
+        rt.frame(0.);
+        assert!(rt.state.composer.focused);
+        let view = crate::composer::controls_view(&rt.state).unwrap();
+        assert_eq!(view.mode_id.as_deref(), Some(expected));
+    }
 }
 
 #[test]

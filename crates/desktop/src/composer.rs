@@ -808,6 +808,53 @@ pub struct Creation {
     pub attachments: Vec<ComposerAttachment>,
 }
 
+/// Walk the selected agent's sent prompts. Optimistic sends are separate from
+/// the timeline and only become recallable once the daemon echoes them.
+pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    use rune::Key;
+    let edit = &state.composer;
+    if !matches!(event.key, Key::Up | Key::Down)
+        || event.mods != rune::Mods::default()
+        || edit.anchor != edit.focus
+        || edit.preedit().is_some()
+        || state
+            .selected_composer_key()
+            .is_none_or(|key| key.is_draft())
+    {
+        return false;
+    }
+    let next = match (&event.key, state.recalled_prompt) {
+        (Key::Up, None) if edit.text.is_empty() => Some(0),
+        (Key::Up, Some(i)) if !edit.text[..edit.focus].contains('\n') => Some(i + 1),
+        (Key::Down, Some(i)) if !edit.text[edit.focus..].contains('\n') => i.checked_sub(1),
+        _ => return false,
+    };
+    let text = if let Some(index) = next {
+        let Some(agent) = state.selected_agent() else {
+            return false;
+        };
+        let mut previous = None;
+        let Some(prompt) = agent
+            .timeline
+            .iter()
+            .rev()
+            .filter(|row| row.kind == TimelineKind::User && !row.body.trim().is_empty())
+            .map(|row| row.body.as_str())
+            .filter(|&text| previous.replace(text) != Some(text))
+            .nth(index)
+        else {
+            return false;
+        };
+        prompt.to_owned()
+    } else {
+        String::new()
+    };
+    state.composer.replace_text(text);
+    state.composer_changed(tx);
+    state.recalled_prompt = next;
+    true
+}
+
 /// Everything the composer keeps besides its text.
 pub struct ComposerStore {
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
@@ -2256,7 +2303,52 @@ pub(crate) fn add_image_with_pixels(
     );
 }
 
-/// The composer's paste hook: images and files become attachments, text pastes as usual.
+/// Keep the original plain text (often already Markdown) if it carries every link.
+/// Rune's fragment parser decodes entities and gives us ordered byte ranges without
+/// importing the clipboard's other formatting into the plain composer.
+fn linked_paste_markdown(plain: &str, html: &str) -> Option<String> {
+    let fragment = rune::TextEdit::from_html(html);
+    let links = fragment
+        .marks()
+        .iter()
+        .filter_map(|span| span.mark.link_url().map(|href| (span.range(), href)));
+    if links.clone().all(|(_, href)| plain.contains(href)) {
+        return None;
+    }
+
+    let mut linked = String::new();
+    let mut cursor = 0;
+    for (range, href) in links {
+        linked.push_str(&fragment.text[cursor..range.start]);
+        linked.push('[');
+        for ch in fragment.text[range.clone()].chars() {
+            if matches!(ch, '[' | ']' | '\\') {
+                linked.push('\\');
+            }
+            linked.push(ch);
+        }
+        linked.push_str("](");
+        linked.push_str(href);
+        linked.push(')');
+        cursor = range.end;
+    }
+    linked.push_str(&fragment.text[cursor..]);
+
+    // A <br> stays a single newline. Separate paragraphs with a blank line.
+    let mut markdown = String::with_capacity(linked.len());
+    for (i, line) in linked.split('\n').enumerate() {
+        if i > 0 {
+            markdown.push('\n');
+            if fragment.soft_breaks().binary_search(&(i as u32)).is_err() {
+                markdown.push('\n');
+            }
+        }
+        markdown.push_str(line);
+    }
+    Some(markdown)
+}
+
+/// Images and files take priority over any HTML or plain text on the clipboard.
 pub(crate) fn paste(state: &mut State, content: &ClipboardContent, _tx: &mut Tx) -> bool {
     if let Some(image) = content.image() {
         let png: Arc<[u8]> = Arc::from(image.png());
@@ -2266,6 +2358,13 @@ pub(crate) fn paste(state: &mut State, content: &ClipboardContent, _tx: &mut Tx)
     if !content.files().is_empty() {
         let files = content.files().to_vec();
         add_paths(state, &files);
+        return true;
+    }
+    if let Some(markdown) = content
+        .html()
+        .and_then(|html| linked_paste_markdown(content.text(), html))
+    {
+        state.selected_composer_mut().paste(&markdown);
         return true;
     }
     false
