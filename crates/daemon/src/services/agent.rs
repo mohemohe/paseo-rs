@@ -180,9 +180,8 @@ struct AgentServiceInner {
     /// Admission, retry and startup recovery hold a [`QueueClaim`] until hand-off ends.
     /// A plain mutex lets the claim wake waiters even when its task is aborted.
     claimed_queues: std::sync::Mutex<HashMap<String, usize>>,
-    /// `claude --version` of each Claude executable probed so far (`None` when its output had
-    /// no version), for the version-dependent Ultracode rules.
-    claude_versions: std::sync::Mutex<HashMap<PathBuf, Option<String>>>,
+    claude_discovery: catalog::DiscoveryCache,
+    claude_versions: std::sync::Mutex<HashMap<ClaudeLaunch, Option<String>>>,
     /// Creations and background queue resumes can outlive the requesting connection.
     /// Teardown drains both before releasing the daemon home.
     creations: std::sync::Mutex<CreationTasks>,
@@ -460,6 +459,7 @@ impl AgentService {
                 next_session_generation: AtomicU64::new(1),
                 agent_changes: watch::channel(0).0,
                 claimed_queues: std::sync::Mutex::default(),
+                claude_discovery: Default::default(),
                 claude_versions: std::sync::Mutex::default(),
                 creations: std::sync::Mutex::default(),
                 #[cfg(test)]
@@ -953,14 +953,11 @@ impl AgentService {
             return Err("Provider 'claude' is disabled".into());
         }
         let launch = resolve_claude_launch(&inner, &provider, request.fields.env.as_ref())?;
-        let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
-        let probe = locator
-            .probe_version()
+        let (executable, version) = config::session_cli(&inner, &launch)
             .await
             .map_err(|error| format!("Failed to locate Claude Code CLI: {error}"))?;
-        config::remember_claude_version(&inner, &launch.executable, probe.version.clone());
-        let independent_ultracode = supports_independent_claude_ultracode(probe.version.as_deref());
-        let launcher = ClaudeCliLauncher::new(probe.executable);
+        let independent_ultracode = supports_independent_claude_ultracode(version.as_deref());
+        let launcher = ClaudeCliLauncher::new(executable);
         let permission_mode = request
             .fields
             .config
@@ -979,8 +976,16 @@ impl AgentService {
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty() && *model != "default")
-            .map(ToOwned::to_owned)
-            .or_else(|| catalog::claude_default_model_id(probe.version.as_deref()));
+            .map(ToOwned::to_owned);
+        if agent_config.model.is_none() {
+            agent_config.model = catalog::claude_default_model_id(
+                &inner,
+                launcher.program(),
+                &provider,
+                version.as_deref(),
+            )
+            .await;
+        }
         agent_config.provider_options = config::normalize_create_options(
             agent_config.model.as_deref(),
             agent_config.thinking_option_id.as_deref(),
@@ -991,10 +996,13 @@ impl AgentService {
             independent_ultracode,
         );
         agent_config.feature_values = None;
+        let stored_config = serializable_config(&agent_config)?;
+        let effective =
+            config::effective_options(&provider, agent_config.provider_options.as_ref());
         let settings = config::model_settings(
             agent_config.model.as_deref(),
             agent_config.thinking_option_id.as_deref(),
-            &config::effective_options(&provider, agent_config.provider_options.as_ref()),
+            &effective,
             independent_ultracode,
         );
         let mut launch_options = ClaudeSessionOptions {
@@ -1002,8 +1010,8 @@ impl AgentService {
             permission_mode,
             include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
             session: ClaudeSessionSelection::New,
-            env: launch.env.clone(),
-            ..ClaudeSessionOptions::default()
+            env: launch.env,
+            ..config::launch_defaults(&provider, effective, Some(&stored_config), false)?
         };
         settings
             .apply_to_launch(&mut launch_options)
@@ -1071,7 +1079,7 @@ impl AgentService {
             sanitize_agent_metadata(request.fields.metadata.clone().unwrap_or_default())
                 .into_iter()
                 .collect();
-        record.config = StoredOptionalNullable::Value(serializable_config(&agent_config));
+        record.config = StoredOptionalNullable::Value(stored_config);
         record.controls = config::stored_controls(&paseo_agent::claude_option_controls(
             agent_config.model.as_deref(),
             independent_ultracode,
@@ -1148,14 +1156,8 @@ impl AgentService {
             Some(capabilities),
             request.fields.config.mode_id.clone(),
         );
-        let (_, monitor) = spawn_held_session_monitor(
-            inner,
-            agent_id,
-            session,
-            record.internal == Some(true),
-            initial_turn,
-        )
-        .await;
+        let (_, monitor) =
+            spawn_held_session_monitor(inner, agent_id, session, &record, initial_turn).await;
         Ok((record, snapshot, monitor))
     }
 
@@ -3427,13 +3429,7 @@ async fn resume_agent_session(
             AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
         })?;
 
-    let commands = spawn_session_monitor(
-        inner,
-        agent_id.to_owned(),
-        session,
-        record.internal == Some(true),
-    )
-    .await;
+    let commands = spawn_session_monitor(inner, agent_id.to_owned(), session, &record).await;
     eprintln!("agent resumed from persistence: agent_id={agent_id} resume_session={resuming}");
     if commands.is_closed() {
         return Err(AgentResumeError::new(
@@ -3793,7 +3789,9 @@ struct CreateResolution {
     created_workspace: bool,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct ClaudeLaunch {
+    args: Vec<String>,
     executable: PathBuf,
     env: BTreeMap<String, String>,
 }
@@ -3826,20 +3824,12 @@ fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(),
     ) {
         return Err(workspace_worktree::change_request_unsupported().message);
     }
-    if request.fields.output_schema.is_some() {
-        return Err("create agent output schemas are not supported by paseo-rs MVP".into());
-    }
+    // The v0.20.3 Claude adapter accepts outputSchema without applying it.
     if let Some(options) = config::fold_feature_values(
         request.fields.config.feature_values.as_ref(),
         request.fields.config.provider_options.as_ref(),
     ) {
         config::validate_claude_options(&options, false)?;
-    }
-    if request.fields.config.tool_policy.is_some() {
-        return Err("Claude tool policies are not supported by paseo-rs MVP".into());
-    }
-    if request.fields.config.system_prompt.is_some() {
-        return Err("Claude system prompt overrides are not supported by paseo-rs MVP".into());
     }
     if request
         .fields
@@ -3906,8 +3896,10 @@ fn optional_string_to_stored(value: Option<String>) -> StoredOptionalNullable<St
     }
 }
 
-fn serializable_config(config: &paseo_protocol::AgentSessionConfig) -> SerializableAgentConfig {
-    SerializableAgentConfig {
+fn serializable_config(
+    config: &paseo_protocol::AgentSessionConfig,
+) -> Result<SerializableAgentConfig, String> {
+    Ok(SerializableAgentConfig {
         mode_id: match &config.mode_id {
             Some(value) => StoredOptionalNullable::Value(value.clone()),
             None => StoredOptionalNullable::Missing,
@@ -3925,16 +3917,11 @@ fn serializable_config(config: &paseo_protocol::AgentSessionConfig) -> Serializa
             None => StoredOptionalNullable::Missing,
         },
         tool_policy: match &config.tool_policy {
-            Some(policy) => serde_json::to_value(policy)
-                .ok()
-                .and_then(|value| {
-                    serde_json::from_value::<paseo_core::agent_storage::SerializableToolPolicy>(
-                        value,
-                    )
-                    .ok()
-                })
-                .map(StoredOptionalNullable::Value)
-                .unwrap_or(StoredOptionalNullable::Missing),
+            Some(policy) => StoredOptionalNullable::Value(
+                serde_json::to_value(policy)
+                    .and_then(serde_json::from_value)
+                    .map_err(|error| format!("Invalid Claude tool policy: {error}"))?,
+            ),
             None => StoredOptionalNullable::Missing,
         },
         system_prompt: match &config.system_prompt {
@@ -3949,7 +3936,7 @@ fn serializable_config(config: &paseo_protocol::AgentSessionConfig) -> Serializa
                 .unwrap_or(StoredOptionalNullable::Missing),
             None => StoredOptionalNullable::Missing,
         },
-    }
+    })
 }
 
 /// Upstream `createWorktreeForRequest` (agent/create-agent-lifecycle-dispatch.ts:73): map the
@@ -4208,15 +4195,12 @@ fn resolve_claude_launch(
         .clone()
         .unwrap_or_else(|| PathBuf::from("claude"));
     if let Some(command) = provider.command.as_ref() {
-        if command.len() > 1 {
+        if command.is_empty() || command.iter().any(|arg| arg.trim().is_empty()) {
             return Err(
-                "custom Claude command argv beyond the executable is not supported by paseo-rs MVP"
-                    .into(),
+                "Invalid Claude command: expected a non-empty array of non-empty strings".into(),
             );
         }
-        if let Some(custom) = command.first().filter(|value| !value.trim().is_empty()) {
-            executable = PathBuf::from(expand_tilde(custom));
-        }
+        executable = PathBuf::from(expand_tilde(&command[0]));
     }
     let mut env = provider.env.clone().unwrap_or_default();
     // Upstream `createProviderEnv` (providers/claude/agent.ts:1976) applies the provider's
@@ -4226,7 +4210,16 @@ fn resolve_claude_launch(
             env.insert(key.clone(), value.clone());
         }
     }
-    Ok(ClaudeLaunch { executable, env })
+    Ok(ClaudeLaunch {
+        executable,
+        env,
+        args: provider
+            .command
+            .as_deref()
+            .and_then(|cmd| cmd.get(1..))
+            .unwrap_or_default()
+            .to_vec(),
+    })
 }
 
 async fn persist_agent_record(
@@ -4705,10 +4698,10 @@ async fn spawn_session_monitor(
     inner: Arc<AgentServiceInner>,
     agent_id: String,
     session: ClaudeAgentSession,
-    internal: bool,
+    record: &StoredAgentRecord,
 ) -> mpsc::Sender<SessionCommand> {
     let (commands, monitor) =
-        spawn_held_session_monitor(inner.clone(), agent_id.clone(), session, internal, None).await;
+        spawn_held_session_monitor(inner.clone(), agent_id.clone(), session, record, None).await;
     // Publish a live snapshot before the monitor can report anything newer.
     resume::publish_idle_session(inner, &agent_id).await;
     monitor.release();
@@ -4721,7 +4714,7 @@ async fn spawn_held_session_monitor(
     inner: Arc<AgentServiceInner>,
     agent_id: String,
     session: ClaudeAgentSession,
-    internal: bool,
+    record: &StoredAgentRecord,
     initial_turn: Option<String>,
 ) -> (mpsc::Sender<SessionCommand>, SessionMonitorRelease) {
     // The actor owns the live child session, but only weakly references the
@@ -4739,13 +4732,18 @@ async fn spawn_held_session_monitor(
         state.live.insert(
             agent_id.clone(),
             LiveAgentState {
-                internal,
+                internal: record.internal == Some(true),
                 pending_turn_ids: initial_turn.into_iter().collect(),
                 session_generation: generation,
                 ..LiveAgentState::default()
             },
         );
     }
+    let policy = record
+        .config
+        .as_option()
+        .and_then(|config| config.tool_policy.as_option())
+        .cloned();
     let monitor_inner = Arc::downgrade(&inner);
     let monitor_agent_id = agent_id.clone();
     let join = tokio::spawn(async move {
@@ -4757,6 +4755,7 @@ async fn spawn_held_session_monitor(
             monitor_agent_id.clone(),
             session,
             receiver,
+            policy,
         )
         .await;
         if let Some(inner) = monitor_inner.upgrade() {
@@ -4790,11 +4789,46 @@ enum SessionIo {
     Event(Option<AgentStreamEvent>),
 }
 
+fn tool_policy_response(
+    policy: &paseo_core::agent_storage::SerializableToolPolicy,
+    name: &str,
+) -> Option<AgentPermissionResponsePayload> {
+    use paseo_core::agent_storage::{PreapprovedTool, UnmatchedToolPolicy};
+    const DEFAULT_DENY_MESSAGE: &str = "This request was refused automatically: no person is available to approve tools or answer questions. Do not ask. Continue without this tool call, or do the work another way that needs no approval.";
+    // Claude reports the fully qualified MCP name in the request.
+    if policy.preapproved.iter().any(|tool| match tool {
+        PreapprovedTool::Tool { name: native } => !name.starts_with("mcp__") && native == name,
+        PreapprovedTool::Mcp { .. } => tool.claude_name() == name,
+    }) {
+        return Some(AgentPermissionResponsePayload::Allow {
+            selected_action_id: None,
+            updated_input: None,
+            updated_permissions: None,
+        });
+    }
+    (policy.unmatched == Some(UnmatchedToolPolicy::Deny)).then(|| {
+        AgentPermissionResponsePayload::Deny {
+            selected_action_id: None,
+            interrupt: None,
+            message: Some(
+                policy
+                    .deny_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_DENY_MESSAGE)
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
 async fn monitor_session(
     inner: Weak<AgentServiceInner>,
     agent_id: String,
     mut session: ClaudeAgentSession,
     mut commands: mpsc::Receiver<SessionCommand>,
+    policy: Option<paseo_core::agent_storage::SerializableToolPolicy>,
 ) {
     let mut accepting_commands = true;
     loop {
@@ -4837,6 +4871,17 @@ async fn monitor_session(
                     let _ = session.close().await;
                     // Ignore shutdown diagnostics so they cannot replace Claude's error.
                     return;
+                }
+                if let AgentStreamEvent::PermissionRequested { request, .. } = &event
+                    && let Some(response) = policy
+                        .as_ref()
+                        .and_then(|p| tool_policy_response(p, &request.name))
+                {
+                    if let Err(error) = session.respond_permission(&request.id, response).await {
+                        eprintln!("Claude automatic permission response failed: {error}");
+                    } else {
+                        continue;
+                    }
                 }
                 if terminal {
                     flush_agent_queue(inner.clone(), &agent_id, &mut session, &mut None).await;
@@ -6685,10 +6730,52 @@ mod tests {
             next_session_generation: AtomicU64::new(1),
             agent_changes: watch::channel(0).0,
             claimed_queues: std::sync::Mutex::default(),
+            claude_discovery: Default::default(),
             claude_versions: std::sync::Mutex::default(),
             creations: std::sync::Mutex::default(),
             subscription_hooks: SubscriptionTestHooks::default(),
         })
+    }
+
+    #[test]
+    fn claude_launch_options_policy_round_trip_and_fallback() {
+        let config = serde_json::from_value(json!({
+            "provider":"claude", "cwd":"/tmp",
+            "toolPolicy":{"preapproved":[{"kind":"tool","name":"Read"},{"kind":"mcp","server":"docs","tool":"search"}],
+                          "unmatched":"deny","denyMessage":"   "}
+        })).unwrap();
+        let stored = serializable_config(&config).unwrap();
+        let mut policy = stored.tool_policy.as_option().unwrap().clone();
+        for name in ["Read", "mcp__docs__search"] {
+            assert!(matches!(
+                tool_policy_response(&policy, name),
+                Some(AgentPermissionResponsePayload::Allow { .. })
+            ));
+        }
+        assert!(
+            matches!(tool_policy_response(&policy,"mcp__other__search"), Some(AgentPermissionResponsePayload::Deny {message:Some(m), ..}) if m.starts_with("This request was refused automatically"))
+        );
+        policy.unmatched = None;
+        assert!(tool_policy_response(&policy, "Write").is_none());
+        policy.unmatched = Some(paseo_core::agent_storage::UnmatchedToolPolicy::Ask);
+        assert!(tool_policy_response(&policy, "Write").is_none());
+    }
+
+    #[tokio::test]
+    async fn claude_launch_options_reject_empty_command() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        for command in [
+            vec![],
+            vec![String::new()],
+            vec!["wrapper".into(), String::new()],
+        ] {
+            let provider = paseo_core::config::ProviderOverride {
+                command: Some(command),
+                ..Default::default()
+            };
+            assert!(resolve_claude_launch(&inner, &provider, None).is_err());
+        }
     }
 
     #[tokio::test]
@@ -7999,7 +8086,9 @@ mod tests {
         let path = direct_message_receipt_path(home.path(), &key);
         std::fs::create_dir_all(&path).unwrap();
         service.prepare_queue_recovery().await.unwrap().start();
-        let rows = persisted_agent_queue(&inner, LIFECYCLE_AGENT).await.unwrap();
+        let rows = persisted_agent_queue(&inner, LIFECYCLE_AGENT)
+            .await
+            .unwrap();
         assert_eq!(rows[0].state, QueuedMessageState::Dispatching);
         assert!(!rows[0].held);
         assert!(!agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await);

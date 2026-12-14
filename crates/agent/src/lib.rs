@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod control;
+mod discovery;
 mod error;
 mod launch;
 mod locator;
@@ -37,6 +38,7 @@ pub use control::{
     ClaudeControlClient, ClaudeInitializeResponse, ClaudeInterruptReceipt,
     DEFAULT_CONTROL_REQUEST_TIMEOUT,
 };
+pub use discovery::{DiscoveredModel, discover_claude_models};
 pub use error::{ClaudeControlError, ClaudeError, ClaudeProtocolError};
 pub use launch::{
     ClaudeCliLauncher, ClaudeCommandSpec, ClaudeEffortLevel, ClaudeFlagSettings,

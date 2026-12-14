@@ -2974,62 +2974,66 @@ pub enum McpServerConfig {
     },
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct McpToolRef {
-    pub kind: McpKind,
-    pub server: TrimmedNonEmptyString,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolServer {
+    Native,
+    Mcp(TrimmedNonEmptyString),
+}
+
+impl ToolServer {
+    /// Native tools have no server. MCP server names are always nonempty.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Native => "",
+            Self::Mcp(server) => server.as_str(),
+        }
+    }
+}
+
+/// Keep the server and tool fields available to MCP callers while preserving
+/// the distinction between native names and MCP references on the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRef {
+    pub server: ToolServer,
     pub tool: TrimmedNonEmptyString,
 }
 
-impl<'de> Deserialize<'de> for McpToolRef {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        if !value.is_object() {
-            return Err(serde::de::Error::custom(
-                "expected an MCP tool reference object",
-            ));
-        }
-
-        #[derive(Deserialize)]
-        struct McpToolRefObject {
-            kind: McpKind,
-            server: TrimmedNonEmptyString,
-            tool: TrimmedNonEmptyString,
-        }
-
-        let wire =
-            serde_json::from_value::<McpToolRefObject>(value).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            kind: wire.kind,
-            server: wire.server,
-            tool: wire.tool,
-        })
-    }
-}
-
-literal_string!(McpKindLiteral, "mcp");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct McpKind;
-impl Serialize for McpKind {
+impl Serialize for ToolRef {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str("mcp")
-    }
-}
-impl<'de> Deserialize<'de> for McpKind {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        if value == "mcp" {
-            Ok(Self)
-        } else {
-            Err(serde::de::Error::custom("expected mcp"))
+        use serde::ser::SerializeStruct;
+        match &self.server {
+            ToolServer::Native => {
+                let mut item = serializer.serialize_struct("NativeToolRef", 2)?;
+                item.serialize_field("kind", "tool")?;
+                item.serialize_field("name", &self.tool)?;
+                item.end()
+            }
+            ToolServer::Mcp(server) => {
+                let mut item = serializer.serialize_struct("McpToolRef", 3)?;
+                item.serialize_field("kind", "mcp")?;
+                item.serialize_field("server", server)?;
+                item.serialize_field("tool", &self.tool)?;
+                item.end()
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UnmatchedToolPolicy {
+    Ask,
+    Deny,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolPolicy {
-    pub preapproved: Vec<McpToolRef>,
+    pub preapproved: Vec<ToolRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmatched: Option<UnmatchedToolPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_message: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for ToolPolicy {
@@ -3040,34 +3044,101 @@ impl<'de> Deserialize<'de> for ToolPolicy {
         }
 
         #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct ToolPolicyObject {
             #[serde(deserialize_with = "deserialize_preapproved")]
-            preapproved: Vec<McpToolRef>,
+            preapproved: Vec<ToolRef>,
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            unmatched: Option<UnmatchedToolPolicy>,
+            #[serde(
+                default,
+                deserialize_with = "crate::json::deserialize_optional_nonnull"
+            )]
+            deny_message: Option<String>,
         }
 
         let wire =
             serde_json::from_value::<ToolPolicyObject>(value).map_err(serde::de::Error::custom)?;
         Ok(Self {
             preapproved: wire.preapproved,
+            unmatched: wire.unmatched,
+            deny_message: wire.deny_message,
         })
     }
 }
 
 fn deserialize_preapproved<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<McpToolRef>, D::Error> {
+) -> Result<Vec<ToolRef>, D::Error> {
+    use serde::de::Error;
     let values = Vec::<Value>::deserialize(deserializer)?;
     let mut output = Vec::new();
     for value in values {
-        if value.get("kind").and_then(Value::as_str) == Some("mcp") {
-            output.push(McpToolRef::deserialize(value).map_err(serde::de::Error::custom)?);
-        } else if value.get("kind").is_some() {
-            continue;
-        } else {
-            output.push(McpToolRef::deserialize(value).map_err(serde::de::Error::custom)?);
-        }
+        let (server, key) = match value.get("kind").and_then(Value::as_str) {
+            Some("mcp") => (
+                ToolServer::Mcp(
+                    TrimmedNonEmptyString::deserialize(&value["server"])
+                        .map_err(D::Error::custom)?,
+                ),
+                "tool",
+            ),
+            Some("tool") => (ToolServer::Native, "name"),
+            Some(_) => continue, // Preserve forward compatibility with unknown variants.
+            None => {
+                return Err(D::Error::custom(
+                    "expected a tool reference object with a kind",
+                ));
+            }
+        };
+        output.push(ToolRef {
+            server,
+            tool: TrimmedNonEmptyString::deserialize(&value[key]).map_err(D::Error::custom)?,
+        });
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tool_policy_tests {
+    use super::ToolPolicy;
+    use serde_json::json;
+
+    #[test]
+    fn tool_policy_round_trips_mcp_and_mixed_references() {
+        let mcp = json!({"kind":"mcp","server":"repo","tool":"list"});
+        for wire in [
+            json!({"preapproved":[mcp]}),
+            json!({"preapproved":[],"unmatched":"ask"}),
+            json!({"preapproved":[{"kind":"tool","name":"Read"},mcp,{"kind":"tool","name":"Edit"}],"unmatched":"deny","denyMessage":" blocked "}),
+        ] {
+            let policy: ToolPolicy = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(policy).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn tool_policy_validates_native_names_and_optional_fields() {
+        let policy: ToolPolicy =
+            serde_json::from_value(json!({"preapproved":[{"kind":"tool","name":" Read "}]}))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(policy).unwrap()["preapproved"][0]["name"],
+            "Read"
+        );
+        for wire in [
+            json!({"preapproved":[{"kind":"tool","name":" "}]}),
+            json!({"preapproved":[{"kind":"tool"}]}),
+            json!({"preapproved":[],"unmatched":"allow"}),
+            json!({"preapproved":[],"unmatched":null}),
+            json!({"preapproved":[],"denyMessage":null}),
+            json!({"preapproved":[],"denyMessage":1}),
+        ] {
+            assert!(serde_json::from_value::<ToolPolicy>(wire).is_err());
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

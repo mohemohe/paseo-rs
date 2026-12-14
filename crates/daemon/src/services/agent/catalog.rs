@@ -4,20 +4,20 @@
 //! Upstream: `session/provider/provider-catalog-session.ts`, `agent/provider-registry.ts` and
 //! the Claude provider's `fetchCatalog` (`providers/claude/agent.ts`) with its model manifest
 //! (`providers/claude/model-manifest.ts`). paseo-rs only runs Claude, so the snapshot has one
-//! entry. Claude's model discovery is not run: like upstream when discovery fails, models that
-//! need discovery are left out. Snapshots are always sent in full (no compact form), which
+//! entry. Failed discovery leaves out models requiring verified access. Snapshots are always sent in full (no compact form), which
 //! upstream clients accept from any daemon.
 
 use super::*;
 use paseo_agent::{
-    ClaudeModelDefinition, claude_manifest_models, claude_option_controls,
-    supports_independent_claude_ultracode,
+    ClaudeModelDefinition, claude_option_controls, supports_independent_claude_ultracode,
 };
+use paseo_core::config::{ProviderOverride, ProviderProfileModel};
 use paseo_protocol::{
-    AgentModelDefinition, GetProvidersSnapshotRequestPayload, GetProvidersSnapshotResponsePayload,
-    ListProviderCatalogRequestPayload, ListProviderModelsResponsePayload,
-    ListProviderModesResponsePayload, ProviderControlsListRequestPayload,
-    ProviderControlsListResponsePayload, ProviderSnapshotEntry, ProviderStatus,
+    AgentModelDefinition, AgentSelectOption, GetProvidersSnapshotRequestPayload,
+    GetProvidersSnapshotResponsePayload, ListProviderCatalogRequestPayload,
+    ListProviderModelsResponsePayload, ListProviderModesResponsePayload,
+    ProviderControlsListRequestPayload, ProviderControlsListResponsePayload, ProviderSnapshotEntry,
+    ProviderStatus,
 };
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
@@ -49,12 +49,225 @@ fn wire_model(model: ClaudeModelDefinition) -> AgentModelDefinition {
     }
 }
 
-/// Upstream `resolveDefaultModelId`: the catalogue's default model, else its first one.
-pub(super) fn claude_default_model_id(version: Option<&str>) -> Option<String> {
-    let models = claude_manifest_models(version, Some(&BTreeSet::new()));
+fn profile_thinking_options(model: &ProviderProfileModel) -> Option<Vec<AgentSelectOption>> {
+    match &model.thinking_options {
+        Some(options) => Some(
+            options
+                .iter()
+                .map(|option| AgentSelectOption {
+                    id: option.id.clone(),
+                    label: option.label.clone(),
+                    description: option.description.clone(),
+                    is_default: option.is_default,
+                    metadata: None,
+                })
+                .collect(),
+        ),
+        None => ClaudeModelDefinition::configured_thinking_options(&model.id),
+    }
+}
+
+fn profile_model(model: &ProviderProfileModel) -> AgentModelDefinition {
+    let thinking_options = profile_thinking_options(model);
+    let default_thinking_option_id = marked_default(thinking_options.as_deref());
+    AgentModelDefinition {
+        provider: CLAUDE_PROVIDER.into(),
+        id: model.id.clone(),
+        label: model.label.clone(),
+        description: model.description.clone(),
+        is_default: model.is_default,
+        thinking_options,
+        aliases: None,
+        is_selectable: None,
+        metadata: None,
+        context_window_max_tokens: None,
+        default_thinking_option_id,
+        legacy: None,
+    }
+}
+
+fn marked_default(thinking_options: Option<&[AgentSelectOption]>) -> Option<String> {
+    thinking_options.and_then(|options| {
+        options
+            .iter()
+            .find(|option| option.is_default == Some(true))
+            .filter(|option| !option.id.is_empty())
+            .map(|option| option.id.clone())
+    })
+}
+
+fn merge_models(
+    provider: &ProviderOverride,
+    runtime: Vec<AgentModelDefinition>,
+) -> Vec<AgentModelDefinition> {
+    let mut models = match provider.models.as_deref() {
+        Some(rows) if !rows.is_empty() => rows.iter().map(profile_model).collect(),
+        _ => runtime,
+    };
+    for model in &mut models {
+        if model.default_thinking_option_id.is_none() {
+            model.default_thinking_option_id = marked_default(model.thinking_options.as_deref());
+        }
+    }
+    let mut defaults = BTreeSet::new();
+    for row in provider.additional_models.iter().flatten() {
+        if row.is_default == Some(true) {
+            defaults.insert(&row.id);
+        }
+        let addition = profile_model(row);
+        let Some(existing) = models.iter_mut().find(|m| m.id == row.id) else {
+            models.push(addition);
+            continue;
+        };
+        existing.label.clone_from(&row.label);
+        if row.description.is_some() {
+            existing.description.clone_from(&row.description);
+        }
+        existing.is_default = row.is_default.or(existing.is_default);
+        if existing.is_selectable == Some(false) {
+            existing.is_selectable = Some(true);
+        }
+        if addition.thinking_options.is_some() {
+            existing.thinking_options = addition.thinking_options;
+        }
+        // Upstream spreads the normalized addition, which omits an unmarked default.
+        if addition.default_thinking_option_id.is_some() {
+            existing.default_thinking_option_id = addition.default_thinking_option_id;
+        }
+    }
+    if !defaults.is_empty() {
+        for model in &mut models {
+            if !defaults.contains(&model.id) {
+                model.is_default = Some(false);
+            }
+        }
+    }
+    models
+}
+
+#[derive(Hash, PartialEq, Eq)]
+pub(super) struct DiscoveryKey {
+    executable: PathBuf,
+    version: Option<String>,
+    env: BTreeMap<String, String>,
+    args: Vec<String>,
+}
+
+use std::time::{Duration, Instant};
+pub(super) type Discovery = tokio::sync::OnceCell<Result<(BTreeSet<String>, Instant), Instant>>;
+
+fn expired(cell: &Discovery, now: Instant) -> bool {
+    match cell.get() {
+        Some(Ok((_, at))) => now.duration_since(*at) >= Duration::from_secs(30 * 60),
+        Some(Err(at)) => now.duration_since(*at) >= Duration::from_secs(60),
+        None => false,
+    }
+}
+
+#[test]
+fn discovery_expires_after_one_minute_on_failure_or_thirty_on_success() {
+    let now = Instant::now();
+    let failed = Discovery::new_with(Some(Err(now)));
+    assert!(!expired(&failed, now + Duration::from_secs(59)));
+    assert!(expired(&failed, now + Duration::from_secs(60)));
+    let success = Discovery::new_with(Some(Ok((BTreeSet::new(), now))));
+    assert!(!expired(&success, now + Duration::from_secs(1799)));
+    assert!(expired(&success, now + Duration::from_secs(1800)));
+    assert!(!expired(&Discovery::new(), now));
+}
+pub(super) type DiscoveryCache = Mutex<HashMap<DiscoveryKey, Arc<Discovery>>>;
+
+async fn discovered_ids(
+    inner: &AgentServiceInner,
+    executable: &Path,
+    provider: &ProviderOverride,
+    version: Option<&str>,
+) -> BTreeSet<String> {
+    let args = provider
+        .command
+        .as_deref()
+        .and_then(|cmd| cmd.get(1..))
+        .unwrap_or_default();
+    let env = provider.env.clone().unwrap_or_default();
+    let key = DiscoveryKey {
+        executable: executable.to_owned(),
+        version: version.map(str::to_owned),
+        env: env.clone(),
+        args: args.to_vec(),
+    };
+    let cell = {
+        let mut cache = inner.claude_discovery.lock().await;
+        let cell = cache.entry(key).or_default();
+        if expired(cell, Instant::now()) {
+            *cell = Arc::default();
+        }
+        cell.clone()
+    };
+    cell.get_or_init(|| async {
+        let launcher = ClaudeCliLauncher::new(executable);
+        paseo_agent::discover_claude_models(&launcher, args, &env)
+            .await
+            .map(|models| {
+                (
+                    models.into_iter().map(|model| model.id).collect(),
+                    Instant::now(),
+                )
+            })
+            .map_err(|_| Instant::now())
+    })
+    .await
+    .as_ref()
+    .map(|(ids, _)| ids.clone())
+    .unwrap_or_default()
+}
+
+async fn resolved_models(
+    inner: &AgentServiceInner,
+    executable: &Path,
+    provider: &ProviderOverride,
+    version: Option<&str>,
+) -> Vec<AgentModelDefinition> {
+    if provider
+        .models
+        .as_ref()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        return merge_models(provider, vec![]);
+    }
+    let dir = provider
+        .env
+        .as_ref()
+        .and_then(|env| env.get("CLAUDE_CONFIG_DIR"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.claude")));
+    let settings = tokio::task::spawn_blocking(move || {
+        std::fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let discovered = discovered_ids(inner, executable, provider, version).await;
+    let runtime = ClaudeModelDefinition::with_settings(version, Some(&discovered), &settings)
+        .into_iter()
+        .map(wire_model)
+        .collect();
+    merge_models(provider, runtime)
+}
+
+pub(super) async fn claude_default_model_id(
+    inner: &AgentServiceInner,
+    executable: &Path,
+    provider: &ProviderOverride,
+    version: Option<&str>,
+) -> Option<String> {
+    let models = resolved_models(inner, executable, provider, version).await;
     models
         .iter()
-        .find(|model| model.is_default)
+        .find(|model| model.is_default == Some(true))
         .or_else(|| models.first())
         .map(|model| model.id.clone())
 }
@@ -99,17 +312,36 @@ impl CatalogTarget {
             launch_wrap: None,
             shown_models: None,
         };
-        let launch = provider.and_then(|provider| {
-            if provider.enabled == Some(false) {
-                entry.enabled = Some(false);
-                entry.status = ProviderStatus::Unavailable;
-                return Ok(None);
+        let provider = match provider {
+            Ok(provider) => provider,
+            Err(error) => {
+                entry.status = ProviderStatus::Error;
+                entry.error = Some(error);
+                return entry;
             }
-            resolve_claude_launch(inner, &provider, None).map(Some)
-        });
-        let launch = match launch {
-            Ok(Some(launch)) => launch,
-            Ok(None) => return entry,
+        };
+        if let Some(label) = &provider.label {
+            entry.label = Some(label.clone());
+        }
+        if let Some(description) = &provider.description {
+            entry.description = Some(description.clone());
+        }
+        if let Some(shown) = &provider.shown_models {
+            let mut seen = BTreeSet::new();
+            let unique: Vec<_> = shown
+                .iter()
+                .filter(|id| seen.insert(*id))
+                .cloned()
+                .collect();
+            entry.shown_models = (!unique.is_empty()).then_some(unique);
+        }
+        if provider.enabled == Some(false) {
+            entry.enabled = Some(false);
+            entry.status = ProviderStatus::Unavailable;
+            return entry;
+        }
+        let launch = match resolve_claude_launch(inner, &provider, None) {
+            Ok(launch) => launch,
             Err(error) => {
                 entry.status = ProviderStatus::Error;
                 entry.error = Some(error);
@@ -117,21 +349,17 @@ impl CatalogTarget {
             }
         };
         let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
-        if locator.locate().is_err() {
+        let Ok(executable) = locator.locate() else {
             entry.status = ProviderStatus::Unavailable;
             return entry;
-        }
+        };
         // An in-place CLI upgrade keeps the same path. Refresh on every catalog request.
-        let version = locator.probe_version().await.ok().and_then(|probe| {
-            config::remember_claude_version(inner, &launch.executable, probe.version.clone());
-            probe.version
-        });
-        entry.models = Some(
-            claude_manifest_models(version.as_deref(), Some(&BTreeSet::new()))
-                .into_iter()
-                .map(wire_model)
-                .collect(),
-        );
+        let version = config::probe_claude(inner, &launch)
+            .await
+            .ok()
+            .and_then(|probe| probe.version);
+        entry.models =
+            Some(resolved_models(inner, &executable, &provider, version.as_deref()).await);
         entry.modes = Some(claude_modes());
         entry
     }
@@ -300,6 +528,110 @@ impl AgentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_uses_first_marked_option_or_omits_default() {
+        let provider: ProviderOverride = serde_json::from_value(json!({"models":[
+            {"id":"a","label":"A","thinkingOptions":[
+                {"id":"low","label":"Low","isDefault":false},
+                {"id":"high","label":"High","isDefault":true},
+                {"id":"medium","label":"Medium","isDefault":true}]},
+            {"id":"b","label":"B","thinkingOptions":[{"id":"high","label":"High"}]}
+        ]}))
+        .unwrap();
+        let models = merge_models(&provider, vec![]);
+        assert_eq!(
+            models[0].default_thinking_option_id.as_deref(),
+            Some("high")
+        );
+        assert_eq!(models[1].default_thinking_option_id, None);
+    }
+
+    #[test]
+    fn overlay_changes_default_only_when_marked() {
+        for (marked, expected) in [(true, "high"), (false, "medium")] {
+            let provider: ProviderOverride = serde_json::from_value(json!({
+                "models":[{"id":"a","label":"A","thinkingOptions":[
+                    {"id":"medium","label":"Medium","isDefault":true}]}],
+                "additionalModels":[{"id":"a","label":"A","thinkingOptions":[
+                    {"id":"high","label":"High","isDefault":marked}]}]
+            }))
+            .unwrap();
+            let models = merge_models(&provider, vec![]);
+            assert_eq!(models[0].thinking_options.as_ref().unwrap()[0].id, "high");
+            assert_eq!(
+                models[0].default_thinking_option_id.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_default_survives_unmarked_overlay() {
+        let provider: ProviderOverride = serde_json::from_value(json!({
+            "additionalModels":[{"id":"custom","label":"Custom","thinkingOptions":[
+                {"id":"low","label":"Low"},{"id":"high","label":"High"}]}]
+        }))
+        .unwrap();
+        let mut runtime = profile_model(&provider.additional_models.as_ref().unwrap()[0]);
+        runtime.thinking_options.as_mut().unwrap()[1].is_default = Some(true);
+        for (explicit, expected) in [(None, "high"), (Some("low"), "low")] {
+            runtime.default_thinking_option_id = explicit.map(str::to_owned);
+            let models = merge_models(&provider, vec![runtime.clone()]);
+            assert_eq!(
+                models[0].default_thinking_option_id.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn addition_reenables_compatibility_row_in_place() {
+        let provider: ProviderOverride = serde_json::from_value(json!({
+            "models":[], "additionalModels":[{"id":"claude-fable-5[1m]","label":"Fable alias"}]
+        }))
+        .unwrap();
+        let runtime: Vec<_> = paseo_agent::claude_manifest_models(None, None)
+            .into_iter()
+            .map(wire_model)
+            .collect();
+        let index = runtime
+            .iter()
+            .position(|m| m.id == "claude-fable-5[1m]")
+            .unwrap();
+        let mut expected = runtime.clone();
+        expected[index].label = "Fable alias".into();
+        expected[index].is_selectable = Some(true);
+        assert_eq!(merge_models(&provider, runtime), expected);
+    }
+
+    #[test]
+    fn replacement_and_additions_preserve_metadata_and_move_default() {
+        let provider: ProviderOverride = serde_json::from_value(json!({
+            "models":[{"id":"a","label":"A","description":"keep","isDefault":true,
+                "thinkingOptions":[{"id":"special","label":"Special"}]}],
+            "additionalModels":[{"id":"a","label":"renamed"},{"id":"b","label":"B","isDefault":true}]
+        })).unwrap();
+        let runtime = paseo_agent::claude_manifest_models(None, None)
+            .into_iter()
+            .map(wire_model)
+            .collect();
+        let models = merge_models(&provider, runtime);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].label, "renamed");
+        assert_eq!(models[0].description.as_deref(), Some("keep"));
+        assert_eq!(
+            models[0].thinking_options,
+            ClaudeModelDefinition::configured_thinking_options("a")
+        );
+        assert_eq!(
+            models[0].default_thinking_option_id.as_deref(),
+            Some("high")
+        );
+        assert_eq!(models[0].is_default, Some(false));
+        assert_eq!(models[1].id, "b");
+        assert_eq!(models[1].is_default, Some(true));
+    }
 
     #[test]
     fn catalog_target_expands_home_and_omits_global_cwd() {

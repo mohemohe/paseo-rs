@@ -63,7 +63,7 @@ impl Fixture {
         let home = tempfile::tempdir().expect("temp PASEO_HOME");
         let workdir = tempfile::tempdir().expect("temp agent cwd");
         let config = json!({
-            "agents": {"providers": {"claude": {"command": [fake.to_string_lossy()]}}}
+            "agents": {"providers": {"claude": {"command": [fake.to_string_lossy()], "env":{"CLAUDE_CONFIG_DIR":home.path()}}}}
         });
         std::fs::write(home.path().join("config.json"), config.to_string())
             .expect("write daemon config");
@@ -82,7 +82,10 @@ impl Fixture {
         }
     }
 
-    fn configure(&self, provider: Value) {
+    fn configure(&self, mut provider: Value) {
+        if provider["env"]["CLAUDE_CONFIG_DIR"].is_null() {
+            provider["env"]["CLAUDE_CONFIG_DIR"] = json!(self.home.path());
+        }
         let config = json!({"agents":{"providers":{"claude":provider}}});
         std::fs::write(self.home.path().join("config.json"), config.to_string()).unwrap();
     }
@@ -1488,7 +1491,7 @@ exit 1
     )
     .unwrap();
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    fixture.configure(json!({"command":[probe],"enabled":false}));
+    fixture.configure(json!({"command":[probe],"enabled":false,"label":"Offline","description":"Disabled Claude","shownModels":[]}));
     fixture.send(json!({"type":"agent.create.request","requestId":"disabled","config":{"provider":"claude","cwd":fixture.cwd()}})).await;
     let result = fixture.response("agent.create.response", "disabled").await;
     assert_eq!(result["error"], "Provider 'claude' is disabled");
@@ -1501,6 +1504,9 @@ exit 1
         .await;
     assert!(snapshot.get("cwd").is_none());
     assert_eq!(snapshot["entries"][0]["enabled"], false);
+    assert_eq!(snapshot["entries"][0]["label"], "Offline");
+    assert_eq!(snapshot["entries"][0]["description"], "Disabled Claude");
+    assert!(snapshot["entries"][0].get("shownModels").is_none());
     assert_eq!(snapshot["entries"][0]["status"], "unavailable");
     for (provider, error) in [
         ("claude", "Provider claude is disabled"),
@@ -1534,10 +1540,15 @@ exit 1
     assert_eq!(snapshot["entries"][0]["status"], "ready");
     assert!(marker.exists());
 
-    for (id, version) in [("old", "2.1.283"), ("new", "2.1.284")] {
+    for (id, version) in [("old", "2.1.283"), ("new", "2.1.284"), ("unknown", "1.0.0")] {
+        let label = if id == "unknown" {
+            ""
+        } else {
+            " (Claude Code)"
+        };
         std::fs::write(
             &probe,
-            format!("#!/bin/sh\necho {version} > \"$0.called\"\necho {version}\n"),
+            format!("#!/bin/sh\necho {version} > \"$0.called\"\necho 'wrapper 1.0.0'\necho '{version}{label}' >&2\n"),
         )
         .unwrap();
         fixture
@@ -1562,7 +1573,7 @@ exit 1
             .unwrap()
             .iter()
             .any(|control| control["key"] == "ultracode");
-        assert_eq!(has_ultracode, id == "new", "{controls}");
+        assert_eq!(has_ultracode, id != "old", "{controls}");
         assert!(!marker.exists(), "draft controls re-probed {version}");
     }
     fixture.shutdown().await;
@@ -1589,5 +1600,480 @@ async fn draft_options_replace_params_and_merge_owned_values() {
         payload["options"],
         json!({"fast_mode":false,"ultracode":true,"nested":{"keep":1,"items":[3]}})
     );
+    fixture.shutdown().await;
+}
+
+fn assert_claude_launch_options(argv: &[String]) {
+    assert_eq!(&argv[..2], ["--fake-wrapper", "--output-format"]);
+    for flag in [
+        "--allowedTools=Read,mcp__docs__search",
+        "--add-dir=../docs",
+        "--add-dir=../src",
+        "--debug",
+        "--example=-value",
+    ] {
+        assert!(
+            argv.iter().any(|arg| arg == flag),
+            "missing {flag}: {argv:?}"
+        );
+    }
+    let denied = argv
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--disallowedTools="))
+        .unwrap();
+    let mut denied: Vec<_> = denied.split(',').collect();
+    denied.sort_unstable();
+    assert_eq!(denied, ["Bash", "Write"]);
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--append-system-prompt", "Use the local docs."])
+    );
+    assert!(!argv.iter().any(|arg| arg.starts_with("--json-schema")));
+    assert_eq!(
+        argv.iter()
+            .filter(|arg| arg.starts_with("--settings"))
+            .count(),
+        1
+    );
+    let index = argv.iter().position(|arg| arg == "--settings").unwrap();
+    let settings: Value = serde_json::from_str(&argv[index + 1]).unwrap();
+    assert_eq!(settings["fastMode"], true);
+    assert_eq!(settings["env"]["EXAMPLE"], "from file");
+    assert_eq!(settings["permissions"], json!({"ask": ["WebFetch"]}));
+    assert_eq!(
+        settings["sandbox"],
+        json!({
+            "enabled": true, "failIfUnavailable": true,
+            "network": {"allowedDomains": ["example.org"]},
+        })
+    );
+}
+
+#[tokio::test]
+async fn claude_launch_options_survive_persistence_and_resume() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    fixture.configure(json!({
+        "command": [fake, "--fake-wrapper"],
+        "disallowedTools": ["Write"]
+    }));
+    std::fs::write(
+        fixture.workdir.path().join("settings.json"),
+        json!({"env":{"EXAMPLE":"from file"},"permissions":{"deny":["Read"]}}).to_string(),
+    )
+    .unwrap();
+    let policy = json!({
+        "preapproved": [
+            {"kind":"mcp","server":"docs","tool":"search"}
+        ],
+        "unmatched":"deny",
+        "denyMessage":"No approval"
+    });
+    let options = json!({
+        "fast_mode": true,
+        "allowedTools": ["Read","Read"],
+        "disallowedTools": ["Bash"],
+        "additionalDirectories": ["../docs", "../src"],
+        "extraArgs": {"settings":"settings.json", "debug":null, "example":"-value"},
+        "settings": {"permissions":{"ask":["WebFetch"]}, "sandbox":{"network":{"allowedDomains":["example.org"]}}},
+        "sandbox": {"enabled":true}
+    });
+    let cwd = fixture.cwd();
+    let agent = fixture
+        .create_agent(json!({
+            "type":"agent.create.request","requestId":"launch",
+            "config":{
+                "provider":"claude","cwd":cwd,"model":"claude-opus-5-5","thinkingOptionId":"high",
+                "providerOptions":options,"toolPolicy":policy,"systemPrompt":"Use the local docs."
+            },
+            "initialPrompt":"first turn","outputSchema":{"type":"object"}
+        }))
+        .await;
+    let id = agent["id"].as_str().unwrap();
+    let dir = fixture.record_dir();
+    wait_for_user_frames(&dir, 1).await;
+    fixture.wait_for_status(id, "idle").await;
+    assert_claude_launch_options(&recorded_argv(&dir));
+    let path = fixture
+        .home
+        .path()
+        .join("agents")
+        .join(paseo_core::agent_storage::project_dir_name_from_cwd(&cwd))
+        .join(format!("{id}.json"));
+    let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(stored["config"]["systemPrompt"], "Use the local docs.");
+    assert_eq!(stored["config"]["toolPolicy"], policy);
+    assert_eq!(stored["config"]["providerOptions"], options);
+
+    // Resetting effort forces a fresh process with the previous turn's session ID.
+    fixture.send(json!({"type":"set_agent_thinking_request","requestId":"reset","agentId":id,"thinkingOptionId":null})).await;
+    assert_accepted(
+        &fixture
+            .response("set_agent_thinking_response", "reset")
+            .await,
+    );
+    fixture.send(json!({"type":"send_agent_message_request","requestId":"next","agentId":id,"text":"second turn"})).await;
+    assert_accepted(
+        &fixture
+            .response("send_agent_message_response", "next")
+            .await,
+    );
+    let resumed = wait_until(|| {
+        let argv = recorded_argv(&dir);
+        argv.iter()
+            .any(|arg| arg.starts_with("--resume="))
+            .then_some(argv)
+    })
+    .await;
+    assert_claude_launch_options(&resumed);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_rejects_invalid_launch_options_and_defaults() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    for (index, options) in [
+        json!({"unknown":true}),
+        json!({"allowedTools":"Read"}),
+        json!({"disallowedTools":[false]}),
+        json!({"additionalDirectories":[null]}),
+        json!({"extraArgs":{"x":3}}),
+        json!({"extraArgs":{"output-format":"text"}}),
+        json!({"extraArgs":{"resume":null}}),
+        json!({"sandbox":{"network":{"httpProxyPort":0}}}),
+        json!({"sandbox":{"filesystem":{"allowRead":true}}}),
+        json!({"sandbox":{"ripgrep":{"args":[]}}}),
+        json!({"settings":{"permissions":{"allow":null}}}),
+        json!({"settings":{"sandbox":{"ignoreViolations":{}}}}),
+        json!({"settings":{"other":true}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for defaults in [false, true] {
+            let id = format!("invalid-{index}-{defaults}");
+            let (provider, supplied) = if defaults {
+                (json!({"command":[fake],"options":options}), json!({}))
+            } else {
+                (json!({"command":[fake]}), options.clone())
+            };
+            fixture.configure(provider);
+            fixture
+                .send(json!({
+                    "type":"agent.create.request","requestId":id,
+                    "config":{"provider":"claude","cwd":fixture.cwd(),"providerOptions":supplied}
+                }))
+                .await;
+            let result = fixture.response("agent.create.response", &id).await;
+            assert!(
+                result["agent"].is_null() && result["error"].is_string(),
+                "options={options} defaults={defaults}: {result}"
+            );
+        }
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_unmatched_permission_is_denied_without_prompting() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    fixture.send(json!({
+        "type":"agent.create.request","requestId":"deny",
+        "config":{"provider":"claude","cwd":fixture.cwd(),"toolPolicy":{
+            "preapproved":[{"kind":"mcp","server":"docs","tool":"search"}],
+            "unmatched":"deny","denyMessage":"  Approval unavailable  "
+        }},
+        "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"permission-deny","PASEO_FAKE_CLAUDE_RECORD_DIR":fixture.record_dir()},
+        "initialPrompt":"needs Bash"
+    })).await;
+    let mut seen = fixture
+        .until_response("agent.create.response", "deny")
+        .await;
+    let result = &seen.last().unwrap()["payload"];
+    assert!(result["error"].is_null(), "{result}");
+    let id = result["agent"]["id"].as_str().unwrap().to_owned();
+    let log = fixture.record_dir().join("stdin.jsonl");
+    let response = wait_until(|| {
+        read_json_lines(&log)
+            .into_iter()
+            .find(|frame| frame["response"]["request_id"] == "req-perm-0001")
+    })
+    .await;
+    let answer = &response["response"]["response"];
+    assert_eq!(answer["behavior"], "deny", "{response}");
+    assert_eq!(answer["message"], "Approval unavailable", "{response}");
+    fixture
+        .send(json!({"type":"fetch_agent_request","requestId":"after-deny","agentId":id}))
+        .await;
+    seen.extend(
+        fixture
+            .until_response("fetch_agent_response", "after-deny")
+            .await,
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|message| message["type"] == "agent_permission_request")
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn configured_catalog_and_create_share_models() {
+    let Some(fake) = require_fake_claude("configured_catalog_and_create_share_models") else {
+        return;
+    };
+    let mut fixture = Fixture::start(&fake).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        json!({"model":" local "}).to_string(),
+    )
+    .unwrap();
+    let mut provider = json!({"command":[fake],"env":{"CLAUDE_CONFIG_DIR":dir.path()},
+        "label":"Company","description":"Company Claude","shownModels":["remote","local","remote"],
+        "models":[], "additionalModels":[{"id":"remote","label":"Remote","isDefault":true}]});
+    fixture.configure(provider.clone());
+    fixture
+        .send(json!({"type":"get_providers_snapshot_request","requestId":"catalog"}))
+        .await;
+    let snapshot = fixture
+        .response("get_providers_snapshot_response", "catalog")
+        .await;
+    let entry = &snapshot["entries"][0];
+    assert_eq!(entry["label"], "Company");
+    assert_eq!(entry["description"], "Company Claude");
+    assert_eq!(entry["shownModels"], json!(["remote", "local"]));
+    let rows = entry["models"].as_array().unwrap();
+    assert!(rows.iter().any(|m| m["isSelectable"] == false));
+    fixture
+        .send(json!({"type":"list_provider_models_request","requestId":"list","provider":"claude"}))
+        .await;
+    let list = fixture
+        .response("list_provider_models_response", "list")
+        .await;
+    let models = list["models"].as_array().unwrap();
+    assert_eq!(
+        models,
+        &rows
+            .iter()
+            .filter(|m| m["isSelectable"] != false)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == "claude-opus-5-5" && m["isDefault"] == false)
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == "local" && m["description"] == "From Claude settings.json model")
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == "remote" && m["isDefault"] == true)
+    );
+    for (request, expected) in [
+        ("implicit", "remote"),
+        ("explicit", "local"),
+        ("replacement", "private"),
+    ] {
+        let mut config = json!({"provider":"claude","cwd":fixture.cwd()});
+        if request == "explicit" {
+            config["model"] = json!(expected);
+        }
+        if request == "replacement" {
+            provider["models"] = json!([{"id":"private","label":"Private","isDefault":true}]);
+            provider["additionalModels"] = json!([]);
+            fixture.configure(provider.clone());
+        }
+        let agent = fixture
+            .create_agent(
+                json!({"type":"agent.create.request","requestId":request,"config":config}),
+            )
+            .await;
+        assert_eq!(agent["model"], expected, "{agent}");
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn mythos_requires_successful_discovery_and_snapshots_share_the_probe() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    let dir = fixture.record_dir();
+    let mut provider = json!({"command":[fake,"--fake-wrapper"],"env":{
+        "HOME":fixture.home.path(),
+        "PASEO_FAKE_CLAUDE_RECORD_DIR":dir,
+        "PASEO_FAKE_CLAUDE_MYTHOS":"1"
+    }});
+    let has_mythos = |models: &Value| {
+        models
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "claude-mythos-5-2")
+    };
+    let count = || {
+        std::fs::read_to_string(dir.join("discoveries.log"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    fixture.configure(provider.clone());
+    for id in ["first", "second"] {
+        fixture
+            .send(json!({"type":"get_providers_snapshot_request","requestId":id}))
+            .await;
+        let snapshot = fixture
+            .response("get_providers_snapshot_response", id)
+            .await;
+        let entry = &snapshot["entries"][0];
+        assert_eq!(entry["status"], "ready");
+        assert!(has_mythos(&entry["models"]));
+        assert_eq!(count(), 1);
+    }
+    fixture
+        .send(json!({"type":"list_provider_models_request","provider":"claude","requestId":"list"}))
+        .await;
+    let list = fixture
+        .response("list_provider_models_response", "list")
+        .await;
+    assert!(has_mythos(&list["models"]));
+    assert_eq!(count(), 1);
+
+    provider["env"]["PASEO_FAKE_CLAUDE_SCRIPT"] = json!("initialize-error");
+    fixture.configure(provider);
+    for id in ["failed", "fallback"] {
+        fixture
+            .send(json!({"type":"get_providers_snapshot_request","requestId":id}))
+            .await;
+        let snapshot = fixture
+            .response("get_providers_snapshot_response", id)
+            .await;
+        let entry = &snapshot["entries"][0];
+        assert_eq!(entry["status"], "ready");
+        assert!(!has_mythos(&entry["models"]));
+        assert!(!entry["models"].as_array().unwrap().is_empty());
+        assert_eq!(count(), 2);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejected_automatic_allow_keeps_question_visible() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut f = Fixture::start(&fake).await;
+    f.send(json!({
+        "type":"agent.create.request","requestId":"question",
+        "config":{"provider":"claude","cwd":f.cwd(),"toolPolicy":{
+            "preapproved":[{"kind":"tool","name":"AskUserQuestion"}]
+        }},
+        "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"permission-question","PASEO_FAKE_CLAUDE_RECORD_DIR":f.record_dir()},
+        "initialPrompt":"ask"
+    })).await;
+    let seen = f.until_response("agent.create.response", "question").await;
+    assert!(
+        seen.last().unwrap()["payload"]["error"].is_null(),
+        "{seen:?}"
+    );
+    if !seen.iter().any(|m| m["type"] == "agent_permission_request") {
+        assert!(!bounded(permission_request_id(&mut f)).await.is_empty());
+    }
+    f.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_probe_passes_configured_prefix_and_env() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut f = Fixture::start(&fake).await;
+    let wrapper = f.workdir.path().join("wrapper");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+[ "$PASEO_TEST_RUNTIME" = "configured" ] || exit 41
+[ -x "$1" ] || exit 42
+if [ "$2" = "--version" ]; then echo probe >> "$0.log"; fi
+exec "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    f.configure(json!({"command":[wrapper,fake],"env":{"HOME":f.home.path(),"PASEO_TEST_RUNTIME":"configured"}}));
+    f.send(json!({"type":"get_providers_snapshot_request","requestId":"wrapper"}))
+        .await;
+    f.response("get_providers_snapshot_response", "wrapper")
+        .await;
+    let log = wrapper.with_extension("log");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "probe\n");
+    f.create_agent(json!({"type":"agent.create.request","requestId":"prefix","config":{"provider":"claude","cwd":f.cwd()},"initialPrompt":"hello"})).await;
+    assert!(std::fs::read_to_string(log).unwrap().lines().count() >= 2);
+    f.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn create_and_resume_when_wrapper_rejects_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    let wrapper = fixture.workdir.path().join("wrapper");
+    fixture.configure(json!({"command":[wrapper]}));
+    fixture.send(json!({"type":"agent.create.request","requestId":"missing","config":{"provider":"claude","cwd":fixture.cwd()}})).await;
+    let response = fixture.response("agent.create.response", "missing").await;
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to locate Claude Code CLI"),
+        "{response}"
+    );
+
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "$2" = "--version" ]; then echo rejected >> "$0.log"; exit 1; fi
+exec "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.configure(json!({"command":[wrapper,fake],"env":{"HOME":fixture.home.path()}}));
+    let agent = fixture.create_agent(json!({"type":"agent.create.request","requestId":"create","config":{"provider":"claude","cwd":fixture.cwd(),"model":"claude-opus-5-5","thinkingOptionId":"high"},"initialPrompt":"first turn"})).await;
+    let id = agent["id"].as_str().unwrap();
+    let dir = fixture.record_dir();
+    wait_for_user_frames(&dir, 1).await;
+    fixture.wait_for_status(id, "idle").await;
+    let log = wrapper.with_extension("log");
+    assert!(log.exists());
+    std::fs::remove_file(&log).unwrap();
+    // Resetting effort forces a fresh process with the previous turn's session ID.
+    fixture.send(json!({"type":"set_agent_thinking_request","requestId":"reset","agentId":id,"thinkingOptionId":null})).await;
+    assert_accepted(
+        &fixture
+            .response("set_agent_thinking_response", "reset")
+            .await,
+    );
+    fixture.send(json!({"type":"send_agent_message_request","requestId":"next","agentId":id,"text":"second turn"})).await;
+    assert_accepted(
+        &fixture
+            .response("send_agent_message_response", "next")
+            .await,
+    );
+    wait_until(|| {
+        let argv = recorded_argv(&dir);
+        argv.iter()
+            .any(|arg| arg.starts_with("--resume="))
+            .then_some(argv)
+    })
+    .await;
+    assert!(log.exists());
     fixture.shutdown().await;
 }
