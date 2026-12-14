@@ -65,11 +65,7 @@ pub(crate) fn composer(
     let kit = theme::kit(t.dark);
     let view = composer::controls_view(state);
     let creating = state.compose.creating.contains_key(&key);
-    let mut column = col()
-        .key("composer-area")
-        .w_full()
-        .max_w(metrics::CONTENT_MAX_WIDTH)
-        .gap(10.0);
+    let mut column = super::content_width(col().key("composer-area")).gap(10.0);
     // Upstream renders the agent tracks in the agent panel only, not on a draft.
     if !key.is_draft()
         && let Some(pills) = pills_row(state, t)
@@ -81,7 +77,7 @@ pub(crate) fn composer(
             text(notice)
                 .key("composer-notice")
                 .role("status")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .w_full()
                 .px(4.0),
@@ -153,7 +149,7 @@ fn pills_row(state: &State, t: &Theme) -> Option<El> {
                 .label(contribution.title.clone())
                 .help(contribution.title.clone())
                 .focusable(true)
-                .child(text(label).font(type_scale::SM).color(t.foreground_muted))
+                .child(text(label).font(type_scale::sm()).color(t.foreground_muted))
                 .on_press(move |state: &mut State| {
                     press_plugin_composer_pill(state, &plugin_id, &pill_key);
                 }),
@@ -168,12 +164,12 @@ fn pills_row(state: &State, t: &Theme) -> Option<El> {
             .gap(4.0)
             .child(
                 text(format!("+{}", diff.additions))
-                    .font(type_scale::SM)
+                    .font(type_scale::sm())
                     .color(t.status_success),
             )
             .child(
                 text(format!("-{}", diff.deletions))
-                    .font(type_scale::SM)
+                    .font(type_scale::sm())
                     .color(t.status_danger),
             );
         // Upstream's pill opens the Changes tab, which the desktop does not have yet: it opens
@@ -253,7 +249,7 @@ pub(crate) fn file_drop_zone(pane: El, state: &State, t: &Theme) -> El {
                 .child(icon(&icons::UPLOAD, 32.0).color(t.foreground))
                 .child(
                     text(DROP_FILES_HERE)
-                        .font(type_scale::BASE_MEDIUM)
+                        .font(type_scale::base_medium())
                         .color(t.foreground),
                 ),
         );
@@ -297,13 +293,7 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
         AttachmentKind::File { .. } => "ファイル添付ファイルを削除",
     };
     let body = match &attachment.kind {
-        AttachmentKind::Image(_) => image_thumbnail(
-            state
-                .compose
-                .thumbnails
-                .get(&id),
-            t,
-        ),
+        AttachmentKind::Image(_) => image_thumbnail(state.compose.thumbnails.get(&id), t),
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
                 UploadStatus::Uploading => ("アップロード中…".to_owned(), t.foreground_muted),
@@ -385,13 +375,13 @@ pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t:
                 .min_w(0.0)
                 .child(
                     text(name.to_owned())
-                        .font(type_scale::BASE)
+                        .font(type_scale::base())
                         .color(t.foreground)
                         .truncate(),
                 )
                 .child(
                     text(subtitle)
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(subtitle_color)
                         .truncate(),
                 ),
@@ -401,13 +391,9 @@ pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t:
 /// The thumbnail or file label of an attachment shown read-only (in a sent message).
 pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
     match &attachment.kind {
-        AttachmentKind::Image(_) => image_thumbnail(
-            state
-                .compose
-                .thumbnails
-                .get(&attachment.id),
-            t,
-        ),
+        AttachmentKind::Image(_) => {
+            image_thumbnail(state.compose.thumbnails.get(&attachment.id), t)
+        }
         AttachmentKind::File { .. } => file_label(
             &attachment.name,
             file_type_label(&attachment.name),
@@ -426,13 +412,13 @@ pub(crate) fn placeholder(width: Option<f32>, hint: bool) -> (&'static str, bool
         return (PLACEHOLDER, hint);
     };
     let hint_width = if hint {
-        rune::text::measure(FOCUS_HINT, &[], type_scale::SM, None).0 + 8.0
+        rune::text::measure(FOCUS_HINT, &[], type_scale::sm(), None).0 + 8.0
     } else {
         0.0
     };
     // A few points for the caret.
     let fits = |text: &str, beside: f32| {
-        rune::text::measure(text, &[], type_scale::CONTENT, None).0 + beside + 4.0 <= width
+        rune::text::measure(text, &[], type_scale::content(), None).0 + beside + 4.0 <= width
     };
     if fits(PLACEHOLDER, hint_width) {
         (PLACEHOLDER, hint)
@@ -460,6 +446,9 @@ fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) ->
         // Upstream keeps the input editable while disconnected; only sending waits for the
         // daemon (`composer::can_send`).
         .read_only(creating)
+        .return_inserts_newline(
+            state.settings.send_shortcut == crate::preferences::SendShortcut::ModEnter,
+        )
         .on_edit(|state: &mut State| state.selected_composer_mut())
         .on_submit(|state: &mut State, tx: &mut Tx| composer::submit(state, tx))
         .on_key_preview(composer_key_preview)
@@ -479,7 +468,7 @@ fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) ->
         surface.push_child(
             text(FOCUS_HINT)
                 .key("composer-focus-hint")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .opacity(0.5)
                 .pl(8.0)
@@ -583,19 +572,20 @@ impl Density {
     }
 }
 
-/// A label's estimated width at the toolbar's 14 pt (upstream estimates 7 pt a character; CJK
-/// glyphs are full width).
-fn label_width(label: &str) -> f32 {
-    label
-        .chars()
-        .map(|character| if character.is_ascii() { 7.5 } else { 14.0 })
-        .sum()
-}
-
 /// A labelled control's width: padding, glyph, gap, label and, with a caret, gap and caret.
 fn labelled_width(label: &str, caret: bool) -> f32 {
     let chrome = 8.0 * 2.0 + metrics::ICON_MD + 4.0;
-    chrome + label_width(label) + if caret { 4.0 + metrics::ICON_SM } else { 0.0 }
+    let font = type_scale::base();
+    // Preserve the existing 14 pt breakpoints, including when settings fold into the model menu.
+    let width = if font.size == type_scale::BASE.size {
+        label
+            .chars()
+            .map(|c| if c.is_ascii() { 7.5 } else { 14.0 })
+            .sum::<f32>()
+    } else {
+        rune::text::measure(label, &[], font, None).0
+    };
+    chrome + width + if caret { 4.0 + metrics::ICON_SM } else { 0.0 }
 }
 
 /// The widest density whose controls fit `available` points (upstream
@@ -775,9 +765,10 @@ fn control_pill(
     }
     pill = pill.px(8.0);
     if parts.label {
+        pill = pill.h(metrics::TOOLBAR_BUTTON.max(type_scale::base().line_height));
         pill.push_child(
             text(label)
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground_muted)
                 .truncate(),
         );
@@ -854,11 +845,13 @@ fn model_menu(
     );
     // A missing catalogue disables model and effort selection only.
     if view.models.is_empty()
-        && (!density.folded() || (!view.model_loading && view.modes.is_empty() && view.toggles.is_empty()))
+        && (!density.folded()
+            || (!view.model_loading && view.modes.is_empty() && view.toggles.is_empty()))
     {
         return trigger.disabled(true);
     }
-    let trigger = trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
+    let trigger =
+        trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
     let mut menu = Menu::new("composer-model-menu")
         .label(help)
         .trigger(trigger)
@@ -936,7 +929,8 @@ fn thinking_menu(
     if view.model_loading || view.models.is_empty() {
         return trigger.disabled(true);
     }
-    let trigger = trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
+    let trigger =
+        trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
     let menu = Menu::new("composer-thinking-menu")
         .label("思考モード")
         .trigger(trigger)
@@ -1275,6 +1269,38 @@ mod tests {
     use crate::state::State;
     use crate::theme::type_scale;
 
+    #[test]
+    fn full_toolbar_breakpoint_uses_measured_pill_labels_at_21_pt() {
+        use super::{Density, composer, density, metrics, theme};
+
+        let view = composer::controls_view(&State::default()).unwrap();
+        let original = theme::appearance();
+        theme::install_appearance(theme::Appearance {
+            ui_base_font_size: 21.0,
+            ..original
+        });
+        let labels = [
+            view.model_label.clone(),
+            view.thinking_label().unwrap(),
+            view.mode_label().unwrap(),
+        ];
+        let mut width = metrics::TOOLBAR_BUTTON;
+        for label in labels {
+            width += 4.0
+                + 16.0
+                + metrics::ICON_MD
+                + 8.0
+                + metrics::ICON_SM
+                + rune::text::measure(&label, &[], type_scale::base(), None).0;
+        }
+        width += view.toggles.len() as f32 * (4.0 + metrics::TOOLBAR_BUTTON);
+        let below = density(&view, width - 1.0).0;
+        let above = density(&view, width + 1.0).0;
+        theme::install_appearance(original);
+        assert_ne!(below, Density::Full);
+        assert_eq!(above, Density::Full);
+    }
+
     /// The width of the composer's text input and the placeholder it shows, in a window `width`
     /// points wide.
     fn shown_placeholder(width: f32) -> (f32, (&'static str, bool)) {
@@ -1308,7 +1334,7 @@ mod tests {
     fn the_placeholder_fits_its_input_or_shortens_to_upstreams_compact_one() {
         for width in [1280.0, 820.0, 700.0] {
             let (input, (shown, _)) = shown_placeholder(width);
-            let needed = rune::text::measure(shown, &[], type_scale::CONTENT, None).0;
+            let needed = rune::text::measure(shown, &[], type_scale::content(), None).0;
             assert!(
                 needed <= input,
                 "{width} pt window: {shown:?} needs {needed} pt of the input's {input} pt"

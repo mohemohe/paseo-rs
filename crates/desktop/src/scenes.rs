@@ -429,6 +429,11 @@ pub(crate) static SCENES: SceneTable = &[
     ("live-plugin-panel", live_plugin_panel_scene),
     ("disconnected", disconnected_scene),
     ("visible-error", visible_error_scene),
+    ("onboarding", |state| {
+        *state = State::default();
+        state.projects.clear();
+        state.onboarding = crate::state::Onboarding::Appearance;
+    }),
     ("settings", settings_scene),
     ("settings-plugins", settings_plugins_scene),
     ("history", history_scene),

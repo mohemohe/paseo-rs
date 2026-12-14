@@ -16,11 +16,10 @@ use paseo_protocol::workspace::{
     FirstAgentContext, WorkspaceCreateRequestPayload, WorkspaceInitialAgent,
 };
 use paseo_protocol::{
-    AgentActiveTurnBehavior, AgentAttachment, AgentConfigApply, AgentCreateFields,
-    AgentCreateRequest, AgentOptionControl, AgentSessionConfig, AgentSnapshot, ImageAttachment,
-    NormalizedAttachments, OptionalNullable, ProviderDraftConfig, ProviderOptions,
-    ProviderSnapshotEntry, SendAgentMessageRequestPayload, SessionInboundMessage,
-    SessionOutboundMessage, UploadedFileRole, UuidString,
+    AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentOptionControl,
+    AgentSessionConfig, AgentSnapshot, ImageAttachment, NormalizedAttachments, OptionalNullable,
+    ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, SendAgentMessageRequestPayload,
+    SessionInboundMessage, SessionOutboundMessage, UploadedFileRole, UuidString,
 };
 use serde_json::Value;
 
@@ -28,8 +27,7 @@ use crate::bridge::BridgeEvent;
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE,
-    ProviderCatalog, ProviderNotice, SendBehavior, SendDispatch, ThinkingChoice, ToggleControl,
-    UploadedFile,
+    ProviderCatalog, ProviderNotice, SendDispatch, ThinkingChoice, ToggleControl, UploadedFile,
 };
 use crate::timeline::NoticeLevel;
 
@@ -257,10 +255,7 @@ pub(crate) async fn send_message_request(
             source_agent_server_id: None,
             session_mode: None,
             message_id: Some(message.message_id),
-            active_turn_behavior: Some(match message.behavior {
-                SendBehavior::Steer => AgentActiveTurnBehavior::Steer,
-                SendBehavior::Queue => AgentActiveTurnBehavior::Queue,
-            }),
+            active_turn_behavior: Some(message.behavior),
             images: (!images.is_empty()).then_some(images),
             attachments: (!attachments.is_empty()).then_some(NormalizedAttachments(attachments)),
         },
@@ -735,25 +730,30 @@ pub(crate) async fn upload_file(
     }
 }
 
-/// The Claude entry of `get_providers_snapshot_request`.
-pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<String>) -> BridgeEvent {
+/// Resolve both compact and full snapshots before the composer selects its provider.
+pub(crate) async fn fetch_provider_entries(
+    client: &mut DaemonClient,
+    cwd: Option<&str>,
+) -> Result<Vec<ProviderSnapshotEntry>, String> {
     let request_id = new_request_id();
     let response = client
-        .request(
-            providers_snapshot_request(&request_id, cwd.as_deref()),
-            &request_id,
-        )
-        .await;
-    let failed = |message: String| BridgeEvent::ProvidersFailed { message };
-    let entries = match response {
-        Ok(SessionOutboundMessage::GetProvidersSnapshotResponse { payload }) => {
-            match payload.resolved_entries() {
-                Ok(entries) => entries,
-                Err(error) => return failed(error.to_string()),
-            }
+        .request(providers_snapshot_request(&request_id, cwd), &request_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    match response {
+        SessionOutboundMessage::GetProvidersSnapshotResponse { payload } => {
+            payload.resolved_entries()
         }
-        Ok(_) => return failed("unexpected daemon response to the providers request".to_owned()),
-        Err(error) => return failed(error.to_string()),
+        _ => Err("unexpected daemon response to the providers request".to_owned()),
+    }
+}
+
+/// The Claude entry of `get_providers_snapshot_request`.
+pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<String>) -> BridgeEvent {
+    let failed = |message: String| BridgeEvent::ProvidersFailed { message };
+    let entries = match fetch_provider_entries(client, cwd.as_deref()).await {
+        Ok(entries) => entries,
+        Err(message) => return failed(message),
     };
     match entries
         .into_iter()

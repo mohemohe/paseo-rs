@@ -616,7 +616,10 @@ pub(crate) fn choose_active_command(state: &mut State) {
     else {
         return;
     };
-    if let Some(result) = command_results(state).iter().find(|result| result.key() == key) {
+    if let Some(result) = command_results(state)
+        .iter()
+        .find(|result| result.key() == key)
+    {
         run_command(state, result);
     }
 }
@@ -904,18 +907,44 @@ pub(crate) fn expire_git_successes(state: &mut State, now: f64, tx: &mut Tx) -> 
 /// `updatePreferredEditor`; choosing does not open).
 pub(crate) fn choose_editor(state: &mut State, editor_id: &str) {
     state.open_menu = None;
-    if state.editors.iter().any(|editor| editor.id == editor_id) {
+    let editor_id = editor_id.trim();
+    if !state
+        .available_editors()
+        .any(|editor| editor.id == editor_id)
+    {
+        return;
+    }
+    if let Some(key) = editor_scope(state) {
+        state.prefs.set(&key, editor_id.into());
+    } else {
         state.preferred_editor = Some(editor_id.to_owned());
     }
 }
 
-/// The editor the primary half opens: the preferred one when still detected, else the first.
+fn editor_scope(state: &State) -> Option<String> {
+    if !state.live_mode {
+        return None;
+    }
+    let server = state.server_info.as_ref()?.server_id.trim();
+    let project = state.selected_workspace()?.project_id.trim();
+    (!server.is_empty() && !project.is_empty())
+        .then(|| crate::preferences::preferred_editor_key(server, project))
+}
+
+/// Resolve against the current selection on read, including after asynchronous detection.
 pub(crate) fn preferred_editor(state: &State) -> Option<&crate::state::EditorTarget> {
-    state
-        .preferred_editor
-        .as_deref()
-        .and_then(|id| state.editors.iter().find(|editor| editor.id == id))
-        .or_else(|| state.editors.first())
+    let find = |id: &str| {
+        state
+            .available_editors()
+            .find(|editor| editor.id == id.trim())
+    };
+    let stored = |key: &str| state.prefs.get(key)?.as_str().and_then(find);
+    match editor_scope(state) {
+        Some(key) => stored(&key),
+        None => state.preferred_editor.as_deref().and_then(find),
+    }
+    .or_else(|| stored(crate::preferences::PREFERRED_EDITOR_LEGACY_KEY))
+    .or_else(|| state.available_editors().next())
 }
 
 /// Opens the selected workspace's directory in the preferred editor. The desktop and its daemon
@@ -1027,6 +1056,11 @@ pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
     let Some(path) = file_links::file_link_path(target) else {
         return;
     };
+    open_timeline_file(state, path);
+}
+
+/// Tool paths are literal filenames, already free of Markdown encoding.
+pub(crate) fn open_timeline_file(state: &mut State, path: String) {
     let editor_id = preferred_editor(state).map(|editor| editor.id.clone());
     if !state.live_mode {
         state
@@ -1034,10 +1068,14 @@ pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
             .push(MockOutgoingAction::OpenFileRequested { editor_id, path });
         return;
     }
-    let workspace = state
-        .selected_workspace()
-        .map(|workspace| workspace.path.clone());
-    if let Err(message) = editors::open_file(editor_id.as_deref(), workspace.as_deref(), &path) {
+    let workspace = state.selected_workspace().map(|w| w.path.as_str());
+    let expanded = file_links::expand_path(workspace, &path);
+    // Leave existence checks and resolution errors to the editor.
+    let target = expanded
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .unwrap_or(&path);
+    if let Err(message) = editors::open_file(editor_id.as_deref(), workspace, target) {
         state.visible_error = Some(VisibleError {
             title: "ファイルを開けませんでした".to_owned(),
             message,
@@ -1092,5 +1130,52 @@ pub(crate) fn command_center_key(state: &mut State, event: &rune::KeyEvent, tx: 
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use crate::preferences::{PREFERRED_EDITOR_LEGACY_KEY, PreferenceStore, preferred_editor_key};
+
+    #[test]
+    fn editor_preference_follows_server_project_and_available_targets() {
+        let mut state = State::default();
+        state.live_mode = true;
+        state.prefs = PreferenceStore::in_memory();
+        state.preferred_editor = None;
+        let selected = |state: &State| preferred_editor(state).unwrap().id.clone();
+        choose_editor(&mut state, "zed");
+        assert_eq!(selected(&state), "zed");
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "one".into(),
+            ..Default::default()
+        });
+        let project = state.selected_workspace().unwrap().project_id.clone();
+        let key = preferred_editor_key("one", &project);
+        assert_eq!(state.prefs.get(&key), None);
+        assert_eq!(selected(&state), "vscode");
+        state
+            .prefs
+            .set(PREFERRED_EDITOR_LEGACY_KEY, " cursor ".into());
+        state.prefs.set(&key, "  ".into());
+        assert_eq!(selected(&state), "cursor");
+        choose_editor(&mut state, " zed ");
+        assert_eq!(state.prefs.get(&key).unwrap(), "zed");
+        assert_eq!(selected(&state), "zed");
+        state.server_info.as_mut().unwrap().server_id = "two".into();
+        assert_eq!(selected(&state), "cursor");
+        state.server_info.as_mut().unwrap().server_id = "one".into();
+        let index = state
+            .workspaces
+            .iter()
+            .position(|w| w.id == state.selected_workspace)
+            .unwrap();
+        state.workspaces[index].project_id = "other".into();
+        assert_eq!(selected(&state), "cursor");
+        state.workspaces[index].project_id = project;
+        assert_eq!(selected(&state), "zed");
+        state.editors.retain(|e| e.id != "zed");
+        assert_eq!(selected(&state), "cursor");
     }
 }

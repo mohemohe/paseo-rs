@@ -10,6 +10,7 @@ mod command_center;
 mod composer;
 mod header_actions;
 mod history;
+mod onboarding;
 mod session;
 mod settings;
 mod sidebar;
@@ -22,8 +23,31 @@ pub(crate) use composer::COMPOSER_INPUT_KEY;
 use crate::state::{Page, State, VisibleError, dismiss_error};
 use crate::theme::{self, Theme, metrics, type_scale};
 
+fn content_width(element: El) -> El {
+    let element = element.w_full();
+    match metrics::content_max_width() {
+        Some(width) => element.max_w(width),
+        None => element,
+    }
+}
+
+fn apply_mono_font(state: &mut State, tx: &mut Tx) {
+    let family = &state.settings.mono_font_family;
+    if state.applied_mono.as_ref() == Some(family) {
+        return;
+    }
+    let mono = if family.is_empty() {
+        "ui-monospace".to_owned()
+    } else {
+        format!("{family}, ui-monospace")
+    };
+    tx.set_font_families(crate::SANS_FAMILIES, mono);
+    state.applied_mono = Some(family.clone());
+}
+
 /// Renders the complete desktop shell.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let system_dark = cx.system_dark();
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
     let kit = theme::kit(t.dark);
@@ -51,21 +75,33 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .children(sidebar)
                 .child(content)
         }
-        Page::Settings => settings::settings_page(state, t, chrome, system_dark),
+        Page::Settings => settings::settings_page(state, t, chrome, system_dark, &kit, &mut layer),
     };
     if state.page != Page::Settings {
         command_center::command_center(state, t, &kit, &mut layer);
     }
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
+    onboarding::overlay(state, t, &kit, &mut layer);
     let root = col()
         .key("paseo-root")
+        .on_mount(|state: &mut State, tx| {
+            apply_mono_font(state, tx);
+            // Only the applied-family marker changed. Rune invalidates text layouts
+            // itself if needed. Avoid rebuilding autofocus overlays on first paint.
+            tx.live_only();
+        })
         .role("main")
         .label("Paseo desktop")
         .w_full()
         .h_full()
         .fill(t.surface0)
         .child(body);
-    rune_kit::root(root, layer)
+    rune_kit::root(root, layer).on_window_focus(|_: &mut State, focused, tx| {
+        crate::notifications::set_focused(focused);
+        // Notification delivery reads this flag outside the view. Rebuilding here
+        // would repaint newly autofocused fields during the initial window focus.
+        tx.live_only();
+    })
 }
 
 /// What the window's own controls take of the titlebar band.
@@ -138,7 +174,7 @@ pub(crate) fn action_button(
         .fill(fill)
         .child(
             text(visible_text.into())
-                .font(type_scale::BASE_MEDIUM)
+                .font(type_scale::base_medium())
                 .color(ink),
         );
     if enabled {
@@ -170,12 +206,12 @@ pub(crate) fn error_banner(error: &VisibleError, t: &Theme) -> El {
                 .gap(2.0)
                 .child(
                     text(error.title.clone())
-                        .font(type_scale::BASE_MEDIUM)
+                        .font(type_scale::base_medium())
                         .color(t.foreground),
                 )
                 .child(
                     text(error.message.clone())
-                        .font(type_scale::BASE)
+                        .font(type_scale::base())
                         .color(t.foreground_muted)
                         .w_full()
                         .wrap(),

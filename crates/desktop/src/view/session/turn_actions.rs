@@ -137,7 +137,7 @@ pub(super) fn stats_button(
                 .on_escape(|state: &mut State, _| {
                     state.turn_overlay.dismiss();
                 })
-                .child(text(STATS).font(type_scale::BASE).color(t.foreground))
+                .child(text(STATS).font(type_scale::base()).color(t.foreground))
                 .child(metric_rows(&footer.metrics, t)),
         );
     }
@@ -146,7 +146,7 @@ pub(super) fn stats_button(
 }
 
 fn metric_rows(metrics: &[AgentMetric], t: &Theme) -> El {
-    let font = type_scale::SM.lh(12.0 * 1.4);
+    let font = type_scale::sm().lh(type_scale::sm().size * 1.4);
     let mut list = col().gap(6.0);
     for metric in metrics {
         let ink = match metric.tone {

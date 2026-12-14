@@ -15,6 +15,7 @@ use rune::{PointerPress, TextEdit};
 
 use crate::bridge::{BridgeCommand, BridgeEvent};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
+use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
 use crate::sidebar_model::{
     CheckSummary, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket, UsageGlyph,
     UsageReportView, UsageWindowView,
@@ -225,15 +226,40 @@ pub enum Page {
 /// (the connected daemon's settings); only sections with working content are listed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsSection {
-    /// 一般: the app language and version.
+    /// 一般: the app language.
     #[default]
     General,
     /// 外観: the theme.
     Appearance,
+    Chat,
+    Shortcuts,
+    Notifications,
+    About,
+    Providers,
+    Projects,
+    Usage,
     /// デーモン: the connection to the daemon.
     Daemon,
     /// プラグイン: installed plugins, their switches, reloads, runtime state and logs.
     Plugins,
+}
+
+impl SettingsSection {
+    pub(crate) fn slug(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Appearance => "appearance",
+            Self::Chat => "chat",
+            Self::Shortcuts => "shortcuts",
+            Self::Notifications => "notifications",
+            Self::About => "about",
+            Self::Providers => "providers",
+            Self::Projects => "projects",
+            Self::Usage => "usage",
+            Self::Daemon => "daemon",
+            Self::Plugins => "plugins",
+        }
+    }
 }
 
 /// Which palette the shell draws with. Upstream follows the system appearance by default
@@ -418,9 +444,49 @@ pub struct GitActionState {
     pub shown_until: Option<f64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerInfoView {
+    pub server_id: String,
+    pub hostname: Option<String>,
+    pub version: Option<String>,
+    pub features: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostProviderView {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub enabled: Option<bool>,
+    pub error: Option<String>,
+    pub model_count: usize,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DaemonAction {
+    Idle,
+    Restarting(String),
+    Restarted,
+    Updating(paseo_protocol::DaemonUpdatePhase),
+    AwaitingUpdateRestart(String),
+    Updated(String),
+    Error(String),
+}
+
+impl DaemonAction {
+    pub(crate) fn busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Restarting(_) | Self::Updating(_) | Self::AwaitingUpdateRestart(_)
+        )
+    }
+}
+
 /// An editor or file manager the header can open the workspace in (upstream editor targets).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditorTarget {
+    pub icon_path: Option<std::path::PathBuf>,
     pub id: String,
     pub label: String,
 }
@@ -804,6 +870,27 @@ impl ComposerDraftKey {
     }
 }
 
+pub(crate) struct AppearanceDrafts {
+    pub ui: rune_kit::NumberFieldState,
+    pub content: rune_kit::NumberFieldState,
+    pub code: rune_kit::NumberFieldState,
+    pub family: TextEdit,
+    pub syntax_open: bool,
+}
+
+impl From<&AppSettings> for AppearanceDrafts {
+    fn from(settings: &AppSettings) -> Self {
+        let size = |value: f32| rune_kit::NumberFieldState::new(Some(value.into()));
+        Self {
+            ui: size(settings.ui_base_font_size),
+            content: size(settings.content_font_size),
+            code: size(settings.code_font_size),
+            family: TextEdit::new(settings.mono_font_family.clone()),
+            syntax_open: false,
+        }
+    }
+}
+
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
     pub connection: ConnectionStatus,
@@ -830,6 +917,12 @@ pub struct State {
     /// The section the Settings page shows.
     pub settings_section: SettingsSection,
     /// The palette choice from Settings → 外観 (kept for the session only).
+    pub prefs: PreferenceStore,
+    pub(crate) onboarding: Onboarding,
+    pub(crate) projects_loaded: bool,
+    pub settings: AppSettings,
+    pub(crate) appearance_drafts: AppearanceDrafts,
+    pub(crate) applied_mono: Option<String>,
     pub theme_preference: ThemePreference,
     /// Whether the left sidebar is shown (the titlebar toggle and ⌘B flip it).
     pub sidebar_open: bool,
@@ -864,6 +957,19 @@ pub struct State {
     pub git_actions: BTreeMap<String, GitActionState>,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
+    pub server_info: Option<ServerInfoView>,
+    pub(crate) host_name: TextEdit,
+    pub(crate) confirm_restart: bool,
+    pub(crate) daemon_action: DaemonAction,
+    /// Set by the restart acknowledgement while waiting for a fresh handshake.
+    pub(crate) restart_deadline: Option<std::time::Instant>,
+    pub host_providers: Option<Result<Vec<HostProviderView>, String>>,
+    pub(crate) editor_icons: BTreeMap<String, rune::Image>,
+    pub(crate) editor_detection: Option<Receiver<Vec<EditorTarget>>>,
+    pub(crate) loaded_editor_icons: usize,
+    pub(crate) xcode_root: Option<String>,
+    pub(crate) xcode_probe: Option<Receiver<bool>>,
+    pub(crate) xcode_available: bool,
     /// The editor the open-in-editor primary half opens.
     pub preferred_editor: Option<String>,
     /// The 履歴 page's list.
@@ -890,6 +996,33 @@ pub struct State {
     /// The composer's attachments, draft configs, optimistic control changes and catalogue.
     pub compose: ComposerStore,
     next_timeline_seq: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Onboarding {
+    Pending,
+    Hidden,
+    Appearance,
+    Providers,
+    Projects,
+}
+
+impl State {
+    pub(crate) fn onboarding_decision(&self) -> Onboarding {
+        if self.onboarding != Onboarding::Pending
+            || !self.live_mode
+            || !self.is_connected()
+            || !self.projects_loaded
+        {
+            return self.onboarding;
+        }
+        if self.projects.is_empty() && self.prefs.get(crate::preferences::ONBOARDING_KEY).is_none()
+        {
+            Onboarding::Appearance
+        } else {
+            Onboarding::Hidden
+        }
+    }
 }
 
 impl Default for State {
@@ -1098,6 +1231,12 @@ impl Default for State {
             plugin_events: Vec::new(),
             page: Page::Workspace,
             settings_section: SettingsSection::General,
+            prefs: PreferenceStore::in_memory(),
+            onboarding: Onboarding::Pending,
+            projects_loaded: false,
+            settings: AppSettings::default(),
+            appearance_drafts: AppearanceDrafts::from(&AppSettings::default()),
+            applied_mono: None,
             theme_preference: ThemePreference::System,
             sidebar_open: true,
             open_menu: None,
@@ -1131,6 +1270,18 @@ impl Default for State {
             usage_error: None,
             git_actions: BTreeMap::new(),
             editors: mock_editors(),
+            server_info: None,
+            host_name: TextEdit::new(""),
+            confirm_restart: false,
+            daemon_action: DaemonAction::Idle,
+            restart_deadline: None,
+            host_providers: None,
+            editor_icons: BTreeMap::new(),
+            editor_detection: None,
+            loaded_editor_icons: 0,
+            xcode_root: None,
+            xcode_probe: None,
+            xcode_available: false,
             preferred_editor: Some("vscode".to_owned()),
             history: HistoryState::NotLoaded,
             command_center: None,
@@ -1456,7 +1607,10 @@ impl State {
         self.permission_responses.retain(|(agent_id, request_id)| {
             workspaces.iter().flat_map(|ws| &ws.agents).any(|agent| {
                 agent.id == *agent_id
-                    && agent.pending_permissions.iter().any(|p| p.id == *request_id)
+                    && agent
+                        .pending_permissions
+                        .iter()
+                        .any(|p| p.id == *request_id)
             })
         });
         self.workspaces = workspaces;
@@ -1809,6 +1963,14 @@ impl State {
             .unwrap_or_else(|| plugin_id.to_owned())
     }
 
+    pub(crate) fn available_editors(&self) -> impl Iterator<Item = &EditorTarget> {
+        let xcode = self.xcode_available
+            && self.xcode_root.as_deref() == self.selected_workspace().map(|w| w.path.as_str());
+        self.editors
+            .iter()
+            .filter(move |editor| editor.id != "xcode" || xcode)
+    }
+
     pub fn selected_workspace(&self) -> Option<&Workspace> {
         self.workspaces
             .iter()
@@ -2147,6 +2309,7 @@ fn mock_usage_window(
         used_pct: Some(used),
         tone: None,
         resets_at: Some("2026-12-15T00:00:00Z".to_owned()),
+        ..Default::default()
     }
 }
 
@@ -2175,6 +2338,7 @@ fn mock_usage_reports() -> Vec<UsageReportView> {
             ],
             problem: None,
             has_error: false,
+            ..Default::default()
         },
         UsageReportView {
             id: "codex:mock".to_owned(),
@@ -2186,6 +2350,7 @@ fn mock_usage_reports() -> Vec<UsageReportView> {
             windows: vec![mock_usage_window("weekly", "Weekly", "wk", 0.0, true)],
             problem: None,
             has_error: false,
+            ..Default::default()
         },
     ]
 }
@@ -2201,6 +2366,7 @@ pub(crate) fn mock_editors() -> Vec<EditorTarget> {
     ]
     .into_iter()
     .map(|(id, label)| EditorTarget {
+        icon_path: None,
         id: id.to_owned(),
         label: label.to_owned(),
     })
@@ -2844,9 +3010,177 @@ pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
     state.open_menu = menu;
 }
 
+fn host_id(state: &State) -> Option<&str> {
+    state
+        .server_info
+        .as_ref()
+        .map(|info| info.server_id.as_str())
+        .filter(|id| !id.trim().is_empty())
+}
+
+fn custom_host_label(state: &State) -> Option<&str> {
+    state
+        .prefs
+        .get(HOST_LABELS_KEY)?
+        .get(host_id(state)?)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn host_display_label(state: &State) -> String {
+    custom_host_label(state)
+        .or_else(|| {
+            state
+                .server_info
+                .as_ref()?
+                .hostname
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| match &state.connection {
+            ConnectionStatus::Connected { endpoint }
+            | ConnectionStatus::Connecting { endpoint } => endpoint,
+            ConnectionStatus::Disconnected { .. } => "ホストオフライン",
+        })
+        .to_owned()
+}
+
+pub(crate) fn rename_host(state: &mut State) {
+    let Some(id) = host_id(state) else { return };
+    let label = state.host_name.text.trim();
+    if label == custom_host_label(state).unwrap_or_default() {
+        return;
+    }
+    let mut labels = state
+        .prefs
+        .get(HOST_LABELS_KEY)
+        .and_then(|value| value.as_object())
+        .cloned()
+        .unwrap_or_default();
+    if label.is_empty() {
+        labels.remove(id);
+    } else {
+        labels.insert(id.to_owned(), label.into());
+    }
+    state.host_name = TextEdit::new(label);
+    if labels.is_empty() {
+        state.prefs.remove(HOST_LABELS_KEY);
+    } else {
+        state.prefs.set(HOST_LABELS_KEY, labels.into());
+    }
+}
+
+pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
+    let changed_host = host_id(state) != Some(info.server_id.as_str());
+    if let DaemonAction::Restarting(expected) = &state.daemon_action {
+        if expected != &info.server_id {
+            state.daemon_action = DaemonAction::Error("再接続先のホストが異なります。".to_owned());
+            state.restart_deadline = None;
+        } else if state.restart_deadline.take().is_some() {
+            // The bridge emits the acknowledgement before reopening the session.
+            // An earlier handshake queued before the command is not a restart.
+            state.daemon_action = DaemonAction::Restarted;
+        }
+    } else if changed_host && state.daemon_action.busy() {
+        state.restart_deadline = None;
+        state.daemon_action = DaemonAction::Error("再接続先のホストが異なります。".into());
+    } else if let DaemonAction::AwaitingUpdateRestart(expected) = &state.daemon_action {
+        state.restart_deadline = None;
+        let actual = info.version.clone().unwrap_or_default();
+        state.daemon_action = if expected.is_empty() || expected == &actual {
+            DaemonAction::Updated(actual)
+        } else {
+            let observed = if actual.is_empty() { "不明" } else { &actual };
+            DaemonAction::Error(format!(
+                "更新後のバージョンが一致しません。期待値: {expected}、実際: {observed}"
+            ))
+        };
+    } else if changed_host {
+        state.daemon_action = DaemonAction::Idle;
+    }
+    state.server_info = Some(info);
+    if changed_host {
+        state.confirm_restart = false;
+        state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
+        state.host_providers = None;
+    }
+}
+
+pub(crate) fn supports_daemon_update(state: &State) -> bool {
+    state
+        .server_info
+        .as_ref()
+        .is_some_and(|info| info.features.contains("daemonSelfUpdate"))
+}
+
+fn send_host_command(state: &State, command: BridgeCommand) -> bool {
+    state.is_connected()
+        && state
+            .bridge_commands
+            .as_ref()
+            .is_some_and(|commands| commands.send(command).is_ok())
+}
+
+pub(crate) fn request_daemon_restart(state: &mut State) {
+    state.confirm_restart = false;
+    let Some(server_id) = host_id(state).map(str::to_owned) else {
+        return;
+    };
+    if state.daemon_action.busy() {
+        return;
+    }
+    state.daemon_action = if send_host_command(
+        state,
+        BridgeCommand::RestartDaemon {
+            server_id: server_id.clone(),
+        },
+    ) {
+        DaemonAction::Restarting(server_id)
+    } else {
+        DaemonAction::Error("再起動リクエストの送信に失敗しました。Paseoは自動的に再接続します。ホストがオンラインになったら再試行してください。".to_owned())
+    };
+}
+
+pub(crate) fn request_daemon_update(state: &mut State) {
+    if !supports_daemon_update(state) || state.daemon_action.busy() {
+        return;
+    }
+    state.confirm_restart = false;
+    let Some(server_id) = host_id(state).map(str::to_owned) else {
+        return;
+    };
+    state.daemon_action = if send_host_command(state, BridgeCommand::UpdateDaemon { server_id }) {
+        DaemonAction::Updating(paseo_protocol::DaemonUpdatePhase::Starting)
+    } else {
+        DaemonAction::Error("更新リクエストの送信に失敗しました。".to_owned())
+    };
+}
+
+#[allow(dead_code)] // Called by the upcoming providers settings page.
+pub(crate) fn request_host_providers(state: &mut State) {
+    state.host_providers = if !state.live_mode {
+        Some(Ok(vec![HostProviderView {
+            id: "claude".to_owned(),
+            label: "Claude".to_owned(),
+            status: "ready".to_owned(),
+            enabled: Some(true),
+            error: None,
+            model_count: 1,
+            description: None,
+        }]))
+    } else if send_host_command(state, BridgeCommand::FetchHostProviders) {
+        None
+    } else {
+        Some(Err("ホストが利用できません".to_owned()))
+    };
+}
+
 /// Opens the Settings page in place of the workspace shell, on its 一般 section as upstream's
 /// `/settings` route redirects to `general` on desktop.
 pub(crate) fn open_settings(state: &mut State) {
+    state.confirm_restart = false;
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
     state.page = Page::Settings;
@@ -2854,16 +3188,52 @@ pub(crate) fn open_settings(state: &mut State) {
 
 /// Shows one section of the Settings page.
 pub(crate) fn select_settings_section(state: &mut State, section: SettingsSection) {
+    state.confirm_restart = false;
+    state.appearance_drafts = AppearanceDrafts::from(&state.settings);
+    state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
     state.settings_section = section;
 }
 
 /// Pins the shell's palette to light or dark, or makes it follow the system again.
 pub(crate) fn set_theme_preference(state: &mut State, preference: ThemePreference) {
-    state.theme_preference = preference;
+    update_settings(state, |settings| {
+        settings.theme = match preference {
+            ThemePreference::System => ThemeSetting::Auto,
+            ThemePreference::Light => ThemeSetting::Light,
+            ThemePreference::Dark => ThemeSetting::Dark,
+        };
+    });
+}
+
+fn sync_theme(state: &mut State) {
+    state.theme_preference = match state.settings.theme {
+        ThemeSetting::Auto => ThemePreference::System,
+        ThemeSetting::Light => ThemePreference::Light,
+        ThemeSetting::Dark => ThemePreference::Dark,
+    };
+}
+
+pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings)) {
+    let mut before = state.settings.clone();
+    before.sanitize();
+    f(&mut state.settings);
+    state.settings.sanitize();
+    if state.settings != before {
+        state.prefs.set_app_settings(&state.settings);
+    }
+    sync_theme(state);
+}
+
+pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) {
+    state.settings = prefs.app_settings();
+    state.appearance_drafts = AppearanceDrafts::from(&state.settings);
+    state.prefs = prefs;
+    sync_theme(state);
 }
 
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
+    state.confirm_restart = false;
     state.page = Page::Workspace;
 }
 
@@ -2979,5 +3349,66 @@ pub(crate) fn sample_permission(state: &State) -> PermissionRequest {
         tool_name: "Bash".to_owned(),
         summary: "Run cargo test -p paseo-desktop".to_owned(),
         detail: "The mock agent requests permission to run the desktop crate's test suite. Approving or denying only records UI intent.".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn host_display_label_and_rename_preserve_other_hosts() {
+        let mut state = State::default();
+        assert_eq!(host_display_label(&state), "local mock endpoint");
+        state.host_name = TextEdit::new("unknown");
+        rename_host(&mut state);
+        assert!(state.prefs.get(HOST_LABELS_KEY).is_none());
+
+        state
+            .prefs
+            .set(HOST_LABELS_KEY, serde_json::json!({"other": "別のホスト"}));
+        let mut info = ServerInfoView {
+            server_id: "id".into(),
+            ..Default::default()
+        };
+        apply_server_info(&mut state, info.clone());
+        assert_eq!(host_display_label(&state), "local mock endpoint");
+        info.hostname = Some("machine".into());
+        apply_server_info(&mut state, info);
+        assert_eq!(host_display_label(&state), "machine");
+
+        state.host_name = TextEdit::new("  マイホスト  ");
+        rename_host(&mut state);
+        assert_eq!(host_display_label(&state), "マイホスト");
+        assert_eq!(
+            state.prefs.get(HOST_LABELS_KEY).unwrap()["id"],
+            "マイホスト"
+        );
+        state.host_name = TextEdit::new("  ");
+        rename_host(&mut state);
+        assert_eq!(host_display_label(&state), "machine");
+        assert_eq!(
+            state.prefs.get(HOST_LABELS_KEY),
+            Some(&serde_json::json!({"other": "別のホスト"}))
+        );
+    }
+
+    #[test]
+    fn host_providers_mock_and_live_request() {
+        let mut state = State::default();
+        request_host_providers(&mut state);
+        let providers = state.host_providers.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "claude");
+
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        state.live_mode = true;
+        request_host_providers(&mut state);
+        assert!(state.host_providers.is_none());
+        assert_eq!(
+            received.try_recv().unwrap(),
+            BridgeCommand::FetchHostProviders
+        );
     }
 }

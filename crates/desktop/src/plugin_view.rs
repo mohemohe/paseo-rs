@@ -59,7 +59,7 @@ pub(crate) fn plugin_panel_tab(
                 text("このプラグインパネルは実行されていません")
                     .key("live-plugin-panels-empty")
                     .role("status")
-                    .font(type_scale::BASE)
+                    .font(type_scale::base())
                     .color(palette.theme.foreground_muted)
                     .w_full()
                     .wrap(),
@@ -111,12 +111,12 @@ fn mock_counter_panel(state: &State, palette: &PluginPalette) -> El {
         .fill(t.surface0)
         .child(
             text("Plugin counter")
-                .font(type_scale::XL)
+                .font(type_scale::xl())
                 .color(t.foreground),
         )
         .child(
             text("Workspace panel surface for the approved local-plugin slice")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .w_full()
                 .wrap(),
@@ -124,7 +124,7 @@ fn mock_counter_panel(state: &State, palette: &PluginPalette) -> El {
         .child(
             text(format!("Workspace: {workspace_name}"))
                 .key("counter-workspace")
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground)
                 .w_full()
                 .wrap(),
@@ -132,7 +132,7 @@ fn mock_counter_panel(state: &State, palette: &PluginPalette) -> El {
         .child(
             text(format!("Handled by: {handled_by}"))
                 .key("counter-handled-by")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .w_full()
                 .wrap(),
@@ -152,7 +152,7 @@ fn mock_counter_panel(state: &State, palette: &PluginPalette) -> El {
         .child(
             text("Local mock: increment events are recorded in UI state only.")
                 .key("counter-mock-note")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.status_warning)
                 .w_full()
                 .wrap(),
@@ -198,7 +198,7 @@ fn plugin_runtime_content(
                 "ほかに {} 件の診断があります",
                 plugin.diagnostics.len() - 3
             ))
-            .font(type_scale::SM)
+            .font(type_scale::sm())
             .color(palette.theme.status_warning)
             .w_full()
             .wrap(),
@@ -262,7 +262,7 @@ fn loading_text(key: String, message: &str, palette: &PluginPalette) -> El {
     text(message.to_owned())
         .key(key)
         .role("status")
-        .font(type_scale::SM)
+        .font(type_scale::sm())
         .color(palette.theme.foreground_muted)
         .w_full()
         .wrap()
@@ -292,7 +292,7 @@ fn neutral_node(node: &NeutralNode, context: NeutralContext<'_>, depth: usize) -
     if depth > 64 {
         return text("Plugin UI is too deeply nested")
             .key(format!("{}-depth", context.path))
-            .font(type_scale::SM)
+            .font(type_scale::sm())
             .color(context.palette.theme.status_danger)
             .w_full()
             .wrap();
@@ -301,7 +301,7 @@ fn neutral_node(node: &NeutralNode, context: NeutralContext<'_>, depth: usize) -
         NeutralNode::Empty => el().key(context.path).size(0.0, 0.0),
         NeutralNode::Text { text: value } => text(value.clone())
             .key(context.path)
-            .font(type_scale::BASE)
+            .font(type_scale::base())
             .color(context.palette.theme.foreground)
             .w_full()
             .wrap(),
@@ -393,7 +393,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             let content = markdown_text(&plain_text(children));
             text(content)
                 .key(path.clone())
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(palette.theme.foreground)
                 .w_full()
                 .wrap()
@@ -575,7 +575,7 @@ fn style_color(style: &BTreeMap<String, Value>, key: &str) -> Option<Color> {
 }
 
 fn text_font(style: &BTreeMap<String, Value>) -> rune::TextStyle {
-    let size = style_number(style, "fontSize").unwrap_or(type_scale::BASE.size);
+    let size = style_number(style, "fontSize").unwrap_or(type_scale::base().size);
     let weight = style
         .get("fontWeight")
         .and_then(|value| {
@@ -583,7 +583,7 @@ fn text_font(style: &BTreeMap<String, Value>) -> rune::TextStyle {
                 .as_f64()
                 .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
         })
-        .unwrap_or(f64::from(type_scale::BASE.weight)) as f32;
+        .unwrap_or(f64::from(type_scale::base().weight)) as f32;
     rune::TextStyle::new(size, weight)
 }
 
@@ -660,7 +660,7 @@ fn error_text(key: String, message: String, palette: &PluginPalette) -> El {
         .key(key)
         .role("alert")
         .label(message)
-        .font(type_scale::SM)
+        .font(type_scale::sm())
         .color(palette.theme.status_danger)
         .w_full()
         .wrap()

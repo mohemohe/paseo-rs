@@ -32,7 +32,7 @@ const MAX_TOOL_DETAIL_CHARS: usize = 4_000;
 pub enum TimelineKind {
     User,
     Assistant,
-    /// A reasoning (thinking) chunk, drawn as upstream's collapsed "Thinking" row.
+    /// A reasoning (thinking) chunk, drawn as a "Thinking" row.
     Reasoning,
     Tool,
     #[default]
@@ -1551,10 +1551,10 @@ pub fn stamp_completed_turn_metrics(
 }
 
 /// Upstream `isGroupableToolCall`: tool calls and thoughts fold into runs, except plans and
-/// the speak tool.
-fn is_work(row: &TimelineEntry) -> bool {
+/// the speak tool and thoughts set to open by default.
+fn is_work(row: &TimelineEntry, auto_expand_reasoning: bool) -> bool {
     match row.kind {
-        TimelineKind::Reasoning => true,
+        TimelineKind::Reasoning => !auto_expand_reasoning,
         TimelineKind::Tool => row.tool.as_ref().is_none_or(|tool| {
             tool.kind != ToolKind::Plan && !tool.name.trim().eq_ignore_ascii_case("speak")
         }),
@@ -1629,6 +1629,14 @@ pub(crate) fn gap_between(item: &StreamItem<'_>, below: &StreamItem<'_>) -> f32 
 /// What the timeline draws for `rows`: each turn's items, a footer under each finished turn
 /// with a reply or tool work, and the working indicator while `turn_open`.
 pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem<'_>> {
+    present_with_reasoning(rows, turn_open, false)
+}
+
+pub(crate) fn present_with_reasoning(
+    rows: &[TimelineEntry],
+    turn_open: bool,
+    auto_expand_reasoning: bool,
+) -> Vec<StreamItem<'_>> {
     let mut turns: Vec<&[TimelineEntry]> = Vec::new();
     let mut start = 0;
     for index in 1..rows.len() {
@@ -1658,7 +1666,7 @@ pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem
             .rposition(|row| row.kind == TimelineKind::Assistant && row.tool.is_none());
         let mut work: Vec<&TimelineEntry> = Vec::new();
         for (index, row) in turn.iter().enumerate() {
-            if is_work(row) {
+            if is_work(row, auto_expand_reasoning) {
                 work.push(row);
                 continue;
             }
@@ -1681,7 +1689,10 @@ pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem
                 },
                 TimelineKind::Tool | TimelineKind::Reasoning => StreamItem::Work {
                     run: vec![row],
-                    thinking: false,
+                    thinking: open
+                        && index + 1 == turn.len()
+                        && row.kind == TimelineKind::Reasoning
+                        && row.streaming,
                 },
                 _ if row.notice.is_some() => StreamItem::Notice(row),
                 _ => StreamItem::Marker(row),
@@ -2115,6 +2126,16 @@ mod tests {
             chunk(3, TimelineKind::Assistant, "\n", Some("m1")),
         );
         assert_eq!(bodies(&rows), ["a\n\n"]);
+    }
+
+    #[test]
+    fn auto_expand_reasoning_separates_thoughts_from_tools_and_preserves_loading() {
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, tool(1, "call", ToolStatus::Completed, None));
+        apply_live_row(&mut rows, chunk(2, TimelineKind::Reasoning, "考え", None));
+        let items = present_with_reasoning(&rows, true, true);
+        assert!(matches!(&items[0], StreamItem::Work { run, thinking: false } if run.len() == 1));
+        assert!(matches!(&items[1], StreamItem::Work { run, thinking: true } if run.len() == 1));
     }
 
     #[test]
