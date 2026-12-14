@@ -15,8 +15,14 @@ use crate::services::DaemonServices;
 #[path = "project_icon.rs"]
 mod icon;
 
-pub(super) fn icon_revision(home: &Path, project: &ProjectRecord) -> Option<String> {
-    icon::resolve(home, project).map(|(source, icon)| icon::revision(source, &icon))
+pub(super) fn icon_revision(home: &Path, project: &ProjectRecord) -> String {
+    match icon::resolve(home, project) {
+        Some((source, icon)) => icon::revision(source, &icon),
+        None => match &project.custom_icon_revision {
+            Some(revision) => format!("custom:none:{revision}"),
+            None => "automatic:none:v1".to_owned(),
+        },
+    }
 }
 
 fn active_project(inner: &WorkspaceServiceInner, id: &str) -> Result<ProjectRecord, String> {
@@ -203,7 +209,9 @@ impl WorkspaceService {
             let home = services.paseo_home.clone();
             let id = project_id.clone();
             let _ = tokio::task::spawn_blocking(move || icon::delete(&home, &id)).await;
-            publish_project(&self.inner, &project_id, None).await;
+            if matches!(result, Ok((_, true))) {
+                publish_project(&self.inner, &project_id, None).await;
+            }
         }
         ctx.send_session(SessionOutboundMessage::ProjectRemoveResponse {
             payload: Box::new(ProjectRemoveResponsePayload {
@@ -211,7 +219,7 @@ impl WorkspaceService {
                 project_id,
                 accepted: result.is_ok(),
                 error: result.as_ref().err().cloned().into(),
-                removed_workspace_ids: result.unwrap_or_default(),
+                removed_workspace_ids: result.unwrap_or_default().0,
             }),
         })
         .await;

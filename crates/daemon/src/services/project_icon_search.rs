@@ -45,6 +45,12 @@ const IGNORED: &[&str] = &[
     "__tests__",
 ];
 
+pub(super) struct Candidate {
+    pub target: PathBuf,
+    // Upstream infers the MIME type from the matched filename, even for links.
+    pub extension: &'static str,
+}
+
 struct Search {
     home: PathBuf,
     dirs: usize,
@@ -52,8 +58,15 @@ struct Search {
 }
 
 impl Search {
+    fn allowed(&self, path: &Path) -> bool {
+        match path.strip_prefix(&self.home) {
+            Ok(relative) => relative.starts_with("worktrees"),
+            Err(_) => true,
+        }
+    }
+
     fn list(&mut self, dir: &Path) -> Vec<fs::DirEntry> {
-        if self.dirs == 0 || self.entries == 0 || dir.starts_with(&self.home) {
+        if self.dirs == 0 || self.entries == 0 || !self.allowed(dir) {
             return Vec::new();
         }
         self.dirs -= 1;
@@ -66,7 +79,7 @@ impl Search {
         entries
     }
 
-    fn scan(&mut self, dir: &Path, depth: usize) -> Option<PathBuf> {
+    fn scan(&mut self, dir: &Path, depth: usize) -> Option<Candidate> {
         let entries = self.list(dir);
         let mut candidates = Vec::new();
         let mut children = Vec::new();
@@ -78,7 +91,7 @@ impl Search {
             let Some(name) = name.to_str() else { continue };
             if kind.is_dir() && depth > 0 && !IGNORED.contains(&name) {
                 children.push(entry.path());
-            } else if kind.is_file()
+            } else if (kind.is_file() || kind.is_symlink())
                 && let Some(rank) =
                     PATTERNS
                         .iter()
@@ -88,14 +101,18 @@ impl Search {
                             }
                             None => name == *pattern,
                         })
+                && let Ok(target) = entry.path().canonicalize()
+                && self.allowed(&target)
+                && target.is_file()
+                && let Some((_, extension)) = PATTERNS[rank].rsplit_once('.')
             {
-                candidates.push((rank, entry.path()));
+                candidates.push((rank, Candidate { target, extension }));
             }
         }
         candidates
             .into_iter()
             .min_by_key(|(rank, _)| *rank)
-            .map(|(_, path)| path)
+            .map(|(_, candidate)| candidate)
             .or_else(|| {
                 children
                     .into_iter()
@@ -103,7 +120,7 @@ impl Search {
             })
     }
 
-    fn priority(&mut self, base: &Path) -> Option<PathBuf> {
+    fn priority(&mut self, base: &Path) -> Option<Candidate> {
         PRIORITY.iter().find_map(|name| {
             let dir = base.join(name).canonicalize().ok()?;
             if !dir.starts_with(base) {
@@ -114,14 +131,14 @@ impl Search {
     }
 }
 
-pub(super) fn find(home: &Path, root: &Path) -> Option<PathBuf> {
+pub(super) fn find(home: &Path, root: &Path) -> Option<Candidate> {
     let root = root.canonicalize().ok()?;
     let mut search = Search {
         home: home.canonicalize().ok()?,
         dirs: 256,
         entries: 8192,
     };
-    if root.starts_with(&search.home) {
+    if !search.allowed(&root) {
         return None;
     }
     if let Some(icon) = search.priority(&root) {

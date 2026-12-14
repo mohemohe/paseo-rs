@@ -304,6 +304,11 @@ async fn custom_icon_round_trip_validation_and_automatic() {
         assert!(reply["error"].is_string());
     }
     assert_eq!(client.icon(id).await, expected);
+    std::fs::write(&file, b"invalid").unwrap();
+    let missing = format!("custom:none:{}", rev.as_str().unwrap());
+    assert_eq!(client.projects().await[0]["projectIconRevision"], missing);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(client.projects().await[0]["projectIconRevision"], missing);
     assert_eq!(
         client.set_icon(id, json!({"type":"automatic"})).await["accepted"],
         true
@@ -314,9 +319,66 @@ async fn custom_icon_round_trip_validation_and_automatic() {
     assert_eq!(client.projects().await[0]["projectIconRevision"], automatic);
     assert_eq!(client.icon(id).await, expected);
     std::fs::write(favicon, vec![0; 32 * 1024 + 1]).unwrap();
-    assert!(client.projects().await[0]["projectIconRevision"].is_null());
+    assert_eq!(
+        client.projects().await[0]["projectIconRevision"],
+        "automatic:none:v1"
+    );
     assert!(client.icon(id).await.is_null());
     assert!(!file.exists());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_icon_search_allows_worktrees_and_blocks_daemon_state() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let worktree = home.path().join("worktrees/repo/branch");
+    let state = home.path().join("projects/icons");
+    for dir in [&worktree, &state] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("favicon.svg"), "<svg/>").unwrap();
+        let reply = client
+            .request(
+                json!({"type":"project_icon_request","cwd":dir}),
+                "project_icon_response",
+            )
+            .await;
+        if dir == &worktree {
+            assert_eq!(reply["icon"]["data"], "PHN2Zy8+");
+        } else {
+            assert!(reply["icon"].is_null(), "{reply}");
+        }
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_icon_search_checks_symlink_targets() {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    std::fs::create_dir(dir.path().join("public")).unwrap();
+    let link = dir.path().join("public/favicon.svg");
+    let request = json!({"type":"project_icon_request","cwd":dir.path()});
+    let blocked = home.path().join("private.svg");
+    std::fs::write(&blocked, "<svg/>").unwrap();
+    symlink(blocked, &link).unwrap();
+    let reply = client
+        .request(request.clone(), "project_icon_response")
+        .await;
+    assert!(reply["icon"].is_null(), "{reply}");
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(dir.path().join("shared"), "<svg/>").unwrap();
+    symlink("../shared", link).unwrap();
+    let reply = client.request(request, "project_icon_response").await;
+    assert_eq!(
+        reply["icon"],
+        json!({"mimeType":"image/svg+xml","data":"PHN2Zy8+"})
+    );
     daemon.shutdown().await.unwrap();
 }
 

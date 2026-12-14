@@ -96,38 +96,30 @@ struct SubscriberSnapshot {
 #[derive(Clone)]
 struct WorkspaceDelivery {
     outbound: crate::router::OutboundSender,
-    directory: Arc<DirectorySync>,
-    include_background: bool,
+    generation: Option<String>,
 }
 
 impl WorkspaceDelivery {
-    async fn send_session(&self, mut message: SessionOutboundMessage) -> bool {
-        if let SessionOutboundMessage::WorkspaceUpdate { payload } = &mut message {
-            let generation = match payload.as_mut() {
-                WorkspaceUpdateKind::Upsert { generation, .. } => generation,
-                WorkspaceUpdateKind::Remove {
-                    id,
-                    generation,
-                    seq,
-                    ..
-                } => {
-                    // Filter exits already have the live descriptor's sequence.
-                    // Actual archives share one tombstone across recipients.
-                    if seq.is_none() {
-                        *seq = Some(
-                            self.directory
-                                .workspaces
-                                .lock()
-                                .expect("workspace sync poisoned")
-                                .published_removal(id),
-                        );
-                    }
-                    generation
-                }
-            };
-            *generation = Some(self.directory.generation(self.include_background));
+    async fn send_update(&self, mut update: WorkspaceUpdateKind) -> bool {
+        let (generation, seq) = match &mut update {
+            WorkspaceUpdateKind::Upsert {
+                generation, seq, ..
+            }
+            | WorkspaceUpdateKind::Remove {
+                generation, seq, ..
+            } => (generation, seq),
+        };
+        if seq.is_some() {
+            *generation = self.generation.clone();
+            if generation.is_none() {
+                *seq = None;
+            }
         }
-        self.outbound.send_session(message).await
+        self.outbound
+            .send_session(SessionOutboundMessage::WorkspaceUpdate {
+                payload: Box::new(update),
+            })
+            .await
     }
 }
 
@@ -382,9 +374,11 @@ impl WorkspaceService {
                 subscription_id: ids.response_id.clone(),
                 ctx: WorkspaceDelivery {
                     outbound: ctx.subscription_outbound(&registration_id),
-                    directory: Arc::clone(&self.inner.directory),
-                    include_background: filter.as_ref().and_then(|f| f.include_background)
-                        == Some(true),
+                    generation: payload.sync.as_ref().map(|_| {
+                        self.inner
+                            .directory
+                            .generation(payload.include_background == Some(true))
+                    }),
                 },
                 filter,
                 delivered: HashSet::new(),
@@ -707,15 +701,15 @@ async fn broadcast_created(
     descriptor: &WorkspaceDescriptor,
 ) {
     announce_project(inner, &descriptor.project_id).await;
-    let (creator_has_subscription, seq) =
+    let creator_has_subscription =
         fan_out_upsert(inner, descriptor, Some(ctx.connection_id())).await;
     if !creator_has_subscription && descriptor.background != Some(true) {
         ctx.send_session(SessionOutboundMessage::WorkspaceUpdate {
             payload: Box::new(WorkspaceUpdateKind::Upsert {
                 subscription_id: None,
                 workspace: Box::new(descriptor.clone()),
-                generation: Some(inner.directory.generation(false)),
-                seq: Some(seq),
+                generation: None,
+                seq: None,
             }),
         })
         .await;
@@ -728,7 +722,7 @@ async fn fan_out_upsert(
     inner: &WorkspaceServiceInner,
     descriptor: &WorkspaceDescriptor,
     creator_connection: Option<u64>,
-) -> (bool, u64) {
+) -> bool {
     let seq = inner
         .directory
         .workspaces
@@ -785,12 +779,7 @@ async fn fan_out_upsert(
         } else {
             continue;
         };
-        let sent = subscriber
-            .ctx
-            .send_session(SessionOutboundMessage::WorkspaceUpdate {
-                payload: Box::new(payload),
-            })
-            .await;
+        let sent = subscriber.ctx.send_update(payload).await;
         if sent {
             visibility.push((subscriber.registration_id.clone(), matches));
         } else {
@@ -818,7 +807,7 @@ async fn fan_out_upsert(
             }
         }
     }
-    (creator_has_subscription, seq)
+    creator_has_subscription
 }
 
 /// Sends a `project.update` upsert for `project_id` to the sources that
@@ -2227,7 +2216,7 @@ fn project_descriptor(home: &Path, project: &ProjectRecord) -> WorkspaceProjectD
             Some(value) => OptionalNullable::Value(value.clone()),
             None => OptionalNullable::Null,
         },
-        project_icon_revision: project::icon_revision(home, project),
+        project_icon_revision: Some(project::icon_revision(home, project)),
         project_root_path: project.root_path.clone(),
         project_kind: match project.kind {
             paseo_core::registry::ProjectKind::Git => paseo_protocol::ProjectKind::Git,

@@ -373,7 +373,7 @@ impl WorkspaceService {
         &self,
         agents: &AgentService,
         project_id: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(Vec<String>, bool), String> {
         let inner = Arc::clone(&self.inner);
         let key = project_id.to_owned();
         let records = tokio::task::spawn_blocking(move || {
@@ -413,8 +413,7 @@ impl WorkspaceService {
             tokio::task::spawn_blocking(move || projects.remove(&key))
                 .await
                 .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            Ok::<_, String>(())
+                .map_err(|e| e.to_string())
         }
         .await;
         {
@@ -423,7 +422,7 @@ impl WorkspaceService {
                 started.remove(id);
             }
         }
-        self.publish_removals(&archived, project_id, result.is_ok())
+        self.publish_removals(&archived, project_id, matches!(result, Ok(true)))
             .await;
         // A partially failed unregister leaves the project and remaining
         // workspaces visible. Clear their transient archiving indicators.
@@ -433,7 +432,7 @@ impl WorkspaceService {
                 publisher.publish_agent_status(id).await;
             }
         }
-        result.map(|()| archived)
+        result.map(|removed| (archived, removed))
     }
 
     async fn finish_agent_archive(
@@ -486,6 +485,18 @@ impl WorkspaceService {
                 history.remove(id);
             }
         }
+        // Journal real archives once, even when nobody saw the workspace.
+        let removals: Vec<_> = {
+            let mut journal = self
+                .inner
+                .directory
+                .workspaces
+                .lock()
+                .expect("workspace sync poisoned");
+            ids.iter()
+                .map(|id| (id, journal.published_removal(id)))
+                .collect()
+        };
         let empty_project = if project_removed {
             None
         } else {
@@ -510,17 +521,18 @@ impl WorkspaceService {
                 .lock()
                 .expect("workspace subscribers mutex poisoned");
             for subscriber in subscribers.values_mut() {
-                let mut visible: Vec<_> = ids
+                let mut visible: Vec<_> = removals
                     .iter()
-                    .filter(|id| subscriber.delivered.remove(*id))
-                    .cloned()
+                    .copied()
+                    .filter(|(id, _)| subscriber.delivered.remove(*id))
+                    .map(|(id, seq)| (id.clone(), Some(seq)))
                     .collect();
                 if project_removed
                     && subscriber.visible_empty_projects.remove(project_id)
                     && visible.is_empty()
                 {
                     // Empty project rows have no workspace ID in fetch_workspaces.
-                    visible.push(project_id.to_owned());
+                    visible.push((project_id.to_owned(), None));
                 }
                 if visible.is_empty() {
                     continue;
@@ -538,16 +550,14 @@ impl WorkspaceService {
             }
         }
         for (ctx, subscription_id, visible) in recipients {
-            for id in visible {
-                ctx.send_session(SessionOutboundMessage::WorkspaceUpdate {
-                    payload: Box::new(WorkspaceUpdateKind::Remove {
-                        subscription_id: Some(subscription_id.clone()),
-                        id,
-                        empty_project: empty_project.clone(),
-                        removed_project_id: project_removed.then(|| project_id.to_owned()),
-                        generation: None,
-                        seq: None,
-                    }),
+            for (id, seq) in visible {
+                ctx.send_update(WorkspaceUpdateKind::Remove {
+                    subscription_id: Some(subscription_id.clone()),
+                    id,
+                    empty_project: empty_project.clone(),
+                    removed_project_id: project_removed.then(|| project_id.to_owned()),
+                    generation: None,
+                    seq,
                 })
                 .await;
             }

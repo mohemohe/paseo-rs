@@ -80,7 +80,7 @@ fn check_removal(page: &Value, id: &Value) {
 }
 
 #[tokio::test]
-async fn workspace_changes_match_creator_and_subscriber_versions_across_sessions() {
+async fn workspace_changes_stamp_only_sync_subscribers_across_sessions() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
@@ -105,12 +105,20 @@ async fn workspace_changes_match_creator_and_subscriber_versions_across_sessions
     assert_eq!(created["entries"].as_array().unwrap().len(), 1);
     assert_eq!(created["entries"][0]["id"], *id);
     assert_eq!(created["entries"][0]["syncSeq"], created["sync"]["headSeq"]);
-    for client in [&mut writer, &mut reader] {
-        let event = client.event("workspace_update").await;
-        check_event(&event, &created, "upsert");
-        assert_eq!(event["workspace"]["id"], *id);
-    }
+    let creator = writer.event("workspace_update").await;
+    check_unversioned(&creator, "upsert");
+    assert_eq!(creator["workspace"]["id"], *id);
+    let event = reader.event("workspace_update").await;
+    check_event(&event, &created, "upsert");
+    assert_eq!(event["workspace"]["id"], *id);
 
+    let mut legacy = Client::connect(&daemon, None).await;
+    legacy
+        .request(
+            json!({"type":"fetch_workspaces_request","filter":{"workspaceId":id},"subscribe":{}}),
+            "fetch_workspaces_response",
+        )
+        .await;
     let rename = writer
         .request(
             json!({"type":"workspace.title.set.request","workspaceId":id,"title":"Renamed"}),
@@ -118,6 +126,7 @@ async fn workspace_changes_match_creator_and_subscriber_versions_across_sessions
         )
         .await;
     assert_eq!(rename["accepted"], true);
+    check_unversioned(&legacy.event("workspace_update").await, "upsert");
     let event = reader.event("workspace_update").await;
     let renamed = workspaces(&mut writer, cursor(&created), false, false).await;
     check_event(&event, &renamed, "upsert");
@@ -142,6 +151,8 @@ async fn workspace_changes_match_creator_and_subscriber_versions_across_sessions
     let removed = workspaces(&mut reader, cursor(&renamed), false, false).await;
     check_removal(&removed, id);
     assert_eq!(removed["entries"], json!([]));
+    check_unversioned(&legacy.event("workspace_update").await, "upsert");
+    check_unversioned(&legacy.event("workspace_update").await, "remove");
     for client in [&mut reader, &mut writer] {
         let archiving = client.event("workspace_update").await;
         assert!(archiving["workspace"]["archivingAt"].is_string());
@@ -272,5 +283,81 @@ async fn project_changes_include_empty_projects_and_match_update_frames() {
     check_removal(&page, id);
     assert_eq!(event["projectId"], *id);
     assert_eq!(page["projects"], json!([]));
+    daemon.shutdown().await.unwrap();
+}
+
+fn check_unversioned(event: &Value, kind: &str) {
+    assert_eq!(event["kind"], kind, "{event}");
+    assert!(event.get("generation").is_none(), "{event}");
+    assert!(event.get("seq").is_none(), "{event}");
+}
+
+#[tokio::test]
+async fn archive_without_subscribers_sequences_removal_even_before_undo() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let ws = create(&mut client, &dir, false).await;
+    let id = &ws["id"];
+    let initial = workspaces(&mut client, json!({}), false, false).await;
+    archive(&mut client, id).await;
+    let undo = client
+        .request(
+            json!({"type":"workspace.archive.undo.request","workspaceId":id}),
+            "workspace.archive.undo.response",
+        )
+        .await;
+    assert_eq!(undo["accepted"], true);
+    let restored = workspaces(&mut client, cursor(&initial), false, false).await;
+    // Archiving, removal and restoration each consume a sequence.
+    assert_eq!(
+        restored["entries"][0]["syncSeq"],
+        initial["sync"]["headSeq"].as_u64().unwrap() + 3
+    );
+    archive(&mut client, id).await;
+    let removed = workspaces(&mut client, cursor(&restored), false, false).await;
+    check_removal(&removed, id);
+
+    let mut legacy = Client::connect(&daemon, None).await;
+    let page = legacy
+        .request(
+            json!({"type":"fetch_workspaces_request","subscribe":{}}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    let project = &ws["projectId"];
+    assert_eq!(page["emptyProjects"][0]["projectId"], *project);
+    let request = json!({"type":"project.remove.request","projectId":project});
+    assert_eq!(
+        client.request(request, "project.remove.response").await["accepted"],
+        true
+    );
+    let event = legacy.event("workspace_update").await;
+    check_unversioned(&event, "remove");
+    assert_eq!(event["id"], *project);
+    let after = workspaces(&mut client, cursor(&removed), false, false).await;
+    assert_eq!(cursor(&after), cursor(&removed));
+    assert_eq!(after["sync"]["removals"], json!([]));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removing_unknown_project_keeps_project_cursor() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let initial = projects(&mut client, json!({})).await;
+    let reply = client
+        .request(
+            json!({"type":"project.remove.request","projectId":"never-existed"}),
+            "project.remove.response",
+        )
+        .await;
+    assert_eq!(reply["accepted"], true);
+    assert_eq!(reply["removedWorkspaceIds"], json!([]));
+    let after = projects(&mut client, cursor(&initial)).await;
+    assert_eq!(cursor(&after), cursor(&initial));
+    assert_eq!(after["sync"]["removals"], json!([]));
     daemon.shutdown().await.unwrap();
 }

@@ -183,12 +183,12 @@ fn detect(bytes: &[u8]) -> (&'static str, Option<(u32, u32)>) {
 }
 
 pub(super) fn discover(home: &Path, root: &Path) -> Option<ProjectIcon> {
-    let path = search::find(home, root)?;
-    let bytes = bounded_read(&path, 32 * 1024)?;
+    let candidate = search::find(home, root)?;
+    let bytes = bounded_read(&candidate.target, 32 * 1024)?;
     let data = ico_png(&bytes).unwrap_or(&bytes);
     let mime = match detect(data) {
-        ("", _) if path.extension()? == "svg" => "image/svg+xml",
-        ("", _) if path.extension()? == "ico" => "image/x-icon",
+        ("", _) if candidate.extension == "svg" => "image/svg+xml",
+        ("", _) if candidate.extension == "ico" => "image/x-icon",
         (mime, Some((w, h))) if w == h => mime,
         _ => return None,
     };
