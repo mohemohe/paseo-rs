@@ -11,7 +11,7 @@ use rune::{Key, KeyEvent, Tx};
 
 use crate::autocomplete::{self, Kind, Token};
 use crate::bridge::BridgeCommand;
-use crate::composer::{controls_view, PROVIDER_CLAUDE};
+use crate::composer::controls_view;
 use crate::state::{ComposerDraftKey, State};
 use crate::view::COMPOSER_INPUT_KEY;
 
@@ -52,7 +52,7 @@ fn search(state: &State) -> Option<Search> {
             }
         }
         Some(ProviderDraftConfig {
-            provider: fork.map_or(PROVIDER_CLAUDE, |f| &f.provider).to_owned(),
+            provider: view.provider,
             cwd: cwd.clone(),
             model: view.model_id,
             mode_id: view.mode_id,

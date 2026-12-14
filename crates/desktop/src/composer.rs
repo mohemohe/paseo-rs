@@ -34,7 +34,7 @@ pub(crate) const FAILED_TO_CREATE_AGENT: &str = "エージェントの作成に�
 /// Upstream ja `composer.errors.failedToSend`.
 pub(crate) const FAILED_TO_SEND: &str = "メッセージの送信に失敗しました";
 
-/// The provider the desktop creates agents with (the MVP is Claude-only).
+/// Default provider on a paseo-rs daemon.
 pub const PROVIDER_CLAUDE: &str = "claude";
 /// Upstream `attachments/upload-limit.ts`: 50 MB per file.
 pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
@@ -49,7 +49,7 @@ const MAX_MESSAGE_THUMBNAILS: usize = 64;
 /// The controls a live agent reports in its snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentConfig {
-    /// The wire provider id (`claude`).
+    /// The wire provider id.
     pub provider: String,
     pub cwd: String,
     pub project: Option<ForkProject>,
@@ -226,6 +226,7 @@ pub struct ProviderCatalog {
     /// The daemon was still loading the provider (`status: "loading"`), as upstream's is
     /// right after it starts: its models come in a later snapshot, so the composer asks again.
     pub loading: bool,
+    pub error: Option<String>,
 }
 
 /// One control change the composer asks the daemon for.
@@ -400,6 +401,7 @@ impl std::fmt::Debug for OutgoingMessage {
 /// A new agent from a draft composer (`agent.create.request`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewAgentRequest {
+    pub provider: String,
     pub workspace_id: String,
     /// The draft's composer key (`draft:N`), echoed back with the outcome.
     pub draft_id: String,
@@ -438,6 +440,7 @@ impl std::fmt::Debug for NewAgentRequest {
 /// The draft config a `provider.controls.list.request` is asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftControlsQuery {
+    pub provider: String,
     pub workspace_id: String,
     pub draft_id: String,
     pub cwd: String,
@@ -479,6 +482,9 @@ pub struct ComposerNotice {
 /// A new agent's choices before it exists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftConfig {
+    pub provider: Option<String>,
+    // Freeze preferences per draft so editing another tab cannot change this one.
+    pub defaults: serde_json::Value,
     pub fork: Option<Box<ForkSetup>>,
     pub model: Option<String>,
     pub thinking_option_id: Option<String>,
@@ -488,6 +494,7 @@ pub struct DraftConfig {
     /// The toggle controls the draft's model offers.
     pub controls: Vec<ToggleControl>,
     /// The model the controls were asked for, once asked.
+    pub controls_provider: Option<String>,
     pub controls_model: Option<Option<String>>,
     /// The model `controls` were listed for: another model's controls are not shown or sent.
     pub controls_loaded: Option<Option<String>>,
@@ -538,6 +545,7 @@ pub(crate) fn open_fork_draft(
         thinking_option_id: config
             .thinking_option_id
             .or(config.runtime_thinking_option_id),
+        controls_provider: Some(config.provider.clone()),
         controls: config.toggles,
         controls_loaded: Some(model),
         options: config
@@ -680,7 +688,11 @@ pub(crate) struct Thumbnail {
 /// Pixel updates repaint directly, but a failed decode needs a new element tree.
 pub(crate) fn poll_thumbnail_errors(store: &mut ComposerStore) -> bool {
     let mut changed = false;
-    for tile in store.thumbnails.values_mut().chain(store.message_thumbnails.values_mut()) {
+    for tile in store
+        .thumbnails
+        .values_mut()
+        .chain(store.message_thumbnails.values_mut())
+    {
         if !tile.failure_reported && tile.failed() {
             tile.failure_reported = true;
             changed = true;
@@ -862,7 +874,7 @@ pub struct ComposerStore {
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
-    pub catalog: Option<ProviderCatalog>,
+    catalogs: Vec<ProviderCatalog>,
     pub(crate) catalog_requested: bool,
     /// The last catalogue request failed; it is asked again on a backoff.
     catalog_failed: bool,
@@ -910,7 +922,7 @@ impl Default for ComposerStore {
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
             overlays: BTreeMap::new(),
-            catalog: None,
+            catalogs: Vec::new(),
             catalog_requested: false,
             catalog_failed: false,
             catalog_retry: Retry::default(),
@@ -941,6 +953,17 @@ impl Default for ComposerStore {
 }
 
 impl ComposerStore {
+    /// Snapshot order is the menu order, including loading and failed providers.
+    pub fn provider_catalogues(&self) -> &[ProviderCatalog] {
+        &self.catalogs
+    }
+
+    pub fn catalogue(&self, provider: &str) -> Option<&ProviderCatalog> {
+        self.catalogs
+            .iter()
+            .find(|entry| entry.provider == provider)
+    }
+
     pub(crate) fn draft_tab(&self, key: &ComposerDraftKey, id: u32) -> WorkspaceTab {
         if self
             .drafts
@@ -957,7 +980,7 @@ impl ComposerStore {
     /// The store the headless app and tests start with: the mock Claude catalogue.
     pub(crate) fn mock() -> Self {
         Self {
-            catalog: Some(ProviderCatalog::mock_claude()),
+            catalogs: vec![ProviderCatalog::mock_claude()],
             ..Self::default()
         }
     }
@@ -992,7 +1015,7 @@ impl ComposerStore {
         self.attachments.clear();
         self.drafts.clear();
         self.overlays.clear();
-        self.catalog = None;
+        self.catalogs.clear();
         self.catalog_requested = false;
         self.catalog_failed = false;
         self.catalog_retry.reset();
@@ -1039,6 +1062,10 @@ impl ComposerStore {
 }
 
 impl ProviderCatalog {
+    fn needs_retry(&self) -> bool {
+        self.loading || self.error.is_some()
+    }
+
     /// Upstream's Claude catalogue (`model-manifest.ts`) for mock mode and the scenes.
     pub fn mock_claude() -> Self {
         let levels = |off: bool| {
@@ -1085,6 +1112,7 @@ impl ProviderCatalog {
             modes: mock_modes(),
             default_mode: Some("auto".to_owned()),
             loading: false,
+            error: None,
         }
     }
 
@@ -1242,6 +1270,7 @@ pub(crate) enum ControlTarget {
 /// What the composer toolbar shows: the selected values resolved against the catalogue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ControlsView {
+    pub provider: String,
     pub target: ControlTarget,
     /// The model menu's group header: the provider's label.
     pub provider_label: String,
@@ -1349,14 +1378,22 @@ fn offered_modes(modes: Vec<ModeChoice>) -> Vec<ModeChoice> {
 /// Upstream's Claude provider label when the catalogue names none.
 fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
     catalog
-        .and_then(|catalog| catalog.label.clone())
+        .map(|catalog| {
+            catalog
+                .label
+                .clone()
+                .unwrap_or_else(|| catalog.provider.clone())
+        })
         .unwrap_or_else(|| "Claude".to_owned())
 }
 
 fn model_label(model: Option<&ModelChoice>, id: Option<&str>, loading: bool) -> String {
     if loading {
         // Upstream ja modelSelector.loadingShort.
-        return id.map_or_else(|| "読み込み中".to_owned(), |id| format!("{id} · 読み込み中"));
+        return id.map_or_else(
+            || "読み込み中".to_owned(),
+            |id| format!("{id} · 読み込み中"),
+        );
     }
     match (model, id) {
         (Some(model), _) => model.label.clone(),
@@ -1369,26 +1406,40 @@ fn model_label(model: Option<&ModelChoice>, id: Option<&str>, loading: bool) -> 
 pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let key = state.selected_composer_key()?;
     let store = &state.compose;
-    let loading = state.live_mode
-        && state.is_connected()
-        && store
-            .catalog
-            .as_ref()
-            .is_none_or(|catalog| catalog.loading && catalog.models.is_empty());
+    let loading = |catalog: Option<&ProviderCatalog>| {
+        state.live_mode
+            && state.is_connected()
+            && (store.catalogs.is_empty()
+                || catalog.is_some_and(|c| c.loading && c.models.is_empty()))
+    };
     if key.is_draft() {
         let default = DraftConfig::default();
         let draft = store.drafts.get(&key).unwrap_or(&default);
         let provider = draft
             .fork
             .as_ref()
-            .map_or(PROVIDER_CLAUDE, |fork| fork.provider.as_str());
-        let catalog = store
-            .catalog
-            .as_ref()
-            .filter(|catalog| catalog.provider == provider);
-        let (model, mut model_id) = resolve_model(catalog, &[draft.model.as_deref()]);
+            .map(|f| f.provider.as_str())
+            .or(draft.provider.as_deref())
+            .or_else(|| {
+                draft.defaults["provider"]
+                    .as_str()
+                    .filter(|id| store.catalogue(id).is_some_and(|c| c.error.is_none()))
+            })
+            .unwrap_or(PROVIDER_CLAUDE);
+        let catalog = store.catalogue(provider);
+        let prefs = &draft.defaults["providerPreferences"][provider];
+        let remembered = prefs["model"]
+            .as_str()
+            .filter(|id| catalog.is_some_and(|c| c.model(id).is_some()));
+        let (model, mut model_id) =
+            resolve_model(catalog, &[draft.model.as_deref().or(remembered)]);
+        let effort = model.and_then(|m| {
+            prefs["thinkingByModel"][&m.id]
+                .as_str()
+                .filter(|id| m.thinking.iter().any(|choice| choice.id == *id))
+        });
         let (mut thinking, mut thinking_id) =
-            resolve_thinking(model, &[draft.thinking_option_id.as_deref()]);
+            resolve_thinking(model, &[draft.thinking_option_id.as_deref().or(effort)]);
         // A fork may name an alias or an effort the current catalogue no longer lists.
         // Keep the source choice until the user explicitly changes it.
         if draft.fork.is_some() {
@@ -1413,10 +1464,21 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
         let mode_id = draft
             .mode_id
             .clone()
-            .or_else(|| catalog.and_then(|catalog| catalog.default_mode.clone()));
+            .or_else(|| {
+                prefs["mode"]
+                    .as_str()
+                    .filter(|id| modes.iter().any(|m| m.id == *id))
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                catalog
+                    .and_then(|catalog| catalog.default_mode.clone())
+                    .filter(|id| modes.iter().any(|m| m.id == *id))
+            });
         // Until the selected model's controls arrive, the previous model's are neither shown
         // nor sent with the creation.
-        let loaded = draft.controls_loaded.as_ref() == Some(&model_id);
+        let loaded = draft.controls_provider.as_deref() == Some(provider)
+            && draft.controls_loaded.as_ref() == Some(&model_id);
         let toggles = draft
             .controls
             .iter()
@@ -1430,14 +1492,20 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
                 ..control.clone()
             })
             .collect();
-        let model_loading = loading && provider == PROVIDER_CLAUDE;
+        let model_loading = loading(catalog);
         return Some(ControlsView {
             target: ControlTarget::Draft(key),
-            provider_label: if provider == PROVIDER_CLAUDE {
-                provider_label(catalog)
-            } else {
-                provider.to_owned()
-            },
+            provider: provider.to_owned(),
+            provider_label: catalog.map_or_else(
+                || {
+                    if provider == PROVIDER_CLAUDE {
+                        "Claude".into()
+                    } else {
+                        provider.to_owned()
+                    }
+                },
+                |c| provider_label(Some(c)),
+            ),
             models: catalog
                 .map(|catalog| catalog.models.clone())
                 .unwrap_or_default(),
@@ -1453,11 +1521,12 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
         });
     }
     let agent = state.selected_agent()?;
+    let catalog = store.catalogue(&agent.config.provider);
     Some(agent_controls_view(
         agent,
-        store.catalog.as_ref(),
+        catalog,
         store.overlays.get(&agent.id),
-        loading && agent.config.provider == PROVIDER_CLAUDE,
+        loading(catalog),
     ))
 }
 
@@ -1521,6 +1590,7 @@ fn agent_controls_view(
             }
             None => provider_label(None),
         },
+        provider: config.provider.clone(),
         target: ControlTarget::Agent {
             agent_id: agent.id.clone(),
             provider: config.provider.clone(),
@@ -1561,6 +1631,80 @@ fn commit_change(config: &mut AgentConfig, change: &ConfigChange) {
     }
 }
 
+/// Select a listed model in an ordinary draft. Forks are pinned to their source.
+pub fn select_draft_model(state: &mut State, provider: &str, model: &str) {
+    let Some(key) = state
+        .selected_composer_key()
+        .filter(ComposerDraftKey::is_draft)
+    else {
+        return;
+    };
+    if state.compose.creating.contains_key(&key)
+        || state
+            .compose
+            .catalogue(provider)
+            .filter(|c| c.error.is_none())
+            .and_then(|c| c.model(model))
+            .is_none()
+    {
+        return;
+    }
+    let Some(view) = controls_view(state) else {
+        return;
+    };
+    if view.provider != provider {
+        if state
+            .compose
+            .drafts
+            .get(&key)
+            .is_some_and(|d| d.fork.is_some())
+        {
+            return;
+        }
+        state.compose.drafts.insert(
+            key,
+            DraftConfig {
+                provider: Some(provider.to_owned()),
+                defaults: state.prefs.create_agent_preferences().clone(),
+                ..Default::default()
+            },
+        );
+    }
+    apply_change(state, ConfigChange::Model(Some(model.to_owned())));
+}
+
+fn remember_choice(
+    state: &mut State,
+    provider: &str,
+    model: Option<&str>,
+    change: &ConfigChange,
+    live: bool,
+) {
+    match change {
+        ConfigChange::Model(Some(id)) => {
+            state
+                .prefs
+                .remember_agent_choices(provider, Some(id), None, None)
+        }
+        ConfigChange::Mode(mode) => {
+            state
+                .prefs
+                .remember_agent_choices(provider, None, Some(mode), None)
+        }
+        ConfigChange::Thinking(Some(effort)) => {
+            if let Some(id) = model {
+                state.prefs.remember_agent_choices(
+                    provider,
+                    live.then_some(id),
+                    None,
+                    Some((id, effort)),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Changes one control of the selected composer: the draft's choice, or (optimistically) the
 /// agent's config through the daemon.
 pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
@@ -1573,24 +1717,21 @@ pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
         // would show but never apply.
         ControlTarget::Draft(key) if state.compose.creating.contains_key(&key) => {}
         ControlTarget::Draft(key) => {
-            let catalog = state.compose.catalog.clone();
+            remember_choice(
+                state,
+                &view.provider,
+                view.model_id.as_deref(),
+                &change,
+                false,
+            );
             let draft = state.compose.drafts.entry(key).or_default();
+            draft.provider = Some(view.provider.clone());
             match change {
                 ConfigChange::Model(model) => {
-                    // Effort the new model lacks falls back to its default, as upstream's
-                    // draft does.
-                    let offered = model
-                        .as_deref()
-                        .and_then(|id| catalog.as_ref().and_then(|catalog| catalog.model(id)))
-                        .map(|model| model.thinking.clone())
-                        .unwrap_or_default();
-                    if draft
-                        .thinking_option_id
-                        .as_deref()
-                        .is_some_and(|id| !offered.iter().any(|choice| choice.id == id))
-                    {
-                        draft.thinking_option_id = None;
+                    if draft.fork.is_none() {
+                        draft.defaults = state.prefs.create_agent_preferences().clone();
                     }
+                    draft.thinking_option_id = None;
                     draft.model = model;
                 }
                 ConfigChange::Thinking(thinking) => draft.thinking_option_id = thinking,
@@ -1602,6 +1743,9 @@ pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
             ensure_draft_controls(state);
         }
         ControlTarget::Agent { agent_id, provider } => {
+            if !state.live_mode || !matches!(change, ConfigChange::Model(_)) {
+                remember_choice(state, &provider, view.model_id.as_deref(), &change, true);
+            }
             change_agent_config(state, &agent_id, &provider, change);
         }
     }
@@ -1711,6 +1855,12 @@ pub(crate) fn finish_config_change(
                 && let Some(agent) = state.agent_by_id_mut(agent_id)
             {
                 commit_change(&mut agent.config, &change);
+                if let ConfigChange::Model(Some(id)) = change {
+                    let provider = agent.config.provider.clone();
+                    state
+                        .prefs
+                        .remember_agent_choices(&provider, Some(&id), None, None);
+                }
             }
         }
     }
@@ -1780,7 +1930,7 @@ pub(crate) fn toggle_option(state: &mut State, key: &str) {
 /// failed request only [`retry_failed_requests`] asks again, on its backoff.
 pub(crate) fn ensure_catalog(state: &mut State) {
     if !state.live_mode
-        || state.compose.catalog.is_some()
+        || !state.compose.catalogs.is_empty()
         || state.compose.catalog_requested
         || state.compose.catalog_failed
         || !state.is_connected()
@@ -1807,31 +1957,41 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
     else {
         return;
     };
+    state
+        .compose
+        .drafts
+        .entry(key.clone())
+        .or_insert_with(|| DraftConfig {
+            defaults: state.prefs.create_agent_preferences().clone(),
+            ..Default::default()
+        });
     let Some(view) = controls_view(state) else {
         return;
     };
     let draft = state.compose.drafts.get(&key);
     let fork = draft.and_then(|draft| draft.fork.as_deref());
-    // This desktop's catalogue and draft-controls requests are Claude-only. Other
-    // providers keep their snapshot choices and opaque options.
-    if fork.is_some_and(|setup| setup.provider != PROVIDER_CLAUDE) {
+    if state.compose.catalogue(&view.provider).is_none() {
         return;
     }
-    let requested = draft.and_then(|draft| draft.controls_model.clone());
+    let requested = draft
+        .filter(|d| d.controls_provider.as_ref() == Some(&view.provider))
+        .and_then(|draft| draft.controls_model.clone());
     if requested.as_ref() == Some(&view.model_id) {
         return;
     }
     if !state.live_mode {
         let draft = state.compose.drafts.entry(key).or_default();
-        draft.controls = mock_controls(view.model_id.as_deref());
+        draft.controls_provider = Some(view.provider.clone());
+        draft.controls = if view.provider == PROVIDER_CLAUDE {
+            mock_controls(view.model_id.as_deref())
+        } else {
+            Vec::new()
+        };
         draft.controls_loaded = Some(view.model_id.clone());
         draft.controls_model = Some(view.model_id);
         return;
     }
-    if !state.is_connected()
-        || state.compose.catalog.is_none()
-        || state.compose.draft_controls_failed
-    {
+    if !state.is_connected() || state.compose.draft_controls_failed {
         return;
     }
     let Some(cwd) = fork.map(|setup| setup.cwd.clone()).or_else(|| {
@@ -1842,6 +2002,7 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
         return;
     };
     let query = DraftControlsQuery {
+        provider: view.provider.clone(),
         workspace_id: key.workspace_id.clone(),
         draft_id: key.agent_id.clone(),
         cwd,
@@ -1855,7 +2016,12 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
             .is_ok()
     });
     if sent {
-        state.compose.drafts.entry(key).or_default().controls_model = Some(view.model_id);
+        let draft = state.compose.drafts.entry(key).or_default();
+        if draft.controls_provider.as_ref() != Some(&view.provider) {
+            draft.controls_loaded = None;
+        }
+        draft.controls_provider = Some(view.provider);
+        draft.controls_model = Some(view.model_id);
     }
 }
 
@@ -1864,12 +2030,14 @@ pub(crate) fn draft_controls_loaded(
     state: &mut State,
     workspace_id: &str,
     draft_id: &str,
+    provider: &str,
     model: Option<String>,
     toggles: Vec<ToggleControl>,
 ) {
     state.compose.draft_controls_retry.reset();
     let key = ComposerDraftKey::new(workspace_id, draft_id);
     if let Some(draft) = state.compose.drafts.get_mut(&key)
+        && draft.controls_provider.as_deref() == Some(provider)
         && draft.controls_model.as_ref() == Some(&model)
     {
         draft.controls = toggles;
@@ -1883,10 +2051,12 @@ pub(crate) fn draft_controls_failed(
     state: &mut State,
     workspace_id: &str,
     draft_id: &str,
+    provider: &str,
     model: Option<String>,
 ) {
     let key = ComposerDraftKey::new(workspace_id, draft_id);
     if let Some(draft) = state.compose.drafts.get_mut(&key)
+        && draft.controls_provider.as_deref() == Some(provider)
         && draft.controls_model.as_ref() == Some(&model)
     {
         draft.controls_model = None;
@@ -1895,7 +2065,7 @@ pub(crate) fn draft_controls_failed(
 }
 
 /// The catalogue arrived (or the connection came back): drafts ask for their controls again.
-pub(crate) fn catalog_loaded(state: &mut State, catalog: ProviderCatalog) {
+pub(crate) fn catalog_loaded(state: &mut State, catalogs: Vec<ProviderCatalog>) {
     // The bridge has a separate control event queue per connection. Ignore replies
     // once disconnect has cancelled the outstanding request.
     if !state.compose.catalog_requested {
@@ -1903,17 +2073,17 @@ pub(crate) fn catalog_loaded(state: &mut State, catalog: ProviderCatalog) {
     }
     state.compose.catalog_requested = false;
     state.compose.catalog_failed = false;
-    if !catalog.loading {
+    if !catalogs.iter().any(ProviderCatalog::needs_retry) {
         state.compose.catalog_retry.reset();
     }
-    state.compose.catalog = Some(catalog);
+    state.compose.catalogs = catalogs;
     for draft in state.compose.drafts.values_mut() {
         draft.controls_model = None;
     }
     ensure_draft_controls(state);
 }
 
-/// The catalogue request failed (an error, a timeout, a snapshot without Claude, or a full
+/// The catalogue request failed (an error, a timeout, an empty snapshot, or a full
 /// command queue): it is asked again on a backoff instead of never.
 pub(crate) fn catalog_failed(state: &mut State) {
     if !state.compose.catalog_requested {
@@ -1936,9 +2106,9 @@ fn retry_catalog(state: &mut State, seconds: f64, tx: &mut Tx) {
     let wanted = state.compose.catalog_failed
         || state
             .compose
-            .catalog
-            .as_ref()
-            .is_some_and(|catalog| catalog.loading);
+            .catalogs
+            .iter()
+            .any(ProviderCatalog::needs_retry);
     if !state.live_mode || !wanted || state.compose.catalog_requested || !state.is_connected() {
         state.compose.catalog_retry.at = None;
         return;
@@ -1970,12 +2140,15 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 /// The connection dropped: nothing in flight will be answered.
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.completion = Default::default();
-    state.compose.retry_images.extend(state.compose.fetching_images.drain());
+    state
+        .compose
+        .retry_images
+        .extend(state.compose.fetching_images.drain());
     let reverted = !state.compose.overlays.is_empty();
     state.compose.overlays.clear();
     state.compose.drop_hover = false;
     if state.live_mode {
-        state.compose.catalog = None;
+        state.compose.catalogs.clear();
         if matches!(
             state.open_menu,
             Some(ShellMenu::ComposerModel | ShellMenu::ComposerThinking)
@@ -2717,6 +2890,7 @@ fn create_agent(
         })
         .unwrap_or_default();
     let mut request = NewAgentRequest {
+        provider: view.provider.clone(),
         workspace_id: key.workspace_id.clone(),
         draft_id: key.agent_id.clone(),
         agent_id: String::new(),
@@ -2831,6 +3005,7 @@ fn creation_fingerprint(
     let mut hasher = std::hash::DefaultHasher::new();
     request.workspace_id.hash(&mut hasher);
     request.cwd.hash(&mut hasher);
+    request.provider.hash(&mut hasher);
     request.model.hash(&mut hasher);
     request.mode_id.hash(&mut hasher);
     request.thinking_option_id.hash(&mut hasher);
@@ -2881,9 +3056,9 @@ fn create_mock_agent(
     let agent = AgentSession {
         id: agent_id.clone(),
         title,
-        provider: "Claude Code".to_owned(),
+        provider: view.provider_label.clone(),
         config: AgentConfig {
-            provider: PROVIDER_CLAUDE.to_owned(),
+            provider: request.provider.clone(),
             cwd: request.cwd.clone(),
             model: request.model.clone(),
             runtime_model: None,
@@ -3084,10 +3259,12 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
 
 pub(crate) fn can_withdraw(state: &State) -> bool {
     state.selected_composer_key().is_some_and(|key| {
-        !key.is_draft() && state.compose.pending_sends.values().any(|send| {
-            send.agent_id == key.agent_id && !send.accepted
-                && send.dispatch.state.load(Ordering::Relaxed) == SendDispatch::PENDING
-        })
+        !key.is_draft()
+            && state.compose.pending_sends.values().any(|send| {
+                send.agent_id == key.agent_id
+                    && !send.accepted
+                    && send.dispatch.state.load(Ordering::Relaxed) == SendDispatch::PENDING
+            })
     })
 }
 
@@ -3171,7 +3348,9 @@ fn request_message_image(state: &mut State, path: String) {
             return;
         }
         if state.bridge_commands.as_ref().is_some_and(|commands| {
-            commands.send(BridgeCommand::FetchMessageImage { path: path.clone() }).is_ok()
+            commands
+                .send(BridgeCommand::FetchMessageImage { path: path.clone() })
+                .is_ok()
         }) {
             return;
         }
@@ -3237,7 +3416,10 @@ pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state
             .compose
             .message_thumbnails
             .retain(|path, _| shown.contains(path.as_str()));
-        state.compose.retry_images.retain(|path| shown.contains(path.as_str()));
+        state
+            .compose
+            .retry_images
+            .retain(|path| shown.contains(path.as_str()));
     }
 }
 
@@ -3288,7 +3470,12 @@ fn put_back(
     withdrawn: bool,
 ) -> PutBack {
     let current = state.composer_text(key);
-    let current_ids: Vec<_> = state.compose.attachments.get(key).into_iter().flatten()
+    let current_ids: Vec<_> = state
+        .compose
+        .attachments
+        .get(key)
+        .into_iter()
+        .flatten()
         .map(|attachment| attachment.id)
         .collect();
     let previous = state.compose.restored.get(key).filter(|restored| {
@@ -3323,9 +3510,17 @@ fn put_back(
     let list = state.compose.attachments.entry(key.clone()).or_default();
     let newer = list.split_off(index);
     let mut seen: HashSet<_> = list.iter().map(|attachment| attachment.id).collect();
-    list.extend(attachments.into_iter().filter(|attachment| seen.insert(attachment.id)));
+    list.extend(
+        attachments
+            .into_iter()
+            .filter(|attachment| seen.insert(attachment.id)),
+    );
     let attachment_ids = list.iter().map(|attachment| attachment.id).collect();
-    list.extend(newer.into_iter().filter(|attachment| seen.insert(attachment.id)));
+    list.extend(
+        newer
+            .into_iter()
+            .filter(|attachment| seen.insert(attachment.id)),
+    );
     if list.is_empty() {
         state.compose.attachments.remove(key);
     }

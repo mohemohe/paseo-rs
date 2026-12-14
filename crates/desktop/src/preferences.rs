@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const DRAFTS_KEY: &str = "paseo-drafts";
+pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences";
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
 pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
@@ -113,6 +114,46 @@ impl PreferenceStore {
             );
         }
         self.set(DRAFTS_KEY, Value::String(doc.to_string()));
+    }
+
+    pub(crate) fn create_agent_preferences(&self) -> &Value {
+        self.get(CREATE_AGENT_PREFERENCES_KEY)
+            .unwrap_or(&Value::Null)
+    }
+
+    // Merge only explicit picks. The live effort picker also remembers the current
+    // model, while the draft picker only updates that model's thinking entry.
+    pub(crate) fn remember_agent_choices(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+        mode: Option<&str>,
+        thinking: Option<(&str, &str)>,
+    ) {
+        if self.corrupt {
+            return;
+        }
+        fn object(slot: &mut Value) -> &mut Value {
+            if !slot.is_object() {
+                *slot = json!({});
+            }
+            slot
+        }
+        let mut value = self.create_agent_preferences().clone();
+        let root = object(&mut value);
+        root["provider"] = json!(provider);
+        let providers = object(&mut root["providerPreferences"]);
+        let changes = object(&mut providers[provider]);
+        if let Some(model) = model {
+            changes["model"] = json!(model);
+        }
+        if let Some(mode) = mode {
+            changes["mode"] = json!(mode);
+        }
+        if let Some((model, effort)) = thinking {
+            object(&mut changes["thinkingByModel"])[model] = json!(effort);
+        }
+        self.set(CREATE_AGENT_PREFERENCES_KEY, value);
     }
 
     pub fn app_settings(&self) -> AppSettings {
@@ -516,6 +557,39 @@ mod tests {
     use crate::state::{
         State, ThemePreference, apply_preference_store, set_theme_preference, update_settings,
     };
+
+    #[test]
+    fn create_agent_choices_round_trip_and_preserve_unrelated_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.json");
+        let mut store = PreferenceStore::load(path.clone());
+        let mut expected = json!({
+            "provider":"claude",
+            "providerPreferences":{
+                "claude":{"mode":"plan"},
+                "codex":{
+                    "model":"old","thinkingByModel":{"old":"low"},
+                    "options":{"service_tier":"fast"},"future":true
+                }
+            },
+            "favoriteModels":[{"provider":"codex","modelId":"old"}],
+            "isolation":"worktree","launchTarget":{"kind":"chat"},"future":{"flag":1}
+        });
+        store.set(CREATE_AGENT_PREFERENCES_KEY, expected.clone());
+        store.remember_agent_choices("codex", Some("new"), None, None);
+        store.remember_agent_choices("codex", None, Some("full"), None);
+        store.remember_agent_choices("codex", None, None, Some(("new", "high")));
+        expected["provider"] = json!("codex");
+        let codex = &mut expected["providerPreferences"]["codex"];
+        codex["model"] = json!("new");
+        codex["mode"] = json!("full");
+        codex["thinkingByModel"]["new"] = json!("high");
+        let restored = PreferenceStore::load(path);
+        assert_eq!(
+            restored.get("@paseo:create-agent-preferences"),
+            Some(&expected)
+        );
+    }
 
     #[test]
     fn defaults_on_empty_store() {

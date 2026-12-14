@@ -8,7 +8,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use paseo_client::{
-    DaemonClient, agent_config_apply_request, new_request_id, provider_controls_list_request,
+    DaemonClient, agent_config_apply_request, list_provider_models_request,
+    list_provider_modes_request, new_request_id, provider_controls_list_request,
     providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
     set_agent_thinking_request,
 };
@@ -18,16 +19,17 @@ use paseo_protocol::workspace::{
 use paseo_protocol::{
     AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentOptionControl,
     AgentSessionConfig, AgentSnapshot, ImageAttachment, NormalizedAttachments, OptionalNullable,
-    ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, SendAgentMessageRequestPayload,
-    SessionInboundMessage, SessionOutboundMessage, UploadedFileRole, UuidString,
+    ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus,
+    SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage,
+    UploadedFileRole, UuidString,
 };
 use serde_json::Value;
 
 use crate::bridge::BridgeEvent;
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
-    ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE,
-    ProviderCatalog, ProviderNotice, SendDispatch, ThinkingChoice, ToggleControl, UploadedFile,
+    ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
+    ProviderNotice, SendDispatch, ThinkingChoice, ToggleControl, UploadedFile,
 };
 use crate::timeline::NoticeLevel;
 
@@ -417,12 +419,7 @@ fn creation_message(
             setup.history,
             setup.new_workspace,
         ),
-        None => (
-            PROVIDER_CLAUDE.to_owned(),
-            ProviderOptions::new(),
-            None,
-            None,
-        ),
+        None => (request.provider, ProviderOptions::new(), None, None),
     };
     options.extend(
         request
@@ -795,35 +792,80 @@ pub(crate) async fn fetch_provider_entries(
     }
 }
 
-/// The Claude entry of `get_providers_snapshot_request`.
+/// Resolve all enabled providers together so a loading provider cannot hide a ready one.
 pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<String>) -> BridgeEvent {
-    let failed = |message: String| BridgeEvent::ProvidersFailed { message };
-    let entries = match fetch_provider_entries(client, cwd.as_deref()).await {
+    let cwd = cwd.as_deref();
+    let entries = match fetch_provider_entries(client, cwd).await {
         Ok(entries) => entries,
-        Err(message) => return failed(message),
+        Err(message) => return BridgeEvent::ProvidersFailed { message },
     };
-    match entries
-        .into_iter()
-        .find(|entry| entry.provider == PROVIDER_CLAUDE)
-    {
-        // A provider the daemon could not load is retried like a failed request.
-        Some(entry)
-            if matches!(
-                entry.status,
-                paseo_protocol::ProviderStatus::Error | paseo_protocol::ProviderStatus::Unavailable
-            ) =>
-        {
-            failed(
-                entry
-                    .error
-                    .unwrap_or_else(|| "the Claude provider is unavailable".to_owned()),
-            )
+    let mut catalogs = Vec::new();
+    for mut entry in entries {
+        if !entry.is_enabled() || entry.status == ProviderStatus::Unavailable {
+            continue;
         }
-        Some(entry) => BridgeEvent::ProvidersLoaded {
-            catalog: provider_catalog(entry),
-        },
-        None => failed("the daemon lists no Claude provider".to_owned()),
+        if entry.status == ProviderStatus::Ready
+            && let Err(message) = complete_provider_entry(client, cwd, &mut entry).await
+        {
+            entry.status = ProviderStatus::Error;
+            entry.error = Some(message);
+        }
+        catalogs.push(provider_catalog(entry));
     }
+    if catalogs.is_empty() {
+        BridgeEvent::ProvidersFailed {
+            message: "the daemon lists no available providers".to_owned(),
+        }
+    } else {
+        BridgeEvent::ProvidersLoaded { catalogs }
+    }
+}
+
+/// An explicit empty list is authoritative. Only request fields omitted from a ready snapshot.
+async fn complete_provider_entry(
+    client: &mut DaemonClient,
+    cwd: Option<&str>,
+    entry: &mut ProviderSnapshotEntry,
+) -> Result<(), String> {
+    if entry.models.is_none() {
+        let id = new_request_id();
+        let request = list_provider_models_request(&id, &entry.provider, cwd);
+        match client
+            .request(request, &id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            SessionOutboundMessage::ListProviderModelsResponse { payload }
+                if payload.provider == entry.provider =>
+            {
+                if let Some(error) = payload.error.as_value() {
+                    return Err(error.clone());
+                }
+                entry.models = payload.models;
+            }
+            _ => return Err("unexpected daemon response to the provider models request".to_owned()),
+        }
+    }
+    if entry.modes.is_none() {
+        let id = new_request_id();
+        let request = list_provider_modes_request(&id, &entry.provider, cwd);
+        match client
+            .request(request, &id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            SessionOutboundMessage::ListProviderModesResponse { payload }
+                if payload.provider == entry.provider =>
+            {
+                if let Some(error) = payload.error.as_value() {
+                    return Err(error.clone());
+                }
+                entry.modes = payload.modes;
+            }
+            _ => return Err("unexpected daemon response to the provider modes request".to_owned()),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog {
@@ -851,6 +893,11 @@ pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog 
         })
         .collect();
     ProviderCatalog {
+        error: (entry.status == ProviderStatus::Error).then(|| {
+            entry
+                .error
+                .unwrap_or_else(|| format!("failed to load {}", entry.provider))
+        }),
         provider: entry.provider,
         label: entry.label,
         models,
@@ -861,7 +908,7 @@ pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog 
             .map(mode_choice)
             .collect(),
         default_mode: entry.default_mode_id.as_value().cloned(),
-        loading: entry.status == paseo_protocol::ProviderStatus::Loading,
+        loading: entry.status == ProviderStatus::Loading,
     }
 }
 
@@ -912,7 +959,7 @@ pub(crate) async fn fetch_draft_controls(
     let message = provider_controls_list_request(
         &request_id,
         ProviderDraftConfig {
-            provider: PROVIDER_CLAUDE.to_owned(),
+            provider: query.provider.clone(),
             cwd: query.cwd,
             mode_id: query.mode_id,
             model: query.model.clone(),
@@ -928,6 +975,7 @@ pub(crate) async fn fetch_draft_controls(
             if payload.error.as_value().is_none() =>
         {
             BridgeEvent::DraftControlsLoaded {
+                provider: query.provider,
                 workspace_id: query.workspace_id,
                 draft_id: query.draft_id,
                 model: query.model,
@@ -935,6 +983,7 @@ pub(crate) async fn fetch_draft_controls(
             }
         }
         _ => BridgeEvent::DraftControlsFailed {
+            provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
@@ -988,6 +1037,38 @@ mod tests {
     use crate::composer::{ForkProject, NewWorkspaceForm, WorkspaceIsolation};
     use serde_json::json;
 
+    fn draft_request(provider: &str) -> NewAgentRequest {
+        NewAgentRequest {
+            provider: provider.to_owned(),
+            workspace_id: "source".to_owned(),
+            draft_id: "draft:5".to_owned(),
+            agent_id: "creation-key".to_owned(),
+            cwd: "/repo/subdirectory".to_owned(),
+            model: Some("custom".to_owned()),
+            mode_id: Some("plan".to_owned()),
+            thinking_option_id: Some("high".to_owned()),
+            options: BTreeMap::from([("fast".to_owned(), false)]),
+            prompt: "continue".to_owned(),
+            images: vec![],
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn ordinary_creation_serializes_the_selected_provider() {
+        let message = creation_message(
+            draft_request("codex"),
+            None,
+            PreparedImages::default(),
+            None,
+            "request".to_owned(),
+        );
+        let json = serde_json::to_value(message).unwrap();
+        assert_eq!(json["config"]["provider"], "codex");
+        assert_eq!(json["config"]["model"], "custom");
+        assert_eq!(json["config"]["thinkingOptionId"], "high");
+    }
+
     #[test]
     fn fork_creation_serializes_the_same_initial_agent_for_both_destinations() {
         let history = json!({
@@ -999,19 +1080,7 @@ mod tests {
             Some(WorkspaceIsolation::Directory),
             Some(WorkspaceIsolation::Worktree),
         ] {
-            let request = NewAgentRequest {
-                workspace_id: "source".to_owned(),
-                draft_id: "draft:5".to_owned(),
-                agent_id: "creation-key".to_owned(),
-                cwd: "/repo/subdirectory".to_owned(),
-                model: Some("custom".to_owned()),
-                mode_id: Some("plan".to_owned()),
-                thinking_option_id: Some("high".to_owned()),
-                options: BTreeMap::from([("fast".to_owned(), false)]),
-                prompt: "continue".to_owned(),
-                images: vec![],
-                attachments: vec![],
-            };
+            let request = draft_request("claude");
             let setup = ForkSetup {
                 provider: "codex".to_owned(),
                 cwd: request.cwd.clone(),

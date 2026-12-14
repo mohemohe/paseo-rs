@@ -313,8 +313,7 @@ fn pump_until(
             (
                 rt.state
                     .compose
-                    .catalog
-                    .as_ref()
+                    .catalogue("claude")
                     .map(|catalog| catalog.models.len()),
                 &rt.state.compose.drafts,
                 crate::composer::selected_notice(&rt.state),

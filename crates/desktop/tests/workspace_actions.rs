@@ -233,6 +233,7 @@ async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory
     });
     let agent_id = new_request_id();
     send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
+        provider: "claude".to_owned(),
         workspace_id: id.clone(),
         draft_id: "draft:1".into(),
         agent_id: agent_id.clone(),

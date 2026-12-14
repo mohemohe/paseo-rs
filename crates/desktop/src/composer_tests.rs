@@ -120,7 +120,7 @@ fn fork_tab_seeds_before_controls_and_keeps_its_history_on_retry() {
 #[test]
 fn fork_uses_runtime_fallbacks_without_a_catalogue() {
     let (mut state, _received) = live_state();
-    state.compose.catalog = None;
+    state.compose.catalogs.clear();
     let source = state.selected_workspace.clone();
     let mut snapshot = snapshot_with_usage(serde_json::Value::Null);
     snapshot.model = paseo_protocol::RequiredNullable::null();
@@ -908,6 +908,7 @@ fn live_draft_send_creates_the_agent_and_selects_it_once_listed() {
             state,
             &query.workspace_id,
             &query.draft_id,
+            &query.provider,
             query.model.clone(),
             mock_controls(query.model.as_deref()),
         );
@@ -1382,10 +1383,10 @@ fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
         };
         fail_in_flight(&mut state, "closed");
         assert!(state.open_menu.is_none());
-        assert!(state.compose.catalog.is_none());
-        catalog_loaded(&mut state, ProviderCatalog::mock_claude());
+        assert!(state.compose.catalogs.is_empty());
+        catalog_loaded(&mut state, vec![ProviderCatalog::mock_claude()]);
         catalog_failed(&mut state);
-        assert!(state.compose.catalog.is_none());
+        assert!(state.compose.catalogs.is_empty());
         assert!(view_of(&state).models.is_empty());
 
         state.connection = ConnectionStatus::Connected {
@@ -1419,7 +1420,7 @@ fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
     let mut next = ProviderCatalog::mock_claude();
     next.models[0].id = "new-model".to_owned();
     next.models.truncate(1);
-    rt.update(move |state, _| catalog_loaded(state, next));
+    rt.update(move |state, _| catalog_loaded(state, vec![next]));
     let view = view_of(&rt.state);
     assert!(!view.model_loading);
     assert_eq!(view.models.len(), 1);
@@ -1444,9 +1445,9 @@ fn a_loading_catalogue_is_asked_for_again_until_ready() {
         ..ProviderCatalog::default()
     };
     rt.update(move |state, _| {
-        state.compose.catalog = None;
+        state.compose.catalogs.clear();
         ensure_catalog(state);
-        catalog_loaded(state, loading);
+        catalog_loaded(state, vec![loading]);
     });
     let view = view_of(&rt.state);
     assert!(view.model_loading);
@@ -1465,15 +1466,14 @@ fn a_loading_catalogue_is_asked_for_again_until_ready() {
         "nothing is asked while a request is out"
     );
 
-    rt.update(|state, _| catalog_loaded(state, ProviderCatalog::mock_claude()));
+    rt.update(|state, _| catalog_loaded(state, vec![ProviderCatalog::mock_claude()]));
     rt.update(|state, tx| retry_failed_requests(state, 100.0, tx));
     rt.update(|state, tx| retry_failed_requests(state, 200.0, tx));
     assert_eq!(fetches(&received), 0, "a ready catalogue is kept");
     assert!(
         rt.state
             .compose
-            .catalog
-            .as_ref()
+            .catalogue("claude")
             .is_some_and(|catalog| !catalog.models.is_empty())
     );
 }
@@ -1709,7 +1709,8 @@ fn thumbnail_glyph_only_appears_for_failed_decodes() {
     let mut valid = tiny_png();
     // Complete the fixture's PNG header with a one-pixel IDAT and IEND.
     valid.extend_from_slice(&[
-        0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137,
+        153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ]);
     for (bytes, failed) in [(valid, false), (b"garbage".to_vec(), true)] {
         let (mut state, _) = live_state();
@@ -1720,7 +1721,9 @@ fn thumbnail_glyph_only_appears_for_failed_decodes() {
         let mut rt = runtime(state);
         rt.frame(0.0);
         assert_eq!(
-            rt.elements().iter().any(|el| el.label.as_deref() == Some("画像を読み込めません")),
+            rt.elements()
+                .iter()
+                .any(|el| el.label.as_deref() == Some("画像を読み込めません")),
             failed
         );
     }
@@ -1741,12 +1744,18 @@ fn message_images_deduplicate_and_retry_after_disconnect() {
     }];
     load_message_thumbnails(&mut state, &entries);
     load_message_thumbnails(&mut state, &entries);
-    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
     fail_in_flight(&mut state, "offline");
     finish_message_image(&mut state, path.clone(), None);
     assert!(state.compose.message_thumbnails.is_empty());
     retry_message_images(&mut state);
-    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
     finish_message_image(&mut state, path.clone(), None);
     let thumbnail = &state.compose.message_thumbnails[&path];
     assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
@@ -1763,11 +1772,20 @@ fn poll_rebuilds_a_rendered_thumbnail_on_decode_failure_once() {
     let key = state.selected_composer_key().unwrap();
     let id = state.compose.attachments[&key][0].id;
     // Hold the decode result back until the first frame, independent of worker speed.
-    let image = state.compose.thumbnails.get_mut(&id).unwrap().image.take().unwrap();
+    let image = state
+        .compose
+        .thumbnails
+        .get_mut(&id)
+        .unwrap()
+        .image
+        .take()
+        .unwrap();
     let mut rt = runtime(state);
-    let glyph = |rt: &Runtime<State>| rt.elements().iter().any(|e| {
-        e.label.as_deref() == Some("画像を読み込めません")
-    });
+    let glyph = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("画像を読み込めません"))
+    };
     rt.frame(0.0);
     assert!(!glyph(&rt));
     assert!(image.wait().is_err());
@@ -1834,9 +1852,11 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
             .any(|element| element.label.as_deref() == Some("shot.png")),
         "the image's thumbnail"
     );
-    assert!(inside("image-only")
-        .iter()
-        .any(|element| element.label.as_deref() == Some("画像を読み込めません")));
+    assert!(
+        inside("image-only")
+            .iter()
+            .any(|element| element.label.as_deref() == Some("画像を読み込めません"))
+    );
     assert!(
         inside("files-only")
             .iter()
@@ -1856,7 +1876,7 @@ fn a_failed_catalogue_request_is_asked_again_on_a_backoff() {
             .count()
     };
     rt.update(|state, _| {
-        state.compose.catalog = None;
+        state.compose.catalogs.clear();
         ensure_catalog(state);
     });
     assert_eq!(fetches(&received), 1);
@@ -1869,7 +1889,7 @@ fn a_failed_catalogue_request_is_asked_again_on_a_backoff() {
     rt.update(|state, tx| retry_failed_requests(state, 11.0, tx));
     assert_eq!(fetches(&received), 1);
 
-    rt.update(|state, _| catalog_loaded(state, ProviderCatalog::mock_claude()));
+    rt.update(|state, _| catalog_loaded(state, vec![ProviderCatalog::mock_claude()]));
     rt.update(|state, tx| retry_failed_requests(state, 100.0, tx));
     rt.update(|state, tx| retry_failed_requests(state, 200.0, tx));
     assert_eq!(fetches(&received), 0, "a loaded catalogue is kept");
@@ -1891,7 +1911,13 @@ fn a_failed_draft_controls_request_is_asked_again() {
     };
     let query = queries(&received).pop().expect("a draft controls query");
     rt.update(move |state, _| {
-        draft_controls_failed(state, &query.workspace_id, &query.draft_id, query.model);
+        draft_controls_failed(
+            state,
+            &query.workspace_id,
+            &query.draft_id,
+            &query.provider,
+            query.model,
+        );
         ensure_draft_controls(state);
     });
     assert!(
@@ -2040,7 +2066,9 @@ fn idle_escape_withdraws_before_new_input_without_interrupting() {
     rt.update(move |state, _| {
         assert!(state.compose.pending_sends[&first].dispatch.withdrawn());
         assert!(state.compose.pending_sends[&second].dispatch.withdrawn());
-        state.selected_composer_mut().replace_text("newer".to_owned());
+        state
+            .selected_composer_mut()
+            .replace_text("newer".to_owned());
         add_image_bytes(state, Arc::from(&b"png"[..]));
         let key = state.selected_composer_key().unwrap();
         state.compose.attachments.get_mut(&key).unwrap().push(a);
@@ -2048,11 +2076,14 @@ fn idle_escape_withdraws_before_new_input_without_interrupting() {
             message_send_finished(state, id, false);
         }
     });
-    assert_eq!(rt.state.composer.text, "first
+    assert_eq!(
+        rt.state.composer.text,
+        "first
 
 second
 
-newer");
+newer"
+    );
     assert_eq!(rt.state.composer.anchor, rt.state.composer.text.len());
     assert_eq!(rt.state.composer.focus, rt.state.composer.anchor);
     let list = &rt.state.compose.attachments[&key];
@@ -2452,7 +2483,9 @@ fn missing_context_usage_frees_toolbar_space_for_agent_settings() {
 
 #[test]
 fn folded_model_menu_keeps_agent_settings_reachable() {
-    for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0] {
+    for width in [
+        360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0,
+    ] {
         let mut state = State::default();
         stream_selected(&mut state);
         let window = width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
@@ -2479,7 +2512,12 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
             let model = rect("composer-model");
             assert!(model[0] + model[2] <= controls[0] + controls[2]);
         }
-        for key in ["composer-attach", "composer-model", "interrupt", "composer-context"] {
+        for key in [
+            "composer-attach",
+            "composer-model",
+            "interrupt",
+            "composer-context",
+        ] {
             if key == "composer-context" && row[2] < 128.0 {
                 continue;
             }
@@ -2536,7 +2574,7 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
 #[test]
 fn folded_effort_is_disabled_while_loading() {
     let (mut state, _received) = live_state();
-    state.compose.catalog = None;
+    state.compose.catalogs.clear();
     let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
@@ -3223,4 +3261,103 @@ fn autocomplete_keys_precede_recall_submit_and_interrupt() {
         assert_eq!(rt.state.composer.text, "/compact ");
         assert!(popup(&rt.state).is_none());
     }
+}
+
+fn codex_catalog() -> ProviderCatalog {
+    let mut c = ProviderCatalog::mock_claude();
+    c.provider = "codex".into();
+    c.label = Some("Codex".into());
+    c.models.truncate(2);
+    c.models[0].id = "gpt-a".into();
+    c.models[1].id = "gpt-b".into();
+    c.modes.truncate(1);
+    c.modes[0].id = "sandbox".into();
+    c.default_mode = Some("sandbox".into());
+    c
+}
+
+#[test]
+fn codex_agent_menus_send_changes_for_its_provider() {
+    let (mut state, received) = live_state();
+    state.compose.catalogs.push(codex_catalog());
+    let agent = state.agent_by_id_mut("agent-claude").unwrap();
+    agent.config = AgentConfig {
+        provider: "codex".into(),
+        model: Some("gpt-a".into()),
+        ..Default::default()
+    };
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(view_of(&rt.state).modes[0].id, "sandbox");
+    for (trigger, row, expected) in [
+        (
+            "composer-model",
+            "composer-model-gpt-b",
+            ConfigChange::Model(Some("gpt-b".into())),
+        ),
+        (
+            "composer-thinking",
+            "composer-thinking-high",
+            ConfigChange::Thinking(Some("high".into())),
+        ),
+    ] {
+        rt.click(trigger);
+        assert!(rt.find(row).is_some());
+        rt.click(row);
+        let seq = match drain(&received).as_slice() {
+            [
+                BridgeCommand::SetAgentConfig {
+                    provider,
+                    change,
+                    seq,
+                    ..
+                },
+            ] => {
+                assert_eq!(provider, "codex");
+                assert_eq!(change, &expected);
+                *seq
+            }
+            other => panic!("{other:?}"),
+        };
+        rt.update(move |s, _| finish_config_change(s, "agent-claude", seq, None, None));
+    }
+    open_new_agent_tab(&mut rt.state);
+    let v = view_of(&rt.state);
+    assert_eq!(v.provider, "codex");
+    assert_eq!(v.model_id.as_deref(), Some("gpt-b"));
+    assert_eq!(v.thinking_id.as_deref(), Some("high"));
+}
+
+#[test]
+fn draft_preferences_are_scoped_validated_and_preserve_favorites() {
+    let mut state = State::default();
+    let key = crate::preferences::CREATE_AGENT_PREFERENCES_KEY;
+    let original = serde_json::json!({"provider":"codex","favoriteModels":[{"provider":"codex","modelId":"gpt-b"}],"future":42,
+        "providerPreferences":{"codex":{"model":"gone","mode":"gone","thinkingByModel":{"gpt-a":"gone"}}}});
+    state.prefs.set(key, original.clone());
+    open_new_agent_tab(&mut state);
+    assert_eq!(view_of(&state).provider, "claude");
+    state.compose.catalogs.push(codex_catalog());
+    open_new_agent_tab(&mut state);
+    let v = view_of(&state);
+    assert_eq!(v.model_id.as_deref(), Some("gpt-a"));
+    assert_eq!(v.mode_id.as_deref(), Some("sandbox"));
+    assert_eq!(v.thinking_id.as_deref(), Some("medium"));
+    select_draft_model(&mut state, "codex", "gpt-b");
+    apply_change(&mut state, ConfigChange::Thinking(Some("high".into())));
+    apply_change(&mut state, ConfigChange::Mode("sandbox".into()));
+    open_new_agent_tab(&mut state);
+    let v = view_of(&state);
+    assert_eq!(v.model_id.as_deref(), Some("gpt-b"));
+    assert_eq!(v.thinking_id.as_deref(), Some("high"));
+    assert_eq!(v.mode_id.as_deref(), Some("sandbox"));
+    select_draft_model(&mut state, "claude", "claude-sonnet-5-5");
+    assert_eq!(view_of(&state).provider, "claude");
+    let saved = state.prefs.create_agent_preferences();
+    assert_eq!(saved["favoriteModels"], original["favoriteModels"]);
+    assert_eq!(saved["future"], 42);
+    assert_eq!(
+        saved["providerPreferences"]["codex"]["thinkingByModel"]["gpt-b"],
+        "high"
+    );
 }

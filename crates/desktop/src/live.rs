@@ -349,36 +349,51 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
             }
-            BridgeEvent::ProvidersLoaded { catalog } => {
-                composer::catalog_loaded(state, catalog);
+            BridgeEvent::ProvidersLoaded { catalogs } => {
+                composer::catalog_loaded(state, catalogs);
             }
             BridgeEvent::ProvidersFailed { message } => {
                 eprintln!("paseo-desktop: the provider catalogue could not be read: {message}");
                 composer::catalog_failed(state);
             }
-            BridgeEvent::DirectorySuggestions { request_id, entries } => {
+            BridgeEvent::DirectorySuggestions {
+                request_id,
+                entries,
+            } => {
                 crate::completion::files_loaded(state, &request_id, entries);
             }
-            BridgeEvent::ListCommands { request_id, commands } => {
+            BridgeEvent::ListCommands {
+                request_id,
+                commands,
+            } => {
                 crate::completion::commands_loaded(state, &request_id, commands);
             }
             BridgeEvent::DraftControlsFailed {
+                provider,
                 workspace_id,
                 draft_id,
                 model,
             } => {
-                composer::draft_controls_failed(state, &workspace_id, &draft_id, model);
+                composer::draft_controls_failed(state, &workspace_id, &draft_id, &provider, model);
             }
             BridgeEvent::MessageSendFinished { send_id, accepted } => {
                 composer::message_send_finished(state, send_id, accepted);
             }
             BridgeEvent::DraftControlsLoaded {
+                provider,
                 workspace_id,
                 draft_id,
                 model,
                 toggles,
             } => {
-                composer::draft_controls_loaded(state, &workspace_id, &draft_id, model, toggles);
+                composer::draft_controls_loaded(
+                    state,
+                    &workspace_id,
+                    &draft_id,
+                    &provider,
+                    model,
+                    toggles,
+                );
             }
             BridgeEvent::AgentConfigFinished {
                 agent_id,

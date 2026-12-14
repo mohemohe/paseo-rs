@@ -618,16 +618,17 @@ pub enum BridgeEvent {
         request_id: String,
         commands: Option<Vec<AgentSlashCommand>>,
     },
-    /// The Claude entry of the providers snapshot.
+    /// Enabled providers from the current snapshot.
     ProvidersLoaded {
-        catalog: ProviderCatalog,
+        catalogs: Vec<ProviderCatalog>,
     },
-    /// The providers snapshot could not be read (or had no Claude entry).
+    /// The providers snapshot could not be read (or had no available providers).
     ProvidersFailed {
         message: String,
     },
     /// A draft's toggle controls for `model`.
     DraftControlsLoaded {
+        provider: String,
         workspace_id: String,
         draft_id: String,
         model: Option<String>,
@@ -635,6 +636,7 @@ pub enum BridgeEvent {
     },
     /// A draft's toggle controls for `model` could not be read.
     DraftControlsFailed {
+        provider: String,
         workspace_id: String,
         draft_id: String,
         model: Option<String>,
@@ -2332,6 +2334,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
             message: DISCONNECTED.to_owned(),
         }],
         BridgeCommand::FetchDraftControls(query) => vec![BridgeEvent::DraftControlsFailed {
+            provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
@@ -3971,6 +3974,7 @@ fn queue_catalog_command(
             message: FULL.to_owned(),
         },
         ControlCommand::FetchDraftControls(query) => BridgeEvent::DraftControlsFailed {
+            provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
@@ -8853,6 +8857,7 @@ mod disconnected_command_tests {
             },
             BridgeCommand::FetchProviders { cwd: None },
             BridgeCommand::FetchDraftControls(DraftControlsQuery {
+                provider: "claude".to_owned(),
                 workspace_id: "ws".to_owned(),
                 draft_id: "draft:1".to_owned(),
                 cwd: "/tmp".to_owned(),

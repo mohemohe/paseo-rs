@@ -1006,15 +1006,7 @@ fn model_menu(
     let glyph = if view.model_loading {
         &icons::LOADER_CIRCLE
     } else {
-        super::workspace::provider_icon(match &view.target {
-            ControlTarget::Agent { provider, .. } => provider,
-            ControlTarget::Draft(key) => state
-                .compose
-                .drafts
-                .get(key)
-                .and_then(|draft| draft.fork.as_ref())
-                .map_or(composer::PROVIDER_CLAUDE, |fork| fork.provider.as_str()),
-        })
+        super::workspace::provider_icon(&view.provider)
     };
     let help = if density.folded() {
         "エージェント設定"

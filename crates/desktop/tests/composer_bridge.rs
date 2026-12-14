@@ -264,6 +264,7 @@ impl Fixture {
 
     fn empty_agent(&self, draft_id: &str) -> String {
         self.create_agent(NewAgentRequest {
+            provider: "claude".to_owned(),
             workspace_id: self.workspace_id.clone(),
             draft_id: draft_id.to_owned(),
             agent_id: new_request_id(),
@@ -480,6 +481,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
     );
 
     let agent_id = fixture.create_agent(NewAgentRequest {
+        provider: "claude".to_owned(),
         workspace_id: fixture.workspace_id.clone(),
         draft_id: "draft:1".to_owned(),
         agent_id: new_request_id(),
@@ -541,6 +543,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
     // The same draft sent again after its answer was lost asks for the same agent: the daemon
     // creates no second one, and the draft becomes the agent it already created.
     fixture.send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
+        provider: "claude".to_owned(),
         workspace_id: fixture.workspace_id.clone(),
         draft_id: "draft:1".to_owned(),
         agent_id: agent_id.clone(),
@@ -573,6 +576,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
 
     // A refused creation names the draft.
     fixture.send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
+        provider: "claude".to_owned(),
         workspace_id: fixture.workspace_id.clone(),
         draft_id: "draft:2".to_owned(),
         agent_id: new_request_id(),
@@ -606,7 +610,10 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     let catalog = match wait_for_event(&fixture.bridge.events, |event| {
         matches!(event, BridgeEvent::ProvidersLoaded { .. })
     }) {
-        BridgeEvent::ProvidersLoaded { catalog } => catalog,
+        BridgeEvent::ProvidersLoaded { catalogs } => catalogs
+            .into_iter()
+            .find(|catalog| catalog.provider == "claude")
+            .expect("Claude catalogue"),
         _ => unreachable!(),
     };
     assert_eq!(catalog.provider, "claude");
@@ -624,6 +631,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
             .any(|mode| mode.id == "bypassPermissions")
     );
     fixture.send(BridgeCommand::FetchDraftControls(DraftControlsQuery {
+        provider: "claude".to_owned(),
         workspace_id: fixture.workspace_id.clone(),
         draft_id: "draft:7".to_owned(),
         cwd: fixture.cwd(),
@@ -635,11 +643,13 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
         matches!(event, BridgeEvent::DraftControlsLoaded { .. })
     }) {
         BridgeEvent::DraftControlsLoaded {
+            provider,
             draft_id,
             model,
             toggles,
             ..
         } => {
+            assert_eq!(provider, "claude");
             assert_eq!(draft_id, "draft:7");
             assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
             assert!(toggles.iter().any(|toggle| toggle.key == "fast_mode"));
@@ -649,6 +659,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     }
 
     let agent_id = fixture.create_agent(NewAgentRequest {
+        provider: "claude".to_owned(),
         workspace_id: fixture.workspace_id.clone(),
         draft_id: "draft:1".to_owned(),
         agent_id: new_request_id(),
