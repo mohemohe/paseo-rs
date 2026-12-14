@@ -56,7 +56,7 @@ impl AgentService {
             .map_err(|error| format!("agent storage task failed: {error}"))??;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
         let already_live = matches!(live_session(&inner, &agent_id).await, LiveSession::Open(_));
-        let commands = ensure_agent_session(inner.clone(), &agent_id)
+        let commands = explicit_load(inner.clone(), &agent_id, LoadIntent::Resume)
             .await
             .map_err(|error| error.message)?;
         if !already_live {
@@ -121,22 +121,24 @@ impl AgentService {
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
         if let LiveSession::Open(commands) = live_session(&inner, &agent_id).await {
-            let outcome = join_agent_load(inner.clone(), &agent_id, Some(commands)).await;
+            let outcome =
+                join_agent_load(inner.clone(), &agent_id, LoadIntent::Refresh(commands)).await;
             wait_for_agent_load(outcome)
                 .await
                 .map_err(|error| error.message)?;
         } else {
-            if records
-                .iter()
-                .find(|record| record.id == agent_id)
-                .and_then(stored_resume_session_id)
-                .is_none()
-            {
+            let record = records.iter().find(|record| record.id == agent_id);
+            if record.and_then(stored_resume_session_id).is_none() {
+                if let Some(stamp) = record.and_then(|r| r.archived_at.as_option()) {
+                    self.restore_for_refresh(&agent_id, stamp.clone()).await?;
+                    let size = timeline_size(&inner, &agent_id).await?;
+                    return Ok((agent_id, size));
+                }
                 return Err(format!(
                     "Agent {agent_id} cannot be refreshed because it lacks persistence"
                 ));
             }
-            let commands = ensure_agent_session(inner.clone(), &agent_id)
+            let commands = explicit_load(inner.clone(), &agent_id, LoadIntent::RefreshStored)
                 .await
                 .map_err(|error| error.message)?;
             let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
@@ -144,6 +146,92 @@ impl AgentService {
         let size = timeline_size(&inner, &agent_id).await?;
         Ok((agent_id, size))
     }
+}
+
+async fn explicit_load(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    intent: LoadIntent,
+) -> AgentLoadOutcome {
+    let outcome = join_agent_load(inner.clone(), agent_id, intent.clone()).await;
+    let result = wait_for_agent_load(outcome).await;
+    // An incidental load already in flight may have rejected the archived record.
+    if matches!(&result, Err(error) if matches!(error.reason, AgentResumeFailureReason::AgentNotFound))
+        && load_agent_record(&inner, agent_id)
+            .await
+            .is_ok_and(|record| record.archived_at.as_option().is_some())
+    {
+        return wait_for_agent_load(join_agent_load(inner, agent_id, intent).await).await;
+    }
+    result
+}
+
+async fn set_archive_stamp(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    stamp: Option<String>,
+) -> Result<StoredAgentRecord, AgentResumeError> {
+    let storage = inner.storage.clone();
+    let id = agent_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        storage.update_with(&id, |record| {
+            record.archived_at = optional_string_to_stored(stamp);
+        })
+    })
+    .await
+    .map_err(|error| AgentResumeError::new(AgentResumeFailureReason::Storage, error.to_string()))?
+    .map_err(|error| {
+        AgentResumeError::new(AgentResumeFailureReason::Storage, io_error_message(error))
+    })?
+    .ok_or_else(|| {
+        AgentResumeError::new(
+            AgentResumeFailureReason::AgentNotFound,
+            format!("Agent not found: {agent_id}"),
+        )
+    })
+}
+
+/// Runs inside the detached load task with the lifecycle lock held through rollback.
+pub(super) async fn load_stored_session(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    intent: LoadIntent,
+) -> AgentLoadOutcome {
+    let archived = if matches!(intent, LoadIntent::Incidental) {
+        None
+    } else {
+        load_agent_record(&inner, agent_id)
+            .await
+            .map_err(|error| AgentResumeError::new(AgentResumeFailureReason::Storage, error))?
+            .archived_at
+            .as_option()
+            .cloned()
+    };
+    if archived.is_some() {
+        let record = set_archive_stamp(&inner, agent_id, None).await?;
+        // Refresh publishes the unarchive before reload and keeps it on failure.
+        if !matches!(intent, LoadIntent::Resume) {
+            broadcast_agent_upsert(inner.clone(), record, None).await;
+        }
+    }
+    let resume = (inner.resume)(inner.clone(), agent_id.to_owned());
+    let result = tokio::spawn(resume).await.unwrap_or_else(|error| {
+        Err(AgentResumeError::new(
+            AgentResumeFailureReason::ClaudeLaunchFailed,
+            format!("agent load task failed: {error}"),
+        ))
+    });
+    if let Some(stamp) = archived {
+        if result.is_err() && matches!(intent, LoadIntent::Resume) {
+            let record = set_archive_stamp(&inner, agent_id, Some(stamp)).await?;
+            broadcast_agent_upsert(inner.clone(), record, None).await;
+        } else if let Ok(record) = load_agent_record(&inner, agent_id).await
+            && let Some(id) = record.workspace_id
+        {
+            inner.workspace_updates.publish_agent_status(&id).await;
+        }
+    }
+    result
 }
 
 fn matching_agent(

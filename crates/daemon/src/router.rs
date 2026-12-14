@@ -745,6 +745,12 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
+        SessionInboundMessage::DeleteAgent { .. } => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
+        }
+        SessionInboundMessage::FetchAgentHistory(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
+        }
         SessionInboundMessage::FetchAgents(_)
         | SessionInboundMessage::FetchAgent { .. }
         | SessionInboundMessage::FetchWorkspace(_)
@@ -763,6 +769,7 @@ fn required_permission_for_inbound(
         }
         SessionInboundMessage::WorkspaceClearAttention { .. }
         | SessionInboundMessage::UpdateAgent { .. }
+        | SessionInboundMessage::AgentMetadataUpdate(_)
         | SessionInboundMessage::WorkspaceMarkUnread { .. }
         | SessionInboundMessage::ResumeAgent(_)
         | SessionInboundMessage::RefreshAgent(_)
@@ -859,8 +866,10 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::LegacyAgentCreate(_) => "create_agent_request",
         SessionInboundMessage::AgentCreate(_) => "agent.create.request",
         SessionInboundMessage::WorkspaceCreate(_) => "workspace.create.request",
+        SessionInboundMessage::FetchAgentHistory(_) => "fetch_agent_history_request",
         SessionInboundMessage::FetchAgents(_) => "fetch_agents_request",
         SessionInboundMessage::FetchWorkspace(_) => "fetch_workspace_request",
+        SessionInboundMessage::AgentMetadataUpdate(_) => "agent.metadata.update.request",
         SessionInboundMessage::WorkspaceMetadataUpdate(_) => "workspace.metadata.update.request",
         SessionInboundMessage::WorkspaceLabelUpdate(_) => "workspace.label.update.request",
         SessionInboundMessage::WorkspaceLabelDelete(_) => "workspace.label.delete.request",
@@ -878,6 +887,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
+        SessionInboundMessage::DeleteAgent { .. } => "delete_agent_request",
         SessionInboundMessage::ArchiveAgent { .. } => "archive_agent_request",
         SessionInboundMessage::UpdateAgent { .. } => "update_agent_request",
         SessionInboundMessage::CancelAgent { .. } => "cancel_agent_request",
@@ -956,14 +966,17 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::FetchAgentHistory(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::FetchAgents(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::FetchWorkspace(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
-        SessionInboundMessage::ArchiveAgent { request_id, .. }
+        SessionInboundMessage::DeleteAgent { request_id, .. }
+        | SessionInboundMessage::ArchiveAgent { request_id, .. }
         | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => {
@@ -1062,6 +1075,21 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::Create(payload))
                 .await;
+        }
+        SessionInboundMessage::DeleteAgent {
+            request_id,
+            agent_id,
+        } => {
+            services
+                .agent
+                .delete_agent(&ctx, request_id, agent_id)
+                .await;
+        }
+        SessionInboundMessage::AgentMetadataUpdate(payload) => {
+            services.agent.update_metadata(&ctx, *payload).await;
+        }
+        SessionInboundMessage::FetchAgentHistory(payload) => {
+            services.agent.fetch_history(&ctx, *payload).await;
         }
         SessionInboundMessage::FetchAgents(payload) => {
             services

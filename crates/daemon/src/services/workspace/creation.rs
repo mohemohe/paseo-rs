@@ -13,18 +13,21 @@ use std::sync::{Arc, Mutex};
 use paseo_core::atomic_file::write_json_file_atomic;
 use paseo_core::private_files::write_new_private_file_atomic;
 use paseo_protocol::{
-    CreationFailedStage, CreationKind, CreationPhase, CreationSnapshot, CreationSubscribeRequest,
-    CreationSubscribeResponsePayload, CreationUpdatePayload, DaemonPermission, RequiredNullable,
-    SessionOutboundMessage,
+    AgentCreateRequest, AgentSnapshot, CreationFailedStage, CreationKind, CreationPhase,
+    CreationSnapshot, CreationSubscribeRequest, CreationSubscribeResponsePayload,
+    CreationUpdatePayload, DaemonPermission, RequiredNullable, SessionOutboundMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::canonical::canonical_json;
-use super::{WorkspaceService, creation_kind_name};
+use super::{
+    AgentService, WorkspaceAgentReceipt, WorkspaceService, WorkspaceUpdatePublisher,
+    creation_intent, creation_kind_name, publish_failure,
+};
 use crate::router::{OutboundSender, SessionContext};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub(crate) fn digest_bytes(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
@@ -72,7 +75,12 @@ impl Drop for Registration {
     }
 }
 
+type AgentOutcome = Result<CreationSnapshot, String>;
+
 pub(crate) struct CreationStore {
+    // Only admission is serialized by the receipt lock. Joiners await this
+    // attempt's final result, including a failure which a later call may retry.
+    active_agents: Mutex<HashMap<String, watch::Receiver<Option<AgentOutcome>>>>,
     observers: Observers,
     directory: PathBuf,
 }
@@ -80,6 +88,7 @@ pub(crate) struct CreationStore {
 impl CreationStore {
     pub(crate) fn new(paseo_home: &std::path::Path) -> Self {
         Self {
+            active_agents: Mutex::default(),
             directory: paseo_home.join("creations"),
             observers: Arc::default(),
         }
@@ -190,6 +199,233 @@ impl CreationStore {
             }
         })
     }
+
+    fn active_agent(&self, identity: &str) -> Option<watch::Receiver<Option<AgentOutcome>>> {
+        self.active_agents
+            .lock()
+            .expect("agent creations poisoned")
+            .get(identity)
+            .filter(|rx| rx.has_changed().is_ok())
+            .cloned()
+    }
+}
+
+/// Both reconnect and resubmission reconcile a crash under the admission lock.
+/// A live runner may be writing milestones, but its receipt is never orphaned.
+fn read_agent_receipt(
+    inner: &super::WorkspaceServiceInner,
+    identity: &str,
+    fingerprint: Option<&str>,
+    active: bool,
+) -> Result<Option<CreationRecord>, String> {
+    let store = &inner.creations;
+    let Some(mut record) = store.read(identity).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if fingerprint.is_some_and(|intent| intent != record.fingerprint) {
+        return Err("agent_request_key_conflict".into());
+    }
+    if !active && record.snapshot.outcome_unknown != Some(true) {
+        if record.snapshot.phase == CreationPhase::Completed {
+            let id = record
+                .snapshot
+                .agent_id
+                .as_option()
+                .ok_or("missing created agent ID")?;
+            if inner.agents.get(id).map_err(|e| e.to_string())?.is_none() {
+                return Err("Previously created agent no longer exists".into());
+            }
+        } else if let Some(stage) = record.in_flight.take() {
+            let code = "agent_request_outcome_unknown";
+            publish_failure(
+                store,
+                identity,
+                &mut record,
+                code.into(),
+                Some(code.into()),
+                &stage,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(Some(record))
+}
+
+impl WorkspaceAgentReceipt {
+    fn admit_agent(
+        &self,
+        request: &AgentCreateRequest,
+        active: bool,
+        live: bool,
+    ) -> Result<CreationSnapshot, String> {
+        let store = &self.inner.creations;
+        let identity = &self.identity;
+        let key = request
+            .idempotency_key
+            .as_deref()
+            .unwrap_or(&request.request_id);
+        let fingerprint = digest_json(&creation_intent(request).map_err(|e| e.message)?);
+        store.ensure_directory().map_err(|e| e.to_string())?;
+        let mut record =
+            match read_agent_receipt(&self.inner, identity, Some(&fingerprint), active)? {
+                Some(record) => record,
+                None => {
+                    let mut record = initial_record(
+                        CreationKind::Agent,
+                        fingerprint,
+                        key,
+                        request.workspace_id.clone(),
+                    );
+                    record.snapshot.agent_id = RequiredNullable::value(
+                        request
+                            .agent_id
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    );
+                    // Fix the ID before claiming it, even if admission fails.
+                    store.write(identity, &record).map_err(|e| e.to_string())?;
+                    record
+                }
+            };
+        if active
+            || record.snapshot.phase == CreationPhase::Completed
+            || record.snapshot.outcome_unknown == Some(true)
+        {
+            return Ok(record.snapshot);
+        }
+        let id = record
+            .snapshot
+            .agent_id
+            .as_option()
+            .ok_or("missing agent ID")?;
+        let exists = live
+            || self
+                .inner
+                .agents
+                .get(id)
+                .map_err(|e| e.to_string())?
+                .is_some();
+        store.claim(identity, "agent", id, exists)?;
+        if record.snapshot.agent.is_some() {
+            // The last milestone was committed before a crash, with no prompt outstanding.
+            self.publish(&mut record, CreationPhase::Completed)
+                .map_err(|e| e.to_string())?;
+        } else {
+            record.in_flight = Some("agent".into());
+            if record.snapshot.phase == CreationPhase::Failed {
+                publish(
+                    store,
+                    identity,
+                    &mut record,
+                    SnapshotUpdate {
+                        phase: Some(CreationPhase::Accepted),
+                        clear_error: true,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                store.persist_snapshot(identity, &record)
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(record.snapshot)
+    }
+}
+
+impl WorkspaceUpdatePublisher {
+    pub(in crate::services) async fn create_standalone_agent(
+        &self,
+        agents: AgentService,
+        request: AgentCreateRequest,
+        progress: Option<OutboundSender>,
+    ) -> AgentOutcome {
+        let key = request
+            .idempotency_key
+            .as_deref()
+            .unwrap_or(&request.request_id);
+        let identity = identity_for("agent", key);
+        let admission = self.inner.receipt_locks.lock(identity.clone()).await;
+        let store = &self.inner.creations;
+        let observation = progress.map(|outbound| (store.observe(&identity), outbound));
+        let running = store.active_agent(&identity);
+        let active = running.is_some();
+        let live = match &request.agent_id {
+            Some(id) => agents.has_live_agent(id.as_str()).await,
+            None => false,
+        };
+        let receipt = WorkspaceAgentReceipt {
+            inner: self.inner.clone(),
+            identity: identity.clone(),
+        };
+        let (receipt, mut request, snapshot) = tokio::task::spawn_blocking(move || {
+            let snapshot = receipt.admit_agent(&request, active, live)?;
+            Ok::<_, String>((receipt, request, snapshot))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let progress = observation.map(|((registration, updates), outbound)| {
+            // Joiners and replays start at the current revision. Observing before
+            // the read closes the race with the next milestone.
+            let initial = snapshot.clone();
+            let task = tokio::spawn(async move {
+                let revision = initial.revision;
+                if outbound
+                    .send_session(SessionOutboundMessage::AgentCreateUpdate {
+                        payload: Box::new(CreationUpdatePayload {
+                            subscription_id: None,
+                            snapshot: initial,
+                        }),
+                    })
+                    .await
+                {
+                    forward(updates, outbound, None, Some(revision)).await;
+                }
+            });
+            (registration, task)
+        });
+        let outcome = if let Some(mut running) = running {
+            drop(admission);
+            running
+                .wait_for(Option::is_some)
+                .await
+                .map(|outcome| outcome.clone().expect("finished creation"))
+                .unwrap_or_else(|_| Err("agent creation task aborted".into()))
+        } else if matches!(
+            snapshot.phase,
+            CreationPhase::Completed | CreationPhase::Failed
+        ) {
+            drop(admission);
+            Ok(snapshot)
+        } else {
+            let id = snapshot.agent_id.as_option().ok_or("missing agent ID")?;
+            request.agent_id = Some(paseo_protocol::UuidString::new(id)?);
+            let (completion, receiver) = watch::channel(None);
+            store
+                .active_agents
+                .lock()
+                .expect("agent creations poisoned")
+                .insert(identity.clone(), receiver);
+            drop(admission);
+            let result = agents
+                .launch_standalone_agent(request, receipt.clone())
+                .await;
+            let outcome = receipt.finish(result).await;
+            store
+                .active_agents
+                .lock()
+                .expect("agent creations poisoned")
+                .remove(&identity);
+            let _ = completion.send(Some(outcome.clone()));
+            outcome
+        };
+        if let Some((registration, task)) = progress {
+            drop(registration);
+            let _ = task.await;
+        }
+        outcome
+    }
 }
 
 pub(super) async fn forward(
@@ -207,10 +443,11 @@ pub(super) async fn forward(
             subscription_id: subscription_id.clone(),
             snapshot,
         });
-        if !outbound
-            .send_session(SessionOutboundMessage::WorkspaceCreateUpdate { payload })
-            .await
-        {
+        let update = match payload.snapshot.kind {
+            CreationKind::Workspace => SessionOutboundMessage::WorkspaceCreateUpdate { payload },
+            CreationKind::Agent => SessionOutboundMessage::AgentCreateUpdate { payload },
+        };
+        if !outbound.send_session(update).await {
             break;
         }
     }
@@ -242,22 +479,39 @@ impl WorkspaceService {
                 }
             };
             // Read-only clients still get a snapshot and a releasable ID.
+            let permissions: &[_] = match request.kind {
+                CreationKind::Workspace => &[DaemonPermission::WorkspaceManage],
+                CreationKind::Agent => &[
+                    DaemonPermission::WorkspaceWrite,
+                    DaemonPermission::HubExecute,
+                ],
+            };
             let stream = ctx
-                .has_any_permission(&[DaemonPermission::WorkspaceManage])
+                .has_any_permission(permissions)
                 .then(|| self.inner.creations.observe(&identity));
             Some((ids, stream))
         };
         let inner = self.inner.clone();
         let slot = format!("creation:{identity}");
-        let read = tokio::task::spawn_blocking(move || inner.creations.read(&identity))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|result| result);
+        let read = if request.kind == CreationKind::Agent {
+            let _admission = inner.receipt_locks.lock(identity.clone()).await;
+            let active = inner.creations.active_agent(&identity).is_some();
+            tokio::task::spawn_blocking(move || read_agent_receipt(&inner, &identity, None, active))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+        } else {
+            tokio::task::spawn_blocking(move || inner.creations.read(&identity))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+                .map_err(|error| error.to_string())
+        };
         // Upstream uses null without an error for a missing receipt: the
-        // reconnecting client can resubmit. No standalone agent writes here.
+        // reconnecting client can resubmit.
         let (snapshot, error) = match read {
             Ok(record) => (record.map(|record| record.snapshot), None),
-            Err(error) => (None, Some(error.to_string())),
+            Err(error) => (None, Some(error)),
         };
         let revision = snapshot.as_ref().map(|s| s.revision);
         let subscription_id = observation
@@ -315,19 +569,20 @@ impl WorkspaceService {
 }
 
 pub(crate) fn initial_record(
+    kind: CreationKind,
     fingerprint: String,
     key: &str,
-    workspace_id: String,
+    workspace_id: Option<String>,
 ) -> CreationRecord {
     CreationRecord {
         fingerprint,
         in_flight: None,
         snapshot: CreationSnapshot {
-            kind: CreationKind::Workspace,
+            kind,
             idempotency_key: key.to_owned(),
             revision: 0,
             phase: CreationPhase::Accepted,
-            workspace_id: RequiredNullable::value(workspace_id),
+            workspace_id: RequiredNullable::from(workspace_id),
             agent_id: RequiredNullable::null(),
             workspace: None,
             agent: None,
@@ -374,6 +629,15 @@ pub(crate) fn publish(
         snapshot.workspace_id = RequiredNullable::value(workspace.id.clone());
         snapshot.workspace = Some(Box::new(workspace));
     }
+    if let Some(agent) = update.agent {
+        if snapshot.kind == CreationKind::Agent
+            && let Some(id) = &agent.workspace_id
+        {
+            snapshot.workspace_id = RequiredNullable::value(id.clone());
+        }
+        snapshot.agent_id = RequiredNullable::value(agent.id.clone());
+        snapshot.agent = Some(Box::new(agent));
+    }
     snapshot.revision += 1;
     store.persist_snapshot(identity, record)
 }
@@ -382,6 +646,7 @@ pub(crate) fn publish(
 pub(crate) struct SnapshotUpdate {
     pub phase: Option<CreationPhase>,
     pub workspace: Option<paseo_protocol::WorkspaceDescriptor>,
+    pub agent: Option<AgentSnapshot>,
     pub error: Option<String>,
     pub error_code: Option<String>,
     pub failed_stage: Option<CreationFailedStage>,

@@ -63,8 +63,8 @@ impl Client {
         let info = client.next().await;
         assert_eq!(info["payload"]["status"], "server_info");
         let features = &info["payload"]["features"];
-        assert!(features.get("creationLifecycle").is_none());
-        assert!(features.get("entityMetadata").is_none());
+        assert_eq!(features["creationLifecycle"], true);
+        assert_eq!(features["entityMetadata"], true);
         client
     }
 

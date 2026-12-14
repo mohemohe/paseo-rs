@@ -547,6 +547,8 @@ pub enum SessionInboundMessage {
     AgentCreate(Box<AgentCreateRequest>),
     #[serde(rename = "workspace.create.request")]
     WorkspaceCreate(Box<WorkspaceCreateRequestPayload>),
+    #[serde(rename = "fetch_agent_history_request")]
+    FetchAgentHistory(Box<FetchAgentHistoryRequestPayload>),
     #[serde(rename = "fetch_agents_request")]
     FetchAgents(Box<FetchAgentsRequestPayload>),
     #[serde(rename = "fetch_workspaces_request")]
@@ -562,6 +564,11 @@ pub enum SessionInboundMessage {
     ResumeAgent(Box<ResumeAgentRequestPayload>),
     #[serde(rename = "refresh_agent_request")]
     RefreshAgent(Box<RefreshAgentRequestPayload>),
+    #[serde(rename = "delete_agent_request")]
+    DeleteAgent {
+        request_id: String,
+        agent_id: String,
+    },
     #[serde(rename = "archive_agent_request")]
     ArchiveAgent {
         request_id: String,
@@ -651,6 +658,8 @@ pub enum SessionInboundMessage {
     PluginRemove(Box<PluginIdRequestPayload>),
     #[serde(rename = "fetch_workspace_request")]
     FetchWorkspace(Box<FetchWorkspaceRequest>),
+    #[serde(rename = "agent.metadata.update.request")]
+    AgentMetadataUpdate(Box<AgentMetadataUpdateRequest>),
     #[serde(rename = "workspace.metadata.update.request")]
     WorkspaceMetadataUpdate(Box<WorkspaceMetadataUpdateRequest>),
     #[serde(rename = "workspace.label.update.request")]
@@ -834,6 +843,10 @@ pub enum SessionOutboundMessage {
     FetchAgentResponse {
         payload: Box<FetchAgentResponsePayload>,
     },
+    #[serde(rename = "fetch_agent_history_response")]
+    FetchAgentHistoryResponse {
+        payload: Box<FetchAgentHistoryResponsePayload>,
+    },
     #[serde(rename = "fetch_agents_response")]
     FetchAgentsResponse {
         payload: Box<FetchAgentsResponsePayload>,
@@ -862,6 +875,8 @@ pub enum SessionOutboundMessage {
     AgentConfigApplyResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent.detach.response")]
     AgentDetachResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent_deleted")]
+    AgentDeleted { payload: Box<AgentDeletedPayload> },
     #[serde(rename = "agent_archived")]
     AgentArchived { payload: Box<AgentArchivedPayload> },
     #[serde(rename = "update_agent_response")]
@@ -978,6 +993,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "fetch_workspace_response")]
     FetchWorkspaceResponse {
         payload: Box<FetchWorkspaceResponsePayload>,
+    },
+    #[serde(rename = "agent.metadata.update.response")]
+    AgentMetadataUpdateResponse {
+        payload: Box<AgentMetadataUpdateResponsePayload>,
     },
     #[serde(rename = "workspace.metadata.update.response")]
     WorkspaceMetadataUpdateResponse {
@@ -1812,6 +1831,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "providerSwitching"
             | "agentTimelinePromptIndex"
             | "agentHistorySearch"
+            | "archivedAgentsFilter"
             | "checkoutRefresh"
             | "workspaceMultiplicity"
             | "projectRemove"
@@ -2601,7 +2621,7 @@ fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 prune_agent_create_fields(agent, &wire_child(&base, "agent"), &mut output);
             }
         }
-        Some("fetch_agents_request") => {
+        Some("fetch_agents_request" | "fetch_agent_history_request") => {
             if let Some(filter) = value
                 .get_mut("message")
                 .and_then(|message| message.get_mut("filter"))
@@ -2921,7 +2941,7 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 );
             }
         }
-        Some("fetch_agents_response") => {
+        Some("fetch_agents_response" | "fetch_agent_history_response") => {
             if let Some(entries) = message
                 .get_mut("payload")
                 .and_then(|payload| payload.get_mut("entries"))
@@ -3137,12 +3157,14 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "create_agent_request"
                         | "agent.create.request"
                         | "workspace.create.request"
+                        | "fetch_agent_history_request"
                         | "fetch_agents_request"
                         | "fetch_workspaces_request"
                         | "fetch_agent_request"
                         | "send_agent_message_request"
                         | "resume_agent_request"
                         | "refresh_agent_request"
+                        | "delete_agent_request"
                         | "archive_agent_request"
                         | "update_agent_request"
                         | "cancel_agent_request"
@@ -3165,6 +3187,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "plugin.remove.request"
                         | "workspace.pin.set.request"
                         | "fetch_workspace_request"
+                        | "agent.metadata.update.request"
                         | "workspace.metadata.update.request"
                         | "workspace.label.update.request"
                         | "workspace.label.delete.request"
@@ -3238,6 +3261,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "agent.create.response"
                     | "workspace.create.response"
                     | "fetch_agent_response"
+                    | "fetch_agent_history_response"
                     | "fetch_agents_response"
                     | "fetch_workspaces_response"
                     | "send_agent_message_response"
@@ -3248,6 +3272,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "set_agent_feature_response"
                     | "agent.config.apply.response"
                     | "agent.detach.response"
+                    | "agent_deleted"
                     | "agent_archived"
                     | "update_agent_response"
                     | "agent_update"
@@ -3279,6 +3304,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "plugin.remove.response"
                     | "workspace.pin.set.response"
                     | "fetch_workspace_response"
+                    | "agent.metadata.update.response"
                     | "workspace.metadata.update.response"
                     | "workspace.label.update.response"
                     | "workspace.label.delete.response"
@@ -3568,14 +3594,17 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
-        SessionInboundMessage::ArchiveAgent { request_id, .. }
+        SessionInboundMessage::DeleteAgent { request_id, .. }
+        | SessionInboundMessage::ArchiveAgent { request_id, .. }
         | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FetchAgentHistory(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgents(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspace(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceLabelUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceLabelDelete(payload) => Some(&payload.request_id),
