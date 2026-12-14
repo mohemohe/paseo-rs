@@ -1,6 +1,7 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -78,9 +79,7 @@ fn cli_command(home: &Path) -> Command {
         .env_remove("PASEO_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_AGENT_ID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
     command
 }
 
@@ -92,21 +91,32 @@ fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn wait_for_child(mut child: std::process::Child, description: &str) -> Output {
+/// Runs `command` to completion, bounded by `COMMAND_TIMEOUT`, and collects what it printed.
+///
+/// The output goes to unnamed temporary files, not pipes. On macOS the standard library creates
+/// a pipe first and marks it close-on-exec afterwards, so a process another thread spawns in
+/// between (the `agent run` a test keeps open, or the in-process daemon's Claude) inherits the
+/// pipe's write end, and reading the pipe to EOF then waits for that process to exit. A file is
+/// opened close-on-exec atomically and is read once this child has exited, whoever else holds it.
+fn run_to_completion(mut command: Command, description: &str) -> Output {
+    let stdout = tempfile::tempfile().expect("create the stdout capture file");
+    let stderr = tempfile::tempfile().expect("create the stderr capture file");
+    command
+        .stdout(stdout.try_clone().expect("share the stdout capture file"))
+        .stderr(stderr.try_clone().expect("share the stderr capture file"));
+    let mut child = command.spawn().expect("spawn the test command");
+    drop(command);
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child.wait_with_output().expect("collect paseo-rs output");
-            }
+            Ok(Some(status)) => return captured_output(status, stdout, stderr),
             Ok(None) => {}
-            Err(error) => panic!("failed to wait for paseo-rs: {error}"),
+            Err(error) => panic!("failed to wait for {description}: {error}"),
         }
         if started.elapsed() >= COMMAND_TIMEOUT {
             let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .expect("collect timed-out paseo-rs output");
+            let status = child.wait().expect("reap the timed-out command");
+            let output = captured_output(status, stdout, stderr);
             panic!(
                 "{description} timed out after {:?}\nstdout:\n{}\nstderr:\n{}",
                 COMMAND_TIMEOUT,
@@ -116,6 +126,23 @@ fn wait_for_child(mut child: std::process::Child, description: &str) -> Output {
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn captured_output(status: ExitStatus, stdout: File, stderr: File) -> Output {
+    Output {
+        status,
+        stdout: read_capture(stdout),
+        stderr: read_capture(stderr),
+    }
+}
+
+fn read_capture(mut file: File) -> Vec<u8> {
+    file.seek(SeekFrom::Start(0))
+        .expect("rewind the output capture file");
+    let mut captured = Vec::new();
+    file.read_to_end(&mut captured)
+        .expect("read the output capture file");
+    captured
 }
 
 fn run_cli(home: &Path, args: &[&str]) -> Output {
@@ -128,8 +155,7 @@ fn run_cli_in(home: &Path, args: &[&str], cwd: Option<&Path>) -> Output {
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let child = command.spawn().expect("spawn paseo-rs test binary");
-    wait_for_child(child, &format!("paseo-rs {args:?}"))
+    run_to_completion(command, &format!("paseo-rs {args:?}"))
 }
 
 fn run_cli_with_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
@@ -138,8 +164,35 @@ fn run_cli_with_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output 
     for &(key, value) in env {
         command.env(key, value);
     }
-    let child = command.spawn().expect("spawn paseo-rs test binary");
-    wait_for_child(child, &format!("paseo-rs {args:?}"))
+    run_to_completion(command, &format!("paseo-rs {args:?}"))
+}
+
+/// The collected output of a command ends when the command exits, even while another process
+/// still holds the command's stdout, as a concurrently spawned child that inherited it does.
+#[cfg(unix)]
+#[test]
+fn command_output_is_collected_when_the_command_exits() {
+    let scratch = tempfile::tempdir().expect("create a scratch directory");
+    let pid_file = scratch.path().join("holder.pid");
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("sleep 30 & echo $! > \"$1\"; echo exited")
+        .arg("sh")
+        .arg(&pid_file)
+        .stdin(Stdio::null());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(run_to_completion(command, "sh holding its stdout open"));
+    });
+    let collected = receiver.recv_timeout(Duration::from_secs(10));
+    if let Ok(holder) = fs::read_to_string(&pid_file) {
+        let _ = Command::new("kill").arg(holder.trim()).status();
+    }
+    let output = collected
+        .expect("the output should be collected when sh exits, not when its background child does");
+    assert!(output.status.success(), "sh should succeed: {output:?}");
+    assert_eq!(stdout_text(&output), "exited\n");
 }
 
 async fn run_cli_async(home: &Path, args: &[&str], cwd: Option<PathBuf>) -> Output {
@@ -667,4 +720,645 @@ async fn agent_run_timeout_starts_after_create_admission() {
     );
 
     shutdown_test_daemon(handle).await;
+}
+
+/// `agent run`, `agent send` and `agent wait` wait the way upstream 0.20.3's CLI does: one
+/// `wait_for_finish_request`, whose reply alone ends the wait. Each test runs the CLI against an
+/// in-test WebSocket host that emulates upstream frames (a legacy host without owned
+/// subscriptions) on a free loopback port; the CLI's temporary home publishes that port. Nothing
+/// starts a daemon or an agent, and every wait is bounded.
+mod upstream_wait_for_finish {
+    use std::process::Output;
+    use std::sync::{Arc, Mutex};
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const AGENT_ID: &str = "agt_wait_for_finish";
+
+    fn snapshot(id: &str, status: &str, pending_permissions: Value) -> Value {
+        json!({
+            "id": id, "provider": "claude", "cwd": "/repo", "model": null,
+            "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
+            "lastUserMessageAt": null, "status": status,
+            "capabilities": {
+                "supportsStreaming": true, "supportsSessionPersistence": true,
+                "supportsDynamicModes": true, "supportsMcpServers": true,
+                "supportsReasoningStream": true, "supportsToolInvocations": true
+            },
+            "currentModeId": null, "availableModes": [], "pendingPermissions": pending_permissions,
+            "persistence": null, "title": null
+        })
+    }
+
+    fn session(message: Value) -> Message {
+        Message::text(json!({ "type": "session", "message": message }).to_string())
+    }
+
+    fn assistant_text(agent_id: &str, text: &str) -> Value {
+        json!({
+            "type": "agent_stream",
+            "payload": {
+                "agentId": agent_id,
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "event": {
+                    "type": "timeline",
+                    "provider": "claude",
+                    "item": { "type": "assistant_message", "text": text }
+                }
+            }
+        })
+    }
+
+    fn tool_call(agent_id: &str) -> Value {
+        json!({
+            "type": "agent_stream",
+            "payload": {
+                "agentId": agent_id,
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "event": {
+                    "type": "timeline",
+                    "provider": "claude",
+                    "item": {
+                        "type": "tool_call", "callId": "call-1", "name": "bash",
+                        "status": "completed", "error": null,
+                        "detail": { "type": "shell", "command": "ls", "output": "README.md" }
+                    }
+                }
+            }
+        })
+    }
+
+    fn agent_upsert(agent: Value) -> Value {
+        json!({ "type": "agent_update", "payload": { "kind": "upsert", "agent": agent } })
+    }
+
+    fn wait_response(request_id: &str, status: &str, agent: Value, last_message: Value) -> Value {
+        json!({
+            "type": "wait_for_finish_response",
+            "payload": {
+                "requestId": request_id, "status": status, "final": agent,
+                "error": null, "lastMessage": last_message
+            }
+        })
+    }
+
+    /// The requests the host received, in order.
+    type Received = Arc<Mutex<Vec<Value>>>;
+
+    /// Serves one CLI connection: answers the hello with a legacy `server_info`, then every
+    /// request with the frames `respond` returns for it.
+    async fn serve_one(
+        listener: TcpListener,
+        received: Received,
+        mut respond: impl FnMut(&Value) -> Vec<Message> + Send + 'static,
+    ) {
+        let (stream, _) = listener.accept().await.expect("accept the CLI connection");
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("WebSocket upgrade");
+        let mut helloed = false;
+        while let Some(Ok(message)) = socket.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: Value =
+                serde_json::from_str(text.as_str()).expect("JSON frame from the CLI");
+            if !helloed {
+                assert_eq!(frame["type"], json!("hello"), "the CLI says hello first");
+                helloed = true;
+                let server_info = json!({
+                    "type": "status",
+                    "payload": {
+                        "status": "server_info", "serverId": "fake-upstream",
+                        "hostname": "fake-upstream", "version": "0.20.3"
+                    }
+                });
+                if socket.send(session(server_info)).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let request = frame["message"].clone();
+            received
+                .lock()
+                .expect("received lock")
+                .push(request.clone());
+            for reply in respond(&request) {
+                if socket.send(reply).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Starts the fake host on a free loopback port and publishes it as the daemon of `home`.
+    async fn start_host(
+        home: &TempDir,
+        respond: impl FnMut(&Value) -> Vec<Message> + Send + 'static,
+    ) -> (Received, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake host");
+        let address = listener
+            .local_addr()
+            .expect("fake host address")
+            .to_string();
+        paseo_core::acquire_pid_lock(
+            home.path(),
+            Some(address.as_str()),
+            Some(u64::from(std::process::id())),
+        )
+        .expect("publish the fake host as the home's daemon");
+        let received = Received::default();
+        let task = tokio::spawn(serve_one(listener, received.clone(), respond));
+        (received, task)
+    }
+
+    /// Runs the CLI with `--home home` and extra environment variables on a blocking thread.
+    async fn run_cli(home: &TempDir, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let home = home.path().to_path_buf();
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let mut command = super::cli_command(&home);
+            command.args(&args);
+            for (key, value) in &env {
+                command.env(key, value);
+            }
+            super::run_to_completion(command, &format!("paseo-rs {args:?}"))
+        })
+        .await
+        .expect("CLI task")
+    }
+
+    fn stdout_json(output: &Output) -> Value {
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "paseo-rs should print JSON: {error}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
+    fn request_id(request: &Value) -> String {
+        request["requestId"]
+            .as_str()
+            .expect("request carries a requestId")
+            .to_owned()
+    }
+
+    fn wait_requests(received: &Received) -> Vec<Value> {
+        received
+            .lock()
+            .expect("received lock")
+            .iter()
+            .filter(|request| request["type"] == json!("wait_for_finish_request"))
+            .cloned()
+            .collect()
+    }
+
+    /// Upstream 0.20.3 can steer an agent-sourced message into the running Claude turn: the turn
+    /// goes on without a second `turn_started` (`providers/claude/agent.test.ts:1707-1737`) and
+    /// ends when that turn does. The send still finishes, because the daemon's wait reply says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_steered_into_the_running_turn_finishes_with_that_turn() {
+        let home = tempfile::tempdir().expect("temporary CLI home");
+        let (received, host) = start_host(&home, |request| match request["type"].as_str() {
+            Some("fetch_agent_request") => vec![session(json!({
+                "type": "fetch_agent_response",
+                "payload": {
+                    "requestId": request_id(request),
+                    "agent": snapshot(AGENT_ID, "running", json!([])),
+                    "error": null
+                }
+            }))],
+            Some("send_agent_message_request") => vec![
+                session(json!({
+                    "type": "send_agent_message_response",
+                    "payload": {
+                        "requestId": request_id(request), "agentId": AGENT_ID,
+                        "accepted": true, "error": null
+                    }
+                })),
+                // The running turn takes the message: no `turn_started`, only its text and end.
+                session(assistant_text(AGENT_ID, "steered reply")),
+                session(json!({
+                    "type": "agent_stream",
+                    "payload": {
+                        "agentId": AGENT_ID, "timestamp": "2026-01-01T00:00:02.000Z",
+                        "event": { "type": "turn_completed", "provider": "claude" }
+                    }
+                })),
+                session(agent_upsert(snapshot(AGENT_ID, "idle", json!([])))),
+            ],
+            Some("wait_for_finish_request") => vec![session(wait_response(
+                &request_id(request),
+                "idle",
+                snapshot(AGENT_ID, "idle", json!([])),
+                json!("steered reply"),
+            ))],
+            _ => Vec::new(),
+        })
+        .await;
+
+        let output = run_cli(
+            &home,
+            &[
+                "--json",
+                "agent",
+                "send",
+                AGENT_ID,
+                "also check the tests",
+                "--timeout",
+                "4",
+            ],
+            &[("PASEO_AGENT_ID", "caller-agent")],
+        )
+        .await;
+        let result = stdout_json(&output);
+        assert_eq!(
+            result["status"],
+            json!("completed"),
+            "the steered send finishes with the running turn: {result}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success());
+        let waits = wait_requests(&received);
+        assert_eq!(waits.len(), 1, "one wait request: {waits:?}");
+        assert_eq!(waits[0]["agentId"], json!(AGENT_ID));
+        assert_eq!(
+            waits[0]["timeoutMs"],
+            json!(4000),
+            "the --timeout is the daemon-side wait limit"
+        );
+        host.abort();
+    }
+
+    /// Upstream reports a created agent `initializing`, then `idle`, and dispatches the initial
+    /// prompt only afterwards; `agent run` must not take that idle row for the end of the turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_does_not_finish_on_the_idle_row_before_the_first_turn() {
+        let home = tempfile::tempdir().expect("temporary CLI home");
+        let created_agent = Arc::new(Mutex::new(String::new()));
+        let created = created_agent.clone();
+        let (received, host) = start_host(&home, move |request| match request["type"].as_str() {
+            Some("fetch_agents_request") => vec![session(json!({
+                "type": "fetch_agents_response",
+                "payload": {
+                    "requestId": request_id(request),
+                    "entries": [],
+                    "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false }
+                }
+            }))],
+            Some("agent.create.request") => {
+                let agent_id = request["agentId"]
+                    .as_str()
+                    .expect("run mints the agent id")
+                    .to_owned();
+                *created.lock().expect("created lock") = agent_id.clone();
+                vec![
+                    session(json!({
+                        "type": "agent.create.response",
+                        "payload": {
+                            "requestId": request_id(request),
+                            "agent": snapshot(&agent_id, "initializing", json!([])),
+                            "error": null
+                        }
+                    })),
+                    session(agent_upsert(snapshot(&agent_id, "initializing", json!([])))),
+                    session(agent_upsert(snapshot(&agent_id, "idle", json!([])))),
+                ]
+            }
+            Some("wait_for_finish_request") => {
+                let agent_id = request["agentId"].as_str().unwrap_or_default().to_owned();
+                vec![
+                    session(agent_upsert(snapshot(&agent_id, "running", json!([])))),
+                    session(assistant_text(&agent_id, "the first turn's answer")),
+                    session(agent_upsert(snapshot(&agent_id, "idle", json!([])))),
+                    session(wait_response(
+                        &request_id(request),
+                        "idle",
+                        snapshot(&agent_id, "idle", json!([])),
+                        json!("the first turn's answer"),
+                    )),
+                ]
+            }
+            _ => Vec::new(),
+        })
+        .await;
+
+        let workdir = tempfile::tempdir().expect("temporary run cwd");
+        let workdir_arg = workdir.path().to_string_lossy().into_owned();
+        let output = run_cli(
+            &home,
+            &[
+                "--json",
+                "agent",
+                "run",
+                "--cwd",
+                workdir_arg.as_str(),
+                "--timeout",
+                "4",
+                "answer the question",
+            ],
+            &[],
+        )
+        .await;
+        let result = stdout_json(&output);
+        assert_eq!(
+            result["status"],
+            json!("completed"),
+            "run completes from the wait reply: {result}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            result["text"],
+            json!("the first turn's answer"),
+            "run reports the first turn's text, not the idle row before it: {result}"
+        );
+        let agent_id = created_agent.lock().expect("created lock").clone();
+        assert_eq!(result["agentId"], json!(agent_id));
+        let waits = wait_requests(&received);
+        assert_eq!(waits.len(), 1, "one wait request: {waits:?}");
+        assert_eq!(waits[0]["agentId"], json!(agent_id));
+        host.abort();
+    }
+
+    /// Upstream queues a turn's `agent_stream` frames behind pending `agent_update`s
+    /// (`session.ts:2504-2506`) but sends `wait_for_finish_response` at once
+    /// (`session.ts:10555-10558`), so the reply can overtake the assistant text and `agent run`
+    /// closes the connection before the rest arrives. The final output still carries the whole
+    /// message, from the reply's `lastMessage`, in human and JSON modes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_completes_text_the_wait_reply_overtook() {
+        const FINAL: &str = "The final answer is 42.";
+        for json_mode in [false, true] {
+            for streamed in ["", "The final"] {
+                let home = tempfile::tempdir().expect("temporary CLI home");
+                let (_received, host) =
+                    start_host(&home, move |request| match request["type"].as_str() {
+                        Some("fetch_agents_request") => vec![session(json!({
+                            "type": "fetch_agents_response",
+                            "payload": {
+                                "requestId": request_id(request),
+                                "entries": [],
+                                "pageInfo": {
+                                    "nextCursor": null, "prevCursor": null, "hasMore": false
+                                }
+                            }
+                        }))],
+                        Some("agent.create.request") => {
+                            let agent_id = request["agentId"].as_str().unwrap_or_default();
+                            vec![session(json!({
+                                "type": "agent.create.response",
+                                "payload": {
+                                    "requestId": request_id(request),
+                                    "agent": snapshot(agent_id, "running", json!([])),
+                                    "error": null
+                                }
+                            }))]
+                        }
+                        Some("wait_for_finish_request") => {
+                            let agent_id = request["agentId"].as_str().unwrap_or_default();
+                            let mut frames = Vec::new();
+                            if !streamed.is_empty() {
+                                frames.push(session(assistant_text(agent_id, streamed)));
+                            }
+                            frames.push(session(wait_response(
+                                &request_id(request),
+                                "idle",
+                                snapshot(agent_id, "idle", json!([])),
+                                json!(FINAL),
+                            )));
+                            // The held-back rest of the text, after the reply that ends the wait.
+                            frames
+                                .push(session(assistant_text(agent_id, &FINAL[streamed.len()..])));
+                            frames
+                        }
+                        _ => Vec::new(),
+                    })
+                    .await;
+
+                let workdir = tempfile::tempdir().expect("temporary run cwd");
+                let workdir_arg = workdir.path().to_string_lossy().into_owned();
+                let mut args = vec![
+                    "agent",
+                    "run",
+                    "--cwd",
+                    workdir_arg.as_str(),
+                    "--timeout",
+                    "4",
+                    "answer the question",
+                ];
+                if json_mode {
+                    args.insert(0, "--json");
+                }
+                let output = run_cli(&home, &args, &[]).await;
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let context = format!(
+                    "json={json_mode} streamed={streamed:?}\nstdout:\n{stdout}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.status.success(), "run succeeds: {context}");
+                if json_mode {
+                    let result = stdout_json(&output);
+                    assert_eq!(result["status"], json!("completed"), "{context}");
+                    assert_eq!(result["text"], json!(FINAL), "the full message: {context}");
+                } else {
+                    assert_eq!(
+                        stdout.matches(FINAL).count(),
+                        1,
+                        "the full message is printed once: {context}"
+                    );
+                    assert!(
+                        stdout.starts_with(&format!("{FINAL}\n")),
+                        "the message precedes the result table: {context}"
+                    );
+                }
+                host.abort();
+            }
+        }
+    }
+
+    /// Upstream's `lastMessage` is only the turn's latest assistant message
+    /// (`assistant-message.ts:34-59`): a tool call ends the message before it. When a tool-using
+    /// turn streams an opening message and a tool call before the reply overtakes the final
+    /// answer, the answer is still completed from `lastMessage`, once, after the opening message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_completes_the_final_message_after_a_tool_call() {
+        const OPENING: &str = "I'll inspect the files. ";
+        const FINAL: &str = "The final answer is 42.";
+        for json_mode in [false, true] {
+            for streamed in ["", "The final"] {
+                let home = tempfile::tempdir().expect("temporary CLI home");
+                let (_received, host) =
+                    start_host(&home, move |request| match request["type"].as_str() {
+                        Some("fetch_agents_request") => vec![session(json!({
+                            "type": "fetch_agents_response",
+                            "payload": {
+                                "requestId": request_id(request),
+                                "entries": [],
+                                "pageInfo": {
+                                    "nextCursor": null, "prevCursor": null, "hasMore": false
+                                }
+                            }
+                        }))],
+                        Some("agent.create.request") => {
+                            let agent_id = request["agentId"].as_str().unwrap_or_default();
+                            vec![session(json!({
+                                "type": "agent.create.response",
+                                "payload": {
+                                    "requestId": request_id(request),
+                                    "agent": snapshot(agent_id, "running", json!([])),
+                                    "error": null
+                                }
+                            }))]
+                        }
+                        Some("wait_for_finish_request") => {
+                            let agent_id = request["agentId"].as_str().unwrap_or_default();
+                            let mut frames = vec![
+                                session(assistant_text(agent_id, OPENING)),
+                                session(tool_call(agent_id)),
+                            ];
+                            if !streamed.is_empty() {
+                                frames.push(session(assistant_text(agent_id, streamed)));
+                            }
+                            frames.push(session(wait_response(
+                                &request_id(request),
+                                "idle",
+                                snapshot(agent_id, "idle", json!([])),
+                                json!(FINAL),
+                            )));
+                            // The held-back rest of the answer, after the reply that ends the wait.
+                            frames
+                                .push(session(assistant_text(agent_id, &FINAL[streamed.len()..])));
+                            frames
+                        }
+                        _ => Vec::new(),
+                    })
+                    .await;
+
+                let workdir = tempfile::tempdir().expect("temporary run cwd");
+                let workdir_arg = workdir.path().to_string_lossy().into_owned();
+                let mut args = vec![
+                    "agent",
+                    "run",
+                    "--cwd",
+                    workdir_arg.as_str(),
+                    "--timeout",
+                    "4",
+                    "inspect the files",
+                ];
+                if json_mode {
+                    args.insert(0, "--json");
+                }
+                let output = run_cli(&home, &args, &[]).await;
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let context = format!(
+                    "json={json_mode} streamed={streamed:?}\nstdout:\n{stdout}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.status.success(), "run succeeds: {context}");
+                if json_mode {
+                    let result = stdout_json(&output);
+                    assert_eq!(result["status"], json!("completed"), "{context}");
+                    assert_eq!(
+                        result["text"],
+                        json!(format!("{OPENING}{FINAL}")),
+                        "the turn's text, as printed in human mode: {context}"
+                    );
+                } else {
+                    assert_eq!(
+                        stdout.matches(FINAL).count(),
+                        1,
+                        "the final answer is printed once: {context}"
+                    );
+                    assert_eq!(
+                        stdout.matches(OPENING).count(),
+                        1,
+                        "the opening message is printed once: {context}"
+                    );
+                    assert!(
+                        stdout.starts_with(&format!("{OPENING}{FINAL}\n")),
+                        "the answer follows the opening message, before the table: {context}"
+                    );
+                }
+                host.abort();
+            }
+        }
+    }
+
+    /// A permission the turn stops on is still reported, with the request the daemon names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_reports_the_permission_the_turn_waits_for() {
+        let home = tempfile::tempdir().expect("temporary CLI home");
+        let permission = json!([{
+            "id": "perm-1", "provider": "claude", "name": "Bash", "kind": "tool",
+            "title": "Run a command"
+        }]);
+        let (received, host) = start_host(&home, move |request| match request["type"].as_str() {
+            Some("fetch_agent_request") => vec![session(json!({
+                "type": "fetch_agent_response",
+                "payload": {
+                    "requestId": request_id(request),
+                    "agent": snapshot(AGENT_ID, "idle", json!([])),
+                    "error": null
+                }
+            }))],
+            Some("send_agent_message_request") => vec![session(json!({
+                "type": "send_agent_message_response",
+                "payload": {
+                    "requestId": request_id(request), "agentId": AGENT_ID,
+                    "accepted": true, "error": null
+                }
+            }))],
+            Some("wait_for_finish_request") => vec![session(wait_response(
+                &request_id(request),
+                "permission",
+                snapshot(AGENT_ID, "running", permission.clone()),
+                Value::Null,
+            ))],
+            _ => Vec::new(),
+        })
+        .await;
+
+        let output = run_cli(
+            &home,
+            &[
+                "--json",
+                "agent",
+                "send",
+                AGENT_ID,
+                "run the tool",
+                "--timeout",
+                "4",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "a pending permission exits 1\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result = stdout_json(&output);
+        assert_eq!(result["status"], json!("permission"), "{result}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Permission requested: Bash") && stderr.contains("perm-1"),
+            "the permission is named on stderr: {stderr}"
+        );
+        assert_eq!(wait_requests(&received).len(), 1);
+        host.abort();
+    }
 }

@@ -36,7 +36,7 @@ impl From<paseo_client::TargetError> for CliError {
 impl From<paseo_client::ClientError> for CliError {
     fn from(error: paseo_client::ClientError) -> Self {
         match error {
-            paseo_client::ClientError::Rpc { code, message } => {
+            paseo_client::ClientError::Rpc { code, message, .. } => {
                 Self::new(code.unwrap_or_else(|| "RPC_ERROR".to_owned()), message)
             }
             paseo_client::ClientError::Timeout { message } => {
@@ -46,7 +46,8 @@ impl From<paseo_client::ClientError> for CliError {
             | paseo_client::ClientError::Closed { message } => {
                 Self::new("DAEMON_UNREACHABLE", message)
             }
-            paseo_client::ClientError::Protocol { message } => {
+            paseo_client::ClientError::Protocol { message }
+            | paseo_client::ClientError::InvalidResponse { message, .. } => {
                 Self::new("DAEMON_PROTOCOL_ERROR", message)
             }
         }

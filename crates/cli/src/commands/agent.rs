@@ -6,11 +6,11 @@ use clap::{Arg, ArgAction, Command};
 use paseo_core::paths::resolve_path_string;
 use paseo_protocol::{
     ActiveScope, AgentCreateFields, AgentCreateRequest, AgentPermissionRequest, AgentSessionConfig,
-    AgentSnapshot, AgentStatus, AgentStreamEvent, AgentTimelineItem, AttentionReason,
-    FetchAgentsRequestPayload, OptionalNullable, PageLimit, PageRequest,
-    SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage,
-    SubscribeRequest, UuidString, WorkspaceCreateRequestPayload, WorkspaceCreateSource,
-    WorkspaceDescriptor,
+    AgentSnapshot, AgentStatus, AgentStreamEvent, AgentTimelineItem, FetchAgentsRequestPayload,
+    OptionalNullable, PageLimit, PageRequest, SendAgentMessageRequestPayload,
+    SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, UuidString,
+    WaitForFinishRequestPayload, WaitForFinishResponsePayload, WaitForFinishStatus,
+    WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
 };
 
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
@@ -20,7 +20,6 @@ use crate::home::{
 };
 use crate::output::{CliError, print_json};
 
-const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const SEND_DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn command() -> Command {
@@ -315,9 +314,7 @@ async fn subscribe_agent_directory(client: &mut DaemonClient) -> Result<(), CliE
             limit: PageLimit::new(1).expect("1 is a valid page limit"),
             cursor: None,
         }),
-        subscribe: Some(SubscribeRequest {
-            subscription_id: None,
-        }),
+        subscribe: Some(client.subscribe_request()),
         sync: None,
     }));
     let response = client
@@ -328,6 +325,53 @@ async fn subscribe_agent_directory(client: &mut DaemonClient) -> Result<(), CliE
         return Err(unexpected_response("fetch_agents_response"));
     };
     Ok(())
+}
+
+/// Live delivery of one agent's frames on this connection.
+#[derive(Default)]
+struct AgentObservation {
+    /// The host id tagging this agent's `agent_stream` frames, when an owned
+    /// timeline subscription was accepted. Untagged frames (implicit delivery
+    /// that a host may still send next to the owned copy) are then ignored, so
+    /// every event is seen once.
+    timeline_subscription_id: Option<String>,
+}
+
+impl AgentObservation {
+    fn routes_stream(&self, subscription_id: Option<&String>) -> bool {
+        match &self.timeline_subscription_id {
+            Some(expected) => subscription_id == Some(expected),
+            None => true,
+        }
+    }
+}
+
+/// Subscribes the connection to the agent's timeline and to permission requests the way
+/// upstream's CLI observes an agent (`subscribeAgentTimeline`): a modern daemon delivers
+/// `agent_stream` and `agent_permission_request` only through such subscriptions. A daemon
+/// that rejects them with `rpc_error`, or a legacy daemon without the features, streams
+/// implicitly instead, so the rejection is not an error. Subscribe before the request whose
+/// effects are watched: frames that arrive while subscribing are not kept.
+async fn observe_agent(
+    client: &mut DaemonClient,
+    agent_id: &str,
+) -> Result<AgentObservation, CliError> {
+    let timeline_subscription_id = match client.observe_timeline(vec![agent_id.to_owned()]).await {
+        Ok(subscription) => subscription.and_then(|subscription| subscription.subscription_id),
+        Err(error) if error.is_rpc_rejection() => None,
+        Err(error) => return Err(error.into_cli_error()),
+    };
+    match client
+        .observe_events(&[SessionEventSubscription::AgentPermissionRequest], None)
+        .await
+    {
+        Ok(_) => {}
+        Err(error) if error.is_rpc_rejection() => {}
+        Err(error) => return Err(error.into_cli_error()),
+    }
+    Ok(AgentObservation {
+        timeline_subscription_id,
+    })
 }
 
 async fn resolve_agent(
@@ -358,37 +402,6 @@ async fn resolve_agent(
     Ok((**agent).clone())
 }
 
-/// Send a request and wait for its correlated response, stashing unrelated
-/// session frames instead of dropping them. Used where stream events arriving
-/// during the request window must still be observed afterwards.
-async fn rpc_stashing(
-    client: &mut DaemonClient,
-    message: SessionInboundMessage,
-    request_id: &str,
-    stash: &mut VecDeque<SessionOutboundMessage>,
-) -> Result<SessionOutboundMessage, CliError> {
-    client
-        .send(message)
-        .await
-        .map_err(crate::client::ClientError::into_cli_error)?;
-    let receive = async {
-        loop {
-            let incoming = client.next_session_message().await?;
-            if session_message_request_id(&incoming) == Some(request_id) {
-                return Ok::<SessionOutboundMessage, crate::client::ClientError>(incoming);
-            }
-            stash.push_back(incoming);
-        }
-    };
-    match tokio::time::timeout(RPC_TIMEOUT, receive).await {
-        Ok(result) => result.map_err(crate::client::ClientError::into_cli_error),
-        Err(_) => Err(CliError::new(
-            "DAEMON_REQUEST_TIMEOUT",
-            format!("daemon request {request_id} timed out"),
-        )),
-    }
-}
-
 /// Prefix of the daemon's error when a stored agent's Claude session could not be resumed
 /// for a message (upstream `Failed to resume agent: ${message}`, session.ts:5505).
 const AGENT_RESUME_FAILED_PREFIX: &str = "Failed to resume agent:";
@@ -400,25 +413,6 @@ fn send_failure(error: &str) -> CliError {
         CliError::new("AGENT_RESUME_FAILED", error)
     } else {
         CliError::new("SEND_FAILED", error)
-    }
-}
-
-fn session_message_request_id(message: &SessionOutboundMessage) -> Option<&str> {
-    match message {
-        SessionOutboundMessage::AgentCreateResponse { payload } => {
-            Some(payload.request_id.as_str())
-        }
-        SessionOutboundMessage::FetchAgentResponse { payload } => Some(payload.request_id.as_str()),
-        SessionOutboundMessage::FetchAgentsResponse { payload } => {
-            Some(payload.request_id.as_str())
-        }
-        SessionOutboundMessage::SendAgentMessageResponse { payload } => {
-            Some(payload.request_id.as_str())
-        }
-        SessionOutboundMessage::CancelAgentResponse { payload } => {
-            Some(payload.request_id.as_str())
-        }
-        _ => None,
     }
 }
 
@@ -730,111 +724,291 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// shared turn watching
+// shared turn waiting
 // ---------------------------------------------------------------------------
 
-enum TurnOutcome {
-    Completed {
-        last_text: Option<String>,
-    },
-    Permission {
-        request: Box<AgentPermissionRequest>,
-    },
-    Failed {
-        error: String,
-    },
-    Timeout,
+/// Grace the client allows past a daemon-side wait timeout before it stops waiting for the
+/// reply, as upstream's `waitForFinish` (`timeout + 5000` ms).
+const WAIT_REPLY_GRACE: Duration = Duration::from_secs(5);
+/// The largest `timeoutMs` the protocol carries (a JavaScript safe integer).
+const MAX_WAIT_TIMEOUT_MS: u64 = (1 << 53) - 1;
+
+/// The daemon's answer to `wait_for_finish_request` (upstream `WaitForFinishResult`).
+struct FinishState {
+    status: WaitForFinishStatus,
+    final_agent: Option<Box<AgentSnapshot>>,
+    error: Option<String>,
+    last_message: Option<String>,
 }
 
-enum PendingResponse {
-    Create(String),
-    Send(String),
-}
-
-impl PendingResponse {
-    fn matches(&self, message: &SessionOutboundMessage) -> bool {
-        match (self, message) {
-            (Self::Create(id), SessionOutboundMessage::AgentCreateResponse { payload }) => {
-                payload.request_id == *id
-            }
-            (Self::Send(id), SessionOutboundMessage::SendAgentMessageResponse { payload }) => {
-                payload.request_id == *id
-            }
-            _ => false,
-        }
+impl FinishState {
+    fn pending_permission(&self) -> Option<&AgentPermissionRequest> {
+        self.final_agent
+            .as_ref()
+            .and_then(|agent| agent.pending_permissions.first())
     }
 
-    fn request_id(&self) -> &str {
-        match self {
-            Self::Create(id) | Self::Send(id) => id,
-        }
+    fn error_message(&self) -> String {
+        self.error
+            .clone()
+            .unwrap_or_else(|| "Agent finished with error".to_owned())
     }
 }
 
-struct WatchContext {
+/// What the stream carried after the latest assistant message, as upstream's
+/// `readLastAssistantMessage` (`assistant-message.ts:34-59`) delimits a message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterMessage {
+    /// Nothing: the next chunk continues the message unless its turn or message id differs
+    /// (`continuesAssistantMessage`, `assistant-message.ts:7-15`).
+    Nothing,
+    /// Only notifications of its turn: only a chunk with the same message id continues it.
+    Notices,
+    /// Another timeline item, such as a tool call: the next chunk starts a new message.
+    Break,
+}
+
+/// The latest assistant message the stream carried.
+struct StreamedMessage {
+    text: String,
+    turn_id: Option<String>,
+    message_id: Option<String>,
+    after: AfterMessage,
+}
+
+/// Prints the watched agent's assistant text as it streams in while a wait is outstanding.
+/// Only output: whether the turn finished is the daemon's answer to the wait.
+struct TurnStream {
     agent_id: String,
-    pending: PendingResponse,
-    /// When true, terminal turn events only count after a `turn_started` event
-    /// has been observed, so a canceled earlier turn does not end the wait.
-    require_armed: bool,
-    /// Print assistant text to stdout as it streams in.
-    stream_text: bool,
-    /// Whether any streamed assistant text has been written without a
-    /// trailing newline yet.
-    printed_text: bool,
-    stash: VecDeque<SessionOutboundMessage>,
+    observation: AgentObservation,
+    print: bool,
+    /// Whether streamed text was written without a trailing newline yet.
+    printed: bool,
+    /// All assistant text of the turn streamed so far.
+    text: Option<String>,
+    /// The latest assistant message, delimited the way the daemon's `last_message` is.
+    message: Option<StreamedMessage>,
 }
 
-fn validate_pending_response(
-    message: &SessionOutboundMessage,
-) -> Result<Option<TurnOutcome>, CliError> {
-    match message {
-        SessionOutboundMessage::AgentCreateResponse { payload } => {
-            if let Some(error) = payload.error.as_option() {
-                return Err(CliError::new("AGENT_CREATE_FAILED", error.clone()));
-            }
-            let Some(agent) = payload.agent.as_option() else {
-                return Err(CliError::new(
-                    "AGENT_CREATE_FAILED",
-                    "The daemon did not return the created agent",
-                ));
-            };
-            if agent.status == AgentStatus::Error {
-                let error = agent
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "Agent finished with error".to_owned());
-                return Ok(Some(TurnOutcome::Failed { error }));
-            }
-            Ok(None)
+impl TurnStream {
+    fn new(agent_id: String, observation: AgentObservation, print: bool) -> Self {
+        Self {
+            agent_id,
+            observation,
+            print,
+            printed: false,
+            text: None,
+            message: None,
         }
-        SessionOutboundMessage::SendAgentMessageResponse { payload } => {
-            if let Some(error) = payload.error.as_option() {
-                return Err(send_failure(error));
-            }
-            if !payload.accepted {
-                return Err(CliError::new(
-                    "SEND_FAILED",
-                    "The daemon did not accept the message",
-                ));
-            }
-            Ok(None)
+    }
+
+    fn observe(&mut self, message: &SessionOutboundMessage) {
+        let SessionOutboundMessage::AgentStream { payload } = message else {
+            return;
+        };
+        if payload.agent_id != self.agent_id
+            || !self
+                .observation
+                .routes_stream(payload.subscription_id.as_ref())
+        {
+            return;
         }
-        _ => Ok(None),
+        let AgentStreamEvent::Timeline { item, turn_id, .. } = &payload.event else {
+            return;
+        };
+        match item.as_ref() {
+            AgentTimelineItem::AssistantMessage { text, message_id } => {
+                if self.print {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                    self.printed = true;
+                }
+                self.text.get_or_insert_with(String::new).push_str(text);
+                let continues = self.message.as_ref().is_some_and(|current| {
+                    current.turn_id == *turn_id
+                        && match current.after {
+                            AfterMessage::Nothing => {
+                                message_id.is_none() || *message_id == current.message_id
+                            }
+                            AfterMessage::Notices => {
+                                message_id.is_some() && *message_id == current.message_id
+                            }
+                            AfterMessage::Break => false,
+                        }
+                });
+                match &mut self.message {
+                    Some(current) if continues => {
+                        current.text.push_str(text);
+                        current.message_id.clone_from(message_id);
+                        current.after = AfterMessage::Nothing;
+                    }
+                    _ => {
+                        self.message = Some(StreamedMessage {
+                            text: text.clone(),
+                            turn_id: turn_id.clone(),
+                            message_id: message_id.clone(),
+                            after: AfterMessage::Nothing,
+                        });
+                    }
+                }
+            }
+            // A notice of the same turn interrupts a message without ending it.
+            AgentTimelineItem::Notification { .. } => {
+                if let Some(current) = &mut self.message
+                    && current.after != AfterMessage::Break
+                {
+                    current.after = if turn_id.is_none() || *turn_id == current.turn_id {
+                        AfterMessage::Notices
+                    } else {
+                        AfterMessage::Break
+                    };
+                }
+            }
+            _ => {
+                if let Some(current) = &mut self.message {
+                    current.after = AfterMessage::Break;
+                }
+            }
+        }
+    }
+
+    /// The turn's final text once the wait reply said the turn finished: the streamed text,
+    /// completed from the daemon's `last_message` when the stream fell short of it. Upstream
+    /// 0.20.3 queues `agent_stream` frames behind pending `agent_update`s
+    /// (`session.ts:2504-2506`) but sends `wait_for_finish_response` at once
+    /// (`session.ts:10555-10558`), so the reply can overtake the end of the assistant text
+    /// and the connection closes before that text arrives. `last_message` is only the latest
+    /// assistant message (`assistant-message.ts:34-59`), so it is compared with the latest
+    /// streamed message, not with earlier messages of the turn: when that message is missing
+    /// (none was streamed, or a later item such as a tool call ended the streamed one) or is a
+    /// strict prefix of `last_message`, the missing remainder is printed and appended to the
+    /// streamed text; otherwise the streamed text stands.
+    fn finish(&mut self, last_message: Option<String>) -> Option<String> {
+        let streamed = self.text.take();
+        let message = self.message.take();
+        let Some(last_message) = last_message else {
+            return streamed;
+        };
+        let have = match &message {
+            None => 0,
+            Some(current) if current.text == last_message => return streamed,
+            // The daemon's latest message came after the streamed one ended.
+            Some(current) if current.after == AfterMessage::Break => 0,
+            Some(current) if last_message.starts_with(&current.text) => current.text.len(),
+            Some(_) => return streamed,
+        };
+        let remainder = &last_message[have..];
+        if self.print && !remainder.is_empty() {
+            print!("{remainder}");
+            let _ = std::io::stdout().flush();
+            self.printed = true;
+        }
+        let mut text = streamed.unwrap_or_default();
+        text.push_str(remainder);
+        Some(text)
+    }
+
+    fn end_line(&mut self) {
+        if self.printed {
+            println!();
+            self.printed = false;
+        }
     }
 }
 
-async fn admit_pending_response(
-    ctx: &mut WatchContext,
+/// Waits for the agent to finish its turn the way upstream's CLI does
+/// (`DaemonClient.waitForFinish`): one `wait_for_finish_request`, whose reply says whether the
+/// agent became idle, asked for a permission, failed, or did not finish within `timeout`. The
+/// daemon decides when the turn that took the message is over, so a message steered into a
+/// running turn finishes with that turn, and a create that reports `initializing` then `idle`
+/// before its first turn does not end the wait. `stash` holds frames read before the request;
+/// they and every frame read meanwhile only feed `stream`.
+async fn wait_for_finish(
     client: &mut DaemonClient,
-) -> Result<Option<TurnOutcome>, CliError> {
+    agent_id: &str,
+    timeout: Option<Duration>,
+    mut stash: VecDeque<SessionOutboundMessage>,
+    mut stream: Option<&mut TurnStream>,
+) -> Result<FinishState, CliError> {
+    let request_id = new_request_id();
+    let timeout_ms = timeout.map(|limit| {
+        u64::try_from(limit.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, MAX_WAIT_TIMEOUT_MS)
+    });
+    client
+        .send(SessionInboundMessage::WaitForFinish(Box::new(
+            WaitForFinishRequestPayload {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+                timeout_ms,
+            },
+        )))
+        .await
+        .map_err(crate::client::ClientError::into_cli_error)?;
     let receive = async {
         loop {
-            let incoming = client.next_session_message().await?;
-            if ctx.pending.matches(&incoming) {
+            let message = match stash.pop_front() {
+                Some(message) => message,
+                None => client
+                    .next_session_message_answering(Some(&request_id))
+                    .await
+                    .map_err(crate::client::ClientError::into_cli_error)?,
+            };
+            if let SessionOutboundMessage::WaitForFinishResponse { payload } = &message
+                && payload.request_id == request_id
+            {
+                return Ok::<WaitForFinishResponsePayload, CliError>((**payload).clone());
+            }
+            if let Some(stream) = stream.as_deref_mut() {
+                stream.observe(&message);
+            }
+        }
+    };
+    let reply = match timeout {
+        // The daemon answers `timeout` itself once the limit passes; the client stops waiting
+        // for that answer only after a grace period.
+        Some(limit) => {
+            match tokio::time::timeout(limit.saturating_add(WAIT_REPLY_GRACE), receive).await {
+                Ok(reply) => reply?,
+                Err(_) => {
+                    return Ok(FinishState {
+                        status: WaitForFinishStatus::Timeout,
+                        final_agent: None,
+                        error: None,
+                        last_message: None,
+                    });
+                }
+            }
+        }
+        None => receive.await?,
+    };
+    Ok(FinishState {
+        status: reply.status,
+        final_agent: reply.final_agent.into_option(),
+        error: reply.error.into_option(),
+        last_message: reply.last_message.into_option(),
+    })
+}
+
+/// Reads frames until the daemon answers the `agent.create` request `request_id`, keeping the
+/// other frames in `stash`. Returns the error of an agent created in `error` state.
+async fn admit_create(
+    client: &mut DaemonClient,
+    request_id: &str,
+    stash: &mut VecDeque<SessionOutboundMessage>,
+) -> Result<Option<String>, CliError> {
+    let receive = async {
+        loop {
+            let incoming = client
+                .next_session_message_answering(Some(request_id))
+                .await?;
+            if let SessionOutboundMessage::AgentCreateResponse { payload } = &incoming
+                && payload.request_id == request_id
+            {
                 return Ok::<SessionOutboundMessage, crate::client::ClientError>(incoming);
             }
-            ctx.stash.push_back(incoming);
+            stash.push_back(incoming);
         }
     };
     let response = match tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, receive).await {
@@ -842,123 +1016,39 @@ async fn admit_pending_response(
         Err(_) => {
             return Err(CliError::new(
                 "DAEMON_REQUEST_TIMEOUT",
-                format!("daemon request {} timed out", ctx.pending.request_id()),
+                format!("daemon request {request_id} timed out"),
             ));
         }
     };
-    validate_pending_response(&response)
-}
-
-/// Watch stream events for one agent until the current turn resolves, a
-/// permission request arrives, or a terminal agent status is reported.
-/// Timeout is applied by the caller around this future; the client is not
-/// reused afterwards, so mid-read cancellation is harmless.
-async fn watch_turn(
-    ctx: &mut WatchContext,
-    client: &mut DaemonClient,
-) -> Result<TurnOutcome, CliError> {
-    let mut armed = false;
-    let mut last_text: Option<String> = None;
-    loop {
-        let message = match ctx.stash.pop_front() {
-            Some(message) => message,
-            None => client
-                .next_session_message()
-                .await
-                .map_err(crate::client::ClientError::into_cli_error)?,
-        };
-        let terminal_ready = !ctx.require_armed || armed;
-        match message {
-            SessionOutboundMessage::AgentStream { payload } if payload.agent_id == ctx.agent_id => {
-                match payload.event {
-                    AgentStreamEvent::TurnStarted { .. } => {
-                        armed = true;
-                    }
-                    AgentStreamEvent::Timeline { item, .. } => {
-                        if let AgentTimelineItem::AssistantMessage { text, .. } = *item {
-                            if ctx.stream_text {
-                                print!("{text}");
-                                let _ = std::io::stdout().flush();
-                                ctx.printed_text = true;
-                            }
-                            last_text.get_or_insert_with(String::new).push_str(&text);
-                        }
-                    }
-                    AgentStreamEvent::PermissionRequested { request, .. } => {
-                        return Ok(TurnOutcome::Permission { request });
-                    }
-                    AgentStreamEvent::TurnCompleted { .. }
-                    | AgentStreamEvent::TurnCanceled { .. }
-                        if terminal_ready =>
-                    {
-                        return Ok(TurnOutcome::Completed { last_text });
-                    }
-                    AgentStreamEvent::TurnFailed { error, .. } if terminal_ready => {
-                        return Ok(TurnOutcome::Failed { error });
-                    }
-                    _ => {}
-                }
-            }
-            SessionOutboundMessage::AgentPermissionRequest { payload }
-                if payload.agent_id == ctx.agent_id =>
-            {
-                return Ok(TurnOutcome::Permission {
-                    request: Box::new(payload.request.clone()),
-                });
-            }
-            SessionOutboundMessage::AgentStatus { payload }
-                if payload.agent_id == ctx.agent_id && terminal_ready =>
-            {
-                match payload.status.as_str() {
-                    "error" => {
-                        let error = payload
-                            .info
-                            .last_error
-                            .clone()
-                            .unwrap_or_else(|| "Agent finished with error".to_owned());
-                        return Ok(TurnOutcome::Failed { error });
-                    }
-                    "closed" => {
-                        return Ok(TurnOutcome::Failed {
-                            error: "Agent process closed".to_owned(),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-async fn watch_turn_with_timeout(
-    ctx: &mut WatchContext,
-    client: &mut DaemonClient,
-    timeout: Option<Duration>,
-) -> Result<TurnOutcome, CliError> {
-    let outcome = match timeout {
-        Some(limit) => match tokio::time::timeout(limit, watch_turn(ctx, client)).await {
-            Ok(result) => result,
-            Err(_) => Ok(TurnOutcome::Timeout),
-        },
-        None => watch_turn(ctx, client).await,
+    let SessionOutboundMessage::AgentCreateResponse { payload } = response else {
+        return Err(unexpected_response("agent.create.response"));
     };
-    if ctx.printed_text {
-        println!();
-        ctx.printed_text = false;
+    if let Some(error) = payload.error.as_option() {
+        return Err(CliError::new("AGENT_CREATE_FAILED", error.clone()));
     }
-    outcome
+    let Some(agent) = payload.agent.as_option() else {
+        return Err(CliError::new(
+            "AGENT_CREATE_FAILED",
+            "The daemon did not return the created agent",
+        ));
+    };
+    if agent.status == AgentStatus::Error {
+        return Ok(Some(
+            agent
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Agent finished with error".to_owned()),
+        ));
+    }
+    Ok(None)
 }
 
-async fn watch_turn_with_admission(
-    ctx: &mut WatchContext,
-    client: &mut DaemonClient,
-    timeout: Option<Duration>,
-) -> Result<TurnOutcome, CliError> {
-    if let Some(outcome) = admit_pending_response(ctx, client).await? {
-        return Ok(outcome);
+/// Reports a permission the wait ended on; the daemon may not name it (a stored agent).
+fn report_permission(request: Option<&AgentPermissionRequest>) {
+    match request {
+        Some(request) => permission_stderr(request),
+        None => eprintln!("Permission requested"),
     }
-    watch_turn_with_timeout(ctx, client, timeout).await
 }
 
 fn permission_stderr(request: &AgentPermissionRequest) {
@@ -1130,40 +1220,62 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         client.close().await;
         return Err(error);
     }
-    client
-        .send(create_message)
-        .await
-        .map_err(crate::client::ClientError::into_cli_error)?;
-    let mut watch = WatchContext {
-        agent_id: agent_uuid.clone(),
-        pending: PendingResponse::Create(request_id),
-        require_armed: false,
-        stream_text: !global.json,
-        printed_text: false,
-        stash: VecDeque::new(),
-    };
-    let outcome = watch_turn_with_admission(&mut watch, &mut client, timeout).await;
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
+    // The agent id is minted here, so its timeline is observed before it exists.
+    let observation = match observe_agent(&mut client, &agent_uuid).await {
+        Ok(observation) => observation,
         Err(error) => {
             client.close().await;
             return Err(error);
         }
     };
+    client
+        .send(create_message)
+        .await
+        .map_err(crate::client::ClientError::into_cli_error)?;
+    let mut stash = VecDeque::new();
+    let mut stream = TurnStream::new(agent_uuid.clone(), observation, !global.json);
+    let state = match admit_create(&mut client, &request_id, &mut stash).await {
+        Ok(None) => {
+            wait_for_finish(&mut client, &agent_uuid, timeout, stash, Some(&mut stream)).await
+        }
+        Ok(Some(error)) => Ok(FinishState {
+            status: WaitForFinishStatus::Error,
+            final_agent: None,
+            error: Some(error),
+            last_message: None,
+        }),
+        Err(error) => Err(error),
+    };
+    let mut state = match state {
+        Ok(state) => state,
+        Err(error) => {
+            stream.end_line();
+            client.close().await;
+            return Err(error);
+        }
+    };
+    let turn_text = if state.status == WaitForFinishStatus::Idle {
+        stream.finish(state.last_message.take())
+    } else {
+        None
+    };
+    stream.end_line();
     client.close().await;
 
     let resolved_title = title;
-    let (status, text) = match &outcome {
-        TurnOutcome::Completed { last_text } => ("completed", last_text.clone()),
-        TurnOutcome::Permission { request } => {
-            permission_stderr(request);
+    let (status, text) = match state.status {
+        // The streamed text of the turn, completed from the daemon's last assistant message
+        // when the stream fell short of it.
+        WaitForFinishStatus::Idle => ("completed", turn_text),
+        WaitForFinishStatus::Permission => {
+            report_permission(state.pending_permission());
             ("permission", None)
         }
-        TurnOutcome::Failed { error } => {
-            eprintln!("Agent finished with error: {error}");
+        WaitForFinishStatus::Error => {
+            eprintln!("Agent finished with error: {}", state.error_message());
             ("error", None)
         }
-        TurnOutcome::Timeout => {
+        WaitForFinishStatus::Timeout => {
             eprintln!("Timed out waiting for agent to finish");
             ("timeout", None)
         }
@@ -1313,33 +1425,34 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
         }))
     };
 
+    let response = client
+        .request(send(&request_id), &request_id)
+        .await
+        .map_err(crate::client::ClientError::into_cli_error);
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            client.close().await;
+            return Err(error);
+        }
+    };
+    let SessionOutboundMessage::SendAgentMessageResponse { payload } = response else {
+        client.close().await;
+        return Err(unexpected_response("send_agent_message_response"));
+    };
+    if let Some(error) = payload.error.as_option() {
+        client.close().await;
+        return Err(send_failure(error));
+    }
+    if !payload.accepted {
+        client.close().await;
+        return Err(CliError::new(
+            "SEND_FAILED",
+            "The daemon did not accept the message",
+        ));
+    }
+
     if no_wait {
-        let response = client
-            .request(send(&request_id), &request_id)
-            .await
-            .map_err(crate::client::ClientError::into_cli_error);
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                client.close().await;
-                return Err(error);
-            }
-        };
-        let SessionOutboundMessage::SendAgentMessageResponse { payload } = response else {
-            client.close().await;
-            return Err(unexpected_response("send_agent_message_response"));
-        };
-        if let Some(error) = payload.error.as_option() {
-            client.close().await;
-            return Err(send_failure(error));
-        }
-        if !payload.accepted {
-            client.close().await;
-            return Err(CliError::new(
-                "SEND_FAILED",
-                "The daemon did not accept the message",
-            ));
-        }
         let queued = payload.delivery_status.is_some();
         let message = if queued {
             payload.guidance.clone().unwrap_or_else(|| {
@@ -1354,39 +1467,23 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
         return Ok(());
     }
 
-    client
-        .send(send(&request_id))
-        .await
-        .map_err(crate::client::ClientError::into_cli_error)?;
-    let mut watch = WatchContext {
-        agent_id: agent_id.clone(),
-        pending: PendingResponse::Send(request_id),
-        require_armed: true,
-        stream_text: false,
-        printed_text: false,
-        stash: VecDeque::new(),
-    };
-    let outcome = watch_turn_with_admission(&mut watch, &mut client, timeout).await;
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            client.close().await;
-            return Err(error);
-        }
-    };
+    // As upstream's `paseo send`: the daemon reports when the agent is done with the message,
+    // whether it started a turn, was steered into the running one, or was queued behind it.
+    let state = wait_for_finish(&mut client, &agent_id, timeout, VecDeque::new(), None).await;
     client.close().await;
+    let state = state?;
 
-    let (status, message) = match &outcome {
-        TurnOutcome::Completed { .. } => (
+    let (status, message) = match state.status {
+        WaitForFinishStatus::Idle => (
             "completed",
             "Agent completed processing the message".to_owned(),
         ),
-        TurnOutcome::Permission { request } => {
-            permission_stderr(request);
+        WaitForFinishStatus::Permission => {
+            report_permission(state.pending_permission());
             ("permission", "Agent is waiting for permission".to_owned())
         }
-        TurnOutcome::Failed { error } => ("error", error.clone()),
-        TurnOutcome::Timeout => (
+        WaitForFinishStatus::Error => ("error", state.error_message()),
+        WaitForFinishStatus::Timeout => (
             "timeout",
             "Timed out waiting for agent to finish".to_owned(),
         ),
@@ -1519,95 +1616,34 @@ async fn wait_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Resul
     Ok(())
 }
 
-async fn fetch_agent_stashing(
-    client: &mut DaemonClient,
-    identifier: &str,
-    stash: &mut VecDeque<SessionOutboundMessage>,
-) -> Result<AgentSnapshot, CliError> {
-    let request_id = new_request_id();
-    let fetch = SessionInboundMessage::FetchAgent {
-        request_id: request_id.clone(),
-        agent_id: identifier.to_owned(),
-    };
-    let response = rpc_stashing(client, fetch, &request_id, stash).await?;
-    let SessionOutboundMessage::FetchAgentResponse { payload } = response else {
-        return Err(unexpected_response("fetch_agent_response"));
-    };
-    if let Some(error) = payload.error.as_option() {
-        return Err(CliError::new("AGENT_RESOLUTION_FAILED", error.clone()));
-    }
-    let Some(agent) = payload.agent.as_option() else {
-        return Err(CliError::new(
-            "AGENT_NOT_FOUND",
-            format!("Agent not found: {identifier}"),
-        ));
-    };
-    Ok((**agent).clone())
-}
-
 async fn wait_agent_inner(
     client: &mut DaemonClient,
     identifier: &str,
     timeout: Option<Duration>,
 ) -> Result<(String, String, String, Option<Box<AgentPermissionRequest>>), CliError> {
-    // Subscribe before the snapshot fetch so no turn-terminal event can slip
-    // through: events predating the snapshot are reflected in it, later ones
-    // are either stashed during the fetch or read live afterwards.
-    subscribe_agent_directory(client).await?;
-    let mut stash = VecDeque::new();
-    let agent = fetch_agent_stashing(client, identifier, &mut stash).await?;
-
-    if agent.active_turn.is_missing() {
-        let outcome = wait_outcome_for_stored(&agent);
-        return Ok(wait_result_tuple(agent.id.clone(), outcome));
-    }
-
-    if let Some(permission) = agent.pending_permissions.first() {
-        let outcome = WaitOutcome::Permission {
-            request: Some(Box::new(permission.clone())),
-        };
-        return Ok(wait_result_tuple(agent.id.clone(), outcome));
-    }
-    match agent.status {
-        AgentStatus::Idle => {
-            return Ok((
-                agent.id.clone(),
-                "idle".to_owned(),
-                "Agent is idle.".to_owned(),
-                None,
+    let resolved = resolve_agent(client, identifier).await?;
+    let state = wait_for_finish(client, &resolved.id, timeout, VecDeque::new(), None).await?;
+    let outcome = match state.status {
+        WaitForFinishStatus::Idle => WaitOutcome::Idle,
+        WaitForFinishStatus::Permission => WaitOutcome::Permission {
+            request: state.pending_permission().cloned().map(Box::new),
+        },
+        // Upstream answers an identifier it cannot resolve with an error and no agent; an
+        // agent that finished in error always comes with its payload.
+        WaitForFinishStatus::Error if state.final_agent.is_none() => {
+            return Err(CliError::new(
+                "AGENT_NOT_FOUND",
+                state
+                    .error
+                    .unwrap_or_else(|| format!("Agent not found: {identifier}")),
             ));
         }
-        AgentStatus::Error => {
-            let error = agent
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "Agent finished with error".to_owned());
-            return Ok((agent.id.clone(), "error".to_owned(), error, None));
-        }
-        AgentStatus::Closed => {
-            return Ok((
-                agent.id.clone(),
-                "error".to_owned(),
-                "Agent is closed".to_owned(),
-                None,
-            ));
-        }
-        AgentStatus::Initializing | AgentStatus::Running => {}
-    }
-
-    let outcome = {
-        let mut watch = WatchContext {
-            agent_id: agent.id.clone(),
-            pending: PendingResponse::Create(String::new()),
-            require_armed: false,
-            stream_text: false,
-            printed_text: false,
-            stash,
-        };
-        watch_wait_loop(&mut watch, client, timeout).await?
+        WaitForFinishStatus::Error => WaitOutcome::Error {
+            error: state.error_message(),
+        },
+        WaitForFinishStatus::Timeout => WaitOutcome::Timeout,
     };
-    let resolved_id = agent.id.clone();
-    Ok(wait_result_tuple(resolved_id, outcome))
+    Ok(wait_result_tuple(resolved.id, outcome))
 }
 
 enum WaitOutcome {
@@ -1619,40 +1655,6 @@ enum WaitOutcome {
         error: String,
     },
     Timeout,
-}
-
-enum StoredWaitState {
-    Permission(Option<Box<AgentPermissionRequest>>),
-    Error(String),
-    Idle,
-}
-
-fn stored_wait_state(agent: &AgentSnapshot) -> StoredWaitState {
-    if let Some(permission) = agent.pending_permissions.first() {
-        return StoredWaitState::Permission(Some(Box::new(permission.clone())));
-    }
-    if matches!(
-        agent.attention_reason.as_value(),
-        Some(AttentionReason::Permission)
-    ) {
-        return StoredWaitState::Permission(None);
-    }
-    if agent.status == AgentStatus::Error {
-        let error = agent
-            .last_error
-            .clone()
-            .unwrap_or_else(|| "Agent finished with error".to_owned());
-        return StoredWaitState::Error(error);
-    }
-    StoredWaitState::Idle
-}
-
-fn wait_outcome_for_stored(agent: &AgentSnapshot) -> WaitOutcome {
-    match stored_wait_state(agent) {
-        StoredWaitState::Permission(request) => WaitOutcome::Permission { request },
-        StoredWaitState::Error(error) => WaitOutcome::Error { error },
-        StoredWaitState::Idle => WaitOutcome::Idle,
-    }
 }
 
 fn wait_result_tuple(
@@ -1692,164 +1694,6 @@ fn permission_kind_name(request: &AgentPermissionRequest) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "other".to_owned())
-}
-
-enum TerminalWaitRefresh {
-    Continue,
-    Settled(WaitOutcome),
-}
-
-fn stash_shows_dispatched_work(ctx: &WatchContext) -> bool {
-    ctx.stash.iter().any(|message| match message {
-        SessionOutboundMessage::AgentStream { payload }
-            if payload.agent_id.as_str() == ctx.agent_id.as_str() =>
-        {
-            matches!(&payload.event, AgentStreamEvent::TurnStarted { .. })
-        }
-        SessionOutboundMessage::AgentStatus { payload }
-            if payload.agent_id.as_str() == ctx.agent_id.as_str() =>
-        {
-            matches!(payload.status.as_str(), "initializing" | "running")
-        }
-        SessionOutboundMessage::AgentUpdate { payload } => match payload.as_ref() {
-            paseo_protocol::AgentUpdatePayload::Upsert { agent, .. }
-                if agent.id.as_str() == ctx.agent_id.as_str() =>
-            {
-                agent.active_turn.as_value().is_some()
-                    || matches!(
-                        agent.status,
-                        AgentStatus::Initializing | AgentStatus::Running
-                    )
-            }
-            _ => false,
-        },
-        _ => false,
-    })
-}
-
-async fn refresh_wait_after_terminal(
-    ctx: &mut WatchContext,
-    client: &mut DaemonClient,
-) -> Result<TerminalWaitRefresh, CliError> {
-    let agent = fetch_agent_stashing(client, &ctx.agent_id, &mut ctx.stash).await?;
-    if let Some(permission) = agent.pending_permissions.first() {
-        return Ok(TerminalWaitRefresh::Settled(WaitOutcome::Permission {
-            request: Some(Box::new(permission.clone())),
-        }));
-    }
-    if agent.active_turn.is_missing() {
-        let outcome = wait_outcome_for_stored(&agent);
-        return Ok(TerminalWaitRefresh::Settled(outcome));
-    }
-    if agent.active_turn.as_value().is_some()
-        || matches!(
-            agent.status,
-            AgentStatus::Initializing | AgentStatus::Running
-        )
-        || stash_shows_dispatched_work(ctx)
-    {
-        return Ok(TerminalWaitRefresh::Continue);
-    }
-    let outcome = match agent.status {
-        AgentStatus::Error => {
-            let error = agent
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "Agent finished with error".to_owned());
-            WaitOutcome::Error { error }
-        }
-        AgentStatus::Closed => WaitOutcome::Error {
-            error: "Agent is closed".to_owned(),
-        },
-        AgentStatus::Initializing | AgentStatus::Running | AgentStatus::Idle => WaitOutcome::Idle,
-    };
-    Ok(TerminalWaitRefresh::Settled(outcome))
-}
-
-async fn watch_wait_loop(
-    ctx: &mut WatchContext,
-    client: &mut DaemonClient,
-    timeout: Option<Duration>,
-) -> Result<WaitOutcome, CliError> {
-    let future = async {
-        let mut awaiting_turn_start = false;
-        loop {
-            let message = match ctx.stash.pop_front() {
-                Some(message) => message,
-                None => client
-                    .next_session_message()
-                    .await
-                    .map_err(crate::client::ClientError::into_cli_error)?,
-            };
-            match message {
-                SessionOutboundMessage::AgentStream { payload }
-                    if payload.agent_id == ctx.agent_id =>
-                {
-                    match payload.event {
-                        AgentStreamEvent::TurnStarted { .. } => {
-                            awaiting_turn_start = false;
-                        }
-                        AgentStreamEvent::PermissionRequested { request, .. } => {
-                            return Ok(WaitOutcome::Permission {
-                                request: Some(request),
-                            });
-                        }
-                        AgentStreamEvent::TurnCompleted { .. }
-                        | AgentStreamEvent::TurnCanceled { .. }
-                        | AgentStreamEvent::TurnFailed { .. }
-                            if !awaiting_turn_start =>
-                        {
-                            match refresh_wait_after_terminal(ctx, client).await? {
-                                TerminalWaitRefresh::Continue => {
-                                    awaiting_turn_start = true;
-                                }
-                                TerminalWaitRefresh::Settled(outcome) => {
-                                    return Ok(outcome);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                SessionOutboundMessage::AgentPermissionRequest { payload }
-                    if payload.agent_id == ctx.agent_id =>
-                {
-                    return Ok(WaitOutcome::Permission {
-                        request: Some(Box::new(payload.request.clone())),
-                    });
-                }
-                SessionOutboundMessage::AgentStatus { payload }
-                    if payload.agent_id == ctx.agent_id =>
-                {
-                    match payload.status.as_str() {
-                        "idle" if !awaiting_turn_start => return Ok(WaitOutcome::Idle),
-                        "error" => {
-                            let error = payload
-                                .info
-                                .last_error
-                                .clone()
-                                .unwrap_or_else(|| "Agent finished with error".to_owned());
-                            return Ok(WaitOutcome::Error { error });
-                        }
-                        "closed" => {
-                            return Ok(WaitOutcome::Error {
-                                error: "Agent is closed".to_owned(),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
-    match timeout {
-        Some(limit) => match tokio::time::timeout(limit, future).await {
-            Ok(result) => result,
-            Err(_) => Ok(WaitOutcome::Timeout),
-        },
-        None => future.await,
-    }
 }
 
 #[cfg(test)]

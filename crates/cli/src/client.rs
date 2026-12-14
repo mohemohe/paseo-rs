@@ -15,6 +15,12 @@ impl ClientError {
     pub fn into_cli_error(self) -> CliError {
         CliError::from(self.0)
     }
+
+    /// Whether the daemon rejected one request with `rpc_error`; the connection
+    /// stays usable.
+    pub fn is_rpc_rejection(&self) -> bool {
+        matches!(self.0, paseo_client::ClientError::Rpc { .. })
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -57,15 +63,53 @@ impl DaemonClient {
         self.inner.server_info()
     }
 
+    /// The `subscribe` field for a directory subscription; see
+    /// [`paseo_client::DaemonClient::subscribe_request`].
+    pub fn subscribe_request(&self) -> paseo_protocol::SubscribeRequest {
+        self.inner.subscribe_request()
+    }
+
+    /// See [`paseo_client::DaemonClient::observe_timeline`].
+    pub async fn observe_timeline(
+        &mut self,
+        agent_ids: Vec<String>,
+    ) -> Result<Option<paseo_client::ObservedSubscription>, ClientError> {
+        self.inner
+            .observe_timeline(agent_ids)
+            .await
+            .map_err(ClientError::from)
+    }
+
+    /// See [`paseo_client::DaemonClient::observe_events`].
+    pub async fn observe_events(
+        &mut self,
+        events: &[paseo_protocol::SessionEventSubscription],
+        notifications: Option<bool>,
+    ) -> Result<Option<paseo_client::ObservedSubscription>, ClientError> {
+        self.inner
+            .observe_events(events, notifications)
+            .await
+            .map_err(ClientError::from)
+    }
+
     pub async fn send(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
         self.inner.send(message).await.map_err(ClientError::from)
     }
 
-    pub async fn next_session_message(&mut self) -> Result<SessionOutboundMessage, ClientError> {
-        self.inner
-            .next_session_message()
-            .await
-            .map_err(ClientError::from)
+    /// The next session frame. An undecodable response to a request other than
+    /// `pending` is skipped: as upstream, such a frame only fails the request it
+    /// answers, and this connection is not waiting for it.
+    pub async fn next_session_message_answering(
+        &mut self,
+        pending: Option<&str>,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        loop {
+            match self.inner.next_session_message().await {
+                Err(paseo_client::ClientError::InvalidResponse { request_id, .. })
+                    if pending != Some(request_id.as_str()) => {}
+                result => return result.map_err(ClientError::from),
+            }
+        }
     }
 
     pub async fn request(
