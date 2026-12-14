@@ -672,7 +672,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::UsageListReports(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::CheckoutStatus { .. }
+        SessionInboundMessage::FileExplorer(_)
+        | SessionInboundMessage::CheckoutStatus { .. }
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
@@ -764,6 +765,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
         SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
         SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
+        SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
         SessionInboundMessage::FileUpload(_) => "file.upload.request",
     }
 }
@@ -1286,6 +1288,14 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::ListModes(payload))
                 .await;
+        }
+        SessionInboundMessage::FileExplorer(request) => {
+            let payload =
+                crate::services::file_explorer::handle(services.paseo_home.clone(), *request).await;
+            ctx.send_session(SessionOutboundMessage::FileExplorerResponse {
+                payload: Box::new(payload),
+            })
+            .await;
         }
         // An authorized upload is begun by the connection's read loop, ahead of its frames.
         SessionInboundMessage::FileUpload(_) => {}

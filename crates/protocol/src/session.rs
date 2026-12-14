@@ -667,6 +667,8 @@ pub enum SessionInboundMessage {
     ListProviderModels(Box<crate::provider::ListProviderCatalogRequestPayload>),
     #[serde(rename = "list_provider_modes_request")]
     ListProviderModes(Box<crate::provider::ListProviderCatalogRequestPayload>),
+    #[serde(rename = "file_explorer_request")]
+    FileExplorer(Box<crate::FileExplorerRequest>),
     #[serde(rename = "file.upload.request")]
     FileUpload(Box<crate::provider::FileUploadRequestPayload>),
 }
@@ -939,6 +941,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "list_provider_modes_response")]
     ListProviderModesResponse {
         payload: Box<crate::provider::ListProviderModesResponsePayload>,
+    },
+    #[serde(rename = "file_explorer_response")]
+    FileExplorerResponse {
+        payload: Box<crate::FileExplorerResponsePayload>,
     },
     #[serde(rename = "file.upload.response")]
     FileUploadResponse {
@@ -2983,6 +2989,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "provider.controls.list.request"
                         | "list_provider_models_request"
                         | "list_provider_modes_request"
+                        | "file_explorer_request"
                         | "file.upload.request",
                     ) => {}
                     Some(other) => return Err(WireDecodeError::unknown(other)),
@@ -3079,6 +3086,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "provider.controls.list.response"
                     | "list_provider_models_response"
                     | "list_provider_modes_response"
+                    | "file_explorer_response"
                     | "file.upload.response",
                 ) => {}
                 Some(other) => return Err(WireDecodeError::unknown(other)),
@@ -3358,6 +3366,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
         SessionInboundMessage::ListProviderModels(payload)
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileUpload(payload) => Some(&payload.request_id),
     }
 }
