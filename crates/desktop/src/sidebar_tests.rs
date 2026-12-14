@@ -444,6 +444,33 @@ fn command_center_keeps_moved_selection_after_insertion() {
 }
 
 #[test]
+fn command_center_enter_ignores_removed_highlight_before_repaint() {
+    for (removed, remaining) in [
+        ("ws-libesim-317", "ws-libesim-318"),
+        ("ws-libesim-318", "ws-libesim-317"),
+    ] {
+        let mut rt = libesim_search();
+        if removed == "ws-libesim-318" {
+            press(&mut rt, Key::Down);
+        }
+        let before = rt.state.selected_workspace.clone();
+        let key = format!("command-center-workspace-{removed}");
+        assert_eq!(highlighted_command(&rt), Some(key.clone()));
+        rt.update(|state, _| {
+            state.workspaces.retain(|w| w.id != removed);
+            sidebar_actions::choose_active_command(state);
+        });
+        assert_eq!(rt.state.selected_workspace, before);
+        assert_eq!(highlighted_command(&rt), Some(key));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            highlighted_command(&rt),
+            Some(format!("command-center-workspace-{remaining}"))
+        );
+    }
+}
+
+#[test]
 fn command_center_falls_back_when_selection_disappears() {
     let mut rt = libesim_search();
     press(&mut rt, Key::Down);

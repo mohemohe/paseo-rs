@@ -608,9 +608,16 @@ fn reveal_active_command(state: &State, tx: &mut Tx) {
 
 /// Runs the highlighted result (Return).
 pub(crate) fn choose_active_command(state: &mut State) {
-    let results = command_results(state);
-    if let Some(active) = active_command_index(state, &results) {
-        run_command(state, &results[active]);
+    // Results can change before repaint. Only confirm the last highlighted key.
+    let Some(key) = state
+        .command_center
+        .as_ref()
+        .and_then(|center| center.active_key.borrow().clone())
+    else {
+        return;
+    };
+    if let Some(result) = command_results(state).iter().find(|result| result.key() == key) {
+        run_command(state, result);
     }
 }
 
