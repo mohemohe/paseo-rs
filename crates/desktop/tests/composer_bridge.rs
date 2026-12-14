@@ -1,0 +1,780 @@
+//! The composer's bridge commands against our daemon with the fake Claude: uploads, agent
+//! creation from a draft, control changes, messages with attachments and the provider
+//! catalogue. Every daemon home is a temporary directory and every wait is bounded.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
+use paseo_daemon::{DaemonConfig, DaemonHandle};
+use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
+use paseo_desktop::composer::{
+    ComposerImage, ConfigChange, DraftControlsQuery, ImageSource, NewAgentRequest, OutgoingMessage,
+    SendBehavior, UploadedFile,
+};
+use paseo_desktop::state::ConnectionStatus;
+use paseo_protocol::{
+    SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
+    WorkspaceCreateSource,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::time::timeout;
+
+#[path = "support/offline_daemon.rs"]
+mod offline_daemon;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+/// A 1x1 PNG.
+const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    timeout(TEST_TIMEOUT, future)
+        .await
+        .expect("test operation timed out")
+}
+
+fn fake_claude_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let target_profile = executable.parent()?.parent()?;
+    let binary = target_profile.join(format!(
+        "paseo-agent-fake-claude{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    binary.is_file().then_some(binary)
+}
+
+fn png_bytes() -> Vec<u8> {
+    // Decoded by hand: the desktop has no base64 decoder, and the bytes are fixed.
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for byte in PNG_BASE64.bytes().filter(|byte| *byte != b'=') {
+        let value = ALPHABET
+            .iter()
+            .position(|candidate| *candidate == byte)
+            .expect("base64 digit") as u32;
+        bits = (bits << 6) | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(((bits >> count) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn read_json_lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// A daemon (fake Claude, recording into `record_dir`), a workspace and a connected bridge.
+struct Fixture {
+    home: TempDir,
+    daemon: Option<DaemonHandle>,
+    bridge: BridgeHandle,
+    workspace_id: String,
+    workspace_path: PathBuf,
+    record_dir: PathBuf,
+}
+
+impl Fixture {
+    async fn start() -> Option<Self> {
+        Self::start_with_script("stream").await
+    }
+
+    /// A fixture whose fake Claude runs `script` (`PASEO_FAKE_CLAUDE_SCRIPT`).
+    async fn start_with_script(script: &str) -> Option<Self> {
+        let Some(fake_claude) = fake_claude_path() else {
+            eprintln!(
+                "skipping composer bridge test: paseo-agent-fake-claude is not present next to the test target directory"
+            );
+            return None;
+        };
+        let home = tempfile::tempdir().expect("temporary daemon home");
+        let record_dir = home.path().join("fake-claude-record");
+        std::fs::create_dir(&record_dir).expect("create record dir");
+        let config = json!({
+            "agents": {"providers": {"claude": {
+                "command": [fake_claude.to_string_lossy()],
+                "env": {
+                    "PASEO_FAKE_CLAUDE_RECORD_DIR": record_dir.to_string_lossy(),
+                    "PASEO_FAKE_CLAUDE_PARTIAL": "0",
+                    "PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS": "0",
+                    "PASEO_FAKE_CLAUDE_SCRIPT": script,
+                },
+            }}},
+            "daemon": {"listen": "0"},
+        });
+        std::fs::write(home.path().join("config.json"), config.to_string())
+            .expect("write daemon config");
+        let daemon = bounded(paseo_daemon::start_daemon_with_integrations(
+            DaemonConfig {
+                paseo_home: home.path().to_path_buf(),
+                listen: "0".to_owned(),
+            },
+            offline_daemon::integrations(),
+        ))
+        .await
+        .expect("test daemon should start");
+        let endpoint = daemon.local_addr().to_string();
+
+        let bridge = bridge::spawn(
+            BridgeOptions {
+                daemon_integrations: offline_daemon::integrations(),
+                home: home.path().to_path_buf(),
+                auto_start_daemon: false,
+                connect_timeout: Duration::from_secs(2),
+                reconnect_initial: Duration::from_millis(50),
+                reconnect_max: Duration::from_millis(200),
+                daemon_shutdown_timeout: Duration::from_secs(1),
+                usage_reports: false,
+            },
+            Arc::new(|| {}),
+        )
+        .expect("bridge thread should start");
+        wait_for_event(&bridge.events, |event| {
+            matches!(
+                event,
+                BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. })
+            )
+        });
+
+        let workspace_path = home.path().join("workspace");
+        std::fs::create_dir(&workspace_path).expect("create workspace directory");
+        let mut client = bounded(DaemonClient::connect(
+            &endpoint,
+            home.path(),
+            Duration::from_secs(2),
+            &ClientIdentity::new(
+                paseo_protocol::ClientType::Browser,
+                "composer-bridge-test",
+                "0",
+                "composer-bridge-test-client",
+            ),
+        ))
+        .await
+        .expect("test client should connect");
+        let request_id = new_request_id();
+        let response = bounded(client.request(
+            SessionInboundMessage::WorkspaceCreate(Box::new(WorkspaceCreateRequestPayload {
+                workspace_id: None,
+                agent: None,
+                subscribe: None,
+                request_id: request_id.clone(),
+                idempotency_key: None,
+                title: None,
+                metadata: None,
+                first_agent_context: None,
+                internal: None,
+                background: None,
+                caller_agent_id: None,
+                source: WorkspaceCreateSource::Directory {
+                    path: workspace_path.to_string_lossy().into_owned(),
+                    project_id: None,
+                },
+            })),
+            &request_id,
+        ))
+        .await
+        .expect("workspace create should complete");
+        let workspace_id = match response {
+            SessionOutboundMessage::WorkspaceCreateResponse { payload } => {
+                payload
+                    .workspace
+                    .into_option()
+                    .expect("created workspace")
+                    .id
+            }
+            other => panic!("unexpected workspace create response: {other:?}"),
+        };
+        wait_for_event(&bridge.events, |event| match event {
+            BridgeEvent::Directory { workspaces } => {
+                workspaces.iter().any(|entry| entry.id == workspace_id)
+            }
+            _ => false,
+        });
+        Some(Self {
+            home,
+            daemon: Some(daemon),
+            bridge,
+            workspace_id,
+            workspace_path,
+            record_dir,
+        })
+    }
+
+    fn send(&self, command: BridgeCommand) {
+        self.bridge
+            .commands
+            .send(command)
+            .expect("bridge command channel open");
+    }
+
+    fn cwd(&self) -> String {
+        self.workspace_path.to_string_lossy().into_owned()
+    }
+
+    /// Uploads `contents` as `name` through the bridge.
+    fn upload(&self, attachment_id: u64, name: &str, contents: &[u8]) -> UploadedFile {
+        let path = self.home.path().join(name);
+        std::fs::write(&path, contents).expect("write upload source");
+        self.send(BridgeCommand::UploadFile {
+            attachment_id,
+            path,
+            file_name: name.to_owned(),
+            mime_type: "text/plain".to_owned(),
+        });
+        match wait_for_event(
+            &self.bridge.events,
+            |event| matches!(event, BridgeEvent::FileUploadFinished { attachment_id: id, .. } if *id == attachment_id),
+        ) {
+            BridgeEvent::FileUploadFinished { result, .. } => result.expect("upload succeeds"),
+            _ => unreachable!(),
+        }
+    }
+
+    fn create_agent(&self, request: NewAgentRequest) -> String {
+        let draft_id = request.draft_id.clone();
+        self.send(BridgeCommand::CreateAgent(Box::new(request)));
+        match wait_for_event(&self.bridge.events, |event| {
+            matches!(
+                event,
+                BridgeEvent::AgentCreated { draft_id: id, .. }
+                    | BridgeEvent::AgentCreateFailed { draft_id: id, .. } if *id == draft_id
+            )
+        }) {
+            BridgeEvent::AgentCreated {
+                workspace_id,
+                agent_id,
+                ..
+            } => {
+                assert_eq!(workspace_id, self.workspace_id);
+                agent_id
+            }
+            BridgeEvent::AgentCreateFailed { message, .. } => {
+                panic!("agent creation failed: {message}")
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn change(&self, agent_id: &str, seq: u64, change: ConfigChange) -> Option<String> {
+        self.send(BridgeCommand::SetAgentConfig {
+            agent_id: agent_id.to_owned(),
+            provider: "claude".to_owned(),
+            seq,
+            change,
+        });
+        match wait_for_event(
+            &self.bridge.events,
+            |event| matches!(event, BridgeEvent::AgentConfigFinished { seq: answered, .. } if *answered == seq),
+        ) {
+            BridgeEvent::AgentConfigFinished {
+                agent_id: answered,
+                error,
+                ..
+            } => {
+                assert_eq!(answered, agent_id);
+                error
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn controls(&self) -> Vec<Value> {
+        read_json_lines(&self.record_dir.join("controls.jsonl"))
+    }
+
+    fn user_frames(&self) -> Vec<Value> {
+        read_json_lines(&self.record_dir.join("stdin.jsonl"))
+            .into_iter()
+            .filter(|frame| frame["type"] == "user")
+            .collect()
+    }
+
+    fn argv(&self) -> Vec<String> {
+        std::fs::read_to_string(self.record_dir.join("argv.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    async fn shutdown(mut self) {
+        assert!(
+            self.bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT),
+            "bridge should shut down within its bounded timeout"
+        );
+        if let Some(daemon) = self.daemon.take() {
+            bounded(daemon.shutdown())
+                .await
+                .expect("test daemon should shut down");
+        }
+    }
+}
+
+fn wait_for_event(
+    events: &Receiver<BridgeEvent>,
+    predicate: impl Fn(&BridgeEvent) -> bool,
+) -> BridgeEvent {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bridge event"
+        );
+        match events.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) if predicate(&event) => return event,
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("bridge event channel disconnected before the expected event")
+            }
+        }
+    }
+}
+
+/// Polls `probe` (a recording of the fake) until it yields a value.
+fn wait_until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the fake Claude"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn content_blocks(frame: &Value) -> Vec<Value> {
+    frame["message"]["content"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn image_block() -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_BASE64}})
+}
+
+fn has_text(blocks: &[Value], needle: &str) -> bool {
+    blocks.iter().any(|block| {
+        block["type"] == "text"
+            && block["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(needle))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments() {
+    let Some(fixture) = Fixture::start().await else {
+        return;
+    };
+
+    let file = fixture.upload(1, "notes.txt", b"remember the milk\n");
+    assert_eq!(file.file_name, "notes.txt");
+    assert_eq!(file.size, 18);
+    assert!(
+        Path::new(&file.path).starts_with(fixture.home.path().join("uploads")),
+        "uploaded into the daemon's uploads directory: {}",
+        file.path
+    );
+
+    let agent_id = fixture.create_agent(NewAgentRequest {
+        workspace_id: fixture.workspace_id.clone(),
+        draft_id: "draft:1".to_owned(),
+        agent_id: new_request_id(),
+        cwd: fixture.cwd(),
+        model: Some("claude-opus-5-5".to_owned()),
+        mode_id: Some("acceptEdits".to_owned()),
+        thinking_option_id: Some("high".to_owned()),
+        options: BTreeMap::from([("fast_mode".to_owned(), true)]),
+        prompt: "look at these".to_owned(),
+        images: vec![ComposerImage {
+            mime_type: "image/png".to_owned(),
+            source: ImageSource::Bytes(Arc::from(png_bytes())),
+        }],
+        attachments: vec![file.clone()],
+    });
+
+    // Claude was launched with the draft's model, effort and permission mode.
+    let argv = wait_until(|| Some(fixture.argv()).filter(|argv| !argv.is_empty()));
+    for flag in [
+        "--model=claude-opus-5-5",
+        "--effort=high",
+        "--permission-mode=acceptEdits",
+    ] {
+        assert!(argv.iter().any(|arg| arg == flag), "{flag} in {argv:?}");
+    }
+    // Fast mode reached Claude right after launch.
+    let controls = wait_until(|| Some(fixture.controls()).filter(|controls| !controls.is_empty()));
+    assert_eq!(controls[0]["subtype"], "apply_flag_settings");
+    assert_eq!(
+        controls[0]["request"]["settings"],
+        json!({"fastMode": true})
+    );
+    // The first message carries the prompt, the image block and the uploaded file.
+    let frames = wait_until(|| Some(fixture.user_frames()).filter(|frames| !frames.is_empty()));
+    let blocks = content_blocks(&frames[0]);
+    assert!(blocks.contains(&image_block()), "{blocks:?}");
+    assert!(has_text(&blocks, "look at these"), "{blocks:?}");
+    assert!(has_text(&blocks, &file.path), "{blocks:?}");
+
+    // The directory lists the agent with the composer's view of its controls.
+    wait_for_event(&fixture.bridge.events, |event| match event {
+        BridgeEvent::Directory { workspaces } => workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .any(|agent| {
+                agent.id == agent_id
+                    && agent.config.provider == "claude"
+                    && agent.config.mode_id.as_deref() == Some("acceptEdits")
+                    && agent.config.modes.iter().any(|mode| mode.id == "plan")
+                    && agent
+                        .config
+                        .toggles
+                        .iter()
+                        .any(|toggle| toggle.key == "fast_mode" && toggle.value)
+            }),
+        _ => false,
+    });
+
+    // The same draft sent again after its answer was lost asks for the same agent: the daemon
+    // creates no second one, and the draft becomes the agent it already created.
+    fixture.send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
+        workspace_id: fixture.workspace_id.clone(),
+        draft_id: "draft:1".to_owned(),
+        agent_id: agent_id.clone(),
+        cwd: fixture.cwd(),
+        model: Some("claude-opus-5-5".to_owned()),
+        mode_id: Some("acceptEdits".to_owned()),
+        thinking_option_id: Some("high".to_owned()),
+        options: BTreeMap::from([("fast_mode".to_owned(), true)]),
+        prompt: "look at these".to_owned(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+    })));
+    match wait_for_event(&fixture.bridge.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::AgentCreated { draft_id, .. }
+                | BridgeEvent::AgentCreateFailed { draft_id, .. } if draft_id == "draft:1"
+        )
+    }) {
+        BridgeEvent::AgentCreated {
+            agent_id: created, ..
+        } => assert_eq!(created, agent_id),
+        other => panic!("the resend should resolve to the created agent: {other:?}"),
+    }
+    assert_eq!(
+        fixture.user_frames().len(),
+        1,
+        "the initial prompt ran once"
+    );
+
+    // A refused creation names the draft.
+    fixture.send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
+        workspace_id: fixture.workspace_id.clone(),
+        draft_id: "draft:2".to_owned(),
+        agent_id: new_request_id(),
+        cwd: fixture.cwd(),
+        model: None,
+        mode_id: Some("bypassPermissions".to_owned()),
+        thinking_option_id: None,
+        options: BTreeMap::new(),
+        prompt: "never runs".to_owned(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+    })));
+    wait_for_event(
+        &fixture.bridge.events,
+        |event| matches!(event, BridgeEvent::AgentCreateFailed { draft_id, .. } if draft_id == "draft:2"),
+    );
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bridge_changes_controls_and_sends_messages_with_attachments() {
+    let Some(fixture) = Fixture::start().await else {
+        return;
+    };
+
+    // The catalogue and a draft's controls.
+    fixture.send(BridgeCommand::FetchProviders {
+        cwd: Some(fixture.cwd()),
+    });
+    let catalog = match wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::ProvidersLoaded { .. })
+    }) {
+        BridgeEvent::ProvidersLoaded { catalog } => catalog,
+        _ => unreachable!(),
+    };
+    assert_eq!(catalog.provider, "claude");
+    let opus = catalog
+        .models
+        .iter()
+        .find(|model| model.id == "claude-opus-5-5")
+        .expect("Opus 5.5 listed");
+    assert!(opus.thinking.iter().any(|choice| choice.id == "high"));
+    assert!(catalog.modes.iter().any(|mode| mode.id == "auto"));
+    assert!(
+        !catalog
+            .modes
+            .iter()
+            .any(|mode| mode.id == "bypassPermissions")
+    );
+    fixture.send(BridgeCommand::FetchDraftControls(DraftControlsQuery {
+        workspace_id: fixture.workspace_id.clone(),
+        draft_id: "draft:7".to_owned(),
+        cwd: fixture.cwd(),
+        model: Some("claude-opus-5-5".to_owned()),
+        mode_id: None,
+        thinking_option_id: None,
+    }));
+    match wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::DraftControlsLoaded { .. })
+    }) {
+        BridgeEvent::DraftControlsLoaded {
+            draft_id,
+            model,
+            toggles,
+            ..
+        } => {
+            assert_eq!(draft_id, "draft:7");
+            assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
+            assert!(toggles.iter().any(|toggle| toggle.key == "fast_mode"));
+            assert!(toggles.iter().any(|toggle| toggle.key == "ultracode"));
+        }
+        _ => unreachable!(),
+    }
+
+    let agent_id = fixture.create_agent(NewAgentRequest {
+        workspace_id: fixture.workspace_id.clone(),
+        draft_id: "draft:1".to_owned(),
+        agent_id: new_request_id(),
+        cwd: fixture.cwd(),
+        model: Some("claude-opus-5-5".to_owned()),
+        mode_id: Some("default".to_owned()),
+        thinking_option_id: Some("high".to_owned()),
+        options: BTreeMap::new(),
+        prompt: "first".to_owned(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+    });
+    // The post-launch flag settings.
+    wait_until(|| Some(fixture.controls()).filter(|controls| !controls.is_empty()));
+    wait_until(|| Some(fixture.user_frames()).filter(|frames| !frames.is_empty()));
+
+    assert_eq!(
+        fixture.change(&agent_id, 1, ConfigChange::Mode("plan".to_owned())),
+        None
+    );
+    assert_eq!(
+        fixture.change(
+            &agent_id,
+            2,
+            ConfigChange::Model(Some("claude-opus-5".to_owned()))
+        ),
+        None
+    );
+    assert_eq!(
+        fixture.change(&agent_id, 3, ConfigChange::Thinking(Some("low".to_owned()))),
+        None
+    );
+    assert_eq!(
+        fixture.change(
+            &agent_id,
+            4,
+            ConfigChange::Toggle {
+                key: "fast_mode".to_owned(),
+                value: true,
+            }
+        ),
+        None
+    );
+    // A refusal comes back as the change's error.
+    assert!(
+        fixture
+            .change(
+                &agent_id,
+                5,
+                ConfigChange::Mode("bypassPermissions".to_owned())
+            )
+            .is_some()
+    );
+
+    let controls = wait_until(|| Some(fixture.controls()).filter(|controls| controls.len() >= 5));
+    let live: Vec<(String, Value)> = controls[1..]
+        .iter()
+        .map(|entry| {
+            let mut request = entry["request"].clone();
+            if let Some(request) = request.as_object_mut() {
+                request.remove("subtype");
+            }
+            (
+                entry["subtype"].as_str().unwrap_or_default().to_owned(),
+                request,
+            )
+        })
+        .collect();
+    assert_eq!(
+        live,
+        [
+            ("set_permission_mode".to_owned(), json!({"mode": "plan"})),
+            ("set_model".to_owned(), json!({"model": "claude-opus-5"})),
+            (
+                "apply_flag_settings".to_owned(),
+                json!({"settings": {"effortLevel": "low"}})
+            ),
+            (
+                "apply_flag_settings".to_owned(),
+                json!({"settings": {"fastMode": true}})
+            ),
+        ]
+    );
+
+    // A message with an image and an uploaded file, queued behind any running turn.
+    let file = fixture.upload(9, "trace.txt", b"stack trace\n");
+    fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+        send_id: None,
+        message_id: format!("msg_{}", new_request_id()),
+        agent_id: agent_id.clone(),
+        text: "what failed?".to_owned(),
+        behavior: SendBehavior::Queue,
+        images: vec![ComposerImage {
+            mime_type: "image/png".to_owned(),
+            source: ImageSource::Bytes(Arc::from(png_bytes())),
+        }],
+        attachments: vec![file.clone()],
+    })));
+    let frames = wait_until(|| Some(fixture.user_frames()).filter(|frames| frames.len() >= 2));
+    let blocks = content_blocks(&frames[1]);
+    assert!(has_text(&blocks, "what failed?"), "{blocks:?}");
+    assert!(blocks.contains(&image_block()), "{blocks:?}");
+    assert!(has_text(&blocks, &file.path), "{blocks:?}");
+
+    fixture.shutdown().await;
+}
+
+/// Upstream's picker takes many files at once, and each starts its own upload: none fails
+/// because the others are still queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bridge_uploads_many_attachments_picked_at_once() {
+    let Some(fixture) = Fixture::start().await else {
+        return;
+    };
+
+    const FILES: u64 = 40;
+    for attachment_id in 1..=FILES {
+        let name = format!("file-{attachment_id}.txt");
+        let path = fixture.home.path().join(&name);
+        std::fs::write(&path, format!("contents {attachment_id}\n")).expect("write upload source");
+        fixture.send(BridgeCommand::UploadFile {
+            attachment_id,
+            path,
+            file_name: name,
+            mime_type: "text/plain".to_owned(),
+        });
+    }
+    let mut finished = std::collections::BTreeSet::new();
+    while finished.len() < FILES as usize {
+        match wait_for_event(&fixture.bridge.events, |event| {
+            matches!(event, BridgeEvent::FileUploadFinished { .. })
+        }) {
+            BridgeEvent::FileUploadFinished {
+                attachment_id,
+                result,
+            } => {
+                let file = result.unwrap_or_else(|error| {
+                    panic!("upload {attachment_id} failed: {error}");
+                });
+                assert_eq!(file.file_name, format!("file-{attachment_id}.txt"));
+                finished.insert(attachment_id);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fixture.shutdown().await;
+}
+
+/// Composer requests for different agents run at the same time: a send to one agent does not
+/// wait behind a control change Claude is slow to answer for another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
+    // `controls-slow-model` answers `set_model` only after 800 ms.
+    let Some(fixture) = Fixture::start_with_script("controls-slow-model").await else {
+        return;
+    };
+    let new_agent = |draft_id: &str| {
+        fixture.create_agent(NewAgentRequest {
+            workspace_id: fixture.workspace_id.clone(),
+            draft_id: draft_id.to_owned(),
+            agent_id: new_request_id(),
+            cwd: fixture.cwd(),
+            model: Some("claude-opus-5-5".to_owned()),
+            mode_id: Some("default".to_owned()),
+            thinking_option_id: None,
+            options: BTreeMap::new(),
+            prompt: String::new(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+        })
+    };
+    let slow = new_agent("draft:1");
+    let other = new_agent("draft:2");
+
+    fixture.send(BridgeCommand::SetAgentConfig {
+        agent_id: slow,
+        provider: "claude".to_owned(),
+        seq: 1,
+        change: ConfigChange::Model(Some("claude-opus-5".to_owned())),
+    });
+    fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+        send_id: Some(1),
+        message_id: new_request_id(),
+        agent_id: other,
+        text: "hello".to_owned(),
+        behavior: SendBehavior::Steer,
+        images: Vec::new(),
+        attachments: Vec::new(),
+    })));
+    let first = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::MessageSendFinished { send_id: 1, .. }
+                | BridgeEvent::AgentConfigFinished { seq: 1, .. }
+        )
+    });
+    assert_eq!(
+        first,
+        BridgeEvent::MessageSendFinished {
+            send_id: 1,
+            accepted: true,
+        },
+        "the send finished before the slow change"
+    );
+    match wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::AgentConfigFinished { seq: 1, .. })
+    }) {
+        BridgeEvent::AgentConfigFinished { error, .. } => assert_eq!(error, None),
+        _ => unreachable!(),
+    }
+
+    fixture.shutdown().await;
+}

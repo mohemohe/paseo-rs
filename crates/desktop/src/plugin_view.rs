@@ -6,208 +6,266 @@
 use std::collections::BTreeMap;
 
 use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
-use rune::tok::{Theme, type_};
-use rune::{Align, Color, El, Tx, col, el, row, text};
+use rune::{Align, Color, El, ScrollSpec, Tx, col, el, row, text};
 use serde_json::Value;
 
 use crate::state::{
-    PluginRuntimeSnapshot, PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event,
+    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot, State,
+    dispatch_plugin_ui_event, increment_plugin_counter,
 };
+use crate::theme::{Theme, type_scale};
 
-/// Colours needed by the plugin panel adapter. They are copied from the shell palette by the
-/// caller so this module does not depend on private view types.
+/// The shell colours the plugin panel adapter draws with.
+#[derive(Clone, Copy)]
 pub(crate) struct PluginPalette {
     theme: Theme,
-    accent: Color,
-    orange: Color,
-    pink: Color,
 }
 
 impl PluginPalette {
-    pub(crate) fn new(theme: Theme, accent: Color, orange: Color, pink: Color) -> Self {
-        Self {
-            theme,
-            accent,
-            orange,
-            pink,
+    pub(crate) fn new(theme: &Theme) -> Self {
+        Self { theme: *theme }
+    }
+}
+
+/// The content of a plugin panel tab: the panel itself, filling the pane as upstream mounts a
+/// plugin's panel component as the tab body, with only the runtime's errors, diagnostics and
+/// loading states as inline messages above it. Outside live mode it is the mock counter panel.
+pub(crate) fn plugin_panel_tab(
+    state: &State,
+    plugin_id: &str,
+    panel_id: &str,
+    palette: PluginPalette,
+) -> El {
+    let content = if !state.live_mode
+        && plugin_id == MOCK_COUNTER_PLUGIN_ID
+        && panel_id == MOCK_COUNTER_PANEL_ID
+    {
+        mock_counter_panel(state, &palette)
+    } else {
+        let root = col()
+            .key("live-plugin-panels")
+            .role("group")
+            .label("Live plugin workspace panels")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0);
+        match state
+            .plugin_runtime_snapshots
+            .iter()
+            .find(|plugin| plugin.plugin_id == plugin_id)
+        {
+            Some(plugin) => root.children(plugin_runtime_content(plugin, panel_id, &palette)),
+            None => root.child(inline_messages(vec![
+                text("このプラグインパネルは実行されていません")
+                    .key("live-plugin-panels-empty")
+                    .role("status")
+                    .font(type_scale::BASE)
+                    .color(palette.theme.foreground_muted)
+                    .w_full()
+                    .wrap(),
+            ])),
         }
-    }
+    };
+    col()
+        .key("session-pane")
+        .role("region")
+        .label("Plugin panel")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(content)
 }
 
-/// Renders every live plugin workspace panel plus lightweight contribution metadata.
-pub(crate) fn live_plugin_panels(state: &State, palette: PluginPalette) -> El {
-    let mut root = col()
-        .key("live-plugin-panels")
-        .role("group")
-        .label("Live plugin workspace panels")
-        .w_full()
-        .gap(12.0);
-
-    if state.plugin_runtime_snapshots.is_empty() {
-        root.push_child(
-            text("No live plugin panel is running")
-                .key("live-plugin-panels-empty")
-                .font(type_::LABEL)
-                .color(palette.theme.text_secondary)
-                .w_full()
-                .wrap(),
-        );
-        return root;
-    }
-
-    for plugin in &state.plugin_runtime_snapshots {
-        root.push_child(plugin_runtime_card(plugin, &palette));
-    }
-    root
+/// The runtime messages shown above a plugin tab's panel.
+fn inline_messages(messages: Vec<El>) -> El {
+    col().w_full().px(16.0).py(12.0).gap(8.0).children(messages)
 }
 
-fn plugin_runtime_card(plugin: &PluginRuntimeSnapshot, palette: &PluginPalette) -> El {
-    let plugin_title = plugin_title(plugin);
-    let mut card = col()
-        .key(format!("live-plugin-runtime-{}", plugin.plugin_id))
-        .role("group")
-        .label(format!("Live plugin {plugin_title}"))
+/// The deterministic mock local-plugin counter panel.
+fn mock_counter_panel(state: &State, palette: &PluginPalette) -> El {
+    let t = &palette.theme;
+    let workspace_name = state
+        .selected_workspace()
+        .map(|workspace| workspace.name.clone())
+        .unwrap_or_else(|| "Unknown workspace".to_owned());
+    let handled_by = state
+        .counter
+        .handled_by
+        .clone()
+        .unwrap_or_else(|| "The RPC has not run yet.".to_owned());
+    let counter_enabled = state
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == MOCK_COUNTER_PLUGIN_ID)
+        .is_some_and(|plugin| plugin.enabled);
+    col()
+        .key("plugin-counter-panel")
+        .role("region")
+        .label("Plugin counter workspace panel")
         .w_full()
-        .padding(10.0)
+        .grow(1.0)
+        .padding(24.0)
         .gap(8.0)
-        .radius(12.0)
-        .fill(palette.theme.bg)
-        .border(1.0, palette.theme.card_border)
+        .fill(t.surface0)
         .child(
-            text(plugin_title.clone())
-                .font(type_::SECTION)
-                .color(palette.theme.text)
+            text("Plugin counter")
+                .font(type_scale::XL)
+                .color(t.foreground),
+        )
+        .child(
+            text("Workspace panel surface for the approved local-plugin slice")
+                .font(type_scale::SM)
+                .color(t.foreground_muted)
                 .w_full()
                 .wrap(),
-        );
+        )
+        .child(
+            text(format!("Workspace: {workspace_name}"))
+                .key("counter-workspace")
+                .font(type_scale::BASE)
+                .color(t.foreground)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(format!("Handled by: {handled_by}"))
+                .key("counter-handled-by")
+                .font(type_scale::SM)
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(row().child(crate::view::action_button(
+            "plugin-counter-increment",
+            format!("RPC counter: {}", state.counter.value),
+            format!(
+                "Increment plugin counter, currently {}",
+                state.counter.value
+            ),
+            counter_enabled,
+            t.accent,
+            t.accent_foreground,
+            |state, _| increment_plugin_counter(state),
+        )))
+        .child(
+            text("Local mock: increment events are recorded in UI state only.")
+                .key("counter-mock-note")
+                .font(type_scale::SM)
+                .color(t.status_warning)
+                .w_full()
+                .wrap(),
+        )
+}
 
+/// One live plugin runtime in its panel's tab: its client error and diagnostics as inline
+/// messages, then the tab's panel. The plugin's other contributions are listed in Settings →
+/// プラグイン.
+fn plugin_runtime_content(
+    plugin: &PluginRuntimeSnapshot,
+    panel_id: &str,
+    palette: &PluginPalette,
+) -> Vec<El> {
+    let panel = plugin
+        .panels
+        .iter()
+        .find(|panel| panel.panel_id == panel_id);
+    let mut messages = Vec::new();
     if let Some(error) = &plugin.error {
-        card.push_child(error_text(
+        messages.push(error_text(
             format!("live-plugin-error-{}", plugin.plugin_id),
-            format!("Plugin client error: {error}"),
+            format!("プラグインクライアントのエラー: {error}"),
             palette,
         ));
     }
     for (index, diagnostic) in plugin.diagnostics.iter().take(3).enumerate() {
-        card.push_child(error_text(
+        messages.push(error_text(
             format!(
                 "live-plugin-diagnostic-{}-{index}-{}-{}",
                 plugin.plugin_id, diagnostic.phase, diagnostic.message
             ),
             format!(
-                "Plugin diagnostic in {}: {}",
+                "プラグインの診断（{}）: {}",
                 diagnostic.phase, diagnostic.message
             ),
             palette,
         ));
     }
     if plugin.diagnostics.len() > 3 {
-        card.push_child(
+        messages.push(
             text(format!(
-                "{} more plugin diagnostics are not shown",
+                "ほかに {} 件の診断があります",
                 plugin.diagnostics.len() - 3
             ))
-            .font(type_::LABEL)
-            .color(palette.orange)
+            .font(type_scale::SM)
+            .color(palette.theme.status_warning)
             .w_full()
             .wrap(),
         );
     }
-
-    if plugin.panels.is_empty() && plugin.error.is_none() {
-        card.push_child(
-            text("Waiting for the plugin workspace panel")
-                .key(format!("live-plugin-loading-{}", plugin.plugin_id))
-                .role("status")
-                .font(type_::LABEL)
-                .color(palette.orange)
-                .w_full()
-                .wrap(),
-        );
-    }
-    for panel in &plugin.panels {
-        card.push_child(workspace_panel_card(panel, palette));
-    }
-
-    let contribution_lines = contribution_lines(plugin);
-    if !contribution_lines.is_empty() {
-        card.push_child(
-            col()
-                .key(format!("live-plugin-contributions-{}", plugin.plugin_id))
-                .role("note")
-                .label("Other live plugin contributions")
-                .w_full()
-                .gap(2.0)
-                .children(
-                    contribution_lines
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, line)| {
-                            text(line)
-                                .key(format!(
-                                    "live-plugin-contribution-{}-{index}",
-                                    plugin.plugin_id
-                                ))
-                                .font(type_::LABEL)
-                                .color(palette.theme.text_secondary)
-                                .w_full()
-                                .wrap()
-                        }),
-                ),
-        );
-    }
-    card
-}
-
-fn workspace_panel_card(panel: &PluginWorkspacePanelSnapshot, palette: &PluginPalette) -> El {
-    let mut card = col()
-        .key(format!(
-            "live-plugin-panel-{}-{}",
-            panel.plugin_id, panel.panel_id
-        ))
-        .role("region")
-        .label(format!("Plugin workspace panel {}", panel.title))
-        .w_full()
-        .padding(8.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(palette.theme.card)
-        .border(1.0, palette.theme.card_border)
-        .child(
-            text(panel.title.clone())
-                .font(type_::LABEL)
-                .color(palette.theme.text_secondary)
-                .w_full()
-                .wrap(),
-        );
-
-    if let Some(error) = &panel.error {
-        card.push_child(error_text(
-            format!(
-                "live-plugin-panel-error-{}-{}",
-                panel.plugin_id, panel.panel_id
-            ),
-            error.clone(),
+    match panel {
+        None if plugin.error.is_none() => messages.push(loading_text(
+            format!("live-plugin-loading-{}", plugin.plugin_id),
+            "プラグインのワークスペースパネルを待っています",
             palette,
-        ));
+        )),
+        None => {}
+        Some(panel) => {
+            if let Some(error) = &panel.error {
+                messages.push(error_text(
+                    format!(
+                        "live-plugin-panel-error-{}-{}",
+                        panel.plugin_id, panel.panel_id
+                    ),
+                    error.clone(),
+                    palette,
+                ));
+            } else if panel.tree.is_none() {
+                messages.push(loading_text(
+                    format!(
+                        "live-plugin-panel-loading-{}-{}",
+                        panel.plugin_id, panel.panel_id
+                    ),
+                    "パネルはワークスペースの入力を待っています",
+                    palette,
+                ));
+            }
+        }
     }
-    if let Some(tree) = &panel.tree {
-        card.push_child(render_neutral_tree(tree, &panel.plugin_id, palette));
-    } else if panel.error.is_none() {
-        card.push_child(
-            text("Panel is waiting for workspace input")
+
+    let mut content = Vec::new();
+    if !messages.is_empty() {
+        content.push(inline_messages(messages));
+    }
+    if let Some(panel) = panel
+        && let Some(tree) = &panel.tree
+    {
+        content.push(
+            col()
                 .key(format!(
-                    "live-plugin-panel-loading-{}-{}",
+                    "live-plugin-panel-{}-{}",
                     panel.plugin_id, panel.panel_id
                 ))
-                .role("status")
-                .font(type_::LABEL)
-                .color(palette.orange)
+                .role("region")
+                .label(format!("Plugin workspace panel {}", panel.title))
                 .w_full()
-                .wrap(),
+                .grow(1.0)
+                .min_h(0.0)
+                .child(render_neutral_tree(tree, &panel.plugin_id, palette)),
         );
     }
-    card
+    content
+}
+
+fn loading_text(key: String, message: &str, palette: &PluginPalette) -> El {
+    text(message.to_owned())
+        .key(key)
+        .role("status")
+        .font(type_scale::SM)
+        .color(palette.theme.foreground_muted)
+        .w_full()
+        .wrap()
 }
 
 fn render_neutral_tree(tree: &NeutralUiTree, plugin_id: &str, palette: &PluginPalette) -> El {
@@ -234,8 +292,8 @@ fn neutral_node(node: &NeutralNode, context: NeutralContext<'_>, depth: usize) -
     if depth > 64 {
         return text("Plugin UI is too deeply nested")
             .key(format!("{}-depth", context.path))
-            .font(type_::LABEL)
-            .color(context.palette.pink)
+            .font(type_scale::SM)
+            .color(context.palette.theme.status_danger)
             .w_full()
             .wrap();
     }
@@ -243,8 +301,8 @@ fn neutral_node(node: &NeutralNode, context: NeutralContext<'_>, depth: usize) -
         NeutralNode::Empty => el().key(context.path).size(0.0, 0.0),
         NeutralNode::Text { text: value } => text(value.clone())
             .key(context.path)
-            .font(type_::BODY)
-            .color(context.palette.theme.text)
+            .font(type_scale::BASE)
+            .color(context.palette.theme.foreground)
             .w_full()
             .wrap(),
         NeutralNode::Element {
@@ -318,7 +376,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             if let Some(color) = style_color(style, "color") {
                 rendered = rendered.color(color);
             } else {
-                rendered = rendered.color(palette.theme.text);
+                rendered = rendered.color(palette.theme.foreground);
             }
             if let Some(align) = text_align(style) {
                 rendered = rendered.align(align);
@@ -335,8 +393,8 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             let content = markdown_text(&plain_text(children));
             text(content)
                 .key(path.clone())
-                .font(type_::BODY)
-                .color(palette.theme.text)
+                .font(type_scale::BASE)
+                .color(palette.theme.foreground)
                 .w_full()
                 .wrap()
         }
@@ -349,7 +407,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             let mut rendered = text(content)
                 .key(path.clone())
                 .font(text_font(style))
-                .color(palette.accent)
+                .color(palette.theme.accent)
                 .w_full()
                 .wrap();
             if !href.is_empty() {
@@ -517,7 +575,7 @@ fn style_color(style: &BTreeMap<String, Value>, key: &str) -> Option<Color> {
 }
 
 fn text_font(style: &BTreeMap<String, Value>) -> rune::TextStyle {
-    let size = style_number(style, "fontSize").unwrap_or(type_::BODY.size);
+    let size = style_number(style, "fontSize").unwrap_or(type_scale::BASE.size);
     let weight = style
         .get("fontWeight")
         .and_then(|value| {
@@ -525,7 +583,7 @@ fn text_font(style: &BTreeMap<String, Value>) -> rune::TextStyle {
                 .as_f64()
                 .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
         })
-        .unwrap_or(f64::from(type_::BODY.weight)) as f32;
+        .unwrap_or(f64::from(type_scale::BASE.weight)) as f32;
     rune::TextStyle::new(size, weight)
 }
 
@@ -568,7 +626,9 @@ fn markdown_text(source: &str) -> String {
         .join("\n")
 }
 
-fn contribution_lines(plugin: &PluginRuntimeSnapshot) -> Vec<String> {
+/// One line per kind of non-panel contribution a live plugin registered (command-center items,
+/// composer pills), naming their titles.
+pub(crate) fn contribution_lines(plugin: &PluginRuntimeSnapshot) -> Vec<String> {
     let mut lines = Vec::new();
     if !plugin.command_center_items.is_empty() {
         lines.push(format!(
@@ -595,21 +655,13 @@ fn contribution_lines(plugin: &PluginRuntimeSnapshot) -> Vec<String> {
     lines
 }
 
-fn plugin_title(plugin: &PluginRuntimeSnapshot) -> String {
-    plugin
-        .panels
-        .first()
-        .map(|panel| panel.title.clone())
-        .unwrap_or_else(|| plugin.plugin_id.clone())
-}
-
 fn error_text(key: String, message: String, palette: &PluginPalette) -> El {
     text(message.clone())
         .key(key)
         .role("alert")
         .label(message)
-        .font(type_::LABEL)
-        .color(palette.pink)
+        .font(type_scale::SM)
+        .color(palette.theme.status_danger)
         .w_full()
         .wrap()
 }

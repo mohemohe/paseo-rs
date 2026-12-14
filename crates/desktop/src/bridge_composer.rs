@@ -1,0 +1,748 @@
+//! The composer's daemon requests, run on the bridge's composer connection: messages with
+//! images and uploaded files, new agents from drafts, control changes, uploads, the provider
+//! catalogue and a draft's toggle controls.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use paseo_client::{
+    DaemonClient, agent_config_apply_request, new_request_id, provider_controls_list_request,
+    providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
+    set_agent_thinking_request,
+};
+use paseo_protocol::{
+    AgentActiveTurnBehavior, AgentAttachment, AgentConfigApply, AgentCreateFields,
+    AgentCreateRequest, AgentOptionControl, AgentSessionConfig, AgentSnapshot, ImageAttachment,
+    NormalizedAttachments, OptionalNullable, ProviderDraftConfig, ProviderOptions,
+    ProviderSnapshotEntry, SendAgentMessageRequestPayload, SessionInboundMessage,
+    SessionOutboundMessage, UploadedFileRole, UuidString,
+};
+use serde_json::Value;
+
+use crate::bridge::BridgeEvent;
+use crate::composer::{
+    self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ImageSource,
+    ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE, ProviderCatalog,
+    ProviderNotice, SendBehavior, ThinkingChoice, ToggleControl, UploadedFile,
+};
+use crate::timeline::NoticeLevel;
+
+/// How long agent creation and control changes may take to be answered. The daemon waits up
+/// to 30 seconds for each of Claude's control responses (and launches Claude to create an
+/// agent) before it answers, so the connection's short default would give up on a change the
+/// daemon still applies.
+pub(crate) const COMPOSER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a model change may take to be answered: the daemon can wait on three of Claude's
+/// control responses for it (`set_model`, then the Ultracode and fast-mode flag settings), each
+/// for up to 30 seconds.
+const MODEL_CHANGE_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// Inline images share one WebSocket message with the rest of the request, whose limit is
+/// 100 MiB on both daemons; the base64 of the images must leave room for the rest.
+const MAX_INLINE_IMAGE_BASE64_BYTES: usize = 90 * 1024 * 1024;
+
+/// A message's images, as the host takes them: uploaded files with `role: "image"` when it
+/// advertises `uploadedImageAttachments` (upstream `prepareImageAttachmentsForSend`), else
+/// inline base64 `images[]`.
+#[derive(Clone, Default)]
+struct PreparedImages {
+    inline: Vec<ImageAttachment>,
+    uploaded: Vec<AgentAttachment>,
+}
+
+/// How many sends, and separately how many creations, whose outcome is unknown keep their
+/// prepared images.
+const MAX_PREPARED: usize = 8;
+
+/// The uploaded images of sends and creations not yet accepted: a resend under the same message
+/// id, or an unchanged draft sent again, carries the same uploaded references, so the host's
+/// receipt or creation fingerprint still matches the first attempt's. Images sent inline need
+/// no keeping (encoded again, they are the same), and a creation's are kept apart from the
+/// sends', so failed sends never push them out.
+#[derive(Default)]
+pub(crate) struct PreparedSends {
+    by_message: Vec<(String, PreparedImages)>,
+    by_creation: Vec<(String, PreparedImages)>,
+}
+
+fn take_prepared(list: &mut Vec<(String, PreparedImages)>, id: &str) -> Option<PreparedImages> {
+    let index = list.iter().position(|(kept, _)| kept == id)?;
+    Some(list.remove(index).1)
+}
+
+fn keep_prepared(list: &mut Vec<(String, PreparedImages)>, id: String, images: PreparedImages) {
+    list.retain(|(kept, _)| *kept != id);
+    if images.uploaded.is_empty() {
+        return;
+    }
+    list.push((id, images));
+    if list.len() > MAX_PREPARED {
+        list.remove(0);
+    }
+}
+
+impl PreparedSends {
+    /// The daemon accepted the message: its images are not needed again.
+    pub(crate) fn forget(&mut self, message_id: &str) {
+        self.by_message.retain(|(id, _)| id != message_id);
+    }
+}
+
+/// Reads (off the runtime's worker threads) the images of a message and uploads or encodes
+/// them.
+async fn prepare_images(
+    client: &mut DaemonClient,
+    images: Vec<ComposerImage>,
+) -> Result<PreparedImages, String> {
+    let upload = client.supports_uploaded_image_attachments();
+    let mut prepared = PreparedImages::default();
+    let mut inline_bytes = 0_usize;
+    for image in images {
+        let (file_name, bytes) = match image.source {
+            ImageSource::Bytes(bytes) => (image_file_name(&image.mime_type), bytes.to_vec()),
+            ImageSource::Path(path) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| image_file_name(&image.mime_type));
+                (name, read_file(path).await?)
+            }
+        };
+        if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES {
+            return Err(format!("{file_name} is larger than 50 MB"));
+        }
+        if upload {
+            let file = client
+                .upload_file(&file_name, &image.mime_type, &bytes, None)
+                .await
+                .map_err(|error| format!("{file_name}: {error}"))?;
+            prepared.uploaded.push(AgentAttachment::UploadedFile {
+                id: file.id,
+                file_name: file.file_name,
+                mime_type: file.mime_type,
+                size: file.size,
+                path: file.path,
+                role: Some(UploadedFileRole::Image),
+            });
+        } else {
+            let data = composer::base64_encode(&bytes);
+            inline_bytes = inline_bytes.saturating_add(data.len());
+            if inline_bytes > MAX_INLINE_IMAGE_BASE64_BYTES {
+                return Err(
+                    "The images are too large to send together; send fewer at a time".to_owned(),
+                );
+            }
+            prepared.inline.push(ImageAttachment {
+                data,
+                mime_type: image.mime_type,
+            });
+        }
+    }
+    Ok(prepared)
+}
+
+/// Upstream `resolveUploadedImageFileName` for an image without a file name: `image.<subtype>`.
+fn image_file_name(mime_type: &str) -> String {
+    let subtype: String = mime_type
+        .split('/')
+        .nth(1)
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    if subtype.is_empty() {
+        "image.bin".to_owned()
+    } else {
+        format!("image.{subtype}")
+    }
+}
+
+/// Reads an attachment, which must still be a regular file of at most 50 MB: the file may have
+/// changed since it was attached, and a grown one is never read whole.
+async fn read_file(path: PathBuf) -> Result<Vec<u8>, String> {
+    let shown = path.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file() {
+            return Err("not a file".to_owned());
+        }
+        let too_large = || "larger than 50 MB".to_owned();
+        if metadata.len() > composer::MAX_ATTACHMENT_BYTES {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        file.take(composer::MAX_ATTACHMENT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES {
+            return Err(too_large());
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|error| format!("{shown}: {error}"))?
+    .map_err(|error| format!("{shown}: {error}"))
+}
+
+fn uploaded_attachment(file: UploadedFile) -> AgentAttachment {
+    AgentAttachment::UploadedFile {
+        id: file.id,
+        file_name: file.file_name,
+        mime_type: file.mime_type,
+        size: file.size,
+        path: file.path,
+        role: None,
+    }
+}
+
+/// The `send_agent_message_request` for a composer message, its images uploaded first when the
+/// host takes them as files (or taken from an earlier send of the same message).
+pub(crate) async fn send_message_request(
+    client: &mut DaemonClient,
+    message: OutgoingMessage,
+    request_id: &str,
+    prepared: &Mutex<PreparedSends>,
+) -> Result<SessionInboundMessage, String> {
+    let lock = || prepared.lock().unwrap_or_else(PoisonError::into_inner);
+    let earlier = take_prepared(&mut lock().by_message, &message.message_id);
+    let images = match earlier {
+        Some(images) => images,
+        None => prepare_images(client, message.images).await?,
+    };
+    keep_prepared(
+        &mut lock().by_message,
+        message.message_id.clone(),
+        images.clone(),
+    );
+    let PreparedImages {
+        inline: images,
+        uploaded,
+    } = images;
+    // Upstream's order: the uploaded files, then the uploaded images.
+    let attachments: Vec<AgentAttachment> = message
+        .attachments
+        .into_iter()
+        .map(uploaded_attachment)
+        .chain(uploaded)
+        .collect();
+    Ok(SessionInboundMessage::SendAgentMessage(Box::new(
+        SendAgentMessageRequestPayload {
+            request_id: request_id.to_owned(),
+            agent_id: message.agent_id,
+            text: message.text,
+            source_agent_id: None,
+            source_agent_server_id: None,
+            session_mode: None,
+            message_id: Some(message.message_id),
+            active_turn_behavior: Some(match message.behavior {
+                SendBehavior::Steer => AgentActiveTurnBehavior::Steer,
+                SendBehavior::Queue => AgentActiveTurnBehavior::Queue,
+            }),
+            images: (!images.is_empty()).then_some(images),
+            attachments: (!attachments.is_empty()).then_some(NormalizedAttachments(attachments)),
+        },
+    )))
+}
+
+/// `agent.create.request` for a draft; the outcome names the draft so the UI can close it.
+///
+/// Every attempt of one unchanged draft is the same creation (`request.agent_id`, upstream
+/// `draftCreationKey`): a host with `creationLifecycle` gets it as the `idempotencyKey`, so a
+/// resend resumes, answers or retries the first attempt instead of claiming the agent id again
+/// (upstream keeps an agent id claimed by the first attempt's key for good); any other host
+/// gets it as the `agentId`, so it never creates the agent twice. The initial message id and the
+/// prepared images stay the same between attempts, as the host compares each attempt with the
+/// first.
+pub(crate) async fn create_agent(
+    client: &mut DaemonClient,
+    request: NewAgentRequest,
+    prepared: &Mutex<PreparedSends>,
+) -> BridgeEvent {
+    let workspace_id = request.workspace_id.clone();
+    let draft_id = request.draft_id.clone();
+    let requested_id = request.agent_id.clone();
+    let lifecycle = client.supports_creation_lifecycle();
+    let agent_id = if lifecycle {
+        None
+    } else {
+        match UuidString::new(requested_id.clone()) {
+            Ok(agent_id) => Some(agent_id),
+            Err(error) => {
+                return BridgeEvent::AgentCreateFailed {
+                    workspace_id,
+                    draft_id,
+                    message: format!("Invalid agent id {requested_id}: {error}"),
+                    agent_id_spent: true,
+                };
+            }
+        }
+    };
+    let failed = |message: String| BridgeEvent::AgentCreateFailed {
+        workspace_id: workspace_id.clone(),
+        draft_id: draft_id.clone(),
+        message,
+        agent_id_spent: false,
+    };
+    let lock = || prepared.lock().unwrap_or_else(PoisonError::into_inner);
+    let earlier = take_prepared(&mut lock().by_creation, &requested_id);
+    let images = match earlier {
+        Some(images) => images,
+        None => match prepare_images(client, request.images).await {
+            Ok(prepared) => prepared,
+            Err(message) => return failed(message),
+        },
+    };
+    keep_prepared(
+        &mut lock().by_creation,
+        requested_id.clone(),
+        images.clone(),
+    );
+    let PreparedImages {
+        inline: images,
+        uploaded,
+    } = images;
+    // Upstream's order: the uploaded files, then the uploaded images.
+    let attachments: Vec<AgentAttachment> = request
+        .attachments
+        .into_iter()
+        .map(uploaded_attachment)
+        .chain(uploaded)
+        .collect();
+    let options: ProviderOptions = request
+        .options
+        .into_iter()
+        .map(|(key, value)| (key, Value::Bool(value)))
+        .collect();
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::AgentCreate(Box::new(AgentCreateRequest {
+        idempotency_key: lifecycle.then(|| requested_id.clone()),
+        fields: AgentCreateFields {
+            config: AgentSessionConfig {
+                provider: PROVIDER_CLAUDE.to_owned(),
+                cwd: request.cwd,
+                mode_id: request.mode_id,
+                model: request.model,
+                thinking_option_id: request.thinking_option_id,
+                feature_values: None,
+                title: OptionalNullable::Missing,
+                provider_options: (!options.is_empty()).then_some(options),
+                tool_policy: None,
+                system_prompt: None,
+                mcp_servers: None,
+            },
+            env: None,
+            caller_agent_id: None,
+            // Upstream gives every submission an id, so an image-only message is recorded too;
+            // a draft's is the same on every attempt (upstream `${draftId}:initial-message`).
+            client_message_id: (!request.prompt.is_empty()
+                || !images.is_empty()
+                || !attachments.is_empty())
+            .then(|| initial_message_id(&requested_id)),
+            initial_prompt: (!request.prompt.is_empty()).then_some(request.prompt),
+            output_schema: None,
+            images: (!images.is_empty()).then_some(images),
+            auto_archive: None,
+            internal: None,
+            background: None,
+            labels: BTreeMap::new(),
+            metadata: None,
+        },
+        workspace_id: Some(request.workspace_id),
+        worktree_name: None,
+        git: None,
+        worktree: None,
+        attachments: (!attachments.is_empty()).then_some(attachments),
+        agent_id,
+        subscribe: None,
+        request_id: request_id.clone(),
+    }));
+    let outcome = match client
+        .request_with_timeout(message, &request_id, COMPOSER_REQUEST_TIMEOUT)
+        .await
+    {
+        Ok(SessionOutboundMessage::AgentCreateResponse { payload }) => {
+            let payload = *payload;
+            match (payload.agent.into_option(), payload.error.into_option()) {
+                (Some(agent), None) => BridgeEvent::AgentCreated {
+                    workspace_id,
+                    draft_id,
+                    agent_id: agent.id,
+                },
+                // The id is this draft's own: an earlier send of the same draft, whose answer
+                // never arrived, created the agent (a host without `creationLifecycle` refuses
+                // an existing id). The id stays the draft's either way: an unchanged resend
+                // asks again instead of creating a second agent with the same prompt.
+                (_, Some(error)) if !lifecycle && agent_id_taken(&error) => {
+                    match agent_exists(client, &requested_id).await {
+                        Some(true) => BridgeEvent::AgentCreated {
+                            workspace_id,
+                            draft_id,
+                            agent_id: requested_id.clone(),
+                        },
+                        Some(false) => failed(format!(
+                            "{error}: an earlier attempt to send this message is creating agent \
+                             {requested_id}, which has not appeared yet. Send it again to check \
+                             once more, or edit it to create another agent."
+                        )),
+                        None => failed(error),
+                    }
+                }
+                (_, Some(error)) => failed(error),
+                (None, None) => failed("The daemon created no agent".to_owned()),
+            }
+        }
+        Ok(_) => failed("unexpected daemon response to agent creation".to_owned()),
+        Err(error) => failed(error.to_string()),
+    };
+    if matches!(outcome, BridgeEvent::AgentCreated { .. }) {
+        lock()
+            .by_creation
+            .retain(|(creation_id, _)| *creation_id != requested_id);
+    }
+    outcome
+}
+
+/// The client message id of a draft's first message: the same for every attempt of one
+/// creation (upstream `${draftId}:initial-message`).
+pub(crate) fn initial_message_id(creation_id: &str) -> String {
+    format!("{creation_id}:initial-message")
+}
+
+/// Whether the daemon lists agent `agent_id`; `None` when it could not be asked.
+async fn agent_exists(client: &mut DaemonClient, agent_id: &str) -> Option<bool> {
+    let request_id = new_request_id();
+    let response = client
+        .request(
+            SessionInboundMessage::FetchAgent {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+            },
+            &request_id,
+        )
+        .await;
+    match response {
+        Ok(SessionOutboundMessage::FetchAgentResponse { payload }) => {
+            Some(payload.agent.into_option().is_some())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a creation failed only because its agent id is taken: upstream's creation service
+/// answers `agent_id_conflict`, ours `Agent already exists: <id>`.
+fn agent_id_taken(error: &str) -> bool {
+    error.contains("agent_id_conflict") || error.starts_with("Agent already exists")
+}
+
+/// `set_agent_model_request`, `set_agent_thinking_request`, `set_agent_mode_request`, or
+/// `agent.config.apply.request` for a toggle.
+pub(crate) async fn apply_config(
+    client: &mut DaemonClient,
+    agent_id: String,
+    provider: String,
+    seq: u64,
+    change: ConfigChange,
+) -> BridgeEvent {
+    let request_id = new_request_id();
+    let expected = Some(provider.as_str()).filter(|provider| !provider.is_empty());
+    let message = match &change {
+        ConfigChange::Model(model) => {
+            set_agent_model_request(&request_id, &agent_id, model.as_deref(), expected)
+        }
+        ConfigChange::Thinking(thinking) => {
+            set_agent_thinking_request(&request_id, &agent_id, thinking.as_deref(), expected)
+        }
+        ConfigChange::Mode(mode) => set_agent_mode_request(&request_id, &agent_id, mode, expected),
+        ConfigChange::Toggle { key, value } => agent_config_apply_request(
+            &request_id,
+            &agent_id,
+            AgentConfigApply {
+                options: Some(BTreeMap::from([(key.clone(), Value::Bool(*value))])),
+                ..AgentConfigApply::default()
+            },
+            expected,
+        ),
+    };
+    let timeout = match change {
+        ConfigChange::Model(_) => MODEL_CHANGE_TIMEOUT,
+        _ => COMPOSER_REQUEST_TIMEOUT,
+    };
+    let (error, notice) = match client
+        .request_with_timeout(message, &request_id, timeout)
+        .await
+    {
+        Ok(
+            SessionOutboundMessage::SetAgentModeResponse { payload }
+            | SessionOutboundMessage::SetAgentModelResponse { payload }
+            | SessionOutboundMessage::SetAgentThinkingResponse { payload }
+            | SessionOutboundMessage::AgentConfigApplyResponse { payload },
+        ) => {
+            let payload = *payload;
+            let notice = payload.notice.as_value().map(|notice| {
+                let (level, message) = match notice {
+                    paseo_protocol::AgentProviderNotice::Info { message } => {
+                        (NoticeLevel::Info, message)
+                    }
+                    paseo_protocol::AgentProviderNotice::Warning { message } => {
+                        (NoticeLevel::Warning, message)
+                    }
+                    paseo_protocol::AgentProviderNotice::Error { message } => {
+                        (NoticeLevel::Error, message)
+                    }
+                };
+                ProviderNotice {
+                    level,
+                    message: message.clone(),
+                }
+            });
+            let error = payload.error.into_option();
+            let error = if payload.accepted {
+                error
+            } else {
+                Some(error.unwrap_or_else(|| "The daemon refused the change".to_owned()))
+            };
+            (error, notice)
+        }
+        Ok(_) => (
+            Some("unexpected daemon response to a control change".to_owned()),
+            None,
+        ),
+        Err(error) => (Some(error.to_string()), None),
+    };
+    BridgeEvent::AgentConfigFinished {
+        agent_id,
+        seq,
+        error,
+        notice,
+    }
+}
+
+/// `file.upload.request` plus the file's binary frames.
+pub(crate) async fn upload_file(
+    client: &mut DaemonClient,
+    attachment_id: u64,
+    path: PathBuf,
+    file_name: String,
+    mime_type: String,
+) -> BridgeEvent {
+    let result = match read_file(path).await {
+        Ok(bytes) => client
+            .upload_file(&file_name, &mime_type, &bytes, None)
+            .await
+            .map(|file| UploadedFile {
+                id: file.id,
+                file_name: file.file_name,
+                mime_type: file.mime_type,
+                size: file.size,
+                path: file.path,
+            })
+            .map_err(|error| error.to_string()),
+        Err(message) => Err(message),
+    };
+    BridgeEvent::FileUploadFinished {
+        attachment_id,
+        result,
+    }
+}
+
+/// The Claude entry of `get_providers_snapshot_request`.
+pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<String>) -> BridgeEvent {
+    let request_id = new_request_id();
+    let response = client
+        .request(
+            providers_snapshot_request(&request_id, cwd.as_deref()),
+            &request_id,
+        )
+        .await;
+    let failed = |message: String| BridgeEvent::ProvidersFailed { message };
+    let entries = match response {
+        Ok(SessionOutboundMessage::GetProvidersSnapshotResponse { payload }) => {
+            match payload.resolved_entries() {
+                Ok(entries) => entries,
+                Err(error) => return failed(error.to_string()),
+            }
+        }
+        Ok(_) => return failed("unexpected daemon response to the providers request".to_owned()),
+        Err(error) => return failed(error.to_string()),
+    };
+    match entries
+        .into_iter()
+        .find(|entry| entry.provider == PROVIDER_CLAUDE)
+    {
+        // A provider the daemon could not load is retried like a failed request.
+        Some(entry)
+            if matches!(
+                entry.status,
+                paseo_protocol::ProviderStatus::Error | paseo_protocol::ProviderStatus::Unavailable
+            ) =>
+        {
+            failed(
+                entry
+                    .error
+                    .unwrap_or_else(|| "the Claude provider is unavailable".to_owned()),
+            )
+        }
+        Some(entry) => BridgeEvent::ProvidersLoaded {
+            catalog: provider_catalog(entry),
+        },
+        None => failed("the daemon lists no Claude provider".to_owned()),
+    }
+}
+
+pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog {
+    let models = entry
+        .models
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|model| model.is_selectable != Some(false))
+        .map(|model| ModelChoice {
+            id: model.id,
+            label: model.label,
+            aliases: model.aliases.unwrap_or_default(),
+            is_default: model.is_default.unwrap_or(false),
+            legacy: model.legacy.unwrap_or(false),
+            thinking: model
+                .thinking_options
+                .unwrap_or_default()
+                .into_iter()
+                .map(|option| ThinkingChoice {
+                    id: option.id,
+                    label: option.label,
+                })
+                .collect(),
+            default_thinking: model.default_thinking_option_id,
+        })
+        .collect();
+    ProviderCatalog {
+        provider: entry.provider,
+        label: entry.label,
+        models,
+        modes: entry
+            .modes
+            .unwrap_or_default()
+            .into_iter()
+            .map(mode_choice)
+            .collect(),
+        default_mode: entry.default_mode_id.as_value().cloned(),
+        loading: entry.status == paseo_protocol::ProviderStatus::Loading,
+    }
+}
+
+fn mode_choice(mode: paseo_protocol::AgentMode) -> ModeChoice {
+    ModeChoice {
+        id: mode.id,
+        label: mode.label,
+        description: mode.description,
+    }
+}
+
+/// Toggle controls with their values (`options[key]`, else the control's default).
+fn toggles(
+    controls: Option<&[AgentOptionControl]>,
+    options: Option<&ProviderOptions>,
+) -> Vec<ToggleControl> {
+    controls
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|control| match control {
+            AgentOptionControl::Toggle {
+                key,
+                label,
+                tooltip,
+                default_value,
+                ..
+            } => Some(ToggleControl {
+                key: key.clone(),
+                label: label.clone(),
+                tooltip: tooltip.clone(),
+                value: options
+                    .and_then(|options| options.get(key))
+                    .and_then(Value::as_bool)
+                    .or(*default_value)
+                    .unwrap_or(false),
+            }),
+            AgentOptionControl::Select { .. } => None,
+        })
+        .collect()
+}
+
+/// `provider.controls.list.request` for a draft.
+pub(crate) async fn fetch_draft_controls(
+    client: &mut DaemonClient,
+    query: DraftControlsQuery,
+) -> BridgeEvent {
+    let request_id = new_request_id();
+    let message = provider_controls_list_request(
+        &request_id,
+        ProviderDraftConfig {
+            provider: PROVIDER_CLAUDE.to_owned(),
+            cwd: query.cwd,
+            mode_id: query.mode_id,
+            model: query.model.clone(),
+            thinking_option_id: query.thinking_option_id,
+            feature_values: None,
+            provider_options: None,
+        },
+    );
+    match client.request(message, &request_id).await {
+        // Upstream answers a failure with `error` and no controls
+        // (provider-catalog-session.ts:380-383): retried like a failed request.
+        Ok(SessionOutboundMessage::ProviderControlsListResponse { payload })
+            if payload.error.as_value().is_none() =>
+        {
+            BridgeEvent::DraftControlsLoaded {
+                workspace_id: query.workspace_id,
+                draft_id: query.draft_id,
+                model: query.model,
+                toggles: toggles(payload.controls.as_deref(), payload.options.as_ref()),
+            }
+        }
+        _ => BridgeEvent::DraftControlsFailed {
+            workspace_id: query.workspace_id,
+            draft_id: query.draft_id,
+            model: query.model,
+        },
+    }
+}
+
+/// The composer's view of an agent snapshot's controls.
+pub(crate) fn agent_config(snapshot: &AgentSnapshot) -> AgentConfig {
+    let runtime = snapshot.runtime_info.as_ref();
+    AgentConfig {
+        provider: snapshot.provider.clone(),
+        model: snapshot.model.as_option().cloned(),
+        runtime_model: runtime.and_then(|info| info.model.as_value().cloned()),
+        thinking_option_id: snapshot.thinking_option_id.as_value().cloned(),
+        runtime_thinking_option_id: runtime
+            .and_then(|info| info.thinking_option_id.as_value().cloned())
+            .or_else(|| snapshot.effective_thinking_option_id.as_value().cloned()),
+        mode_id: snapshot
+            .current_mode_id
+            .as_option()
+            .cloned()
+            .or_else(|| runtime.and_then(|info| info.mode_id.as_value().cloned())),
+        modes: snapshot
+            .available_modes
+            .iter()
+            .cloned()
+            .map(mode_choice)
+            .collect(),
+        toggles: toggles(snapshot.controls.as_deref(), snapshot.options.as_ref()),
+        usage: snapshot.last_usage.as_ref().and_then(|usage| {
+            let max = usage.context_window_max_tokens?;
+            let used = usage.context_window_used_tokens?;
+            (max > 0.0).then(|| ContextUsage {
+                used_tokens: used.max(0.0).round() as u64,
+                max_tokens: max.round() as u64,
+                cost_micros: usage
+                    .total_cost_usd
+                    .map(|cost| (cost.max(0.0) * 1_000_000.0).round() as u64),
+            })
+        }),
+    }
+}

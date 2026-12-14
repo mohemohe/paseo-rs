@@ -9,26 +9,114 @@
 #![forbid(unsafe_code)]
 
 pub mod bridge;
+mod bridge_composer;
+mod bridge_sidebar;
+pub mod composer;
+mod editors;
+mod file_links;
+pub mod icons;
 mod live;
 mod plugin_panel;
 mod plugin_view;
 mod scenes;
+mod sidebar_actions;
+pub mod sidebar_model;
 pub mod state;
+pub mod theme;
+pub mod timeline;
 mod view;
 
 use std::time::Duration;
 
-use rune::AppSpec;
+use rune::{App, AppSpec, Key, KeyEvent, Titlebar, Tx};
 
 pub use state::State;
 pub use view::view;
+
+/// The sans family stack: the bundled Inter for Latin text, then Hiragino Kaku Gothic ProN for
+/// Japanese. Upstream's web UI draws `system-ui`, where macOS's CoreText cascade sets Japanese
+/// in Hiragino W3 at regular weights and W6 at bold ones. Left to the system fallback, Rune loads
+/// Hiragino Sans (W0-W9) and CSS weight matching takes W4 for 400, a step heavier than upstream.
+/// ProN ships only W3 and W6, so the same matching picks W3 up to 500 and W6 above, as
+/// upstream's text does. Where the family is absent (Linux, Windows) the stack skips it and
+/// Japanese text keeps the platform's fallback.
+pub const SANS_FAMILIES: &str = "Inter, Hiragino Kaku Gothic ProN";
 
 /// Builds the application specification, including deterministic headless scenes.
 pub fn spec() -> AppSpec<State> {
     AppSpec::<State> {
         scenes: scenes::SCENES,
+        on_key: Some(on_key),
+        families: (SANS_FAMILIES, "ui-monospace"),
         ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
     }
+}
+
+/// The Rune app for `spec` with the window options the real app and headless snapshots share:
+/// the app's own titlebar and upstream's text rendering. Upstream's Electron shell sets
+/// `-webkit-font-smoothing: antialiased` (and its GPUI shell turns glyph dilation off to match),
+/// which is Rune's `FontSmoothing::Off` on macOS; elsewhere Rune's default already draws without
+/// dilation, as Chromium does there.
+pub fn app(spec: AppSpec<State>) -> App<State> {
+    let app = App::new(spec).titlebar(titlebar());
+    #[cfg(target_os = "macos")]
+    let app = app.font_smoothing(rune::FontSmoothing::Off);
+    app
+}
+
+/// The window's own titlebar: the app draws the 36 pt band, the sidebar running up under the
+/// macOS traffic lights, which sit inset inside it as upstream's Electron window places them.
+pub fn titlebar() -> Titlebar {
+    let (x, y) = theme::metrics::TRAFFIC_LIGHTS;
+    Titlebar::new(theme::metrics::HEADER_HEIGHT).traffic_lights(x, y)
+}
+
+/// Shortcuts no focused control claimed: ⌘B toggles the sidebar, ⌘K the 検索 overlay, ⌘N
+/// starts a new workspace (upstream `workspace-new-cmd-n-mac`, not while 検索 is open), ⌘L
+/// focuses the composer (`paseo/message-input.focus`) and Escape interrupts the selected agent
+/// (`paseo/agent.interrupt`), as upstream's do.
+fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.is_command('l')
+        && !event.mods.shift
+        && state.page == state::Page::Workspace
+        && state.command_center.is_none()
+        && state.selected_composer_key().is_some()
+    {
+        tx.focus(view::COMPOSER_INPUT_KEY, false);
+        return true;
+    }
+    if matches!(event.key, Key::Escape)
+        && state.page == state::Page::Workspace
+        && state.open_menu.is_none()
+        && state.command_center.is_none()
+        && state.selected_agent().is_some_and(|agent| {
+            matches!(
+                agent.status,
+                state::AgentStatus::Streaming | state::AgentStatus::WaitingForPermission
+            )
+        })
+        && matches!(state.active_tab, state::ActiveTab::Agent)
+    {
+        state::interrupt_selected_agent(state);
+        return true;
+    }
+    if event.is_command('n')
+        && !event.mods.shift
+        && state.page != state::Page::Settings
+        && state.command_center.is_none()
+    {
+        sidebar_actions::new_workspace(state);
+        return true;
+    }
+    if event.is_command('b') && !event.mods.shift && state.page == state::Page::Workspace {
+        state::toggle_sidebar(state);
+        return true;
+    }
+    if event.is_command('k') && !event.mods.shift && state.page != state::Page::Settings {
+        sidebar_actions::toggle_command_center(state);
+        return true;
+    }
+    false
 }
 
 /// Starts the real Rune application. The bridge hooks are deliberately absent from
@@ -39,10 +127,14 @@ pub fn start() {
         spec.setup = Some(live::setup);
         spec.poll = Some(live::poll);
     }
-    rune::App::new(spec)
+    app(spec)
         .on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)
         .run();
 }
 
+#[cfg(test)]
+mod live_e2e_tests;
+#[cfg(test)]
+mod sidebar_tests;
 #[cfg(test)]
 mod tests;

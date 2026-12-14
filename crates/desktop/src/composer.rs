@@ -1,0 +1,2766 @@
+//! The composer's model: the agent controls (model, effort, permission mode and provider
+//! toggles), the draft config of a new agent, attachments and what a send or a control change
+//! does (upstream `composer/**`, `composer/agent-controls/**` and `attachments/**`).
+//!
+//! A control change on an existing agent is optimistic: the composer shows the new value at once
+//! from an overlay, which a daemon refusal removes again with a visible error. A draft (the
+//! "新しいエージェント" tab, or a workspace without agents) keeps its choices until the first
+//! message creates the agent with them.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender};
+
+use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
+
+use crate::bridge::BridgeCommand;
+use crate::state::{
+    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, State,
+    TimelineKind, VisibleError, WorkspaceTab, select_agent,
+};
+
+/// The permission mode paseo-rs never offers.
+const BYPASS_PERMISSIONS: &str = "bypassPermissions";
+/// Upstream ja `composer.errors.failedToCreateAgent`.
+pub(crate) const FAILED_TO_CREATE_AGENT: &str = "エージェントの作成に失敗しました";
+/// Upstream ja `composer.errors.failedToSend`.
+pub(crate) const FAILED_TO_SEND: &str = "メッセージの送信に失敗しました";
+
+/// The provider the desktop creates agents with (the MVP is Claude-only).
+pub const PROVIDER_CLAUDE: &str = "claude";
+/// Upstream `attachments/upload-limit.ts`: 50 MB per file.
+pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+/// Image types Claude accepts as image blocks.
+pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+/// The attachment pill's thumbnail edge, in points.
+pub(crate) const THUMBNAIL_POINTS: f32 = 48.0;
+const THUMBNAIL_SCALE: f32 = 2.0;
+/// How many prompt thumbnails stay decoded before those no timeline shows are dropped.
+const MAX_MESSAGE_THUMBNAILS: usize = 64;
+
+/// The controls a live agent reports in its snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// The wire provider id (`claude`).
+    pub provider: String,
+    pub model: Option<String>,
+    /// `runtimeInfo.model`: what the running session reports, preferred over `model`.
+    pub runtime_model: Option<String>,
+    pub thinking_option_id: Option<String>,
+    pub runtime_thinking_option_id: Option<String>,
+    pub mode_id: Option<String>,
+    pub modes: Vec<ModeChoice>,
+    /// Toggle controls (`controls[]` of type `toggle`) with their values from `options`.
+    pub toggles: Vec<ToggleControl>,
+    pub usage: Option<ContextUsage>,
+}
+
+/// A permission mode (`AgentMode`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeChoice {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// A provider toggle control (`fast_mode`, `ultracode`) and its value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToggleControl {
+    pub key: String,
+    pub label: String,
+    pub tooltip: Option<String>,
+    pub value: bool,
+}
+
+/// `lastUsage`'s context window figures, for the composer's ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    pub max_tokens: u64,
+    /// The session cost in millionths of a US dollar.
+    pub cost_micros: Option<u64>,
+}
+
+impl ContextUsage {
+    /// The used share of the window, 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        if self.max_tokens == 0 {
+            return 0.0;
+        }
+        (self.used_tokens as f64 / self.max_tokens as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// An effort (thinking) option of a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThinkingChoice {
+    pub id: String,
+    pub label: String,
+}
+
+/// A model of the providers snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub id: String,
+    pub label: String,
+    pub aliases: Vec<String>,
+    pub is_default: bool,
+    pub legacy: bool,
+    pub thinking: Vec<ThinkingChoice>,
+    pub default_thinking: Option<String>,
+}
+
+/// One provider's entry of the providers snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderCatalog {
+    pub provider: String,
+    /// The provider's display name (`label`), the model menu's group header.
+    pub label: Option<String>,
+    pub models: Vec<ModelChoice>,
+    pub modes: Vec<ModeChoice>,
+    pub default_mode: Option<String>,
+    /// The daemon was still loading the provider (`status: "loading"`), as upstream's is
+    /// right after it starts: its models come in a later snapshot, so the composer asks again.
+    pub loading: bool,
+}
+
+/// One control change the composer asks the daemon for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigChange {
+    /// `set_agent_model_request`; `None` is the provider's default.
+    Model(Option<String>),
+    /// `set_agent_thinking_request`.
+    Thinking(Option<String>),
+    /// `set_agent_mode_request`.
+    Mode(String),
+    /// `agent.config.apply.request` with `{options: {key: value}}`.
+    Toggle { key: String, value: bool },
+}
+
+/// Where an image's bytes are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageSource {
+    /// Pasted image bytes.
+    Bytes(Arc<[u8]>),
+    /// A picked or dropped image file, read when it is sent.
+    Path(PathBuf),
+}
+
+/// An image attachment, sent as `images[]` base64 like upstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerImage {
+    pub mime_type: String,
+    pub source: ImageSource,
+}
+
+/// A file stored by `file.upload.request` (`uploaded_file`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadedFile {
+    pub id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadStatus {
+    Uploading,
+    Uploaded(UploadedFile),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image(ComposerImage),
+    /// A file uploaded at pick time (upstream's "ファイルをアップロード").
+    File {
+        path: PathBuf,
+        status: UploadStatus,
+    },
+}
+
+/// An attachment pill inside the composer box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerAttachment {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    pub mime_type: String,
+    pub kind: AttachmentKind,
+}
+
+impl ComposerAttachment {
+    pub fn is_uploading(&self) -> bool {
+        matches!(
+            self.kind,
+            AttachmentKind::File {
+                status: UploadStatus::Uploading,
+                ..
+            }
+        )
+    }
+
+    pub fn failed(&self) -> Option<&str> {
+        match &self.kind {
+            AttachmentKind::File {
+                status: UploadStatus::Failed(message),
+                ..
+            } => Some(message),
+            _ => None,
+        }
+    }
+}
+
+/// How a message sent while a turn runs is delivered (`activeTurnBehavior`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendBehavior {
+    /// Upstream's default `steer`: the message joins the running turn.
+    Steer,
+    /// The daemon queues it until the turn ends. The composer does not offer it: without a
+    /// queued-messages track a queued message would vanish from view until it dispatches.
+    Queue,
+}
+
+/// A message for an existing agent (`send_agent_message_request`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutgoingMessage {
+    /// The composer send this message comes from, answered with
+    /// `BridgeEvent::MessageSendFinished`; `None` for sends nothing waits on.
+    pub send_id: Option<u64>,
+    /// The client message id (`messageId`): a resend of a failed message reuses it, so the
+    /// daemon answers from its receipt when the first send was delivered after all.
+    pub message_id: String,
+    pub agent_id: String,
+    pub text: String,
+    pub behavior: SendBehavior,
+    pub images: Vec<ComposerImage>,
+    pub attachments: Vec<UploadedFile>,
+}
+
+impl std::fmt::Debug for OutgoingMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OutgoingMessage")
+            .field("send_id", &self.send_id)
+            .field("message_id", &self.message_id)
+            .field("agent_id", &self.agent_id)
+            .field("text", &"<redacted>")
+            .field("behavior", &self.behavior)
+            .field("images", &self.images.len())
+            .field("attachments", &self.attachments.len())
+            .finish()
+    }
+}
+
+/// A new agent from a draft composer (`agent.create.request`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewAgentRequest {
+    pub workspace_id: String,
+    /// The draft's composer key (`draft:N`), echoed back with the outcome.
+    pub draft_id: String,
+    /// The creation's id, the same for every attempt of one unchanged draft (upstream
+    /// `draftCreationKey`): the `idempotencyKey` for a host with `creationLifecycle`, else the
+    /// `agentId` the agent is created with, so the daemon never creates it twice.
+    pub agent_id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub mode_id: Option<String>,
+    pub thinking_option_id: Option<String>,
+    pub options: BTreeMap<String, bool>,
+    pub prompt: String,
+    pub images: Vec<ComposerImage>,
+    pub attachments: Vec<UploadedFile>,
+}
+
+impl std::fmt::Debug for NewAgentRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NewAgentRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("draft_id", &self.draft_id)
+            .field("agent_id", &self.agent_id)
+            .field("model", &self.model)
+            .field("mode_id", &self.mode_id)
+            .field("thinking_option_id", &self.thinking_option_id)
+            .field("options", &self.options)
+            .field("prompt", &"<redacted>")
+            .field("images", &self.images.len())
+            .field("attachments", &self.attachments.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The draft config a `provider.controls.list.request` is asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftControlsQuery {
+    pub workspace_id: String,
+    pub draft_id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub mode_id: Option<String>,
+    pub thinking_option_id: Option<String>,
+}
+
+/// A provider notice a control change returned (`AgentProviderNotice`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderNotice {
+    pub level: crate::timeline::NoticeLevel,
+    pub message: String,
+}
+
+impl ProviderNotice {
+    /// How long upstream's toast shows it (`showProviderNoticeToast`): a warning five seconds,
+    /// an error 3.2 seconds (`toast.error`), anything else the toast default of 2.2 seconds.
+    fn duration(&self) -> f64 {
+        match self.level {
+            crate::timeline::NoticeLevel::Warning => 5.0,
+            crate::timeline::NoticeLevel::Error => 3.2,
+            crate::timeline::NoticeLevel::Info => 2.2,
+        }
+    }
+}
+
+/// The notice shown on the composer of the agent whose change returned it, for as long as
+/// upstream's toast shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComposerNotice {
+    pub agent_id: String,
+    pub message: String,
+    duration: f64,
+    /// When it goes (the frame clock, seconds); set by the first poll that sees it.
+    shown_until: Option<f64>,
+}
+
+/// A new agent's choices before it exists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftConfig {
+    pub model: Option<String>,
+    pub thinking_option_id: Option<String>,
+    pub mode_id: Option<String>,
+    /// Toggle values the user set; the others keep their defaults.
+    pub options: BTreeMap<String, bool>,
+    /// The toggle controls the draft's model offers.
+    pub controls: Vec<ToggleControl>,
+    /// The model the controls were asked for, once asked.
+    pub controls_model: Option<Option<String>>,
+    /// The model `controls` were listed for: another model's controls are not shown or sent.
+    pub controls_loaded: Option<Option<String>>,
+}
+
+/// Optimistic values of control changes the daemon has not answered yet, each with its
+/// request's sequence number.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigOverlay {
+    pub model: Option<(u64, Option<String>)>,
+    pub thinking: Option<(u64, Option<String>)>,
+    pub mode: Option<(u64, String)>,
+    pub toggles: BTreeMap<String, (u64, bool)>,
+}
+
+impl ConfigOverlay {
+    fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.thinking.is_none()
+            && self.mode.is_none()
+            && self.toggles.is_empty()
+    }
+
+    /// Removes the change `seq`, returning it.
+    fn take(&mut self, seq: u64) -> Option<ConfigChange> {
+        if self.model.as_ref().is_some_and(|(at, _)| *at == seq) {
+            return self
+                .model
+                .take()
+                .map(|(_, model)| ConfigChange::Model(model));
+        }
+        if self.thinking.as_ref().is_some_and(|(at, _)| *at == seq) {
+            return self
+                .thinking
+                .take()
+                .map(|(_, thinking)| ConfigChange::Thinking(thinking));
+        }
+        if self.mode.as_ref().is_some_and(|(at, _)| *at == seq) {
+            return self.mode.take().map(|(_, mode)| ConfigChange::Mode(mode));
+        }
+        let key = self
+            .toggles
+            .iter()
+            .find(|(_, (at, _))| *at == seq)
+            .map(|(key, _)| key.clone())?;
+        self.toggles
+            .remove(&key)
+            .map(|(_, value)| ConfigChange::Toggle { key, value })
+    }
+}
+
+/// A thumbnail's pixels, with the decode handle that fills them.
+pub(crate) struct Thumbnail {
+    _image: Option<Image>,
+    pub(crate) pixels: Pixels,
+}
+
+/// A sent message's text and attachments: shown as a user row at the end of its agent's
+/// timeline until the daemon records the message there (upstream `submission.begin`), and kept
+/// until the daemon accepts it so a failed send can put them back (upstream
+/// `submitAgentInput`). Its attachments' thumbnails stay in [`ComposerStore::thumbnails`].
+struct PendingSend {
+    key: ComposerDraftKey,
+    agent_id: String,
+    /// The message id it was sent under, which the daemon's `user_message` row carries.
+    sent_id: String,
+    text: String,
+    attachments: Vec<ComposerAttachment>,
+    /// The message id a resend of this message may reuse; `None` when this send already was
+    /// such a resend, so a message the daemon keeps refusing under its id gets a fresh one.
+    message_id: Option<String>,
+    /// The daemon accepted it: only its pending row is left, until the timeline shows it.
+    accepted: bool,
+}
+
+/// A sent message shown at the end of its agent's timeline until the daemon records it.
+pub(crate) struct PendingRow<'a> {
+    /// The message id it was sent under.
+    pub id: &'a str,
+    pub text: &'a str,
+    pub attachments: &'a [ComposerAttachment],
+}
+
+/// What a failed send or creation last put back into a composer: another one put back while
+/// the composer still holds exactly this joins it instead of being dropped.
+struct Restored {
+    text: String,
+    attachment_ids: Vec<u64>,
+}
+
+/// How sent content went back into its composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PutBack {
+    /// Into an empty composer.
+    Alone,
+    /// After content an earlier failed send put back, which the user has not changed since.
+    Joined,
+    /// Not at all: the user has written or attached something there since.
+    Dropped,
+}
+
+/// A failed send put back into its composer: sent again unchanged, it reuses its message id.
+struct Resend {
+    text: String,
+    attachment_ids: Vec<u64>,
+    message_id: String,
+}
+
+/// A fresh client message id, as upstream's app gives every message it sends
+/// (`generateMessageId`): the daemon records the prompt in the agent's timeline under it, and a
+/// resend with the same id is answered from the daemon's receipt instead of sent twice.
+pub(crate) fn client_message_id() -> String {
+    format!("msg_{}", paseo_client::new_request_id())
+}
+
+/// When (poll seconds) to ask again for something that failed, backing off from one second to
+/// every 30 seconds.
+#[derive(Default)]
+struct Retry {
+    at: Option<f64>,
+    attempts: u32,
+}
+
+impl Retry {
+    /// Whether the retry is due at `seconds`; schedules it (and a wake-up) first.
+    fn due(&mut self, seconds: f64, tx: &mut Tx) -> bool {
+        let Some(due) = self.at else {
+            let delay = f64::from(1_u32 << self.attempts.min(5)).min(30.0);
+            self.at = Some(seconds + delay);
+            tx.wake_after(std::time::Duration::from_secs_f64(delay));
+            return false;
+        };
+        if seconds < due {
+            tx.wake_after(std::time::Duration::from_secs_f64(due - seconds));
+            return false;
+        }
+        self.at = None;
+        self.attempts = self.attempts.saturating_add(1);
+        true
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Files the native picker returned for one composer.
+struct PickedFiles {
+    key: ComposerDraftKey,
+    images_only: bool,
+    paths: Vec<PathBuf>,
+}
+
+/// A draft's agent creation that was sent and not yet answered. Its prompt and attachments
+/// left the composer when it was sent (upstream's draft tab clears on submit) and go back
+/// should it fail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Creation {
+    /// The prompt it was sent with, shown as the draft's pending message and tab title.
+    pub prompt: String,
+    /// The draft's tab was closed meanwhile: a created agent is not selected, and a failed
+    /// creation reopens the tab so its prompt is not lost.
+    pub tab_closed: bool,
+    /// The attachments it was sent with, shown in the pending message; their thumbnails stay
+    /// in [`ComposerStore::thumbnails`].
+    pub attachments: Vec<ComposerAttachment>,
+}
+
+/// Everything the composer keeps besides its text.
+pub struct ComposerStore {
+    pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
+    pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
+    /// Optimistic control changes per agent id.
+    pub overlays: BTreeMap<String, ConfigOverlay>,
+    pub catalog: Option<ProviderCatalog>,
+    pub(crate) catalog_requested: bool,
+    /// The last catalogue request failed; it is asked again on a backoff.
+    catalog_failed: bool,
+    /// When to ask again for a catalogue the daemon was still loading or failed to send.
+    catalog_retry: Retry,
+    /// A draft's controls request failed; drafts ask again on a backoff.
+    draft_controls_failed: bool,
+    draft_controls_retry: Retry,
+    /// Sent messages the daemon has not accepted yet, by send id.
+    pending_sends: BTreeMap<u64, PendingSend>,
+    /// Failed sends put back into their composers, by composer.
+    resends: BTreeMap<ComposerDraftKey, Resend>,
+    /// What failed sends last put back into each composer.
+    restored: BTreeMap<ComposerDraftKey, Restored>,
+    /// Drafts whose agent creation was sent and not yet answered.
+    pub creating: BTreeMap<ComposerDraftKey, Creation>,
+    /// The agent id each draft's last creation asked for, with that request's fingerprint.
+    creation_ids: BTreeMap<ComposerDraftKey, (u64, String)>,
+    /// Each agent's latest provider notice (e.g. "Thinking level applies next turn").
+    pub notices: BTreeMap<String, ComposerNotice>,
+    /// A created agent to select once the directory lists it.
+    pub pending_selection: Option<(String, String)>,
+    /// A file drag is over the conversation column (its drop backdrop shows).
+    pub drop_hover: bool,
+    /// The catalogue is from an earlier connection: it stays shown until the current daemon's
+    /// arrives.
+    catalog_stale: bool,
+    pub(crate) thumbnails: HashMap<u64, Thumbnail>,
+    /// Thumbnails of the uploaded images timeline prompts list, by their path.
+    pub(crate) message_thumbnails: HashMap<String, Thumbnail>,
+    pub(crate) image_cache: Rc<ImageCache>,
+    picked_sender: Sender<PickedFiles>,
+    picked: Receiver<PickedFiles>,
+    pub(crate) waker: Option<Waker>,
+    next_attachment_id: u64,
+    next_seq: u64,
+    next_send_id: u64,
+    next_mock_agent: u32,
+}
+
+impl Default for ComposerStore {
+    fn default() -> Self {
+        let (picked_sender, picked) = std::sync::mpsc::channel();
+        Self {
+            attachments: BTreeMap::new(),
+            drafts: BTreeMap::new(),
+            overlays: BTreeMap::new(),
+            catalog: None,
+            catalog_requested: false,
+            catalog_failed: false,
+            catalog_retry: Retry::default(),
+            draft_controls_failed: false,
+            draft_controls_retry: Retry::default(),
+            pending_sends: BTreeMap::new(),
+            resends: BTreeMap::new(),
+            restored: BTreeMap::new(),
+            creating: BTreeMap::new(),
+            creation_ids: BTreeMap::new(),
+            notices: BTreeMap::new(),
+            pending_selection: None,
+            drop_hover: false,
+            catalog_stale: false,
+            thumbnails: HashMap::new(),
+            message_thumbnails: HashMap::new(),
+            image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
+            picked_sender,
+            picked,
+            waker: None,
+            next_attachment_id: 1,
+            next_seq: 1,
+            next_send_id: 1,
+            next_mock_agent: 1,
+        }
+    }
+}
+
+impl ComposerStore {
+    /// The store the headless app and tests start with: the mock Claude catalogue.
+    pub(crate) fn mock() -> Self {
+        Self {
+            catalog: Some(ProviderCatalog::mock_claude()),
+            ..Self::default()
+        }
+    }
+
+    /// Uses `waker` to redraw when thumbnails decode and the picker returns.
+    pub(crate) fn set_waker(&mut self, waker: Waker) {
+        self.image_cache = Rc::new(ImageCache::new(waker.clone()));
+        self.waker = Some(waker);
+    }
+
+    fn next_attachment_id(&mut self) -> u64 {
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        id
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    fn next_send_id(&mut self) -> u64 {
+        let id = self.next_send_id;
+        self.next_send_id += 1;
+        id
+    }
+
+    /// Clears what live mode must not inherit from the mock state.
+    pub(crate) fn reset_for_live(&mut self) {
+        self.attachments.clear();
+        self.drafts.clear();
+        self.overlays.clear();
+        self.catalog = None;
+        self.catalog_requested = false;
+        self.catalog_failed = false;
+        self.catalog_retry.reset();
+        self.draft_controls_failed = false;
+        self.draft_controls_retry.reset();
+        self.pending_sends.clear();
+        self.resends.clear();
+        self.restored.clear();
+        self.creating.clear();
+        self.creation_ids.clear();
+        self.notices.clear();
+        self.pending_selection = None;
+        self.drop_hover = false;
+        self.catalog_stale = false;
+        self.thumbnails.clear();
+        self.message_thumbnails.clear();
+    }
+
+    /// Forgets everything a closed draft kept besides its text: its attachments, choices and
+    /// the agent id its creation asked for.
+    pub(crate) fn forget_draft(&mut self, key: &ComposerDraftKey) {
+        self.drop_attachments(key);
+        self.drafts.remove(key);
+        self.creation_ids.remove(key);
+        self.resends.remove(key);
+        self.restored.remove(key);
+    }
+
+    /// Drops the thumbnails of attachments nothing shows any more.
+    fn drop_thumbnails(&mut self, attachments: &[ComposerAttachment]) {
+        for attachment in attachments {
+            self.thumbnails.remove(&attachment.id);
+        }
+    }
+
+    pub(crate) fn drop_attachments(&mut self, key: &ComposerDraftKey) {
+        if let Some(removed) = self.attachments.remove(key) {
+            for attachment in removed {
+                self.thumbnails.remove(&attachment.id);
+            }
+        }
+    }
+}
+
+impl ProviderCatalog {
+    /// Upstream's Claude catalogue (`model-manifest.ts`) for mock mode and the scenes.
+    pub fn mock_claude() -> Self {
+        let levels = |off: bool| {
+            let mut levels = Vec::new();
+            if off {
+                levels.push(("off", "Off"));
+            }
+            levels.extend([
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "Extra High"),
+                ("max", "Max"),
+            ]);
+            levels
+                .into_iter()
+                .map(|(id, label)| ThinkingChoice {
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let model =
+            |id: &str, label: &str, is_default: bool, legacy: bool, off: bool| ModelChoice {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                aliases: Vec::new(),
+                is_default,
+                legacy,
+                thinking: levels(off),
+                default_thinking: Some("medium".to_owned()),
+            };
+        Self {
+            provider: PROVIDER_CLAUDE.to_owned(),
+            label: Some("Claude".to_owned()),
+            models: vec![
+                model("claude-opus-5-5", "Opus 5.5", true, false, false),
+                model("claude-fable-5-2", "Fable 5.2", false, false, false),
+                model("claude-sonnet-5-5", "Sonnet 5.5", false, false, false),
+                model("claude-haiku-5-5", "Haiku 5.5", false, false, true),
+                model("claude-opus-5", "Opus 5", false, true, false),
+                model("claude-sonnet-5", "Sonnet 5", false, true, false),
+            ],
+            modes: mock_modes(),
+            default_mode: Some("auto".to_owned()),
+            loading: false,
+        }
+    }
+
+    pub(crate) fn model(&self, id: &str) -> Option<&ModelChoice> {
+        self.models
+            .iter()
+            .find(|model| model.id == id || model.aliases.iter().any(|alias| alias == id))
+    }
+
+    pub(crate) fn default_model(&self) -> Option<&ModelChoice> {
+        self.models
+            .iter()
+            .find(|model| model.is_default)
+            .or_else(|| self.models.iter().find(|model| !model.legacy))
+            .or_else(|| self.models.first())
+    }
+}
+
+/// Claude's permission modes without bypass, which paseo-rs never enables
+/// (`provider-manifest.ts`).
+pub(crate) fn mock_modes() -> Vec<ModeChoice> {
+    [
+        (
+            "plan",
+            "Plan Mode",
+            "Analyze the codebase without executing tools or edits",
+        ),
+        (
+            "default",
+            "Always Ask",
+            "Prompts for permission the first time a tool is used",
+        ),
+        (
+            "acceptEdits",
+            "Accept File Edits",
+            "Automatically approves edit-focused tools without prompting",
+        ),
+        (
+            "auto",
+            "Auto mode",
+            "Uses a model classifier to review permission prompts automatically",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, label, description)| ModeChoice {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        description: Some(description.to_owned()),
+    })
+    .collect()
+}
+
+/// The toggle controls Claude offers for `model` in mock mode (`buildClaudeControls`): Fast on
+/// the Opus, Fable and Mythos lines, Ultracode on models with the extra-high effort.
+pub(crate) fn mock_controls(model: Option<&str>) -> Vec<ToggleControl> {
+    let model = model.unwrap_or("claude-opus-5-5");
+    let mut controls = Vec::new();
+    if ["opus", "fable", "mythos"]
+        .iter()
+        .any(|family| model.contains(family))
+    {
+        controls.push(ToggleControl {
+            key: "fast_mode".to_owned(),
+            label: "Fast".to_owned(),
+            tooltip: Some("Toggle fast mode".to_owned()),
+            value: false,
+        });
+    }
+    if !model.contains("haiku-4") {
+        controls.push(ToggleControl {
+            key: "ultracode".to_owned(),
+            label: "Ultracode".to_owned(),
+            tooltip: None,
+            value: false,
+        });
+    }
+    controls
+}
+
+/// Upstream `formatThinkingOptionLabel`: extra high reads 非常に高い, the rest are sentence
+/// cased.
+pub fn thinking_label(id: &str, label: &str) -> String {
+    let raw = if label.trim().is_empty() {
+        id.trim()
+    } else {
+        label.trim()
+    };
+    let compact: String = raw
+        .chars()
+        .filter(|character| !character.is_whitespace() && !matches!(character, '_' | '-'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    if matches!(compact.as_str(), "xhigh" | "extrahigh") || matches!(id, "xhigh" | "extrahigh") {
+        return "非常に高い".to_owned();
+    }
+    format_control_label(raw, true)
+}
+
+/// Upstream `formatAgentModeLabel`: the mode's label sentence cased ("Plan Mode" reads
+/// "Plan mode"), hyphens kept unless the mode has no label.
+pub fn mode_label(mode: &ModeChoice) -> String {
+    if mode.label.trim().is_empty() {
+        format_control_label(mode.id.trim(), true)
+    } else {
+        format_control_label(mode.label.trim(), false)
+    }
+}
+
+/// Upstream `formatControlLabel`: separators become spaces, camel case splits into words, and
+/// the result is sentence cased.
+fn format_control_label(raw: &str, split_hyphen: bool) -> String {
+    let separated: Vec<char> = raw
+        .chars()
+        .map(|character| {
+            if character == '_' || (split_hyphen && character == '-') {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let mut words = String::with_capacity(raw.len() + 4);
+    for (index, &character) in separated.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|previous| separated[previous]);
+        let next = separated.get(index + 1).copied();
+        // `([a-z])([A-Z])` and `([A-Z]+)([A-Z][a-z])` both start a word here.
+        let camel = previous.is_some_and(|previous| previous.is_ascii_lowercase())
+            && character.is_ascii_uppercase();
+        let acronym_end = previous.is_some_and(|previous| previous.is_ascii_uppercase())
+            && character.is_ascii_uppercase()
+            && next.is_some_and(|next| next.is_ascii_lowercase());
+        if camel || acronym_end {
+            words.push(' ');
+        }
+        words.push(character);
+    }
+    let collapsed = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    match chars.next() {
+        Some(first) => first
+            .to_uppercase()
+            .chain(chars.flat_map(char::to_lowercase))
+            .collect(),
+        None => String::new(),
+    }
+}
+
+/// Whose controls the composer shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ControlTarget {
+    Agent { agent_id: String, provider: String },
+    Draft(ComposerDraftKey),
+}
+
+/// What the composer toolbar shows: the selected values resolved against the catalogue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ControlsView {
+    pub target: ControlTarget,
+    /// The model menu's group header: the provider's label.
+    pub provider_label: String,
+    pub models: Vec<ModelChoice>,
+    pub model_id: Option<String>,
+    pub model_label: String,
+    pub thinking: Vec<ThinkingChoice>,
+    pub thinking_id: Option<String>,
+    pub modes: Vec<ModeChoice>,
+    pub mode_id: Option<String>,
+    pub toggles: Vec<ToggleControl>,
+    pub usage: Option<ContextUsage>,
+}
+
+impl ControlsView {
+    pub(crate) fn thinking_label(&self) -> Option<String> {
+        let id = self.thinking_id.as_deref()?;
+        let label = self
+            .thinking
+            .iter()
+            .find(|choice| choice.id == id)
+            .map_or("", |choice| choice.label.as_str());
+        Some(thinking_label(id, label))
+    }
+
+    pub(crate) fn mode_label(&self) -> Option<String> {
+        let id = self.mode_id.as_deref()?;
+        Some(
+            self.modes
+                .iter()
+                .find(|mode| mode.id == id)
+                .map_or_else(|| format_control_label(id, true), mode_label),
+        )
+    }
+}
+
+/// Upstream `resolveAgentModelSelection`: the first candidate the catalogue knows, else the
+/// default model; a candidate the catalogue lacks still names itself.
+fn resolve_model<'a>(
+    catalog: Option<&'a ProviderCatalog>,
+    candidates: &[Option<&str>],
+) -> (Option<&'a ModelChoice>, Option<String>) {
+    for candidate in candidates.iter().flatten() {
+        if let Some(model) = catalog.and_then(|catalog| catalog.model(candidate)) {
+            return (Some(model), Some(model.id.clone()));
+        }
+    }
+    if let Some(candidate) = candidates.iter().flatten().next() {
+        return (None, Some((*candidate).to_owned()));
+    }
+    let model = catalog.and_then(ProviderCatalog::default_model);
+    (model, model.map(|model| model.id.clone()))
+}
+
+/// Upstream's effort resolution: the first candidate the model offers, else the model's default;
+/// an id the model does not list is still shown (appended to the choices).
+fn resolve_thinking(
+    model: Option<&ModelChoice>,
+    candidates: &[Option<&str>],
+) -> (Vec<ThinkingChoice>, Option<String>) {
+    let mut choices = model
+        .map(|model| model.thinking.clone())
+        .unwrap_or_default();
+    let listed = |id: &str| choices.iter().any(|choice| choice.id == id);
+    let selected = candidates
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| *id != "default")
+        .find(|id| listed(id))
+        .map(ToOwned::to_owned)
+        .or_else(|| model.and_then(|model| model.default_thinking.clone()))
+        .or_else(|| {
+            candidates
+                .iter()
+                .flatten()
+                .copied()
+                .find(|id| *id != "default")
+                .map(ToOwned::to_owned)
+        });
+    if let Some(id) = &selected
+        && !choices.iter().any(|choice| &choice.id == id)
+    {
+        choices.push(ThinkingChoice {
+            id: id.clone(),
+            label: String::new(),
+        });
+    }
+    (choices, selected)
+}
+
+/// The permission modes the desktop offers: all but `bypassPermissions`, which paseo-rs never
+/// enables (an upstream daemon lists it for Claude).
+fn offered_modes(modes: Vec<ModeChoice>) -> Vec<ModeChoice> {
+    modes
+        .into_iter()
+        .filter(|mode| mode.id != BYPASS_PERMISSIONS)
+        .collect()
+}
+
+/// Upstream's Claude provider label when the catalogue names none.
+fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
+    catalog
+        .and_then(|catalog| catalog.label.clone())
+        .unwrap_or_else(|| "Claude".to_owned())
+}
+
+fn model_label(model: Option<&ModelChoice>, id: Option<&str>) -> String {
+    match (model, id) {
+        (Some(model), _) => model.label.clone(),
+        (None, Some(id)) => id.to_owned(),
+        (None, None) => "既定のモデル".to_owned(),
+    }
+}
+
+/// The selected composer's controls, or `None` without a composer.
+pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
+    let key = state.selected_composer_key()?;
+    let store = &state.compose;
+    if key.is_draft() {
+        let draft = store.drafts.get(&key).cloned().unwrap_or_default();
+        let catalog = store
+            .catalog
+            .as_ref()
+            .filter(|catalog| catalog.provider == PROVIDER_CLAUDE);
+        let (model, model_id) = resolve_model(catalog, &[draft.model.as_deref()]);
+        let (thinking, thinking_id) =
+            resolve_thinking(model, &[draft.thinking_option_id.as_deref()]);
+        let modes = offered_modes(
+            catalog
+                .map(|catalog| catalog.modes.clone())
+                .unwrap_or_default(),
+        );
+        let mode_id = draft
+            .mode_id
+            .clone()
+            .or_else(|| catalog.and_then(|catalog| catalog.default_mode.clone()));
+        // Until the selected model's controls arrive, the previous model's are neither shown
+        // nor sent with the creation.
+        let loaded = draft.controls_loaded.as_ref() == Some(&model_id);
+        let toggles = draft
+            .controls
+            .iter()
+            .filter(|_| loaded)
+            .map(|control| ToggleControl {
+                value: draft
+                    .options
+                    .get(&control.key)
+                    .copied()
+                    .unwrap_or(control.value),
+                ..control.clone()
+            })
+            .collect();
+        return Some(ControlsView {
+            target: ControlTarget::Draft(key),
+            provider_label: provider_label(catalog),
+            models: catalog
+                .map(|catalog| catalog.models.clone())
+                .unwrap_or_default(),
+            model_label: model_label(model, model_id.as_deref()),
+            model_id,
+            thinking,
+            thinking_id,
+            modes,
+            mode_id,
+            toggles,
+            usage: None,
+        });
+    }
+    let agent = state.selected_agent()?;
+    Some(agent_controls_view(
+        agent,
+        store.catalog.as_ref(),
+        store.overlays.get(&agent.id),
+    ))
+}
+
+fn agent_controls_view(
+    agent: &AgentSession,
+    catalog: Option<&ProviderCatalog>,
+    overlay: Option<&ConfigOverlay>,
+) -> ControlsView {
+    let config = &agent.config;
+    let catalog = catalog.filter(|catalog| catalog.provider == config.provider);
+    let overlay_model = overlay.and_then(|overlay| overlay.model.as_ref());
+    let (model, model_id) = match overlay_model {
+        Some((_, model)) => resolve_model(catalog, &[model.as_deref()]),
+        None => resolve_model(
+            catalog,
+            &[config.runtime_model.as_deref(), config.model.as_deref()],
+        ),
+    };
+    let (thinking, thinking_id) = match overlay.and_then(|overlay| overlay.thinking.as_ref()) {
+        Some((_, thinking)) => resolve_thinking(model, &[thinking.as_deref()]),
+        None => resolve_thinking(
+            model,
+            &[
+                config.runtime_thinking_option_id.as_deref(),
+                config.thinking_option_id.as_deref(),
+            ],
+        ),
+    };
+    let modes = offered_modes(if config.modes.is_empty() {
+        catalog
+            .map(|catalog| catalog.modes.clone())
+            .unwrap_or_default()
+    } else {
+        config.modes.clone()
+    });
+    let mode_id = overlay
+        .and_then(|overlay| overlay.mode.as_ref())
+        .map(|(_, mode)| mode.clone())
+        .or_else(|| config.mode_id.clone());
+    // The toggles belong to the agent's current model: while a model change is pending they
+    // are hidden, as a draft's are until the new model's controls arrive.
+    let toggles = config
+        .toggles
+        .iter()
+        .filter(|_| overlay_model.is_none())
+        .map(|toggle| ToggleControl {
+            value: overlay
+                .and_then(|overlay| overlay.toggles.get(&toggle.key))
+                .map_or(toggle.value, |(_, value)| *value),
+            ..toggle.clone()
+        })
+        .collect();
+    ControlsView {
+        // An agent of a provider without a loaded catalogue (an upstream daemon hosts others
+        // than Claude) is labelled by its own provider.
+        provider_label: match catalog {
+            Some(_) => provider_label(catalog),
+            None if config.provider != PROVIDER_CLAUDE && !agent.provider.is_empty() => {
+                agent.provider.clone()
+            }
+            None => provider_label(None),
+        },
+        target: ControlTarget::Agent {
+            agent_id: agent.id.clone(),
+            provider: config.provider.clone(),
+        },
+        models: catalog
+            .map(|catalog| catalog.models.clone())
+            .unwrap_or_default(),
+        model_label: model_label(model, model_id.as_deref()),
+        model_id,
+        thinking,
+        thinking_id,
+        modes,
+        mode_id,
+        toggles,
+        usage: config.usage,
+    }
+}
+
+/// Applies a change the daemon accepted to an agent's reported config, until its next update.
+fn commit_change(config: &mut AgentConfig, change: &ConfigChange) {
+    match change {
+        ConfigChange::Model(model) => {
+            config.model = model.clone();
+            config.runtime_model = model.clone();
+        }
+        ConfigChange::Thinking(thinking) => {
+            config.thinking_option_id = thinking.clone();
+            config.runtime_thinking_option_id = thinking.clone();
+        }
+        ConfigChange::Mode(mode) => config.mode_id = Some(mode.clone()),
+        ConfigChange::Toggle { key, value } => {
+            if let Some(toggle) = config.toggles.iter_mut().find(|toggle| &toggle.key == key) {
+                toggle.value = *value;
+            }
+        }
+    }
+}
+
+/// Changes one control of the selected composer: the draft's choice, or (optimistically) the
+/// agent's config through the daemon.
+pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
+    state.open_menu = None;
+    let Some(view) = controls_view(state) else {
+        return;
+    };
+    match view.target {
+        // The draft's agent is being created with the choices it was sent with: a change now
+        // would show but never apply.
+        ControlTarget::Draft(key) if state.compose.creating.contains_key(&key) => {}
+        ControlTarget::Draft(key) => {
+            let catalog = state.compose.catalog.clone();
+            let draft = state.compose.drafts.entry(key).or_default();
+            match change {
+                ConfigChange::Model(model) => {
+                    // Effort the new model lacks falls back to its default, as upstream's
+                    // draft does.
+                    let offered = model
+                        .as_deref()
+                        .and_then(|id| catalog.as_ref().and_then(|catalog| catalog.model(id)))
+                        .map(|model| model.thinking.clone())
+                        .unwrap_or_default();
+                    if draft
+                        .thinking_option_id
+                        .as_deref()
+                        .is_some_and(|id| !offered.iter().any(|choice| choice.id == id))
+                    {
+                        draft.thinking_option_id = None;
+                    }
+                    draft.model = model;
+                }
+                ConfigChange::Thinking(thinking) => draft.thinking_option_id = thinking,
+                ConfigChange::Mode(mode) => draft.mode_id = Some(mode),
+                ConfigChange::Toggle { key, value } => {
+                    draft.options.insert(key, value);
+                }
+            }
+            ensure_draft_controls(state);
+        }
+        ControlTarget::Agent { agent_id, provider } => {
+            change_agent_config(state, &agent_id, &provider, change);
+        }
+    }
+}
+
+fn change_agent_config(state: &mut State, agent_id: &str, provider: &str, change: ConfigChange) {
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::AgentConfigChanged {
+                agent_id: agent_id.to_owned(),
+                change: change.clone(),
+            });
+        if let Some(agent) = state.agent_by_id_mut(agent_id) {
+            commit_change(&mut agent.config, &change);
+            if let ConfigChange::Model(model) = &change {
+                let values: BTreeMap<String, bool> = agent
+                    .config
+                    .toggles
+                    .iter()
+                    .map(|toggle| (toggle.key.clone(), toggle.value))
+                    .collect();
+                agent.config.toggles = mock_controls(model.as_deref())
+                    .into_iter()
+                    .map(|mut toggle| {
+                        toggle.value = values.get(&toggle.key).copied().unwrap_or(false);
+                        toggle
+                    })
+                    .collect();
+            }
+        }
+        return;
+    }
+    if !state.is_connected() {
+        state.visible_error = Some(VisibleError {
+            title: "設定を変更できませんでした".to_owned(),
+            message: "The desktop is not connected to the daemon".to_owned(),
+        });
+        return;
+    }
+    let seq = state.compose.next_seq();
+    let overlay = state
+        .compose
+        .overlays
+        .entry(agent_id.to_owned())
+        .or_default();
+    match &change {
+        ConfigChange::Model(model) => overlay.model = Some((seq, model.clone())),
+        ConfigChange::Thinking(thinking) => overlay.thinking = Some((seq, thinking.clone())),
+        ConfigChange::Mode(mode) => overlay.mode = Some((seq, mode.clone())),
+        ConfigChange::Toggle { key, value } => {
+            overlay.toggles.insert(key.clone(), (seq, *value));
+        }
+    }
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::SetAgentConfig {
+                agent_id: agent_id.to_owned(),
+                provider: provider.to_owned(),
+                seq,
+                change,
+            })
+            .is_ok()
+    });
+    if !sent {
+        finish_config_change(
+            state,
+            agent_id,
+            seq,
+            Some("The daemon bridge is not available".to_owned()),
+            None,
+        );
+    }
+}
+
+/// The daemon answered control change `seq`: an accepted change is kept until the agent's next
+/// update reports it; a refused one is reverted with a visible error.
+pub(crate) fn finish_config_change(
+    state: &mut State,
+    agent_id: &str,
+    seq: u64,
+    error: Option<String>,
+    notice: Option<ProviderNotice>,
+) {
+    let change = state
+        .compose
+        .overlays
+        .get_mut(agent_id)
+        .and_then(|overlay| overlay.take(seq));
+    if state
+        .compose
+        .overlays
+        .get(agent_id)
+        .is_some_and(ConfigOverlay::is_empty)
+    {
+        state.compose.overlays.remove(agent_id);
+    }
+    match error {
+        Some(message) => {
+            state.visible_error = Some(VisibleError {
+                title: "設定を変更できませんでした".to_owned(),
+                message,
+            });
+        }
+        None => {
+            if let Some(change) = change
+                && let Some(agent) = state.agent_by_id_mut(agent_id)
+            {
+                commit_change(&mut agent.config, &change);
+            }
+        }
+    }
+    if let Some(notice) = notice {
+        state.compose.notices.insert(
+            agent_id.to_owned(),
+            ComposerNotice {
+                agent_id: agent_id.to_owned(),
+                duration: notice.duration(),
+                message: notice.message,
+                shown_until: None,
+            },
+        );
+    }
+}
+
+/// Removes the provider notices whose time is up (upstream's toast goes by itself); `true` when
+/// any went.
+pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let before = state.compose.notices.len();
+    let mut next: Option<f64> = None;
+    state.compose.notices.retain(|_, notice| {
+        let until = *notice.shown_until.get_or_insert(now + notice.duration);
+        if now >= until {
+            return false;
+        }
+        next = Some(next.map_or(until, |next: f64| next.min(until)));
+        true
+    });
+    if let Some(next) = next {
+        tx.wake_at(next);
+    }
+    state.compose.notices.len() != before
+}
+
+/// The provider notice for the selected composer: only its agent's composer shows it.
+pub(crate) fn selected_notice(state: &State) -> Option<&str> {
+    let key = state.selected_composer_key()?;
+    if key.is_draft() {
+        return None;
+    }
+    state
+        .compose
+        .notices
+        .get(&key.agent_id)
+        .map(|notice| notice.message.as_str())
+}
+
+/// Flips a toggle control of the selected composer.
+pub(crate) fn toggle_option(state: &mut State, key: &str) {
+    let Some(view) = controls_view(state) else {
+        return;
+    };
+    let Some(current) = view.toggles.iter().find(|toggle| toggle.key == key) else {
+        return;
+    };
+    apply_change(
+        state,
+        ConfigChange::Toggle {
+            key: key.to_owned(),
+            value: !current.value,
+        },
+    );
+}
+
+/// Asks for the provider catalogue once per connection, when a composer needs it. After a
+/// failed request only [`retry_failed_requests`] asks again, on its backoff.
+pub(crate) fn ensure_catalog(state: &mut State) {
+    if !state.live_mode
+        || (state.compose.catalog.is_some() && !state.compose.catalog_stale)
+        || state.compose.catalog_requested
+        || state.compose.catalog_failed
+        || !state.is_connected()
+    {
+        return;
+    }
+    let cwd = state
+        .selected_workspace()
+        .map(|workspace| workspace.path.clone());
+    let sent = state
+        .bridge_commands
+        .as_ref()
+        .is_some_and(|commands| commands.send(BridgeCommand::FetchProviders { cwd }).is_ok());
+    state.compose.catalog_requested = sent;
+}
+
+/// Makes sure the selected draft knows the toggle controls of its model (upstream
+/// `provider.controls.list.request`).
+pub(crate) fn ensure_draft_controls(state: &mut State) {
+    ensure_catalog(state);
+    let Some(key) = state
+        .selected_composer_key()
+        .filter(ComposerDraftKey::is_draft)
+    else {
+        return;
+    };
+    let Some(view) = controls_view(state) else {
+        return;
+    };
+    let requested = state
+        .compose
+        .drafts
+        .get(&key)
+        .and_then(|draft| draft.controls_model.clone());
+    if requested.as_ref() == Some(&view.model_id) {
+        return;
+    }
+    if !state.live_mode {
+        let draft = state.compose.drafts.entry(key).or_default();
+        draft.controls = mock_controls(view.model_id.as_deref());
+        draft.controls_loaded = Some(view.model_id.clone());
+        draft.controls_model = Some(view.model_id);
+        return;
+    }
+    if !state.is_connected()
+        || state.compose.catalog.is_none()
+        || state.compose.draft_controls_failed
+    {
+        return;
+    }
+    let Some(cwd) = state
+        .selected_workspace()
+        .map(|workspace| workspace.path.clone())
+    else {
+        return;
+    };
+    let query = DraftControlsQuery {
+        workspace_id: key.workspace_id.clone(),
+        draft_id: key.agent_id.clone(),
+        cwd,
+        model: view.model_id.clone(),
+        mode_id: view.mode_id.clone(),
+        thinking_option_id: view.thinking_id.clone(),
+    };
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::FetchDraftControls(query))
+            .is_ok()
+    });
+    if sent {
+        state.compose.drafts.entry(key).or_default().controls_model = Some(view.model_id);
+    }
+}
+
+/// The daemon listed a draft's toggle controls.
+pub(crate) fn draft_controls_loaded(
+    state: &mut State,
+    workspace_id: &str,
+    draft_id: &str,
+    model: Option<String>,
+    toggles: Vec<ToggleControl>,
+) {
+    state.compose.draft_controls_retry.reset();
+    let key = ComposerDraftKey::new(workspace_id, draft_id);
+    if let Some(draft) = state.compose.drafts.get_mut(&key)
+        && draft.controls_model.as_ref() == Some(&model)
+    {
+        draft.controls = toggles;
+        draft.controls_loaded = Some(model);
+    }
+}
+
+/// A draft's controls request failed: the draft forgets it asked, and drafts ask again on a
+/// backoff ([`retry_failed_requests`]).
+pub(crate) fn draft_controls_failed(
+    state: &mut State,
+    workspace_id: &str,
+    draft_id: &str,
+    model: Option<String>,
+) {
+    let key = ComposerDraftKey::new(workspace_id, draft_id);
+    if let Some(draft) = state.compose.drafts.get_mut(&key)
+        && draft.controls_model.as_ref() == Some(&model)
+    {
+        draft.controls_model = None;
+    }
+    state.compose.draft_controls_failed = true;
+}
+
+/// The catalogue arrived (or the connection came back): drafts ask for their controls again.
+pub(crate) fn catalog_loaded(state: &mut State, catalog: ProviderCatalog) {
+    state.compose.catalog_requested = false;
+    state.compose.catalog_failed = false;
+    state.compose.catalog_stale = false;
+    if !catalog.loading {
+        state.compose.catalog_retry.reset();
+    }
+    state.compose.catalog = Some(catalog);
+    for draft in state.compose.drafts.values_mut() {
+        draft.controls_model = None;
+    }
+    ensure_draft_controls(state);
+}
+
+/// The catalogue request failed (an error, a timeout, a snapshot without Claude, or a full
+/// command queue): it is asked again on a backoff instead of never.
+pub(crate) fn catalog_failed(state: &mut State) {
+    state.compose.catalog_requested = false;
+    state.compose.catalog_failed = true;
+}
+
+/// Asks again for what the daemon could not give yet, backing off from one second to every 30
+/// seconds: a catalogue it was still loading (upstream pushes the finished snapshot only to
+/// clients that subscribe to `providers_snapshot_update`; asking again needs no subscription),
+/// a catalogue request that failed, and a draft's failed controls request.
+pub(crate) fn retry_failed_requests(state: &mut State, seconds: f64, tx: &mut Tx) {
+    retry_catalog(state, seconds, tx);
+    retry_draft_controls(state, seconds, tx);
+}
+
+fn retry_catalog(state: &mut State, seconds: f64, tx: &mut Tx) {
+    let wanted = state.compose.catalog_failed
+        || state
+            .compose
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.loading);
+    if !state.live_mode || !wanted || state.compose.catalog_requested || !state.is_connected() {
+        state.compose.catalog_retry.at = None;
+        return;
+    }
+    if !state.compose.catalog_retry.due(seconds, tx) {
+        return;
+    }
+    let cwd = state
+        .selected_workspace()
+        .map(|workspace| workspace.path.clone());
+    state.compose.catalog_requested = state
+        .bridge_commands
+        .as_ref()
+        .is_some_and(|commands| commands.send(BridgeCommand::FetchProviders { cwd }).is_ok());
+}
+
+fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
+    if !state.live_mode || !state.compose.draft_controls_failed || !state.is_connected() {
+        state.compose.draft_controls_retry.at = None;
+        return;
+    }
+    if !state.compose.draft_controls_retry.due(seconds, tx) {
+        return;
+    }
+    state.compose.draft_controls_failed = false;
+    ensure_draft_controls(state);
+}
+
+/// The connection dropped: nothing in flight will be answered.
+pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
+    let reverted = !state.compose.overlays.is_empty();
+    state.compose.overlays.clear();
+    state.compose.drop_hover = false;
+    // The next connection may reach another daemon, or another Claude version: its catalogue
+    // is asked for again, the old one shown meanwhile.
+    state.compose.catalog_stale = state.compose.catalog.is_some();
+    state.compose.catalog_requested = false;
+    state.compose.catalog_failed = false;
+    state.compose.catalog_retry.reset();
+    state.compose.draft_controls_failed = false;
+    state.compose.draft_controls_retry.reset();
+    for draft in state.compose.drafts.values_mut() {
+        draft.controls_model = None;
+        draft.controls_loaded = None;
+    }
+    // A send the daemon never answered goes back into its composer, as a failed one does
+    // (several to one composer all come back, oldest first). An accepted send's pending row
+    // goes: the next connection reads the timeline again.
+    let pending: Vec<u64> = state.compose.pending_sends.keys().copied().collect();
+    for send_id in pending {
+        restore_pending_send(state, send_id);
+    }
+    for attachments in state.compose.attachments.values_mut() {
+        for attachment in attachments.iter_mut() {
+            if let AttachmentKind::File { status, .. } = &mut attachment.kind
+                && *status == UploadStatus::Uploading
+            {
+                *status = UploadStatus::Failed(format!("The daemon connection was lost: {reason}"));
+            }
+        }
+    }
+    let lost = std::mem::take(&mut state.compose.creating);
+    let lost_any = !lost.is_empty();
+    for (key, creation) in lost {
+        restore_creation(state, &key, creation);
+    }
+    if lost_any {
+        state.visible_error = Some(VisibleError {
+            title: FAILED_TO_CREATE_AGENT.to_owned(),
+            message: format!("The daemon connection was lost: {reason}"),
+        });
+    } else if reverted {
+        state.visible_error = Some(VisibleError {
+            title: "設定を変更できませんでした".to_owned(),
+            message: format!("The daemon connection was lost: {reason}"),
+        });
+    }
+}
+
+// --- Attachments -------------------------------------------------------------------------
+
+/// The MIME type the composer gives a file, from its extension.
+pub fn mime_for_path(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "txt" | "md" | "log" | "rs" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml"
+        | "sh" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+/// `12 KB`, as the attachment pill's subtitle shows a size.
+pub fn format_bytes(size: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let size_f = size as f64;
+    if size_f < KIB {
+        format!("{size} B")
+    } else if size_f < KIB * KIB {
+        format!("{:.1} KB", size_f / KIB)
+    } else {
+        format!("{:.1} MB", size_f / (KIB * KIB))
+    }
+}
+
+/// Upstream's context window figures: `12k`, `1m`.
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let millions = tokens as f64 / 1_000_000.0;
+        let text = format!("{millions:.1}");
+        format!("{}m", text.trim_end_matches(".0"))
+    } else if tokens >= 1_000 {
+        format!("{}k", (tokens as f64 / 1_000.0).round() as u64)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Whether the selected composer takes files now (a file drag over it shows the drop backdrop).
+pub(crate) fn accepts_files(state: &State) -> bool {
+    state
+        .selected_composer_key()
+        .is_some_and(|key| !state.compose.creating.contains_key(&key))
+}
+
+/// Adds picked, dropped or pasted files to the selected composer.
+pub(crate) fn add_paths(state: &mut State, paths: &[PathBuf]) {
+    let Some(key) = state.selected_composer_key() else {
+        return;
+    };
+    add_paths_to(state, key, paths, false);
+}
+
+fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], images_only: bool) {
+    // A draft whose agent is being created keeps the attachments it was sent with: the
+    // creation clears them, so anything added now would be lost.
+    if state.compose.creating.contains_key(&key) {
+        return;
+    }
+    for path in paths {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                state.visible_error = Some(VisibleError {
+                    title: "ファイルを添付できませんでした".to_owned(),
+                    message: format!("{} is not a file", path.display()),
+                });
+                continue;
+            }
+            Err(error) => {
+                state.visible_error = Some(VisibleError {
+                    title: "ファイルを添付できませんでした".to_owned(),
+                    message: format!("{}: {error}", path.display()),
+                });
+                continue;
+            }
+        };
+        let size = metadata.len();
+        if size > MAX_ATTACHMENT_BYTES {
+            state.visible_error = Some(VisibleError {
+                title: "ファイルを添付できませんでした".to_owned(),
+                message: format!("{} is larger than 50 MB", file_name(path)),
+            });
+            continue;
+        }
+        let mime_type = mime_for_path(path);
+        if is_image_mime(mime_type) {
+            let id = state.compose.next_attachment_id();
+            let image =
+                state
+                    .compose
+                    .image_cache
+                    .file_scaled(path, THUMBNAIL_POINTS, THUMBNAIL_SCALE);
+            state.compose.thumbnails.insert(
+                id,
+                Thumbnail {
+                    pixels: image.pixels().clone(),
+                    _image: Some(image),
+                },
+            );
+            push_attachment(
+                state,
+                &key,
+                ComposerAttachment {
+                    id,
+                    name: file_name(path),
+                    size,
+                    mime_type: mime_type.to_owned(),
+                    kind: AttachmentKind::Image(ComposerImage {
+                        mime_type: mime_type.to_owned(),
+                        source: ImageSource::Path(path.clone()),
+                    }),
+                },
+            );
+        } else if images_only {
+            state.visible_error = Some(VisibleError {
+                title: "画像を添付できませんでした".to_owned(),
+                message: format!("{} is not a PNG, JPEG, GIF or WebP image", file_name(path)),
+            });
+        } else {
+            add_file(state, &key, path, size, mime_type);
+        }
+    }
+}
+
+fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: ComposerAttachment) {
+    state
+        .compose
+        .attachments
+        .entry(key.clone())
+        .or_default()
+        .push(attachment);
+}
+
+/// Starts a file's upload (`file.upload.request`); mock mode stores it at once.
+fn add_file(state: &mut State, key: &ComposerDraftKey, path: &Path, size: u64, mime_type: &str) {
+    let id = state.compose.next_attachment_id();
+    let name = file_name(path);
+    let status = if state.live_mode && !state.is_connected() {
+        // The bridge drops commands while it reconnects, so an upload sent now would never be
+        // answered and would block sending until removed.
+        UploadStatus::Failed("The desktop is not connected to the daemon".to_owned())
+    } else if state.live_mode {
+        let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(BridgeCommand::UploadFile {
+                    attachment_id: id,
+                    path: path.to_path_buf(),
+                    file_name: name.clone(),
+                    mime_type: mime_type.to_owned(),
+                })
+                .is_ok()
+        });
+        if sent {
+            UploadStatus::Uploading
+        } else {
+            UploadStatus::Failed("The daemon bridge is not available".to_owned())
+        }
+    } else {
+        UploadStatus::Uploaded(UploadedFile {
+            id: format!("upload_mock_{id}"),
+            file_name: name.clone(),
+            mime_type: mime_type.to_owned(),
+            size,
+            path: format!("/mock/uploads/upload_mock_{id}/{name}"),
+        })
+    };
+    push_attachment(
+        state,
+        key,
+        ComposerAttachment {
+            id,
+            name,
+            size,
+            mime_type: mime_type.to_owned(),
+            kind: AttachmentKind::File {
+                path: path.to_path_buf(),
+                status,
+            },
+        },
+    );
+}
+
+/// Adds pasted PNG bytes as an image attachment.
+pub(crate) fn add_image_bytes(state: &mut State, png: Arc<[u8]>) {
+    let Some(key) = state
+        .selected_composer_key()
+        .filter(|key| !state.compose.creating.contains_key(key))
+    else {
+        return;
+    };
+    let id = state.compose.next_attachment_id();
+    let image =
+        state
+            .compose
+            .image_cache
+            .load_scaled(png.clone(), THUMBNAIL_POINTS, THUMBNAIL_SCALE);
+    state.compose.thumbnails.insert(
+        id,
+        Thumbnail {
+            pixels: image.pixels().clone(),
+            _image: Some(image),
+        },
+    );
+    push_attachment(
+        state,
+        &key,
+        ComposerAttachment {
+            id,
+            name: "image.png".to_owned(),
+            size: png.len() as u64,
+            mime_type: "image/png".to_owned(),
+            kind: AttachmentKind::Image(ComposerImage {
+                mime_type: "image/png".to_owned(),
+                source: ImageSource::Bytes(png),
+            }),
+        },
+    );
+}
+
+/// Adds an image with ready-made RGBA pixels (the scenes' deterministic thumbnails).
+pub(crate) fn add_image_with_pixels(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    name: &str,
+    png: Arc<[u8]>,
+    pixels: Pixels,
+) {
+    let id = state.compose.next_attachment_id();
+    state.compose.thumbnails.insert(
+        id,
+        Thumbnail {
+            _image: None,
+            pixels,
+        },
+    );
+    push_attachment(
+        state,
+        key,
+        ComposerAttachment {
+            id,
+            name: name.to_owned(),
+            size: png.len() as u64,
+            mime_type: "image/png".to_owned(),
+            kind: AttachmentKind::Image(ComposerImage {
+                mime_type: "image/png".to_owned(),
+                source: ImageSource::Bytes(png),
+            }),
+        },
+    );
+}
+
+/// The composer's paste hook: images and files become attachments, text pastes as usual.
+pub(crate) fn paste(state: &mut State, content: &ClipboardContent, _tx: &mut Tx) -> bool {
+    if let Some(image) = content.image() {
+        let png: Arc<[u8]> = Arc::from(image.png());
+        add_image_bytes(state, png);
+        return true;
+    }
+    if !content.files().is_empty() {
+        let files = content.files().to_vec();
+        add_paths(state, &files);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn remove_attachment(state: &mut State, id: u64) {
+    let mut removed = false;
+    for (key, attachments) in &mut state.compose.attachments {
+        if state.compose.creating.contains_key(key) {
+            continue;
+        }
+        let before = attachments.len();
+        attachments.retain(|attachment| attachment.id != id);
+        removed |= attachments.len() != before;
+    }
+    if !removed {
+        return;
+    }
+    state
+        .compose
+        .attachments
+        .retain(|_, attachments| !attachments.is_empty());
+    state.compose.thumbnails.remove(&id);
+}
+
+/// The daemon answered an upload.
+pub(crate) fn upload_finished(state: &mut State, id: u64, result: Result<UploadedFile, String>) {
+    let mut failure = None;
+    for attachments in state.compose.attachments.values_mut() {
+        for attachment in attachments
+            .iter_mut()
+            .filter(|attachment| attachment.id == id)
+        {
+            if let AttachmentKind::File { status, .. } = &mut attachment.kind {
+                *status = match &result {
+                    Ok(file) => UploadStatus::Uploaded(file.clone()),
+                    Err(message) => {
+                        failure = Some(format!("{}: {message}", attachment.name));
+                        UploadStatus::Failed(message.clone())
+                    }
+                };
+            }
+        }
+    }
+    if let Some(message) = failure {
+        state.visible_error = Some(VisibleError {
+            title: "ファイルをアップロードできませんでした".to_owned(),
+            message,
+        });
+    }
+}
+
+/// Opens the native Open panel for the selected composer; the pick arrives through
+/// [`drain_picked_files`]. Outside the live app it only records the request.
+pub(crate) fn open_file_picker(state: &mut State, images_only: bool) {
+    state.open_menu = None;
+    let Some(key) = state.selected_composer_key() else {
+        return;
+    };
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::AttachmentPickerRequested { images_only });
+        return;
+    }
+    let sender = state.compose.picked_sender.clone();
+    let waker = state.compose.waker.clone();
+    if let Err(message) = spawn_picker(key, images_only, sender, waker) {
+        state.visible_error = Some(VisibleError {
+            title: "ファイルを選択できませんでした".to_owned(),
+            message,
+        });
+    }
+}
+
+/// The macOS Open panel through rfd, off the UI thread: rfd runs the panel on the main thread
+/// and blocks only this picker thread until it closes.
+#[cfg(target_os = "macos")]
+fn spawn_picker(
+    key: ComposerDraftKey,
+    images_only: bool,
+    sender: Sender<PickedFiles>,
+    waker: Option<Waker>,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("paseo-file-picker".to_owned())
+        .spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(if images_only {
+                "画像を追加"
+            } else {
+                "ファイルをアップロード"
+            });
+            if images_only {
+                dialog = dialog.add_filter("画像", &IMAGE_EXTENSIONS);
+            }
+            if let Some(paths) = dialog.pick_files()
+                && !paths.is_empty()
+                && sender
+                    .send(PickedFiles {
+                        key,
+                        images_only,
+                        paths,
+                    })
+                    .is_ok()
+                && let Some(waker) = waker
+            {
+                waker();
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| format!("The file picker thread could not start: {error}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_picker(
+    _key: ComposerDraftKey,
+    _images_only: bool,
+    _sender: Sender<PickedFiles>,
+    _waker: Option<Waker>,
+) -> Result<(), String> {
+    Err("The native file picker is only available on macOS".to_owned())
+}
+
+/// Attaches what the picker returned; `true` when anything arrived.
+pub(crate) fn drain_picked_files(state: &mut State) -> bool {
+    let mut picked = Vec::new();
+    while let Ok(files) = state.compose.picked.try_recv() {
+        picked.push(files);
+    }
+    let changed = !picked.is_empty();
+    for files in picked {
+        add_paths_to(state, files.key, &files.paths, files.images_only);
+    }
+    changed
+}
+
+// --- Sending -----------------------------------------------------------------------------
+
+/// The attachments of `key` split into images and uploaded files.
+fn outgoing_attachments(
+    attachments: &[ComposerAttachment],
+) -> (Vec<ComposerImage>, Vec<UploadedFile>) {
+    let mut images = Vec::new();
+    let mut files = Vec::new();
+    for attachment in attachments {
+        match &attachment.kind {
+            AttachmentKind::Image(image) => images.push(image.clone()),
+            AttachmentKind::File {
+                status: UploadStatus::Uploaded(file),
+                ..
+            } => files.push(file.clone()),
+            AttachmentKind::File { .. } => {}
+        }
+    }
+    (images, files)
+}
+
+/// Whether the selected composer has something to send and nothing still uploading.
+pub(crate) fn can_send(state: &State) -> bool {
+    let Some(key) = state.selected_composer_key() else {
+        return false;
+    };
+    if !state.is_connected() || state.compose.creating.contains_key(&key) {
+        return false;
+    }
+    let attachments = state.compose.attachments.get(&key);
+    if attachments.is_some_and(|attachments| {
+        attachments
+            .iter()
+            .any(|attachment| attachment.is_uploading() || attachment.failed().is_some())
+    }) {
+        return false;
+    }
+    !state.composer.text.trim().is_empty() || attachments.is_some_and(|list| !list.is_empty())
+}
+
+/// Sends the selected composer: a message to its agent (steering a running turn, upstream's
+/// default), or a new agent from a draft.
+pub(crate) fn submit(state: &mut State, tx: &mut Tx) {
+    state.sync_composer_owner();
+    if !can_send(state) {
+        return;
+    }
+    let Some(key) = state.selected_composer_key() else {
+        return;
+    };
+    let text = state.composer.text.trim().to_owned();
+    let (images, attachments) = state
+        .compose
+        .attachments
+        .get(&key)
+        .map(|list| outgoing_attachments(list))
+        .unwrap_or_default();
+    state.compose.notices.remove(&key.agent_id);
+    if key.is_draft() {
+        create_agent(state, tx, key, text, images, attachments);
+    } else {
+        send_message(state, tx, key, text, images, attachments);
+    }
+}
+
+fn send_message(
+    state: &mut State,
+    tx: &mut Tx,
+    key: ComposerDraftKey,
+    text: String,
+    images: Vec<ComposerImage>,
+    attachments: Vec<UploadedFile>,
+) {
+    let Some(agent) = state.selected_agent() else {
+        return;
+    };
+    let agent_id = agent.id.clone();
+    if state.live_mode {
+        let send_id = state.compose.next_send_id();
+        let attachment_ids: Vec<u64> = state
+            .compose
+            .attachments
+            .get(&key)
+            .map(|list| list.iter().map(|attachment| attachment.id).collect())
+            .unwrap_or_default();
+        // A failed message sent again unchanged keeps its id (once).
+        let reused = state
+            .compose
+            .resends
+            .remove(&key)
+            .filter(|resend| resend.text == text && resend.attachment_ids == attachment_ids)
+            .map(|resend| resend.message_id);
+        let message_id = reused.clone().unwrap_or_else(client_message_id);
+        let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+                    send_id: Some(send_id),
+                    message_id: message_id.clone(),
+                    agent_id: agent_id.clone(),
+                    text: text.clone(),
+                    behavior: SendBehavior::Steer,
+                    images,
+                    attachments,
+                })))
+                .is_ok()
+        });
+        if sent {
+            // Cleared at once, as upstream does, but kept until the daemon accepts the message
+            // so a failed send can put it back; meanwhile it shows as a pending row. The
+            // attachments leave the composer before it is cleared, keeping their thumbnails.
+            let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
+            state.clear_composer_draft(&key);
+            state.compose.restored.remove(&key);
+            state.compose.pending_sends.insert(
+                send_id,
+                PendingSend {
+                    key,
+                    agent_id,
+                    sent_id: message_id.clone(),
+                    text,
+                    attachments,
+                    message_id: reused.is_none().then_some(message_id),
+                    accepted: false,
+                },
+            );
+            tx.scroll_to_bottom("timeline-scroll");
+        } else {
+            state.visible_error = Some(VisibleError {
+                title: FAILED_TO_SEND.to_owned(),
+                message: "The daemon bridge is not available".to_owned(),
+            });
+        }
+        return;
+    }
+
+    let workspace_id = key.workspace_id.clone();
+    state
+        .outgoing_actions
+        .push(MockOutgoingAction::PromptSubmitted {
+            workspace_id: workspace_id.clone(),
+            agent_id: agent_id.clone(),
+            prompt: text.clone(),
+        });
+    state.append_selected_entry(TimelineKind::User, "You", text, false);
+    state.append_selected_entry(
+        TimelineKind::System,
+        "System",
+        "Prompt recorded in deterministic mock state; it was not sent to a daemon.".to_owned(),
+        false,
+    );
+    state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Streaming);
+    state.append_streaming_mock_reply(State::MOCK_PROMPT_REPLY);
+    state.clear_composer_draft(&key);
+    tx.scroll_to_bottom("timeline-scroll");
+}
+
+fn create_agent(
+    state: &mut State,
+    tx: &mut Tx,
+    key: ComposerDraftKey,
+    prompt: String,
+    images: Vec<ComposerImage>,
+    attachments: Vec<UploadedFile>,
+) {
+    let Some(view) = controls_view(state) else {
+        return;
+    };
+    let Some(cwd) = state
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == key.workspace_id)
+        .map(|workspace| workspace.path.clone())
+    else {
+        return;
+    };
+    let options: BTreeMap<String, bool> = state
+        .compose
+        .drafts
+        .get(&key)
+        .map(|draft| {
+            draft
+                .options
+                .iter()
+                .filter(|(option, _)| view.toggles.iter().any(|toggle| &toggle.key == *option))
+                .map(|(option, value)| (option.clone(), *value))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut request = NewAgentRequest {
+        workspace_id: key.workspace_id.clone(),
+        draft_id: key.agent_id.clone(),
+        agent_id: String::new(),
+        cwd,
+        model: view.model_id.clone(),
+        mode_id: view.mode_id.clone(),
+        thinking_option_id: view.thinking_id.clone(),
+        options,
+        prompt,
+        images,
+        attachments,
+    };
+    if state.live_mode {
+        let attachment_ids: Vec<u64> = state
+            .compose
+            .attachments
+            .get(&key)
+            .map(|list| list.iter().map(|attachment| attachment.id).collect())
+            .unwrap_or_default();
+        let fingerprint = creation_fingerprint(&request, &attachment_ids);
+        let earlier = state
+            .compose
+            .creation_ids
+            .get(&key)
+            .filter(|(sent, _)| *sent == fingerprint)
+            .map(|(_, agent_id)| agent_id.clone());
+        if let Some(agent_id) = &earlier
+            && state
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == key.workspace_id)
+                .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == *agent_id))
+        {
+            // The earlier creation went through after all: the draft is that agent.
+            agent_created(state, &key.workspace_id, &key.agent_id, agent_id);
+            return;
+        }
+        request.agent_id = earlier.unwrap_or_else(paseo_client::new_request_id);
+        state
+            .compose
+            .creation_ids
+            .insert(key.clone(), (fingerprint, request.agent_id.clone()));
+        let prompt = request.prompt.clone();
+        let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(BridgeCommand::CreateAgent(Box::new(request)))
+                .is_ok()
+        });
+        if sent {
+            // Upstream's draft tab clears on submit: the prompt shows as the pending message,
+            // and the text and attachments go back should the creation fail.
+            let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
+            state.clear_composer_draft(&key);
+            state.compose.restored.remove(&key);
+            state.compose.creating.insert(
+                key,
+                Creation {
+                    prompt,
+                    tab_closed: false,
+                    attachments,
+                },
+            );
+        } else {
+            state.visible_error = Some(VisibleError {
+                title: FAILED_TO_CREATE_AGENT.to_owned(),
+                message: "The daemon bridge is not available".to_owned(),
+            });
+        }
+        return;
+    }
+    create_mock_agent(state, tx, key, request, &view);
+}
+
+/// What a draft's creation asks for: a draft sent again with the same fingerprint asks for the
+/// same agent; an edited one is a new creation (upstream `draftCreationKey`).
+fn creation_fingerprint(request: &NewAgentRequest, attachment_ids: &[u64]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    request.workspace_id.hash(&mut hasher);
+    request.cwd.hash(&mut hasher);
+    request.model.hash(&mut hasher);
+    request.mode_id.hash(&mut hasher);
+    request.thinking_option_id.hash(&mut hasher);
+    request.options.hash(&mut hasher);
+    request.prompt.hash(&mut hasher);
+    attachment_ids.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Mock mode: the draft becomes a local agent whose reply says it is a mock.
+fn create_mock_agent(
+    state: &mut State,
+    tx: &mut Tx,
+    key: ComposerDraftKey,
+    request: NewAgentRequest,
+    view: &ControlsView,
+) {
+    let number = state.compose.next_mock_agent;
+    state.compose.next_mock_agent += 1;
+    let agent_id = format!("agent-new-{number}");
+    let title = request
+        .prompt
+        .lines()
+        .next()
+        .map(|line| line.chars().take(40).collect::<String>())
+        .filter(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| "新しいエージェント".to_owned());
+    state
+        .outgoing_actions
+        .push(MockOutgoingAction::AgentCreateRequested {
+            workspace_id: request.workspace_id.clone(),
+            prompt: request.prompt.clone(),
+            model: request.model.clone(),
+            mode_id: request.mode_id.clone(),
+            thinking_option_id: request.thinking_option_id.clone(),
+            options: request.options.clone(),
+        });
+    let agent = AgentSession {
+        id: agent_id.clone(),
+        title,
+        provider: "Claude Code".to_owned(),
+        config: AgentConfig {
+            provider: PROVIDER_CLAUDE.to_owned(),
+            model: request.model.clone(),
+            runtime_model: None,
+            thinking_option_id: request.thinking_option_id.clone(),
+            runtime_thinking_option_id: None,
+            mode_id: request.mode_id.clone(),
+            modes: view.modes.clone(),
+            toggles: view.toggles.clone(),
+            usage: None,
+        },
+        activity_at: "2026-12-11T10:00:00Z".to_owned(),
+        ..AgentSession::default()
+    };
+    let Some(workspace) = state
+        .workspaces
+        .iter_mut()
+        .find(|workspace| workspace.id == request.workspace_id)
+    else {
+        return;
+    };
+    workspace.agents.push(agent);
+    agent_created(state, &request.workspace_id, &key.agent_id, &agent_id);
+    state.append_selected_entry(TimelineKind::User, "You", request.prompt, false);
+    state.append_selected_entry(
+        TimelineKind::System,
+        "System",
+        "Agent created in deterministic mock state; it was not sent to a daemon.".to_owned(),
+        false,
+    );
+    state.set_agent_status(&request.workspace_id, &agent_id, AgentStatus::Streaming);
+    state.append_streaming_mock_reply(State::MOCK_PROMPT_REPLY);
+    tx.scroll_to_bottom("timeline-scroll");
+}
+
+/// A draft's agent exists: the draft is cleared, its tab closed, and the agent selected once
+/// the directory lists it, unless the user closed the draft's tab or moved to another tab
+/// meanwhile.
+pub(crate) fn agent_created(state: &mut State, workspace_id: &str, draft_id: &str, agent_id: &str) {
+    let key = ComposerDraftKey::new(workspace_id, draft_id);
+    let creation = state.compose.creating.remove(&key);
+    let tab_closed = creation
+        .as_ref()
+        .is_some_and(|creation| creation.tab_closed);
+    if let Some(creation) = &creation {
+        state.compose.drop_thumbnails(&creation.attachments);
+    }
+    state.clear_composer_draft(&key);
+    state.compose.forget_draft(&key);
+    let mut select = !tab_closed;
+    match key.draft_tab_id() {
+        // A workspace without agents shows its draft in the agent tab: the user stayed on it
+        // unless they opened another tab (or an agent) there meanwhile.
+        None => {
+            select &= state.selected_workspace == workspace_id
+                && state.active_tab == ActiveTab::Agent
+                && state.selected_agent().is_none();
+        }
+        Some(id) => {
+            let active = state.selected_workspace == workspace_id
+                && state.active_tab == ActiveTab::Other(WorkspaceTab::NewAgent { id });
+            select &= active;
+            if let Some(tabs) = state.workspace_tabs.get_mut(workspace_id) {
+                tabs.retain(|tab| *tab != WorkspaceTab::NewAgent { id });
+                if tabs.is_empty() {
+                    state.workspace_tabs.remove(workspace_id);
+                }
+            }
+            if active {
+                state.active_tab = ActiveTab::Agent;
+            }
+        }
+    }
+    if select {
+        state.compose.pending_selection = Some((workspace_id.to_owned(), agent_id.to_owned()));
+        select_pending_agent(state);
+    }
+    state.sync_composer_owner();
+}
+
+/// Selects the created agent once it is listed, if its workspace is still the selected one.
+pub(crate) fn select_pending_agent(state: &mut State) {
+    let Some((workspace_id, agent_id)) = state.compose.pending_selection.clone() else {
+        return;
+    };
+    if state.selected_workspace != workspace_id {
+        state.compose.pending_selection = None;
+        return;
+    }
+    let listed = state
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+        .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
+    if listed {
+        state.compose.pending_selection = None;
+        select_agent(state, &workspace_id, &agent_id);
+    }
+}
+
+/// The daemon refused to create a draft's agent; the draft gets its text and attachments back.
+pub(crate) fn agent_create_failed(
+    state: &mut State,
+    workspace_id: &str,
+    draft_id: &str,
+    message: String,
+    agent_id_spent: bool,
+) {
+    let key = ComposerDraftKey::new(workspace_id, draft_id);
+    let creation = state.compose.creating.remove(&key);
+    if agent_id_spent {
+        state.compose.creation_ids.remove(&key);
+    }
+    if let Some(creation) = creation {
+        restore_creation(state, &key, creation);
+    }
+    state.visible_error = Some(VisibleError {
+        title: FAILED_TO_CREATE_AGENT.to_owned(),
+        message,
+    });
+}
+
+/// A creation failed: its prompt and attachments go back into the draft (whose tab opens again
+/// if it was closed meanwhile), unless the user has written or attached something there since.
+fn restore_creation(state: &mut State, key: &ComposerDraftKey, creation: Creation) {
+    if recover_closed_draft(state, key, &creation) {
+        put_back(state, key, creation.prompt, creation.attachments);
+    } else {
+        state.compose.drop_thumbnails(&creation.attachments);
+    }
+}
+
+/// A creation whose draft tab was closed meanwhile failed: the tab opens again (in the
+/// background), so its prompt and attachments are not left where nothing shows them. A draft
+/// whose workspace is gone is forgotten instead (`false`).
+fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Creation) -> bool {
+    if !creation.tab_closed {
+        return true;
+    }
+    let Some(id) = key.draft_tab_id() else {
+        return true;
+    };
+    if state
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.id == key.workspace_id)
+    {
+        let tabs = state
+            .workspace_tabs
+            .entry(key.workspace_id.clone())
+            .or_default();
+        let tab = WorkspaceTab::NewAgent { id };
+        if !tabs.contains(&tab) {
+            tabs.push(tab);
+        }
+        true
+    } else {
+        state.clear_composer_draft(key);
+        state.compose.forget_draft(key);
+        false
+    }
+}
+
+/// The daemon answered (or could not be asked for) composer send `send_id`. An accepted
+/// message keeps only its pending row, until the timeline shows the message; a failed one,
+/// whose error the bridge reports on its own, goes back into its composer.
+pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: bool) {
+    if accepted {
+        if let Some(pending) = state.compose.pending_sends.get_mut(&send_id) {
+            pending.accepted = true;
+        }
+        forget_recorded_sends(state);
+    } else {
+        restore_pending_send(state, send_id);
+    }
+}
+
+/// Whether agent `agent_id`'s timeline has the prompt sent under `message_id`.
+fn is_recorded(state: &State, agent_id: &str, message_id: &str) -> bool {
+    state
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.agents.iter())
+        .find(|agent| agent.id == agent_id)
+        .is_some_and(|agent| {
+            agent.timeline.iter().any(|entry| {
+                entry.kind == TimelineKind::User
+                    && entry.client_message_id.as_deref() == Some(message_id)
+            })
+        })
+}
+
+/// Forgets accepted sends whose prompt the timeline now shows (upstream
+/// `observeMessageSubmissionCanonical`).
+pub(crate) fn forget_recorded_sends(state: &mut State) {
+    let recorded: Vec<u64> = state
+        .compose
+        .pending_sends
+        .iter()
+        .filter(|(_, pending)| {
+            pending.accepted && is_recorded(state, &pending.agent_id, &pending.sent_id)
+        })
+        .map(|(send_id, _)| *send_id)
+        .collect();
+    for send_id in recorded {
+        if let Some(pending) = state.compose.pending_sends.remove(&send_id) {
+            state.compose.drop_thumbnails(&pending.attachments);
+        }
+    }
+}
+
+/// The sends to `agent_id` its timeline does not show yet, oldest first.
+pub(crate) fn pending_rows<'a>(state: &'a State, agent_id: &str) -> Vec<PendingRow<'a>> {
+    state
+        .compose
+        .pending_sends
+        .values()
+        .filter(|pending| {
+            pending.agent_id == agent_id && !is_recorded(state, agent_id, &pending.sent_id)
+        })
+        .map(|pending| PendingRow {
+            id: &pending.sent_id,
+            text: &pending.text,
+            attachments: &pending.attachments,
+        })
+        .collect()
+}
+
+/// Starts decoding the thumbnails of the uploaded images that `entries`' prompts list. The
+/// daemon names where it stored each image; one on this machine is read from there, others keep
+/// their empty frame.
+pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state::TimelineEntry]) {
+    for image in entries
+        .iter()
+        .filter(|entry| entry.kind == TimelineKind::User)
+        .flat_map(|entry| entry.images.iter())
+    {
+        if image.path.is_empty() || state.compose.message_thumbnails.contains_key(&image.path) {
+            continue;
+        }
+        let decoded = state.compose.image_cache.file_scaled(
+            Path::new(&image.path),
+            THUMBNAIL_POINTS,
+            THUMBNAIL_SCALE,
+        );
+        state.compose.message_thumbnails.insert(
+            image.path.clone(),
+            Thumbnail {
+                pixels: decoded.pixels().clone(),
+                _image: Some(decoded),
+            },
+        );
+    }
+    // Past a few dozen, the thumbnails no timeline shows any more (one reset, or an agent
+    // gone) are dropped.
+    if state.compose.message_thumbnails.len() > MAX_MESSAGE_THUMBNAILS {
+        let shown: HashSet<&str> = state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .flat_map(|agent| agent.timeline.iter())
+            .chain(entries)
+            .flat_map(|entry| entry.images.iter())
+            .map(|image| image.path.as_str())
+            .collect();
+        state
+            .compose
+            .message_thumbnails
+            .retain(|path, _| shown.contains(path.as_str()));
+    }
+}
+
+/// Puts a sent message's text and attachments back into its composer (see [`put_back`]).
+fn restore_pending_send(state: &mut State, send_id: u64) {
+    let Some(pending) = state.compose.pending_sends.remove(&send_id) else {
+        return;
+    };
+    // A send the timeline already shows reached the agent, whatever its answer said (upstream
+    // `rejectMessageSubmission` keeps a provider-acknowledged submission accepted): it is
+    // never put back, so it is never sent twice.
+    if pending.accepted || is_recorded(state, &pending.agent_id, &pending.sent_id) {
+        state.compose.drop_thumbnails(&pending.attachments);
+        return;
+    }
+    let attachment_ids = pending
+        .attachments
+        .iter()
+        .map(|attachment| attachment.id)
+        .collect();
+    let put = put_back(
+        state,
+        &pending.key,
+        pending.text.clone(),
+        pending.attachments,
+    );
+    // Only a message put back on its own is sent again unchanged under its id.
+    if put == PutBack::Alone
+        && let Some(message_id) = pending.message_id
+    {
+        state.compose.resends.insert(
+            pending.key,
+            Resend {
+                text: pending.text,
+                attachment_ids,
+                message_id,
+            },
+        );
+    }
+}
+
+/// Puts sent content back into `key`'s composer: into an empty composer, or after what an
+/// earlier failed send put back there, so several sends failing together all come back. It is
+/// dropped when the user has written or attached something there since (upstream's draft
+/// revision check).
+fn put_back(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    text: String,
+    attachments: Vec<ComposerAttachment>,
+) -> PutBack {
+    let current_ids: Vec<u64> = state
+        .compose
+        .attachments
+        .get(key)
+        .map(|list| list.iter().map(|attachment| attachment.id).collect())
+        .unwrap_or_default();
+    let put = if state.composer_is_empty(key) {
+        PutBack::Alone
+    } else if state.compose.restored.get(key).is_some_and(|restored| {
+        restored.text == state.composer_text(key) && restored.attachment_ids == current_ids
+    }) {
+        PutBack::Joined
+    } else {
+        PutBack::Dropped
+    };
+    let text = match put {
+        PutBack::Dropped => {
+            state.compose.drop_thumbnails(&attachments);
+            return put;
+        }
+        PutBack::Alone => text,
+        PutBack::Joined => {
+            // The joined message is not any one earlier send: it gets a fresh id.
+            state.compose.resends.remove(key);
+            let earlier = state.composer_text(key).to_owned();
+            match (earlier.is_empty(), text.is_empty()) {
+                (true, _) => text,
+                (false, true) => earlier,
+                (false, false) => format!("{earlier}\n\n{text}"),
+            }
+        }
+    };
+    state.set_composer_text(key, text.clone());
+    let list = state.compose.attachments.entry(key.clone()).or_default();
+    list.extend(attachments);
+    let attachment_ids = list.iter().map(|attachment| attachment.id).collect();
+    if list.is_empty() {
+        state.compose.attachments.remove(key);
+    }
+    state.compose.restored.insert(
+        key.clone(),
+        Restored {
+            text,
+            attachment_ids,
+        },
+    );
+    put
+}
+
+/// Base64 (standard alphabet, padded) for `images[].data`.
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(ALPHABET[((triple >> 18) & 63) as usize]));
+        out.push(char::from(ALPHABET[((triple >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[((triple >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(triple & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// A mock Claude agent's config: Opus 5.5 in Auto mode at `thinking`, 12% of its context
+/// window used.
+pub(crate) fn mock_agent_config(thinking: &str, fast: bool, ultracode: bool) -> AgentConfig {
+    let model = "claude-opus-5-5";
+    AgentConfig {
+        provider: PROVIDER_CLAUDE.to_owned(),
+        model: Some(model.to_owned()),
+        runtime_model: Some(model.to_owned()),
+        thinking_option_id: Some(thinking.to_owned()),
+        runtime_thinking_option_id: None,
+        mode_id: Some("auto".to_owned()),
+        modes: mock_modes(),
+        toggles: mock_controls(Some(model))
+            .into_iter()
+            .map(|mut toggle| {
+                toggle.value = match toggle.key.as_str() {
+                    "fast_mode" => fast,
+                    "ultracode" => ultracode,
+                    _ => false,
+                };
+                toggle
+            })
+            .collect(),
+        usage: Some(ContextUsage {
+            used_tokens: 121_400,
+            max_tokens: 1_000_000,
+            cost_micros: Some(3_420_000),
+        }),
+    }
+}
+
+#[cfg(test)]
+#[path = "composer_tests.rs"]
+mod tests;

@@ -9,9 +9,9 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
-use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
-use paseo_desktop::bridge::{self, BridgeEvent, BridgeHandle, BridgeOptions};
-use paseo_desktop::state::ConnectionStatus;
+use paseo_daemon::{DaemonConfig, DaemonHandle};
+use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
+use paseo_desktop::state::{ConnectionStatus, GitAction};
 use paseo_protocol::{
     AgentCreateFields, AgentCreateRequest, AgentSessionConfig, OptionalNullable,
     SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
@@ -19,6 +19,14 @@ use paseo_protocol::{
 };
 use tempfile::TempDir;
 use tokio::time::timeout;
+
+#[path = "support/offline_daemon.rs"]
+mod offline_daemon;
+
+/// `paseo_daemon::start_daemon` without the user's `gh` or Claude login.
+async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, paseo_daemon::DaemonError> {
+    paseo_daemon::start_daemon_with_integrations(config, offline_daemon::integrations()).await
+}
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -31,12 +39,14 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 
 fn bridge_options(home: &TempDir, auto_start_daemon: bool) -> BridgeOptions {
     BridgeOptions {
+        daemon_integrations: offline_daemon::integrations(),
         home: home.path().to_path_buf(),
         auto_start_daemon,
         connect_timeout: Duration::from_secs(2),
         reconnect_initial: Duration::from_millis(50),
         reconnect_max: Duration::from_millis(200),
         daemon_shutdown_timeout: Duration::from_secs(1),
+        usage_reports: true,
     }
 }
 
@@ -223,6 +233,111 @@ async fn bridge_connects_and_emits_workspace_directory() {
         unreachable!()
     };
     assert!(workspaces.is_empty());
+
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bridge_runs_sidebar_requests_against_the_daemon() {
+    let home = tempfile::tempdir().expect("temporary daemon home");
+    let daemon = start_test_daemon(&home).await;
+    let bridge = spawn_test_bridge(&home, false);
+    // The directory and the usage read on connect arrive in either order. Without a Claude
+    // login, usage answers without reports or fails.
+    let (mut directory, mut usage) = (false, false);
+    while !(directory && usage) {
+        match wait_for_event(&bridge.events, |event| {
+            matches!(
+                event,
+                BridgeEvent::Directory { .. }
+                    | BridgeEvent::UsageReports { .. }
+                    | BridgeEvent::UsageFailed { .. }
+            )
+        }) {
+            BridgeEvent::Directory { .. } => directory = true,
+            _ => usage = true,
+        }
+    }
+
+    let workspace_path = home.path().join("sidebar-workspace");
+    std::fs::create_dir(&workspace_path).expect("create workspace directory");
+    bridge
+        .commands
+        .send(BridgeCommand::CreateWorkspace {
+            project_id: None,
+            path: workspace_path.to_string_lossy().into_owned(),
+        })
+        .expect("bridge accepts commands");
+    let BridgeEvent::WorkspaceCreated { workspace_id } = wait_for_event(&bridge.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::WorkspaceCreated { .. } | BridgeEvent::WorkspaceCreateFailed { .. }
+        )
+    }) else {
+        panic!("the workspace was not created")
+    };
+    // The bridge lists a created workspace before it reports the creation.
+
+    bridge
+        .commands
+        .send(BridgeCommand::SetWorkspacePinned {
+            workspace_id: workspace_id.clone(),
+            pinned: true,
+        })
+        .expect("bridge accepts commands");
+    // The answer and the directory update carrying `pinnedAt` arrive in either order.
+    let (mut answered, mut listed) = (false, false);
+    while !(answered && listed) {
+        match wait_for_event(&bridge.events, |event| match event {
+            BridgeEvent::WorkspacePinFinished { .. } => true,
+            BridgeEvent::Directory { workspaces } => workspaces
+                .iter()
+                .any(|workspace| workspace.id == workspace_id && workspace.pinned_at.is_some()),
+            _ => false,
+        }) {
+            BridgeEvent::WorkspacePinFinished {
+                workspace_id: id,
+                error,
+            } => {
+                assert_eq!(id, workspace_id);
+                assert_eq!(error, None);
+                answered = true;
+            }
+            _ => listed = true,
+        }
+    }
+
+    bridge
+        .commands
+        .send(BridgeCommand::FetchHistory)
+        .expect("bridge accepts commands");
+    wait_for_event(&bridge.events, |event| {
+        matches!(event, BridgeEvent::History { .. })
+    });
+
+    bridge
+        .commands
+        .send(BridgeCommand::GitAction {
+            workspace_id: workspace_id.clone(),
+            cwd: workspace_path.to_string_lossy().into_owned(),
+            action: GitAction::Push,
+        })
+        .expect("bridge accepts commands");
+    let finished = wait_for_event(&bridge.events, |event| {
+        matches!(event, BridgeEvent::GitActionFinished { .. })
+    });
+    assert!(
+        matches!(
+            &finished,
+            BridgeEvent::GitActionFinished {
+                action: GitAction::Push,
+                error: Some(_),
+                ..
+            }
+        ),
+        "a push outside a git checkout fails: {finished:?}"
+    );
 
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;

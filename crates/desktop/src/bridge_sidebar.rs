@@ -1,0 +1,1352 @@
+//! The sidebar's requests on the bridge's events connection: pinning, workspace creation, the
+//! agent history read, usage reports and the header's git actions. They are sent without waiting
+//! (as upstream's client does), and their replies are matched by request id as they arrive among
+//! the connection's other frames, so a slow push never holds up prompts or directory updates.
+//!
+//! Also the UI projections of descriptor git/GitHub data, agent history entries and usage
+//! reports.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use paseo_client::{
+    checkout_commit_request, checkout_pull_request, checkout_push_request, new_request_id,
+    usage_list_reports_request, workspace_pin_set_request,
+};
+use paseo_protocol::forge::{
+    PullRequestCheckStatus, PullRequestChecksStatus, PullRequestState, WorkspacePullRequest,
+};
+use paseo_protocol::usage::{
+    UsageEntryReport, UsageProblem, UsageReportEntry, UsageTone as WireTone,
+};
+use paseo_protocol::workspace::{
+    WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
+    WorkspaceProjectDescriptor, WorkspaceStatus,
+};
+use paseo_protocol::{
+    AgentDirectoryFilter, AgentDirectoryResponseEntry, AgentSnapshot, AgentSort, AgentSortKey,
+    FetchAgentsRequestPayload, OptionalNullable, PageRequest, SessionInboundMessage,
+    SessionOutboundMessage, SortDirection,
+};
+
+use crate::bridge::BridgeEvent;
+use crate::sidebar_actions::display_timestamp;
+use crate::sidebar_model::{
+    CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
+    UsageGlyph, UsageReportView, UsageTone, UsageWindowView, check_summary, pr_number_from_url,
+};
+use crate::state::{GitAction, GitSummary, HistoryEntry, WorkspaceKind};
+
+/// Upstream's history page size (`AGENT_HISTORY_PAGE_LIMIT`).
+const HISTORY_PAGE_LIMIT: u32 = 200;
+
+/// What a request sent by [`SidebarRequests`] was for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Pending {
+    Pin {
+        workspace_id: String,
+    },
+    CreateWorkspace,
+    History,
+    Usage,
+    Git {
+        workspace_id: String,
+        action: GitAction,
+        cwd: String,
+        /// The push half of プルしてプッシュ, sent after its pull succeeded.
+        pushing: bool,
+    },
+}
+
+/// What a frame meant for the sidebar: events for the UI, and a workspace the directory should
+/// list before them.
+#[derive(Debug, Default)]
+pub(crate) struct SidebarObserved {
+    pub(crate) events: Vec<BridgeEvent>,
+    pub(crate) created_workspace: Option<WorkspaceDescriptor>,
+    /// A request to send next (プルしてプッシュ's push once its pull succeeded).
+    pub(crate) follow_up: Option<SessionInboundMessage>,
+}
+
+/// The sidebar requests in flight on one connection and the usage reports read on it.
+#[derive(Debug, Default)]
+pub(crate) struct SidebarRequests {
+    pending: BTreeMap<String, Pending>,
+    /// Usage reports by id, in the order they first arrived.
+    usage: Vec<UsageReportEntry>,
+    /// The report ids each usage read in flight has streamed so far.
+    usage_listed: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl SidebarRequests {
+    fn track(&mut self, request_id: String, pending: Pending) {
+        self.pending.insert(request_id, pending);
+    }
+
+    /// Whether a usage read is already in flight.
+    pub(crate) fn usage_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| *pending == Pending::Usage)
+    }
+
+    pub(crate) fn pin_request(
+        &mut self,
+        workspace_id: String,
+        pinned: bool,
+    ) -> SessionInboundMessage {
+        let request_id = new_request_id();
+        let message = workspace_pin_set_request(&request_id, &workspace_id, pinned);
+        self.track(request_id, Pending::Pin { workspace_id });
+        message
+    }
+
+    /// Upstream's "local" new workspace: a directory workspace of the project root.
+    pub(crate) fn create_workspace_request(
+        &mut self,
+        project_id: Option<String>,
+        path: String,
+    ) -> SessionInboundMessage {
+        let request_id = new_request_id();
+        let message =
+            SessionInboundMessage::WorkspaceCreate(Box::new(WorkspaceCreateRequestPayload {
+                workspace_id: None,
+                agent: None,
+                subscribe: None,
+                request_id: request_id.clone(),
+                idempotency_key: Some(new_request_id()),
+                title: None,
+                metadata: None,
+                first_agent_context: None,
+                internal: None,
+                background: None,
+                caller_agent_id: None,
+                source: WorkspaceCreateSource::Directory { path, project_id },
+            }));
+        self.track(request_id, Pending::CreateWorkspace);
+        message
+    }
+
+    /// Upstream's history read: every agent, archived ones included, newest update first.
+    pub(crate) fn history_request(&mut self) -> SessionInboundMessage {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
+            request_id: request_id.clone(),
+            scope: None,
+            include_background: None,
+            filter: Some(AgentDirectoryFilter {
+                labels: None,
+                project_keys: None,
+                statuses: None,
+                include_archived: Some(true),
+                requires_attention: None,
+                thinking_option_id: Default::default(),
+                include_internal: None,
+                include_background: None,
+            }),
+            sort: Some(vec![AgentSort {
+                key: AgentSortKey::UpdatedAt,
+                direction: SortDirection::Desc,
+            }]),
+            page: paseo_protocol::validated::PageLimit::new(HISTORY_PAGE_LIMIT)
+                .ok()
+                .map(|limit| PageRequest {
+                    limit,
+                    cursor: None,
+                }),
+            subscribe: None,
+            sync: None,
+        }));
+        self.track(request_id, Pending::History);
+        message
+    }
+
+    pub(crate) fn usage_request(&mut self, force_refresh: bool) -> SessionInboundMessage {
+        let request_id = new_request_id();
+        let message = usage_list_reports_request(&request_id, force_refresh.then_some(true));
+        self.track(request_id, Pending::Usage);
+        message
+    }
+
+    pub(crate) fn git_request(
+        &mut self,
+        workspace_id: String,
+        cwd: String,
+        action: GitAction,
+    ) -> SessionInboundMessage {
+        let request_id = new_request_id();
+        let message = match action {
+            GitAction::Commit => checkout_commit_request(&request_id, &cwd, None, Some(true)),
+            // Upstream `pullAndPush` pulls first and pushes only after the pull succeeded.
+            GitAction::Pull | GitAction::PullAndPush => checkout_pull_request(&request_id, &cwd),
+            GitAction::Push => checkout_push_request(&request_id, &cwd),
+        };
+        self.track(
+            request_id,
+            Pending::Git {
+                workspace_id,
+                action,
+                cwd,
+                pushing: false,
+            },
+        );
+        message
+    }
+
+    /// Reads a frame. `None` when it is not a reply to a sidebar request or a usage push.
+    pub(crate) fn observe(&mut self, message: &SessionOutboundMessage) -> Option<SidebarObserved> {
+        let mut observed = SidebarObserved::default();
+        match message {
+            SessionOutboundMessage::WorkspacePinSetResponse { payload } => {
+                let Some(Pending::Pin { workspace_id }) = self.pending.remove(&payload.request_id)
+                else {
+                    return None;
+                };
+                observed.events.push(BridgeEvent::WorkspacePinFinished {
+                    workspace_id,
+                    error: payload.error.as_option().cloned(),
+                });
+            }
+            SessionOutboundMessage::WorkspaceCreateResponse { payload } => {
+                if self.pending.remove(&payload.request_id) != Some(Pending::CreateWorkspace) {
+                    return None;
+                }
+                match (payload.workspace.as_option(), payload.error.as_option()) {
+                    (_, Some(error)) => observed.events.push(BridgeEvent::WorkspaceCreateFailed {
+                        message: error.clone(),
+                    }),
+                    (Some(workspace), None) => {
+                        observed.created_workspace = Some((**workspace).clone());
+                        observed.events.push(BridgeEvent::WorkspaceCreated {
+                            workspace_id: workspace.id.clone(),
+                        });
+                    }
+                    (None, None) => observed.events.push(BridgeEvent::WorkspaceCreateFailed {
+                        message: "The daemon created no workspace".to_owned(),
+                    }),
+                }
+            }
+            SessionOutboundMessage::FetchAgentsResponse { payload } => {
+                if self.pending.get(&payload.request_id) != Some(&Pending::History) {
+                    return None;
+                }
+                self.pending.remove(&payload.request_id);
+                observed.events.push(BridgeEvent::History {
+                    entries: history_entries(&payload.entries),
+                });
+            }
+            SessionOutboundMessage::UsageListReportsUpdate { payload } => {
+                if self.pending.get(&payload.request_id) != Some(&Pending::Usage) {
+                    return None;
+                }
+                self.usage_listed
+                    .entry(payload.request_id.clone())
+                    .or_default()
+                    .insert(payload.report.id.clone());
+                self.upsert_usage((*payload.report).clone());
+                observed.events.push(self.usage_event());
+            }
+            SessionOutboundMessage::UsageListReportsResponse { payload } => {
+                if self.pending.remove(&payload.request_id) != Some(Pending::Usage) {
+                    return None;
+                }
+                let listed = self
+                    .usage_listed
+                    .remove(&payload.request_id)
+                    .unwrap_or_default();
+                observed.events.push(match payload.error.as_option() {
+                    Some(error) => BridgeEvent::UsageFailed {
+                        message: error.clone(),
+                    },
+                    None => {
+                        // Upstream `settleReports`: the finished list replaces the shown one,
+                        // dropping reports the host no longer has (a logout, another account).
+                        self.usage.retain(|report| listed.contains(&report.id));
+                        self.usage_event()
+                    }
+                });
+            }
+            SessionOutboundMessage::OtherStatus { payload } => {
+                // A push this client cannot read changes nothing it shows.
+                if let Ok(report) = payload.usage_report()?
+                    && self.apply_pushed_usage(report)
+                {
+                    observed.events.push(self.usage_event());
+                }
+            }
+            SessionOutboundMessage::CheckoutCommitResponse { payload }
+            | SessionOutboundMessage::CheckoutPullResponse { payload }
+            | SessionOutboundMessage::CheckoutPushResponse { payload } => {
+                let Some(Pending::Git {
+                    workspace_id,
+                    action,
+                    cwd,
+                    pushing,
+                }) = self.pending.remove(&payload.request_id)
+                else {
+                    return None;
+                };
+                if payload.success && action == GitAction::PullAndPush && !pushing {
+                    let request_id = new_request_id();
+                    observed.follow_up = Some(checkout_push_request(&request_id, &cwd));
+                    self.track(
+                        request_id,
+                        Pending::Git {
+                            workspace_id,
+                            action,
+                            cwd,
+                            pushing: true,
+                        },
+                    );
+                    return Some(observed);
+                }
+                let error = (!payload.success).then(|| {
+                    payload
+                        .error
+                        .as_option()
+                        .map(|error| error.message.clone())
+                        .unwrap_or_else(|| format!("{} failed", action.label()))
+                });
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action,
+                    error,
+                });
+            }
+            _ => return None,
+        }
+        Some(observed)
+    }
+
+    /// An `rpc_error` answering a sidebar request. `None` when the request is not one of them.
+    pub(crate) fn reject(&mut self, request_id: &str, message: String) -> Option<BridgeEvent> {
+        Some(match self.pending.remove(request_id)? {
+            Pending::Pin { workspace_id } => BridgeEvent::WorkspacePinFinished {
+                workspace_id,
+                error: Some(message),
+            },
+            Pending::CreateWorkspace => BridgeEvent::WorkspaceCreateFailed { message },
+            Pending::History => BridgeEvent::HistoryFailed { message },
+            Pending::Usage => {
+                self.usage_listed.remove(request_id);
+                BridgeEvent::UsageFailed { message }
+            }
+            Pending::Git {
+                workspace_id,
+                action,
+                ..
+            } => BridgeEvent::GitActionFinished {
+                workspace_id,
+                action,
+                error: Some(message),
+            },
+        })
+    }
+
+    /// Upstream `upsertReport`: a streamed report replaces its shown copy unless that copy
+    /// was fetched later (a push that landed while the list streamed), or is appended.
+    fn upsert_usage(&mut self, report: UsageReportEntry) {
+        match self
+            .usage
+            .iter_mut()
+            .find(|existing| existing.id == report.id)
+        {
+            Some(existing) => {
+                if arrives_later(existing, &report) {
+                    *existing = report;
+                }
+            }
+            None => self.usage.push(report),
+        }
+    }
+
+    /// Upstream `applyPushedReport`: a pushed report replaces only a shown copy fetched no
+    /// later than it, keeping that copy's `defaultEnabled` hint (the push carries usage only).
+    /// A report that is not shown (an account the last list no longer had) stays hidden.
+    /// Whether anything changed.
+    fn apply_pushed_usage(&mut self, mut pushed: UsageReportEntry) -> bool {
+        let Some(shown) = self
+            .usage
+            .iter_mut()
+            .find(|existing| existing.id == pushed.id)
+        else {
+            return false;
+        };
+        if shown.default_enabled.is_some() {
+            pushed.default_enabled = shown.default_enabled;
+        }
+        if !arrives_later(shown, &pushed) {
+            return false;
+        }
+        *shown = pushed;
+        true
+    }
+
+    fn usage_event(&self) -> BridgeEvent {
+        BridgeEvent::UsageReports {
+            reports: self.usage.iter().map(usage_report_view).collect(),
+        }
+    }
+}
+
+/// Upstream `laterFetched`: whether `arriving` replaces `shown`. A copy fetched earlier than
+/// the shown one loses; ties and unreadable times go to the arriving copy, like `Date.parse`
+/// comparisons in upstream.
+fn arrives_later(shown: &UsageReportEntry, arriving: &UsageReportEntry) -> bool {
+    match (
+        crate::sidebar_model::iso_millis(&shown.fetched_at),
+        crate::sidebar_model::iso_millis(&arriving.fetched_at),
+    ) {
+        (Some(shown_at), Some(arriving_at)) => shown_at <= arriving_at,
+        _ => true,
+    }
+}
+
+/// The host's projects as upstream's directory holds them: every listed project (`project.list`,
+/// `emptyProjects`), plus a project derived from each workspace whose project was not listed
+/// (upstream `legacyProjectDescriptorFromWorkspace`, without a `projectKey`), each with
+/// upstream's view key.
+pub(crate) fn project_infos<'a>(
+    server_id: &str,
+    listed: impl IntoIterator<Item = &'a WorkspaceProjectDescriptor>,
+    workspaces: impl IntoIterator<Item = &'a WorkspaceDescriptor>,
+) -> Vec<ProjectInfo> {
+    let mut projects: Vec<(ProjectInfo, Option<&str>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for project in listed {
+        if seen.insert(project.project_id.as_str()) {
+            projects.push((
+                ProjectInfo {
+                    id: project.project_id.clone(),
+                    name: custom_or(&project.project_custom_name, &project.project_display_name),
+                    root_path: project.project_root_path.clone(),
+                    view_key: String::new(),
+                },
+                project.project_key.as_deref(),
+            ));
+        }
+    }
+    for workspace in workspaces {
+        if seen.insert(workspace.project_id.as_str()) {
+            projects.push((
+                ProjectInfo {
+                    id: workspace.project_id.clone(),
+                    name: custom_or(
+                        &workspace.project_custom_name,
+                        &workspace.project_display_name,
+                    ),
+                    root_path: workspace.project_root_path.clone(),
+                    view_key: String::new(),
+                },
+                None,
+            ));
+        }
+    }
+    let keys = crate::sidebar_model::project_view_keys(
+        server_id,
+        projects
+            .iter()
+            .map(|(project, key)| (project.id.as_str(), *key)),
+    );
+    projects
+        .iter()
+        .zip(keys)
+        .map(|((project, _), view_key)| ProjectInfo {
+            view_key,
+            ..project.clone()
+        })
+        .collect()
+}
+
+fn custom_or(custom: &OptionalNullable<String>, display: &str) -> String {
+    custom
+        .as_value()
+        .filter(|name| !name.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| display.to_owned())
+}
+
+fn wire_tone(tone: &WireTone) -> Option<UsageTone> {
+    match tone {
+        WireTone::Warning => Some(UsageTone::Warning),
+        WireTone::Danger => Some(UsageTone::Danger),
+        WireTone::Default | WireTone::Ok => Some(UsageTone::Default),
+        WireTone::Other(_) => None,
+    }
+}
+
+fn problem_text(problem: &UsageProblem) -> String {
+    match problem {
+        UsageProblem::Expired { .. } => "ログインの有効期限が切れています".to_owned(),
+        UsageProblem::Rejected { status, .. } => format!("ログインが拒否されました ({status})"),
+        UsageProblem::NoQuota { detail } => detail.clone(),
+    }
+}
+
+/// The UI's view of one usage report: the latest available windows, or those of the last
+/// successful read when the latest failed (upstream `resolveUsageSnapshot`).
+pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
+    let (report, problem, has_error) = match &entry.report {
+        UsageEntryReport::Available(report) => (Some(report), None, false),
+        UsageEntryReport::Error(error) => (
+            entry
+                .last_successful
+                .as_ref()
+                .map(|last| &last.report.report),
+            Some(error.error.clone()),
+            true,
+        ),
+        UsageEntryReport::Unavailable { problem } => (
+            entry
+                .last_successful
+                .as_ref()
+                .map(|last| &last.report.report),
+            Some(problem_text(problem)),
+            false,
+        ),
+        UsageEntryReport::NotFetched => (None, None, false),
+    };
+    let windows = report
+        .map(|report| {
+            report
+                .windows
+                .iter()
+                .map(|window| UsageWindowView {
+                    id: window.id.clone(),
+                    label: window.label.clone(),
+                    short_label: window.short_label.clone(),
+                    summary: window.summary.unwrap_or(false),
+                    used_pct: window.used_pct.as_value().copied().or_else(|| {
+                        window
+                            .remaining_pct
+                            .as_value()
+                            .map(|remaining| 100.0 - remaining)
+                    }),
+                    tone: window.tone.as_ref().and_then(wire_tone),
+                    resets_at: window.resets_at.as_value().cloned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    UsageReportView {
+        id: entry.id.clone(),
+        source_id: entry.source_id.clone(),
+        source_label: entry.source_label.clone(),
+        account_label: entry.account.label.clone(),
+        plan_label: report.and_then(|report| report.plan_label.clone()),
+        glyph: if entry.source_id == "claude" {
+            UsageGlyph::Claude
+        } else {
+            UsageGlyph::Generic
+        },
+        windows,
+        problem,
+        has_error,
+    }
+}
+
+/// Upstream `selectPrHintFromStatus` over a descriptor's pull request.
+pub(crate) fn pull_request_hint(pull_request: &WorkspacePullRequest) -> Option<PullRequestHint> {
+    // Upstream `selectPrHintFromStatus`: no hint without a URL that names the PR's number.
+    let number = pr_number_from_url(&pull_request.url)?;
+    let state = if pull_request.merged() {
+        PrState::Merged
+    } else if pull_request.state == PullRequestState::Open {
+        PrState::Open
+    } else {
+        PrState::Closed
+    };
+    let checks: Vec<CheckStatus> = pull_request
+        .checks
+        .iter()
+        .flatten()
+        .map(|check| match check.status {
+            PullRequestCheckStatus::Success => CheckStatus::Success,
+            PullRequestCheckStatus::Failure => CheckStatus::Failure,
+            PullRequestCheckStatus::Skipped => CheckStatus::Skipped,
+            PullRequestCheckStatus::Cancelled => CheckStatus::Cancelled,
+            PullRequestCheckStatus::Pending | PullRequestCheckStatus::Other(_) => {
+                CheckStatus::Pending
+            }
+        })
+        .collect();
+    let checks_status = pull_request
+        .checks_status
+        .as_ref()
+        .and_then(|status| match status {
+            PullRequestChecksStatus::None => Some(ChecksStatus::None),
+            PullRequestChecksStatus::Pending => Some(ChecksStatus::Pending),
+            PullRequestChecksStatus::Success => Some(ChecksStatus::Success),
+            PullRequestChecksStatus::Failure => Some(ChecksStatus::Failure),
+            PullRequestChecksStatus::Other(_) => None,
+        });
+    Some(PullRequestHint {
+        number: Some(number),
+        url: pull_request.url.clone(),
+        state,
+        draft: pull_request.is_draft.unwrap_or(false),
+        checks: check_summary(&checks, checks_status),
+    })
+}
+
+fn status_bucket(status: WorkspaceStatus) -> StatusBucket {
+    match status {
+        WorkspaceStatus::NeedsInput => StatusBucket::NeedsInput,
+        WorkspaceStatus::Failed => StatusBucket::Failed,
+        WorkspaceStatus::Running => StatusBucket::Running,
+        WorkspaceStatus::Attention => StatusBucket::Attention,
+        WorkspaceStatus::Done => StatusBucket::Done,
+    }
+}
+
+fn count(value: f64) -> u64 {
+    if value.is_finite() && value > 0.0 {
+        value.round() as u64
+    } else {
+        0
+    }
+}
+
+/// The descriptor data a sidebar row and the header read, beyond identity and agents.
+pub(crate) struct DescriptorFacts {
+    pub(crate) project_name: String,
+    pub(crate) title: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) kind: WorkspaceKind,
+    pub(crate) server_status: StatusBucket,
+    pub(crate) diff_stat: Option<DiffStat>,
+    pub(crate) pull_request: Option<PullRequestHint>,
+    pub(crate) git: Option<GitSummary>,
+}
+
+/// Upstream's sidebar entry fields of a descriptor (`use-sidebar-workspaces-list.ts`): the
+/// custom project name first, the trimmed current branch (a detached `HEAD` is none), the PR hint
+/// (upstream reads `githubRuntime.pullRequest` whatever `featuresEnabled` says), and the git
+/// facts the header's actions read.
+pub(crate) fn descriptor_facts(workspace: &WorkspaceDescriptor) -> DescriptorFacts {
+    let git_runtime = workspace.git_runtime.as_value();
+    // Upstream `normalizeCurrentBranch(workspace.gitRuntime?.currentBranch)`: the live
+    // runtime's branch (none on a detached HEAD); the stored descriptor branch only for a
+    // host that sends no git runtime.
+    let branch = match git_runtime {
+        Some(runtime) => runtime.current_branch.as_value(),
+        None => workspace.branch.as_value(),
+    }
+    .map(|branch| branch.trim().to_owned())
+    .filter(|branch| !branch.is_empty() && branch != "HEAD");
+    let pull_request = workspace
+        .github_runtime
+        .as_value()
+        .and_then(|runtime| runtime.pull_request.as_value())
+        .and_then(pull_request_hint);
+    let kind = match workspace.workspace_kind {
+        paseo_protocol::workspace::WorkspaceKind::Worktree => WorkspaceKind::Worktree,
+        paseo_protocol::workspace::WorkspaceKind::LocalCheckout
+        | paseo_protocol::workspace::WorkspaceKind::Checkout => WorkspaceKind::LocalCheckout,
+        paseo_protocol::workspace::WorkspaceKind::Directory => WorkspaceKind::Directory,
+    };
+    DescriptorFacts {
+        project_name: workspace
+            .project_custom_name
+            .as_value()
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| workspace.project_display_name.clone()),
+        title: workspace
+            .title
+            .as_value()
+            .filter(|title| !title.trim().is_empty())
+            .cloned(),
+        branch,
+        kind,
+        server_status: status_bucket(workspace.status),
+        diff_stat: workspace.diff_stat.as_value().map(|stat| DiffStat {
+            additions: count(stat.additions),
+            deletions: count(stat.deletions),
+        }),
+        pull_request,
+        git: git_runtime.map(|runtime| GitSummary {
+            is_dirty: runtime.is_dirty.as_value().copied().unwrap_or(false),
+            ahead: runtime
+                .ahead_of_origin
+                .as_value()
+                .map(|ahead| count(*ahead)),
+            behind: runtime
+                .behind_of_origin
+                .as_value()
+                .map(|behind| count(*behind)),
+            ahead_of_base: runtime
+                .ahead_behind
+                .as_value()
+                .map_or(0, |counts| count(counts.ahead)),
+            has_remote: runtime
+                .remote_url
+                .as_value()
+                .is_some_and(|url| !url.trim().is_empty()),
+            is_paseo_owned_worktree: runtime.is_paseo_owned_worktree.unwrap_or(false),
+        }),
+    }
+}
+
+/// Upstream ja `agentList.status.*` for a daemon agent status.
+fn agent_status_label(snapshot: &AgentSnapshot) -> &'static str {
+    match snapshot.status {
+        paseo_protocol::AgentStatus::Initializing => "起動中",
+        paseo_protocol::AgentStatus::Idle => "アイドル",
+        paseo_protocol::AgentStatus::Running => "実行中",
+        paseo_protocol::AgentStatus::Error => "エラー",
+        paseo_protocol::AgentStatus::Closed => "クローズ",
+    }
+}
+
+/// The 履歴 rows of a history read, newest update first.
+pub(crate) fn history_entries(entries: &[AgentDirectoryResponseEntry]) -> Vec<HistoryEntry> {
+    let mut entries: Vec<&AgentDirectoryResponseEntry> = entries.iter().collect();
+    entries.sort_by(|left, right| {
+        crate::sidebar_model::iso_millis(&right.agent.updated_at)
+            .cmp(&crate::sidebar_model::iso_millis(&left.agent.updated_at))
+    });
+    entries
+        .into_iter()
+        .map(|entry| {
+            let agent = &entry.agent;
+            HistoryEntry {
+                agent_id: agent.id.clone(),
+                workspace_id: agent.workspace_id.clone(),
+                title: agent
+                    .title
+                    .as_option()
+                    .filter(|title| !title.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "新しいセッション".to_owned()),
+                provider: crate::bridge::provider_label(&agent.provider),
+                status_label: agent_status_label(agent).to_owned(),
+                archived: agent.archived_at.as_value().is_some(),
+                cwd: agent.cwd.clone(),
+                updated: display_timestamp(&agent.updated_at),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::sidebar_model::CheckSummary;
+
+    fn fixture(name: &str) -> String {
+        let path = format!(
+            "{}/../../tests/fixtures/protocol/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    fn session_frame(frame: &str) -> SessionOutboundMessage {
+        match paseo_protocol::decode_ws_outbound(frame).expect("frame decodes") {
+            paseo_protocol::WSOutboundMessage::Session { message } => message,
+            other => panic!("expected a session frame, got {other:?}"),
+        }
+    }
+
+    fn session(message: Value) -> SessionOutboundMessage {
+        session_frame(&json!({ "type": "session", "message": message }).to_string())
+    }
+
+    /// The fixture frame with its request id replaced by `request_id`.
+    fn fixture_for(name: &str, request_id: &str) -> SessionOutboundMessage {
+        let mut frame: Value = serde_json::from_str(&fixture(name)).unwrap();
+        frame["message"]["payload"]["requestId"] = json!(request_id);
+        session_frame(&frame.to_string())
+    }
+
+    fn request_id(message: &SessionInboundMessage) -> String {
+        paseo_protocol::request_id(message)
+            .expect("request id")
+            .to_owned()
+    }
+
+    fn descriptor(name: &str) -> WorkspaceDescriptor {
+        match session_frame(&fixture(name)) {
+            SessionOutboundMessage::WorkspaceUpdate { payload } => match *payload {
+                paseo_protocol::workspace::WorkspaceUpdateKind::Upsert { workspace, .. } => {
+                    *workspace
+                }
+                other => panic!("expected an upsert, got {other:?}"),
+            },
+            SessionOutboundMessage::FetchWorkspacesResponse { payload } => {
+                payload.entries[0].clone()
+            }
+            other => panic!("expected a workspace frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn descriptor_facts_project_branch_diff_pull_request_and_git_state() {
+        let facts = descriptor_facts(&descriptor("workspace_update_git_runtime.json"));
+        assert_eq!(facts.project_name, "libesim");
+        assert_eq!(facts.title, None);
+        assert_eq!(facts.branch.as_deref(), Some("feature/libesim-317"));
+        assert_eq!(facts.kind, WorkspaceKind::LocalCheckout);
+        assert_eq!(facts.server_status, StatusBucket::Done);
+        assert_eq!(
+            facts.diff_stat,
+            Some(DiffStat {
+                additions: 11,
+                deletions: 1
+            })
+        );
+        let pull_request = facts.pull_request.expect("pull request hint");
+        assert_eq!(pull_request.number, Some(366));
+        assert_eq!(pull_request.state, PrState::Merged);
+        assert!(!pull_request.draft);
+        // A skipped check counts as settled, so success plus skipped passes.
+        assert_eq!(pull_request.checks, Some(CheckSummary::Passed));
+        let git = facts.git.expect("git summary");
+        assert!(git.is_dirty);
+        assert_eq!(git.ahead, Some(0));
+        assert_eq!(git.behind, Some(0));
+    }
+
+    #[test]
+    fn descriptor_facts_hide_detached_head_and_missing_pull_requests() {
+        let mut workspace = descriptor("fetch_workspaces_response_runtime_no_pr.json");
+        let facts = descriptor_facts(&workspace);
+        assert_eq!(facts.branch.as_deref(), Some("main"));
+        assert_eq!(facts.pull_request, None);
+        assert_eq!(facts.diff_stat, None);
+
+        let mut value = serde_json::to_value(&workspace).unwrap();
+        value["gitRuntime"]["currentBranch"] = json!("  HEAD ");
+        value["branch"] = json!(null);
+        value["githubRuntime"]["featuresEnabled"] = json!(false);
+        value["projectCustomName"] = json!("Acme");
+        value["title"] = json!("Renamed");
+        workspace = serde_json::from_value(value).unwrap();
+        let facts = descriptor_facts(&workspace);
+        assert_eq!(facts.branch, None);
+        assert_eq!(facts.project_name, "Acme");
+        assert_eq!(facts.title.as_deref(), Some("Renamed"));
+
+        // A detached checkout shows no branch, not the stored one it last had.
+        let mut value = serde_json::to_value(&workspace).unwrap();
+        value["gitRuntime"]["currentBranch"] = json!(null);
+        value["branch"] = json!("stale");
+        let detached: WorkspaceDescriptor = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(descriptor_facts(&detached).branch, None);
+        // A host without a git runtime still shows the descriptor's branch.
+        value.as_object_mut().unwrap().remove("gitRuntime");
+        let legacy: WorkspaceDescriptor = serde_json::from_value(value).unwrap();
+        assert_eq!(descriptor_facts(&legacy).branch.as_deref(), Some("stale"));
+    }
+
+    #[test]
+    fn pull_request_hints_follow_select_pr_hint_from_status() {
+        let workspace = descriptor("workspace_update_git_runtime.json");
+        let mut value = serde_json::to_value(&workspace).unwrap();
+        value["githubRuntime"]["featuresEnabled"] = json!(false);
+        let shown: WorkspaceDescriptor = serde_json::from_value(value.clone()).unwrap();
+        assert!(descriptor_facts(&shown).pull_request.is_some());
+        value["githubRuntime"]["pullRequest"]["url"] = json!("https://github.com/org/libesim");
+        let numberless: WorkspaceDescriptor = serde_json::from_value(value).unwrap();
+        assert_eq!(descriptor_facts(&numberless).pull_request, None);
+    }
+
+    #[test]
+    fn pull_request_hint_maps_open_draft_and_running_checks() {
+        let mut workspace = descriptor("workspace_update_git_runtime.json");
+        let mut value = serde_json::to_value(&workspace).unwrap();
+        let pull_request = &mut value["githubRuntime"]["pullRequest"];
+        pull_request["state"] = json!("open");
+        pull_request["isMerged"] = json!(false);
+        pull_request["isDraft"] = json!(true);
+        pull_request["checks"][0]["status"] = json!("pending");
+        pull_request["url"] = json!("https://github.com/org/libesim/pull/401");
+        workspace = serde_json::from_value(value).unwrap();
+        let hint = descriptor_facts(&workspace).pull_request.unwrap();
+        assert_eq!(hint.state, PrState::Open);
+        assert!(hint.draft);
+        // The number comes from the URL first, as upstream's `parsePullRequestNumber`.
+        assert_eq!(hint.number, Some(401));
+        assert_eq!(hint.checks, Some(CheckSummary::Running));
+    }
+
+    #[test]
+    fn pin_requests_report_the_answer_or_the_rejection() {
+        let mut sidebar = SidebarRequests::default();
+        let request = sidebar.pin_request("ws_libesim_317".to_owned(), true);
+        let id = request_id(&request);
+        assert!(matches!(
+            request,
+            SessionInboundMessage::WorkspacePinSet { pinned: true, .. }
+        ));
+
+        // A reply to someone else's request is not the sidebar's.
+        assert!(
+            sidebar
+                .observe(&fixture_for("workspace_pin_set_response.json", "other"))
+                .is_none()
+        );
+        let observed = sidebar
+            .observe(&fixture_for("workspace_pin_set_response.json", &id))
+            .expect("pin reply");
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::WorkspacePinFinished { workspace_id, error: None }]
+                if workspace_id == "ws_libesim_317"
+        ));
+        // Answered once.
+        assert!(
+            sidebar
+                .observe(&fixture_for("workspace_pin_set_response.json", &id))
+                .is_none()
+        );
+
+        let request = sidebar.pin_request("ws_x".to_owned(), false);
+        let id = request_id(&request);
+        assert!(sidebar.reject("unknown", "nope".to_owned()).is_none());
+        assert!(matches!(
+            sidebar.reject(&id, "Workspace not found".to_owned()),
+            Some(BridgeEvent::WorkspacePinFinished { workspace_id, error: Some(message) })
+                if workspace_id == "ws_x" && message == "Workspace not found"
+        ));
+    }
+
+    #[test]
+    fn workspace_create_reply_carries_the_descriptor_for_the_directory() {
+        let mut sidebar = SidebarRequests::default();
+        let request = sidebar.create_workspace_request(
+            Some("proj_libesim".to_owned()),
+            "/Users/dev/src/libesim".to_owned(),
+        );
+        let id = request_id(&request);
+        match &request {
+            SessionInboundMessage::WorkspaceCreate(payload) => match &payload.source {
+                WorkspaceCreateSource::Directory { path, project_id } => {
+                    assert_eq!(path, "/Users/dev/src/libesim");
+                    assert_eq!(project_id.as_deref(), Some("proj_libesim"));
+                }
+                other => panic!("expected a directory source, got {other:?}"),
+            },
+            other => panic!("expected workspace.create.request, got {other:?}"),
+        }
+        let workspace =
+            serde_json::to_value(descriptor("workspace_update_git_runtime.json")).unwrap();
+        let observed = sidebar
+            .observe(&session(json!({
+                "type": "workspace.create.response",
+                "payload": { "requestId": id, "workspace": workspace, "setupTerminalId": null, "error": null }
+            })))
+            .expect("create reply");
+        assert_eq!(
+            observed.created_workspace.map(|workspace| workspace.id),
+            Some("ws_libesim_317".to_owned())
+        );
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::WorkspaceCreated { workspace_id }] if workspace_id == "ws_libesim_317"
+        ));
+
+        let request = sidebar.create_workspace_request(None, "/tmp/x".to_owned());
+        let id = request_id(&request);
+        let observed = sidebar
+            .observe(&session(json!({
+                "type": "workspace.create.response",
+                "payload": { "requestId": id, "workspace": null, "setupTerminalId": null, "error": "Path is not a directory" }
+            })))
+            .expect("create failure");
+        assert!(observed.created_workspace.is_none());
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::WorkspaceCreateFailed { message }] if message == "Path is not a directory"
+        ));
+    }
+
+    #[test]
+    fn history_reads_archived_agents_newest_first_with_upstream_labels() {
+        let mut sidebar = SidebarRequests::default();
+        let request = sidebar.history_request();
+        let id = request_id(&request);
+        match &request {
+            SessionInboundMessage::FetchAgents(payload) => {
+                let filter = payload.filter.as_ref().expect("filter");
+                assert_eq!(filter.include_archived, Some(true));
+                assert!(payload.subscribe.is_none());
+            }
+            other => panic!("expected fetch_agents_request, got {other:?}"),
+        }
+        let agent = |id: &str, updated: &str, status: &str, archived: Option<&str>| {
+            let mut agent: Value = serde_json::from_str(&fixture("agent_snapshot.json")).unwrap();
+            agent["id"] = json!(id);
+            agent["updatedAt"] = json!(updated);
+            agent["status"] = json!(status);
+            if let Some(archived) = archived {
+                agent["archivedAt"] = json!(archived);
+                agent["title"] = json!("Old work");
+            }
+            json!({
+                "agent": agent,
+                "project": {
+                    "projectKey": "project",
+                    "projectName": "Project",
+                    "checkout": {
+                        "cwd": "/repo", "isGit": false, "currentBranch": null, "remoteUrl": null,
+                        "worktreeRoot": null, "isPaseoOwnedWorktree": false, "mainRepoRoot": null
+                    }
+                }
+            })
+        };
+        let observed = sidebar
+            .observe(&session(json!({
+                "type": "fetch_agents_response",
+                "payload": {
+                    "requestId": id,
+                    "entries": [
+                        agent("agt_old", "2026-12-01T00:00:00.000Z", "closed", Some("2026-12-02T00:00:00.000Z")),
+                        agent("agt_new", "2026-12-12T05:07:57.000Z", "running", None),
+                    ],
+                    "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false }
+                }
+            })))
+            .expect("history reply");
+        let [BridgeEvent::History { entries }] = observed.events.as_slice() else {
+            panic!("expected history, got {:?}", observed.events);
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].agent_id, "agt_new");
+        assert_eq!(entries[0].status_label, "実行中");
+        assert_eq!(entries[0].title, "新しいセッション");
+        assert_eq!(entries[0].updated, "2026-12-12 05:07");
+        assert!(!entries[0].archived);
+        assert_eq!(entries[1].agent_id, "agt_old");
+        assert_eq!(entries[1].status_label, "クローズ");
+        assert_eq!(entries[1].title, "Old work");
+        assert!(entries[1].archived);
+
+        // The directory's own fetch_agents replies are not the history's.
+        assert!(
+            sidebar
+                .observe(&session(json!({
+                    "type": "fetch_agents_response",
+                    "payload": { "requestId": "directory", "entries": [],
+                        "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false } }
+                })))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn usage_updates_accumulate_and_pushes_replace_reports() {
+        let mut sidebar = SidebarRequests::default();
+        let request = sidebar.usage_request(true);
+        let id = request_id(&request);
+        assert!(sidebar.usage_pending());
+        assert!(matches!(
+            &request,
+            SessionInboundMessage::UsageListReports(payload) if payload.force_refresh == Some(true)
+        ));
+
+        let observed = sidebar
+            .observe(&fixture_for("usage_list_reports_update.json", &id))
+            .expect("usage update");
+        let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+            panic!("expected usage reports");
+        };
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].glyph, UsageGlyph::Claude);
+        assert_eq!(reports[0].plan_label.as_deref(), Some("Max"));
+        assert_eq!(reports[0].account_label.as_deref(), Some("me@example.com"));
+        assert_eq!(reports[0].windows[1].short_label.as_deref(), Some("wk"));
+        assert_eq!(reports[0].windows[1].used_pct, Some(12.25));
+        assert_eq!(reports[0].windows[1].tone, Some(UsageTone::Default));
+
+        let observed = sidebar
+            .observe(&fixture_for(
+                "usage_list_reports_update_unavailable.json",
+                &id,
+            ))
+            .expect("second report");
+        let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+            panic!("expected usage reports");
+        };
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[1].glyph, UsageGlyph::Generic);
+        assert_eq!(
+            reports[1].problem.as_deref(),
+            Some("ログインの有効期限が切れています")
+        );
+        assert!(reports[1].windows.is_empty());
+
+        let observed = sidebar
+            .observe(&fixture_for("usage_list_reports_response.json", &id))
+            .expect("usage response");
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::UsageReports { reports }] if reports.len() == 2
+        ));
+        assert!(!sidebar.usage_pending());
+
+        // A push replaces the report with the same id without adding one.
+        let observed = sidebar
+            .observe(&session_frame(&fixture("status_usage_report_changed.json")))
+            .expect("usage push");
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::UsageReports { reports }] if reports.len() == 2
+        ));
+
+        let request = sidebar.usage_request(false);
+        let id = request_id(&request);
+        assert!(matches!(
+            sidebar.reject(&id, "Usage is off on this host.".to_owned()),
+            Some(BridgeEvent::UsageFailed { message }) if message == "Usage is off on this host."
+        ));
+
+        // A finished list drops the reports it no longer names (a logout lists none).
+        let request = sidebar.usage_request(false);
+        let id = request_id(&request);
+        sidebar
+            .observe(&fixture_for("usage_list_reports_update.json", &id))
+            .expect("usage update");
+        let observed = sidebar
+            .observe(&fixture_for("usage_list_reports_response.json", &id))
+            .expect("usage response");
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::UsageReports { reports }] if reports.len() == 1
+        ));
+        let request = sidebar.usage_request(false);
+        let observed = sidebar
+            .observe(&fixture_for(
+                "usage_list_reports_response.json",
+                &request_id(&request),
+            ))
+            .expect("empty usage response");
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::UsageReports { reports }] if reports.is_empty()
+        ));
+
+        // A push for a report the last list no longer had (a logout) does not bring it back.
+        let observed = sidebar
+            .observe(&session_frame(&fixture("status_usage_report_changed.json")))
+            .expect("usage push");
+        assert!(observed.events.is_empty());
+    }
+
+    /// A usage frame with the report's `fetchedAt`, and `defaultEnabled` when given.
+    fn usage_frame(
+        name: &str,
+        request_id: Option<&str>,
+        fetched_at: &str,
+        default_enabled: Option<bool>,
+    ) -> SessionOutboundMessage {
+        let mut frame: Value = serde_json::from_str(&fixture(name)).unwrap();
+        let payload = &mut frame["message"]["payload"];
+        if let Some(request_id) = request_id {
+            payload["requestId"] = json!(request_id);
+        }
+        payload["report"]["fetchedAt"] = json!(fetched_at);
+        if let Some(enabled) = default_enabled {
+            payload["report"]["defaultEnabled"] = json!(enabled);
+        }
+        session_frame(&frame.to_string())
+    }
+
+    fn shown_usage(sidebar: &SidebarRequests) -> Vec<(String, String, Option<bool>)> {
+        sidebar
+            .usage
+            .iter()
+            .map(|report| {
+                (
+                    report.id.clone(),
+                    report.fetched_at.clone(),
+                    report.default_enabled,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn usage_copies_fetched_later_win_like_upstream() {
+        let mut sidebar = SidebarRequests::default();
+        let id = request_id(&sidebar.usage_request(false));
+        sidebar
+            .observe(&usage_frame(
+                "usage_list_reports_update.json",
+                Some(&id),
+                "2026-12-12T04:00:00.000Z",
+                Some(false),
+            ))
+            .expect("streamed");
+        // A push fetched later replaces the copy and keeps its `defaultEnabled` hint.
+        sidebar
+            .observe(&usage_frame(
+                "status_usage_report_changed.json",
+                None,
+                "2026-12-12T04:05:00.000Z",
+                None,
+            ))
+            .expect("push");
+        let report_id = "claude:me@example.com".to_owned();
+        assert_eq!(
+            shown_usage(&sidebar),
+            vec![(
+                report_id.clone(),
+                "2026-12-12T04:05:00.000Z".to_owned(),
+                Some(false)
+            )]
+        );
+        // An older copy still streaming for a second list does not overwrite it.
+        let second = request_id(&sidebar.usage_request(false));
+        sidebar
+            .observe(&usage_frame(
+                "usage_list_reports_update.json",
+                Some(&second),
+                "2026-12-12T04:01:00.000Z",
+                Some(false),
+            ))
+            .expect("stale streamed copy");
+        // Neither does an older push.
+        let observed = sidebar
+            .observe(&usage_frame(
+                "status_usage_report_changed.json",
+                None,
+                "2026-12-12T04:02:00.000Z",
+                None,
+            ))
+            .expect("stale push");
+        assert!(observed.events.is_empty());
+        sidebar
+            .observe(&fixture_for("usage_list_reports_response.json", &second))
+            .expect("response");
+        assert_eq!(
+            shown_usage(&sidebar),
+            vec![(
+                report_id,
+                "2026-12-12T04:05:00.000Z".to_owned(),
+                Some(false)
+            )]
+        );
+    }
+
+    #[test]
+    fn git_actions_send_upstream_requests_and_report_failures() {
+        let mut sidebar = SidebarRequests::default();
+        let commit = sidebar.git_request(
+            "ws".to_owned(),
+            "/Users/dev/src/libesim".to_owned(),
+            GitAction::Commit,
+        );
+        assert!(matches!(
+            &commit,
+            SessionInboundMessage::CheckoutCommit(payload) if payload.add_all == Some(true)
+        ));
+        let id = request_id(&commit);
+        let observed = sidebar
+            .observe(&fixture_for("checkout_commit_response_error.json", &id))
+            .expect("commit reply");
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::GitActionFinished { workspace_id, action: GitAction::Commit, error: Some(message) }]
+                if workspace_id == "ws" && message == "nothing to commit, working tree clean"
+        ));
+
+        let push = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::Push);
+        assert!(matches!(push, SessionInboundMessage::CheckoutPush { .. }));
+        let id = request_id(&push);
+        let observed = sidebar
+            .observe(&fixture_for("checkout_push_response.json", &id))
+            .expect("push reply");
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::GitActionFinished {
+                action: GitAction::Push,
+                error: None,
+                ..
+            }]
+        ));
+
+        let pull = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::Pull);
+        assert!(matches!(pull, SessionInboundMessage::CheckoutPull { .. }));
+    }
+
+    #[test]
+    fn pull_and_push_pushes_only_after_the_pull_succeeded() {
+        let mut sidebar = SidebarRequests::default();
+        let pull = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::PullAndPush);
+        assert!(matches!(pull, SessionInboundMessage::CheckoutPull { .. }));
+        let observed = sidebar
+            .observe(&fixture_for(
+                "checkout_pull_response.json",
+                &request_id(&pull),
+            ))
+            .expect("pull reply");
+        assert!(observed.events.is_empty(), "{:?}", observed.events);
+        let push = observed.follow_up.expect("push follows the pull");
+        assert!(matches!(push, SessionInboundMessage::CheckoutPush { .. }));
+        let observed = sidebar
+            .observe(&fixture_for(
+                "checkout_push_response.json",
+                &request_id(&push),
+            ))
+            .expect("push reply");
+        assert!(observed.follow_up.is_none());
+        assert!(matches!(
+            observed.events.as_slice(),
+            [BridgeEvent::GitActionFinished {
+                action: GitAction::PullAndPush,
+                error: None,
+                ..
+            }]
+        ));
+
+        // A failed pull finishes the action without pushing.
+        let pull = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::PullAndPush);
+        let id = request_id(&pull);
+        assert!(matches!(
+            sidebar.reject(&id, "pull failed".to_owned()),
+            Some(BridgeEvent::GitActionFinished {
+                action: GitAction::PullAndPush,
+                error: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn project_infos_prefer_custom_names() {
+        let projects: Vec<WorkspaceProjectDescriptor> = serde_json::from_value(json!([
+            {"projectId": "p1", "projectDisplayName": "saidebar", "projectRootPath": "/src/saidebar", "projectKind": "git"},
+            {"projectId": "p2", "projectDisplayName": "darwind", "projectCustomName": "Darwin D", "projectRootPath": "/src/darwind", "projectKind": "git"}
+        ]))
+        .unwrap();
+        let infos = project_infos("srv_1", &projects, []);
+        assert_eq!(infos[0].name, "saidebar");
+        assert_eq!(infos[1].name, "Darwin D");
+        assert_eq!(infos[1].root_path, "/src/darwind");
+    }
+
+    #[test]
+    fn project_infos_carry_upstream_view_keys() {
+        let projects: Vec<WorkspaceProjectDescriptor> = serde_json::from_value(json!([
+            {"projectId": "p1", "projectKey": "remote:github.com/acme/app", "projectDisplayName": "app", "projectRootPath": "/src/app", "projectKind": "git"},
+            {"projectId": "p2", "projectDisplayName": "notes", "projectRootPath": "/src/notes", "projectKind": "directory"}
+        ]))
+        .unwrap();
+        let mut workspace: WorkspaceDescriptor =
+            serde_json::from_str(&fixture("workspace_descriptor.json")).unwrap();
+        workspace.project_id = "p3".to_owned();
+        let infos = project_infos("srv_1", &projects, [&workspace]);
+        let keys: Vec<_> = infos.iter().map(|info| info.view_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "remote:github.com/acme/app",
+                r#"["srv_1","p2"]"#,
+                r#"["srv_1","p3"]"#
+            ]
+        );
+    }
+}

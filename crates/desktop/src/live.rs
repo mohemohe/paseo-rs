@@ -9,7 +9,8 @@ use std::time::Duration;
 use rune::{QuitCleanup, Tx, Waker};
 
 use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
-use crate::state::{ConnectionStatus, State, VisibleError};
+use crate::state::{ConnectionStatus, State, TimelineKind, VisibleError};
+use crate::{composer, editors, sidebar_actions};
 
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 
@@ -20,6 +21,9 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
         return;
     }
     state.enter_live_mode();
+    state.compose.set_waker(waker.clone());
+    state.editors = editors::detect_editors();
+    state.preferred_editor = state.editors.first().map(|editor| editor.id.clone());
     match bridge::spawn(BridgeOptions::default(), waker) {
         Ok(handle) => {
             state.bridge_commands = Some(handle.commands);
@@ -40,11 +44,11 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
 
 /// `AppSpec::poll` hook. It only drains nonblocking in-memory channels and therefore never
 /// blocks rendering on network, agent, daemon, or plugin work.
-pub(crate) fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
+pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
         return false;
     }
-    let mut changed = false;
+    let mut changed = composer::drain_picked_files(state);
     let mut stick_timeline_to_bottom = false;
     loop {
         let next = state
@@ -55,9 +59,11 @@ pub(crate) fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             Some(Ok(event)) => event,
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => break,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                const STOPPED: &str = "daemon bridge stopped unexpectedly";
                 state.connection = ConnectionStatus::Disconnected {
-                    reason: "daemon bridge stopped unexpectedly".to_owned(),
+                    reason: STOPPED.to_owned(),
                 };
+                composer::fail_in_flight(state, STOPPED);
                 state.fail_in_flight_plugin_requests(
                     "The daemon bridge stopped before a response arrived",
                 );
@@ -78,27 +84,86 @@ pub(crate) fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
                 if connected {
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
+                    composer::ensure_draft_controls(state);
                 } else if let Some(reason) = disconnected_reason {
+                    composer::fail_in_flight(state, &reason);
                     state.fail_in_flight_plugin_requests(&format!(
                         "The daemon connection was lost before a response arrived: {reason}"
                     ));
                     state.plugin_runtime_snapshots.clear();
+                    state.fail_in_flight_sidebar_requests(&reason);
                 }
             }
             BridgeEvent::Directory { workspaces } => {
                 if state.replace_live_workspaces(workspaces) {
                     state.notify_selected_agent();
                 }
+                sidebar_actions::open_created_workspace_if_listed(state);
+                composer::select_pending_agent(state);
+                composer::ensure_draft_controls(state);
                 state.notify_plugin_workspace();
             }
+            BridgeEvent::Projects { projects } => {
+                state.projects = projects;
+            }
+            BridgeEvent::WorkspacePinFinished {
+                workspace_id,
+                error,
+            } => {
+                sidebar_actions::finish_workspace_pin(state, &workspace_id, error);
+            }
+            BridgeEvent::WorkspaceCreated { workspace_id } => {
+                sidebar_actions::workspace_created(state, &workspace_id);
+                state.notify_plugin_workspace();
+            }
+            BridgeEvent::WorkspaceCreateFailed { message } => {
+                sidebar_actions::workspace_create_failed(state, message);
+            }
+            BridgeEvent::History { entries } => {
+                sidebar_actions::finish_history(state, Ok(entries));
+            }
+            BridgeEvent::HistoryFailed { message } => {
+                sidebar_actions::finish_history(state, Err(message));
+            }
+            BridgeEvent::UsageReports { reports } => {
+                state.usage_reports = reports;
+                state.usage_error = None;
+            }
+            BridgeEvent::UsageFailed { message } => {
+                state.usage_error = Some(message);
+            }
+            BridgeEvent::GitActionFinished {
+                workspace_id,
+                action,
+                error,
+            } => {
+                sidebar_actions::finish_git_action(state, &workspace_id, action, error);
+            }
             BridgeEvent::AgentTimelineHistory { agent_id, entries } => {
+                composer::load_message_thumbnails(state, &entries);
+                let prompts = entries.iter().any(|entry| entry.kind == TimelineKind::User);
                 if state.merge_live_agent_history(&agent_id, entries) {
                     stick_timeline_to_bottom = true;
                 }
+                if prompts {
+                    composer::forget_recorded_sends(state);
+                }
+            }
+            BridgeEvent::AgentTimelineReset {
+                agent_id,
+                keep_epoch,
+                keep_after,
+            } => {
+                state.clear_live_agent_timeline(&agent_id, keep_epoch.as_deref(), keep_after);
             }
             BridgeEvent::AgentTimeline { agent_id, entry } => {
+                composer::load_message_thumbnails(state, std::slice::from_ref(&entry));
+                let prompt = entry.kind == TimelineKind::User;
                 if state.append_live_agent_entry(&agent_id, entry) {
                     stick_timeline_to_bottom = true;
+                }
+                if prompt {
+                    composer::forget_recorded_sends(state);
                 }
             }
             BridgeEvent::AgentPermissionRequested { agent_id, request } => {
@@ -136,12 +201,112 @@ pub(crate) fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
             }
+            BridgeEvent::ProvidersLoaded { catalog } => {
+                composer::catalog_loaded(state, catalog);
+            }
+            BridgeEvent::ProvidersFailed { message } => {
+                eprintln!("paseo-desktop: the provider catalogue could not be read: {message}");
+                composer::catalog_failed(state);
+            }
+            BridgeEvent::DraftControlsFailed {
+                workspace_id,
+                draft_id,
+                model,
+            } => {
+                composer::draft_controls_failed(state, &workspace_id, &draft_id, model);
+            }
+            BridgeEvent::MessageSendFinished { send_id, accepted } => {
+                composer::message_send_finished(state, send_id, accepted);
+            }
+            BridgeEvent::DraftControlsLoaded {
+                workspace_id,
+                draft_id,
+                model,
+                toggles,
+            } => {
+                composer::draft_controls_loaded(state, &workspace_id, &draft_id, model, toggles);
+            }
+            BridgeEvent::AgentConfigFinished {
+                agent_id,
+                seq,
+                error,
+                notice,
+            } => {
+                composer::finish_config_change(state, &agent_id, seq, error, notice);
+            }
+            BridgeEvent::FileUploadFinished {
+                attachment_id,
+                result,
+            } => {
+                composer::upload_finished(state, attachment_id, result);
+            }
+            BridgeEvent::AgentCreated {
+                workspace_id,
+                draft_id,
+                agent_id,
+            } => {
+                composer::agent_created(state, &workspace_id, &draft_id, &agent_id);
+            }
+            BridgeEvent::AgentCreateFailed {
+                workspace_id,
+                draft_id,
+                message,
+                agent_id_spent,
+            } => {
+                composer::agent_create_failed(
+                    state,
+                    &workspace_id,
+                    &draft_id,
+                    message,
+                    agent_id_spent,
+                );
+            }
         }
     }
     if stick_timeline_to_bottom {
         tx.scroll_to_bottom("timeline-scroll");
     }
+    composer::retry_failed_requests(state, seconds, tx);
+    if composer::expire_notice(state, seconds, tx) {
+        changed = true;
+    }
+    if sidebar_actions::expire_git_successes(state, seconds, tx) {
+        changed = true;
+    }
+    if tick_running_elapsed(state, tx) {
+        changed = true;
+    }
     changed
+}
+
+/// While the selected agent's turn runs from a prompt whose time is known, redraws the working
+/// indicator's elapsed time each second, as upstream's `LiveElapsed` ticks.
+fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
+    let timed = state.selected_agent().is_some_and(|agent| {
+        agent.turn_running()
+            && agent
+                .timeline
+                .iter()
+                .rev()
+                .find(|row| row.kind == crate::state::TimelineKind::User)
+                .is_some_and(|row| row.timestamp.is_some())
+    });
+    if !timed {
+        return false;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        });
+    let until_next = u64::try_from(1_000 - now_ms.rem_euclid(1_000)).unwrap_or(1_000);
+    tx.wake_after(Duration::from_millis(until_next));
+    let second = now_ms.div_euclid(1_000);
+    if second == state.elapsed_second {
+        return false;
+    }
+    state.elapsed_second = second;
+    true
 }
 
 /// Bounded application-quit cleanup. The wait itself happens on a short-lived waiter thread, not

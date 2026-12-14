@@ -1,12 +1,17 @@
 //! Headless PNG snapshots of every registered desktop scene, rendered by Rune's own `--snap`
 //! tooling (offscreen, no window) and compared against the golden PNGs in `tests/golden/`.
 //!
-//! Rune renders headless frames on a fixed virtual clock with its bundled Inter font, so the
-//! same machine produces byte-identical PNGs run after run. Other GPUs and drivers may round
+//! Rune renders headless frames on a fixed virtual clock with the app's own fonts and font
+//! smoothing ([`paseo_desktop::spec`], [`paseo_desktop::app`]), so the same machine produces
+//! byte-identical PNGs run after run. Other GPUs and drivers may round
 //! anti-aliased edges differently, so the comparison allows a small per-channel difference on a
 //! small fraction of pixels. Regenerate the goldens after an intentional UI change with
 //! `PASEO_UPDATE_GOLDEN=1 cargo test -p paseo-desktop --test headless_snapshots`, then look at
 //! every changed PNG before committing it.
+//!
+//! Scenes render in the dark (`paseo`) theme, Rune's headless default, with the app's own
+//! titlebar and the macOS traffic lights drawn (`--chrome`); [`LIGHT_SCENES`] are rendered once
+//! more in the light theme.
 //!
 //! On a host without a GPU adapter the snapshot test skips with one line (see
 //! `support/rune_gpu.rs`); `PASEO_REQUIRE_GPU_TESTS=1` makes that a failure instead.
@@ -18,15 +23,25 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 7] = [
+const SCENES: [&str; 14] = [
     "default",
     "session-streaming",
+    "timeline-tools",
     "pending-permission",
     "plugin-counter",
     "live-plugin-panel",
     "disconnected",
     "visible-error",
+    "settings",
+    "settings-plugins",
+    "history",
+    "command-center",
+    "composer-attachments",
+    "model-menu",
 ];
+
+/// Scenes also rendered in the light theme, as `<scene>-light.png`.
+const LIGHT_SCENES: [&str; 3] = ["default", "timeline-tools", "settings-plugins"];
 
 /// The app's window size in points, rendered at `--scale 1`.
 const WIDTH: u32 = 1280;
@@ -49,11 +64,11 @@ fn update_requested() -> bool {
     std::env::var_os(UPDATE_ENV).is_some_and(|value| value == "1")
 }
 
-/// Renders `scene` to a PNG through Rune's `--snap` tooling and returns the file's bytes.
-/// `None` (after one skip line) when the host has no GPU adapter.
-fn snap(scene: &str, dir: &Path) -> Option<Vec<u8>> {
-    let out = dir.join(format!("{scene}.png"));
-    let run = rune::App::new(paseo_desktop::spec())
+/// Renders `scene` in `theme` to a PNG through Rune's `--snap` tooling and returns the file's
+/// bytes under `name`. `None` (after one skip line) when the host has no GPU adapter.
+fn snap(scene: &str, theme: &str, name: &str, dir: &Path) -> Option<Vec<u8>> {
+    let out = dir.join(format!("{name}.png"));
+    let run = paseo_desktop::app(paseo_desktop::spec())
         .args([
             "--scene".to_owned(),
             scene.to_owned(),
@@ -61,10 +76,13 @@ fn snap(scene: &str, dir: &Path) -> Option<Vec<u8>> {
             out.display().to_string(),
             "--scale".to_owned(),
             "1".to_owned(),
+            "--theme".to_owned(),
+            theme.to_owned(),
+            "--chrome".to_owned(),
         ])
         .try_run();
     if let Err(error) = run {
-        rune_gpu::skip_without_gpu_adapter(&format!("headless snap of {scene}"), &error);
+        rune_gpu::skip_without_gpu_adapter(&format!("headless snap of {name}"), &error);
         return None;
     }
     Some(std::fs::read(&out).unwrap_or_else(|error| panic!("{}: {error}", out.display())))
@@ -173,10 +191,19 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
     let mut failures = Vec::new();
     let mut rendered = Vec::new();
 
-    for scene in SCENES {
-        let Some(bytes) = snap(scene, dir.path()) else {
+    let renders = SCENES
+        .iter()
+        .map(|scene| (*scene, "dark", (*scene).to_owned()))
+        .chain(
+            LIGHT_SCENES
+                .iter()
+                .map(|scene| (*scene, "light", format!("{scene}-light"))),
+        );
+    for (scene, theme, name) in renders {
+        let Some(bytes) = snap(scene, theme, &name, dir.path()) else {
             return;
         };
+        let scene = name.as_str();
         assert_eq!(
             png_header_size(&bytes),
             (WIDTH, HEIGHT),
@@ -226,7 +253,7 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
                 }
             }
         }
-        rendered.push((scene, actual));
+        rendered.push((scene.to_owned(), actual));
     }
 
     // Different scenes must not collapse into the same picture (for example a scene that

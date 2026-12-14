@@ -1,0 +1,232 @@
+//! Local editor targets for the header's open-in-editor button. Upstream resolves these in the
+//! Electron main process (`desktop/src/editor-targets/registry.ts`), not through the daemon, so
+//! the desktop does the same: it looks for the editors' application bundles and opens the
+//! workspace directory with macOS `open`, off the UI thread.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::state::EditorTarget;
+
+/// One editor the registry knows: its id, label and macOS application name (`None` for the
+/// targets every Mac has).
+struct EditorSpec {
+    id: &'static str,
+    label: &'static str,
+    application: Option<&'static str>,
+}
+
+/// Upstream's registry order, reduced to the targets this desktop offers.
+const EDITORS: [EditorSpec; 5] = [
+    EditorSpec {
+        id: "vscode",
+        label: "VS Code",
+        application: Some("Visual Studio Code"),
+    },
+    EditorSpec {
+        id: "cursor",
+        label: "Cursor",
+        application: Some("Cursor"),
+    },
+    EditorSpec {
+        id: "zed",
+        label: "Zed",
+        application: Some("Zed"),
+    },
+    EditorSpec {
+        id: "finder",
+        label: "Finder",
+        application: None,
+    },
+    EditorSpec {
+        id: "terminal",
+        label: "Terminal",
+        application: Some("Terminal"),
+    },
+];
+
+fn application_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(Path::new(&home).join("Applications"));
+    }
+    dirs
+}
+
+/// The editors installed on this Mac, in upstream's order. Finder is always offered; Terminal and
+/// the code editors only when their application bundle exists.
+pub(crate) fn detect_editors() -> Vec<EditorTarget> {
+    let dirs = application_dirs();
+    EDITORS
+        .iter()
+        .filter(|spec| {
+            spec.application.is_none_or(|application| {
+                dirs.iter()
+                    .any(|dir| dir.join(format!("{application}.app")).is_dir())
+            })
+        })
+        .map(|spec| EditorTarget {
+            id: spec.id.to_owned(),
+            label: spec.label.to_owned(),
+        })
+        .collect()
+}
+
+/// Opens `path` in the editor `editor_id` with macOS `open`. The child is reaped on its own
+/// thread so the UI never waits for it.
+pub(crate) fn launch(editor_id: &str, path: &str) -> Result<(), String> {
+    let spec = EDITORS
+        .iter()
+        .find(|spec| spec.id == editor_id)
+        .ok_or_else(|| format!("Unknown editor: {editor_id}"))?;
+    if !Path::new(path).is_dir() {
+        return Err(format!("The workspace directory does not exist: {path}"));
+    }
+    let mut command = Command::new("open");
+    if let Some(application) = spec.application {
+        command.arg("-a").arg(application);
+    }
+    command.arg(path);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start {}: {error}", spec.label))?;
+    std::thread::Builder::new()
+        .name("paseo-desktop-open-editor".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map_err(|error| format!("Could not watch {}: {error}", spec.label))?;
+    Ok(())
+}
+
+/// Opens an `https` link in the default browser with macOS `open` (upstream
+/// `openExternalUrl`). The child is reaped on its own thread.
+pub(crate) fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(format!("Refusing to open a non-https link: {url}"));
+    }
+    let mut child = Command::new("open")
+        .arg(url)
+        .spawn()
+        .map_err(|error| format!("Could not open {url}: {error}"))?;
+    std::thread::Builder::new()
+        .name("paseo-desktop-open-url".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map_err(|error| format!("Could not watch the browser launch: {error}"))?;
+    Ok(())
+}
+
+/// The file a reply's file link names: `~/` expands to the home directory and a relative path
+/// is taken from the workspace directory. It must exist.
+pub(crate) fn resolve_file(workspace: Option<&str>, path: &str) -> Result<PathBuf, String> {
+    let resolved = if let Some(rest) = path.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        Path::new(&home).join(rest)
+    } else if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        let workspace = workspace.ok_or_else(|| format!("No workspace to open {path} from"))?;
+        Path::new(workspace).join(path)
+    };
+    // `open` reads an operand that starts with `-` as an option: only an absolute path (as a
+    // relative workspace directory would not give) goes to it.
+    if !resolved.is_absolute() {
+        return Err(format!("Not an absolute path: {}", resolved.display()));
+    }
+    if resolved.exists() {
+        Ok(resolved)
+    } else {
+        Err(format!("The file does not exist: {}", resolved.display()))
+    }
+}
+
+/// The `open` options a reply's file link opens with: `-a <app>` for a code editor, and `-R`
+/// (reveal in Finder) otherwise, Finder, Terminal or no editor alike. A link never opens with
+/// its default application: `open` would launch an `.app`, run a `.command` script or start an
+/// installer the reply names.
+fn file_open_args(editor_id: Option<&str>) -> Vec<&'static str> {
+    let editor = editor_id.and_then(|id| EDITORS.iter().find(|spec| spec.id == id));
+    match editor {
+        Some(EditorSpec {
+            id,
+            application: Some(application),
+            ..
+        }) if *id != "terminal" => vec!["-a", application],
+        _ => vec!["-R"],
+    }
+}
+
+/// Opens a reply's file link locally (upstream `useAssistantFileLinkActions().open`): in the
+/// preferred code editor, or revealed in Finder.
+pub(crate) fn open_file(
+    editor_id: Option<&str>,
+    workspace: Option<&str>,
+    path: &str,
+) -> Result<(), String> {
+    let resolved = resolve_file(workspace, path)?;
+    let mut command = Command::new("open");
+    command.args(file_open_args(editor_id)).arg(&resolved);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not open {}: {error}", resolved.display()))?;
+    std::thread::Builder::new()
+        .name("paseo-desktop-open-file".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map_err(|error| format!("Could not watch the file launch: {error}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finder_is_always_detected_and_unknown_editors_are_refused() {
+        let editors = detect_editors();
+        assert!(editors.iter().any(|editor| editor.id == "finder"));
+        let ids: Vec<&str> = editors.iter().map(|editor| editor.id.as_str()).collect();
+        let order: Vec<&str> = EDITORS
+            .iter()
+            .map(|spec| spec.id)
+            .filter(|id| ids.contains(id))
+            .collect();
+        assert_eq!(ids, order, "detected editors keep the registry order");
+        assert!(launch("emacs", "/").is_err());
+        assert!(launch("finder", "/definitely/not/a/paseo/workspace").is_err());
+    }
+
+    #[test]
+    fn file_links_resolve_from_the_workspace_and_must_exist() {
+        let dir = std::env::temp_dir().join(format!("paseo-open-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).expect("temp dir");
+        std::fs::write(dir.join("src/a.rs"), "").expect("temp file");
+        let workspace = dir.to_str().expect("utf-8 temp dir");
+        assert_eq!(
+            resolve_file(Some(workspace), "src/a.rs").ok(),
+            Some(dir.join("src/a.rs"))
+        );
+        assert!(resolve_file(Some(workspace), "src/missing.rs").is_err());
+        assert!(resolve_file(None, "src/a.rs").is_err());
+        // A relative workspace directory never yields an operand `open` could read as an option.
+        assert!(resolve_file(Some("-n"), "src/a.rs").is_err());
+        assert!(open_file(Some("vscode"), Some(workspace), "src/missing.rs").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_links_open_in_a_code_editor_or_reveal_and_never_launch() {
+        assert_eq!(file_open_args(Some("vscode")), ["-a", "Visual Studio Code"]);
+        assert_eq!(file_open_args(Some("zed")), ["-a", "Zed"]);
+        for editor in [Some("terminal"), Some("finder"), Some("emacs"), None] {
+            assert_eq!(file_open_args(editor), ["-R"], "{editor:?}");
+        }
+    }
+}

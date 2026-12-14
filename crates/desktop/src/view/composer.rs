@@ -1,0 +1,1252 @@
+//! The composer (upstream `composer/index.tsx`, `composer/input/input.tsx` and
+//! `panels/agent-tracks.tsx`): the pills above the box, then the rounded box with the
+//! attachment tray, the auto-growing text and the toolbar (attach, model, effort, permission
+//! mode and provider toggles on the left; the context ring and the send / stop disc on the
+//! right).
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use rune::{Color, El, Icon, Key, KeyEvent, Pixels, SurfaceFit, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
+
+use crate::composer::{
+    self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView,
+    UploadStatus,
+};
+use crate::icons;
+use crate::sidebar_actions::primary_git_action;
+use crate::state::{
+    AgentStatus, ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill,
+    set_open_menu,
+};
+use crate::theme::{self, Theme, metrics, type_scale};
+
+/// The text input's key: ⌘L focuses it.
+pub(crate) const COMPOSER_INPUT_KEY: &str = "composer";
+/// Upstream ja `composer.input.placeholder.desktop`.
+const PLACEHOLDER: &str = "エージェントにメッセージ、@ファイル、/コマンドや/スキルを入力";
+/// Upstream ja `composer.input.placeholder.mobile`: the placeholder of a composer too narrow
+/// for the desktop one.
+const PLACEHOLDER_COMPACT: &str = "メッセージ、@ファイル、/コマンド";
+/// Upstream ja `composer.attachments.dropFilesHere`.
+const DROP_FILES_HERE: &str = "ここにファイルをドロップ";
+/// Upstream ja `message.attachments.file`: a file pill's type without an extension.
+const FILE_TYPE_FALLBACK: &str = "ファイル";
+/// Upstream ja `composer.input.accessibilityLabel`.
+const INPUT_LABEL: &str = "エージェントにメッセージ...";
+/// Upstream ja `composer.input.focusHint` with the mac shortcut.
+const FOCUS_HINT: &str = "⌘Lでフォーカス";
+/// Upstream `palette.red[600]`, the stop disc.
+const STOP_RED: &str = "#dc2626";
+/// Upstream `palette.yellow[400]`: fast mode on.
+const FAST_ON: &str = "#fbbf24";
+/// Upstream `palette.purple[500]`: Ultracode on.
+const ULTRACODE_ON: &str = "#a855f7";
+/// Upstream `palette.amber[500]`: the context ring from 70%.
+const RING_WARNING: &str = "#f59e0b";
+/// Upstream ja `contextWindow.accessibilityNoData`.
+const CONTEXT_NO_DATA: &str = "コンテキストウィンドウ：コンテキストデータがありません";
+const DISC: f32 = 28.0;
+/// Upstream `POINTER_OVERHANG` (`composer/input/toolbar-rails.ts`).
+const TOOLBAR_OVERHANG: f32 = 6.0;
+
+/// The composer column: pills, a provider notice, and the box. `toolbar_width` is the toolbar's
+/// width at the last layout, which picks how much of the toolbar shows.
+pub(crate) fn composer(
+    state: &State,
+    t: &Theme,
+    toolbar_width: Option<f32>,
+    layer: &mut Vec<El>,
+) -> El {
+    let Some(key) = state.selected_composer_key() else {
+        return el();
+    };
+    let kit = theme::kit(t.dark);
+    let view = composer::controls_view(state);
+    let creating = state.compose.creating.contains_key(&key);
+    let mut column = col()
+        .key("composer-area")
+        .w_full()
+        .max_w(metrics::CONTENT_MAX_WIDTH)
+        .gap(10.0);
+    // Upstream renders the agent tracks in the agent panel only, not on a draft.
+    if !key.is_draft()
+        && let Some(pills) = pills_row(state, t)
+    {
+        column.push_child(pills);
+    }
+    if let Some(notice) = composer::selected_notice(state) {
+        column.push_child(
+            text(notice)
+                .key("composer-notice")
+                .role("status")
+                .font(type_scale::SM)
+                .color(t.foreground_muted)
+                .w_full()
+                .px(4.0),
+        );
+    }
+
+    let mut boxed = col()
+        .key("composer-box")
+        .role("form")
+        .label("Prompt composer and submission controls")
+        .w_full()
+        .fill(t.surface1)
+        .border(
+            1.0,
+            if state.composer.focused {
+                t.border_focus
+            } else {
+                t.border_accent
+            },
+        )
+        .radius(16.0)
+        .pt(16.0)
+        .px(16.0)
+        .pb(12.0)
+        .gap(12.0);
+    if creating {
+        boxed = boxed.opacity(0.6);
+    }
+    if let Some(attachments) = state.compose.attachments.get(&key)
+        && !attachments.is_empty()
+    {
+        boxed.push_child(attachment_tray(state, attachments, creating, t));
+    }
+    boxed.push_child(text_surface(state, t, creating, toolbar_width));
+    boxed.push_child(toolbar(state, view.as_ref(), toolbar_width, t, &kit, layer));
+    column.child(boxed)
+}
+
+/// Pills above the box (upstream `AgentTracks`): plugin composer pills, then the workspace diff
+/// (`WorkspaceDiffStatPill`).
+fn pills_row(state: &State, t: &Theme) -> Option<El> {
+    let workspace = state.selected_workspace()?;
+    let mut pills = Vec::new();
+    let agent_id = state.selected_agent().map(|agent| agent.id.as_str());
+    for snapshot in &state.plugin_runtime_snapshots {
+        for contribution in &snapshot.composer_pills {
+            if contribution.workspace_id != workspace.id
+                || (!contribution.agent_id.is_empty()
+                    && Some(contribution.agent_id.as_str()) != agent_id)
+            {
+                continue;
+            }
+            let label = contribution
+                .label
+                .clone()
+                .unwrap_or_else(|| contribution.title.clone());
+            let plugin_id = snapshot.plugin_id.clone();
+            let pill_key = contribution.key.clone();
+            pills.push(
+                pill(
+                    format!(
+                        "composer-plugin-pill-{}-{}",
+                        snapshot.plugin_id, contribution.id
+                    ),
+                    t,
+                )
+                .role("button")
+                .hover_fill(t.surface2)
+                .label(contribution.title.clone())
+                .help(contribution.title.clone())
+                .focusable(true)
+                .child(text(label).font(type_scale::SM).color(t.foreground_muted))
+                .on_press(move |state: &mut State| {
+                    press_plugin_composer_pill(state, &plugin_id, &pill_key);
+                }),
+            );
+        }
+    }
+    if let Some(diff) = workspace
+        .diff_stat
+        .filter(|diff| diff.additions > 0 || diff.deletions > 0)
+    {
+        let mut diff_pill = pill("composer-diff-pill", t)
+            .gap(4.0)
+            .child(
+                text(format!("+{}", diff.additions))
+                    .font(type_scale::SM)
+                    .color(t.status_success),
+            )
+            .child(
+                text(format!("-{}", diff.deletions))
+                    .font(type_scale::SM)
+                    .color(t.status_danger),
+            );
+        // Upstream's pill opens the Changes tab, which the desktop does not have yet: it opens
+        // the header's git actions instead, which exist only while the checkout has a primary
+        // action (a committed, pushed branch still differs from its base).
+        diff_pill = if primary_git_action(workspace).is_some() {
+            diff_pill
+                .role("button")
+                .hover_fill(t.surface2)
+                .label("Git 操作を開く")
+                .help("Git 操作を開く")
+                .focusable(true)
+                .on_press(|state: &mut State| set_open_menu(state, Some(ShellMenu::Git)))
+        } else {
+            let summary = format!("+{} -{}", diff.additions, diff.deletions);
+            diff_pill
+                .role("status")
+                .label(format!("ベースブランチとの差分 {summary}"))
+                .help("ベースブランチとの差分")
+        };
+        pills.push(diff_pill);
+    }
+    if pills.is_empty() {
+        return None;
+    }
+    Some(
+        row()
+            .key("composer-pills")
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .children(pills),
+    )
+}
+
+/// Upstream `composerPillStyles.body`.
+fn pill(key: impl Into<String>, t: &Theme) -> El {
+    row()
+        .key(key)
+        .min_h(32.0)
+        .px(12.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .radius(16.0)
+        .border(1.0, t.border_accent)
+        .fill(t.surface1)
+}
+
+/// Files dropped anywhere on `pane` (the conversation column, upstream's `FileDropZone` around
+/// the agent panel) go to its composer; while a drag is over it, upstream's
+/// `FileDropBackdrop` dims the pane and asks for the drop.
+pub(crate) fn file_drop_zone(pane: El, state: &State, t: &Theme) -> El {
+    let mut pane = pane
+        .on_drop_files(|state: &mut State, paths: &[PathBuf], _tx: &mut Tx| {
+            state.compose.drop_hover = false;
+            composer::add_paths(state, paths);
+        })
+        .accepts_drag(|state: &State, _paths| composer::accepts_files(state))
+        .on_drop_hover(|state: &mut State, over: bool, _tx: &mut Tx| {
+            state.compose.drop_hover = over;
+        });
+    if state.compose.drop_hover {
+        pane.push_child(
+            col()
+                .key("file-drop-backdrop")
+                .role("status")
+                .label(DROP_FILES_HERE)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .gap(8.0)
+                .child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .fill(t.surface0)
+                        .opacity(0.7),
+                )
+                .child(icon(&icons::UPLOAD, 32.0).color(t.foreground))
+                .child(
+                    text(DROP_FILES_HERE)
+                        .font(type_scale::BASE_MEDIUM)
+                        .color(t.foreground),
+                ),
+        );
+    }
+    pane
+}
+
+fn attachment_tray(
+    state: &State,
+    attachments: &[ComposerAttachment],
+    locked: bool,
+    t: &Theme,
+) -> El {
+    row()
+        .key("composer-attachments")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .children(
+            attachments
+                .iter()
+                .map(|attachment| attachment_pill(state, attachment, locked, t)),
+        )
+}
+
+/// Upstream `getFileTypeLabel`: the upper-cased extension, or ja `message.attachments.file`.
+fn file_type_label(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, extension)| extension.to_uppercase())
+        .filter(|extension| !extension.is_empty())
+        .unwrap_or_else(|| FILE_TYPE_FALLBACK.to_owned())
+}
+
+/// Upstream `AttachmentPill`: a 48 pt thumbnail or a labelled file row, with a remove badge
+/// (none while `locked`: a draft creating its agent keeps the attachments it was sent with).
+fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool, t: &Theme) -> El {
+    let id = attachment.id;
+    // Upstream ja `composer.attachments.removeImage` / `removeFile`.
+    let remove_label = match attachment.kind {
+        AttachmentKind::Image(_) => "画像添付ファイルを削除",
+        AttachmentKind::File { .. } => "ファイル添付ファイルを削除",
+    };
+    let body = match &attachment.kind {
+        AttachmentKind::Image(_) => image_thumbnail(
+            state
+                .compose
+                .thumbnails
+                .get(&id)
+                .map(|thumbnail| &thumbnail.pixels),
+            t,
+        ),
+        AttachmentKind::File { status, .. } => {
+            let (subtitle, subtitle_color) = match status {
+                UploadStatus::Uploading => ("アップロード中…".to_owned(), t.foreground_muted),
+                UploadStatus::Uploaded(_) => {
+                    (file_type_label(&attachment.name), t.foreground_muted)
+                }
+                UploadStatus::Failed(message) => (message.clone(), t.status_danger),
+            };
+            file_label(&attachment.name, subtitle, subtitle_color, t)
+        }
+    };
+    // Upstream shows the remove badge while the pill is hovered (or its badge focused).
+    let pill = el()
+        .key(format!("composer-attachment-{id}"))
+        .role("group")
+        .label(attachment.name.clone())
+        .hover_group()
+        .child(body);
+    if locked {
+        return pill;
+    }
+    pill.child(
+        el().key(format!("composer-attachment-{id}-remove"))
+            .role("button")
+            .label(remove_label)
+            .help(remove_label)
+            .focusable(true)
+            .pin(Some(-8.0), Some(-8.0), None, None)
+            .size(24.0, 24.0)
+            .center()
+            .radius(12.0)
+            .fill(t.surface2)
+            .border(1.0, t.border)
+            .child(icon(&icons::X, 12.0).color(t.foreground_muted))
+            .group_opacity(0.0, 1.0)
+            .on_press(move |state: &mut State| composer::remove_attachment(state, id)),
+    )
+}
+
+/// Upstream `AttachmentThumbnail` in its `AttachmentFrame`: a 48 pt image, or the empty frame
+/// until (or unless) its pixels arrive.
+pub(crate) fn image_thumbnail(pixels: Option<&Pixels>, t: &Theme) -> El {
+    let mut frame = el()
+        .size(composer::THUMBNAIL_POINTS, composer::THUMBNAIL_POINTS)
+        .radius(6.0)
+        .border(1.0, t.border_accent)
+        .fill(t.surface2);
+    if let Some(pixels) = pixels {
+        frame = frame.pixels_fit(pixels, SurfaceFit::Fill);
+    }
+    frame
+}
+
+/// Upstream `AttachmentLabel` in its `AttachmentFrame`: a file's icon, name and subtitle.
+pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t: &Theme) -> El {
+    row()
+        .h(composer::THUMBNAIL_POINTS)
+        .max_w(260.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .border(1.0, t.border_accent)
+        .fill(t.surface1)
+        // Upstream `ThemedFileText` at `ICON_SIZE.sm` in an 18 pt label slot.
+        .child(
+            el().size(18.0, 18.0)
+                .center()
+                .child(icon(&icons::FILE_TEXT, metrics::ICON_SM).color(t.foreground_muted)),
+        )
+        .child(
+            col()
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text(name.to_owned())
+                        .font(type_scale::BASE)
+                        .color(t.foreground)
+                        .truncate(),
+                )
+                .child(
+                    text(subtitle)
+                        .font(type_scale::SM)
+                        .color(subtitle_color)
+                        .truncate(),
+                ),
+        )
+}
+
+/// The thumbnail or file label of an attachment shown read-only (in a sent message).
+pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
+    match &attachment.kind {
+        AttachmentKind::Image(_) => image_thumbnail(
+            state
+                .compose
+                .thumbnails
+                .get(&attachment.id)
+                .map(|thumbnail| &thumbnail.pixels),
+            t,
+        ),
+        AttachmentKind::File { .. } => file_label(
+            &attachment.name,
+            file_type_label(&attachment.name),
+            t.foreground_muted,
+            t,
+        ),
+    }
+}
+
+/// The placeholder for a composer whose text is `width` points wide at the last layout, and
+/// whether the focus hint (`hint`: the composer is empty and unfocused) shows beside it: the
+/// desktop placeholder, else upstream's compact one, and without the hint should even that not
+/// fit beside it.
+pub(crate) fn placeholder(width: Option<f32>, hint: bool) -> (&'static str, bool) {
+    let Some(width) = width else {
+        return (PLACEHOLDER, hint);
+    };
+    let hint_width = if hint {
+        rune::text::measure(FOCUS_HINT, &[], type_scale::SM, None).0 + 8.0
+    } else {
+        0.0
+    };
+    // A few points for the caret.
+    let fits = |text: &str, beside: f32| {
+        rune::text::measure(text, &[], type_scale::CONTENT, None).0 + beside + 4.0 <= width
+    };
+    if fits(PLACEHOLDER, hint_width) {
+        (PLACEHOLDER, hint)
+    } else if fits(PLACEHOLDER_COMPACT, hint_width) {
+        (PLACEHOLDER_COMPACT, hint)
+    } else {
+        (PLACEHOLDER_COMPACT, false)
+    }
+}
+
+fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) -> El {
+    let kit = theme::composer_kit(t.dark);
+    // The toolbar hangs into the box's padding on both sides; the text does not.
+    let width = width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
+    let (placeholder, hint) = placeholder(
+        width,
+        !state.composer.focused && state.composer.text.is_empty(),
+    );
+    let input = TextArea::new(&state.composer)
+        .plain()
+        .auto_grow(1, 8)
+        .width(None)
+        .placeholder(placeholder)
+        .label(INPUT_LABEL)
+        // Upstream keeps the input editable while disconnected; only sending waits for the
+        // daemon (`composer::can_send`).
+        .read_only(creating)
+        .on_edit(|state: &mut State| state.selected_composer_mut())
+        .on_submit(|state: &mut State, tx: &mut Tx| composer::submit(state, tx))
+        .on_key_preview(composer_key_preview)
+        .on_input_paste(composer::paste)
+        .build(&kit)
+        .key(COMPOSER_INPUT_KEY)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    let mut surface = row()
+        .key("composer-text")
+        .w_full()
+        .min_h(46.0)
+        .items_start()
+        .child(input);
+    if hint {
+        surface.push_child(
+            text(FOCUS_HINT)
+                .key("composer-focus-hint")
+                .font(type_scale::SM)
+                .color(t.foreground_muted)
+                .opacity(0.5)
+                .pl(8.0)
+                .pt(2.0),
+        );
+    }
+    surface
+}
+
+/// Mod+Enter sends like Enter (upstream's alternate send queues while a turn runs, which the
+/// desktop does not offer without a queued-messages track); Escape interrupts.
+fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(event.key, Key::Enter) && (event.mods.cmd || event.mods.ctrl) && !event.mods.shift {
+        composer::submit(state, tx);
+        return true;
+    }
+    if matches!(event.key, Key::Escape) && agent_running(state) {
+        interrupt_selected_agent(state);
+        return true;
+    }
+    false
+}
+
+fn agent_running(state: &State) -> bool {
+    state
+        .selected_composer_key()
+        .is_some_and(|key| !key.is_draft())
+        && state.selected_agent().is_some_and(|agent| {
+            matches!(
+                agent.status,
+                AgentStatus::Streaming | AgentStatus::WaitingForPermission
+            )
+        })
+}
+
+fn toggle_menu(state: &mut State, menu: ShellMenu) {
+    // A draft whose agent is being created keeps the choices it was sent with.
+    if composer_locked(state) {
+        set_open_menu(state, None);
+        return;
+    }
+    let next = (state.open_menu != Some(menu)).then_some(menu);
+    set_open_menu(state, next);
+}
+
+/// Whether the selected composer is a draft whose agent is being created.
+fn composer_locked(state: &State) -> bool {
+    state
+        .selected_composer_key()
+        .is_some_and(|key| state.compose.creating.contains_key(&key))
+}
+
+/// A palette colour, or `fallback` should the literal not parse.
+fn palette(value: &str, fallback: Color) -> Color {
+    rune::color::hex(value).unwrap_or(fallback)
+}
+
+/// How much of the toolbar shows, widest first (upstream `ComposerControlDensity`): carets
+/// and the effort label go first, with the toggles folding into one 機能 menu, then the mode
+/// label, then the model label. Upstream folds the controls into the model's sheet at its two
+/// narrowest steps; here they stay as icons, and the controls clip should even those not fit,
+/// so the send / stop disc always shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Density {
+    Full,
+    Condensed,
+    Tight,
+    IconOnly,
+}
+
+impl Density {
+    const LADDER: [Self; 4] = [Self::Full, Self::Condensed, Self::Tight, Self::IconOnly];
+
+    fn carets(self) -> bool {
+        self == Self::Full
+    }
+
+    fn thinking_label(self) -> bool {
+        self == Self::Full
+    }
+
+    fn mode_label(self) -> bool {
+        self <= Self::Condensed
+    }
+
+    fn model_label(self) -> bool {
+        self <= Self::Tight
+    }
+
+    fn aggregate_toggles(self) -> bool {
+        self != Self::Full
+    }
+}
+
+/// A label's estimated width at the toolbar's 14 pt (upstream estimates 7 pt a character; CJK
+/// glyphs are full width).
+fn label_width(label: &str) -> f32 {
+    label
+        .chars()
+        .map(|character| if character.is_ascii() { 7.5 } else { 14.0 })
+        .sum()
+}
+
+/// A labelled control's width: padding, glyph, gap, label and, with a caret, gap and caret.
+fn labelled_width(label: &str, caret: bool) -> f32 {
+    let chrome = 8.0 * 2.0 + metrics::ICON_MD + 4.0;
+    chrome + label_width(label) + if caret { 4.0 + metrics::ICON_SM } else { 0.0 }
+}
+
+/// The widest density whose controls fit `available` points (upstream
+/// `resolveComposerControlDensity`, without hysteresis: the toolbar's width does not depend on
+/// what it shows).
+fn density(view: &ControlsView, available: f32) -> Density {
+    const GAP: f32 = 4.0;
+    let slot = metrics::TOOLBAR_BUTTON;
+    let thinking = view.thinking_label().filter(|_| !view.thinking.is_empty());
+    let mode = view.mode_label().filter(|_| !view.modes.is_empty());
+    for step in Density::LADDER {
+        let mut widths = vec![slot];
+        widths.push(if step.model_label() {
+            labelled_width(&view.model_label, step.carets())
+        } else {
+            slot
+        });
+        if let Some(label) = &thinking {
+            widths.push(if step.thinking_label() {
+                labelled_width(label, step.carets())
+            } else {
+                slot
+            });
+        }
+        if let Some(label) = &mode {
+            widths.push(if step.mode_label() {
+                labelled_width(label, step.carets())
+            } else {
+                slot
+            });
+        }
+        if step.aggregate_toggles() {
+            if !view.toggles.is_empty() {
+                widths.push(slot);
+            }
+        } else {
+            widths.extend(view.toggles.iter().map(|_| slot));
+        }
+        let needed = widths.iter().sum::<f32>() + GAP * (widths.len() - 1) as f32;
+        if needed <= available {
+            return step;
+        }
+    }
+    Density::IconOnly
+}
+
+fn toolbar(
+    state: &State,
+    view: Option<&ControlsView>,
+    toolbar_width: Option<f32>,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let mut right = row().key("composer-actions").gap(4.0).center_y();
+    // Upstream shows the meter for every agent, empty until the agent reports usage.
+    let ring = view.filter(|view| matches!(view.target, ControlTarget::Agent { .. }));
+    if let Some(view) = ring {
+        right.push_child(context_ring(view.usage, t));
+    }
+    right.push_child(primary_disc(state, t));
+    let actions_width = DISC + if ring.is_some() { 4.0 + DISC } else { 0.0 };
+
+    let mut left = row()
+        .key("composer-controls")
+        .gap(4.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .clip_rounded(0.0);
+    // While a draft's agent is being created its controls stay as they were sent.
+    let locked = composer_locked(state);
+    let mut controls = vec![attach_menu(state, t, kit, layer)];
+    if let Some(view) = view {
+        // Before the first layout the full toolbar is assumed; the next frame corrects it.
+        let density = toolbar_width.map_or(Density::Full, |width| {
+            density(view, width - actions_width - 8.0)
+        });
+        controls.push(model_menu(state, view, density, t, kit, layer));
+        if !view.thinking.is_empty() {
+            controls.push(thinking_menu(state, view, density, t, kit, layer));
+        }
+        if !view.modes.is_empty() {
+            controls.push(mode_menu(state, view, density, t, kit, layer));
+        }
+        if density.aggregate_toggles() {
+            if !view.toggles.is_empty() {
+                controls.push(features_menu(state, view, t, kit, layer));
+            }
+        } else {
+            for toggle in &view.toggles {
+                controls.push(toggle_button(toggle, t));
+            }
+        }
+    }
+    for control in controls {
+        left.push_child(if locked {
+            control.disabled(true)
+        } else {
+            control
+        });
+    }
+    // Upstream's pointer toolbar hangs 6 pt into the box's padding (`POINTER_OVERHANG`), which
+    // puts each 16 pt glyph on the padding's rail.
+    row()
+        .key("composer-toolbar")
+        .mx(-TOOLBAR_OVERHANG)
+        .min_h(metrics::TOOLBAR_BUTTON)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(left)
+        .child(right)
+}
+
+/// A 28 pt round toolbar slot holding a 16 pt glyph.
+fn toolbar_icon(key: &str, glyph: &'static Icon, label: &str, ink: Color, t: &Theme) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
+        .center()
+        .radius(metrics::TOOLBAR_BUTTON / 2.0)
+        .hover_fill(t.surface2)
+        .child(icon(glyph, metrics::ICON_MD).color(ink))
+}
+
+/// What a toolbar control shows besides its glyph.
+#[derive(Clone, Copy)]
+struct PillParts {
+    label: bool,
+    caret: bool,
+}
+
+/// A labelled toolbar control: glyph, 14 pt muted label and a caret, 28 pt tall; with neither
+/// label nor caret a 28 pt round slot.
+fn control_pill(
+    key: &str,
+    glyph: El,
+    label: String,
+    help: &str,
+    open: bool,
+    parts: PillParts,
+    t: &Theme,
+) -> El {
+    let mut pill = row()
+        .key(key)
+        .role("button")
+        .label(format!("{help}: {label}"))
+        .help(help)
+        .focusable(true)
+        .expanded(open)
+        .h(metrics::TOOLBAR_BUTTON)
+        .gap(4.0)
+        .center_y()
+        .radius(metrics::TOOLBAR_BUTTON / 2.0)
+        .hover_fill(t.surface2)
+        .child(glyph);
+    if !parts.label && !parts.caret {
+        return pill.w(metrics::TOOLBAR_BUTTON).center();
+    }
+    pill = pill.px(8.0);
+    if parts.label {
+        pill.push_child(
+            text(label)
+                .font(type_scale::BASE)
+                .color(t.foreground_muted)
+                .truncate(),
+        );
+    }
+    if parts.caret {
+        pill.push_child(icon(&icons::CHEVRON_DOWN, metrics::ICON_SM).color(t.foreground_muted));
+    }
+    pill
+}
+
+fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let open = state.open_menu == Some(ShellMenu::ComposerAttach);
+    let trigger = toolbar_icon(
+        "composer-attach",
+        &icons::PLUS,
+        "添付ファイルを追加",
+        t.foreground_muted,
+        t,
+    )
+    .expanded(open)
+    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerAttach));
+    Menu::new("composer-attach-menu")
+        .label("添付ファイルを追加")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .min_width(220.0)
+        .item(
+            MenuItem::new("画像を追加")
+                .key("composer-attach-image")
+                .lead(menu_glyph(&icons::IMAGE, t.foreground_muted))
+                .on_select(|state: &mut State| composer::open_file_picker(state, true)),
+        )
+        .item(
+            MenuItem::new("ファイルをアップロード")
+                .key("composer-attach-file")
+                .lead(menu_glyph(&icons::PAPERCLIP, t.foreground_muted))
+                .on_select(|state: &mut State| composer::open_file_picker(state, false)),
+        )
+        .on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+fn model_menu(
+    state: &State,
+    view: &ControlsView,
+    density: Density,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let open = state.open_menu == Some(ShellMenu::ComposerModel);
+    let trigger = control_pill(
+        "composer-model",
+        icon(&icons::ASTERISK, metrics::ICON_MD).color(t.foreground_muted),
+        view.model_label.clone(),
+        "モデルを変更",
+        open,
+        PillParts {
+            label: density.model_label(),
+            caret: density.carets(),
+        },
+        t,
+    )
+    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
+    // Without a catalogue for the agent's provider (the desktop loads Claude's only) there is
+    // nothing to choose from: the pill names the model and stays shut.
+    if view.models.is_empty() {
+        return trigger.disabled(true);
+    }
+    let mut menu = Menu::new("composer-model-menu")
+        .label("モデルを変更")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        // Upstream's single-pane model browser is 360 wide.
+        .min_width(360.0)
+        .group_label(view.provider_label.clone());
+    let item = |model: &composer::ModelChoice| {
+        let id = model.id.clone();
+        MenuItem::new(model.label.clone())
+            .key(format!("composer-model-{}", model.id))
+            .checked(view.model_id.as_deref() == Some(model.id.as_str()))
+            .on_select(move |state: &mut State| {
+                composer::apply_change(state, ConfigChange::Model(Some(id.clone())));
+            })
+    };
+    for model in view.models.iter().filter(|model| !model.legacy) {
+        menu = menu.item(item(model));
+    }
+    let legacy = view.models.iter().filter(|model| model.legacy).count();
+    if legacy > 0 {
+        // Upstream ja `modelSelector.olderModels`.
+        menu = menu
+            .separator()
+            .group_label(format!("以前のモデル ({legacy})"));
+        for model in view.models.iter().filter(|model| model.legacy) {
+            menu = menu.item(item(model));
+        }
+    }
+    menu.on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+fn thinking_menu(
+    state: &State,
+    view: &ControlsView,
+    density: Density,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let open = state.open_menu == Some(ShellMenu::ComposerThinking);
+    let trigger = control_pill(
+        "composer-thinking",
+        icon(&icons::BRAIN, metrics::ICON_MD).color(t.foreground_muted),
+        view.thinking_label().unwrap_or_default(),
+        "思考モード",
+        open,
+        PillParts {
+            label: density.thinking_label(),
+            caret: density.carets(),
+        },
+        t,
+    )
+    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
+    // Without a catalogue for the agent's provider the model's efforts are unknown: the pill
+    // names the current one and stays shut, as the model pill does.
+    if view.models.is_empty() {
+        return trigger.disabled(true);
+    }
+    let mut menu = Menu::new("composer-thinking-menu")
+        .label("思考モード")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .min_width(200.0);
+    for choice in &view.thinking {
+        let id = choice.id.clone();
+        menu = menu.item(
+            MenuItem::new(composer::thinking_label(&choice.id, &choice.label))
+                .key(format!("composer-thinking-{}", choice.id))
+                .lead(menu_glyph(&icons::BRAIN, t.foreground_muted))
+                .checked(view.thinking_id.as_deref() == Some(choice.id.as_str()))
+                .on_select(move |state: &mut State| {
+                    composer::apply_change(state, ConfigChange::Thinking(Some(id.clone())));
+                }),
+        );
+    }
+    menu.on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+/// A dropdown row's glyph at upstream's `md` icon size (the kit's own row icon is 14 pt).
+fn menu_glyph(glyph: &'static Icon, ink: Color) -> El {
+    icon(glyph, metrics::ICON_MD).color(ink)
+}
+
+/// Upstream `MODE_ICONS`.
+fn mode_icon(mode_id: &str) -> &'static Icon {
+    match mode_id {
+        "plan" => &icons::SHIELD_ELLIPSIS,
+        "default" => &icons::SHIELD,
+        "acceptEdits" => &icons::SHIELD_PLUS,
+        "auto" => &icons::SHIELD_CHECK,
+        "bypassPermissions" => &icons::SHIELD_OFF,
+        _ => &icons::BOT,
+    }
+}
+
+fn mode_menu(
+    state: &State,
+    view: &ControlsView,
+    density: Density,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let open = state.open_menu == Some(ShellMenu::ComposerMode);
+    let current = view.mode_id.as_deref().unwrap_or_default();
+    let trigger = control_pill(
+        "composer-mode",
+        icon(mode_icon(current), metrics::ICON_MD).color(t.foreground_muted),
+        view.mode_label().unwrap_or_default(),
+        "権限モードを変更",
+        open,
+        PillParts {
+            label: density.mode_label(),
+            caret: density.carets(),
+        },
+        t,
+    )
+    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerMode));
+    let mut menu = Menu::new("composer-mode-menu")
+        .label("権限モードを変更")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .min_width(260.0)
+        // Upstream ja `agentControls.mode.title` (its search field is not implemented).
+        .group_label("モード");
+    // Upstream's mode rows show the icon and the sentence-cased label only.
+    for mode in &view.modes {
+        let id = mode.id.clone();
+        let item = MenuItem::new(composer::mode_label(mode))
+            .key(format!("composer-mode-{}", mode.id))
+            .lead(menu_glyph(mode_icon(&mode.id), t.foreground))
+            .checked(view.mode_id.as_deref() == Some(mode.id.as_str()));
+        menu = menu.item(item.on_select(move |state: &mut State| {
+            composer::apply_change(state, ConfigChange::Mode(id.clone()));
+        }));
+    }
+    menu.on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+/// The toggles folded into one Settings2 button (upstream's aggregated features, ja
+/// `agentControls.features`), each a checkable row.
+fn features_menu(
+    state: &State,
+    view: &ControlsView,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let open = state.open_menu == Some(ShellMenu::ComposerFeatures);
+    let any_on = view.toggles.iter().any(|toggle| toggle.value);
+    let trigger = toolbar_icon(
+        "composer-features",
+        &icons::SETTINGS_2,
+        "エージェント機能を開く",
+        if any_on {
+            t.foreground
+        } else {
+            t.foreground_muted
+        },
+        t,
+    )
+    .expanded(open)
+    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerFeatures));
+    let mut menu = Menu::new("composer-features-menu")
+        .label("機能")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .min_width(200.0)
+        .group_label("機能");
+    for toggle in &view.toggles {
+        let key = toggle.key.clone();
+        let glyph: &'static Icon = match toggle.key.as_str() {
+            "fast_mode" => &icons::ZAP,
+            "ultracode" => &icons::WORKFLOW,
+            _ => &icons::SETTINGS_2,
+        };
+        menu = menu.item(
+            MenuItem::new(toggle.label.clone())
+                .key(format!("composer-feature-{}", toggle.key))
+                .lead(menu_glyph(glyph, t.foreground_muted))
+                .checked(toggle.value)
+                .on_select(move |state: &mut State| composer::toggle_option(state, &key)),
+        );
+    }
+    menu.on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+/// An icon-only provider toggle: muted when off, its highlight colour when on.
+fn toggle_button(toggle: &composer::ToggleControl, t: &Theme) -> El {
+    let (glyph, on_color): (&'static Icon, Color) = match toggle.key.as_str() {
+        "fast_mode" => (&icons::ZAP, palette(FAST_ON, t.accent)),
+        "ultracode" => (&icons::WORKFLOW, palette(ULTRACODE_ON, t.accent)),
+        _ => (&icons::SETTINGS_2, t.accent),
+    };
+    let state_label = if toggle.value { "オン" } else { "オフ" };
+    let label = toggle
+        .tooltip
+        .clone()
+        .unwrap_or_else(|| format!("{}: {state_label}", toggle.label));
+    let key = toggle.key.clone();
+    toolbar_icon(
+        &format!("composer-toggle-{}", toggle.key),
+        glyph,
+        &label,
+        if toggle.value {
+            on_color
+        } else {
+            t.foreground_muted
+        },
+        t,
+    )
+    .checked(toggle.value)
+    .on_press(move |state: &mut State| composer::toggle_option(state, &key))
+}
+
+/// Upstream `ContextWindowMeter`: a 16 pt ring on a `surface3` track, muted below 70%, amber
+/// from 70%, destructive above 90%; only the track without usage data.
+fn context_ring(usage: Option<composer::ContextUsage>, t: &Theme) -> El {
+    let fraction = usage.map(|usage| usage.fraction());
+    let progress = match fraction {
+        Some(fraction) if fraction > 0.9 => t.destructive,
+        Some(fraction) if fraction >= 0.7 => palette(RING_WARNING, t.destructive),
+        _ => t.foreground_muted,
+    };
+    let (label, details) = match usage {
+        Some(usage) => {
+            let percent = (usage.fraction() * 100.0).round() as u32;
+            // Upstream ja `contextWindow.title`, `used`, `tokens` and `sessionCost`.
+            let mut details = format!(
+                "コンテキストウィンドウ · {percent}%使用 · {} / {}トークン",
+                composer::format_tokens(usage.used_tokens),
+                composer::format_tokens(usage.max_tokens)
+            );
+            if let Some(cost) = usage.cost_micros.and_then(format_session_cost) {
+                details.push_str(&format!(" · セッションコスト: {cost}"));
+            }
+            (format!("コンテキストウィンドウ{percent}%使用"), details)
+        }
+        None => (CONTEXT_NO_DATA.to_owned(), CONTEXT_NO_DATA.to_owned()),
+    };
+    let mut ring = el()
+        .size(16.0, 16.0)
+        .child(icon(&RING, 16.0).absolute(0.0, 0.0).color(t.surface3));
+    if let Some(fraction) = fraction {
+        ring.push_child(
+            icon(arc_icon(fraction), 16.0)
+                .absolute(0.0, 0.0)
+                .color(progress),
+        );
+    }
+    el().key("composer-context")
+        .role("img")
+        .label(label)
+        .help(details)
+        .size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
+        .center()
+        .child(ring)
+}
+
+/// Upstream `formatSessionCost`: nothing for no cost, four decimals below a cent.
+fn format_session_cost(micros: u64) -> Option<String> {
+    if micros == 0 {
+        return None;
+    }
+    let dollars = micros as f64 / 1_000_000.0;
+    Some(if dollars < 0.01 {
+        format!("${dollars:.4}")
+    } else {
+        format!("${dollars:.2}")
+    })
+}
+
+static RING: Icon = Icon {
+    name: "composer-context-ring",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+};
+
+/// The ring's progress arc, from 12 o'clock clockwise, quantised to 2% steps (as rune-kit's
+/// `ProgressCircle`: an icon body must be static, so each step is built once).
+fn arc_icon(fraction: f32) -> &'static Icon {
+    static CACHE: Mutex<Vec<Option<&'static Icon>>> = Mutex::new(Vec::new());
+    let step = (fraction.clamp(0.0, 1.0) * 50.0).round() as usize;
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() < 51 {
+        cache.resize(51, None);
+    }
+    if let Some(icon) = cache[step] {
+        return icon;
+    }
+    let angle = step as f32 / 50.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let (x, y) = (8.0 + 6.0 * angle.cos(), 8.0 + 6.0 * angle.sin());
+    let large = u8::from(step > 25);
+    let body: &'static str = match step {
+        0 => "",
+        50 => r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+        _ => Box::leak(
+            format!(
+                r#"<path d="M8 2A6 6 0 {large} 1 {x:.3} {y:.3}" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#
+            )
+            .into_boxed_str(),
+        ),
+    };
+    let icon: &'static Icon = Box::leak(Box::new(Icon {
+        name: "composer-context-arc",
+        view: 16.0,
+        body,
+    }));
+    cache[step] = Some(icon);
+    icon
+}
+
+/// Upstream `resolvePrimaryActionKind`: Send with content, Stop while the agent runs, else a
+/// disabled Send (no voice mode here).
+fn primary_disc(state: &State, t: &Theme) -> El {
+    let has_content = !state.composer.text.trim().is_empty()
+        || state
+            .selected_composer_key()
+            .and_then(|key| state.compose.attachments.get(&key))
+            .is_some_and(|attachments| !attachments.is_empty());
+    let running = agent_running(state);
+    if !has_content && running {
+        return el()
+            .key("interrupt")
+            .role("button")
+            // Upstream: the accessibility label stops the agent, the tooltip reads ja
+            // `composer.cancel.interrupt`.
+            .label("エージェントを停止")
+            .help("中断")
+            .focusable(true)
+            .size(DISC, DISC)
+            .center()
+            .radius(DISC / 2.0)
+            .fill(palette(STOP_RED, t.destructive))
+            // Lucide `square` filled at `ICON_MD`: a 12 pt square.
+            .child(el().size(12.0, 12.0).radius(1.5).fill(Color::WHITE))
+            .on_press(interrupt_selected_agent);
+    }
+    let can_send = composer::can_send(state);
+    let label = if running {
+        "送信して指示を追加"
+    } else {
+        "メッセージを送信"
+    };
+    let disc = el()
+        .key("send")
+        .role("button")
+        .label(label)
+        .help(label)
+        .disabled(!can_send)
+        .focusable(can_send)
+        .size(DISC, DISC)
+        .center()
+        .radius(DISC / 2.0)
+        .fill(t.accent)
+        .opacity(if can_send { 1.0 } else { 0.5 })
+        .child(icon(&icons::ARROW_UP, metrics::ICON_MD).color(t.accent_foreground));
+    if can_send {
+        disc.on_press_tx(|state: &mut State, tx: &mut Tx| composer::submit(state, tx))
+    } else {
+        disc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::{PLACEHOLDER, PLACEHOLDER_COMPACT, placeholder};
+    use crate::state::State;
+    use crate::theme::type_scale;
+
+    /// The width of the composer's text input and the placeholder it shows, in a window `width`
+    /// points wide.
+    fn shown_placeholder(width: f32) -> (f32, (&'static str, bool)) {
+        let mut rt = Runtime::new(
+            State::default(),
+            crate::view,
+            (width, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let rect = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let text = rect("composer-text")[2];
+        let input = rect("input")[2];
+        let shown = placeholder(Some(text), true);
+        assert_eq!(
+            rt.find("composer-focus-hint").is_some(),
+            shown.1,
+            "{width} pt window"
+        );
+        (input, shown)
+    }
+
+    #[test]
+    fn the_placeholder_fits_its_input_or_shortens_to_upstreams_compact_one() {
+        for width in [1280.0, 820.0, 700.0] {
+            let (input, (shown, _)) = shown_placeholder(width);
+            let needed = rune::text::measure(shown, &[], type_scale::CONTENT, None).0;
+            assert!(
+                needed <= input,
+                "{width} pt window: {shown:?} needs {needed} pt of the input's {input} pt"
+            );
+        }
+        assert_eq!(shown_placeholder(1280.0).1, (PLACEHOLDER, true));
+        assert_eq!(shown_placeholder(820.0).1, (PLACEHOLDER_COMPACT, true));
+        assert_eq!(shown_placeholder(700.0).1, (PLACEHOLDER_COMPACT, false));
+        assert_eq!(placeholder(None, true), (PLACEHOLDER, true));
+    }
+}

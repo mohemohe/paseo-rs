@@ -1,15 +1,16 @@
 //! Headless Runtime tests for the deterministic desktop MVP.
 
 use rune::accesskit::Toggled;
-use rune::{Env, Key, KeyEvent, Runtime, TextEdit};
+use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
 use crate::bridge::{BridgeCommand, BridgeEvent};
 use crate::scenes;
 use crate::state::{
-    AgentStatus, MockOutgoingAction, PluginActionKind, PluginActionOutcome, PluginActionStatus,
-    PluginEvent, PluginLogEntry, PluginLogStream, State, Workspace, interrupt_selected_agent,
-    reload_plugin, respond_to_permission, sample_permission, select_agent, select_plugin,
-    submit_prompt, toggle_plugin,
+    ActiveTab, AgentStatus, MockOutgoingAction, Page, PluginActionKind, PluginActionOutcome,
+    PluginActionStatus, PluginEvent, PluginLogEntry, PluginLogStream, SettingsSection, ShellMenu,
+    State, ThemePreference, TimelineEntry, TimelineKind, TimelinePosition, Workspace,
+    interrupt_selected_agent, reload_plugin, respond_to_permission, sample_permission,
+    select_agent, select_plugin, toggle_plugin,
 };
 use crate::{spec, view};
 
@@ -18,6 +19,28 @@ mod rune_gpu;
 
 fn runtime(state: State) -> Runtime<State> {
     Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0))
+}
+
+/// Opens `agent_id` as a user does: its workspace's sidebar row, then its tab.
+fn open_agent(rt: &mut Runtime<State>, agent_id: &str) {
+    let workspace_id = rt
+        .state
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id))
+        .map(|workspace| workspace.id.clone())
+        .unwrap_or_else(|| panic!("no workspace holds {agent_id}"));
+    if rt.state.selected_workspace != workspace_id {
+        rt.click(&format!("workspace-{workspace_id}"));
+    }
+    rt.click(&format!("tab-{agent_id}"));
+}
+
+/// Opens the mock counter plugin panel from the tab rail's "+" menu.
+fn open_counter_tab(rt: &mut Runtime<State>) {
+    rt.click("new-tab-button");
+    rt.click("new-tab-plugin-local-example-counter");
+    assert!(rt.find("plugin-counter-panel").is_some());
 }
 
 fn type_text(rt: &mut Runtime<State>, value: &str) {
@@ -53,8 +76,12 @@ fn pending_permission_state_with_empty_workspace() -> State {
     state.workspaces.push(Workspace {
         id: "ws-empty".to_owned(),
         name: "empty workspace".to_owned(),
+        project_name: "empty".to_owned(),
         path: "/workspaces/empty".to_owned(),
         agents: Vec::new(),
+        // Pinned, so the 固定済み section keeps it in view above the project groups.
+        pinned_at: Some("2026-12-12T00:00:00Z".to_owned()),
+        ..Workspace::default()
     });
     state
 }
@@ -94,12 +121,14 @@ fn live_prompt_submission_uses_bridge_without_mock_echo() {
             .replace_text("hello live".to_owned());
     });
 
-    rt.update(submit_prompt);
+    rt.update(crate::composer::submit);
 
     match received.try_recv() {
-        Ok(BridgeCommand::SendPrompt { agent_id, text }) => {
-            assert_eq!(agent_id, "agent-claude");
-            assert_eq!(text, "hello live");
+        Ok(BridgeCommand::SendMessage(message)) => {
+            assert_eq!(message.agent_id, "agent-claude");
+            assert_eq!(message.text, "hello live");
+            assert_eq!(message.behavior, crate::composer::SendBehavior::Steer);
+            assert!(message.images.is_empty() && message.attachments.is_empty());
         }
         other => panic!("expected a live prompt bridge command, got {other:?}"),
     }
@@ -305,6 +334,203 @@ fn plugin_log_tail_is_bounded_to_the_newest_100_entries() {
     assert_eq!(entries.last().map(|entry| entry.sequence), Some(104));
 }
 
+/// A daemon row of the default state's `agent-claude` timeline at `epoch`/`seq`: an assistant
+/// message of its own (`m{seq}`), so consecutive rows never fold into one.
+fn daemon_row(epoch: &str, seq: u64) -> TimelineEntry {
+    TimelineEntry {
+        id: format!("agent-claude-{epoch}-{seq}"),
+        kind: TimelineKind::Assistant,
+        title: "Claude".to_owned(),
+        body: format!("row {seq}"),
+        time: "00:00:00".to_owned(),
+        position: Some(TimelinePosition {
+            epoch: epoch.to_owned(),
+            seq,
+            covers: Vec::new(),
+        }),
+        message_id: Some(format!("m{seq}")),
+        ..TimelineEntry::default()
+    }
+}
+
+/// A chunk of the assistant message `message` at `epoch`/`seq`.
+fn daemon_chunk(epoch: &str, seq: u64, message: &str, text: &str) -> TimelineEntry {
+    TimelineEntry {
+        body: text.to_owned(),
+        message_id: Some(message.to_owned()),
+        ..daemon_row(epoch, seq)
+    }
+}
+
+fn daemon_rows(epoch: &str, seqs: std::ops::RangeInclusive<u64>) -> Vec<TimelineEntry> {
+    seqs.map(|seq| daemon_row(epoch, seq)).collect()
+}
+
+fn agent_timeline_ids(state: &State) -> Vec<String> {
+    state
+        .selected_agent()
+        .expect("selected agent")
+        .timeline
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect()
+}
+
+fn agent_timeline_seqs(state: &State) -> Vec<u64> {
+    state
+        .selected_agent()
+        .expect("selected agent")
+        .timeline
+        .iter()
+        .map(|entry| entry.position.as_ref().expect("daemon row").seq)
+        .collect()
+}
+
+fn live_agent_state() -> State {
+    let mut state = State::default();
+    assert_eq!(state.selected_agent, "agent-claude");
+    assert!(state.clear_live_agent_timeline("agent-claude", None, None));
+    state
+}
+
+/// Reselecting an agent reads history that holds rows produced while it was unselected after the
+/// rows already cached; they are merged in sequence order, not in front of the cached rows.
+#[test]
+fn catch_up_history_merges_newer_rows_after_cached_rows_in_sequence_order() {
+    let mut state = live_agent_state();
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=3));
+    // A live row that arrived before the history read was applied.
+    state.append_live_agent_entry("agent-claude", daemon_row("epoch-a", 6));
+
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=5));
+
+    assert_eq!(agent_timeline_seqs(&state), (1..=6).collect::<Vec<_>>());
+}
+
+/// A projected history row can stand for several live rows (upstream's stream coalescing folds
+/// a reply's chunks into one row). When the first chunk is already shown, the full row replaces
+/// it instead of being ignored as a duplicate, and live rows outside its coverage stay after it.
+#[test]
+fn projected_history_row_replaces_the_live_rows_it_covers() {
+    let mut state = live_agent_state();
+    state.append_live_agent_entry("agent-claude", daemon_chunk("epoch-a", 5, "m1", "Hel"));
+    state.append_live_agent_entry("agent-claude", daemon_chunk("epoch-a", 6, "m1", "lo world"));
+    // The live chunks of one message are shown as one row.
+    assert_eq!(agent_timeline_seqs(&state), vec![5]);
+    state.append_live_agent_entry(
+        "agent-claude",
+        daemon_chunk("epoch-a", 7, "m2", "next reply"),
+    );
+
+    let mut projected = daemon_chunk("epoch-a", 5, "m1", "Hello world");
+    if let Some(position) = projected.position.as_mut() {
+        position.covers = vec![(5, 6)];
+    }
+    state.merge_live_agent_history("agent-claude", vec![projected]);
+
+    let bodies: Vec<&str> = state
+        .selected_agent()
+        .expect("selected agent")
+        .timeline
+        .iter()
+        .map(|entry| entry.body.as_str())
+        .collect();
+    assert_eq!(bodies, vec!["Hello world", "next reply"]);
+    assert_eq!(agent_timeline_seqs(&state), vec![5, 7]);
+}
+
+/// Upstream answers a projected row on every catch-up page one of its source seqs falls in, at its
+/// original anchor: a tool call started on one page and completed on the next is read twice. It
+/// is shown once, at its anchor, with the later (completed) projection.
+#[test]
+fn history_row_read_on_two_pages_is_merged_once_at_its_anchor() {
+    let mut state = live_agent_state();
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=2));
+
+    let mut running = daemon_row("epoch-a", 3);
+    running.body = "Tool call running".to_owned();
+    let mut completed = daemon_row("epoch-a", 3);
+    completed.body = "Tool call completed".to_owned();
+    if let Some(position) = completed.position.as_mut() {
+        position.covers = vec![(3, 3), (6, 6)];
+    }
+    let mut history = vec![running];
+    history.extend(daemon_rows("epoch-a", 4..=5));
+    history.push(completed);
+    history.push(daemon_row("epoch-a", 7));
+    state.merge_live_agent_history("agent-claude", history);
+
+    assert_eq!(agent_timeline_seqs(&state), vec![1, 2, 3, 4, 5, 7]);
+    let tool = &state.selected_agent().expect("selected agent").timeline[2];
+    assert_eq!(tool.body, "Tool call completed");
+}
+
+/// A reset that keeps an epoch only above a seq drops the cached rows of that epoch at or below
+/// it (a catch-up could not resume from them) and keeps the newer live rows.
+#[test]
+fn reset_keeping_rows_after_a_seq_drops_the_cached_rows_up_to_it() {
+    let mut state = live_agent_state();
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=3));
+    state.append_live_agent_entry("agent-claude", daemon_row("epoch-a", 9));
+
+    state.clear_live_agent_timeline("agent-claude", Some("epoch-a"), Some(3));
+
+    assert_eq!(agent_timeline_seqs(&state), vec![9]);
+}
+
+/// When the merged timeline exceeds its cap, the oldest rows are dropped and the newly read rows
+/// are kept.
+#[test]
+fn catch_up_history_over_the_cap_keeps_the_newest_rows() {
+    let mut state = live_agent_state();
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=1_000));
+
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 996..=1_005));
+
+    assert_eq!(agent_timeline_seqs(&state), (6..=1_005).collect::<Vec<_>>());
+}
+
+/// A reset that retires an old epoch keeps the live rows of the new epoch, which the history read
+/// of that epoch does not contain; the history then merges before them.
+#[test]
+fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
+    let mut state = live_agent_state();
+    state.live_mode = true;
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    for event in [
+        BridgeEvent::AgentTimelineHistory {
+            agent_id: "agent-claude".to_owned(),
+            entries: daemon_rows("epoch-a", 1..=2),
+        },
+        BridgeEvent::AgentTimeline {
+            agent_id: "agent-claude".to_owned(),
+            entry: daemon_row("epoch-b", 2),
+        },
+        BridgeEvent::AgentTimelineReset {
+            agent_id: "agent-claude".to_owned(),
+            keep_epoch: Some("epoch-b".to_owned()),
+            keep_after: None,
+        },
+        BridgeEvent::AgentTimelineHistory {
+            agent_id: "agent-claude".to_owned(),
+            entries: daemon_rows("epoch-b", 1..=1),
+        },
+    ] {
+        events.send(event).expect("queue bridge event");
+    }
+
+    let mut rt = runtime(state);
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+
+    assert_eq!(
+        agent_timeline_ids(&rt.state),
+        vec!["agent-claude-epoch-b-1", "agent-claude-epoch-b-2"]
+    );
+}
+
 #[test]
 fn all_named_scenes_are_registered_and_render_deterministically() {
     let app = spec();
@@ -314,11 +540,18 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         [
             "default",
             "session-streaming",
+            "timeline-tools",
             "pending-permission",
             "plugin-counter",
             "live-plugin-panel",
             "disconnected",
             "visible-error",
+            "settings",
+            "settings-plugins",
+            "history",
+            "command-center",
+            "composer-attachments",
+            "model-menu",
         ]
     );
 
@@ -328,17 +561,62 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         let mut rt = runtime(state);
         rt.frame(0.0);
         assert!(rt.find("paseo-root").is_some(), "{name} renders the root");
+        if name.starts_with("settings") {
+            assert!(rt.find("settings-back").is_some(), "{name} can go back");
+            assert!(rt.find("settings-sidebar").is_some());
+            assert!(rt.find("navigation-pane").is_none());
+            assert!(rt.find("workspace-header").is_none());
+            assert!(rt.find("workspace-tabs").is_none());
+            if name == "settings" {
+                assert!(rt.find("settings-general").is_some(), "{name} opens 一般");
+                assert!(rt.find("settings-app-version").is_some());
+                assert!(rt.find("plugin-panel").is_none());
+            } else {
+                assert!(
+                    rt.find("plugin-panel").is_some(),
+                    "{name} renders plugin settings"
+                );
+                assert!(rt.find("plugin-card-local-example").is_some());
+                assert!(rt.find("plugin-failed-scratch-notes").is_some());
+                assert!(rt.find("plugin-error-scratch-notes").is_some());
+                assert!(rt.find("plugin-detail-local-example").is_some());
+                assert!(rt.find("plugin-directory-local-example").is_some());
+                assert!(rt.find("plugin-runtime-panels-local-example").is_some());
+                assert!(rt.find("plugin-log-local-example-2").is_some());
+            }
+            continue;
+        }
         assert!(
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name == "history" {
+            assert!(rt.find("history-pane").is_some(), "{name} renders 履歴");
+            assert!(rt.find("history-list").is_some());
+            assert!(rt.find("workspace-header").is_none());
+            continue;
+        }
+        if name == "command-center" {
+            assert!(rt.find("command-center").is_some(), "{name} renders 検索");
+            assert!(rt.find("command-center-workspace-ws-paseo").is_some());
+        }
         assert!(
-            rt.find("timeline-scroll").is_some(),
-            "{name} renders the timeline"
+            rt.find("workspace-header").is_some(),
+            "{name} renders the header"
         );
         assert!(
-            rt.find("plugin-panel").is_some(),
-            "{name} renders plugin settings"
+            rt.find("workspace-tabs").is_some(),
+            "{name} renders the tab rail"
+        );
+        assert!(
+            rt.find("plugin-panel").is_none(),
+            "{name} has no permanent plugin pane"
+        );
+        let plugin_tab = matches!(name, "plugin-counter" | "live-plugin-panel");
+        assert_eq!(
+            rt.find("timeline-scroll").is_some(),
+            !plugin_tab,
+            "{name} renders the timeline unless a plugin tab is active"
         );
         match name {
             "session-streaming" => assert!(rt.elements().iter().any(|element| {
@@ -348,7 +626,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                     .is_some_and(|key| key.starts_with("stream-indicator-"))
             })),
             "pending-permission" => assert!(rt.find("permission-approve").is_some()),
-            "plugin-counter" => assert_eq!(rt.state.counter.value, 7),
+            "plugin-counter" => {
+                assert_eq!(rt.state.counter.value, 7);
+                assert!(rt.find("plugin-counter-panel").is_some());
+                assert!(rt.find("tab-plugin-local-example-counter").is_some());
+            }
             "live-plugin-panel" => {
                 assert!(rt.find("live-plugin-panels").is_some());
                 assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
@@ -386,13 +668,13 @@ fn navigation_composer_submission_and_interrupt_use_mock_state() {
     assert_eq!(rt.state.selected_workspace, "ws-paseo");
     assert_eq!(rt.state.selected_agent, "agent-claude");
 
-    assert!(rt.find("agent-counter").is_some());
-    rt.click("agent-counter");
+    assert!(rt.find("workspace-ws-plugins").is_some());
+    open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.selected_workspace, "ws-plugins");
     assert_eq!(rt.state.selected_agent, "agent-counter");
 
-    assert!(rt.find("agent-claude").is_some());
-    rt.click("agent-claude");
+    assert!(rt.find("workspace-ws-paseo").is_some());
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.selected_workspace, "ws-paseo");
     assert_eq!(rt.state.selected_agent, "agent-claude");
 
@@ -451,6 +733,510 @@ fn navigation_composer_submission_and_interrupt_use_mock_state() {
 }
 
 #[test]
+fn shell_sidebar_tabs_and_settings_navigation_stay_in_ui_state() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+
+    // The titlebar toggle hides the sidebar; the header then carries the toggle.
+    rt.click("sidebar-toggle");
+    assert!(!rt.state.sidebar_open);
+    assert!(rt.find("navigation-pane").is_none());
+    rt.click("sidebar-toggle");
+    assert!(rt.state.sidebar_open);
+    assert!(rt.find("navigation-pane").is_some());
+
+    // ⌘B flips the sidebar when no control claims it.
+    let command_b = KeyEvent {
+        key: Key::Command('b'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    };
+    rt.update(|state, tx| assert!(crate::on_key(state, &command_b, tx)));
+    assert!(!rt.state.sidebar_open);
+    rt.update(|state, tx| assert!(crate::on_key(state, &command_b, tx)));
+    assert!(rt.state.sidebar_open);
+
+    // A draft agent tab shows the new-agent state; closing it returns to the agent.
+    rt.click("new-tab-button");
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::NewTab));
+    rt.click("new-tab-agent");
+    assert_eq!(rt.state.open_menu, None);
+    assert!(rt.find("new-agent-title").is_some());
+    assert!(rt.find("timeline-scroll").is_none());
+    rt.click("tab-new-agent-1-close");
+    assert_eq!(rt.state.active_tab, ActiveTab::Agent);
+    assert!(rt.find("timeline-scroll").is_some());
+
+    // Plugin panel tabs belong to the workspace they were opened in.
+    open_counter_tab(&mut rt);
+    rt.click("workspace-ws-plugins");
+    assert!(rt.find("tab-plugin-local-example-counter").is_none());
+    rt.click("workspace-ws-paseo");
+    assert!(rt.find("tab-plugin-local-example-counter").is_some());
+    assert_eq!(rt.state.active_tab, ActiveTab::Agent);
+    rt.click("tab-plugin-local-example-counter");
+    assert!(rt.find("plugin-counter-panel").is_some());
+
+    // Settings replaces the shell on its 一般 section; plugins live under ホスト → プラグイン, and
+    // "戻る" restores the shell as it was.
+    rt.click("sidebar-settings");
+    assert_eq!(rt.state.page, Page::Settings);
+    assert_eq!(rt.state.settings_section, SettingsSection::General);
+    assert!(rt.find("navigation-pane").is_none());
+    assert!(rt.find("workspace-tabs").is_none());
+    assert!(rt.find("settings-general").is_some());
+    assert!(rt.find("plugin-card-local-example").is_none());
+    rt.click("settings-nav-plugins");
+    assert_eq!(rt.state.settings_section, SettingsSection::Plugins);
+    assert!(rt.find("plugin-card-local-example").is_some());
+    rt.click("settings-back");
+    assert_eq!(rt.state.page, Page::Workspace);
+    assert!(rt.find("plugin-counter-panel").is_some());
+    assert!(rt.state.outgoing_actions.is_empty());
+}
+
+#[test]
+fn workspace_menu_toggles_and_copies_the_workspace_path() {
+    let clipboard = rune::clipboard::memory();
+    let mut rt = runtime(State::default());
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.0);
+    let info = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+    };
+
+    assert!(info(&rt, "workspace-menu-copy-path").is_none());
+    let trigger = info(&rt, "workspace-menu-button").expect("workspace menu trigger");
+    assert_eq!(trigger.role, "button");
+    assert_eq!(trigger.label.as_deref(), Some("ワークスペースアクション"));
+
+    // The trigger toggles the menu.
+    rt.click("workspace-menu-button");
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::Workspace));
+    let item = info(&rt, "workspace-menu-copy-path").expect("copy path item");
+    assert_eq!(item.role, "menuitem");
+    assert_eq!(item.label.as_deref(), Some("ワークスペースパスをコピー"));
+    rt.click("workspace-menu-button");
+    assert_eq!(rt.state.open_menu, None);
+    assert!(info(&rt, "workspace-menu-copy-path").is_none());
+
+    // Its item copies the selected workspace's path and closes the menu.
+    rt.click("workspace-menu-button");
+    rt.click("workspace-menu-copy-path");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.open_menu, None);
+    assert!(info(&rt, "workspace-menu-copy-path").is_none());
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("/workspaces/awayuki-desktop")
+    );
+    assert!(rt.state.outgoing_actions.is_empty());
+}
+
+#[test]
+fn agent_tabs_show_and_announce_the_agent_status() {
+    let tab_label = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.label)
+    };
+
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    assert_eq!(
+        tab_label(&rt, "tab-agent-claude").as_deref(),
+        Some("Bookmarks author.acct filter")
+    );
+    assert!(rt.find("tab-agent-claude-status").is_none());
+
+    for (scene, status) in [
+        (scenes::session_streaming_scene as fn(&mut State), "実行中"),
+        (scenes::pending_permission_scene, "入力待ち"),
+    ] {
+        let mut state = State::default();
+        scene(&mut state);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert_eq!(
+            tab_label(&rt, "tab-agent-claude"),
+            Some(format!("Bookmarks author.acct filter, {status}"))
+        );
+        assert!(rt.find("tab-agent-claude-status").is_some(), "{status}");
+        assert!(rt.find("tab-agent-review-status").is_none(), "{status}");
+
+        // A background agent's state stays visible from another tab.
+        rt.click("new-tab-button");
+        rt.click("new-tab-agent");
+        assert!(rt.find("new-agent-title").is_some());
+        assert!(rt.find("tab-agent-claude-status").is_some(), "{status}");
+    }
+
+    let mut state = State::default();
+    state.set_agent_status("ws-paseo", "agent-review", AgentStatus::Error);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(
+        tab_label(&rt, "tab-agent-review").as_deref(),
+        Some("Bookmarks filter review, 失敗")
+    );
+    assert!(rt.find("tab-agent-review-status").is_some());
+}
+
+#[test]
+fn closable_tabs_reveal_their_close_control_without_taking_title_width() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click("new-tab-button");
+    rt.click("new-tab-agent");
+    rt.frame(1.0 / 60.0);
+
+    // At rest (pointer elsewhere) the close overlay is transparent, and the title is not cut.
+    rt.pointer_move(1200.0, 700.0);
+    rt.frame(1.0);
+    let overlay = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("tab-new-agent-1-close-overlay"))
+        .expect("close overlay");
+    assert_eq!(overlay.opacity, 0.0);
+    let title = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("新しいエージェント"))
+        .expect("draft tab title");
+    assert!(!title.text_cut, "the draft tab's title fits its chip");
+
+    // Agent tabs cannot be closed from the desktop yet (upstream archives the agent).
+    assert!(rt.find("tab-agent-claude-close").is_none());
+
+    rt.click("tab-new-agent-1-close");
+    assert_eq!(rt.state.active_tab, ActiveTab::Agent);
+    assert!(rt.find("tab-new-agent-1").is_none());
+}
+
+#[test]
+fn tab_rail_scrolls_its_tabs_and_keeps_the_new_tab_button_reachable() {
+    let mut state = State::default();
+    let template = state.workspaces[0].agents[0].clone();
+    for index in 0..20 {
+        let mut agent = template.clone();
+        agent.id = format!("agent-extra-{index}");
+        agent.title = format!("Extra agent number {index}");
+        state.workspaces[0].agents.push(agent);
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(rt.try_click("new-tab-button"), Ok(()));
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::NewTab));
+    let (button, _) = rt.presented("new-tab-button").expect("new tab button");
+    assert!(button[0] + button[2] <= 1280.0, "{button:?}");
+    rt.click("new-tab-plugin-local-example-counter");
+    assert!(rt.find("plugin-counter-panel").is_some());
+    assert!(rt.find("tab-plugin-local-example-counter").is_some());
+}
+
+#[test]
+fn mock_counter_tab_acts_for_its_own_plugin_whatever_settings_selected() {
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Select the other (enabled) plugin in Settings, then use the counter tab.
+    rt.click("plugin-select-scratch-notes");
+    assert_eq!(rt.state.selected_plugin, "scratch-notes");
+    rt.click("settings-back");
+    open_counter_tab(&mut rt);
+    rt.click("plugin-counter-increment");
+    assert_eq!(rt.state.counter.value, 1);
+    assert_eq!(
+        rt.state.outgoing_actions,
+        [MockOutgoingAction::PluginCounterIncrementRequested {
+            plugin_id: "local-example".to_owned(),
+            input_value: 0,
+        }]
+    );
+
+    // A disabled counter plugin disables its tab's button and leaves the "+" menu.
+    rt.update(|state, _| {
+        state
+            .plugins
+            .iter_mut()
+            .find(|plugin| plugin.id == "local-example")
+            .expect("counter plugin")
+            .enabled = false;
+    });
+    rt.frame(1.0 / 60.0);
+    let increment = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("plugin-counter-increment"))
+        .expect("increment button");
+    assert!(!increment.focusable);
+    rt.click("plugin-counter-increment");
+    assert_eq!(rt.state.counter.value, 1);
+    assert!(rt.state.available_plugin_panels().is_empty());
+    rt.click("new-tab-button");
+    assert!(rt.find("new-tab-agent").is_some());
+    assert!(rt.find("new-tab-plugin-local-example-counter").is_none());
+}
+
+#[test]
+fn reselecting_the_selected_workspace_keeps_its_active_tab() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click("tab-agent-review");
+    rt.click("workspace-ws-paseo");
+    assert_eq!(rt.state.selected_agent, "agent-review");
+    assert_eq!(rt.state.active_tab, ActiveTab::Agent);
+
+    open_counter_tab(&mut rt);
+    rt.click("workspace-ws-paseo");
+    assert!(matches!(rt.state.active_tab, ActiveTab::Other(_)));
+    assert!(rt.find("plugin-counter-panel").is_some());
+}
+
+#[test]
+fn directory_replacement_resets_the_tab_and_menu_of_a_replaced_workspace() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    let mut workspaces = state.workspaces.clone();
+    // Both workspaces have the same plugin panel open; ws-paseo's is active, with a menu open.
+    crate::state::select_workspace(&mut state, "ws-plugins");
+    crate::state::open_plugin_panel_tab(&mut state, "local-example", "counter");
+    crate::state::select_workspace(&mut state, "ws-paseo");
+    crate::state::open_plugin_panel_tab(&mut state, "local-example", "counter");
+    crate::state::set_open_menu(&mut state, Some(ShellMenu::NewTab));
+    assert!(matches!(state.active_tab, ActiveTab::Other(_)));
+
+    // The daemon's directory drops ws-paseo: ws-plugins is selected on its agent tab, and the
+    // menu of the workspace that went away does not reopen there.
+    workspaces.retain(|workspace| workspace.id != "ws-paseo");
+    state.replace_live_workspaces(workspaces);
+    assert_eq!(state.selected_workspace, "ws-plugins");
+    assert_eq!(state.active_tab, ActiveTab::Agent);
+    assert_eq!(state.open_menu, None);
+
+    // And no workspace at all closes the menu too.
+    crate::state::set_open_menu(&mut state, Some(ShellMenu::Workspace));
+    state.replace_live_workspaces(Vec::new());
+    assert_eq!(state.open_menu, None);
+}
+
+#[test]
+fn settings_plugins_shows_the_whole_installation_error_in_the_details() {
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("plugin-select-scratch-notes");
+    let elements = rt.elements();
+    let error = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("plugin-detail-error-scratch-notes"))
+        .expect("full error row");
+    assert_eq!(error.role, "alert");
+    assert_eq!(
+        error.text.as_deref(),
+        Some("server entry failed to load: SyntaxError: Unexpected token (3:14)")
+    );
+    assert!(!error.text_cut);
+    // The row keeps its two-line summary.
+    assert!(rt.find("plugin-error-scratch-notes").is_some());
+}
+
+#[test]
+fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offline_host() {
+    use paseo_plugin_ui::{
+        CommandCenterItemContribution, ComposerPillContribution, PluginUiDiagnostic,
+        PluginUiDiagnosticKind,
+    };
+
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "test endpoint".to_owned(),
+    };
+    let runtime_state = &mut state.plugin_runtime_snapshots[0];
+    runtime_state.error = Some("client entry threw".to_owned());
+    runtime_state.diagnostics = vec![PluginUiDiagnostic {
+        kind: PluginUiDiagnosticKind::Module,
+        phase: "render".to_owned(),
+        message: "unknown host component".to_owned(),
+        module: None,
+        api: None,
+    }];
+    runtime_state.command_center_items = vec![CommandCenterItemContribution {
+        id: "open-counter".to_owned(),
+        title: "Open counter".to_owned(),
+        icon: None,
+        context: "workspace".to_owned(),
+    }];
+    runtime_state.composer_pills = vec![ComposerPillContribution {
+        key: "pill-1".to_owned(),
+        id: "counter-pill".to_owned(),
+        workspace_id: "ws-paseo".to_owned(),
+        agent_id: "agent-claude".to_owned(),
+        title: "Counter pill".to_owned(),
+        icon: None,
+        label: None,
+    }];
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let info = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    };
+
+    // The tab shows the client error and diagnostic inline, above the panel.
+    assert_eq!(info(&rt, "live-plugin-error-local-example").role, "alert");
+    assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
+
+    rt.click("sidebar-settings");
+    rt.click("settings-nav-plugins");
+    assert!(rt.find("plugin-host-offline").is_none());
+    let error = info(&rt, "plugin-runtime-error-local-example");
+    assert_eq!(error.role, "alert");
+    assert_eq!(
+        error.text.as_deref(),
+        Some("Plugin client error: client entry threw")
+    );
+    let diagnostic = info(&rt, "plugin-runtime-diagnostic-local-example-0");
+    assert_eq!(diagnostic.role, "alert");
+    assert_eq!(
+        diagnostic.text.as_deref(),
+        Some("Plugin diagnostic in render: unknown host component")
+    );
+    assert_eq!(
+        info(&rt, "plugin-runtime-contribution-local-example-0")
+            .text
+            .as_deref(),
+        Some("Command-center items: Open counter")
+    );
+    assert_eq!(
+        info(&rt, "plugin-runtime-contribution-local-example-1")
+            .text
+            .as_deref(),
+        Some("Composer pills: Counter pill")
+    );
+    assert_eq!(
+        info(&rt, "plugin-runtime-panels-local-example")
+            .text
+            .as_deref(),
+        Some("Plugin counter")
+    );
+    assert!(rt.find("plugin-logs-unrequested-local-example").is_some());
+
+    // A dropped connection takes the plugin host offline.
+    rt.update(|state, _| {
+        state.connection = crate::state::ConnectionStatus::Disconnected {
+            reason: "test".to_owned(),
+        };
+    });
+    rt.frame(1.0 / 60.0);
+    let offline = info(&rt, "plugin-host-offline");
+    assert_eq!(offline.role, "alert");
+    assert_eq!(
+        offline.label.as_deref(),
+        Some("プラグインホストはオフラインです")
+    );
+}
+
+#[test]
+fn hosts_button_opens_settings_on_the_daemon_section() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click("sidebar-hosts");
+    assert_eq!(rt.state.page, Page::Settings);
+    assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
+    assert!(rt.find("settings-daemon").is_some());
+}
+
+#[test]
+fn settings_sections_show_device_and_host_pages_and_the_theme_choice_applies() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    let text_of = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.text.clone())
+    };
+
+    rt.click("sidebar-settings");
+    assert_eq!(
+        text_of(&rt, "settings-app-version").as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(text_of(&rt, "settings-language").as_deref(), Some("日本語"));
+
+    // 外観: the theme picker follows the system until a palette is pinned.
+    rt.click("settings-nav-appearance");
+    assert!(rt.find("settings-appearance").is_some());
+    let checked = |rt: &Runtime<State>, key: &str| {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .and_then(|(_, node)| node.toggled())
+    };
+    assert_eq!(checked(&rt, "settings-theme-system"), Some(Toggled::True));
+    assert_eq!(checked(&rt, "settings-theme-light"), Some(Toggled::False));
+    rt.click("settings-theme-light");
+    assert_eq!(rt.state.theme_preference, ThemePreference::Light);
+    assert_eq!(checked(&rt, "settings-theme-light"), Some(Toggled::True));
+    assert!(!ThemePreference::Light.is_dark(true));
+    assert!(ThemePreference::Dark.is_dark(false));
+    assert!(ThemePreference::System.is_dark(true));
+
+    // ホスト → デーモン: the connection the shell is using.
+    rt.click("settings-nav-daemon");
+    let elements = rt.elements();
+    let status = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("settings-connection-status"))
+        .expect("connection status row");
+    assert_eq!(status.role, "status");
+    assert_eq!(
+        status.label.as_deref(),
+        Some("Connected · local mock endpoint")
+    );
+    assert_eq!(
+        text_of(&rt, "settings-connection-endpoint").as_deref(),
+        Some("local mock endpoint")
+    );
+    assert_eq!(
+        text_of(&rt, "settings-workspace-count").as_deref(),
+        Some("10")
+    );
+
+    // ⌘B belongs to the workspace shell; 戻る keeps the pinned theme, and reopening Settings
+    // starts on 一般 again.
+    let command_b = KeyEvent {
+        key: Key::Command('b'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    };
+    rt.update(|state, tx| assert!(!crate::on_key(state, &command_b, tx)));
+    rt.click("settings-back");
+    assert_eq!(rt.state.page, Page::Workspace);
+    assert_eq!(rt.state.theme_preference, ThemePreference::Light);
+    rt.click("sidebar-settings");
+    assert_eq!(rt.state.settings_section, SettingsSection::General);
+    assert!(rt.state.outgoing_actions.is_empty());
+}
+
+#[test]
 fn composer_draft_does_not_follow_navigation_into_another_session() {
     let mut rt = runtime(State::default());
     rt.frame(0.0);
@@ -459,7 +1245,7 @@ fn composer_draft_does_not_follow_navigation_into_another_session() {
     type_text(&mut rt, "claude draft");
     assert_eq!(rt.state.composer.text, "claude draft");
 
-    rt.click("agent-counter");
+    open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.selected_workspace, "ws-plugins");
     assert_eq!(rt.state.selected_agent, "agent-counter");
     assert_eq!(rt.state.composer.text, "");
@@ -475,22 +1261,22 @@ fn composer_drafts_restore_independently_and_submit_only_their_owning_session() 
 
     rt.click("composer");
     type_text(&mut rt, "claude draft");
-    rt.click("agent-review");
+    open_agent(&mut rt, "agent-review");
     assert_eq!(rt.state.composer.text, "");
-    rt.click("agent-claude");
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.composer.text, "claude draft");
-    rt.click("agent-counter");
+    open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.composer.text, "");
 
     rt.click("composer");
     type_text(&mut rt, "counter draft");
     assert_eq!(rt.state.composer.text, "counter draft");
 
-    rt.click("agent-claude");
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.composer.text, "claude draft");
-    rt.click("agent-counter");
+    open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.composer.text, "counter draft");
-    rt.click("agent-claude");
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.composer.text, "claude draft");
 
     rt.click("send");
@@ -500,7 +1286,7 @@ fn composer_drafts_restore_independently_and_submit_only_their_owning_session() 
     );
     assert_eq!(rt.state.composer.text, "");
 
-    rt.click("agent-counter");
+    open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.composer.text, "counter draft");
 
     rt.click("send");
@@ -513,9 +1299,9 @@ fn composer_drafts_restore_independently_and_submit_only_their_owning_session() 
     );
     assert_eq!(rt.state.composer.text, "");
 
-    rt.click("agent-claude");
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.composer.text, "");
-    rt.click("agent-counter");
+    open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.composer.text, "");
 }
 
@@ -555,7 +1341,8 @@ fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permis
     assert!(rt.find("empty-session").is_some());
     assert!(rt.find("timeline-scroll").is_none());
     assert!(rt.find("timeline-entry-entry-1").is_none());
-    assert!(rt.find("composer").is_none());
+    // A workspace without agents shows a draft composer of its own, empty.
+    assert!(rt.find("composer").is_some());
     assert!(rt.find("permission-card").is_none());
     assert!(rt.state.pending_permission.is_some());
 
@@ -573,10 +1360,10 @@ fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permis
     assert_eq!(rt.state.composer.text, "claude draft");
     assert!(rt.find("permission-card").is_some());
 
-    rt.click("agent-review");
+    open_agent(&mut rt, "agent-review");
     assert_eq!(rt.state.composer.text, "");
     assert!(rt.find("permission-card").is_none());
-    rt.click("agent-claude");
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.composer.text, "claude draft");
     assert!(rt.find("permission-card").is_some());
 }
@@ -698,16 +1485,16 @@ fn pending_permission_controls_follow_the_owning_session_selection() {
     rt.frame(0.0);
 
     assert!(rt.find("permission-card").is_some());
-    rt.click("agent-review");
+    open_agent(&mut rt, "agent-review");
     assert_eq!(rt.state.selected_workspace, "ws-paseo");
     assert_eq!(rt.state.selected_agent, "agent-review");
     assert!(rt.find("permission-card").is_none());
 
-    rt.click("agent-claude");
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.selected_agent, "agent-claude");
     assert!(rt.find("permission-card").is_some());
 
-    rt.click("agent-counter");
+    open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.selected_workspace, "ws-plugins");
     assert_eq!(rt.state.selected_agent, "agent-counter");
     assert!(rt.find("permission-card").is_none());
@@ -722,7 +1509,7 @@ fn pending_permission_controls_follow_the_owning_session_selection() {
             .any(|action| matches!(action, MockOutgoingAction::PermissionResponded { .. }))
     );
 
-    rt.click("agent-claude");
+    open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.selected_workspace, "ws-paseo");
     assert_eq!(rt.state.selected_agent, "agent-claude");
     assert!(rt.find("permission-card").is_some());
@@ -764,9 +1551,7 @@ fn plugin_counter_settings_and_reload_events_stay_inside_mock_state() {
     let mut rt = runtime(State::default());
     rt.frame(0.0);
 
-    rt.click("plugin-select-local-example");
-    assert_eq!(rt.state.selected_plugin, "local-example");
-
+    open_counter_tab(&mut rt);
     rt.click("plugin-counter-increment");
     assert_eq!(rt.state.counter.value, 1);
     assert_eq!(
@@ -783,6 +1568,11 @@ fn plugin_counter_settings_and_reload_events_stay_inside_mock_state() {
         PluginEvent::CounterIncremented { value: 1, handled_by }
             if handled_by.as_str() == "mock UI state (no daemon RPC)"
     )));
+
+    rt.click("sidebar-settings");
+    rt.click("settings-nav-plugins");
+    rt.click("plugin-select-local-example");
+    assert_eq!(rt.state.selected_plugin, "local-example");
 
     rt.click("plugin-toggle-local-example");
     assert!(
@@ -822,24 +1612,65 @@ fn interactive_controls_expose_stable_elements_roles_labels_and_accessibility_st
     assert_eq!(info("navigation-pane").role, "navigation");
     assert_eq!(info("workspace-agent-list").role, "listbox");
     assert_eq!(info("workspace-ws-paseo").role, "option");
-    assert_eq!(info("agent-claude").role, "option");
+    assert_eq!(info("workspace-tabs").role, "tablist");
+    assert_eq!(info("tab-agent-claude").role, "tab");
+    assert_eq!(info("tab-agent-review").role, "tab");
+    assert_eq!(info("new-tab-button").role, "button");
+    assert_eq!(info("sidebar-toggle").role, "button");
+    assert_eq!(info("sidebar-settings").role, "button");
     assert_eq!(info("connection-status").role, "status");
     assert_eq!(info("timeline-scroll").role, "log");
+    // The composer is a rune-kit TextArea: its inner editor carries upstream's name.
     assert_eq!(info("composer").role, "textbox");
-    assert_eq!(info("composer").label.as_deref(), Some("Prompt composer"));
+    assert_eq!(info("input").role, "textbox");
+    assert_eq!(
+        info("input").label.as_deref(),
+        Some("エージェントにメッセージ...")
+    );
     assert_eq!(info("send").role, "button");
-    assert_eq!(info("send").label.as_deref(), Some("Send prompt"));
+    assert_eq!(info("send").label.as_deref(), Some("メッセージを送信"));
     assert!(
         !info("send").focusable,
         "empty composer keeps Send disabled"
     );
+
+    let tree = rt.accessibility_tree();
+    let selected = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .and_then(|(_, node)| node.is_selected())
+    };
+    assert_eq!(selected("workspace-ws-paseo"), Some(true));
+    assert_eq!(selected("tab-agent-claude"), Some(true));
+    assert_eq!(selected("tab-agent-review"), Some(false));
+    let label = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .and_then(|(_, node)| node.label().map(str::to_owned))
+    };
+    assert_eq!(
+        label("input").as_deref(),
+        Some("エージェントにメッセージ...")
+    );
+    assert_eq!(label("send").as_deref(), Some("メッセージを送信"));
+
+    open_counter_tab(&mut rt);
+    let elements = rt.elements();
+    let info = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    };
+    assert_eq!(info("tab-plugin-local-example-counter").role, "tab");
     assert_eq!(info("plugin-counter-increment").role, "button");
     assert_eq!(
         info("plugin-counter-increment").label.as_deref(),
         Some("Increment plugin counter, currently 0")
     );
     assert!(info("plugin-counter-increment").focusable);
-    assert_eq!(info("plugin-toggle-local-example").role, "switch");
 
     let tree = rt.accessibility_tree();
     let node_label = |key: &str| {
@@ -848,12 +1679,46 @@ fn interactive_controls_expose_stable_elements_roles_labels_and_accessibility_st
             .find(|(_, node)| node.author_id() == Some(key))
             .and_then(|(_, node)| node.label().map(str::to_owned))
     };
-    assert_eq!(node_label("composer").as_deref(), Some("Prompt composer"));
-    assert_eq!(node_label("send").as_deref(), Some("Send prompt"));
     assert_eq!(
         node_label("plugin-counter-increment").as_deref(),
         Some("Increment plugin counter, currently 0")
     );
+
+    rt.click("sidebar-settings");
+    rt.click("settings-nav-plugins");
+    let elements = rt.elements();
+    let info = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing settings element {key}"))
+    };
+    assert_eq!(info("settings-back").role, "button");
+    assert_eq!(info("settings-back").label.as_deref(), Some("戻る"));
+    assert_eq!(info("settings-sections").role, "listbox");
+    assert_eq!(info("settings-nav-plugins").role, "option");
+    assert_eq!(info("plugin-select-local-example").role, "option");
+    assert_eq!(info("plugin-reload-local-example").role, "button");
+    assert_eq!(
+        info("plugin-reload-local-example").label.as_deref(),
+        Some("Reload Local example (mock)")
+    );
+    let tree = rt.accessibility_tree();
+    let selected = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .and_then(|(_, node)| node.is_selected())
+    };
+    assert_eq!(selected("settings-nav-plugins"), Some(true));
+    assert_eq!(selected("settings-nav-general"), Some(false));
+    assert_eq!(selected("plugin-select-local-example"), Some(true));
+    let toggle = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("plugin-toggle-local-example"))
+        .expect("plugin toggle");
+    assert_eq!(toggle.role, "switch");
+    let tree = rt.accessibility_tree();
     let toggle_state = tree
         .nodes
         .iter()
@@ -915,7 +1780,7 @@ fn disconnected_and_error_scene_shows_banner_and_blocks_submission_without_daemo
 
     rt.update(|state, tx| {
         state.composer = TextEdit::new("hello");
-        submit_prompt(state, tx);
+        crate::composer::submit(state, tx);
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.outgoing_actions.is_empty());
@@ -950,7 +1815,7 @@ fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
     assert!(rt.find("root-panel-2-increment").is_some());
 
     // Switching A -> B must not leave A's panel tree (and its press targets) under B.
-    rt.click("agent-counter");
+    open_agent(&mut rt, "agent-counter");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.selected_workspace, "ws-plugins");
     assert!(rt.find("live-plugin-panel-local-example-counter").is_none());
@@ -989,6 +1854,8 @@ fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
         crate::live::poll(state, 0.0, tx);
     });
     rt.frame(1.0 / 60.0);
+    rt.click("new-tab-button");
+    rt.click("new-tab-plugin-local-example-counter");
     assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
     assert!(rt.find("root-panel-2-increment").is_some());
 }
@@ -1290,17 +2157,17 @@ mod script_replay {
             focusable(typed, "send"),
             "typed text enables the Send button before Enter"
         );
-        assert_eq!(text(typed, "composer"), Some(PROMPT));
+        assert_eq!(text(typed, "input"), Some(PROMPT));
         assert_eq!(
-            texts_equal_outside(typed, "composer", PROMPT),
+            texts_equal_outside(typed, "input", PROMPT),
             0,
             "nothing is submitted before Enter"
         );
 
         let submitted = &replay.trees_at[1];
-        assert_ne!(text(submitted, "composer"), Some(PROMPT));
+        assert_ne!(text(submitted, "input"), Some(PROMPT));
         assert_eq!(
-            texts_equal_outside(submitted, "composer", PROMPT),
+            texts_equal_outside(submitted, "input", PROMPT),
             1,
             "the submitted prompt is rendered once in the timeline"
         );
@@ -1486,7 +2353,7 @@ mod script_replay {
             .collect()
     }
 
-    /// Selecting a plugin in the settings pane and tapping its Reload control sends exactly one
+    /// Selecting a plugin on Settings → プラグイン and tapping its Reload control sends exactly one
     /// `ReloadPlugin` for that id, shows the reload as pending with the controls disabled, and
     /// then shows the bridge's result: the action status, the daemon-refreshed list row, and the
     /// restarted runtime's panel. This mirrors upstream's settings action, which marks the row
@@ -1554,7 +2421,13 @@ mod script_replay {
         let Some(replay) = replay(
             "live-plugin-panel",
             &fixture("plugin_settings_reload.json"),
-            &["selected", "reload-pending", "reloaded"],
+            &[
+                "selected",
+                "reload-pending",
+                "pending-panel",
+                "reloaded",
+                "panel",
+            ],
         ) else {
             return;
         };
@@ -1570,7 +2443,10 @@ mod script_replay {
         );
 
         let selected = &replay.trees_at[0];
-        assert!(any_text(selected, |text| text == "Recent logs · Local example"));
+        assert_eq!(
+            text(selected, "plugin-detail-title-local-example"),
+            Some("Local example")
+        );
         assert!(has_element(selected, "plugin-logs-loading-local-example"));
         assert!(!has_element(selected, "plugin-operation-local-example"));
         assert!(focusable(selected, "plugin-reload-local-example"));
@@ -1578,7 +2454,7 @@ mod script_replay {
         let pending = &replay.trees_at[1];
         assert_eq!(
             text(pending, "plugin-operation-local-example"),
-            Some("Reload in progress")
+            Some("再読み込み中…")
         );
         assert!(
             !focusable(pending, "plugin-reload-local-example"),
@@ -1593,31 +2469,42 @@ mod script_replay {
             label(pending, "plugin-select-local-example"),
             Some("Local example · 0.1.0, plugin-examples/local-plugin")
         );
+        // While the reload is in flight the tab keeps showing the old runtime's last render.
+        let pending_panel = &replay.trees_at[2];
+        assert!(has_element(pending_panel, "workspace-tabs"));
         assert_eq!(
-            text(pending, "root-panel-1-status"),
-            Some("RPC counter: 2\nplugin subprocess")
+            text(pending_panel, "root-panel-1-status"),
+            Some("RPC counter: 2\nplugin subprocess"),
+            "the retained panel stays rendered until the restarted runtime publishes"
+        );
+        assert_eq!(
+            label(pending_panel, "root-panel-2-increment"),
+            Some("Increment plugin counter, currently 2")
         );
 
-        for (tree, when) in [
-            (&replay.trees_at[2], "reloaded mark"),
-            (&replay.tree, "end"),
-        ] {
-            assert_eq!(
-                text(tree, "plugin-operation-local-example"),
-                Some("Reload succeeded"),
-                "{when}"
-            );
-            assert!(focusable(tree, "plugin-reload-local-example"), "{when}");
-            assert_eq!(
-                label(tree, "plugin-select-local-example"),
-                Some("Local example · 0.2.0, plugin-examples/local-plugin"),
-                "{when}: the row shows the daemon-refreshed installation"
-            );
-            assert_eq!(
-                text(tree, "plugin-status-local-example"),
-                Some("ID: local-example · Status: Running · Enabled"),
-                "{when}"
-            );
+        let reloaded = &replay.trees_at[3];
+        assert_eq!(
+            text(reloaded, "plugin-operation-local-example"),
+            Some("Local example を再読み込みしました")
+        );
+        assert!(focusable(reloaded, "plugin-reload-local-example"));
+        assert_eq!(
+            label(reloaded, "plugin-select-local-example"),
+            Some("Local example · 0.2.0, plugin-examples/local-plugin"),
+            "the row shows the daemon-refreshed installation"
+        );
+        assert_eq!(
+            text(reloaded, "plugin-status-local-example"),
+            Some("実行中 · 有効")
+        );
+        assert_eq!(
+            text(reloaded, "plugin-version-local-example"),
+            Some("0.2.0")
+        );
+
+        // Back from Settings, the plugin panel tab is still open on the restarted runtime.
+        for (tree, when) in [(&replay.trees_at[4], "panel mark"), (&replay.tree, "end")] {
+            assert!(!has_element(tree, "plugin-panel"), "{when}");
             assert_eq!(
                 text(tree, "root-panel-1-status"),
                 Some("RPC counter: 0\nThe RPC has not run yet."),
@@ -1650,7 +2537,11 @@ mod script_replay {
     fn primary_flow_fixture_replays_navigation_prompt_interrupt_and_counter() {
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ui/primary_flow.json");
-        let Some(replay) = replay("default", &script, &["primary-flow-complete"]) else {
+        let Some(replay) = replay(
+            "default",
+            &script,
+            &["prompt-interrupted", "primary-flow-complete"],
+        ) else {
             return;
         };
 
@@ -1678,11 +2569,92 @@ mod script_replay {
         assert_eq!(observed.counter_value, 1);
         assert!(observed.composer_text.is_empty());
 
-        let complete = &replay.trees_at[0];
-        assert!(any_text(complete, |text| text == "hello from headless"));
+        let interrupted = &replay.trees_at[0];
+        assert!(any_text(interrupted, |text| text == "hello from headless"));
+        let complete = &replay.trees_at[1];
+        assert!(has_element(complete, "tab-plugin-local-example-counter"));
         assert_eq!(
             label(complete, "plugin-counter-increment"),
             Some("Increment plugin counter, currently 1")
         );
     }
+}
+
+/// The default reply renders as one Markdown message under its prompt, its tool calls fold into
+/// summary rows that expand into the calls, and the finished turn ends in a footer with its
+/// working time.
+#[test]
+fn the_default_turn_folds_tool_calls_and_ends_in_a_footer() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    assert!(rt.find("timeline-entry-entry-1").is_some());
+    assert!(rt.find("timeline-entry-entry-2").is_some());
+    assert!(rt.find("turn-footer-entry-2-copy").is_some());
+    assert!(rt.find("turn-footer-entry-2-duration").is_some());
+    assert!(rt.find("work-entry-1-edit-a-toggle").is_some());
+    assert!(
+        rt.find("timeline-entry-entry-1-edit-a").is_none(),
+        "a folded call is hidden until its summary expands"
+    );
+
+    rt.update(|state, _| crate::state::toggle_timeline_row(state, "work-entry-1-edit-a"));
+    rt.frame(0.0);
+    assert!(rt.find("timeline-entry-entry-1-edit-a").is_some());
+    assert!(rt.find("entry-1-edit-a-detail").is_none());
+
+    rt.update(|state, _| crate::state::toggle_timeline_row(state, "entry-1-edit-a"));
+    rt.frame(0.0);
+    assert!(rt.find("entry-1-edit-a-detail").is_some());
+
+    rt.update(|state, _| crate::state::toggle_timeline_row(state, "work-entry-1-edit-a"));
+    rt.frame(0.0);
+    assert!(rt.find("timeline-entry-entry-1-edit-a").is_none());
+}
+
+/// Links in a reply: https links ask for the browser and file paths for the editor (mock mode
+/// records both); other schemes do nothing.
+#[test]
+fn reply_links_open_urls_and_files_in_mock_mode() {
+    let mut state = State::default();
+    crate::sidebar_actions::open_timeline_link(&mut state, "https://example.com/docs");
+    crate::sidebar_actions::open_timeline_link(&mut state, "src/query/filter.rs:12");
+    crate::sidebar_actions::open_timeline_link(&mut state, "mailto:someone@example.com");
+    assert_eq!(
+        state.outgoing_actions,
+        [
+            MockOutgoingAction::ExternalUrlRequested {
+                url: "https://example.com/docs".to_owned(),
+            },
+            MockOutgoingAction::OpenFileRequested {
+                editor_id: Some("vscode".to_owned()),
+                path: "src/query/filter.rs".to_owned(),
+            },
+        ]
+    );
+}
+
+/// A running turn's working indicator counts its time from the prompt against a daemon; mock
+/// scenes have no wall clock and show the loader alone.
+#[test]
+fn a_running_turn_shows_its_elapsed_time_only_live() {
+    let elapsed_shown = |live: bool| {
+        let mut state = State::default();
+        state.live_mode = live;
+        let (workspace_id, agent_id) = (
+            state.selected_workspace.clone(),
+            state.selected_agent.clone(),
+        );
+        if let Some(agent) = state.agent_mut(&workspace_id, &agent_id) {
+            agent.turn_open = true;
+        }
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.elements().iter().any(|element| {
+            element.key.as_deref().is_some_and(|key| {
+                key.starts_with("stream-indicator-") && key.ends_with("-elapsed")
+            })
+        })
+    };
+    assert!(elapsed_shown(true));
+    assert!(!elapsed_shown(false));
 }

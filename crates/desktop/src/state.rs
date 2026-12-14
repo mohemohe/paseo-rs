@@ -11,9 +11,15 @@ use std::sync::mpsc::{Receiver, Sender};
 use paseo_plugin_ui::{
     CommandCenterItemContribution, ComposerPillContribution, NeutralUiTree, PluginUiDiagnostic,
 };
-use rune::{TextEdit, Tx};
+use rune::{PointerPress, TextEdit};
 
 use crate::bridge::{BridgeCommand, BridgeEvent};
+use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
+use crate::sidebar_model::{
+    CheckSummary, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket, UsageGlyph,
+    UsageReportView, UsageWindowView,
+};
+use crate::timeline;
 
 /// Daemon connectivity as the shell should present it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,8 +40,9 @@ impl ConnectionStatus {
 }
 
 /// High-level agent session activity shown by navigation and session controls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentStatus {
+    #[default]
     Idle,
     Streaming,
     WaitingForPermission,
@@ -53,29 +60,13 @@ impl AgentStatus {
     }
 }
 
-/// The speaker/source of one timeline row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimelineKind {
-    User,
-    Assistant,
-    System,
-    Tool,
-}
-
-/// A deterministic timeline entry. `streaming` is UI state only; there is no timer or
-/// live producer advancing it in this MVP shell.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TimelineEntry {
-    pub id: String,
-    pub kind: TimelineKind,
-    pub title: String,
-    pub body: String,
-    pub time: String,
-    pub streaming: bool,
-}
+pub use crate::timeline::{
+    NoticeLevel, TextPart, TimelineEntry, TimelineKind, TimelinePosition, ToolCallView, ToolKind,
+    ToolStatus,
+};
 
 /// A mock agent session in a workspace.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentSession {
     pub id: String,
     pub title: String,
@@ -83,16 +74,342 @@ pub struct AgentSession {
     pub status: AgentStatus,
     pub timeline: Vec<TimelineEntry>,
     pub pending_permissions: Vec<PermissionRequest>,
+    /// Upstream `requiresAttention`: an unread finish, error or permission notification.
+    pub requires_attention: bool,
+    /// Upstream `attentionReason` (`finished`, `error` or `permission`).
+    pub attention_reason: Option<String>,
+    /// Whether background work of the agent is still running (`backgroundWork`).
+    pub background_work: bool,
+    /// Upstream `turn.phase === "open"`: a turn is in progress (`activeTurn`). The sidebar
+    /// counts only these as running; a lifecycle `running` without an open turn is idle there
+    /// (upstream `workspaceAgentStatus`).
+    pub turn_open: bool,
+    /// When the agent last changed (`attentionTimestamp ?? updatedAt`, ISO-8601).
+    pub activity_at: String,
+    /// A background agent, which does not drive its workspace's sidebar status.
+    pub background: bool,
+    /// The model, effort, permission mode and toggles the composer's controls show.
+    pub config: AgentConfig,
 }
 
-/// A workspace and its agent sessions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl AgentSession {
+    /// Whether the timeline shows a turn still running: an open turn, or one streaming or
+    /// waiting on a permission (upstream's agent stays running then).
+    pub(crate) fn turn_running(&self) -> bool {
+        self.turn_open
+            || matches!(
+                self.status,
+                AgentStatus::Streaming | AgentStatus::WaitingForPermission
+            )
+    }
+}
+
+/// What kind of checkout a workspace is (upstream `workspaceKind`); a failed row shows its
+/// glyph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceKind {
+    #[default]
+    Directory,
+    LocalCheckout,
+    Worktree,
+}
+
+/// The git facts the header's git actions read (`gitRuntime`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GitSummary {
+    pub is_dirty: bool,
+    /// Commits the upstream branch does not have (`aheadOfOrigin`); none without an upstream.
+    pub ahead: Option<u64>,
+    /// Commits of the upstream branch this checkout lacks (`behindOfOrigin`).
+    pub behind: Option<u64>,
+    /// Commits ahead of the base branch (`aheadBehind.ahead`).
+    pub ahead_of_base: u64,
+    /// The checkout has an origin remote (`remoteUrl`).
+    pub has_remote: bool,
+    pub is_paseo_owned_worktree: bool,
+}
+
+/// A workspace and its agent sessions, with the descriptor data the sidebar shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Workspace {
     pub id: String,
+    /// The descriptor's `name` (usually derived from the branch or directory).
     pub name: String,
+    /// The project the workspace belongs to (`projectDisplayName`, or its custom name), shown
+    /// muted beside the workspace name in the header and as the sidebar's project block.
+    pub project_name: String,
+    pub project_id: String,
+    pub project_root_path: String,
     pub path: String,
+    /// The descriptor's `title` (an agent-written summary); the sidebar prefers it to `name`.
+    pub title: Option<String>,
+    /// The checkout's current branch (`gitRuntime.currentBranch`; a detached `HEAD` is none).
+    pub branch: Option<String>,
+    pub kind: WorkspaceKind,
+    /// When the workspace was pinned (`pinnedAt`); pinned workspaces lead the sidebar.
+    pub pinned_at: Option<String>,
+    /// The daemon's own status bucket (`status`).
+    pub server_status: StatusBucket,
+    pub created_at: Option<String>,
+    pub activity_at: Option<String>,
+    pub diff_stat: Option<DiffStat>,
+    pub pull_request: Option<PullRequestHint>,
+    pub git: Option<GitSummary>,
+    /// Background workspaces are hidden from the sidebar, as upstream's default view hides them.
+    pub background: bool,
     pub agents: Vec<AgentSession>,
 }
+
+impl Workspace {
+    /// The row title: the descriptor's title, else its name (upstream `workspaceTitleSource:
+    /// "title"`).
+    pub fn display_title(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+/// Which page fills the window: the workspace shell, or Settings (which, as upstream's settings
+/// route does, replaces the sidebar, header and tabs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Workspace,
+    /// 履歴: the agent history list beside the sidebar (upstream's `/sessions` route).
+    History,
+    Settings,
+}
+
+/// The Settings page's sections. Upstream groups them as このデバイス (client settings) and ホスト
+/// (the connected daemon's settings); only sections with working content are listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    /// 一般: the app language and version.
+    #[default]
+    General,
+    /// 外観: the theme.
+    Appearance,
+    /// デーモン: the connection to the daemon.
+    Daemon,
+    /// プラグイン: installed plugins, their switches, reloads, runtime state and logs.
+    Plugins,
+}
+
+/// Which palette the shell draws with. Upstream follows the system appearance by default
+/// (`auto`), and its appearance settings can pin light or dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    /// Whether the dark palette applies, given the system appearance.
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+/// A tab of the selected workspace other than one of its agents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
+    /// empty new-agent state.
+    NewAgent { id: u32 },
+    /// A plugin-contributed workspace panel, opened from the tab bar's "+" menu.
+    PluginPanel { plugin_id: String, panel_id: String },
+}
+
+impl WorkspaceTab {
+    /// The stable element key of the tab's chip.
+    pub fn key(&self) -> String {
+        match self {
+            Self::NewAgent { id } => format!("tab-new-agent-{id}"),
+            Self::PluginPanel {
+                plugin_id,
+                panel_id,
+            } => format!("tab-plugin-{plugin_id}-{panel_id}"),
+        }
+    }
+}
+
+/// The selected workspace's active tab: its selected agent, or one of its other tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActiveTab {
+    #[default]
+    Agent,
+    Other(WorkspaceTab),
+}
+
+/// The shell's dropdown menus; at most one is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellMenu {
+    /// The header's "…" workspace menu.
+    Workspace,
+    /// The tab bar's "+" new-tab menu.
+    NewTab,
+    /// The header's open-in-editor chevron menu.
+    Editor,
+    /// The header's git actions chevron menu.
+    Git,
+    /// The footer's usage details popover.
+    Usage,
+    /// The footer's ヘルプとサポート menu.
+    Help,
+    /// The composer's "+" attachment menu.
+    ComposerAttach,
+    /// The composer's model selector.
+    ComposerModel,
+    /// The composer's effort selector.
+    ComposerThinking,
+    /// The composer's permission mode selector.
+    ComposerMode,
+    /// The composer's folded provider toggles (機能), on a narrow toolbar.
+    ComposerFeatures,
+}
+
+/// A git action the header's split button runs on the selected workspace's checkout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitAction {
+    Commit,
+    Pull,
+    Push,
+    /// `checkout_pull_request`, then `checkout_push_request` once the pull succeeded.
+    PullAndPush,
+}
+
+impl GitAction {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Pull => "pull",
+            Self::Push => "push",
+            Self::PullAndPush => "pull-and-push",
+        }
+    }
+
+    /// Upstream ja `workspace.git.actions.*.label`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Commit => "コミット",
+            Self::Pull => "プル",
+            Self::Push => "プッシュ",
+            Self::PullAndPush => "プルしてプッシュ",
+        }
+    }
+
+    pub fn pending_label(self) -> &'static str {
+        match self {
+            Self::Commit => "コミット中...",
+            Self::Pull => "プル中...",
+            Self::Push => "プッシュ中...",
+            Self::PullAndPush => "プルしてプッシュ中...",
+        }
+    }
+
+    pub fn success_label(self) -> &'static str {
+        match self {
+            Self::Commit => "コミットしました",
+            Self::Pull => "プルしました",
+            Self::Push => "プッシュしました",
+            Self::PullAndPush => "プルしてプッシュしました",
+        }
+    }
+
+    pub fn failure_title(self) -> &'static str {
+        match self {
+            Self::Commit => "コミットに失敗しました",
+            Self::Pull => "プルに失敗しました",
+            Self::Push => "プッシュに失敗しました",
+            Self::PullAndPush => "プルしてプッシュに失敗しました",
+        }
+    }
+}
+
+/// Progress of the latest git action on one workspace. A failure returns to idle (the entry is
+/// removed) and shows only as the visible error, as upstream's store does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitActionStatus {
+    Pending,
+    Succeeded,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitActionState {
+    pub action: GitAction,
+    pub status: GitActionStatus,
+    /// When a success caption goes back to the plain label (the frame clock, seconds); set by
+    /// the first poll that sees the success.
+    pub shown_until: Option<f64>,
+}
+
+/// An editor or file manager the header can open the workspace in (upstream editor targets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorTarget {
+    pub id: String,
+    pub label: String,
+}
+
+/// One row of the 履歴 list: an agent, archived or not (`fetch_agents` with archived).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub agent_id: String,
+    pub workspace_id: Option<String>,
+    pub title: String,
+    pub provider: String,
+    /// Upstream ja `agentList.status.*`.
+    pub status_label: String,
+    pub archived: bool,
+    /// Where the agent ran.
+    pub cwd: String,
+    /// When it last changed, for display.
+    pub updated: String,
+}
+
+/// Loading state of the 履歴 list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HistoryState {
+    #[default]
+    NotLoaded,
+    Loading,
+    Loaded(Vec<HistoryEntry>),
+    Failed(String),
+}
+
+/// The 検索 quick switcher (upstream command center) while it is open.
+pub struct CommandCenter {
+    pub query: TextEdit,
+    /// The highlighted result.
+    pub active: usize,
+}
+
+/// A workspace row's context menu, opened by a secondary press (at its point) or its "…".
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowMenu {
+    pub workspace_id: String,
+    pub point: Option<PointerPress>,
+}
+
+/// A plugin workspace panel the "+" menu can open as a tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginPanelEntry {
+    pub plugin_id: String,
+    pub panel_id: String,
+    pub title: String,
+}
+
+/// The mock local-plugin counter panel shown outside live mode.
+pub(crate) const MOCK_COUNTER_PLUGIN_ID: &str = "local-example";
+pub(crate) const MOCK_COUNTER_PANEL_ID: &str = "counter";
+pub(crate) const MOCK_COUNTER_PANEL_TITLE: &str = "Plugin counter";
 
 /// Permission data needed by the approve/deny UI.
 #[derive(Clone, PartialEq, Eq)]
@@ -313,6 +630,52 @@ pub enum MockOutgoingAction {
         plugin_id: String,
         input_value: u32,
     },
+    WorkspacePinSet {
+        workspace_id: String,
+        pinned: bool,
+    },
+    WorkspaceCreateRequested {
+        project_id: String,
+        path: String,
+    },
+    /// プロジェクトを追加: the live app asks for a folder first.
+    AddProjectRequested,
+    GitActionRequested {
+        workspace_id: String,
+        action: GitAction,
+    },
+    OpenInEditorRequested {
+        editor_id: String,
+        path: String,
+    },
+    HistoryRequested,
+    /// A file path link in a reply, which the live app opens in the preferred editor.
+    OpenFileRequested {
+        editor_id: Option<String>,
+        path: String,
+    },
+    /// A help menu link (Discord, GitHub issue) the live app opens in the browser.
+    ExternalUrlRequested {
+        url: String,
+    },
+    /// A composer control change (model, effort, mode or a toggle) of an existing agent.
+    AgentConfigChanged {
+        agent_id: String,
+        change: ConfigChange,
+    },
+    /// The composer's "+" menu asked for the native file picker.
+    AttachmentPickerRequested {
+        images_only: bool,
+    },
+    /// A draft composer created an agent (`agent.create.request`).
+    AgentCreateRequested {
+        workspace_id: String,
+        prompt: String,
+        model: Option<String>,
+        mode_id: Option<String>,
+        thinking_option_id: Option<String>,
+        options: BTreeMap<String, bool>,
+    },
 }
 
 /// Deterministic plugin panel events. `handled_by` names the mock explicitly so the
@@ -322,18 +685,44 @@ pub enum PluginEvent {
     CounterIncremented { value: u32, handled_by: String },
 }
 
+/// Whose composer text, attachments and draft config: an agent's, or a draft's (`draft:N` for
+/// a "新しいエージェント" tab, `draft:empty` for a workspace without agents).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ComposerDraftKey {
-    workspace_id: String,
-    agent_id: String,
+pub struct ComposerDraftKey {
+    pub workspace_id: String,
+    pub agent_id: String,
 }
 
 impl ComposerDraftKey {
-    fn new(workspace_id: &str, agent_id: &str) -> Self {
+    const DRAFT_PREFIX: &'static str = "draft:";
+
+    pub fn new(workspace_id: &str, agent_id: &str) -> Self {
         Self {
             workspace_id: workspace_id.to_owned(),
             agent_id: agent_id.to_owned(),
         }
+    }
+
+    /// The composer of a draft agent tab.
+    pub fn draft_tab(workspace_id: &str, id: u32) -> Self {
+        Self::new(workspace_id, &format!("{}{id}", Self::DRAFT_PREFIX))
+    }
+
+    /// The composer of a workspace without agents.
+    pub fn empty_workspace(workspace_id: &str) -> Self {
+        Self::new(workspace_id, &format!("{}empty", Self::DRAFT_PREFIX))
+    }
+
+    /// Whether sending creates an agent rather than messaging one.
+    pub fn is_draft(&self) -> bool {
+        self.agent_id.starts_with(Self::DRAFT_PREFIX)
+    }
+
+    /// The draft tab this composer belongs to.
+    pub fn draft_tab_id(&self) -> Option<u32> {
+        self.agent_id
+            .strip_prefix(Self::DRAFT_PREFIX)
+            .and_then(|id| id.parse().ok())
     }
 }
 
@@ -357,12 +746,60 @@ pub struct State {
     pub visible_error: Option<VisibleError>,
     pub outgoing_actions: Vec<MockOutgoingAction>,
     pub plugin_events: Vec<PluginEvent>,
+    /// The page filling the window.
+    pub page: Page,
+    /// The section the Settings page shows.
+    pub settings_section: SettingsSection,
+    /// The palette choice from Settings → 外観 (kept for the session only).
+    pub theme_preference: ThemePreference,
+    /// Whether the left sidebar is shown (the titlebar toggle and ⌘B flip it).
+    pub sidebar_open: bool,
+    /// The shell dropdown menu that is open, if any.
+    pub open_menu: Option<ShellMenu>,
+    /// Non-agent tabs (drafts, plugin panels) per workspace id, in tab order.
+    pub workspace_tabs: BTreeMap<String, Vec<WorkspaceTab>>,
+    /// The selected workspace's active tab.
+    pub active_tab: ActiveTab,
+    pub(crate) next_draft_id: u32,
+    /// Projects the daemon knows, including those without workspaces.
+    pub projects: Vec<ProjectInfo>,
+    /// Sidebar groups (project keys, or `pinned`) whose "さらに表示" is expanded.
+    pub expanded_groups: BTreeSet<String>,
+    /// The open workspace row context menu.
+    pub row_menu: Option<RowMenu>,
+    /// Workspaces whose pin change was sent and not yet answered.
+    pub pin_pending: BTreeSet<String>,
+    /// A workspace creation sent to the daemon and not yet answered (the project's key).
+    pub creating_workspace: Option<String>,
+    /// A created workspace to select, with a draft agent tab, once the directory lists it.
+    pub open_created_workspace: Option<String>,
+    /// Usage reports for the footer meters and the usage popover.
+    pub usage_reports: Vec<UsageReportView>,
+    /// Why the latest usage read failed, when it did.
+    pub usage_error: Option<String>,
+    /// The latest git action per workspace id.
+    pub git_actions: BTreeMap<String, GitActionState>,
+    /// Editors the header's open-in-editor menu offers.
+    pub editors: Vec<EditorTarget>,
+    /// The editor the open-in-editor primary half opens.
+    pub preferred_editor: Option<String>,
+    /// The 履歴 page's list.
+    pub history: HistoryState,
+    /// The 検索 overlay, while open.
+    pub command_center: Option<CommandCenter>,
+    /// Timeline tool rows and tool-call summaries the user expanded, by key.
+    pub timeline_expanded: BTreeSet<String>,
+    /// The wall-clock second (Unix) the running turn's elapsed time was last drawn at.
+    pub(crate) elapsed_second: i64,
+    pub(crate) mock_clock: u32,
     /// Whether workspace/agent data comes from the live daemon bridge rather than mock state.
     pub live_mode: bool,
     /// UI → bridge command channel required by the live desktop bridge.
     pub(crate) bridge_commands: Option<Sender<BridgeCommand>>,
     pub(crate) bridge_events: Option<Receiver<BridgeEvent>>,
     pub(crate) bridge_done: Option<Receiver<()>>,
+    /// The composer's attachments, draft configs, optimistic control changes and catalogue.
+    pub compose: ComposerStore,
     next_timeline_seq: u32,
 }
 
@@ -375,45 +812,37 @@ impl Default for State {
             workspaces: vec![
                 Workspace {
                     id: "ws-paseo".to_owned(),
-                    name: "paseo-rs".to_owned(),
-                    path: "/workspaces/paseo-rs".to_owned(),
+                    name: "fix-bookmarks-author-acct".to_owned(),
+                    title: Some("Fix Krile Query bookmarks author.acct filtering".to_owned()),
+                    branch: Some("main".to_owned()),
+                    diff_stat: Some(DiffStat {
+                        additions: 11,
+                        deletions: 1,
+                    }),
+                    git: Some(GitSummary {
+                        is_dirty: false,
+                        ahead: Some(1),
+                        behind: Some(0),
+                        ahead_of_base: 3,
+                        has_remote: true,
+                        is_paseo_owned_worktree: false,
+                    }),
+                    created_at: Some("2026-12-11T09:00:00Z".to_owned()),
                     agents: vec![
                         AgentSession {
                             id: "agent-claude".to_owned(),
-                            title: "Native shell MVP".to_owned(),
+                            title: "Bookmarks author.acct filter".to_owned(),
                             provider: "Claude Code".to_owned(),
                             status: AgentStatus::Idle,
                             pending_permissions: Vec::new(),
-                            timeline: vec![
-                                entry(
-                                    "entry-1",
-                                    TimelineKind::User,
-                                    "You",
-                                    "Implement the Rune desktop MVP screens with deterministic mock state.",
-                                    "09:41",
-                                    false,
-                                ),
-                                entry(
-                                    "entry-2",
-                                    TimelineKind::Assistant,
-                                    "Claude Code",
-                                    "I mapped the shell into workspace navigation, an agent timeline, a composer, permission controls, and plugin surfaces.",
-                                    "09:42",
-                                    false,
-                                ),
-                                entry(
-                                    "entry-3",
-                                    TimelineKind::System,
-                                    "System",
-                                    "Mock state only: no daemon process, agent subprocess, Boa runtime, or plugin subprocess is attached.",
-                                    "09:42",
-                                    false,
-                                ),
-                            ],
+                            timeline: mock_claude_timeline(),
+                            activity_at: "2026-12-11T09:42:00Z".to_owned(),
+                            config: composer::mock_agent_config("high", false, false),
+                            ..AgentSession::default()
                         },
                         AgentSession {
                             id: "agent-review".to_owned(),
-                            title: "Headless regression review".to_owned(),
+                            title: "Bookmarks filter review".to_owned(),
                             provider: "Codex".to_owned(),
                             status: AgentStatus::Idle,
                             pending_permissions: Vec::new(),
@@ -421,16 +850,27 @@ impl Default for State {
                                 "entry-4",
                                 TimelineKind::Assistant,
                                 "Codex",
-                                "Review output will appear here after the headless runtime checks are wired.",
+                                "Review notes for the bookmarks filter fix will appear here.",
                                 "09:36",
                                 false,
                             )],
+                            activity_at: "2026-12-11T09:36:00Z".to_owned(),
+                            ..AgentSession::default()
                         },
                     ],
+                    ..mock_workspace("proj-awayuki", "awayuki-desktop")
                 },
                 Workspace {
                     id: "ws-plugins".to_owned(),
-                    name: "plugin-examples".to_owned(),
+                    name: "Counter panel probe".to_owned(),
+                    title: Some("Debug frontend rendering crash".to_owned()),
+                    branch: Some("main".to_owned()),
+                    server_status: StatusBucket::Running,
+                    diff_stat: Some(DiffStat {
+                        additions: 11,
+                        deletions: 1,
+                    }),
+                    created_at: Some("2026-12-11T10:00:00Z".to_owned()),
                     path: "tests/fixtures/upstream/plugin-examples".to_owned(),
                     agents: vec![AgentSession {
                         id: "agent-counter".to_owned(),
@@ -446,7 +886,95 @@ impl Default for State {
                             "09:30",
                             false,
                         )],
+                        config: composer::mock_agent_config("medium", false, false),
+                        ..AgentSession::default()
                     }],
+                    ..mock_workspace("proj-awayuki", "awayuki-desktop")
+                },
+                Workspace {
+                    id: "ws-awayuki-spec".to_owned(),
+                    name: "awaiting-task-specification".to_owned(),
+                    title: Some("Awaiting task specification".to_owned()),
+                    branch: Some("feature/linux-desktop-build".to_owned()),
+                    pull_request: Some(mock_pull_request(366)),
+                    diff_stat: Some(DiffStat {
+                        additions: 11,
+                        deletions: 1,
+                    }),
+                    created_at: Some("2026-12-10T12:00:00Z".to_owned()),
+                    ..mock_workspace("proj-awayuki", "awayuki-desktop")
+                },
+                Workspace {
+                    id: "ws-awayuki-main".to_owned(),
+                    name: "main".to_owned(),
+                    branch: Some("main".to_owned()),
+                    diff_stat: Some(DiffStat {
+                        additions: 11,
+                        deletions: 1,
+                    }),
+                    created_at: Some("2026-12-09T08:00:00Z".to_owned()),
+                    ..mock_workspace("proj-awayuki", "awayuki-desktop")
+                },
+                Workspace {
+                    id: "ws-archlinux".to_owned(),
+                    name: "home-develop-archlinux".to_owned(),
+                    branch: Some("main".to_owned()),
+                    pinned_at: Some("2026-12-01T00:00:00Z".to_owned()),
+                    diff_stat: Some(DiffStat {
+                        additions: 11,
+                        deletions: 1,
+                    }),
+                    created_at: Some("2026-11-20T08:00:00Z".to_owned()),
+                    ..mock_workspace("proj-tsukumo", "tsukumo")
+                },
+                Workspace {
+                    id: "ws-dotfiles".to_owned(),
+                    name: "master".to_owned(),
+                    title: Some("Add Herdr and OpenCode integration".to_owned()),
+                    branch: Some("master".to_owned()),
+                    diff_stat: Some(DiffStat {
+                        additions: 18,
+                        deletions: 3,
+                    }),
+                    created_at: Some("2026-12-08T08:00:00Z".to_owned()),
+                    ..mock_workspace("proj-dotfiles", ".dotfiles")
+                },
+                Workspace {
+                    id: "ws-paon-emoji".to_owned(),
+                    name: "develop".to_owned(),
+                    title: Some("Fix custom emoji upload authentication".to_owned()),
+                    branch: Some("develop".to_owned()),
+                    created_at: Some("2026-12-07T08:00:00Z".to_owned()),
+                    ..mock_workspace("proj-paon", "paon")
+                },
+                Workspace {
+                    id: "ws-paon-queue".to_owned(),
+                    name: "develop-2".to_owned(),
+                    title: Some("Create dedicated deletion queue".to_owned()),
+                    branch: Some("develop".to_owned()),
+                    created_at: Some("2026-12-06T08:00:00Z".to_owned()),
+                    ..mock_workspace("proj-paon", "paon")
+                },
+                Workspace {
+                    id: "ws-libesim-317".to_owned(),
+                    name: "feature/libesim-317-tenant-isolation".to_owned(),
+                    title: Some("Implement LIBESIM-317 tenant isolation".to_owned()),
+                    branch: Some("feature/libesim-317-tenant-isolation".to_owned()),
+                    pull_request: Some(mock_pull_request(371)),
+                    created_at: Some("2026-12-05T08:00:00Z".to_owned()),
+                    kind: WorkspaceKind::Worktree,
+                    ..mock_workspace("proj-libesim", "libesim")
+                },
+                Workspace {
+                    id: "ws-libesim-318".to_owned(),
+                    name: "feature/libesim-318-pgp-key-rotation".to_owned(),
+                    title: Some("Implement LIBESIM-318 PGP key rotation".to_owned()),
+                    branch: Some("feature/libesim-318-pgp-key-rotation".to_owned()),
+                    pull_request: Some(mock_pull_request(357)),
+                    server_status: StatusBucket::Attention,
+                    created_at: Some("2026-12-04T08:00:00Z".to_owned()),
+                    kind: WorkspaceKind::Worktree,
+                    ..mock_workspace("proj-libesim", "libesim")
                 },
             ],
             selected_workspace: "ws-paseo".to_owned(),
@@ -477,10 +1005,48 @@ impl Default for State {
             visible_error: None,
             outgoing_actions: Vec::new(),
             plugin_events: Vec::new(),
+            page: Page::Workspace,
+            settings_section: SettingsSection::General,
+            theme_preference: ThemePreference::System,
+            sidebar_open: true,
+            open_menu: None,
+            workspace_tabs: BTreeMap::new(),
+            active_tab: ActiveTab::Agent,
+            next_draft_id: 1,
+            projects: vec![
+                ProjectInfo {
+                    id: "proj-saidebar".to_owned(),
+                    name: "saidebar".to_owned(),
+                    root_path: "/workspaces/saidebar".to_owned(),
+                    view_key: String::new(),
+                },
+                ProjectInfo {
+                    id: "proj-darwind".to_owned(),
+                    name: "darwind".to_owned(),
+                    root_path: "/workspaces/darwind".to_owned(),
+                    view_key: String::new(),
+                },
+            ],
+            expanded_groups: BTreeSet::new(),
+            row_menu: None,
+            pin_pending: BTreeSet::new(),
+            creating_workspace: None,
+            open_created_workspace: None,
+            usage_reports: mock_usage_reports(),
+            usage_error: None,
+            git_actions: BTreeMap::new(),
+            editors: mock_editors(),
+            preferred_editor: Some("vscode".to_owned()),
+            history: HistoryState::NotLoaded,
+            command_center: None,
+            timeline_expanded: BTreeSet::new(),
+            elapsed_second: 0,
+            mock_clock: 0,
             live_mode: false,
             bridge_commands: None,
             bridge_events: None,
             bridge_done: None,
+            compose: ComposerStore::mock(),
             next_timeline_seq: 6,
         }
     }
@@ -517,7 +1083,50 @@ impl State {
         self.visible_error = None;
         self.outgoing_actions.clear();
         self.plugin_events.clear();
+        self.open_menu = None;
+        self.workspace_tabs.clear();
+        self.active_tab = ActiveTab::Agent;
         self.next_timeline_seq = 1;
+        self.projects.clear();
+        self.row_menu = None;
+        self.pin_pending.clear();
+        self.creating_workspace = None;
+        self.open_created_workspace = None;
+        self.usage_reports.clear();
+        self.usage_error = None;
+        self.git_actions.clear();
+        self.history = HistoryState::NotLoaded;
+        self.command_center = None;
+        self.compose.reset_for_live();
+    }
+
+    /// The connection dropped: sidebar requests in flight will not be answered.
+    pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
+        self.pin_pending.clear();
+        if self.creating_workspace.take().is_some() {
+            self.visible_error = Some(VisibleError {
+                title: "ワークスペースを作成できませんでした".to_owned(),
+                message: format!("The daemon connection was lost: {reason}"),
+            });
+        }
+        if matches!(self.history, HistoryState::Loading) {
+            self.history =
+                HistoryState::Failed(format!("The daemon connection was lost: {reason}"));
+        }
+        let mut lost_git_action = None;
+        self.git_actions.retain(|_, entry| {
+            let pending = entry.status == GitActionStatus::Pending;
+            if pending {
+                lost_git_action = Some(entry.action);
+            }
+            !pending
+        });
+        if let Some(action) = lost_git_action {
+            self.visible_error = Some(VisibleError {
+                title: action.failure_title().to_owned(),
+                message: format!("The daemon connection was lost: {reason}"),
+            });
+        }
     }
 
     /// Sends the current agent selection to the bridge when live mode is active.
@@ -529,8 +1138,11 @@ impl State {
             .selected_agent()
             .map(|agent| agent.id.clone())
             .filter(|agent_id| !agent_id.is_empty());
-        if let (Some(commands), Some(agent_id)) = (&self.bridge_commands, agent_id) {
-            let _ = commands.send(BridgeCommand::SelectAgent { agent_id });
+        if let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(match agent_id {
+                Some(agent_id) => BridgeCommand::SelectAgent { agent_id },
+                None => BridgeCommand::DeselectAgent,
+            });
         }
     }
 
@@ -736,6 +1348,7 @@ impl State {
         }
 
         self.workspaces = workspaces;
+        let previous_workspace = self.selected_workspace.clone();
         let selection_valid = self
             .workspaces
             .iter()
@@ -771,72 +1384,72 @@ impl State {
                 .is_none_or(|owner| owner.agent_id != self.selected_agent);
         self.sync_composer_owner();
         self.retain_selected_workspace_plugin_panels();
+        let workspace_ids = self
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.clone())
+            .collect::<BTreeSet<_>>();
+        self.workspace_tabs
+            .retain(|workspace_id, _| workspace_ids.contains(workspace_id));
+        if self.selected_workspace != previous_workspace || self.selected_workspace().is_none() {
+            // Another workspace's tab with the same identity must not become active, and a
+            // menu of the workspace that went away must not reopen with the next one.
+            self.active_tab = ActiveTab::Agent;
+            self.open_menu = None;
+        }
+        self.normalize_active_tab();
         changed
     }
 
-    /// Merges bridge-produced historical rows before any live rows already present. Duplicate
-    /// rows are ignored by their stable daemon epoch/sequence-derived ids.
+    /// The timeline of agent `agent_id`, wherever it is listed.
+    fn agent_timeline_mut(&mut self, agent_id: &str) -> Option<&mut Vec<TimelineEntry>> {
+        self.workspaces
+            .iter_mut()
+            .flat_map(|workspace| workspace.agents.iter_mut())
+            .find(|agent| agent.id == agent_id)
+            .map(|agent| &mut agent.timeline)
+    }
+
+    /// Merges bridge-produced historical rows (in timeline order) into the rows already present
+    /// (see [`timeline::merge_history`]). Returns true when they belong to the selected agent.
     pub(crate) fn merge_live_agent_history(
         &mut self,
         agent_id: &str,
         entries: Vec<TimelineEntry>,
     ) -> bool {
-        let mut found = false;
-        'workspaces: for workspace in &mut self.workspaces {
-            for agent in &mut workspace.agents {
-                if agent.id == agent_id {
-                    let mut merged = Vec::with_capacity(entries.len() + agent.timeline.len());
-                    for entry in entries {
-                        if !agent
-                            .timeline
-                            .iter()
-                            .any(|existing| existing.id == entry.id)
-                            && !merged
-                                .iter()
-                                .any(|existing: &TimelineEntry| existing.id == entry.id)
-                        {
-                            merged.push(entry);
-                        }
-                    }
-                    merged.append(&mut agent.timeline);
-                    if merged.len() > 1_000 {
-                        let overflow = merged.len() - 1_000;
-                        merged = merged.split_off(overflow);
-                    }
-                    agent.timeline = merged;
-                    found = true;
-                    break 'workspaces;
-                }
-            }
-        }
-        found && self.selected_agent == agent_id
+        let Some(rows) = self.agent_timeline_mut(agent_id) else {
+            return false;
+        };
+        timeline::merge_history(rows, entries);
+        self.selected_agent == agent_id
     }
 
-    /// Appends or replaces one bridge-produced live timeline row. Returns true when it belongs to
-    /// the selected agent and the timeline view should stick to the bottom.
+    /// Drops the live timeline rows of an agent whose timeline the daemon
+    /// replaced; the refetched history follows. Rows of `keep_epoch` are still
+    /// current and stay, except what stands for seqs at or below `keep_after` when it is set.
+    /// Returns true when it belongs to the selected agent.
+    pub(crate) fn clear_live_agent_timeline(
+        &mut self,
+        agent_id: &str,
+        keep_epoch: Option<&str>,
+        keep_after: Option<u64>,
+    ) -> bool {
+        let Some(rows) = self.agent_timeline_mut(agent_id) else {
+            return false;
+        };
+        timeline::retain_after(rows, keep_epoch, keep_after);
+        self.selected_agent == agent_id
+    }
+
+    /// Appends, replaces or folds one bridge-produced live timeline row (see
+    /// [`timeline::apply_live_row`]). Returns true when it belongs to the selected agent and the
+    /// timeline view should stick to the bottom.
     pub(crate) fn append_live_agent_entry(&mut self, agent_id: &str, entry: TimelineEntry) -> bool {
-        let mut found = false;
-        'workspaces: for workspace in &mut self.workspaces {
-            for agent in &mut workspace.agents {
-                if agent.id == agent_id {
-                    if let Some(existing) = agent
-                        .timeline
-                        .iter_mut()
-                        .find(|existing| existing.id == entry.id)
-                    {
-                        *existing = entry;
-                    } else {
-                        if agent.timeline.len() >= 1_000 {
-                            agent.timeline.remove(0);
-                        }
-                        agent.timeline.push(entry);
-                    }
-                    found = true;
-                    break 'workspaces;
-                }
-            }
-        }
-        found && self.selected_agent == agent_id
+        let Some(rows) = self.agent_timeline_mut(agent_id) else {
+            return false;
+        };
+        timeline::apply_live_row(rows, entry);
+        self.selected_agent == agent_id
     }
 
     /// Adds or replaces one pending permission on the live projection. Returns true when the
@@ -881,6 +1494,75 @@ impl State {
         affected && self.selected_agent == agent_id
     }
 
+    /// The selected workspace's non-agent tabs.
+    pub fn selected_workspace_tabs(&self) -> &[WorkspaceTab] {
+        self.workspace_tabs
+            .get(&self.selected_workspace)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Falls back to the agent tab when the active tab is no longer open in the selected
+    /// workspace.
+    fn normalize_active_tab(&mut self) {
+        if let ActiveTab::Other(tab) = &self.active_tab
+            && !self.selected_workspace_tabs().contains(tab)
+        {
+            self.active_tab = ActiveTab::Agent;
+        }
+    }
+
+    /// The plugin workspace panels the "+" menu offers for the selected workspace: the live
+    /// runtime's panels rendered for it, or the mock counter panel (while its plugin is enabled,
+    /// as a disabled live plugin has no runtime) outside live mode.
+    pub fn available_plugin_panels(&self) -> Vec<PluginPanelEntry> {
+        if !self.live_mode {
+            return self
+                .plugins
+                .iter()
+                .filter(|plugin| plugin.id == MOCK_COUNTER_PLUGIN_ID && plugin.enabled)
+                .map(|plugin| PluginPanelEntry {
+                    plugin_id: plugin.id.clone(),
+                    panel_id: MOCK_COUNTER_PANEL_ID.to_owned(),
+                    title: MOCK_COUNTER_PANEL_TITLE.to_owned(),
+                })
+                .collect();
+        }
+        self.plugin_runtime_snapshots
+            .iter()
+            .flat_map(|plugin| plugin.panels.iter())
+            .filter(|panel| panel.workspace_id == self.selected_workspace)
+            .map(|panel| PluginPanelEntry {
+                plugin_id: panel.plugin_id.clone(),
+                panel_id: panel.panel_id.clone(),
+                title: panel.title.clone(),
+            })
+            .collect()
+    }
+
+    /// The title a plugin panel tab shows: its panel's title, or its plugin's.
+    pub fn plugin_panel_title(&self, plugin_id: &str, panel_id: &str) -> String {
+        if !self.live_mode
+            && plugin_id == MOCK_COUNTER_PLUGIN_ID
+            && panel_id == MOCK_COUNTER_PANEL_ID
+        {
+            return MOCK_COUNTER_PANEL_TITLE.to_owned();
+        }
+        self.plugin_runtime_snapshots
+            .iter()
+            .filter(|plugin| plugin.plugin_id == plugin_id)
+            .flat_map(|plugin| plugin.panels.iter())
+            .find(|panel| panel.panel_id == panel_id)
+            .map(|panel| panel.title.clone())
+            .or_else(|| {
+                self.plugins
+                    .iter()
+                    .find(|plugin| plugin.id == plugin_id)
+                    .map(|plugin| plugin.title.clone())
+            })
+            .unwrap_or_else(|| plugin_id.to_owned())
+    }
+
     pub fn selected_workspace(&self) -> Option<&Workspace> {
         self.workspaces
             .iter()
@@ -896,9 +1578,67 @@ impl State {
         })
     }
 
-    fn selected_composer_key(&self) -> Option<ComposerDraftKey> {
-        self.selected_agent()
-            .map(|agent| ComposerDraftKey::new(&self.selected_workspace, &agent.id))
+    /// The composer the main pane shows: a draft tab's, the selected agent's, or a workspace
+    /// without agents' draft.
+    pub(crate) fn selected_composer_key(&self) -> Option<ComposerDraftKey> {
+        let workspace = self.selected_workspace()?;
+        if let ActiveTab::Other(WorkspaceTab::NewAgent { id }) = &self.active_tab {
+            return Some(ComposerDraftKey::draft_tab(&workspace.id, *id));
+        }
+        match self.selected_agent() {
+            Some(agent) => Some(ComposerDraftKey::new(&workspace.id, &agent.id)),
+            None if workspace.agents.is_empty() => {
+                Some(ComposerDraftKey::empty_workspace(&workspace.id))
+            }
+            None => None,
+        }
+    }
+
+    /// Clears a sent composer's text and attachments.
+    pub(crate) fn clear_composer_draft(&mut self, key: &ComposerDraftKey) {
+        self.composer_drafts.remove(key);
+        if self.composer_owner.as_ref() == Some(key) {
+            self.composer.clear();
+        }
+        self.compose.drop_attachments(key);
+    }
+
+    /// `key`'s composer text, shown or stored.
+    pub(crate) fn composer_text(&self, key: &ComposerDraftKey) -> &str {
+        if self.composer_owner.as_ref() == Some(key) {
+            self.composer.text.as_str()
+        } else {
+            self.composer_drafts.get(key).map_or("", String::as_str)
+        }
+    }
+
+    /// Whether `key`'s composer has neither text nor attachments.
+    pub(crate) fn composer_is_empty(&self, key: &ComposerDraftKey) -> bool {
+        self.composer_text(key).is_empty()
+            && self
+                .compose
+                .attachments
+                .get(key)
+                .is_none_or(|attachments| attachments.is_empty())
+    }
+
+    /// Replaces `key`'s composer text, shown or stored.
+    pub(crate) fn set_composer_text(&mut self, key: &ComposerDraftKey, text: String) {
+        if self.composer_owner.as_ref() == Some(key) {
+            self.composer.replace_text(text);
+        } else if text.is_empty() {
+            self.composer_drafts.remove(key);
+        } else {
+            self.composer_drafts.insert(key.clone(), text);
+        }
+    }
+
+    /// The agent with `agent_id` in any workspace.
+    pub(crate) fn agent_by_id_mut(&mut self, agent_id: &str) -> Option<&mut AgentSession> {
+        self.workspaces
+            .iter_mut()
+            .flat_map(|workspace| workspace.agents.iter_mut())
+            .find(|agent| agent.id == agent_id)
     }
 
     fn store_active_composer_draft(&mut self) {
@@ -913,7 +1653,7 @@ impl State {
         }
     }
 
-    fn sync_composer_owner(&mut self) {
+    pub(crate) fn sync_composer_owner(&mut self) {
         let selected = self.selected_composer_key();
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;
@@ -925,6 +1665,7 @@ impl State {
             .unwrap_or_default();
         self.composer.replace_text(restored);
         self.composer_owner = selected;
+        composer::ensure_draft_controls(self);
     }
 
     pub(crate) fn selected_composer_mut(&mut self) -> &mut TextEdit {
@@ -945,7 +1686,11 @@ impl State {
             .filter(|request| request.belongs_to(&self.selected_workspace, &agent.id))
     }
 
-    fn agent_mut(&mut self, workspace_id: &str, agent_id: &str) -> Option<&mut AgentSession> {
+    pub(crate) fn agent_mut(
+        &mut self,
+        workspace_id: &str,
+        agent_id: &str,
+    ) -> Option<&mut AgentSession> {
         self.workspaces
             .iter_mut()
             .find(|workspace| workspace.id == workspace_id)
@@ -989,11 +1734,13 @@ impl State {
                 body,
                 time: "mock".to_owned(),
                 streaming,
+                notice: (kind == TimelineKind::System).then_some(NoticeLevel::Info),
+                ..TimelineEntry::default()
             });
         }
     }
 
-    fn append_selected_entry(
+    pub(crate) fn append_selected_entry(
         &mut self,
         kind: TimelineKind,
         title: &str,
@@ -1013,6 +1760,8 @@ impl State {
     ) {
         if let Some(agent) = self.agent_mut(workspace_id, agent_id) {
             agent.status = status;
+            // A mock agent streams only inside a turn.
+            agent.turn_open = status == AgentStatus::Streaming;
         }
     }
 
@@ -1024,29 +1773,344 @@ impl State {
         }
     }
 
-    pub(crate) fn append_streaming_mock_reply(&mut self) {
+    /// Ends a mock agent's tool calls still running (only `call_id`'s when given) with
+    /// `status`: nothing else finishes them once the mock turn is over.
+    fn finish_mock_tool_calls(
+        &mut self,
+        workspace_id: &str,
+        agent_id: &str,
+        call_id: Option<&str>,
+        status: ToolStatus,
+    ) {
+        let Some(agent) = self.agent_mut(workspace_id, agent_id) else {
+            return;
+        };
+        for entry in &mut agent.timeline {
+            let Some(tool) = entry.tool.as_mut() else {
+                continue;
+            };
+            if tool.status == ToolStatus::Running
+                && call_id.is_none_or(|call_id| tool.call_id == call_id)
+            {
+                tool.status = status;
+                entry.body = timeline::tool_body(status);
+                entry.streaming = false;
+            }
+        }
+    }
+
+    /// The streaming scene's reply: the README update the mock agent is writing.
+    pub(crate) const MOCK_README_REPLY: &'static str = "## README の更新\n\n`README.md` にフィルタの書式を追記しています。\n\n- `author.acct` の指定方法\n  - ローカル: `alice`\n  - リモート: `alice@example.social`\n- 大文字と小文字は";
+
+    /// The reply a prompt submitted in mock mode gets: plainly a mock, whatever was asked.
+    pub(crate) const MOCK_PROMPT_REPLY: &'static str = "これは決定的なモック応答です。デーモンに接続していないため、エージェントは実際には応答していません。";
+
+    pub(crate) fn append_streaming_mock_reply(&mut self, body: &str) {
         let provider = self
             .selected_agent()
             .map(|agent| agent.provider.clone())
             .unwrap_or_else(|| "Agent".to_owned());
-        self.append_selected_entry(
-            TimelineKind::Assistant,
-            &provider,
-            "The agent is composing a deterministic mock streaming response; no live token stream exists in this shell.".to_owned(),
-            true,
-        );
+        self.append_selected_entry(TimelineKind::Assistant, &provider, body.to_owned(), true);
     }
 
     pub(crate) fn append_permission_tool_entry(&mut self, request: &PermissionRequest) {
-        self.append_agent_entry(
-            &request.workspace_id,
-            &request.agent_id,
-            TimelineKind::Tool,
-            &request.tool_name,
-            format!("Permission requested: {}", request.summary),
-            false,
-        );
+        let id = self.next_entry_id();
+        if let Some(agent) = self.agent_mut(&request.workspace_id, &request.agent_id) {
+            agent.timeline.push(TimelineEntry {
+                id,
+                kind: TimelineKind::Tool,
+                title: request.tool_name.clone(),
+                body: format!("Permission requested: {}", request.summary),
+                time: "mock".to_owned(),
+                // The mock asks to run a command, so its row reads as a shell call does.
+                tool: Some(Box::new(ToolCallView {
+                    call_id: request.id.clone(),
+                    name: request.tool_name.clone(),
+                    kind: ToolKind::Shell,
+                    status: ToolStatus::Running,
+                    display_name: "Shell".to_owned(),
+                    summary: Some(
+                        request
+                            .summary
+                            .strip_prefix("Run ")
+                            .unwrap_or(&request.summary)
+                            .to_owned(),
+                    ),
+                    detail: None,
+                    error: None,
+                    file_path: None,
+                    unknown: None,
+                    icon: None,
+                })),
+                ..TimelineEntry::default()
+            });
+        }
     }
+}
+
+/// The project half of a mock workspace; each mock row fills in its own identity and git data.
+fn mock_workspace(project_id: &str, project_name: &str) -> Workspace {
+    Workspace {
+        project_id: project_id.to_owned(),
+        project_name: project_name.to_owned(),
+        project_root_path: format!("/workspaces/{project_name}"),
+        path: format!("/workspaces/{project_name}"),
+        kind: WorkspaceKind::LocalCheckout,
+        git: Some(GitSummary::default()),
+        ..Workspace::default()
+    }
+}
+
+/// A merged mock pull request whose checks passed, as the screenshot's libesim rows show.
+fn mock_pull_request(number: u64) -> PullRequestHint {
+    PullRequestHint {
+        number: Some(number),
+        url: format!("https://github.com/example/libesim/pull/{number}"),
+        state: PrState::Merged,
+        draft: false,
+        checks: Some(CheckSummary::Passed),
+    }
+}
+
+fn mock_usage_window(
+    id: &str,
+    label: &str,
+    short: &str,
+    used: f64,
+    summary: bool,
+) -> UsageWindowView {
+    UsageWindowView {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        short_label: Some(short.to_owned()),
+        summary,
+        used_pct: Some(used),
+        tone: None,
+        resets_at: Some("2026-12-15T00:00:00Z".to_owned()),
+    }
+}
+
+/// Mock usage: Claude's windows as upstream's usage source reports them, and a second source.
+fn mock_usage_reports() -> Vec<UsageReportView> {
+    vec![
+        UsageReportView {
+            id: "claude:mock".to_owned(),
+            source_id: "claude".to_owned(),
+            source_label: "Claude".to_owned(),
+            account_label: None,
+            plan_label: Some("Max".to_owned()),
+            glyph: UsageGlyph::Claude,
+            windows: vec![
+                // Shaped like upstream's Claude usage source: Session and Weekly are summary
+                // windows; a model-scoped weekly limit is not.
+                mock_usage_window("five_hour", "Session", "5h", 31.0, true),
+                mock_usage_window("weekly", "Weekly", "wk", 12.0, true),
+                mock_usage_window(
+                    "weekly_model_fable",
+                    "Weekly \u{00b7} Fable",
+                    "wk Fable",
+                    0.0,
+                    false,
+                ),
+            ],
+            problem: None,
+            has_error: false,
+        },
+        UsageReportView {
+            id: "codex:mock".to_owned(),
+            source_id: "codex".to_owned(),
+            source_label: "Codex".to_owned(),
+            account_label: None,
+            plan_label: None,
+            glyph: UsageGlyph::Generic,
+            windows: vec![mock_usage_window("weekly", "Weekly", "wk", 0.0, true)],
+            problem: None,
+            has_error: false,
+        },
+    ]
+}
+
+/// The editors the mock header offers (upstream's common targets on macOS).
+pub(crate) fn mock_editors() -> Vec<EditorTarget> {
+    [
+        ("vscode", "VS Code"),
+        ("cursor", "Cursor"),
+        ("zed", "Zed"),
+        ("finder", "Finder"),
+        ("terminal", "Terminal"),
+    ]
+    .into_iter()
+    .map(|(id, label)| EditorTarget {
+        id: id.to_owned(),
+        label: label.to_owned(),
+    })
+    .collect()
+}
+
+/// The mock reply the default scene shows: Markdown like a real Claude Code answer.
+const MOCK_REPLY: &str = r#"## 原因
+
+ブックマークの `author.acct` フィルタは src/query/bookmarks.rs でローカルのハンドルとしか比較していなかったため、リモートアカウントを指定すると条件が外れて全件が返っていました。
+
+## 変更点
+
+- **acct の正規化**
+  - `normalize_acct()` で `@alice@example.social` と `alice@example.social` を同じ値にそろえる
+  - ドメインは小文字に変換し、ローカルアカウントはドメインなしでも一致させる
+- **クエリの組み立て** (`src/query/filter.rs`)
+  - `author.acct` 条件を `WHERE` 句に必ず含める
+- **回帰テスト**を `tests/bookmarks_filter.rs` に追加
+
+## 確認結果
+
+| ケース | 変更前 | 変更後 |
+| --- | --- | --- |
+| ローカルアカウント | 一致 | 一致 |
+| リモートアカウント | 全件 | 一致 |
+| 存在しないアカウント | 全件 | 0件 |
+
+```rust
+pub fn normalize_acct(acct: &str) -> String {
+    let acct = acct.trim_start_matches('@');
+    match acct.split_once('@') {
+        Some((user, domain)) => format!("{user}@{}", domain.to_lowercase()),
+        None => acct.to_owned(),
+    }
+}
+```
+
+`cargo test -p krile-query bookmarks` はすべて通過しています。"#;
+
+/// A finished mock tool call of the default scene's turn.
+fn mock_tool(
+    id: &str,
+    name: &str,
+    kind: ToolKind,
+    display_name: &str,
+    summary: &str,
+    detail: Option<&str>,
+    time: &str,
+) -> TimelineEntry {
+    let file_path = matches!(kind, ToolKind::Read | ToolKind::Edit | ToolKind::Write)
+        .then(|| summary.to_owned());
+    TimelineEntry {
+        id: id.to_owned(),
+        kind: TimelineKind::Tool,
+        title: name.to_owned(),
+        body: timeline::tool_body(ToolStatus::Completed),
+        time: time.to_owned(),
+        timestamp: Some(format!("2026-12-11T{time}:00Z")),
+        tool: Some(Box::new(ToolCallView {
+            call_id: format!("call-{id}"),
+            name: name.to_owned(),
+            kind,
+            status: ToolStatus::Completed,
+            display_name: display_name.to_owned(),
+            summary: Some(summary.to_owned()),
+            detail: detail.map(str::to_owned),
+            error: None,
+            file_path,
+            unknown: None,
+            icon: None,
+        })),
+        ..TimelineEntry::default()
+    }
+}
+
+/// The default scene's `agent-claude` turn: a prompt, tool work and a Markdown reply.
+fn mock_claude_timeline() -> Vec<TimelineEntry> {
+    let text = |id: &str, kind: TimelineKind, body: &str, timestamp: &str| TimelineEntry {
+        timestamp: Some(timestamp.to_owned()),
+        ..entry(id, kind, "", body, &timestamp[11..16], false)
+    };
+    vec![
+        text(
+            "entry-1",
+            TimelineKind::User,
+            "Krile Query のブックマークで author.acct フィルタを指定しても全件返ってきます。直してください。",
+            "2026-12-11T09:12:23Z",
+        ),
+        text(
+            "entry-1-intro",
+            TimelineKind::Assistant,
+            "ブックマークのクエリがどこで `author.acct` を比較しているか確認します。",
+            "2026-12-11T09:12:30Z",
+        ),
+        text(
+            "entry-1-thought",
+            TimelineKind::Reasoning,
+            "フィルタの条件組み立てと acct の比較方法を読む。リモートアカウントの扱いが怪しい。",
+            "2026-12-11T09:12:41Z",
+        ),
+        mock_tool(
+            "entry-1-read",
+            "Read",
+            ToolKind::Read,
+            "Read",
+            "src/query/bookmarks.rs",
+            None,
+            "09:13",
+        ),
+        mock_tool(
+            "entry-1-search",
+            "Grep",
+            ToolKind::Search,
+            "Search",
+            "author.acct",
+            Some("src/query/bookmarks.rs:48\nsrc/query/filter.rs:112"),
+            "09:14",
+        ),
+        text(
+            "entry-1-found",
+            TimelineKind::Assistant,
+            "比較がローカルのハンドルに限られていました。正規化してから比較するよう修正します。",
+            "2026-12-11T09:15:02Z",
+        ),
+        mock_tool(
+            "entry-1-edit-a",
+            "Edit",
+            ToolKind::Edit,
+            "Edit",
+            "src/query/bookmarks.rs",
+            Some(
+                "@@ -45,7 +45,7 @@\n-    .filter(|b| b.author.username == acct)\n+    .filter(|b| normalize_acct(&b.author.acct) == normalize_acct(acct))",
+            ),
+            "09:21",
+        ),
+        mock_tool(
+            "entry-1-edit-b",
+            "Edit",
+            ToolKind::Edit,
+            "Edit",
+            "src/query/filter.rs",
+            None,
+            "09:26",
+        ),
+        mock_tool(
+            "entry-1-write",
+            "Write",
+            ToolKind::Write,
+            "Write",
+            "tests/bookmarks_filter.rs",
+            None,
+            "09:31",
+        ),
+        mock_tool(
+            "entry-1-test",
+            "Bash",
+            ToolKind::Shell,
+            "Shell",
+            "cargo test -p krile-query bookmarks",
+            Some("running 6 tests\n......\ntest result: ok. 6 passed; 0 failed"),
+            "09:40",
+        ),
+        text(
+            "entry-2",
+            TimelineKind::Assistant,
+            MOCK_REPLY,
+            "2026-12-11T09:42:00Z",
+        ),
+    ]
 }
 
 fn entry(
@@ -1064,12 +2128,18 @@ fn entry(
         body: body.to_owned(),
         time: time.to_owned(),
         streaming,
+        notice: (kind == TimelineKind::System).then_some(NoticeLevel::Info),
+        ..TimelineEntry::default()
     }
 }
 
 /// Selects a workspace, choosing its first agent session when one exists and
-/// clearing the agent selection when the workspace has no agents.
+/// clearing the agent selection when the workspace has no agents. Selecting the workspace that
+/// is already selected keeps its agent and active tab.
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
+    if workspace_id == state.selected_workspace && state.selected_workspace().is_some() {
+        return;
+    }
     let next = state
         .workspaces
         .iter()
@@ -1085,8 +2155,11 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
             )
         });
     if let Some((workspace_id, agent_id)) = next {
+        // The user's choice wins over a created agent still waiting to be selected.
+        state.compose.pending_selection = None;
         state.selected_workspace = workspace_id;
         state.selected_agent = agent_id;
+        state.active_tab = ActiveTab::Agent;
         state.sync_composer_owner();
         state.retain_selected_workspace_plugin_panels();
         state.notify_selected_agent();
@@ -1102,8 +2175,10 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists {
+        state.compose.pending_selection = None;
         state.selected_workspace = workspace_id.to_owned();
         state.selected_agent = agent_id.to_owned();
+        state.active_tab = ActiveTab::Agent;
         state.sync_composer_owner();
         state.retain_selected_workspace_plugin_panels();
         state.notify_selected_agent();
@@ -1111,63 +2186,22 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
     }
 }
 
-/// Submits a prompt through the live bridge when connected, or records it in the mock
-/// outgoing-action log and mirrors it in the selected timeline outside live mode.
-pub(crate) fn submit_prompt(state: &mut State, tx: &mut Tx) {
-    state.sync_composer_owner();
-    let prompt = state.composer.text.trim().to_owned();
-    if prompt.is_empty() || !state.is_connected() {
-        return;
+/// Expands or collapses a timeline tool row or tool-call summary row.
+pub(crate) fn toggle_timeline_row(state: &mut State, key: &str) {
+    if !state.timeline_expanded.remove(key) {
+        state.timeline_expanded.insert(key.to_owned());
     }
-    let selected = state
-        .selected_agent()
-        .map(|agent| (state.selected_workspace.clone(), agent.id.clone()));
-    let Some((workspace_id, agent_id)) = selected else {
-        return;
-    };
-    let draft_key = ComposerDraftKey::new(&workspace_id, &agent_id);
+}
 
-    if state.live_mode {
-        let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
-            commands
-                .send(BridgeCommand::SendPrompt {
-                    agent_id: agent_id.clone(),
-                    text: prompt.clone(),
-                })
-                .is_ok()
-        });
-        if sent {
-            state.composer.clear();
-            state.composer_drafts.remove(&draft_key);
-            tx.scroll_to_bottom("timeline-scroll");
-        } else {
-            state.visible_error = Some(VisibleError {
-                title: "Prompt not sent".to_owned(),
-                message: "The daemon bridge is not available".to_owned(),
-            });
-        }
-        return;
+/// Toggles a lone tool call's row, and with it the group the call will head once a second call
+/// follows it (upstream `setCallExpanded` with `standalone`), so an open call stays open then.
+pub(crate) fn toggle_standalone_tool_row(state: &mut State, key: &str, group: &str) {
+    if state.timeline_expanded.remove(key) {
+        state.timeline_expanded.remove(group);
+    } else {
+        state.timeline_expanded.insert(key.to_owned());
+        state.timeline_expanded.insert(group.to_owned());
     }
-
-    state
-        .outgoing_actions
-        .push(MockOutgoingAction::PromptSubmitted {
-            workspace_id: workspace_id.clone(),
-            agent_id: agent_id.clone(),
-            prompt: prompt.clone(),
-        });
-    state.append_selected_entry(TimelineKind::User, "You", prompt, false);
-    state.append_selected_entry(
-        TimelineKind::System,
-        "System",
-        "Prompt recorded in deterministic mock state; it was not sent to a daemon.".to_owned(),
-        false,
-    );
-    state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Streaming);
-    state.append_streaming_mock_reply();
-    state.composer.clear();
-    state.composer_drafts.remove(&draft_key);
-    tx.scroll_to_bottom("timeline-scroll");
 }
 
 /// Sends a user interrupt through the live bridge, or records one for an active mock session.
@@ -1226,6 +2260,7 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
         false,
     );
     state.stop_streaming_entries(&workspace_id, &agent_id);
+    state.finish_mock_tool_calls(&workspace_id, &agent_id, None, ToolStatus::Canceled);
     state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Idle);
     if state
         .pending_permission
@@ -1295,6 +2330,17 @@ pub(crate) fn respond_to_permission(state: &mut State, approved: bool) {
             tool_name = request.tool_name.as_str()
         ),
         false,
+    );
+    // The mock call the request asked about ends with the answer.
+    state.finish_mock_tool_calls(
+        &request.workspace_id,
+        &request.agent_id,
+        Some(&request.id),
+        if approved {
+            ToolStatus::Completed
+        } else {
+            ToolStatus::Canceled
+        },
     );
     if was_waiting_for_permission {
         state.set_agent_status(&request.workspace_id, &request.agent_id, AgentStatus::Idle);
@@ -1452,7 +2498,37 @@ pub(crate) fn dispatch_plugin_ui_event(
     }
 }
 
-/// Applies the local-plugin counter transition entirely inside mock UI state.
+/// Presses a live plugin composer pill: its handler runs on the plugin worker, never on the UI
+/// thread.
+pub(crate) fn press_plugin_composer_pill(state: &mut State, plugin_id: &str, pill_key: &str) {
+    if !state.live_mode {
+        return;
+    }
+    if !state.is_connected() {
+        state.visible_error = Some(VisibleError {
+            title: "Plugin action not sent".to_owned(),
+            message: "The desktop is not connected to the daemon".to_owned(),
+        });
+        return;
+    }
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::PressPluginComposerPill {
+                plugin_id: plugin_id.to_owned(),
+                pill_key: pill_key.to_owned(),
+            })
+            .is_ok()
+    });
+    if !sent {
+        state.visible_error = Some(VisibleError {
+            title: "Plugin action not sent".to_owned(),
+            message: "The daemon bridge is not available".to_owned(),
+        });
+    }
+}
+
+/// Applies the local-plugin counter transition entirely inside mock UI state. The counter panel
+/// belongs to the mock counter plugin, whatever plugin Settings has selected.
 pub(crate) fn increment_plugin_counter(state: &mut State) {
     if state.live_mode {
         return;
@@ -1460,14 +2536,14 @@ pub(crate) fn increment_plugin_counter(state: &mut State) {
     let plugin_enabled = state
         .plugins
         .iter()
-        .find(|plugin| plugin.id == state.selected_plugin)
+        .find(|plugin| plugin.id == MOCK_COUNTER_PLUGIN_ID)
         .is_some_and(|plugin| plugin.enabled);
     if !plugin_enabled {
         return;
     }
     let input_value = state.counter.value;
     let value = input_value + 1;
-    let plugin_id = state.selected_plugin.clone();
+    let plugin_id = MOCK_COUNTER_PLUGIN_ID.to_owned();
     state
         .outgoing_actions
         .push(MockOutgoingAction::PluginCounterIncrementRequested {
@@ -1480,6 +2556,123 @@ pub(crate) fn increment_plugin_counter(state: &mut State) {
     state
         .plugin_events
         .push(PluginEvent::CounterIncremented { value, handled_by });
+}
+
+/// Shows or hides the left sidebar.
+pub(crate) fn toggle_sidebar(state: &mut State) {
+    state.sidebar_open = !state.sidebar_open;
+}
+
+/// Opens or closes one of the shell's dropdown menus.
+pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
+    state.open_menu = menu;
+}
+
+/// Opens the Settings page in place of the workspace shell, on its 一般 section as upstream's
+/// `/settings` route redirects to `general` on desktop.
+pub(crate) fn open_settings(state: &mut State) {
+    state.open_menu = None;
+    state.settings_section = SettingsSection::General;
+    state.page = Page::Settings;
+}
+
+/// Shows one section of the Settings page.
+pub(crate) fn select_settings_section(state: &mut State, section: SettingsSection) {
+    state.settings_section = section;
+}
+
+/// Pins the shell's palette to light or dark, or makes it follow the system again.
+pub(crate) fn set_theme_preference(state: &mut State, preference: ThemePreference) {
+    state.theme_preference = preference;
+}
+
+/// Returns from Settings to the workspace that was open.
+pub(crate) fn close_settings(state: &mut State) {
+    state.page = Page::Workspace;
+}
+
+fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
+    state.open_menu = None;
+    if state.selected_workspace().is_none() {
+        return;
+    }
+    let tabs = state
+        .workspace_tabs
+        .entry(state.selected_workspace.clone())
+        .or_default();
+    if !tabs.contains(&tab) {
+        tabs.push(tab.clone());
+    }
+    state.compose.pending_selection = None;
+    state.active_tab = ActiveTab::Other(tab);
+    state.sync_composer_owner();
+}
+
+/// Opens a draft "new agent" tab in the selected workspace and activates it.
+pub(crate) fn open_new_agent_tab(state: &mut State) {
+    if state.selected_workspace().is_none() {
+        state.open_menu = None;
+        return;
+    }
+    let id = state.next_draft_id;
+    state.next_draft_id += 1;
+    open_workspace_tab(state, WorkspaceTab::NewAgent { id });
+}
+
+/// Opens (or activates the already open) tab of a plugin workspace panel.
+pub(crate) fn open_plugin_panel_tab(state: &mut State, plugin_id: &str, panel_id: &str) {
+    open_workspace_tab(
+        state,
+        WorkspaceTab::PluginPanel {
+            plugin_id: plugin_id.to_owned(),
+            panel_id: panel_id.to_owned(),
+        },
+    );
+}
+
+/// Activates one of the selected workspace's non-agent tabs.
+pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
+    if state.selected_workspace_tabs().contains(tab) {
+        state.compose.pending_selection = None;
+        state.active_tab = ActiveTab::Other(tab.clone());
+        state.sync_composer_owner();
+    }
+}
+
+/// Closes one of the selected workspace's non-agent tabs; closing the active one returns to the
+/// tab before it, or to the agent tab.
+pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
+    let Some(tabs) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
+        return;
+    };
+    let Some(index) = tabs.iter().position(|open| open == tab) else {
+        return;
+    };
+    tabs.remove(index);
+    if state.active_tab == ActiveTab::Other(tab.clone()) {
+        state.active_tab = index
+            .checked_sub(1)
+            .and_then(|previous| tabs.get(previous))
+            .cloned()
+            .map_or(ActiveTab::Agent, ActiveTab::Other);
+    }
+    if tabs.is_empty() {
+        state.workspace_tabs.remove(&state.selected_workspace);
+    }
+    state.sync_composer_owner();
+    // A closed draft's composer is never shown again (draft ids are not reused): its text,
+    // attachments and choices go with it, unless its agent is being created from them. Such a
+    // creation is marked: its agent is not selected once created, and should it fail the tab
+    // opens again with the draft (`composer::agent_create_failed`).
+    if let WorkspaceTab::NewAgent { id } = tab {
+        let key = ComposerDraftKey::draft_tab(&state.selected_workspace, *id);
+        if let Some(creation) = state.compose.creating.get_mut(&key) {
+            creation.tab_closed = true;
+        } else {
+            state.clear_composer_draft(&key);
+            state.compose.forget_draft(&key);
+        }
+    }
 }
 
 /// Dismisses the visible recoverable error banner.

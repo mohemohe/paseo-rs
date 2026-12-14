@@ -56,6 +56,11 @@ pub(crate) enum PluginPanelCommand {
         revision: u64,
         handler_id: u64,
     },
+    /// Runs a plugin composer pill's press handler (`press_composer_pill`).
+    PressComposerPill {
+        plugin_id: String,
+        pill_key: String,
+    },
     Shutdown,
 }
 
@@ -246,6 +251,10 @@ impl SupervisorState {
                 revision,
                 handler_id,
             } => self.dispatch_ui_event(&plugin_id, &panel_id, revision, handler_id),
+            PluginPanelCommand::PressComposerPill {
+                plugin_id,
+                pill_key,
+            } => self.press_composer_pill(&plugin_id, &pill_key),
             PluginPanelCommand::Shutdown => {}
         }
     }
@@ -594,6 +603,20 @@ impl SupervisorState {
             }
         }
         self.emit_snapshot();
+    }
+
+    /// Runs a composer pill's press handler; a failure shows as the plugin's error.
+    fn press_composer_pill(&mut self, plugin_id: &str, pill_key: &str) {
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return;
+        };
+        let Some(runtime) = entry.runtime.as_ref() else {
+            return;
+        };
+        if let Err(error) = runtime.press_composer_pill(pill_key) {
+            entry.error = Some(format!("Plugin composer pill failed: {error}"));
+            self.emit_snapshot();
+        }
     }
 
     fn drain_runtime_events(&mut self) {

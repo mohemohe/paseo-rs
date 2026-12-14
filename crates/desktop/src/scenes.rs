@@ -8,9 +8,13 @@ use std::collections::BTreeMap;
 use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
 use serde_json::{Value, json};
 
+use crate::composer::{self, AttachmentKind, ComposerAttachment, UploadStatus, UploadedFile};
 use crate::state::{
-    AgentStatus, ConnectionStatus, MockOutgoingAction, PluginCounterState, PluginEvent,
-    PluginRuntimeSnapshot, PluginWorkspacePanelSnapshot, State, VisibleError, sample_permission,
+    AgentStatus, ComposerDraftKey, ConnectionStatus, MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID,
+    MockOutgoingAction, PluginCounterState, PluginEvent, PluginInstallation, PluginLogEntry,
+    PluginLogStream, PluginRuntimeSnapshot, PluginStatus, PluginWorkspacePanelSnapshot,
+    SettingsSection, ShellMenu, State, TimelineKind, VisibleError, open_plugin_panel_tab,
+    open_settings, sample_permission, select_settings_section,
 };
 
 pub(crate) type SceneMutator = fn(&mut State);
@@ -25,8 +29,72 @@ pub(crate) fn session_streaming_scene(state: &mut State) {
     *state = State::default();
     let workspace_id = state.selected_workspace.clone();
     let agent_id = state.selected_agent.clone();
+    state.append_selected_entry(
+        TimelineKind::User,
+        "You",
+        "README にもフィルタの書き方を追記してください。".to_owned(),
+        false,
+    );
     state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Streaming);
-    state.append_streaming_mock_reply();
+    state.append_streaming_mock_reply(State::MOCK_README_REPLY);
+    // Fast mode and Ultracode on, so the toggles show their highlight colours.
+    if let Some(agent) = state.agent_mut(&workspace_id, &agent_id) {
+        agent.config = composer::mock_agent_config("high", true, true);
+    }
+}
+
+/// The composer with a typed prompt, a pasted image and an uploaded file.
+pub(crate) fn composer_attachments_scene(state: &mut State) {
+    *state = State::default();
+    let key = ComposerDraftKey::new(&state.selected_workspace, &state.selected_agent);
+    state
+        .selected_composer_mut()
+        .replace_text("このスクリーンショットとログを見て、原因を調べてください。".to_owned());
+    // A deterministic 48x48 thumbnail: small images finish decoding inline.
+    let (width, height) = (48u32, 48u32);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = u8::try_from(40 + x * 3).unwrap_or(u8::MAX);
+            let g = u8::try_from(90 + y * 2).unwrap_or(u8::MAX);
+            rgba.extend_from_slice(&[r, g, 160, 255]);
+        }
+    }
+    let pixels = rune::Pixels::new();
+    state
+        .compose
+        .image_cache
+        .rgba_into(&pixels, width, height, rgba);
+    composer::add_image_with_pixels(
+        state,
+        &key,
+        "screenshot.png",
+        std::sync::Arc::from(&[0u8; 2_048][..]),
+        pixels,
+    );
+    let attachments = state.compose.attachments.entry(key).or_default();
+    attachments.push(ComposerAttachment {
+        id: 900,
+        name: "daemon.log".to_owned(),
+        size: 18_432,
+        mime_type: "text/plain".to_owned(),
+        kind: AttachmentKind::File {
+            path: "/workspaces/awayuki-desktop/daemon.log".into(),
+            status: UploadStatus::Uploaded(UploadedFile {
+                id: "upload_mock_900".to_owned(),
+                file_name: "daemon.log".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                size: 18_432,
+                path: "/mock/uploads/upload_mock_900/daemon.log".to_owned(),
+            }),
+        },
+    });
+}
+
+/// The composer's model selector open above it.
+pub(crate) fn model_menu_scene(state: &mut State) {
+    *state = State::default();
+    state.open_menu = Some(ShellMenu::ComposerModel);
 }
 
 pub(crate) fn pending_permission_scene(state: &mut State) {
@@ -56,6 +124,54 @@ pub(crate) fn plugin_counter_scene(state: &mut State) {
         value: 7,
         handled_by: "mock UI state (no daemon RPC)".to_owned(),
     });
+    open_plugin_panel_tab(state, MOCK_COUNTER_PLUGIN_ID, MOCK_COUNTER_PANEL_ID);
+}
+
+/// The Settings page as the sidebar gear opens it, on 一般.
+pub(crate) fn settings_scene(state: &mut State) {
+    *state = State::default();
+    open_settings(state);
+}
+
+/// Settings → プラグイン with a second plugin that failed to load, and a log tail for the
+/// selected plugin.
+pub(crate) fn settings_plugins_scene(state: &mut State) {
+    *state = State::default();
+    state.plugins.push(PluginInstallation {
+        id: "scratch-notes".to_owned(),
+        title: "Scratch notes".to_owned(),
+        version: "1.0.0".to_owned(),
+        source: "plugins/scratch-notes".to_owned(),
+        enabled: true,
+        status: PluginStatus::Failed,
+        directory: "plugins/scratch-notes".to_owned(),
+        error: Some("server entry failed to load: SyntaxError: Unexpected token (3:14)".to_owned()),
+    });
+    state.plugin_logs.insert(
+        MOCK_COUNTER_PLUGIN_ID.to_owned(),
+        vec![
+            PluginLogEntry {
+                sequence: 0,
+                timestamp: "2026-12-12T09:30:01Z".to_owned(),
+                stream: PluginLogStream::Stdout,
+                message: "local-example server started".to_owned(),
+            },
+            PluginLogEntry {
+                sequence: 1,
+                timestamp: "2026-12-12T09:31:12Z".to_owned(),
+                stream: PluginLogStream::Stdout,
+                message: "increment handled: 0 -> 1".to_owned(),
+            },
+            PluginLogEntry {
+                sequence: 2,
+                timestamp: "2026-12-12T09:31:40Z".to_owned(),
+                stream: PluginLogStream::Stderr,
+                message: "slow RPC: increment took 212 ms".to_owned(),
+            },
+        ],
+    );
+    open_settings(state);
+    select_settings_section(state, SettingsSection::Plugins);
 }
 
 pub(crate) fn disconnected_scene(state: &mut State) {
@@ -145,7 +261,12 @@ pub(crate) fn live_counter_tree(revision: u64, value: u32, handler_id: u64) -> N
             component: HostComponentKind::View,
             key: Some("panel".to_owned()),
             props: BTreeMap::new(),
-            style: BTreeMap::from([("gap".to_owned(), json!(8.0))]),
+            // The fixture panel's `screen` style (local-plugin/client/main.tsx): it fills the tab.
+            style: BTreeMap::from([
+                ("flex".to_owned(), json!(1.0)),
+                ("padding".to_owned(), json!(24.0)),
+                ("gap".to_owned(), json!(8.0)),
+            ]),
             accessibility_role: None,
             accessibility_label: None,
             events: BTreeMap::new(),
@@ -177,14 +298,48 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         command_center_items: Vec::new(),
         composer_pills: Vec::new(),
     }];
+    open_plugin_panel_tab(state, "local-example", "counter");
+}
+
+/// 履歴 beside the sidebar, read from the mock agents.
+pub(crate) fn history_scene(state: &mut State) {
+    *state = State::default();
+    crate::sidebar_actions::open_history(state);
+}
+
+/// The 検索 overlay (⌘K) over the default shell.
+pub(crate) fn command_center_scene(state: &mut State) {
+    *state = State::default();
+    crate::sidebar_actions::toggle_command_center(state);
+}
+
+/// The top of the default turn: its prompt, the tool-call summary rows with the edits' summary
+/// expanded into its calls and the first edit's diff open (the reply after them is left out,
+/// so the rows are on screen).
+pub(crate) fn timeline_tools_scene(state: &mut State) {
+    *state = State::default();
+    let workspace_id = state.selected_workspace.clone();
+    let agent_id = state.selected_agent.clone();
+    if let Some(agent) = state.agent_mut(&workspace_id, &agent_id) {
+        agent.timeline.retain(|entry| entry.id != "entry-2");
+    }
+    crate::state::toggle_timeline_row(state, "work-entry-1-edit-a");
+    crate::state::toggle_timeline_row(state, "entry-1-edit-a");
 }
 
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
+    ("timeline-tools", timeline_tools_scene),
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
     ("disconnected", disconnected_scene),
     ("visible-error", visible_error_scene),
+    ("settings", settings_scene),
+    ("settings-plugins", settings_plugins_scene),
+    ("history", history_scene),
+    ("command-center", command_center_scene),
+    ("composer-attachments", composer_attachments_scene),
+    ("model-menu", model_menu_scene),
 ];

@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
-use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
+use paseo_daemon::{DaemonConfig, DaemonHandle};
 use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
 use paseo_desktop::state::{
     ConnectionStatus, PluginActionKind, PluginActionOutcome, PluginRuntimeSnapshot,
@@ -22,6 +22,14 @@ use paseo_protocol::{
 use tempfile::TempDir;
 use tokio::time::timeout;
 
+#[path = "support/offline_daemon.rs"]
+mod offline_daemon;
+
+/// `paseo_daemon::start_daemon` without the user's `gh` or Claude login.
+async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, paseo_daemon::DaemonError> {
+    paseo_daemon::start_daemon_with_integrations(config, offline_daemon::integrations()).await
+}
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -33,12 +41,14 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 
 fn bridge_options(home: &TempDir) -> BridgeOptions {
     BridgeOptions {
+        daemon_integrations: offline_daemon::integrations(),
         home: home.path().to_path_buf(),
         auto_start_daemon: false,
         connect_timeout: Duration::from_secs(5),
         reconnect_initial: Duration::from_millis(50),
         reconnect_max: Duration::from_millis(200),
         daemon_shutdown_timeout: Duration::from_secs(1),
+        usage_reports: true,
     }
 }
 
@@ -408,6 +418,33 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
     assert!(
         incremented_text.contains("plugin subprocess"),
         "RPC result should be rendered by the plugin panel: {incremented_text}"
+    );
+
+    // A composer pill press the plugin worker refuses surfaces as the plugin's error.
+    while bridge.events.try_recv().is_ok() {}
+    bridge
+        .commands
+        .send(BridgeCommand::PressPluginComposerPill {
+            plugin_id: "local-example".to_owned(),
+            pill_key: "no-such-pill".to_owned(),
+        })
+        .expect("press an unknown composer pill");
+    let failed = wait_for_event(&bridge.events, |event| {
+        matches!(event, BridgeEvent::PluginPanelsUpdated { plugins } if plugins.iter().any(|plugin| {
+            plugin.plugin_id == "local-example" && plugin.error.is_some()
+        }))
+    });
+    let BridgeEvent::PluginPanelsUpdated { plugins } = failed else {
+        unreachable!("matched above");
+    };
+    let error = plugins
+        .iter()
+        .find(|plugin| plugin.plugin_id == "local-example")
+        .and_then(|plugin| plugin.error.clone())
+        .expect("plugin error");
+    assert!(
+        error.starts_with("Plugin composer pill failed:") && error.contains("no-such-pill"),
+        "unexpected pill error: {error}"
     );
 
     while bridge.events.try_recv().is_ok() {}

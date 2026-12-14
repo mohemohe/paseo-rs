@@ -22,8 +22,14 @@ paseo-plugin-runtime = { version = "0.1.0", path = "../plugin-runtime" }
 paseo-plugin-ui = { version = "0.1.0", path = "../plugin-ui" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
 rune = { workspace = true, default-features = true }
+rune-kit = { workspace = true }
 serde_json = "1"
 tokio = { version = "1.50", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+# The composer's "+" menu opens the native macOS Open panel through rfd (the `rfd` that Rune's
+# own `native-file-dialog` feature wraps; that feature does not build at the pinned Rune rev).
+[target.'cfg(target_os = "macos")'.dependencies]
+rfd = { version = "0.17", default-features = false }
 
 [lints]
 workspace = true

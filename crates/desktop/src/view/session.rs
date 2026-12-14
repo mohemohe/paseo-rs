@@ -1,0 +1,1058 @@
+//! An agent tab's content: the timeline, a pending permission card and the composer.
+//!
+//! The timeline follows upstream's agent stream (`components/agent-stream/**`,
+//! `components/message.tsx`): prompts in right-aligned bubbles, replies as unboxed Markdown in
+//! the centred 820 pt column, tool calls and thoughts as collapsed rows that fold into a
+//! summary row when several follow each other, notices as tinted rows, and a footer under each
+//! finished turn with a copy button and its working time.
+
+use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
+
+use rune::{Color, Cycle, El, Icon, LocalTime, ScrollSpec, Tx, col, el, icon, memo, row, text};
+use rune_kit::{CodeFrame, Highlight, Markdown};
+
+use super::action_button;
+use crate::composer::{self, Creation, PendingRow};
+use crate::file_links;
+use crate::icons;
+use crate::sidebar_actions::open_timeline_link;
+use crate::sidebar_model::iso_millis;
+use crate::state::{
+    AgentSession, PermissionRequest, State, TimelineEntry, TimelineKind, respond_to_permission,
+    toggle_standalone_tool_row, toggle_timeline_row,
+};
+use crate::theme::{self, Theme, metrics, type_scale};
+use crate::timeline::{self, StreamItem, TimelineMarker, ToolKind, ToolStatus, TurnFooter};
+
+/// Upstream `ExpandableBadge`'s `marginHorizontal: -13`: a tool row reaches past the text
+/// column so its icon lines up with the reply text.
+const WORK_ROW_BLEED: f32 = 13.0;
+/// A sent message that holds only attachments the row does not list (upstream ja
+/// `composer.attachments` wording).
+const SENT_ATTACHMENT: &str = "添付ファイル";
+
+pub(super) fn session_content(
+    state: &State,
+    agent: &AgentSession,
+    t: &Theme,
+    chrome: super::Chrome,
+    layer: &mut Vec<El>,
+) -> El {
+    // A turn waiting on a permission is still open, as upstream's agent stays running then.
+    let items = timeline::present(&agent.timeline, agent.turn_running());
+    let mut entries = col()
+        .key("timeline-entries")
+        .w_full()
+        .max_w(metrics::CONTENT_MAX_WIDTH)
+        .px(8.0)
+        .py(16.0);
+    // Sends the daemon has not recorded yet follow the timeline (above its working indicator),
+    // as upstream's optimistic user rows do.
+    let pending = composer::pending_rows(state, &agent.id);
+    let pending_at = match items.last() {
+        Some(StreamItem::Running { .. }) => items.len() - 1,
+        _ => items.len(),
+    };
+    let mut above: Option<&StreamItem<'_>> = None;
+    for (index, item) in items.iter().enumerate() {
+        let after_pending = index == pending_at && !pending.is_empty();
+        if after_pending {
+            push_pending_rows(&mut entries, state, &pending, above, t);
+        }
+        let gap = match above {
+            // Below pending rows: a user row's gap.
+            _ if after_pending => 16.0,
+            Some(above) => timeline::gap_between(above, item),
+            None => 0.0,
+        };
+        entries.push_child(
+            col()
+                .key(format!("stream-{}", item_key(item)))
+                .w_full()
+                .pt(gap)
+                .child(stream_item(state, item, t)),
+        );
+        above = Some(item);
+    }
+    if pending_at == items.len() && !pending.is_empty() {
+        push_pending_rows(&mut entries, state, &pending, above, t);
+    }
+    let mut pane = col()
+        .key("session-pane")
+        .role("region")
+        .label("Agent session")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .key("timeline-scroll")
+                .role("log")
+                .label("Agent timeline")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .items_center()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(entries),
+        );
+    if let Some(request) = state.selected_permission_request() {
+        pane.push_child(permission_card(request, t));
+    }
+    let pane = pane.child(super::composer::composer(
+        state,
+        t,
+        chrome.composer_toolbar,
+        layer,
+    ));
+    super::composer::file_drop_zone(pane, state, t)
+}
+
+/// Messages sent to the agent that its timeline does not show yet, as user rows.
+fn push_pending_rows(
+    entries: &mut El,
+    state: &State,
+    pending: &[PendingRow<'_>],
+    above: Option<&StreamItem<'_>>,
+    t: &Theme,
+) {
+    let mut gap = match above {
+        Some(StreamItem::User(_)) => 4.0,
+        Some(_) => 16.0,
+        None => 0.0,
+    };
+    for row in pending {
+        let attachments: Vec<El> = row
+            .attachments
+            .iter()
+            .map(|attachment| super::composer::sent_attachment(state, attachment, t))
+            .collect();
+        entries.push_child(
+            col()
+                .key(format!("pending-message-{}", row.id))
+                .role("article")
+                .label(format!("You: {}", row.text))
+                .w_full()
+                .pt(gap)
+                .child(user_bubble(row.text, attachments, t)),
+        );
+        gap = 4.0;
+    }
+}
+
+/// Upstream `UserMessage`'s bubble: a right-aligned `surface3` bubble whose top-right corner is
+/// nearly square, holding the message's images and files (`media`) above its text. A message
+/// with neither text nor anything listed reads as an attachment, never as an empty bubble.
+fn user_bubble(body: &str, media: Vec<El>, t: &Theme) -> El {
+    let has_text = !body.is_empty();
+    let mut bubble = col()
+        .shrink()
+        .min_w(0.0)
+        .padding(16.0)
+        .corners([16.0, 2.0, 16.0, 16.0])
+        .fill(t.surface3);
+    if media.is_empty() && !has_text {
+        bubble.push_child(
+            text(SENT_ATTACHMENT)
+                .font(type_scale::CONTENT)
+                .color(t.foreground_muted),
+        );
+    }
+    if !media.is_empty() {
+        bubble.push_child(
+            row()
+                .flex_wrap()
+                .gap(8.0)
+                .mb(if has_text { 8.0 } else { 0.0 })
+                .children(media),
+        );
+    }
+    if has_text {
+        bubble.push_child(
+            text(body.to_owned())
+                .font(type_scale::CONTENT)
+                .color(t.foreground)
+                .wrap()
+                .selectable(true),
+        );
+    }
+    row().w_full().justify_end().child(bubble)
+}
+
+/// A draft's prompt while its agent is being created (upstream `useDraftTimeline`): the user
+/// bubble, with the attachments it was sent with, the created agent's timeline then replaces.
+pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> El {
+    let attachments: Vec<El> = creation
+        .attachments
+        .iter()
+        .map(|attachment| super::composer::sent_attachment(state, attachment, t))
+        .collect();
+    col()
+        .key("draft-pending-prompt")
+        .role("article")
+        .label(format!("You: {}", creation.prompt))
+        .w_full()
+        .max_w(metrics::CONTENT_MAX_WIDTH)
+        .px(8.0)
+        .py(16.0)
+        .child(user_bubble(&creation.prompt, attachments, t))
+}
+
+/// A stable name for a stream item, from the row it starts with.
+fn item_key(item: &StreamItem<'_>) -> String {
+    match item {
+        StreamItem::User(entry)
+        | StreamItem::Assistant { entry, .. }
+        | StreamItem::Notice(entry)
+        | StreamItem::Marker(entry) => entry.id.clone(),
+        StreamItem::Work { run, .. } => {
+            format!("work-{}", run.first().map_or("", |entry| &entry.id))
+        }
+        StreamItem::Footer(footer) => footer.key.clone(),
+        StreamItem::Running { key, .. } => key.clone(),
+    }
+}
+
+fn stream_item(state: &State, item: &StreamItem<'_>, t: &Theme) -> El {
+    match item {
+        StreamItem::User(entry) => user_message(state, entry, t),
+        StreamItem::Assistant {
+            entry,
+            streaming,
+            footer_below,
+        } => assistant_message(entry, *streaming, *footer_below, t),
+        StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t),
+        StreamItem::Notice(entry) => notice_row(entry, t),
+        StreamItem::Marker(entry) => marker_row(entry, t),
+        StreamItem::Footer(footer) => turn_footer(footer, t),
+        StreamItem::Running { key, started_ms } => {
+            running_indicator(key, *started_ms, state.live_mode, t)
+        }
+    }
+}
+
+/// When a prompt was sent, as upstream's hover row shows it (`formatMessageTimestamp`): on the
+/// user's wall clock against a daemon; mock scenes show their fixed time, as they have no clock.
+fn message_time(entry: &TimelineEntry, live_mode: bool) -> Option<String> {
+    let timestamp = entry.timestamp.as_deref()?;
+    if !live_mode {
+        return Some(entry.time.clone()).filter(|time| !time.is_empty());
+    }
+    let sent = iso_millis(timestamp)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        });
+    Some(timeline::format_message_timestamp(sent, now, LocalTime::at))
+}
+
+/// Upstream `UserMessage`: the prompt's images and text in its bubble, over a trailing row that
+/// shows its time and a copy button while the message is hovered.
+fn user_message(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
+    let live_mode = state.live_mode;
+    let mut trailing = row()
+        .key(format!("timeline-entry-{}-trailing", entry.id))
+        .w_full()
+        .h(24.0)
+        .mt(8.0)
+        .gap(8.0)
+        .center_y()
+        .justify_end()
+        .group_opacity(0.0, 1.0);
+    if let Some(time) = message_time(entry, live_mode) {
+        trailing.push_child(text(time).font(type_scale::META).color(t.foreground_muted));
+    }
+    let images: Vec<El> = entry
+        .images
+        .iter()
+        .map(|image| {
+            super::composer::image_thumbnail(
+                state
+                    .compose
+                    .message_thumbnails
+                    .get(&image.path)
+                    .map(|thumbnail| &thumbnail.pixels),
+                t,
+            )
+            .label(image.file_name.clone())
+        })
+        .collect();
+    let copy = entry.body.clone();
+    trailing.push_child(
+        super::icon_button(
+            format!("timeline-entry-{}-copy", entry.id),
+            &icons::COPY,
+            "メッセージをコピー",
+            24.0,
+            metrics::ICON_SM,
+            t.foreground_muted,
+            t,
+        )
+        .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone())),
+    );
+    col()
+        .key(format!("timeline-entry-{}", entry.id))
+        .role("article")
+        .label(format!("You: {}", entry.body))
+        .w_full()
+        .hover_group()
+        .child(user_bubble(&entry.body, images, t))
+        .child(trailing)
+}
+
+/// A digest of a reply's text for its memo. The whole text is hashed: a projection can replace
+/// a folded row's middle with other text of the same length, and hashing is cheap next to the
+/// Markdown parse a stale version would skip.
+fn body_digest(body: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Upstream `AssistantMessage`: the reply's Markdown, unboxed, 12 above and below (none below
+/// when a turn footer follows). Built once per version of the text.
+fn assistant_message(entry: &TimelineEntry, streaming: bool, footer_below: bool, t: &Theme) -> El {
+    let version = (body_digest(&entry.body), streaming, footer_below, t.dark);
+    // The memo keys what it returns with its id: the row's key.
+    memo(format!("timeline-entry-{}", entry.id), version, || {
+        let kit = theme::kit(t.dark);
+        let style = theme::markdown_style(t, &kit);
+        let (ink, hover) = (t.foreground_muted, t.interaction_highlight);
+        let reply = entry.id.clone();
+        // A linked inline-code path keeps the chip every inline code has upstream: rune-kit
+        // draws `code_link` spans without one, so a highlight paints it behind the code.
+        let chips: Vec<_> = file_links::code_link_ranges(&entry.body)
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| {
+                let chip = Highlight::new()
+                    .bg(t.surface2)
+                    .pad(4.0)
+                    .radius(3.0)
+                    .vpad(0.0)
+                    .key(format!("code-chip-{}-{index}", entry.id));
+                (range, chip)
+            })
+            .collect();
+        let markdown = Markdown::new(entry.body.clone())
+            .highlights(chips)
+            .streaming(streaming)
+            .hard_breaks(true)
+            .selectable(true)
+            .copy_source(true)
+            .on_link_tx(|state: &mut State, url: &str, _: &mut Tx| {
+                open_timeline_link(state, url);
+            })
+            .code_link(t.accent_bright, file_links::inline_code_target)
+            .text_links(0_u8, file_links::prose_links)
+            .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover))
+            .code_frame_key((t.dark, &entry.id))
+            .render(&style);
+        col()
+            .role("article")
+            .label(format!("{} message", entry.title))
+            .w_full()
+            .pt(12.0)
+            .pb(if footer_below { 0.0 } else { 12.0 })
+            .child(markdown)
+    })
+}
+
+/// A fenced code block with upstream's `BlockCopyButton`: a copy icon at its top right that
+/// shows while the block is hovered.
+fn code_card(card: El, frame: &CodeFrame<'_>, reply: &str, ink: Color, hover: Color) -> El {
+    let source = frame.source.trim_end_matches('\n').to_owned();
+    col()
+        .key(format!("code-{reply}-{}", frame.index))
+        .w_full()
+        .hover_group()
+        .child(card)
+        .child(
+            el().key(format!("code-copy-{reply}-{}", frame.index))
+                .role("button")
+                .label("コードをコピー")
+                .help("コピー")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(hover)
+                .pin(None, Some(6.0), Some(6.0), None)
+                .group_opacity(0.0, 1.0)
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(source.clone()))
+                .child(icon(&icons::COPY, metrics::ICON_SM).color(ink)),
+        )
+}
+
+/// Upstream `getToolCallIconName`.
+fn tool_icon(entry: &TimelineEntry) -> &'static Icon {
+    let Some(tool) = entry.tool.as_ref() else {
+        return &icons::BRAIN;
+    };
+    if tool.status == ToolStatus::Failed {
+        return &icons::TRIANGLE_ALERT;
+    }
+    // Upstream `resolveToolCallIconName`: a plain-text detail's own icon comes first.
+    let named = match tool.icon.as_deref() {
+        Some("wrench") => Some(&icons::WRENCH),
+        Some("square_terminal") => Some(&icons::SQUARE_TERMINAL),
+        Some("eye") => Some(&icons::EYE),
+        Some("pencil") => Some(&icons::PENCIL),
+        Some("search") => Some(&icons::SEARCH),
+        Some("bot") => Some(&icons::BOT),
+        Some("sparkles") => Some(&icons::SPARKLES),
+        Some("brain") => Some(&icons::BRAIN),
+        Some("mic_vocal") => Some(&icons::MIC_VOCAL),
+        _ => None,
+    };
+    if let Some(named) = named.filter(|_| tool.kind == ToolKind::PlainText) {
+        return named;
+    }
+    let name = tool.name.trim().to_ascii_lowercase();
+    match tool.kind {
+        ToolKind::Shell | ToolKind::WorktreeSetup => &icons::SQUARE_TERMINAL,
+        ToolKind::Read => &icons::EYE,
+        ToolKind::Edit | ToolKind::Write => &icons::PENCIL,
+        ToolKind::Search | ToolKind::Fetch => &icons::SEARCH,
+        ToolKind::SubAgent => &icons::BOT,
+        ToolKind::Plan => &icons::BRAIN,
+        _ if name == "thinking" => &icons::BRAIN,
+        _ if name == "speak" => &icons::MIC_VOCAL,
+        _ => &icons::WRENCH,
+    }
+}
+
+/// What a work row says: its label and the secondary label after it.
+fn work_labels(entry: &TimelineEntry) -> (String, Option<String>) {
+    match entry.tool.as_ref() {
+        Some(tool) => (tool.display_name.clone(), tool.summary.clone()),
+        None if entry.kind == TimelineKind::Reasoning => ("Thinking".to_owned(), None),
+        None => (entry.title.clone(), Some(entry.body.clone())),
+    }
+}
+
+/// A run of tool calls and thoughts: one collapsed row, or a summary row over several that
+/// expands into them (upstream tool-call grouping, `OverviewToolCallGroupView`). `thinking`: the
+/// run ends in the thought the running turn is still writing.
+fn work_run(state: &State, run: &[&TimelineEntry], thinking: bool, t: &Theme) -> El {
+    let [entry] = run else {
+        let key = format!("work-{}", run.first().map_or("", |entry| &entry.id));
+        let expanded = state.timeline_expanded.contains(&key);
+        let summary = timeline::work_summary(run);
+        // Upstream `buildOverviewGroup`'s `isLoading`: a call still runs, or a thought is
+        // still being written.
+        let running = thinking
+            || run.iter().any(|entry| {
+                entry
+                    .tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.status == ToolStatus::Running)
+            });
+        let mut group = col()
+            .key(key.clone())
+            .role("group")
+            .self_stretch()
+            .mx(-WORK_ROW_BLEED)
+            .child(work_header(
+                &key,
+                None,
+                &icons::WRENCH,
+                summary,
+                None,
+                WorkState {
+                    expanded,
+                    failed: false,
+                    running,
+                    // Upstream passes `borderlessWhenExpanded` for a group's header.
+                    borderless: true,
+                },
+                t,
+            ));
+        if expanded {
+            // Upstream `IndentRail`: the calls inset under the summary behind a 1 pt rule that
+            // lines up with the summary's glyph.
+            let mut rail = col()
+                .self_stretch()
+                .ml(1.0)
+                .pl(20.0)
+                .border_sides([0.0, 0.0, 0.0, 1.0], t.border);
+            let last = run.len() - 1;
+            for (index, entry) in run.iter().enumerate() {
+                rail.push_child(tool_row(
+                    state,
+                    entry,
+                    WorkRow {
+                        thinking: thinking && index == last,
+                        standalone: false,
+                    },
+                    t,
+                ));
+            }
+            group.push_child(
+                col()
+                    .key(format!("{key}-calls"))
+                    .w_full()
+                    .max_h(400.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .pt(4.0)
+                    .px(WORK_ROW_BLEED)
+                    .child(rail),
+            );
+        }
+        return group;
+    };
+    tool_row(
+        state,
+        entry,
+        WorkRow {
+            thinking,
+            standalone: true,
+        },
+        t,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct WorkState {
+    expanded: bool,
+    failed: bool,
+    running: bool,
+    /// The expanded header stands alone as a pill over a borderless detail (upstream
+    /// `borderlessWhenExpanded`, a summary's header) rather than topping a card.
+    borderless: bool,
+}
+
+/// Upstream's chevron is `chevron-right` at 12 scaled by 1.3.
+const WORK_CHEVRON: f32 = metrics::ICON_XS * 1.3;
+
+/// Upstream `ExpandableBadge`'s pressable header: a 1 pt clear border and 8 pt of padding, a
+/// 22 pt icon slot (a chevron under the pointer and while expanded), the label and its
+/// secondary label, 14 pt muted (in the foreground colour under the pointer or expanded).
+/// Toggling holds the header where it is on screen (upstream `useDisclosureHold`); a lone call's
+/// toggle also opens or closes the group it will head (`group`) once a second call follows it.
+fn work_header(
+    key: &str,
+    group: Option<String>,
+    glyph: &'static Icon,
+    label: String,
+    secondary: Option<String>,
+    work: WorkState,
+    t: &Theme,
+) -> El {
+    let ink = if work.expanded {
+        t.foreground
+    } else {
+        t.foreground_muted
+    };
+    let glyph_ink = if work.failed {
+        t.destructive.alpha(0.8)
+    } else {
+        ink
+    };
+    // Upstream `labelLoading`: a running call's label is the foreground colour at 72%.
+    let label_ink = if work.running { t.foreground } else { ink };
+    // Upstream shows the chevron in place of the glyph while the row is hovered or expanded.
+    let (glyph_shown, chevron_shown) = if work.expanded {
+        (0.0, 1.0)
+    } else {
+        (1.0, 0.0)
+    };
+    let chevron_inset = (22.0 - WORK_CHEVRON) / 2.0;
+    let a11y = match &secondary {
+        Some(secondary) => format!("{label} {secondary}"),
+        None => label.clone(),
+    };
+    let toggle = key.to_owned();
+    let header_key = format!("{key}-toggle");
+    let hold = header_key.clone();
+    let mut header = row()
+        .key(header_key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .w_full()
+        .px(9.0)
+        .py(5.0)
+        .center_y()
+        .radius(8.0)
+        .hover_group()
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            tx.keep_on_screen(hold.clone());
+            match &group {
+                Some(group) => toggle_standalone_tool_row(state, &toggle, group),
+                None => toggle_timeline_row(state, &toggle),
+            }
+        })
+        .child(
+            // Upstream `iconBadge`'s `marginRight: spacing[1]`.
+            el().size(22.0, 22.0)
+                .mr(4.0)
+                .center()
+                .child(
+                    icon(glyph, metrics::ICON_XS)
+                        .color(glyph_ink)
+                        .group_opacity(glyph_shown, 0.0),
+                )
+                .child(
+                    icon(&icons::CHEVRON_RIGHT, WORK_CHEVRON)
+                        .color(t.foreground)
+                        .absolute(chevron_inset, chevron_inset)
+                        .rotate(if work.expanded {
+                            std::f32::consts::FRAC_PI_2
+                        } else {
+                            0.0
+                        })
+                        .group_opacity(chevron_shown, 1.0),
+                ),
+        )
+        .child(
+            text(label)
+                .font(type_scale::BASE)
+                .color(label_ink)
+                .group_color(t.foreground)
+                .opacity(if work.running { 0.72 } else { 1.0 }),
+        );
+    if let Some(secondary) = secondary {
+        header.push_child(
+            text(secondary)
+                .font(type_scale::BASE)
+                .color(ink)
+                .group_color(t.foreground)
+                .ml(8.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    if work.expanded {
+        // Upstream `pressableExpanded`: attached to the detail card under it, its 1 pt border
+        // drawn so the two read as one card (`pressableExpandedAttached`), or a lone pill
+        // (`pressableExpandedDetached`, a full radius the renderer clamps to half the height).
+        header = header.fill(t.surface_hover);
+        header = if work.borderless {
+            header.radius(999.0)
+        } else {
+            header.corners([8.0, 8.0, 0.0, 0.0]).border(1.0, t.border)
+        };
+    }
+    header
+}
+
+/// Where a tool row sits.
+#[derive(Clone, Copy)]
+struct WorkRow {
+    /// A thought the running turn is still writing.
+    thinking: bool,
+    /// The row stands alone rather than inside an expanded summary.
+    standalone: bool,
+}
+
+/// Upstream `ToolCall`'s `maxDetailHeight`: 400 for a lone call, and
+/// `GROUPED_TOOL_CALL_DETAIL_MAX_HEIGHT` inside a summary.
+fn detail_max_height(standalone: bool) -> f32 {
+    if standalone { 400.0 } else { 200.0 }
+}
+
+/// One tool call or thought: its header, and while expanded the card under it with what the
+/// call did (its command and output, its diff or content, its error).
+fn tool_row(state: &State, entry: &TimelineEntry, place: WorkRow, t: &Theme) -> El {
+    let WorkRow {
+        thinking,
+        standalone,
+    } = place;
+    let key = entry.id.clone();
+    let expanded = state.timeline_expanded.contains(&key);
+    let (label, secondary) = work_labels(entry);
+    let status = entry.tool.as_ref().map(|tool| tool.status);
+    let mut row_el = col()
+        .key(format!("timeline-entry-{}", entry.id))
+        .role("group")
+        .label(format!("{}: {}", entry.title, entry.body))
+        .self_stretch()
+        .mx(-WORK_ROW_BLEED)
+        .child(work_header(
+            &key,
+            // A group takes its first call's id (`work-{id}`, as `work_run` keys it).
+            standalone.then(|| format!("work-{key}")),
+            tool_icon(entry),
+            label,
+            secondary,
+            WorkState {
+                expanded,
+                failed: status == Some(ToolStatus::Failed),
+                running: status == Some(ToolStatus::Running)
+                    || (thinking && entry.kind == TimelineKind::Reasoning),
+                borderless: false,
+            },
+            t,
+        ));
+    if expanded {
+        row_el.push_child(work_detail(entry, detail_max_height(standalone), t));
+    }
+    row_el
+}
+
+/// Upstream `ToolCallDetails`: a shell call's `$ command` and output, an edit's diff, a read or
+/// write's content (its path is already in the header), or another call's label and output.
+fn work_detail(entry: &TimelineEntry, max_height: f32, t: &Theme) -> El {
+    let mut card = col()
+        .key(format!("{}-detail", entry.id))
+        .w_full()
+        .max_h(max_height)
+        .scroll(ScrollSpec::default())
+        .border_sides([0.0, 1.0, 1.0, 1.0], t.border)
+        .corners([0.0, 0.0, 8.0, 8.0])
+        .padding(12.0)
+        .gap(6.0);
+    let mono = |value: String, color: Color| {
+        text(value)
+            .font(type_scale::CODE)
+            .color(color)
+            .w_full()
+            .wrap()
+            .selectable(true)
+    };
+    let Some(tool) = entry.tool.as_ref() else {
+        return card.child(
+            text(entry.body.clone())
+                .font(type_scale::BASE)
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap()
+                .selectable(true),
+        );
+    };
+    let path_in_header = matches!(tool.kind, ToolKind::Edit | ToolKind::Read | ToolKind::Write);
+    if tool.kind == ToolKind::Shell
+        && let Some(command) = &tool.summary
+    {
+        // Upstream `ShellDetailSection`: `$ command`, then the output after a blank line.
+        let command = command.trim_end_matches('\n');
+        let shell = match tool
+            .detail
+            .as_deref()
+            .map(|output| output.trim_start_matches('\n'))
+        {
+            Some(output) if !output.is_empty() => format!("$ {command}\n\n{output}"),
+            _ => format!("$ {command}"),
+        };
+        card.push_child(mono(shell, t.foreground));
+    } else if let Some(summary) = tool.summary.as_ref().filter(|_| !path_in_header) {
+        card.push_child(mono(summary.clone(), t.foreground));
+    }
+    if let Some(detail) = tool
+        .detail
+        .as_ref()
+        .filter(|_| tool.kind != ToolKind::Shell || tool.summary.is_none())
+    {
+        if tool.kind == ToolKind::Edit {
+            let mut diff = col().w_full();
+            for line in detail.lines() {
+                let color = if line.starts_with('+') {
+                    t.diff_addition
+                } else if line.starts_with('-') {
+                    t.diff_deletion
+                } else {
+                    t.foreground_muted
+                };
+                diff.push_child(mono(line.to_owned(), color));
+            }
+            card.push_child(diff);
+        } else {
+            card.push_child(mono(detail.clone(), t.foreground_muted));
+        }
+    }
+    if let Some(error) = &tool.error {
+        card.push_child(mono(error.clone(), t.destructive));
+    }
+    let summary_shown = tool.summary.is_some() && !path_in_header;
+    if !summary_shown && tool.detail.is_none() && tool.error.is_none() {
+        // Nothing else to show: the path the header names, or the call's status.
+        let fallback = tool.summary.clone().unwrap_or_else(|| entry.body.clone());
+        card.push_child(mono(fallback, t.foreground_muted));
+    }
+    card
+}
+
+/// Upstream notification and error rows: a tinted, rounded row with the level's icon.
+fn notice_row(entry: &TimelineEntry, t: &Theme) -> El {
+    let level = entry.notice.unwrap_or(timeline::NoticeLevel::Info);
+    let (fill, ink) = theme::notice_colors(t, level);
+    let glyph = match level {
+        timeline::NoticeLevel::Info => &icons::INFO,
+        timeline::NoticeLevel::Warning => &icons::TRIANGLE_ALERT,
+        timeline::NoticeLevel::Error => &icons::CIRCLE_X,
+    };
+    row()
+        .key(format!("timeline-entry-{}", entry.id))
+        .role(if level == timeline::NoticeLevel::Error {
+            "alert"
+        } else {
+            "note"
+        })
+        .label(format!("{}: {}", entry.title, entry.body))
+        .w_full()
+        .radius(6.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .items_start()
+        .fill(fill)
+        .child(icon(glyph, metrics::ICON_MD).color(ink).mt(2.0))
+        .child(
+            text(entry.body.clone())
+                .font(type_scale::BASE)
+                .color(t.foreground)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap()
+                .selectable(true),
+        )
+}
+
+/// A divider row such as upstream's compaction marker: rules either side of a muted label.
+fn marker_row(entry: &TimelineEntry, t: &Theme) -> El {
+    let glyph = match entry.marker {
+        Some(TimelineMarker::Compaction(_)) => &icons::SCISSORS,
+        Some(TimelineMarker::ProviderSwitch) => &icons::ARROW_RIGHT_LEFT,
+        None => &icons::INFO,
+    };
+    let rule = || el().h(1.0).grow(1.0).fill(t.border);
+    row()
+        .key(format!("timeline-entry-{}", entry.id))
+        .role("note")
+        .label(format!("{}: {}", entry.title, entry.body))
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .center_y()
+        .gap(8.0)
+        .child(rule())
+        .child(icon(glyph, metrics::ICON_XS).color(t.foreground_muted))
+        .child(
+            text(entry.body.clone())
+                .font(type_scale::META)
+                .color(t.foreground_muted),
+        )
+        .child(rule())
+}
+
+/// Upstream `TurnFooter` under a finished turn: copy the turn's reply, and how long it worked.
+/// Upstream's fork menu is left out: forking a conversation is not supported here.
+fn turn_footer(footer: &TurnFooter, t: &Theme) -> El {
+    let mut content = row()
+        .key(footer.key.clone())
+        .role("group")
+        .label("Turn footer")
+        .h(24.0)
+        .gap(8.0)
+        .center_y();
+    if let Some(copy) = &footer.copy_text {
+        let copy = copy.clone();
+        content.push_child(
+            super::icon_button(
+                format!("{}-copy", footer.key),
+                &icons::COPY,
+                "ターンをコピー",
+                24.0,
+                metrics::ICON_SM,
+                t.foreground_muted,
+                t,
+            )
+            // Upstream `copyButton`'s `marginLeft: -4` lines the glyph up with the text.
+            .ml(-4.0)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone())),
+        );
+    }
+    if let Some(duration) = &footer.duration {
+        content.push_child(
+            text(format!("作業時間 {duration}"))
+                .key(format!("{}-duration", footer.key))
+                .font(type_scale::META)
+                .color(t.foreground_muted),
+        );
+    }
+    col().w_full().pt(4.0).pb(32.0).child(content)
+}
+
+/// Upstream `SYNCED_LOADER_OPACITY_STATES`: each of the six steps' opacity of each dot.
+const LOADER_STEPS: [[f32; 6]; 6] = [
+    [1.0, 0.0, 0.78, 0.0, 0.56, 0.34],
+    [0.78, 1.0, 0.56, 0.0, 0.34, 0.0],
+    [0.56, 0.78, 0.34, 1.0, 0.0, 0.0],
+    [0.34, 0.56, 0.0, 0.78, 0.0, 1.0],
+    [0.0, 0.34, 0.0, 0.56, 1.0, 0.78],
+    [0.0, 0.0, 1.0, 0.34, 0.78, 0.56],
+];
+
+/// Upstream `SYNCED_LOADER_DURATION_MS`, in seconds.
+const LOADER_PERIOD: f32 = 0.95;
+
+/// Each dot's loop: it holds each step's opacity for a sixth of the period and then jumps, as
+/// upstream's `step-end` keyframes do.
+static LOADER_STOPS: LazyLock<[Vec<(f32, f32)>; 6]> = LazyLock::new(|| {
+    std::array::from_fn(|dot| {
+        let steps = LOADER_STEPS.len();
+        let mut stops = Vec::with_capacity(steps * 2 + 1);
+        for (step, opacities) in LOADER_STEPS.iter().enumerate() {
+            let from = step as f32 / steps as f32;
+            let to = (step + 1) as f32 / steps as f32;
+            stops.push((from, opacities[dot]));
+            stops.push((to - 0.001, opacities[dot]));
+        }
+        stops.push((1.0, LOADER_STEPS[0][dot]));
+        stops
+    })
+});
+
+/// Upstream `SyncedLoader`: six dots in a 2 × 3 grid filling `size` on its long axis, blinking
+/// through their steps together.
+fn synced_loader(size: f32, ink: Color) -> El {
+    let gap = (size * 0.12).round().max(1.0);
+    let dot = ((size - gap * 2.0) / 3.0).max(2.0);
+    let left = (size - (dot * 2.0 + gap)) / 2.0;
+    let top = (size - (dot * 3.0 + gap * 2.0)) / 2.0;
+    let mut loader = el()
+        .role("progressbar")
+        .label("Working")
+        .size(size, size)
+        .pixel_snap(false);
+    for index in 0..LOADER_STEPS.len() {
+        let stops: &'static [(f32, f32)] = &LOADER_STOPS[index];
+        let (column, line) = ((index % 2) as f32, (index / 2) as f32);
+        loader.push_child(
+            el().key(format!("dot-{index}"))
+                .absolute(left + column * (dot + gap), top + line * (dot + gap))
+                .size(dot, dot)
+                .radius(dot / 2.0)
+                .fill(ink)
+                .a11y_hidden()
+                .cycle(Cycle {
+                    period: LOADER_PERIOD,
+                    phase: 0.0,
+                    stops,
+                    still: LOADER_STEPS[0][index],
+                    // Six steps a period: sampled well above that, never at the display rate.
+                    fps: 30.0,
+                }),
+        );
+    }
+    loader
+}
+
+/// Upstream's working indicator under a turn still running (`WorkingIndicator` in the footer
+/// slot): the 14 pt synced loader and, live and when the prompt's time is known, how long the
+/// turn has run, ticking each second.
+fn running_indicator(key: &str, started_ms: Option<i64>, live_mode: bool, t: &Theme) -> El {
+    let label = if live_mode {
+        "Streaming live agent output"
+    } else {
+        "Streaming deterministic mock response"
+    };
+    let mut content = row()
+        .key(key.to_owned())
+        .role("status")
+        .label(label)
+        .h(24.0)
+        .gap(12.0)
+        .center_y()
+        .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0));
+    // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
+    if let Some(started) = started_ms.filter(|_| live_mode) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            });
+        content.push_child(
+            text(timeline::format_duration(now - started))
+                .key(format!("{key}-elapsed"))
+                .font(type_scale::META.features("'tnum' 1"))
+                .color(t.foreground_muted),
+        );
+    }
+    col().w_full().pt(4.0).pb(32.0).child(content)
+}
+
+fn permission_card(request: &PermissionRequest, t: &Theme) -> El {
+    col()
+        .key("permission-card")
+        .role("group")
+        .label(format!(
+            "Pending permission request for {}",
+            request.tool_name
+        ))
+        .w_full()
+        .max_w(metrics::CONTENT_MAX_WIDTH)
+        .padding(12.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(t.status_warning_tint)
+        .border(1.0, t.status_warning)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text("Permission requested")
+                        .font(type_scale::BASE_MEDIUM)
+                        .color(t.foreground),
+                )
+                .child(
+                    text(request.tool_name.clone())
+                        .key("permission-tool")
+                        .font(type_scale::CODE)
+                        .color(t.status_warning),
+                ),
+        )
+        .child(
+            text(request.summary.clone())
+                .key("permission-summary")
+                .font(type_scale::BASE)
+                .color(t.foreground)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(request.detail.clone())
+                .key("permission-detail")
+                .font(type_scale::CODE)
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(action_button(
+                    "permission-deny",
+                    "Deny",
+                    "Deny permission request",
+                    true,
+                    t.destructive,
+                    Color::WHITE,
+                    |state, _| respond_to_permission(state, false),
+                ))
+                .child(action_button(
+                    "permission-approve",
+                    "Approve",
+                    "Approve permission request",
+                    true,
+                    t.accent,
+                    t.accent_foreground,
+                    |state, _| respond_to_permission(state, true),
+                )),
+        )
+}

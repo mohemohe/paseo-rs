@@ -1,0 +1,1019 @@
+//! What the sidebar, the header's split buttons, the 履歴 page and the 検索 overlay do. Live mode
+//! sends bridge commands and never mutates daemon-owned data optimistically; mock mode records
+//! the intent in `outgoing_actions` and applies it to the deterministic state.
+
+use rune::{PointerPress, TextEdit, Tx};
+
+use crate::bridge::BridgeCommand;
+use crate::sidebar_model::{self, ProjectInfo};
+use crate::state::{
+    AgentStatus, CommandCenter, GitAction, GitActionState, GitActionStatus, GitSummary,
+    HistoryEntry, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection, ShellMenu,
+    State, VisibleError, Workspace, open_new_agent_tab, open_settings, select_agent,
+    select_settings_section, select_workspace,
+};
+use crate::{editors, file_links};
+
+/// The group key of the pinned section in `expanded_groups`.
+pub(crate) const PINNED_GROUP: &str = "pinned";
+
+fn send(state: &State, command: BridgeCommand) -> bool {
+    state
+        .bridge_commands
+        .as_ref()
+        .is_some_and(|commands| commands.send(command).is_ok())
+}
+
+fn bridge_unavailable(state: &mut State, title: &str) {
+    state.visible_error = Some(VisibleError {
+        title: title.to_owned(),
+        message: if state.is_connected() {
+            "The daemon bridge is not available".to_owned()
+        } else {
+            "The desktop is not connected to the daemon".to_owned()
+        },
+    });
+}
+
+/// A deterministic, increasing ISO timestamp for mock mutations.
+fn mock_now(state: &mut State) -> String {
+    state.mock_clock += 1;
+    let minutes = state.mock_clock / 60;
+    let seconds = state.mock_clock % 60;
+    format!("2026-12-12T{:02}:{minutes:02}:{seconds:02}Z", 12)
+}
+
+/// Selects a sidebar row's workspace and shows the workspace page.
+pub(crate) fn open_workspace(state: &mut State, workspace_id: &str) {
+    state.page = Page::Workspace;
+    state.row_menu = None;
+    select_workspace(state, workspace_id);
+}
+
+/// Shows or hides a group's rows past its limit.
+pub(crate) fn toggle_group_expanded(state: &mut State, key: &str) {
+    if !state.expanded_groups.remove(key) {
+        state.expanded_groups.insert(key.to_owned());
+    }
+}
+
+pub(crate) fn open_row_menu(state: &mut State, workspace_id: &str, point: Option<PointerPress>) {
+    state.open_menu = None;
+    state.row_menu = Some(RowMenu {
+        workspace_id: workspace_id.to_owned(),
+        point,
+    });
+}
+
+pub(crate) fn close_row_menu(state: &mut State) {
+    state.row_menu = None;
+}
+
+/// Pins or unpins a workspace (`workspace.pin.set.request`). The pinned section moves once the
+/// daemon's `workspace_update` arrives.
+pub(crate) fn set_workspace_pinned(state: &mut State, workspace_id: &str, pinned: bool) {
+    state.row_menu = None;
+    if !state
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.id == workspace_id)
+    {
+        return;
+    }
+    if state.live_mode {
+        if state.pin_pending.contains(workspace_id) {
+            return;
+        }
+        if !state.is_connected() {
+            bridge_unavailable(state, "ピン留めを変更できません");
+            return;
+        }
+        if send(
+            state,
+            BridgeCommand::SetWorkspacePinned {
+                workspace_id: workspace_id.to_owned(),
+                pinned,
+            },
+        ) {
+            state.pin_pending.insert(workspace_id.to_owned());
+        } else {
+            bridge_unavailable(state, "ピン留めを変更できません");
+        }
+        return;
+    }
+    state
+        .outgoing_actions
+        .push(MockOutgoingAction::WorkspacePinSet {
+            workspace_id: workspace_id.to_owned(),
+            pinned,
+        });
+    let pinned_at = pinned.then(|| mock_now(state));
+    if let Some(workspace) = state
+        .workspaces
+        .iter_mut()
+        .find(|workspace| workspace.id == workspace_id)
+    {
+        workspace.pinned_at = pinned_at;
+    }
+}
+
+/// The daemon answered a pin change.
+pub(crate) fn finish_workspace_pin(state: &mut State, workspace_id: &str, error: Option<String>) {
+    state.pin_pending.remove(workspace_id);
+    if let Some(message) = error {
+        state.visible_error = Some(VisibleError {
+            title: "ピン留めを変更できませんでした".to_owned(),
+            message,
+        });
+    }
+}
+
+/// The project the top "新しいワークスペース" row creates in: the selected workspace's project,
+/// else the first project the sidebar lists.
+pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
+    if let Some(workspace) = state.selected_workspace() {
+        return Some(project_of(workspace));
+    }
+    let groups = sidebar_model::sidebar_groups(&state.workspaces, &state.projects);
+    groups
+        .pinned
+        .first()
+        .map(|workspace| project_of(workspace))
+        .or_else(|| {
+            groups.projects.first().map(|group| ProjectInfo {
+                id: group.key.clone(),
+                name: group.name.clone(),
+                root_path: group.root_path.clone(),
+                view_key: group.avatar_key.clone(),
+            })
+        })
+}
+
+fn project_of(workspace: &Workspace) -> ProjectInfo {
+    ProjectInfo {
+        id: sidebar_model::project_key(workspace),
+        name: workspace.project_name.clone(),
+        root_path: if workspace.project_root_path.is_empty() {
+            workspace.path.clone()
+        } else {
+            workspace.project_root_path.clone()
+        },
+        view_key: String::new(),
+    }
+}
+
+/// The top row's "新しいワークスペース". With no project yet, it adds one first.
+pub(crate) fn new_workspace(state: &mut State) {
+    match current_project(state) {
+        Some(project) => create_workspace_in_project(state, &project.id, &project.root_path),
+        None => add_project(state),
+    }
+}
+
+/// The footer's and 検索's "プロジェクトを追加": asks for a folder (AppleScript `choose
+/// folder`, as the desktop has no native folder picker) and creates a directory workspace
+/// there (`workspace.create.request` without a project id), which registers the folder as a
+/// project on the host. Upstream adds the project alone with `project.add.request`.
+pub(crate) fn add_project(state: &mut State) {
+    state.row_menu = None;
+    state.open_menu = None;
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::AddProjectRequested);
+        return;
+    }
+    if state.creating_workspace.is_some() {
+        return;
+    }
+    let Some(commands) = state
+        .bridge_commands
+        .clone()
+        .filter(|_| state.is_connected())
+    else {
+        bridge_unavailable(state, "プロジェクトを追加できません");
+        return;
+    };
+    std::thread::spawn(move || {
+        // A cancelled chooser adds nothing; the creation's outcome arrives as a bridge event.
+        if let Some(path) = choose_folder("プロジェクトを追加") {
+            let _ = commands.send(BridgeCommand::CreateWorkspace {
+                project_id: None,
+                path,
+            });
+        }
+    });
+}
+
+/// The folder the user picked in macOS's standard folder chooser, or `None` when cancelled.
+fn choose_folder(prompt: &str) -> Option<String> {
+    let script = format!(
+        "POSIX path of (choose folder with prompt \"{}\")",
+        prompt.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let output = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let path = match path.strip_suffix('/') {
+        Some(trimmed) if !trimmed.is_empty() => trimmed.to_owned(),
+        _ => path,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+/// Upstream's new-workspace flow with its default "local" isolation: a directory workspace in
+/// the project's root (`workspace.create.request`), then a draft agent tab in it.
+pub(crate) fn create_workspace_in_project(state: &mut State, project_id: &str, root_path: &str) {
+    state.row_menu = None;
+    state.open_menu = None;
+    if root_path.is_empty() {
+        return;
+    }
+    if state.live_mode {
+        if state.creating_workspace.is_some() {
+            return;
+        }
+        if !state.is_connected() {
+            bridge_unavailable(state, "新しいワークスペースを作成できません");
+            return;
+        }
+        let project_id =
+            (!project_id.is_empty() && !project_id.starts_with('/')).then(|| project_id.to_owned());
+        if send(
+            state,
+            BridgeCommand::CreateWorkspace {
+                project_id,
+                path: root_path.to_owned(),
+            },
+        ) {
+            state.creating_workspace = Some(root_path.to_owned());
+        } else {
+            bridge_unavailable(state, "新しいワークスペースを作成できません");
+        }
+        return;
+    }
+    state
+        .outgoing_actions
+        .push(MockOutgoingAction::WorkspaceCreateRequested {
+            project_id: project_id.to_owned(),
+            path: root_path.to_owned(),
+        });
+    let template = state
+        .workspaces
+        .iter()
+        .find(|workspace| sidebar_model::project_key(workspace) == project_id)
+        .cloned();
+    let project = state
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .cloned();
+    let created_at = mock_now(state);
+    let id = format!("ws-new-{}", state.mock_clock);
+    let mut workspace = Workspace {
+        id: id.clone(),
+        name: "新しいワークスペース".to_owned(),
+        project_id: project_id.to_owned(),
+        project_root_path: root_path.to_owned(),
+        path: root_path.to_owned(),
+        created_at: Some(created_at),
+        ..Workspace::default()
+    };
+    if let Some(template) = template {
+        workspace.project_name = template.project_name;
+        workspace.kind = template.kind;
+        workspace.branch = template.branch;
+        workspace.git = template.git.map(|_| Default::default());
+    } else if let Some(project) = project {
+        workspace.project_name = project.name;
+    }
+    state.workspaces.push(workspace);
+    show_created_workspace(state, &id);
+}
+
+/// The daemon created a workspace: select it with a draft agent tab once the directory has it.
+pub(crate) fn workspace_created(state: &mut State, workspace_id: &str) {
+    state.creating_workspace = None;
+    state.open_created_workspace = Some(workspace_id.to_owned());
+    open_created_workspace_if_listed(state);
+}
+
+/// Opens the created workspace when the directory lists it (called after every directory
+/// replacement too).
+pub(crate) fn open_created_workspace_if_listed(state: &mut State) {
+    let Some(workspace_id) = state.open_created_workspace.clone() else {
+        return;
+    };
+    if state
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.id == workspace_id)
+    {
+        state.open_created_workspace = None;
+        show_created_workspace(state, &workspace_id);
+    }
+}
+
+fn show_created_workspace(state: &mut State, workspace_id: &str) {
+    state.page = Page::Workspace;
+    select_workspace(state, workspace_id);
+    if state.selected_workspace == workspace_id {
+        open_new_agent_tab(state);
+    }
+}
+
+pub(crate) fn workspace_create_failed(state: &mut State, message: String) {
+    state.creating_workspace = None;
+    state.visible_error = Some(VisibleError {
+        title: "ワークスペースを作成できませんでした".to_owned(),
+        message,
+    });
+}
+
+/// 履歴: shows the agent history page and reads it (`fetch_agents` including archived agents).
+pub(crate) fn open_history(state: &mut State) {
+    state.row_menu = None;
+    state.open_menu = None;
+    state.page = Page::History;
+    if state.live_mode {
+        if matches!(state.history, HistoryState::Loading) {
+            return;
+        }
+        if !state.is_connected() {
+            state.history = HistoryState::Failed("デーモンに接続されていません".to_owned());
+            return;
+        }
+        state.history = if send(state, BridgeCommand::FetchHistory) {
+            HistoryState::Loading
+        } else {
+            HistoryState::Failed("The daemon bridge is not available".to_owned())
+        };
+        return;
+    }
+    state
+        .outgoing_actions
+        .push(MockOutgoingAction::HistoryRequested);
+    state.history = HistoryState::Loaded(mock_history(state));
+}
+
+fn mock_history(state: &State) -> Vec<HistoryEntry> {
+    let mut entries: Vec<HistoryEntry> = state
+        .workspaces
+        .iter()
+        .flat_map(|workspace| {
+            workspace.agents.iter().map(move |agent| HistoryEntry {
+                agent_id: agent.id.clone(),
+                workspace_id: Some(workspace.id.clone()),
+                title: agent.title.clone(),
+                provider: agent.provider.clone(),
+                status_label: history_status_label(agent.status).to_owned(),
+                archived: false,
+                cwd: workspace.path.clone(),
+                updated: agent.activity_at.clone(),
+            })
+        })
+        .collect();
+    entries.push(HistoryEntry {
+        agent_id: "agent-archived".to_owned(),
+        workspace_id: None,
+        title: "Investigate bookmarks pagination".to_owned(),
+        provider: "Claude Code".to_owned(),
+        status_label: "クローズ".to_owned(),
+        archived: true,
+        cwd: "/workspaces/awayuki-desktop".to_owned(),
+        updated: "2026-12-01T08:00:00Z".to_owned(),
+    });
+    entries.sort_by(|left, right| {
+        sidebar_model::iso_millis(&right.updated).cmp(&sidebar_model::iso_millis(&left.updated))
+    });
+    for entry in &mut entries {
+        entry.updated = display_timestamp(&entry.updated);
+    }
+    entries
+}
+
+/// Upstream ja `agentList.status.*` for a desktop agent status.
+pub(crate) fn history_status_label(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Idle => "アイドル",
+        AgentStatus::Streaming | AgentStatus::WaitingForPermission => "実行中",
+        AgentStatus::Error => "エラー",
+    }
+}
+
+/// `2026-12-12T05:07:57Z` → `2026-12-12 05:07`.
+pub(crate) fn display_timestamp(value: &str) -> String {
+    match value.split_once('T') {
+        Some((date, time)) => format!("{date} {}", time.get(..5).unwrap_or(time)),
+        None => value.to_owned(),
+    }
+}
+
+pub(crate) fn finish_history(state: &mut State, result: Result<Vec<HistoryEntry>, String>) {
+    state.history = match result {
+        Ok(entries) => HistoryState::Loaded(entries),
+        Err(message) => HistoryState::Failed(message),
+    };
+}
+
+/// Opens a history entry's agent when its workspace is listed; archived agents only show.
+pub(crate) fn open_history_entry(state: &mut State, agent_id: &str) {
+    let target = state.workspaces.iter().find_map(|workspace| {
+        workspace
+            .agents
+            .iter()
+            .any(|agent| agent.id == agent_id)
+            .then(|| workspace.id.clone())
+    });
+    if let Some(workspace_id) = target {
+        state.page = Page::Workspace;
+        select_agent(state, &workspace_id, agent_id);
+    }
+}
+
+/// One result of the 検索 overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CommandResult {
+    Workspace {
+        workspace_id: String,
+        title: String,
+        subtitle: String,
+    },
+    Agent {
+        workspace_id: String,
+        agent_id: String,
+        title: String,
+        subtitle: String,
+    },
+    NewWorkspace,
+    AddProject,
+}
+
+impl CommandResult {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Workspace { workspace_id, .. } => {
+                format!("command-center-workspace-{workspace_id}")
+            }
+            Self::Agent { agent_id, .. } => format!("command-center-agent-{agent_id}"),
+            Self::NewWorkspace => "command-center-action-new-workspace".to_owned(),
+            Self::AddProject => "command-center-action-add-project".to_owned(),
+        }
+    }
+}
+
+fn matches_query(query: &str, fields: &[&str]) -> bool {
+    query.is_empty()
+        || fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(query))
+}
+
+/// The overlay's results for its query: workspaces in sidebar order, their agents, then actions.
+pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
+    let query = state
+        .command_center
+        .as_ref()
+        .map(|center| center.query.text.trim().to_lowercase())
+        .unwrap_or_default();
+    let groups = sidebar_model::sidebar_groups(&state.workspaces, &state.projects);
+    let ordered: Vec<&Workspace> = groups
+        .pinned
+        .iter()
+        .copied()
+        .chain(
+            groups
+                .projects
+                .iter()
+                .flat_map(|group| group.workspaces.iter().copied()),
+        )
+        .collect();
+    let mut results = Vec::new();
+    for workspace in &ordered {
+        let title = workspace.display_title().to_owned();
+        let branch = workspace.branch.clone().unwrap_or_default();
+        if matches_query(&query, &[&title, &workspace.project_name, &branch]) {
+            results.push(CommandResult::Workspace {
+                workspace_id: workspace.id.clone(),
+                title,
+                subtitle: workspace.project_name.clone(),
+            });
+        }
+    }
+    for workspace in &ordered {
+        for agent in &workspace.agents {
+            if matches_query(&query, &[&agent.title, &agent.provider]) {
+                results.push(CommandResult::Agent {
+                    workspace_id: workspace.id.clone(),
+                    agent_id: agent.id.clone(),
+                    title: agent.title.clone(),
+                    subtitle: workspace.display_title().to_owned(),
+                });
+            }
+        }
+    }
+    if matches_query(&query, &["新しいワークスペース", "new workspace"]) {
+        results.push(CommandResult::NewWorkspace);
+    }
+    if matches_query(&query, &["プロジェクトを追加", "add project"]) {
+        results.push(CommandResult::AddProject);
+    }
+    results
+}
+
+/// ⌘K and the 検索 row: opens the overlay, or closes it when it is open.
+pub(crate) fn toggle_command_center(state: &mut State) {
+    if state.command_center.is_some() {
+        state.command_center = None;
+        return;
+    }
+    state.row_menu = None;
+    state.open_menu = None;
+    state.command_center = Some(CommandCenter {
+        query: TextEdit::new(""),
+        active: 0,
+    });
+}
+
+pub(crate) fn close_command_center(state: &mut State) {
+    state.command_center = None;
+}
+
+/// The query changed: the first result is highlighted again.
+pub(crate) fn command_query_changed(state: &mut State) {
+    if let Some(center) = &mut state.command_center {
+        center.active = 0;
+    }
+}
+
+/// Moves the highlight by `delta`, wrapping at both ends.
+pub(crate) fn move_command_selection(state: &mut State, delta: isize) {
+    let count = command_results(state).len();
+    if let Some(center) = &mut state.command_center
+        && count > 0
+    {
+        let next = (center.active as isize + delta).rem_euclid(count as isize);
+        center.active = next as usize;
+    }
+}
+
+/// Scrolls the highlighted result into the overlay's viewport.
+fn reveal_active_command(state: &State, tx: &mut Tx) {
+    let Some(active) = state.command_center.as_ref().map(|center| center.active) else {
+        return;
+    };
+    if let Some(result) = command_results(state).into_iter().nth(active) {
+        tx.scroll_into_view(result.key());
+    }
+}
+
+/// Runs the highlighted result (Return).
+pub(crate) fn choose_active_command(state: &mut State) {
+    let Some(active) = state.command_center.as_ref().map(|center| center.active) else {
+        return;
+    };
+    if let Some(result) = command_results(state).into_iter().nth(active) {
+        run_command(state, &result);
+    }
+}
+
+/// Runs one result and closes the overlay.
+pub(crate) fn run_command(state: &mut State, result: &CommandResult) {
+    state.command_center = None;
+    match result {
+        CommandResult::Workspace { workspace_id, .. } => open_workspace(state, workspace_id),
+        CommandResult::Agent {
+            workspace_id,
+            agent_id,
+            ..
+        } => {
+            state.page = Page::Workspace;
+            select_agent(state, workspace_id, agent_id);
+        }
+        CommandResult::NewWorkspace => new_workspace(state),
+        CommandResult::AddProject => add_project(state),
+    }
+}
+
+/// How the checkout's branch relates to its upstream (upstream `readUpstreamState`, from the
+/// descriptor's `gitRuntime` as upstream's compatibility path reads it: counts mean a tracked
+/// upstream, and only a Paseo worktree's missing upstream is trusted as never pushed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamState {
+    Tracked,
+    None,
+    Unknown,
+}
+
+fn upstream_state(git: &GitSummary) -> UpstreamState {
+    if git.ahead.is_some() {
+        UpstreamState::Tracked
+    } else if git.is_paseo_owned_worktree {
+        UpstreamState::None
+    } else {
+        UpstreamState::Unknown
+    }
+}
+
+/// Upstream `readSyncRemotes` without `pullRemote`/`pushRemote`: pull needs a remote; push does
+/// too, and a first push only from a Paseo worktree (which is the only `none` upstream here).
+fn has_pull_remote(git: &GitSummary) -> bool {
+    git.has_remote
+}
+
+fn has_push_remote(git: &GitSummary) -> bool {
+    git.has_remote && (upstream_state(git) != UpstreamState::None || git.is_paseo_owned_worktree)
+}
+
+/// Upstream `hasPushableCommits`.
+fn has_pushable_commits(git: &GitSummary) -> bool {
+    match upstream_state(git) {
+        UpstreamState::Tracked => git.ahead.unwrap_or(0) > 0,
+        UpstreamState::None => git.ahead_of_base > 0,
+        UpstreamState::Unknown => git.is_paseo_owned_worktree && git.ahead_of_base > 0,
+    }
+}
+
+/// Upstream `canPull`.
+fn can_pull(git: &GitSummary) -> bool {
+    has_pull_remote(git) && !git.is_dirty && git.behind.unwrap_or(0) > 0
+}
+
+/// Upstream `canPush`.
+fn can_push(git: &GitSummary) -> bool {
+    has_push_remote(git) && has_pushable_commits(git) && git.behind.unwrap_or(0) == 0
+}
+
+/// The action the split button's primary half runs (upstream `getPrimaryActionId`, limited to
+/// the actions this desktop supports): commit when dirty, pull when behind, push when there is
+/// something to push. `None` hides the split button, as upstream renders none without a primary.
+pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
+    let git = workspace.git.as_ref()?;
+    if git.is_dirty {
+        Some(GitAction::Commit)
+    } else if can_pull(git) {
+        Some(GitAction::Pull)
+    } else if can_push(git) {
+        Some(GitAction::Push)
+    } else {
+        None
+    }
+}
+
+/// The split button's menu (upstream `REMOTE_ACTION_IDS`; the feature and archive actions are
+/// not offered here).
+pub(crate) const SECONDARY_GIT_ACTIONS: [GitAction; 3] =
+    [GitAction::Pull, GitAction::Push, GitAction::PullAndPush];
+
+/// Why an action cannot run now (upstream `get*UnavailableMessage`, ja copy). The menu shows such
+/// actions muted, and choosing one shows the message instead of running it.
+pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Option<&'static str> {
+    match action {
+        GitAction::Commit => None,
+        GitAction::Pull => {
+            if !has_pull_remote(git) || git.behind.is_none() {
+                Some(
+                    "このブランチはまだリモートに接続されていないため、プルはここでは利用できません",
+                )
+            } else if git.is_dirty {
+                Some(
+                    "ローカルに変更があるためプルは利用できません。先にコミットまたはスタッシュしてください",
+                )
+            } else if git.behind == Some(0) {
+                Some("このブランチはすでに最新のため、プルは利用できません")
+            } else {
+                None
+            }
+        }
+        GitAction::Push => {
+            if !has_push_remote(git) {
+                Some(
+                    "このブランチはまだリモートに接続されていないため、プッシュはここでは利用できません",
+                )
+            } else if git.behind.unwrap_or(0) > 0 {
+                Some("取り込む必要がある新しい変更があるため、まだプッシュは利用できません")
+            } else if has_pushable_commits(git) {
+                None
+            } else {
+                Some("プッシュする変更がないため、プッシュは利用できません")
+            }
+        }
+        GitAction::PullAndPush => {
+            if !has_pull_remote(git) || !has_push_remote(git) {
+                Some(
+                    "このブランチはまだリモートに接続されていないため、プル＆プッシュはここでは利用できません",
+                )
+            } else if git.is_dirty {
+                Some(
+                    "ローカルに変更があるためプル＆プッシュは利用できません。先にコミットまたはスタッシュしてください",
+                )
+            } else if git.behind.is_none() {
+                Some("先にプルする受信変更がないため、プル＆プッシュは利用できません")
+            } else if git.behind == Some(0) && git.ahead == Some(0) {
+                Some("このブランチはすでに同期されているため、プル＆プッシュは利用できません")
+            } else if git.behind == Some(0) {
+                Some("先にプルする受信変更がないため、プル＆プッシュは利用できません")
+            } else if git.ahead.unwrap_or(0) == 0 {
+                Some("プル後に送信する新しい変更がないため、プル＆プッシュは利用できません")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Runs a git action on the selected workspace's checkout. An unavailable action shows why
+/// instead (upstream `useGitActionRunner`).
+pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
+    state.open_menu = None;
+    let Some((workspace_id, cwd, git)) = state
+        .selected_workspace()
+        .and_then(|workspace| Some((workspace.id.clone(), workspace.path.clone(), workspace.git?)))
+    else {
+        return;
+    };
+    if state
+        .git_actions
+        .get(&workspace_id)
+        .is_some_and(|entry| entry.status == GitActionStatus::Pending)
+    {
+        return;
+    }
+    if let Some(message) = git_action_unavailable(&git, action) {
+        state.visible_error = Some(VisibleError {
+            title: action.label().to_owned(),
+            message: message.to_owned(),
+        });
+        return;
+    }
+    if state.live_mode {
+        if !state.is_connected() {
+            bridge_unavailable(state, action.failure_title());
+            return;
+        }
+        if !send(
+            state,
+            BridgeCommand::GitAction {
+                workspace_id: workspace_id.clone(),
+                cwd,
+                action,
+            },
+        ) {
+            bridge_unavailable(state, action.failure_title());
+            return;
+        }
+        state.git_actions.insert(
+            workspace_id,
+            GitActionState {
+                action,
+                status: GitActionStatus::Pending,
+                shown_until: None,
+            },
+        );
+        return;
+    }
+    state
+        .outgoing_actions
+        .push(MockOutgoingAction::GitActionRequested {
+            workspace_id: workspace_id.clone(),
+            action,
+        });
+    state.git_actions.insert(
+        workspace_id,
+        GitActionState {
+            action,
+            status: GitActionStatus::Succeeded,
+            shown_until: None,
+        },
+    );
+}
+
+/// How long a success caption shows (upstream `SUCCESS_DISPLAY_MS`).
+pub(crate) const GIT_SUCCESS_DISPLAY_SECS: f64 = 1.0;
+
+/// The daemon answered a git action: a success shows its caption for a second, a failure goes
+/// back to idle with the error shown (upstream `runCheckoutAction`).
+pub(crate) fn finish_git_action(
+    state: &mut State,
+    workspace_id: &str,
+    action: GitAction,
+    error: Option<String>,
+) {
+    match error {
+        Some(message) => {
+            state.git_actions.remove(workspace_id);
+            state.visible_error = Some(VisibleError {
+                title: action.failure_title().to_owned(),
+                message,
+            });
+        }
+        None => {
+            state.git_actions.insert(
+                workspace_id.to_owned(),
+                GitActionState {
+                    action,
+                    status: GitActionStatus::Succeeded,
+                    shown_until: None,
+                },
+            );
+        }
+    }
+}
+
+/// Returns success captions to the plain label once their second passed, and asks to be polled
+/// again when the next one is due. `true` when a caption went away.
+pub(crate) fn expire_git_successes(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    let mut next_due: Option<f64> = None;
+    state.git_actions.retain(|_, entry| {
+        if entry.status != GitActionStatus::Succeeded {
+            return true;
+        }
+        let until = *entry
+            .shown_until
+            .get_or_insert(now + GIT_SUCCESS_DISPLAY_SECS);
+        if now >= until {
+            changed = true;
+            return false;
+        }
+        next_due = Some(next_due.map_or(until, |due: f64| due.min(until)));
+        true
+    });
+    if let Some(due) = next_due {
+        tx.wake_at(due);
+    }
+    changed
+}
+
+/// The open-in-editor menu: picks the editor the primary half opens (upstream
+/// `updatePreferredEditor`; choosing does not open).
+pub(crate) fn choose_editor(state: &mut State, editor_id: &str) {
+    state.open_menu = None;
+    if state.editors.iter().any(|editor| editor.id == editor_id) {
+        state.preferred_editor = Some(editor_id.to_owned());
+    }
+}
+
+/// The editor the primary half opens: the preferred one when still detected, else the first.
+pub(crate) fn preferred_editor(state: &State) -> Option<&crate::state::EditorTarget> {
+    state
+        .preferred_editor
+        .as_deref()
+        .and_then(|id| state.editors.iter().find(|editor| editor.id == id))
+        .or_else(|| state.editors.first())
+}
+
+/// Opens the selected workspace's directory in the preferred editor. The desktop and its daemon
+/// share the machine, so it runs locally, as upstream's Electron main process does.
+pub(crate) fn open_in_editor(state: &mut State) {
+    state.open_menu = None;
+    let Some(path) = state
+        .selected_workspace()
+        .map(|workspace| workspace.path.clone())
+    else {
+        return;
+    };
+    let Some(editor_id) = preferred_editor(state).map(|editor| editor.id.clone()) else {
+        return;
+    };
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::OpenInEditorRequested { editor_id, path });
+        return;
+    }
+    if let Err(message) = editors::launch(&editor_id, &path) {
+        state.visible_error = Some(VisibleError {
+            title: "ワークスペースを開けませんでした".to_owned(),
+            message,
+        });
+    }
+}
+
+/// Upstream `sidebar-help-menu.tsx` `DISCORD_URL`.
+pub(crate) const DISCORD_URL: &str = "https://discord.gg/jz8T2uahpH";
+/// Upstream `sidebar-help-menu.tsx` `GITHUB_ISSUE_URL`.
+pub(crate) const GITHUB_ISSUE_URL: &str = "https://github.com/getpaseo/paseo/issues/new";
+
+/// The footer's ヘルプとサポート menu.
+pub(crate) fn toggle_help_menu(state: &mut State) {
+    let open = state.open_menu == Some(ShellMenu::Help);
+    state.open_menu = (!open).then_some(ShellMenu::Help);
+}
+
+/// A help menu link: closes the menu and opens `url` in the browser (upstream
+/// `openExternalUrl`). Mock mode records the intent.
+pub(crate) fn open_help_link(state: &mut State, url: &str) {
+    state.open_menu = None;
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::ExternalUrlRequested {
+                url: url.to_owned(),
+            });
+        return;
+    }
+    if let Err(message) = editors::open_url(url) {
+        state.visible_error = Some(VisibleError {
+            title: "リンクを開けませんでした".to_owned(),
+            message,
+        });
+    }
+}
+
+/// A link in a reply: an `http(s)` link opens in the browser (only `https`, as upstream), any
+/// other target is a file path, opened in the preferred editor from the selected workspace.
+/// Mock mode records the intent.
+pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
+    if file_links::is_web_link(target) {
+        if !state.live_mode {
+            state
+                .outgoing_actions
+                .push(MockOutgoingAction::ExternalUrlRequested {
+                    url: target.to_owned(),
+                });
+            return;
+        }
+        if let Err(message) = editors::open_url(target) {
+            state.visible_error = Some(VisibleError {
+                title: "リンクを開けませんでした".to_owned(),
+                message,
+            });
+        }
+        return;
+    }
+    let Some(path) = file_links::file_link_path(target) else {
+        return;
+    };
+    let editor_id = preferred_editor(state).map(|editor| editor.id.clone());
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::OpenFileRequested { editor_id, path });
+        return;
+    }
+    let workspace = state
+        .selected_workspace()
+        .map(|workspace| workspace.path.clone());
+    if let Err(message) = editors::open_file(editor_id.as_deref(), workspace.as_deref(), &path) {
+        state.visible_error = Some(VisibleError {
+            title: "ファイルを開けませんでした".to_owned(),
+            message,
+        });
+    }
+}
+
+/// The footer's usage popover.
+pub(crate) fn toggle_usage_popover(state: &mut State) {
+    let open = state.open_menu == Some(ShellMenu::Usage);
+    state.open_menu = (!open).then_some(ShellMenu::Usage);
+    if !open && state.live_mode && state.is_connected() {
+        let _ = send(state, BridgeCommand::RefreshUsage { force: false });
+    }
+}
+
+/// Re-reads usage now (the popover's refresh).
+pub(crate) fn refresh_usage(state: &mut State) {
+    if state.live_mode
+        && state.is_connected()
+        && !send(state, BridgeCommand::RefreshUsage { force: true })
+    {
+        bridge_unavailable(state, "使用状況を更新できません");
+    }
+}
+
+/// The footer's hosts button: Settings on デーモン, as upstream's host management.
+pub(crate) fn open_hosts(state: &mut State) {
+    open_settings(state);
+    select_settings_section(state, SettingsSection::Daemon);
+}
+
+/// Keyboard handler of the 検索 field: arrows move, Return runs, Escape closes.
+pub(crate) fn command_center_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    match event.key {
+        rune::Key::Down => {
+            move_command_selection(state, 1);
+            reveal_active_command(state, tx);
+            true
+        }
+        rune::Key::Up => {
+            move_command_selection(state, -1);
+            reveal_active_command(state, tx);
+            true
+        }
+        rune::Key::Enter => {
+            choose_active_command(state);
+            true
+        }
+        rune::Key::Escape => {
+            close_command_center(state);
+            true
+        }
+        _ => false,
+    }
+}

@@ -18,17 +18,22 @@ use rune::{Env, Runtime};
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[path = "support/offline_daemon.rs"]
+mod offline_daemon;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(12);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn bridge_options(home: &TempDir) -> BridgeOptions {
     BridgeOptions {
+        daemon_integrations: offline_daemon::integrations(),
         home: home.path().to_path_buf(),
         auto_start_daemon: true,
         connect_timeout: Duration::from_secs(5),
         reconnect_initial: Duration::from_millis(50),
         reconnect_max: Duration::from_millis(200),
         daemon_shutdown_timeout: Duration::from_secs(1),
+        usage_reports: true,
     }
 }
 

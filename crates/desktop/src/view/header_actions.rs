@@ -1,0 +1,211 @@
+//! The header's split buttons (upstream `WorkspaceOpenInEditorButton` and
+//! `GitActionsSplitButton`): 26 pt high, `borderAccent` border, radius 6, the primary half
+//! beside a chevron that opens the menu.
+
+use rune::{El, Icon, el, icon, row, text};
+use rune_kit::{Kit, Menu, MenuItem};
+
+use crate::icons;
+use crate::sidebar_actions::{
+    SECONDARY_GIT_ACTIONS, choose_editor, git_action_unavailable, open_in_editor, preferred_editor,
+    primary_git_action, run_git_action,
+};
+use crate::state::{GitAction, GitActionStatus, ShellMenu, State, Workspace, set_open_menu};
+use crate::theme::{Theme, metrics, type_scale};
+
+fn toggle_menu(state: &mut State, menu: ShellMenu) {
+    let next = (state.open_menu != Some(menu)).then_some(menu);
+    set_open_menu(state, next);
+}
+
+fn split_frame(key: &str, t: &Theme) -> El {
+    row()
+        .key(key)
+        .h(metrics::HEADER_BUTTON)
+        .radius(6.0)
+        .border(1.0, t.border_accent)
+        .clip_rounded(6.0)
+}
+
+fn split_primary(key: &str, label: String, glyph: El, caption: El, t: &Theme) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h_full()
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .hover_fill(t.surface2)
+        .child(glyph)
+        .child(caption)
+}
+
+fn split_caret(key: &str, label: &str, open: bool, t: &Theme) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .expanded(open)
+        .w(metrics::HEADER_BUTTON)
+        .h_full()
+        .center()
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.border_accent)
+        .fill(if open {
+            t.surface2
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(t.surface2)
+        .child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_extra_muted))
+}
+
+/// Upstream `EditorTargetIcon`: Folder for Finder and SquareTerminal for Terminal. Editors get
+/// a neutral code glyph where upstream draws the application's own icon (see
+/// docs/known-limitations.md).
+fn editor_icon(editor_id: &str) -> &'static Icon {
+    match editor_id {
+        "finder" => &icons::FOLDER,
+        "terminal" => &icons::SQUARE_TERMINAL,
+        _ => &icons::CODE_XML,
+    }
+}
+
+/// The preferred editor's icon alone (upstream's header renders the button with `hideLabels`, a
+/// 26 pt square primary half); the chevron picks the editor the button opens.
+pub(super) fn open_in_editor_button(
+    state: &State,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let preferred = preferred_editor(state)?;
+    let label = format!("{}でワークスペースを開く", preferred.label);
+    let primary = el()
+        .key("workspace-open-in-editor-primary")
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .w(metrics::HEADER_BUTTON)
+        .h_full()
+        .center()
+        .hover_fill(t.surface2)
+        .child(icon(editor_icon(&preferred.id), metrics::ICON_MD).color(t.foreground_muted))
+        .help(label)
+        .on_press(open_in_editor);
+    let mut frame = split_frame("workspace-open-in-editor", t).child(primary);
+    if state.editors.len() > 1 {
+        let open = state.open_menu == Some(ShellMenu::Editor);
+        let caret = split_caret("workspace-open-in-editor-caret", "エディタを選択", open, t)
+            .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Editor));
+        let mut menu = Menu::new("workspace-open-in-editor-menu")
+            .label("エディタを選択")
+            .trigger(caret)
+            .open(open)
+            .min_width(148.0);
+        for editor in &state.editors {
+            let id = editor.id.clone();
+            menu = menu.item(
+                MenuItem::new(editor.label.clone())
+                    .key(format!("workspace-open-in-editor-item-{}", editor.id))
+                    .icon(editor_icon(&editor.id))
+                    .checked(editor.id == preferred.id)
+                    .on_select(move |state: &mut State| choose_editor(state, &id)),
+            );
+        }
+        frame.push_child(
+            menu.on_close(|state: &mut State| set_open_menu(state, None))
+                .build(kit, layer)
+                .h_full(),
+        );
+    }
+    Some(frame)
+}
+
+/// Upstream `GIT_ACTION_ICONS`.
+fn git_icon(action: GitAction) -> &'static Icon {
+    match action {
+        GitAction::Commit => &icons::GIT_COMMIT_HORIZONTAL,
+        GitAction::Pull => &icons::DOWNLOAD,
+        GitAction::Push => &icons::UPLOAD,
+        GitAction::PullAndPush => &icons::ARROW_DOWN_UP,
+    }
+}
+
+/// The git split button (upstream `GitActionsSplitButton` over `buildGitActions`): the primary
+/// action for the checkout's state with its progress, and プル / プッシュ / プルしてプッシュ in the
+/// menu, muted while unavailable. Without a git checkout or a primary action it is not shown.
+pub(super) fn git_actions_button(
+    state: &State,
+    workspace: &Workspace,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let git = workspace.git?;
+    let primary_action = primary_git_action(workspace)?;
+    let progress = state.git_actions.get(&workspace.id);
+    let pending = progress.is_some_and(|entry| entry.status == GitActionStatus::Pending);
+    let caption = |action: GitAction| -> &'static str {
+        match progress {
+            Some(entry) if entry.action == action => match entry.status {
+                GitActionStatus::Pending => action.pending_label(),
+                GitActionStatus::Succeeded => action.success_label(),
+            },
+            _ => action.label(),
+        }
+    };
+    let glyph = if pending {
+        icon(&icons::LOADER_CIRCLE, metrics::ICON_MD).color(t.foreground)
+    } else {
+        icon(git_icon(primary_action), metrics::ICON_MD).color(t.foreground_muted)
+    };
+    let mut primary = split_primary(
+        "changes-primary-cta",
+        primary_action.label().to_owned(),
+        glyph,
+        text(caption(primary_action))
+            .key("changes-primary-cta-label")
+            .font(type_scale::BASE)
+            .color(t.foreground),
+        t,
+    );
+    if pending {
+        primary = primary.disabled(true).opacity(0.6);
+    } else {
+        primary = primary.on_press(move |state: &mut State| run_git_action(state, primary_action));
+    }
+    let open = state.open_menu == Some(ShellMenu::Git);
+    let caret = split_caret("changes-primary-cta-caret", "その他のオプション", open, t)
+        .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Git));
+    let mut menu = Menu::new("changes-primary-cta-menu")
+        .label("その他のオプション")
+        .trigger(caret)
+        .open(open)
+        .min_width(200.0);
+    for action in SECONDARY_GIT_ACTIONS {
+        let item = MenuItem::new(caption(action)).key(format!("changes-menu-{}", action.key()));
+        // Upstream mutes an unavailable action; choosing it shows why instead of running it.
+        let item = match git_action_unavailable(&git, action) {
+            Some(message) => item
+                .lead(icon(git_icon(action), metrics::ICON_SM).color(t.foreground_extra_muted))
+                .help(message),
+            None => item.icon(git_icon(action)),
+        };
+        menu = menu.item(if pending {
+            item.disabled(true)
+        } else {
+            item.on_select(move |state: &mut State| run_git_action(state, action))
+        });
+    }
+    let caret = menu
+        .on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+        .h_full();
+    Some(
+        split_frame("changes-actions", t)
+            .child(primary)
+            .child(caret),
+    )
+}

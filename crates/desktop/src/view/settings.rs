@@ -1,0 +1,1229 @@
+//! The Settings page (upstream `screens/settings-screen.tsx`). As upstream's settings route does,
+//! it replaces the workspace shell: its own 320 pt sidebar starts with "← 戻る" and lists the
+//! sections in two groups, このデバイス (一般, 外観) and ホスト (デーモン, プラグイン). Plugin
+//! management lives only here, under ホスト → プラグイン.
+
+use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
+
+use super::{Chrome, error_banner};
+use crate::icons;
+use crate::plugin_view::contribution_lines;
+use crate::state::{
+    ConnectionStatus, MOCK_COUNTER_PANEL_TITLE, MOCK_COUNTER_PLUGIN_ID, PluginActionKind,
+    PluginActionState, PluginActionStatus, PluginInstallation, PluginLogRequestState,
+    PluginLogStream, PluginStatus, SettingsSection, State, ThemePreference, close_settings,
+    reload_plugin, select_plugin, select_settings_section, set_theme_preference, toggle_plugin,
+};
+use crate::theme::{Theme, metrics, type_scale};
+
+/// Upstream `PageLayout`'s maximum width for a settings detail page.
+const PAGE_MAX_WIDTH: f32 = 720.0;
+
+pub(super) fn settings_page(state: &State, t: &Theme, chrome: Chrome, system_dark: bool) -> El {
+    let content = match state.settings_section {
+        SettingsSection::General => general_page(t),
+        SettingsSection::Appearance => appearance_page(state, t, system_dark),
+        SettingsSection::Daemon => daemon_page(state, t),
+        SettingsSection::Plugins => plugins_page(state, t),
+    };
+    let mut detail = col()
+        .key("settings-detail")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .fill(t.surface0)
+        .child(
+            el().key("settings-detail-drag")
+                .w_full()
+                .h(metrics::HEADER_HEIGHT)
+                .window_drag(),
+        );
+    if let Some(error) = &state.visible_error {
+        detail.push_child(error_banner(error, t));
+    }
+    detail.push_child(
+        col()
+            .key("settings-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .items_center()
+            .scroll(ScrollSpec::default())
+            .child(content),
+    );
+
+    row()
+        .key("settings-page")
+        .role("region")
+        .label("Settings")
+        .w_full()
+        .h_full()
+        .child(settings_sidebar(state, t, chrome))
+        .child(detail)
+}
+
+fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
+    col()
+        .key("settings-sidebar")
+        .role("navigation")
+        .label("Settings sections")
+        .w(metrics::SIDEBAR_WIDTH)
+        .h_full()
+        .fill(t.surface_sidebar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
+        .child(
+            el().key("settings-chrome")
+                .w_full()
+                .h(metrics::TRAFFIC_LIGHT_HEIGHT)
+                .pl(chrome.content_start())
+                .window_drag(),
+        )
+        .child(
+            // Upstream's header-variant `SidebarHeaderRow`: a 36 pt strip with its own rule.
+            col()
+                .key("settings-back-strip")
+                .w_full()
+                .h(metrics::HEADER_HEIGHT)
+                .px(8.0)
+                .justify_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+                .window_drag()
+                .child(
+                    row()
+                        .key("settings-back")
+                        .role("button")
+                        .label("戻る")
+                        .focusable(true)
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .hover_fill(t.surface_sidebar_hover)
+                        .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
+                        .child(
+                            text("戻る")
+                                .font(type_scale::BASE)
+                                .color(t.foreground_muted),
+                        )
+                        .on_press(close_settings),
+                ),
+        )
+        .child(
+            col()
+                .key("settings-sections")
+                .role("listbox")
+                .label("Settings sections")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(nav_group(
+                    "settings-group-app",
+                    "このデバイス",
+                    &[
+                        (
+                            SettingsSection::General,
+                            "general",
+                            "一般",
+                            &icons::SETTINGS,
+                        ),
+                        (
+                            SettingsSection::Appearance,
+                            "appearance",
+                            "外観",
+                            &icons::PALETTE,
+                        ),
+                    ],
+                    state.settings_section,
+                    t,
+                ))
+                .child(nav_group(
+                    "settings-group-host",
+                    "ホスト",
+                    &[
+                        (
+                            SettingsSection::Daemon,
+                            "daemon",
+                            "デーモン",
+                            &icons::SERVER,
+                        ),
+                        (
+                            SettingsSection::Plugins,
+                            "plugins",
+                            "プラグイン",
+                            &icons::BLOCKS,
+                        ),
+                    ],
+                    state.settings_section,
+                    t,
+                )),
+        )
+}
+
+type NavItem = (SettingsSection, &'static str, &'static str, &'static Icon);
+
+/// One settings sidebar group: a muted label, then a row per section (upstream: group margin 8,
+/// padding 8, gap 2; rows 28 pt with a 16 pt icon, radius 8).
+fn nav_group(key: &str, label: &str, items: &[NavItem], current: SettingsSection, t: &Theme) -> El {
+    let mut group = col().key(key).w_full().my(8.0).px(8.0).gap(2.0).child(
+        text(label.to_owned())
+            .key(format!("{key}-label"))
+            .font(type_scale::BASE)
+            .color(t.foreground_extra_muted)
+            .px(8.0)
+            .py(4.0),
+    );
+    for &(section, slug, title, glyph) in items {
+        let selected = section == current;
+        let ink = if selected {
+            t.foreground
+        } else {
+            t.foreground_muted
+        };
+        group.push_child(
+            row()
+                .key(format!("settings-nav-{slug}"))
+                .role("option")
+                .label(title)
+                .checked(selected)
+                .focusable(true)
+                .w_full()
+                .min_h(28.0)
+                .px(8.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .fill(if selected {
+                    t.surface_sidebar_selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if selected {
+                    t.surface_sidebar_selected
+                } else {
+                    t.surface_sidebar_hover
+                })
+                .child(icon(glyph, metrics::ICON_MD).color(ink))
+                .child(text(title).font(type_scale::BASE).color(ink))
+                .on_press(move |state: &mut State| select_settings_section(state, section)),
+        );
+    }
+    group
+}
+
+/// Upstream `PageLayout`: a centred column up to 720 pt with the 26 pt page title.
+fn page(key: &str, title: &str, description: Option<&str>, t: &Theme) -> El {
+    col()
+        .key(key)
+        .role("region")
+        .label(title.to_owned())
+        .w_full()
+        .max_w(PAGE_MAX_WIDTH)
+        .px(16.0)
+        .pt(24.0)
+        .pb(16.0)
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .mb(24.0)
+                .child(
+                    text(title.to_owned())
+                        .key("settings-title")
+                        .font(type_scale::PAGE_TITLE)
+                        .color(t.foreground),
+                )
+                .children(description.map(|description| {
+                    text(description.to_owned())
+                        .key("settings-description")
+                        .font(type_scale::SM)
+                        .color(t.foreground_muted)
+                        .w_full()
+                        .wrap()
+                })),
+        )
+}
+
+/// Upstream `SettingsSection`: a 12 pt muted title over its content, 24 pt below.
+fn section(key: impl Into<String>, title: impl Into<String>, t: &Theme) -> El {
+    col().key(key).w_full().mb(24.0).child(
+        text(title.into())
+            .font(type_scale::SM)
+            .color(t.foreground_muted)
+            .mb(12.0),
+    )
+}
+
+/// Upstream `SettingsCard`: rows on `surface1` with a 1 pt border and rules between rows.
+fn card(key: impl Into<String>, rows: Vec<El>, t: &Theme) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .radius(8.0)
+        .fill(t.surface1)
+        .border(1.0, t.border)
+        .clip_rounded(8.0)
+        .children(rows.into_iter().enumerate().map(|(index, row)| {
+            if index == 0 {
+                row
+            } else {
+                row.border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+            }
+        }))
+}
+
+/// One settings row: a title and an optional hint on the left, the control on the right.
+fn setting_row(title: &str, hint: Option<String>, control: Option<El>, t: &Theme) -> El {
+    row()
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(title.to_owned())
+                        .font(type_scale::BASE)
+                        .color(t.foreground)
+                        .w_full()
+                        .wrap(),
+                )
+                .children(hint.map(|hint| {
+                    text(hint)
+                        .font(type_scale::SM)
+                        .color(t.foreground_muted)
+                        .w_full()
+                        .wrap()
+                })),
+        )
+        .children(control)
+}
+
+/// A read-only value shown as a row's control.
+fn value_text(key: impl Into<String>, value: impl Into<String>, t: &Theme) -> El {
+    text(value.into())
+        .key(key)
+        .font(type_scale::BASE)
+        .color(t.foreground_muted)
+        .shrink()
+        .wrap()
+}
+
+fn general_page(t: &Theme) -> El {
+    page("settings-general", "一般", None, t)
+        .child(section("settings-general-section", "一般", t).child(card(
+            "settings-general-card",
+            vec![setting_row(
+                "言語",
+                Some("アプリの言語。このビルドの表示は日本語のみです".to_owned()),
+                Some(value_text("settings-language", "日本語", t)),
+                t,
+            )],
+            t,
+        )))
+        .child(
+            section("settings-about-section", "アプリ情報", t).child(card(
+                "settings-about-card",
+                vec![setting_row(
+                    "アプリバージョン",
+                    Some("paseo-rs デスクトップ".to_owned()),
+                    Some(value_text(
+                        "settings-app-version",
+                        env!("CARGO_PKG_VERSION"),
+                        t,
+                    )),
+                    t,
+                )],
+                t,
+            )),
+        )
+}
+
+fn appearance_page(state: &State, t: &Theme, system_dark: bool) -> El {
+    let effective = if state.theme_preference.is_dark(system_dark) {
+        "ダーク"
+    } else {
+        "ライト"
+    };
+    let hint = match state.theme_preference {
+        ThemePreference::System => format!("システムの外観に従います（現在: {effective}）"),
+        ThemePreference::Light | ThemePreference::Dark => {
+            format!("{effective}テーマで表示します。この設定はアプリを終了するまで保持されます")
+        }
+    };
+    page("settings-appearance", "外観", None, t)
+        .child(section("settings-theme-section", "テーマ", t).child(card(
+            "settings-theme-card",
+            vec![setting_row(
+                "テーマ",
+                Some(hint),
+                Some(theme_picker(state.theme_preference, t)),
+                t,
+            )],
+            t,
+        )))
+        .child(
+            section("settings-layout-section", "レイアウト", t).child(card(
+                "settings-layout-card",
+                vec![setting_row(
+                    "コンテンツ幅",
+                    Some("チャット、入力欄、Markdown プレビューの幅".to_owned()),
+                    Some(value_text(
+                        "settings-content-width",
+                        format!("標準 · {} px", metrics::CONTENT_MAX_WIDTH),
+                        t,
+                    )),
+                    t,
+                )],
+                t,
+            )),
+        )
+}
+
+/// A segmented control of the three theme choices (upstream's `ThemePicker` offers more
+/// palettes; this port has upstream's light and default dark ones).
+fn theme_picker(current: ThemePreference, t: &Theme) -> El {
+    let options = [
+        (ThemePreference::System, "system", "システム"),
+        (ThemePreference::Light, "light", "ライト"),
+        (ThemePreference::Dark, "dark", "ダーク"),
+    ];
+    row()
+        .key("settings-theme")
+        .role("radiogroup")
+        .label("テーマ")
+        .padding(2.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(t.surface2)
+        .children(options.into_iter().map(|(preference, slug, title)| {
+            let selected = preference == current;
+            el().key(format!("settings-theme-{slug}"))
+                .role("radio")
+                .label(format!("テーマ: {title}"))
+                .checked(selected)
+                .focusable(true)
+                .h(28.0)
+                .px(12.0)
+                .center()
+                .radius(6.0)
+                .fill(if selected {
+                    t.surface3
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if selected {
+                    t.surface3
+                } else {
+                    t.surface_hover
+                })
+                .child(text(title).font(type_scale::SM_MEDIUM).color(if selected {
+                    t.foreground
+                } else {
+                    t.foreground_muted
+                }))
+                .on_press(move |state: &mut State| set_theme_preference(state, preference))
+        }))
+}
+
+fn daemon_page(state: &State, t: &Theme) -> El {
+    let (status, endpoint_title, endpoint, dot) = match &state.connection {
+        ConnectionStatus::Connected { endpoint } => {
+            ("接続済み", "エンドポイント", endpoint, t.status_success)
+        }
+        ConnectionStatus::Connecting { endpoint } => {
+            ("接続中", "エンドポイント", endpoint, t.status_warning)
+        }
+        ConnectionStatus::Disconnected { reason } => ("切断", "理由", reason, t.status_danger),
+    };
+    let source = if state.live_mode {
+        "デーモン"
+    } else {
+        "モックデータ"
+    };
+    let agents: usize = state
+        .workspaces
+        .iter()
+        .map(|workspace| workspace.agents.len())
+        .sum();
+    page("settings-daemon", "デーモン", None, t)
+        .child(
+            section("settings-connection-section", "接続", t).child(card(
+                "settings-connection-card",
+                vec![
+                    setting_row(
+                        "ステータス",
+                        None,
+                        Some(
+                            row()
+                                .key("settings-connection-status")
+                                .role("status")
+                                .label(state.connection.label())
+                                .gap(6.0)
+                                .center_y()
+                                .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                                .child(
+                                    text(status)
+                                        .font(type_scale::BASE)
+                                        .color(t.foreground_muted),
+                                ),
+                        ),
+                        t,
+                    ),
+                    setting_row(
+                        endpoint_title,
+                        None,
+                        Some(value_text("settings-connection-endpoint", endpoint, t)),
+                        t,
+                    ),
+                    setting_row(
+                        "データの取得元",
+                        None,
+                        Some(value_text("settings-data-source", source, t)),
+                        t,
+                    ),
+                ],
+                t,
+            )),
+        )
+        .child(
+            section("settings-host-content-section", "このホスト", t).child(card(
+                "settings-host-content-card",
+                vec![
+                    setting_row(
+                        "ワークスペース",
+                        None,
+                        Some(value_text(
+                            "settings-workspace-count",
+                            state.workspaces.len().to_string(),
+                            t,
+                        )),
+                        t,
+                    ),
+                    setting_row(
+                        "エージェント",
+                        None,
+                        Some(value_text("settings-agent-count", agents.to_string(), t)),
+                        t,
+                    ),
+                    setting_row(
+                        "プラグイン",
+                        None,
+                        Some(value_text(
+                            "settings-plugin-count",
+                            state.plugins.len().to_string(),
+                            t,
+                        )),
+                        t,
+                    ),
+                ],
+                t,
+            )),
+        )
+}
+
+fn plugins_page(state: &State, t: &Theme) -> El {
+    let mut page = page(
+        "plugin-panel",
+        "プラグイン",
+        Some("プラグインはホストとアプリ内で分離されずに実行されます。信頼できるコードのみインストールしてください。"),
+        t,
+    )
+    .label("Plugin settings");
+
+    if state.live_mode && !state.is_connected() {
+        page.push_child(
+            col()
+                .key("plugin-host-offline")
+                .role("alert")
+                .label("プラグインホストはオフラインです")
+                .w_full()
+                .mb(24.0)
+                .padding(16.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(t.status_warning_tint)
+                .child(
+                    text("プラグインホストはオフラインです")
+                        .font(type_scale::BASE_MEDIUM)
+                        .color(t.foreground),
+                )
+                .child(
+                    text("プラグインを管理するにはホストに再接続してください。")
+                        .font(type_scale::SM)
+                        .color(t.foreground_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    let mut installed = section(
+        "plugin-list-section",
+        format!("インストール済み · {}", state.plugins.len()),
+        t,
+    );
+    if state.plugins.is_empty() {
+        installed.push_child(
+            text("設定済みプラグインはありません")
+                .key("plugin-list-empty")
+                .font(type_scale::BASE)
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        );
+    } else {
+        installed.push_child(
+            card(
+                "plugin-list",
+                state
+                    .plugins
+                    .iter()
+                    .map(|plugin| {
+                        plugin_row(
+                            plugin,
+                            state.selected_plugin == plugin.id,
+                            state.plugin_actions.get(&plugin.id),
+                            state.live_mode,
+                            state.is_connected(),
+                            t,
+                        )
+                    })
+                    .collect(),
+                t,
+            )
+            .role("list")
+            .label("インストール済みプラグイン"),
+        );
+    }
+    page.push_child(installed);
+
+    if let Some(plugin) = state
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == state.selected_plugin)
+    {
+        page.push_child(plugin_detail(state, plugin, t));
+    }
+    page
+}
+
+fn status_label(status: PluginStatus) -> &'static str {
+    match status {
+        PluginStatus::Running => "実行中",
+        PluginStatus::Disabled => "無効",
+        PluginStatus::Failed => "失敗",
+    }
+}
+
+/// A 32 pt (or 48 pt on the detail header) tile with the plugin's initial, as upstream draws a
+/// plugin without a listing icon.
+fn plugin_tile(plugin: &PluginInstallation, size: f32, t: &Theme) -> El {
+    let initial = plugin
+        .title
+        .chars()
+        .next()
+        .or_else(|| plugin.id.chars().next())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_default();
+    el().size(size, size)
+        .center()
+        .radius(if size > 40.0 { 12.0 } else { 8.0 })
+        .fill(t.surface2)
+        .border(1.0, t.border)
+        .child(
+            text(initial)
+                .font(if size > 40.0 {
+                    type_scale::XL
+                } else {
+                    type_scale::BASE
+                })
+                .color(t.foreground_muted),
+        )
+}
+
+/// Upstream `PluginRow`: tile, name with a 失敗 badge, the source (or the error) and the
+/// operation status, then the reload button and the enable switch.
+fn plugin_row(
+    plugin: &PluginInstallation,
+    selected: bool,
+    operation: Option<&PluginActionState>,
+    live_mode: bool,
+    connected: bool,
+    t: &Theme,
+) -> El {
+    let select_id = plugin.id.clone();
+    let display_title = if plugin.version.is_empty() {
+        plugin.title.clone()
+    } else {
+        format!("{} · {}", plugin.title, plugin.version)
+    };
+    let in_flight = operation.is_some_and(PluginActionState::in_flight);
+    let controls_disabled = live_mode && (!connected || in_flight);
+    let failed = plugin.status == PluginStatus::Failed || plugin.error.is_some();
+
+    let mut name_line = row().w_full().gap(8.0).center_y().child(
+        text(display_title.clone())
+            .font(type_scale::BASE)
+            .color(t.foreground)
+            .shrink()
+            .truncate(),
+    );
+    if failed {
+        name_line.push_child(
+            text("失敗")
+                .key(format!("plugin-failed-{}", plugin.id))
+                .font(type_scale::SM_MEDIUM)
+                .color(t.status_danger)
+                .px(6.0)
+                .radius(4.0)
+                .fill(t.status_danger_tint),
+        );
+    }
+    let mut text_column = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(name_line);
+    match &plugin.error {
+        Some(error) => text_column.push_child(
+            text(error.clone())
+                .key(format!("plugin-error-{}", plugin.id))
+                .role("alert")
+                .label(format!("Last error: {error}"))
+                .font(type_scale::SM)
+                .color(t.status_danger)
+                .w_full()
+                .max_lines(2),
+        ),
+        None => text_column.push_child(
+            text(plugin.source.clone())
+                .font(type_scale::SM)
+                .color(t.foreground_extra_muted)
+                .w_full()
+                .truncate(),
+        ),
+    };
+    if let Some(operation) = operation {
+        let (status_text, status_color) = operation_status(plugin, operation, t);
+        text_column.push_child(
+            text(status_text.clone())
+                .key(format!("plugin-operation-{}", plugin.id))
+                .role("status")
+                .label(format!("Plugin operation status: {status_text}"))
+                .font(type_scale::SM)
+                .color(status_color)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    row()
+        .key(format!("plugin-card-{}", plugin.id))
+        .role("group")
+        .label(format!("Plugin {}", plugin.title))
+        .w_full()
+        .pr(16.0)
+        .gap(12.0)
+        .center_y()
+        .fill(if selected {
+            t.surface2
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(t.surface2)
+        .child(
+            row()
+                .key(format!("plugin-select-{}", plugin.id))
+                .role("option")
+                .label(format!("{display_title}, {}", plugin.source))
+                .checked(selected)
+                .focusable(true)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .py(16.0)
+                .pl(16.0)
+                .gap(12.0)
+                .center_y()
+                .child(plugin_tile(plugin, 32.0, t))
+                .child(text_column)
+                .on_press(move |state: &mut State| select_plugin(state, &select_id)),
+        )
+        .child(reload_button(plugin, live_mode, controls_disabled, t))
+        .child(plugin_switch(plugin, controls_disabled, t))
+}
+
+fn operation_status(
+    plugin: &PluginInstallation,
+    operation: &PluginActionState,
+    t: &Theme,
+) -> (String, Color) {
+    let name = &plugin.title;
+    match &operation.status {
+        PluginActionStatus::InFlight => (
+            match operation.action {
+                PluginActionKind::Enable => "有効化中…",
+                PluginActionKind::Disable => "無効化中…",
+                PluginActionKind::Reload => "再読み込み中…",
+            }
+            .to_owned(),
+            t.status_warning,
+        ),
+        PluginActionStatus::Succeeded => (
+            match operation.action {
+                PluginActionKind::Enable => format!("{name} を有効にしました"),
+                PluginActionKind::Disable => format!("{name} を無効にしました"),
+                PluginActionKind::Reload => format!("{name} を再読み込みしました"),
+            },
+            t.status_success,
+        ),
+        PluginActionStatus::Failed { code, message } => {
+            let action = match operation.action {
+                PluginActionKind::Enable => "有効化",
+                PluginActionKind::Disable => "無効化",
+                PluginActionKind::Reload => "再読み込み",
+            };
+            (
+                match code {
+                    Some(code) => format!("{action}に失敗しました: {code}: {message}"),
+                    None => format!("{action}に失敗しました: {message}"),
+                },
+                t.status_danger,
+            )
+        }
+    }
+}
+
+/// The row's reload control (upstream puts 再読み込み in the plugin's action menu).
+fn reload_button(plugin: &PluginInstallation, live_mode: bool, disabled: bool, t: &Theme) -> El {
+    let reload_id = plugin.id.clone();
+    let label = if live_mode {
+        format!("Reload {}", plugin.title)
+    } else {
+        format!("Reload {} (mock)", plugin.title)
+    };
+    let button = el()
+        .key(format!("plugin-reload-{}", plugin.id))
+        .role("button")
+        .label(label)
+        .help("再読み込み")
+        .disabled(disabled)
+        .focusable(!disabled)
+        .size(metrics::HEADER_BUTTON, metrics::HEADER_BUTTON)
+        .center()
+        .radius(6.0)
+        .opacity(if disabled { 0.5 } else { 1.0 })
+        .child(icon(&icons::ROTATE_CW, metrics::ICON_MD).color(t.foreground_muted));
+    if disabled {
+        button
+    } else {
+        button
+            .hover_fill(t.interaction_highlight)
+            .on_press(move |state: &mut State| reload_plugin(state, &reload_id))
+    }
+}
+
+/// The enable switch (upstream's `Switch`), which toggles without opening the plugin.
+fn plugin_switch(plugin: &PluginInstallation, disabled: bool, t: &Theme) -> El {
+    let toggle_id = plugin.id.clone();
+    let toggle = row()
+        .key(format!("plugin-toggle-{}", plugin.id))
+        .role("switch")
+        .label(format!(
+            "{} {}",
+            if plugin.enabled { "Disable" } else { "Enable" },
+            plugin.title
+        ))
+        .checked(plugin.enabled)
+        .disabled(disabled)
+        .focusable(!disabled)
+        .w(36.0)
+        .h(20.0)
+        .padding(2.0)
+        .radius(10.0)
+        .fill(if plugin.enabled { t.accent } else { t.surface3 })
+        .opacity(if disabled { 0.5 } else { 1.0 })
+        .justify_start()
+        .child(
+            el().size(16.0, 16.0)
+                .radius(8.0)
+                .fill(Color::WHITE)
+                .ml(if plugin.enabled { 16.0 } else { 0.0 }),
+        );
+    if disabled {
+        toggle
+    } else {
+        toggle.on_press(move |state: &mut State| toggle_plugin(state, &toggle_id))
+    }
+}
+
+/// The selected plugin: its identity, installation details, client runtime and log tail.
+fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .mb(24.0)
+        .center_y()
+        .child(plugin_tile(plugin, 48.0, t))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(plugin.title.clone())
+                        .key(format!("plugin-detail-title-{}", plugin.id))
+                        .font(type_scale::XL)
+                        .color(t.foreground)
+                        .w_full()
+                        .truncate(),
+                )
+                .child(
+                    text(plugin.id.clone())
+                        .font(type_scale::SM)
+                        .color(t.foreground_extra_muted)
+                        .w_full()
+                        .truncate(),
+                ),
+        );
+
+    let mut details = vec![
+        setting_row(
+            "ステータス",
+            None,
+            Some(value_text(
+                format!("plugin-status-{}", plugin.id),
+                format!(
+                    "{} · {}",
+                    status_label(plugin.status),
+                    if plugin.enabled { "有効" } else { "無効" }
+                ),
+                t,
+            )),
+            t,
+        ),
+        setting_row(
+            "ID",
+            None,
+            Some(value_text(
+                format!("plugin-id-{}", plugin.id),
+                &plugin.id,
+                t,
+            )),
+            t,
+        ),
+    ];
+    if !plugin.version.is_empty() {
+        details.push(setting_row(
+            "バージョン",
+            None,
+            Some(value_text(
+                format!("plugin-version-{}", plugin.id),
+                &plugin.version,
+                t,
+            )),
+            t,
+        ));
+    }
+    details.push(setting_row(
+        "ソース",
+        None,
+        Some(value_text(
+            format!("plugin-source-{}", plugin.id),
+            &plugin.source,
+            t,
+        )),
+        t,
+    ));
+    if let Some(error) = &plugin.error {
+        // The row above shows two lines of it; the whole error is here.
+        details.push(
+            col()
+                .w_full()
+                .padding(16.0)
+                .gap(4.0)
+                .child(text("エラー").font(type_scale::BASE).color(t.foreground))
+                .child(
+                    text(error.clone())
+                        .key(format!("plugin-detail-error-{}", plugin.id))
+                        .role("alert")
+                        .label(format!("Last error: {error}"))
+                        .font(type_scale::CODE)
+                        .color(t.status_danger)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+    details.push(
+        col()
+            .w_full()
+            .padding(16.0)
+            .gap(4.0)
+            .child(
+                text("インストール先")
+                    .font(type_scale::BASE)
+                    .color(t.foreground),
+            )
+            .child(
+                text(plugin.directory.clone())
+                    .key(format!("plugin-directory-{}", plugin.id))
+                    .font(type_scale::CODE)
+                    .color(t.foreground_muted)
+                    .w_full()
+                    .wrap(),
+            ),
+    );
+
+    col()
+        .key(format!("plugin-detail-{}", plugin.id))
+        .role("group")
+        .label(format!("{} の詳細", plugin.title))
+        .w_full()
+        .child(header)
+        .child(
+            section(format!("plugin-details-section-{}", plugin.id), "詳細", t).child(card(
+                format!("plugin-details-{}", plugin.id),
+                details,
+                t,
+            )),
+        )
+        .child(
+            section(
+                format!("plugin-runtime-section-{}", plugin.id),
+                "クライアントランタイム",
+                t,
+            )
+            .child(card(
+                format!("plugin-runtime-{}", plugin.id),
+                runtime_rows(state, plugin, t),
+                t,
+            )),
+        )
+        .child(
+            section("plugin-logs-section", "最近のログ", t)
+                .child(plugin_logs_panel(state, plugin, t)),
+        )
+}
+
+/// The plugin's live client runtime: its workspace panels (opened as tabs from the tab bar's "+"
+/// menu), its client error and diagnostics, and its other contributions.
+fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El> {
+    let key = |name: &str| format!("plugin-runtime-{name}-{}", plugin.id);
+    if !state.live_mode {
+        let panels = if plugin.id == MOCK_COUNTER_PLUGIN_ID {
+            format!("{MOCK_COUNTER_PANEL_TITLE}（モック）")
+        } else {
+            "なし".to_owned()
+        };
+        return vec![setting_row(
+            "ワークスペースパネル",
+            Some("タブバーの「+」から開きます".to_owned()),
+            Some(value_text(key("panels"), panels, t)),
+            t,
+        )];
+    }
+    let Some(runtime) = state
+        .plugin_runtime_snapshots
+        .iter()
+        .find(|runtime| runtime.plugin_id == plugin.id)
+    else {
+        return vec![setting_row(
+            "クライアントランタイムは起動していません",
+            Some(
+                "プラグインが有効で、デーモンの pluginsEnabled がオンのときに起動します".to_owned(),
+            ),
+            None,
+            t,
+        )];
+    };
+
+    let mut panel_titles: Vec<&str> = Vec::new();
+    for panel in &runtime.panels {
+        if !panel_titles.contains(&panel.title.as_str()) {
+            panel_titles.push(&panel.title);
+        }
+    }
+    let panels = if panel_titles.is_empty() {
+        "なし".to_owned()
+    } else {
+        panel_titles.join("、")
+    };
+    let mut rows = vec![setting_row(
+        "ワークスペースパネル",
+        Some("タブバーの「+」から開きます".to_owned()),
+        Some(value_text(key("panels"), panels, t)),
+        t,
+    )];
+    if let Some(error) = &runtime.error {
+        rows.push(message_row(
+            key("error"),
+            format!("Plugin client error: {error}"),
+            t.status_danger,
+            true,
+        ));
+    }
+    for (index, diagnostic) in runtime.diagnostics.iter().take(3).enumerate() {
+        rows.push(message_row(
+            format!("plugin-runtime-diagnostic-{}-{index}", plugin.id),
+            format!(
+                "Plugin diagnostic in {}: {}",
+                diagnostic.phase, diagnostic.message
+            ),
+            t.status_danger,
+            true,
+        ));
+    }
+    if runtime.diagnostics.len() > 3 {
+        rows.push(message_row(
+            key("more-diagnostics"),
+            format!(
+                "{} more plugin diagnostics are not shown",
+                runtime.diagnostics.len() - 3
+            ),
+            t.status_warning,
+            false,
+        ));
+    }
+    for (index, line) in contribution_lines(runtime).into_iter().enumerate() {
+        rows.push(message_row(
+            format!("plugin-runtime-contribution-{}-{index}", plugin.id),
+            line,
+            t.foreground_muted,
+            false,
+        ));
+    }
+    rows
+}
+
+/// A full-width message row; `alert` marks errors for assistive technology.
+fn message_row(key: String, message: String, color: Color, alert: bool) -> El {
+    let line = text(message.clone())
+        .key(key)
+        .font(type_scale::SM)
+        .color(color)
+        .w_full()
+        .wrap();
+    let line = if alert {
+        line.role("alert").label(message)
+    } else {
+        line
+    };
+    col().w_full().px(16.0).py(12.0).child(line)
+}
+
+fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
+    let mut panel = col()
+        .key("plugin-logs-panel")
+        .role("group")
+        .label(format!("Plugin logs · {}", plugin.title))
+        .w_full()
+        .padding(16.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(t.surface1)
+        .border(1.0, t.border);
+
+    let mut loading = false;
+    let mut failed = false;
+    if let Some(log_state) = state.plugin_log_states.get(&plugin.id) {
+        match log_state {
+            PluginLogRequestState::Loading => {
+                loading = true;
+                panel.push_child(
+                    text("ログを読み込み中…")
+                        .key(format!("plugin-logs-loading-{}", plugin.id))
+                        .role("status")
+                        .font(type_scale::SM)
+                        .color(t.status_warning)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            PluginLogRequestState::Failed { code, message } => {
+                failed = true;
+                let message = match code {
+                    Some(code) => format!("ログを読み込めませんでした: {code}: {message}"),
+                    None => format!("ログを読み込めませんでした: {message}"),
+                };
+                panel.push_child(
+                    text(message)
+                        .key(format!("plugin-logs-error-{}", plugin.id))
+                        .role("alert")
+                        .font(type_scale::SM)
+                        .color(t.status_danger)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+        }
+    }
+
+    if let Some(entries) = state.plugin_logs.get(&plugin.id) {
+        if entries.is_empty() && !loading && !failed {
+            panel.push_child(
+                text("最近のログはありません")
+                    .key(format!("plugin-logs-empty-{}", plugin.id))
+                    .font(type_scale::SM)
+                    .color(t.foreground_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        for entry in entries {
+            let stream_color = match entry.stream {
+                PluginLogStream::Stdout => t.foreground_muted,
+                PluginLogStream::Stderr => t.status_danger,
+            };
+            panel.push_child(
+                text(format!(
+                    "{} {} {}",
+                    entry.timestamp,
+                    entry.stream.label(),
+                    entry.message
+                ))
+                .key(format!("plugin-log-{}-{}", plugin.id, entry.sequence))
+                .role("log")
+                .font(type_scale::CODE)
+                .color(stream_color)
+                .w_full()
+                .wrap(),
+            );
+        }
+    } else if !loading && !failed {
+        let (key, message) = if state.live_mode {
+            (
+                format!("plugin-logs-unrequested-{}", plugin.id),
+                "ログはまだ読み込まれていません。一覧でプラグインを選択すると読み込みます",
+            )
+        } else {
+            (
+                format!("plugin-logs-unavailable-{}", plugin.id),
+                "モックデータでは、プラグインのログはデーモンに接続したときにだけ読み込まれます",
+            )
+        };
+        panel.push_child(
+            text(message)
+                .key(key)
+                .font(type_scale::SM)
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    panel
+}

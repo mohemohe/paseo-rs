@@ -1,0 +1,2146 @@
+//! An agent's timeline rows and how they fold, as upstream's app reducer folds its stream items
+//! (`packages/app/src/types/stream.ts`): consecutive assistant text chunks become one message
+//! (`appendAssistantMessage`), consecutive reasoning chunks one thought (`appendThought`), and
+//! the updates of a tool call one row per call id (`appendAgentToolCall`).
+//!
+//! The daemon numbers every stream row with an epoch and a seq, and the desktop merges history
+//! reads into the rows it shows by those positions. A folded row therefore remembers which seqs
+//! it stands for ([`TimelinePosition::covers`]) and, for text, which bytes each chunk added
+//! ([`TextPart`]), so a projected history row that covers only some of its chunks replaces
+//! those and keeps the rest.
+//!
+//! [`present`] then derives what the timeline draws: turns, runs of tool calls folded into one
+//! summary row (`tool-calls/detail-level/grouping.ts`) and the footer under a finished turn
+//! (`agent-stream/turn-footer.tsx`).
+
+use rune::LocalTime;
+
+use crate::sidebar_model::iso_millis;
+
+/// The most timeline rows kept per agent in live mode; the oldest are dropped first.
+pub(crate) const MAX_LIVE_TIMELINE_ENTRIES: usize = 1_000;
+
+/// The most characters a tool row keeps of a command's output or a file's content.
+const MAX_TOOL_DETAIL_CHARS: usize = 4_000;
+
+/// The speaker/source of one timeline row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimelineKind {
+    User,
+    Assistant,
+    /// A reasoning (thinking) chunk, drawn as upstream's collapsed "Thinking" row.
+    Reasoning,
+    Tool,
+    #[default]
+    System,
+}
+
+/// How loud a notification or error row is (upstream `Notification` levels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+/// What started a context compaction (upstream `CompactionItem["trigger"]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionTrigger {
+    Auto,
+    Manual,
+}
+
+/// A context compaction marker (upstream `CompactionItem`): still running, or done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compaction {
+    pub loading: bool,
+    pub trigger: Option<CompactionTrigger>,
+    /// How many tokens the context held before it was compacted.
+    pub pre_tokens: Option<u64>,
+}
+
+impl Compaction {
+    /// Upstream `getCompactionMarkerLabel` in Japanese.
+    pub(crate) fn label(self) -> String {
+        if self.loading {
+            return "コンテキストを圧縮中...".to_owned();
+        }
+        match (self.trigger, self.pre_tokens.filter(|tokens| *tokens > 0)) {
+            (Some(CompactionTrigger::Auto), _) => "コンテキストが自動的に圧縮されました".to_owned(),
+            (Some(CompactionTrigger::Manual), _) => "コンテキストが手動で圧縮されました".to_owned(),
+            // `Math.round(preTokens / 1000)`.
+            (None, Some(tokens)) => format!(
+                "コンテキストを圧縮しました（{}Kトークン）",
+                tokens.saturating_add(500) / 1000
+            ),
+            (None, None) => "コンテキストを圧縮しました".to_owned(),
+        }
+    }
+
+    /// Upstream `reduceTimelineCompaction`'s update of a loading marker: done once either says
+    /// so, with the incoming trigger and token count where it has them.
+    fn merged(self, incoming: Self) -> Self {
+        Self {
+            loading: self.loading && incoming.loading,
+            trigger: incoming.trigger.or(self.trigger),
+            pre_tokens: incoming.pre_tokens.or(self.pre_tokens),
+        }
+    }
+}
+
+/// What a divider row marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineMarker {
+    Compaction(Compaction),
+    /// The agent moved to another provider (upstream `provider_switch`), which starts a turn.
+    ProviderSwitch,
+}
+
+/// A tool call's lifecycle status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Running,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl ToolStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    /// Upstream `mergeAgentToolCallStatus`: a failure sticks, a cancel sticks unless the call
+    /// had completed, and a completion outranks running.
+    fn merge(existing: Self, incoming: Self) -> Self {
+        match (existing, incoming) {
+            (Self::Failed, _) | (_, Self::Failed) => Self::Failed,
+            (Self::Canceled, _) => Self::Canceled,
+            (Self::Completed, Self::Canceled) => Self::Completed,
+            (_, Self::Canceled) => Self::Canceled,
+            (Self::Completed, _) | (_, Self::Completed) => Self::Completed,
+            _ => Self::Running,
+        }
+    }
+}
+
+/// What a tool call did, from its detail's type (upstream `ToolCallDetail["type"]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    Shell,
+    Read,
+    Edit,
+    Write,
+    Search,
+    Fetch,
+    WorktreeSetup,
+    SubAgent,
+    PlainText,
+    Plan,
+    Unknown,
+}
+
+/// The parts of a tool call a timeline row shows (upstream `buildToolCallDisplayModel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallView {
+    pub call_id: String,
+    pub name: String,
+    pub kind: ToolKind,
+    pub status: ToolStatus,
+    /// The row's label, such as `Shell`, `Read` or `Edit`.
+    pub display_name: String,
+    /// The secondary label after it: a file path, a command, a query.
+    pub summary: Option<String>,
+    /// What the expanded row shows: a command's output, a diff, a file's content.
+    pub detail: Option<String>,
+    /// Why a failed call failed.
+    pub error: Option<String>,
+    /// The file an edit, write or read touched.
+    pub file_path: Option<String>,
+    /// The input and output of an `unknown` detail, kept apart so later updates merge each on
+    /// its own (`detail` shows them joined); `None` for every other detail.
+    pub unknown: Option<UnknownDetail>,
+    /// The icon a `plain_text` detail names (upstream `ToolCallIconName`, such as `sparkles`).
+    pub icon: Option<String>,
+}
+
+/// One value (input or output) of an `unknown` tool detail, as the row shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownValue {
+    /// The value's compact JSON, bounded; `None` when there is nothing to show (`{}`).
+    pub text: Option<String>,
+    /// The value is an object with at least one key (upstream `hasNonEmptyObject`).
+    pub object: bool,
+}
+
+/// The input and output of an `unknown` tool detail; `None` stands for JSON `null`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnknownDetail {
+    pub input: Option<UnknownValue>,
+    pub output: Option<UnknownValue>,
+}
+
+impl UnknownDetail {
+    /// Upstream `mergeUnknownValue`: a `null` keeps what was there, and a value other than a
+    /// non-empty object never replaces a non-empty object.
+    fn merge_value(
+        existing: Option<UnknownValue>,
+        incoming: Option<UnknownValue>,
+    ) -> Option<UnknownValue> {
+        match incoming {
+            None => existing,
+            Some(incoming)
+                if !incoming.object && existing.as_ref().is_some_and(|value| value.object) =>
+            {
+                existing
+            }
+            incoming => incoming,
+        }
+    }
+
+    /// Upstream `mergeToolCallDetail` for two `unknown` details: input and output merge apart.
+    fn merged(self, incoming: Self) -> Self {
+        Self {
+            input: Self::merge_value(self.input, incoming.input),
+            output: Self::merge_value(self.output, incoming.output),
+        }
+    }
+
+    /// What the expanded row shows: the input, the output, or both on their own lines.
+    pub(crate) fn text(&self) -> Option<String> {
+        let text =
+            |value: &Option<UnknownValue>| value.as_ref().and_then(|value| value.text.clone());
+        match (text(&self.input), text(&self.output)) {
+            (Some(input), Some(output)) => Some(format!("{input}\n{output}")),
+            (input, output) => input.or(output),
+        }
+    }
+}
+
+impl ToolCallView {
+    /// Upstream `mergeAgentToolCallItem`: the newer update's fields win where it has them, the
+    /// status merges, and a failure keeps an error.
+    fn merged(self, incoming: Self) -> Self {
+        let status = ToolStatus::merge(self.status, incoming.status);
+        let error = (status == ToolStatus::Failed).then(|| {
+            incoming
+                .error
+                .clone()
+                .or(self.error.clone())
+                .unwrap_or_else(|| "Tool call failed".to_owned())
+        });
+        match (self.unknown.is_some(), incoming.unknown.is_some()) {
+            // An `unknown` detail never replaces a known one (`mergeToolCallDetail` keeps the
+            // existing detail whole), so everything drawn from the detail stays.
+            (false, true) => Self {
+                name: incoming.name,
+                status,
+                error,
+                ..self
+            },
+            // Two `unknown` details merge their input and output apart.
+            (true, true) => {
+                let unknown = self
+                    .unknown
+                    .unwrap_or_default()
+                    .merged(incoming.unknown.unwrap_or_default());
+                Self {
+                    call_id: self.call_id,
+                    name: incoming.name,
+                    kind: incoming.kind,
+                    status,
+                    display_name: incoming.display_name,
+                    summary: incoming.summary.or(self.summary),
+                    detail: unknown.text(),
+                    error,
+                    file_path: incoming.file_path.or(self.file_path),
+                    unknown: Some(unknown),
+                    icon: None,
+                }
+            }
+            // A known detail replaces an `unknown` one whole.
+            (true, false) => Self {
+                call_id: self.call_id,
+                summary: incoming.summary.or(self.summary),
+                file_path: incoming.file_path.or(self.file_path),
+                status,
+                error,
+                ..incoming
+            },
+            (false, false) => Self {
+                // Details of one type merge (upstream spreads the incoming over the existing);
+                // another type replaces the detail, icon and all.
+                icon: if incoming.kind == self.kind {
+                    incoming.icon.or(self.icon)
+                } else {
+                    incoming.icon
+                },
+                call_id: self.call_id,
+                name: incoming.name,
+                kind: incoming.kind,
+                status,
+                display_name: incoming.display_name,
+                summary: incoming.summary.or(self.summary),
+                detail: incoming.detail.or(self.detail),
+                error,
+                file_path: incoming.file_path.or(self.file_path),
+                unknown: None,
+            },
+        }
+    }
+}
+
+/// The prefix of a plugin timeline item's call id, which keeps it apart from tool call ids.
+const PLUGIN_CALL_PREFIX: &str = "plugin:";
+
+/// The call id a plugin timeline item folds by: upstream `timelineItemIdentity`'s
+/// `${pluginId}/${pluginItemId}`, namespaced apart from tool call ids.
+pub(crate) fn plugin_call_id(plugin_id: &str, item_id: &str) -> String {
+    format!("{PLUGIN_CALL_PREFIX}{plugin_id}/{item_id}")
+}
+
+/// The body every tool row carries (its accessible summary).
+pub(crate) fn tool_body(status: ToolStatus) -> String {
+    format!("Tool call {}", status.label())
+}
+
+/// Bounds a tool's detail text to what a row shows.
+pub(crate) fn bounded_detail(text: &str) -> Option<String> {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return None;
+    }
+    if text.chars().count() <= MAX_TOOL_DETAIL_CHARS {
+        return Some(text.to_owned());
+    }
+    let mut bounded: String = text.chars().take(MAX_TOOL_DETAIL_CHARS - 1).collect();
+    bounded.push('…');
+    Some(bounded)
+}
+
+/// Upstream `humanizeToolName`: `web_fetch` reads `Web fetch`; names with `:`, `.`, `/` or `__`
+/// stay as they are.
+pub(crate) fn humanize_tool_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains([':', '.', '/']) || trimmed.contains("__") {
+        return trimmed.to_owned();
+    }
+    let words: Vec<String> = trimmed
+        .split(['_', '-', ' '])
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let joined = words.join(" ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => joined,
+    }
+}
+
+/// One chunk folded into a text row: the stream seqs it stands for and the bytes of the row's
+/// body it added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextPart {
+    pub covers: Vec<(u64, u64)>,
+    pub len: usize,
+}
+
+impl TextPart {
+    /// The seq the chunk was anchored at; `None` for an unsequenced chunk.
+    fn anchor(&self) -> Option<u64> {
+        self.covers.iter().map(|&(start, end)| start.min(end)).min()
+    }
+}
+
+/// The daemon's wire epoch and sequence number of one timeline row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelinePosition {
+    pub epoch: String,
+    pub seq: u64,
+    /// The inclusive stream seq ranges a row stands for (a projected history row or a folded
+    /// live row can merge several); empty when the row stands for `seq` alone.
+    pub covers: Vec<(u64, u64)>,
+}
+
+impl TimelinePosition {
+    /// Whether this row stands for the stream row at `epoch`/`seq`.
+    pub(crate) fn covers(&self, epoch: &str, seq: u64) -> bool {
+        self.epoch == epoch
+            && if self.covers.is_empty() {
+                self.seq == seq
+            } else {
+                self.covers
+                    .iter()
+                    .any(|&(start, end)| start.min(end) <= seq && seq <= start.max(end))
+            }
+    }
+
+    /// The seq ranges this row stands for, ordered and each `(low, high)`.
+    fn ranges(&self) -> Vec<(u64, u64)> {
+        if self.covers.is_empty() {
+            vec![(self.seq, self.seq)]
+        } else {
+            union_ranges(self.covers.clone())
+        }
+    }
+
+    /// Whether this row stands for a seq of `ranges` that `other` does not.
+    fn covers_beyond(ranges: &[(u64, u64)], other: &TimelinePosition) -> bool {
+        ranges.iter().any(|&(start, end)| {
+            // Only the newest seqs of a huge range matter; bound the walk.
+            let start = start.max(end.saturating_sub(64));
+            (start..=end).any(|seq| !other.covers(&other.epoch, seq))
+        })
+    }
+}
+
+/// Sorts `ranges` and joins overlapping or adjacent ones.
+fn union_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    for range in &mut ranges {
+        *range = (range.0.min(range.1), range.0.max(range.1));
+    }
+    ranges.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match joined.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
+}
+
+/// One timeline row: a message, a folded run of chunks, a tool call, or a notice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimelineEntry {
+    pub id: String,
+    pub kind: TimelineKind,
+    pub title: String,
+    pub body: String,
+    /// The time of day the row arrived, for display.
+    pub time: String,
+    /// The row is still arriving (a running tool call, a mock reply).
+    pub streaming: bool,
+    /// Where a daemon row sits in the agent's timeline; `None` for local or unsequenced rows.
+    pub position: Option<TimelinePosition>,
+    /// The wire timestamp (ISO-8601) of the row's latest update, when known.
+    pub timestamp: Option<String>,
+    /// The turn the row belongs to (upstream `turnId`), when the daemon says.
+    pub turn_id: Option<String>,
+    /// The provider's message id of an assistant chunk.
+    pub message_id: Option<String>,
+    /// A tool call row's call.
+    pub tool: Option<Box<ToolCallView>>,
+    /// A notification or error row's level.
+    pub notice: Option<NoticeLevel>,
+    /// What a divider row marks.
+    pub marker: Option<TimelineMarker>,
+    /// The chunks folded into `body`, oldest first; empty while the row stands for one chunk.
+    pub parts: Vec<TextPart>,
+    /// The client message id a prompt row was sent under (`clientMessageId`, else
+    /// `messageId`): the composer's pending row for that send goes once this row is here.
+    pub client_message_id: Option<String>,
+    /// The uploaded images a prompt row lists (`user_message.images`).
+    pub images: Vec<MessageImage>,
+}
+
+/// An uploaded image a prompt lists: its name, and where the daemon stored it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageImage {
+    pub id: String,
+    pub file_name: String,
+    /// The daemon's path of the stored image, read for its thumbnail when it is on this
+    /// machine.
+    pub path: String,
+}
+
+impl TimelineEntry {
+    fn is_text(&self) -> bool {
+        matches!(self.kind, TimelineKind::Assistant | TimelineKind::Reasoning)
+            && self.tool.is_none()
+    }
+
+    /// The compaction this row marks, if it is a compaction marker.
+    fn compaction(&self) -> Option<Compaction> {
+        match self.marker {
+            Some(TimelineMarker::Compaction(compaction)) => Some(compaction),
+            _ => None,
+        }
+    }
+
+    /// The parts of this row's text: its folded chunks, or the row itself.
+    fn text_parts(&self) -> Vec<TextPart> {
+        if self.parts.is_empty() {
+            vec![TextPart {
+                covers: self
+                    .position
+                    .as_ref()
+                    .map(TimelinePosition::ranges)
+                    .unwrap_or_default(),
+                len: self.body.len(),
+            }]
+        } else {
+            self.parts.clone()
+        }
+    }
+
+    /// Every seq the row stands for.
+    fn ranges(&self) -> Vec<(u64, u64)> {
+        self.position
+            .as_ref()
+            .map(TimelinePosition::ranges)
+            .unwrap_or_default()
+    }
+}
+
+/// Whether `incoming` may fold into `target`: both rows are of the same epoch, or neither is
+/// sequenced.
+fn can_join(target: &TimelineEntry, incoming: &TimelineEntry) -> bool {
+    match (&target.position, &incoming.position) {
+        (Some(target), Some(incoming)) => target.epoch == incoming.epoch,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Upstream `normalizeChunk`: carriage returns go; a chunk of whitespace only adds to a row but
+/// never starts one.
+fn normalize_chunk(entry: &mut TimelineEntry) -> bool {
+    if entry.body.contains('\r') {
+        entry.body = entry.body.replace('\r', "");
+    }
+    entry
+        .body
+        .chars()
+        .any(|character| !character.is_whitespace())
+}
+
+/// Appends `chunk`'s text (and every seq it stands for) to `target`. The parts grow in place
+/// and the coverage joins only the chunk's seqs, so folding a long reply stays linear.
+fn join_text(target: &mut TimelineEntry, chunk: TimelineEntry) {
+    if target.parts.is_empty() {
+        target.parts = target.text_parts();
+    }
+    let added = chunk.text_parts();
+    target.body.push_str(&chunk.body);
+    if let Some(position) = target.position.as_mut() {
+        // A row's coverage is always the union of its parts' (here, of its ranges).
+        let mut covers = position.ranges();
+        covers.extend(added.iter().flat_map(|part| part.covers.iter().copied()));
+        position.covers = union_ranges(covers);
+    }
+    target.parts.extend(added);
+    if chunk.timestamp.is_some() {
+        target.timestamp = chunk.timestamp;
+    }
+    if !chunk.time.is_empty() {
+        target.time = chunk.time;
+    }
+    target.streaming = chunk.streaming;
+    if target.turn_id.is_none() {
+        target.turn_id = chunk.turn_id;
+    }
+    if target.message_id.is_none() {
+        target.message_id = chunk.message_id;
+    }
+}
+
+/// Folds an earlier update of the same tool call under `target`: `target`'s fields win where
+/// it has them, and its id, position, title and times stay, gaining the earlier seqs.
+fn underlay_tool(target: &mut TimelineEntry, earlier: TimelineEntry) {
+    let ranges = earlier.ranges();
+    if let (Some(newer), Some(older)) = (target.tool.take(), earlier.tool) {
+        let merged = older.merged(*newer);
+        target.body = tool_body(merged.status);
+        target.streaming = merged.status == ToolStatus::Running;
+        target.tool = Some(Box::new(merged));
+    }
+    if let Some(position) = target.position.as_mut() {
+        let mut covers = position.ranges();
+        covers.extend(ranges);
+        position.covers = union_ranges(covers);
+    }
+    if target.timestamp.is_none() {
+        target.timestamp = earlier.timestamp;
+    }
+    if target.time.is_empty() {
+        target.time = earlier.time;
+    }
+}
+
+/// Folds a later update of the same tool call into `target`.
+fn join_tool(target: &mut TimelineEntry, update: TimelineEntry) {
+    let ranges = update.ranges();
+    if let (Some(existing), Some(incoming)) = (target.tool.take(), update.tool) {
+        let merged = existing.merged(*incoming);
+        target.body = tool_body(merged.status);
+        target.streaming = merged.status == ToolStatus::Running;
+        target.title = update.title;
+        target.tool = Some(Box::new(merged));
+    }
+    if let Some(position) = target.position.as_mut() {
+        let mut covers = position.ranges();
+        covers.extend(ranges);
+        position.covers = union_ranges(covers);
+    }
+    if update.timestamp.is_some() {
+        target.timestamp = update.timestamp;
+    }
+    if !update.time.is_empty() {
+        target.time = update.time;
+    }
+}
+
+/// Folds another row of the same compaction into the marker `target`: the marker is done once
+/// either says so, and `target` keeps its id, place and time, gaining `update`'s seqs.
+fn join_compaction(target: &mut TimelineEntry, update: TimelineEntry) {
+    if let (Some(shown), Some(incoming)) = (target.compaction(), update.compaction()) {
+        let merged = shown.merged(incoming);
+        target.marker = Some(TimelineMarker::Compaction(merged));
+        target.body = merged.label();
+    }
+    let ranges = update.ranges();
+    if let Some(position) = target.position.as_mut() {
+        let mut covers = position.ranges();
+        covers.extend(ranges);
+        position.covers = union_ranges(covers);
+    }
+    if target.timestamp.is_none() {
+        target.timestamp = update.timestamp;
+    }
+    if target.time.is_empty() {
+        target.time = update.time;
+    }
+}
+
+/// Upstream `reduceTimelineCompaction`: a completed compaction updates the first marker still
+/// loading in place; anything else adds a marker. A marker already standing for the row's seq
+/// (read again with history) takes it in, so it is never shown twice.
+fn fold_compaction(rows: &mut Vec<TimelineEntry>, entry: TimelineEntry) {
+    let Some(incoming) = entry.compaction() else {
+        rows.push(entry);
+        return;
+    };
+    let covering = entry.position.as_ref().and_then(|at| {
+        rows.iter().position(|row| {
+            row.compaction().is_some()
+                && row
+                    .position
+                    .as_ref()
+                    .is_some_and(|shown| shown.covers(&at.epoch, at.seq))
+        })
+    });
+    let loading = || {
+        rows.iter().position(|row| {
+            row.compaction().is_some_and(|shown| shown.loading) && can_join(row, &entry)
+        })
+    };
+    let target = covering.or_else(|| (!incoming.loading).then(loading).flatten());
+    match target {
+        Some(index) => join_compaction(&mut rows[index], entry),
+        None => rows.push(entry),
+    }
+}
+
+/// Upstream `appendAssistantMessage`'s choice of the message a chunk continues: the last row
+/// when it is assistant text of the same message (or the chunk names none); live, also the
+/// message a steering prompt interrupted.
+fn assistant_target(rows: &[TimelineEntry], chunk: &TimelineEntry, live: bool) -> Option<usize> {
+    let last = rows.len().checked_sub(1)?;
+    let last_row = &rows[last];
+    if last_row.kind == TimelineKind::Assistant
+        && last_row.tool.is_none()
+        && (chunk.message_id.is_none() || last_row.message_id == chunk.message_id)
+    {
+        return Some(last);
+    }
+    if !live {
+        return None;
+    }
+    match &chunk.message_id {
+        // `findSteeredAssistantIndex`: the same message right before the prompts after it.
+        Some(message_id) => {
+            let mut index = last;
+            while rows[index].kind == TimelineKind::User {
+                index = index.checked_sub(1)?;
+            }
+            let candidate = &rows[index];
+            (index < last
+                && candidate.kind == TimelineKind::Assistant
+                && candidate.message_id.as_ref() == Some(message_id)
+                && candidate.turn_id == chunk.turn_id)
+                .then_some(index)
+        }
+        // Upstream never resumes a chunk without a message id across a prompt; a prompt that
+        // steered the same turn (both rows say so) is the one exception kept here.
+        None => (last_row.kind == TimelineKind::User
+            && last >= 1
+            && rows[last - 1].kind == TimelineKind::Assistant
+            && chunk.turn_id.is_some()
+            && rows[last - 1].turn_id == chunk.turn_id)
+            .then(|| last - 1),
+    }
+}
+
+/// Folds one row into `rows` as upstream's reducer folds a stream event; `live` rows may also
+/// continue a message a steering prompt interrupted.
+fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
+    if let Some(existing) = rows.iter_mut().find(|existing| existing.id == entry.id) {
+        *existing = entry;
+        return;
+    }
+    match entry.kind {
+        TimelineKind::Assistant if entry.tool.is_none() => {
+            let has_content = normalize_chunk(&mut entry);
+            if entry.body.is_empty() {
+                return;
+            }
+            if let Some(index) = assistant_target(rows, &entry, live)
+                && can_join(&rows[index], &entry)
+            {
+                join_text(&mut rows[index], entry);
+                return;
+            }
+            if has_content {
+                rows.push(entry);
+            }
+        }
+        TimelineKind::Reasoning => {
+            let has_content = normalize_chunk(&mut entry);
+            if entry.body.is_empty() {
+                return;
+            }
+            if let Some(last) = rows.last_mut()
+                && last.kind == TimelineKind::Reasoning
+                && last.turn_id == entry.turn_id
+                && can_join(last, &entry)
+            {
+                join_text(last, entry);
+                return;
+            }
+            if has_content {
+                rows.push(entry);
+            }
+        }
+        TimelineKind::Tool if entry.tool.is_some() => {
+            let call = entry.tool.as_ref().map(|tool| tool.call_id.as_str());
+            // A plugin item's identity has no turn (upstream `timelineItemIdentity`).
+            let plugin = call.is_some_and(|call| call.starts_with(PLUGIN_CALL_PREFIX));
+            if let Some(existing) = rows.iter_mut().find(|existing| {
+                existing.kind == TimelineKind::Tool
+                    && existing.tool.as_ref().map(|tool| tool.call_id.as_str()) == call
+                    && (plugin || existing.turn_id == entry.turn_id)
+                    && can_join(existing, &entry)
+            }) {
+                join_tool(existing, entry);
+                return;
+            }
+            rows.push(entry);
+        }
+        TimelineKind::System if entry.compaction().is_some() => fold_compaction(rows, entry),
+        _ => rows.push(entry),
+    }
+}
+
+/// Drops the oldest rows beyond the cap.
+fn cap(rows: &mut Vec<TimelineEntry>) {
+    if rows.len() > MAX_LIVE_TIMELINE_ENTRIES {
+        let overflow = rows.len() - MAX_LIVE_TIMELINE_ENTRIES;
+        rows.drain(..overflow);
+    }
+}
+
+/// Folds rows that belong together again, after history rows were merged between them.
+fn coalesce(rows: &mut Vec<TimelineEntry>) {
+    let shown = std::mem::take(rows);
+    rows.reserve(shown.len());
+    for row in shown {
+        fold(rows, row, false);
+    }
+}
+
+/// Appends or folds one live row the daemon streamed.
+pub fn apply_live_row(rows: &mut Vec<TimelineEntry>, entry: TimelineEntry) {
+    fold(rows, entry, true);
+    cap(rows);
+}
+
+/// `row` keeping only the text parts `keep` marks, re-anchored at the first kept one. `None`
+/// when the parts no longer add up to the body.
+fn keep_parts(mut row: TimelineEntry, keep: &[bool]) -> Option<TimelineEntry> {
+    let mut body = String::new();
+    let mut parts = Vec::new();
+    let mut offset = 0;
+    for (part, &kept) in row.parts.iter().zip(keep) {
+        let end = offset + part.len;
+        if kept {
+            body.push_str(row.body.get(offset..end)?);
+            parts.push(part.clone());
+        }
+        offset = end;
+    }
+    if offset != row.body.len() {
+        return None;
+    }
+    let anchor = parts.iter().filter_map(TextPart::anchor).min();
+    if let (Some(position), Some(anchor)) = (row.position.as_mut(), anchor) {
+        if anchor != position.seq {
+            let suffix = format!("-{}", position.seq);
+            row.id = match row.id.strip_suffix(&suffix) {
+                Some(stem) => format!("{stem}-{anchor}"),
+                None => format!("{}~{anchor}", row.id),
+            };
+            position.seq = anchor;
+        }
+        position.covers = union_ranges(
+            parts
+                .iter()
+                .flat_map(|part| part.covers.iter().copied())
+                .collect(),
+        );
+    }
+    row.body = body;
+    row.parts = parts;
+    Some(row)
+}
+
+/// `row` split into one row per contiguous run of the text parts `keep` marks, each anchored at
+/// its own first part, so rows merged between the runs sort between them and the runs fold
+/// back together around them in order. Empty when the parts no longer add up to the body.
+fn kept_runs(row: TimelineEntry, keep: &[bool]) -> Vec<TimelineEntry> {
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for (index, &kept) in keep.iter().enumerate() {
+        match runs.last_mut() {
+            Some(run) if kept && run.end == index => run.end = index + 1,
+            _ if kept => runs.push(index..index + 1),
+            _ => {}
+        }
+    }
+    let mut rows = Vec::with_capacity(runs.len());
+    for run in runs {
+        let mask: Vec<bool> = (0..keep.len()).map(|index| run.contains(&index)).collect();
+        match keep_parts(row.clone(), &mask) {
+            Some(kept) => rows.push(kept),
+            None => return Vec::new(),
+        }
+    }
+    rows
+}
+
+/// `row` split around `seq`: its chunks before it and its chunks after it, each run anchored at
+/// its own first chunk. `row` alone when its chunks do not lie on both sides of `seq`.
+fn split_around(row: TimelineEntry, seq: u64) -> Vec<TimelineEntry> {
+    let before: Vec<bool> = row
+        .parts
+        .iter()
+        .map(|part| part.anchor().is_none_or(|anchor| anchor < seq))
+        .collect();
+    if before.iter().all(|kept| *kept) || !before.iter().any(|kept| *kept) {
+        return vec![row];
+    }
+    let after: Vec<bool> = before.iter().map(|kept| !kept).collect();
+    match (
+        keep_parts(row.clone(), &before),
+        keep_parts(row.clone(), &after),
+    ) {
+        (Some(before), Some(after)) => vec![before, after],
+        _ => vec![row],
+    }
+}
+
+/// What stays of a shown row once the history row `entry` is merged: nothing when `entry`
+/// stands for all of it. A folded text row keeps the chunks `entry` does not cover (one row per
+/// contiguous run of them), and splits around `gap` (the seq of a history row no shown row
+/// stands for: a live chunk folded across rows it had not received yet); a tool row or a
+/// compaction marker that also stands for later updates hands their state to `entry`.
+fn against_history(
+    existing: TimelineEntry,
+    entry: &mut TimelineEntry,
+    gap: Option<u64>,
+) -> Vec<TimelineEntry> {
+    let history = entry.position.clone();
+    let same_epoch = matches!(
+        (&history, &existing.position),
+        (Some(history), Some(shown)) if history.epoch == shown.epoch
+    );
+    if let Some(history) = history.as_ref().filter(|_| same_epoch)
+        && existing.is_text()
+        && !existing.parts.is_empty()
+    {
+        let keep: Vec<bool> = existing
+            .parts
+            .iter()
+            .map(|part| {
+                part.anchor()
+                    .is_none_or(|seq| !history.covers(&history.epoch, seq))
+            })
+            .collect();
+        if keep.iter().all(|kept| *kept) && existing.id != entry.id {
+            return match gap {
+                Some(seq) => split_around(existing, seq),
+                None => vec![existing],
+            };
+        }
+        if keep.iter().all(|kept| *kept) || !keep.iter().any(|kept| *kept) {
+            return Vec::new();
+        }
+        return kept_runs(existing, &keep);
+    }
+    let replaced = existing.id == entry.id
+        || history.as_ref().is_some_and(|history| {
+            existing
+                .position
+                .as_ref()
+                .is_some_and(|shown| history.covers(&shown.epoch, shown.seq))
+        });
+    if !replaced {
+        return vec![existing];
+    }
+    let beyond = history.as_ref().is_some_and(|history| {
+        same_epoch && TimelinePosition::covers_beyond(&existing.ranges(), history)
+    });
+    // A compaction marker folded from a later row than the history row read keeps its state.
+    if beyond && existing.compaction().is_some() && entry.compaction().is_some() {
+        join_compaction(entry, existing);
+        return Vec::new();
+    }
+    // A tool row folded from later live updates than the history row read keeps their state.
+    let same_call = matches!(
+        (existing.tool.as_ref(), entry.tool.as_ref()),
+        (Some(shown), Some(read)) if shown.call_id == read.call_id
+    );
+    if let Some(history) = history.filter(|_| same_call && same_epoch) {
+        if beyond {
+            // Fold the updates in seq order (upstream `mergeAgentToolCallItem(existing,
+            // newer)`): the shown row wins only when it stands for a newer seq than the
+            // history row.
+            let newest = |ranges: Vec<(u64, u64)>| ranges.last().map(|&(_, end)| end);
+            if newest(existing.ranges()) > newest(history.ranges()) {
+                join_tool(entry, existing);
+            } else {
+                underlay_tool(entry, existing);
+            }
+        } else {
+            // The history row stands for every update shown; its fields win, but a settled
+            // status never goes back to running (upstream `mergeAgentToolCallStatus`).
+            keep_settled_status(entry, &existing);
+        }
+    }
+    Vec::new()
+}
+
+/// Gives the history tool row `entry` the status `shown` already settled on, when the history
+/// row's own status would undo it.
+fn keep_settled_status(entry: &mut TimelineEntry, shown: &TimelineEntry) {
+    let (Some(read), Some(shown)) = (entry.tool.as_mut(), shown.tool.as_ref()) else {
+        return;
+    };
+    let status = ToolStatus::merge(shown.status, read.status);
+    if status == read.status {
+        return;
+    }
+    if status == ToolStatus::Failed && read.error.is_none() {
+        read.error = Some(
+            shown
+                .error
+                .clone()
+                .unwrap_or_else(|| "Tool call failed".to_owned()),
+        );
+    }
+    read.status = status;
+    entry.body = tool_body(status);
+    entry.streaming = status == ToolStatus::Running;
+}
+
+/// Merges history rows (in timeline order) into the rows already shown. A history row replaces
+/// the shown rows of its epoch whose sequence it covers (a projected row can merge several live
+/// rows, the first of which may already be shown with only part of the text) and the shown row
+/// with its id; a folded shown row keeps the chunks it does not cover, and rows outside its
+/// coverage stay. It goes after the last remaining row of its epoch with a lower sequence,
+/// otherwise before the shown rows. A row read twice (upstream answers a projected row at its
+/// original anchor on each catch-up page one of its source seqs falls in) is merged once, at
+/// its first place, with the later (newer) projection. Rows that belong together fold again
+/// afterwards, and the newest rows are kept when the merged timeline exceeds its cap.
+pub fn merge_history(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>) {
+    let mut unique: Vec<TimelineEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match unique.iter_mut().find(|read| read.id == entry.id) {
+            Some(read) => *read = entry,
+            None => unique.push(entry),
+        }
+    }
+    // Each history row follows the one merged before it.
+    let mut floor = 0;
+    for mut entry in unique {
+        // A row no shown row stands for may fill a gap a live chunk was folded across (live rows
+        // of a new connection arrive before the catch-up read of the rows missed meanwhile).
+        let gap = entry.position.as_ref().and_then(|at| {
+            (!rows.iter().any(|row| {
+                row.position
+                    .as_ref()
+                    .is_some_and(|shown| shown.covers(&at.epoch, at.seq))
+            }))
+            .then_some(at.seq)
+        });
+        let shown = std::mem::take(rows);
+        // The rows that stay of those before the floor (a split row stays as several).
+        let mut kept_before_floor = 0;
+        for (index, existing) in shown.into_iter().enumerate() {
+            let kept = against_history(existing, &mut entry, gap);
+            if index < floor {
+                kept_before_floor += kept.len();
+            }
+            rows.extend(kept);
+        }
+        floor = kept_before_floor;
+        let after = entry.position.as_ref().and_then(|position| {
+            rows.iter().rposition(|existing| {
+                existing
+                    .position
+                    .as_ref()
+                    .is_some_and(|shown| shown.epoch == position.epoch && shown.seq < position.seq)
+            })
+        });
+        let index = after.map_or(0, |index| index + 1).max(floor);
+        rows.insert(index, entry);
+        floor = index + 1;
+    }
+    coalesce(rows);
+    cap(rows);
+}
+
+/// Keeps only the rows of `keep_epoch` (none without one), and of those only what stands for
+/// seqs after `keep_after` when it is set: a folded text row keeps its later chunks, and a
+/// folded tool row or compaction marker with an update after it stays whole (at its first
+/// update's place), so the refetched history folds into it rather than losing that update.
+pub fn retain_after(
+    rows: &mut Vec<TimelineEntry>,
+    keep_epoch: Option<&str>,
+    keep_after: Option<u64>,
+) {
+    let Some(keep_epoch) = keep_epoch else {
+        rows.clear();
+        return;
+    };
+    let shown = std::mem::take(rows);
+    for row in shown {
+        let Some(position) = row
+            .position
+            .as_ref()
+            .filter(|position| position.epoch == keep_epoch)
+        else {
+            continue;
+        };
+        let Some(after) = keep_after else {
+            rows.push(row);
+            continue;
+        };
+        if row.is_text() && !row.parts.is_empty() {
+            let keep: Vec<bool> = row
+                .parts
+                .iter()
+                .map(|part| part.anchor().is_some_and(|seq| seq > after))
+                .collect();
+            if keep.iter().all(|kept| *kept) {
+                rows.push(row);
+            } else if keep.iter().any(|kept| *kept) {
+                rows.extend(kept_runs(row, &keep));
+            }
+        } else if position.seq > after
+            || ((row.tool.is_some() || row.compaction().is_some())
+                && position.ranges().iter().any(|&(_, end)| end > after))
+        {
+            rows.push(row);
+        }
+    }
+}
+
+/// The days of the week as Japanese `toLocaleDateString(undefined, { weekday: "long" })` names
+/// them, from Sunday.
+const WEEKDAYS: [&str; 7] = [
+    "日曜日",
+    "月曜日",
+    "火曜日",
+    "水曜日",
+    "木曜日",
+    "金曜日",
+    "土曜日",
+];
+
+/// Upstream `formatMessageTimestamp` as the Japanese locale reads it: the time of day (`9:05`,
+/// `18:41`) the same calendar day, with the weekday (`水曜日 18:41`) the previous six days, and
+/// with the date (`2026年5月14日, 18:41`) before that. `local` reads an instant (Unix
+/// milliseconds) on the user's wall clock.
+pub(crate) fn format_message_timestamp(
+    millis: i64,
+    now_millis: i64,
+    local: impl Fn(i64) -> LocalTime,
+) -> String {
+    let (at, now) = (local(millis), local(now_millis));
+    let local_day =
+        |millis: i64, offset: i32| (millis.div_euclid(1000) + i64::from(offset)).div_euclid(86_400);
+    let day = local_day(millis, at.offset);
+    let time = format!("{}:{:02}", at.hour, at.minute);
+    let days_ago = local_day(now_millis, now.offset) - day;
+    if days_ago == 0 {
+        return time;
+    }
+    if (1..7).contains(&days_ago) {
+        // 1970-01-01 was a Thursday.
+        let weekday = usize::try_from((day + 4).rem_euclid(7)).unwrap_or_default();
+        return format!("{} {time}", WEEKDAYS[weekday]);
+    }
+    format!("{}年{}月{}日, {time}", at.year, at.month, at.day)
+}
+
+/// Upstream `formatDuration`: `47s`, `2m 12s` (`2m` on the minute), `1h 5m`.
+pub(crate) fn format_duration(millis: i64) -> String {
+    if millis < 0 {
+        return "0s".to_owned();
+    }
+    let seconds = millis / 1000;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        let rest = seconds % 60;
+        return if rest == 0 {
+            format!("{minutes}m")
+        } else {
+            format!("{minutes}m {rest}s")
+        };
+    }
+    let hours = minutes / 60;
+    let rest = minutes % 60;
+    if rest == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {rest}m")
+    }
+}
+
+/// Upstream `DELIVERED_PROMPT_TOOL_NAMES`: tool calls the daemon projects from prompts it
+/// delivered (schedules, messages, notifications).
+const DELIVERED_PROMPT_TOOL_NAMES: [&str; 6] = [
+    "heartbeat",
+    "agent_message",
+    "agent_finished",
+    "agent_errored",
+    "agent_needs_permission",
+    "agent_closed",
+];
+
+/// Upstream `isTimelineTurnTrigger`: rows that start a turn when the timeline has no turn ids:
+/// prompts, provider switches and the tool calls of delivered prompts.
+fn is_turn_trigger(row: &TimelineEntry) -> bool {
+    match row.kind {
+        TimelineKind::User => true,
+        TimelineKind::System => row.marker == Some(TimelineMarker::ProviderSwitch),
+        TimelineKind::Tool => row
+            .tool
+            .as_ref()
+            .is_some_and(|tool| DELIVERED_PROMPT_TOOL_NAMES.contains(&tool.name.as_str())),
+        _ => false,
+    }
+}
+
+/// Upstream `continuesTimelineTurn`: turn ids decide when both rows have one; otherwise a
+/// trigger row starts a new turn.
+fn continues_turn(previous: &TimelineEntry, next: &TimelineEntry) -> bool {
+    match (&previous.turn_id, &next.turn_id) {
+        (Some(previous), Some(next)) => previous == next,
+        _ => !is_turn_trigger(next),
+    }
+}
+
+/// Upstream `isGroupableToolCall`: tool calls and thoughts fold into runs, except plans and
+/// the speak tool.
+fn is_work(row: &TimelineEntry) -> bool {
+    match row.kind {
+        TimelineKind::Reasoning => true,
+        TimelineKind::Tool => row.tool.as_ref().is_none_or(|tool| {
+            tool.kind != ToolKind::Plan && !tool.name.trim().eq_ignore_ascii_case("speak")
+        }),
+        _ => false,
+    }
+}
+
+/// The footer under a finished turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnFooter {
+    pub key: String,
+    /// The turn's assistant Markdown, which the copy button copies; `None` without a reply.
+    pub copy_text: Option<String>,
+    /// `作業時間` (from the prompt to the turn's last row), when both times are known.
+    pub duration: Option<String>,
+}
+
+/// One thing the timeline draws.
+#[derive(Debug)]
+pub(crate) enum StreamItem<'a> {
+    User(&'a TimelineEntry),
+    Assistant {
+        entry: &'a TimelineEntry,
+        /// The reply is still arriving (Markdown renders it streaming-aware).
+        streaming: bool,
+        /// A turn footer follows (upstream `compactBottom`).
+        footer_below: bool,
+    },
+    /// A run of tool calls and thoughts: one row, or a summary row over several.
+    Work {
+        run: Vec<&'a TimelineEntry>,
+        /// The run ends in the thought the running turn is still writing (upstream keeps a
+        /// thought loading until the turn moves on, `finalizeActiveThoughts`).
+        thinking: bool,
+    },
+    /// A notification or error.
+    Notice(&'a TimelineEntry),
+    /// A divider such as a context compaction or a provider switch.
+    Marker(&'a TimelineEntry),
+    Footer(TurnFooter),
+    /// The working indicator under the turn still running; the key names its last row.
+    Running {
+        key: String,
+        /// When the running turn's prompt was sent (Unix milliseconds), for its elapsed time.
+        started_ms: Option<i64>,
+    },
+}
+
+impl StreamItem<'_> {
+    fn is_work(&self) -> bool {
+        matches!(self, Self::Work { .. })
+    }
+}
+
+/// Upstream `getGapBetweenStreamItems`: 4 between prompts and between a reply and tool rows,
+/// none between tool rows, 16 otherwise.
+pub(crate) fn gap_between(item: &StreamItem<'_>, below: &StreamItem<'_>) -> f32 {
+    match (item, below) {
+        (StreamItem::User(_), StreamItem::User(_)) => 4.0,
+        (StreamItem::User(_), _) => 16.0,
+        (item, below) if item.is_work() && below.is_work() => 0.0,
+        (StreamItem::Assistant { .. }, below) if below.is_work() => 4.0,
+        (item, StreamItem::Assistant { .. }) if item.is_work() => 4.0,
+        _ => 16.0,
+    }
+}
+
+/// What the timeline draws for `rows`: each turn's items, a footer under each finished turn
+/// with a reply or tool work, and the working indicator while `turn_open`.
+pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem<'_>> {
+    let mut turns: Vec<&[TimelineEntry]> = Vec::new();
+    let mut start = 0;
+    for index in 1..rows.len() {
+        if !continues_turn(&rows[index - 1], &rows[index]) {
+            turns.push(&rows[start..index]);
+            start = index;
+        }
+    }
+    if start < rows.len() {
+        turns.push(&rows[start..]);
+    }
+    let running = turn_open;
+    let started_ms = turns.last().and_then(|turn| turn_started_ms(turn));
+    let mut items = Vec::new();
+    let turn_count = turns.len();
+    for (turn_index, turn) in turns.into_iter().enumerate() {
+        let open = running && turn_index + 1 == turn_count;
+        let footer = (!open).then(|| turn_footer(turn)).flatten();
+        let last_assistant = turn
+            .iter()
+            .rposition(|row| row.kind == TimelineKind::Assistant && row.tool.is_none());
+        let mut work: Vec<&TimelineEntry> = Vec::new();
+        for (index, row) in turn.iter().enumerate() {
+            if is_work(row) {
+                work.push(row);
+                continue;
+            }
+            if !work.is_empty() {
+                items.push(StreamItem::Work {
+                    run: std::mem::take(&mut work),
+                    thinking: false,
+                });
+            }
+            items.push(match row.kind {
+                TimelineKind::User => StreamItem::User(row),
+                TimelineKind::Assistant if row.tool.is_none() => StreamItem::Assistant {
+                    entry: row,
+                    streaming: row.streaming || (open && index + 1 == turn.len()),
+                    // Upstream `hasFooterBelow`: a finished turn's footer, or the working
+                    // indicator under the running turn.
+                    footer_below: (open || footer.is_some())
+                        && Some(index) == last_assistant
+                        && index + 1 == turn.len(),
+                },
+                TimelineKind::Tool | TimelineKind::Reasoning => StreamItem::Work {
+                    run: vec![row],
+                    thinking: false,
+                },
+                _ if row.notice.is_some() => StreamItem::Notice(row),
+                _ => StreamItem::Marker(row),
+            });
+        }
+        if !work.is_empty() {
+            // Nothing follows the run's last row: a thought there is still being written.
+            let thinking = open
+                && work
+                    .last()
+                    .is_some_and(|row| row.kind == TimelineKind::Reasoning);
+            items.push(StreamItem::Work {
+                run: work,
+                thinking,
+            });
+        }
+        if let Some(footer) = footer {
+            items.push(StreamItem::Footer(footer));
+        }
+    }
+    if running {
+        let key = rows.last().map_or("pending", |row| row.id.as_str());
+        items.push(StreamItem::Running {
+            key: format!("stream-indicator-{key}"),
+            started_ms,
+        });
+    }
+    items
+}
+
+/// When a turn's prompt was sent (Unix milliseconds): the time of the row that started it.
+fn turn_started_ms(turn: &[TimelineEntry]) -> Option<i64> {
+    turn.first()
+        .filter(|row| is_turn_trigger(row))
+        .and_then(|row| row.timestamp.as_deref())
+        .and_then(iso_millis)
+}
+
+/// The footer of a finished turn (upstream `closeTurn`): its reply to copy and how long it
+/// worked, from the prompt to its last row. `None` when the turn has neither a reply nor tool
+/// work, or nothing to show.
+fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
+    let last = turn.last()?;
+    // Upstream copies each reply's text as it is.
+    let replies: Vec<&str> = turn
+        .iter()
+        .filter(|row| row.kind == TimelineKind::Assistant && row.tool.is_none())
+        .map(|row| row.body.as_str())
+        .filter(|body| !body.trim().is_empty())
+        .collect();
+    let has_work = turn.iter().any(|row| row.kind == TimelineKind::Tool);
+    if replies.is_empty() && !has_work {
+        return None;
+    }
+    let started = turn_started_ms(turn);
+    let finished = last.timestamp.as_deref().and_then(iso_millis);
+    let duration = started
+        .zip(finished)
+        .map(|(started, finished)| format_duration(finished - started));
+    let copy_text = (!replies.is_empty()).then(|| replies.join("\n\n"));
+    if copy_text.is_none() && duration.is_none() {
+        return None;
+    }
+    Some(TurnFooter {
+        key: format!("turn-footer-{}", last.id),
+        copy_text,
+        duration,
+    })
+}
+
+/// Upstream `summarizeToolCalls` + `useOverviewSummaryLabel` in Japanese: what a run of tool
+/// calls did, such as `2個のファイルを編集 および 3個のコマンドを実行`.
+pub(crate) fn work_summary(calls: &[&TimelineEntry]) -> String {
+    let mut edited: Vec<&str> = Vec::new();
+    let mut read: Vec<&str> = Vec::new();
+    let (mut thoughts, mut commands, mut searches, mut others) = (0, 0, 0, 0);
+    for call in calls {
+        let Some(tool) = call.tool.as_ref() else {
+            thoughts += 1;
+            continue;
+        };
+        let name = tool.name.trim().to_ascii_lowercase();
+        let path = tool.file_path.as_deref().unwrap_or(call.id.as_str());
+        match tool.kind {
+            ToolKind::Edit | ToolKind::Write => {
+                if !edited.contains(&path) {
+                    edited.push(path);
+                }
+            }
+            ToolKind::Shell => commands += 1,
+            ToolKind::Read => {
+                if !read.contains(&path) {
+                    read.push(path);
+                }
+            }
+            ToolKind::Search => searches += 1,
+            _ if name.ends_with("web_search") || name.ends_with("llm_context") => searches += 1,
+            _ => others += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if !edited.is_empty() {
+        parts.push(format!("{}個のファイルを編集", edited.len()));
+    }
+    if commands > 0 {
+        parts.push(format!("{commands}個のコマンドを実行"));
+    }
+    if !read.is_empty() {
+        parts.push(format!("{}個のファイルを読み取り", read.len()));
+    }
+    if searches > 0 {
+        parts.push(format!("{searches}回検索"));
+    }
+    if others > 0 {
+        parts.push(format!("その他のツールを{others}回使用"));
+    }
+    if parts.is_empty() && thoughts > 0 {
+        return "思考".to_owned();
+    }
+    match parts.len() {
+        0 => String::new(),
+        1 => parts.remove(0),
+        2 => format!("{} および {}", parts[0], parts[1]),
+        _ => {
+            let last = parts.pop().unwrap_or_default();
+            format!("{}, および {last}", parts.join(", "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(seq: u64, kind: TimelineKind, text: &str, message: Option<&str>) -> TimelineEntry {
+        TimelineEntry {
+            id: format!("agent-epoch-a-{seq}"),
+            kind,
+            body: text.to_owned(),
+            position: Some(TimelinePosition {
+                epoch: "epoch-a".to_owned(),
+                seq,
+                covers: Vec::new(),
+            }),
+            message_id: message.map(str::to_owned),
+            turn_id: Some("turn-1".to_owned()),
+            ..TimelineEntry::default()
+        }
+    }
+
+    fn tool(seq: u64, call_id: &str, status: ToolStatus, detail: Option<&str>) -> TimelineEntry {
+        TimelineEntry {
+            tool: Some(Box::new(ToolCallView {
+                call_id: call_id.to_owned(),
+                name: "Bash".to_owned(),
+                kind: ToolKind::Shell,
+                status,
+                display_name: "Shell".to_owned(),
+                summary: Some("cargo test".to_owned()),
+                detail: detail.map(str::to_owned),
+                error: None,
+                file_path: None,
+                unknown: None,
+                icon: None,
+            })),
+            title: "Bash".to_owned(),
+            streaming: status == ToolStatus::Running,
+            ..chunk(seq, TimelineKind::Tool, &tool_body(status), None)
+        }
+    }
+
+    fn bodies(rows: &[TimelineEntry]) -> Vec<&str> {
+        rows.iter().map(|row| row.body.as_str()).collect()
+    }
+
+    #[test]
+    fn streamed_assistant_chunks_of_one_message_fold_into_one_row() {
+        let mut rows = Vec::new();
+        for (seq, text) in [(1, "## 変更"), (2, "点\n\n- `src/"), (3, "main.rs`")] {
+            apply_live_row(
+                &mut rows,
+                chunk(seq, TimelineKind::Assistant, text, Some("m1")),
+            );
+        }
+        assert_eq!(bodies(&rows), ["## 変更点\n\n- `src/main.rs`"]);
+        let position = rows[0].position.as_ref().expect("a daemon row");
+        assert_eq!((position.seq, position.covers.clone()), (1, vec![(1, 3)]));
+        assert_eq!(rows[0].id, "agent-epoch-a-1");
+
+        // A new message starts a new row; a chunk without a message id continues the last.
+        apply_live_row(
+            &mut rows,
+            chunk(4, TimelineKind::Assistant, "次", Some("m2")),
+        );
+        apply_live_row(&mut rows, chunk(5, TimelineKind::Assistant, "へ", None));
+        assert_eq!(bodies(&rows), ["## 変更点\n\n- `src/main.rs`", "次へ"]);
+    }
+
+    #[test]
+    fn whitespace_only_chunks_never_start_a_row_and_carriage_returns_drop() {
+        let mut rows = Vec::new();
+        apply_live_row(
+            &mut rows,
+            chunk(1, TimelineKind::Assistant, "\n", Some("m1")),
+        );
+        assert!(rows.is_empty());
+        apply_live_row(
+            &mut rows,
+            chunk(2, TimelineKind::Assistant, "a\r\n", Some("m1")),
+        );
+        apply_live_row(
+            &mut rows,
+            chunk(3, TimelineKind::Assistant, "\n", Some("m1")),
+        );
+        assert_eq!(bodies(&rows), ["a\n\n"]);
+    }
+
+    #[test]
+    fn reasoning_chunks_fold_per_turn_and_a_tool_call_ends_the_thought() {
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, chunk(1, TimelineKind::Reasoning, "考え", None));
+        apply_live_row(&mut rows, chunk(2, TimelineKind::Reasoning, "中", None));
+        apply_live_row(&mut rows, tool(3, "call-1", ToolStatus::Running, None));
+        apply_live_row(&mut rows, chunk(4, TimelineKind::Reasoning, "次", None));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].body, "考え中");
+        assert_eq!(rows[2].body, "次");
+    }
+
+    #[test]
+    fn steered_assistant_chunks_continue_the_message_before_the_prompt() {
+        let mut rows = vec![chunk(1, TimelineKind::Assistant, "Hello", Some("m1"))];
+        apply_live_row(&mut rows, chunk(2, TimelineKind::User, "wait", None));
+        apply_live_row(
+            &mut rows,
+            chunk(3, TimelineKind::Assistant, " world", Some("m1")),
+        );
+        assert_eq!(bodies(&rows), ["Hello world", "wait"]);
+    }
+
+    #[test]
+    fn tool_call_updates_fold_by_call_id_and_keep_the_known_detail() {
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, tool(1, "call-1", ToolStatus::Running, None));
+        apply_live_row(&mut rows, tool(2, "call-2", ToolStatus::Running, None));
+        apply_live_row(
+            &mut rows,
+            tool(3, "call-1", ToolStatus::Completed, Some("ok")),
+        );
+        // A late running update never reverts a completed call.
+        apply_live_row(&mut rows, tool(4, "call-1", ToolStatus::Running, None));
+        assert_eq!(rows.len(), 2);
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.detail.as_deref(), Some("ok"));
+        assert_eq!(rows[0].body, "Tool call completed");
+        assert!(!rows[0].streaming);
+        let position = rows[0].position.as_ref().expect("a daemon row");
+        assert_eq!(position.covers, vec![(1, 1), (3, 4)]);
+        assert!(rows[1].streaming);
+    }
+
+    #[test]
+    fn a_failed_tool_call_stays_failed_with_an_error() {
+        let mut rows = Vec::new();
+        let mut failed = tool(2, "call-1", ToolStatus::Failed, None);
+        if let Some(view) = failed.tool.as_mut() {
+            view.error = Some("exit 1".to_owned());
+        }
+        apply_live_row(&mut rows, tool(1, "call-1", ToolStatus::Running, None));
+        apply_live_row(&mut rows, failed);
+        apply_live_row(&mut rows, tool(3, "call-1", ToolStatus::Completed, None));
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(call.status, ToolStatus::Failed);
+        assert_eq!(call.error.as_deref(), Some("exit 1"));
+    }
+
+    #[test]
+    fn a_projected_history_row_replaces_the_chunks_it_covers_and_keeps_the_rest() {
+        let mut rows = Vec::new();
+        for (seq, text) in [(5, "Hel"), (6, "lo "), (7, "world")] {
+            apply_live_row(
+                &mut rows,
+                chunk(seq, TimelineKind::Assistant, text, Some("m1")),
+            );
+        }
+        let mut projected = chunk(5, TimelineKind::Assistant, "Hello ", Some("m1"));
+        if let Some(position) = projected.position.as_mut() {
+            position.covers = vec![(5, 6)];
+        }
+        merge_history(&mut rows, vec![projected]);
+        assert_eq!(bodies(&rows), ["Hello world"]);
+        let position = rows[0].position.as_ref().expect("a daemon row");
+        assert_eq!((position.seq, position.covers.clone()), (5, vec![(5, 7)]));
+    }
+
+    #[test]
+    fn unprojected_history_chunks_fold_like_live_ones() {
+        let mut rows = Vec::new();
+        merge_history(
+            &mut rows,
+            vec![
+                chunk(1, TimelineKind::User, "質問", None),
+                chunk(2, TimelineKind::Assistant, "答", Some("m1")),
+                chunk(3, TimelineKind::Assistant, "え", Some("m1")),
+                tool(4, "call-1", ToolStatus::Running, None),
+                tool(5, "call-1", ToolStatus::Completed, None),
+            ],
+        );
+        assert_eq!(bodies(&rows), ["質問", "答え", "Tool call completed"]);
+    }
+
+    #[test]
+    fn a_history_tool_row_keeps_a_later_live_completion() {
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, tool(3, "call-1", ToolStatus::Running, None));
+        apply_live_row(
+            &mut rows,
+            tool(6, "call-1", ToolStatus::Completed, Some("done")),
+        );
+        // A history read that ended before the completion.
+        merge_history(
+            &mut rows,
+            vec![tool(3, "call-1", ToolStatus::Running, None)],
+        );
+        assert_eq!(rows.len(), 1);
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.detail.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn a_reset_keeps_the_chunks_after_the_kept_seq() {
+        let mut rows = Vec::new();
+        for (seq, text) in [(2, "a"), (3, "b"), (4, "c")] {
+            apply_live_row(
+                &mut rows,
+                chunk(seq, TimelineKind::Assistant, text, Some("m1")),
+            );
+        }
+        retain_after(&mut rows, Some("epoch-a"), Some(3));
+        assert_eq!(bodies(&rows), ["c"]);
+        assert_eq!(rows[0].id, "agent-epoch-a-4");
+        assert_eq!(
+            rows[0].position.as_ref().map(|position| position.seq),
+            Some(4)
+        );
+        retain_after(&mut rows, Some("epoch-b"), None);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn runs_of_tool_calls_fold_into_a_summary_and_finished_turns_get_a_footer() {
+        let mut user = chunk(1, TimelineKind::User, "直して", None);
+        user.timestamp = Some("2026-12-11T09:12:23Z".to_owned());
+        let mut edit_a = tool(3, "call-a", ToolStatus::Completed, None);
+        let mut edit_b = tool(4, "call-b", ToolStatus::Completed, None);
+        for (edit, path) in [(&mut edit_a, "src/a.rs"), (&mut edit_b, "src/b.rs")] {
+            if let Some(view) = edit.tool.as_mut() {
+                view.kind = ToolKind::Edit;
+                view.file_path = Some(path.to_owned());
+            }
+        }
+        let mut reply = chunk(6, TimelineKind::Assistant, "完了しました", Some("m1"));
+        reply.timestamp = Some("2026-12-11T09:42:00Z".to_owned());
+        let rows = vec![
+            user,
+            chunk(2, TimelineKind::Reasoning, "考え中", None),
+            edit_a,
+            edit_b,
+            tool(5, "call-c", ToolStatus::Completed, None),
+            reply,
+        ];
+        let items = present(&rows, false);
+        assert_eq!(items.len(), 4, "{items:?}");
+        let StreamItem::Work { run, thinking } = &items[1] else {
+            panic!("a work run: {items:?}");
+        };
+        assert!(!thinking);
+        assert_eq!(run.len(), 4);
+        assert_eq!(
+            work_summary(run),
+            "2個のファイルを編集 および 1個のコマンドを実行"
+        );
+        assert!(matches!(
+            items[2],
+            StreamItem::Assistant {
+                footer_below: true,
+                streaming: false,
+                ..
+            }
+        ));
+        let StreamItem::Footer(footer) = &items[3] else {
+            panic!("a footer: {items:?}");
+        };
+        assert_eq!(footer.duration.as_deref(), Some("29m 37s"));
+        assert_eq!(footer.copy_text.as_deref(), Some("完了しました"));
+
+        // While the turn runs there is no footer, only the working indicator, timed from the
+        // prompt.
+        let items = present(&rows, true);
+        assert!(matches!(
+            items.last(),
+            Some(StreamItem::Running {
+                started_ms: Some(_),
+                ..
+            })
+        ));
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, StreamItem::Footer(_)))
+        );
+
+        // A thought nothing follows yet in the running turn is still being written.
+        let items = present(&rows[..2], true);
+        assert!(matches!(items[1], StreamItem::Work { thinking: true, .. }));
+        let items = present(&rows[..2], false);
+        assert!(matches!(
+            items[1],
+            StreamItem::Work {
+                thinking: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unknown_update_keeps_a_known_calls_detail() {
+        let mut rows = Vec::new();
+        apply_live_row(
+            &mut rows,
+            tool(1, "call-1", ToolStatus::Running, Some("Compiling")),
+        );
+        let mut unknown = tool(2, "call-1", ToolStatus::Completed, Some("{\"output\":1}"));
+        if let Some(view) = unknown.tool.as_mut() {
+            view.kind = ToolKind::Unknown;
+            view.display_name = "Bash".to_owned();
+            view.summary = None;
+            view.unknown = Some(UnknownDetail {
+                input: None,
+                output: Some(UnknownValue {
+                    text: Some("{\"output\":1}".to_owned()),
+                    object: true,
+                }),
+            });
+        }
+        apply_live_row(&mut rows, unknown);
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(call.kind, ToolKind::Shell);
+        assert_eq!(call.display_name, "Shell");
+        assert_eq!(call.summary.as_deref(), Some("cargo test"));
+        assert_eq!(call.detail.as_deref(), Some("Compiling"));
+        assert_eq!(call.status, ToolStatus::Completed);
+    }
+
+    #[test]
+    fn a_newer_projection_wins_over_the_older_live_updates_it_folds() {
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, tool(13, "call-1", ToolStatus::Running, None));
+        apply_live_row(
+            &mut rows,
+            tool(
+                14,
+                "call-1",
+                ToolStatus::Running,
+                Some("Compiling krile-query"),
+            ),
+        );
+        // The projection read later stands for 13 and the completion at 15, not for 14.
+        let mut projected = tool(
+            13,
+            "call-1",
+            ToolStatus::Completed,
+            Some("test result: ok. 6 passed"),
+        );
+        projected.timestamp = Some("2026-12-11T09:15:00Z".to_owned());
+        if let Some(position) = projected.position.as_mut() {
+            position.covers = vec![(13, 13), (15, 15)];
+        }
+        merge_history(&mut rows, vec![projected]);
+        assert_eq!(rows.len(), 1);
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.detail.as_deref(), Some("test result: ok. 6 passed"));
+        assert_eq!(rows[0].timestamp.as_deref(), Some("2026-12-11T09:15:00Z"));
+        assert!(!rows[0].streaming);
+        let position = rows[0].position.as_ref().expect("a daemon row");
+        assert_eq!(position.covers, vec![(13, 15)]);
+    }
+
+    #[test]
+    fn a_chunk_without_a_message_id_after_a_new_prompt_starts_a_new_message() {
+        let mut rows = vec![chunk(1, TimelineKind::Assistant, "First", None)];
+        let mut prompt = chunk(2, TimelineKind::User, "Question", None);
+        prompt.turn_id = Some("turn-2".to_owned());
+        apply_live_row(&mut rows, prompt);
+        let mut reply = chunk(3, TimelineKind::Assistant, "Second", None);
+        reply.turn_id = Some("turn-2".to_owned());
+        apply_live_row(&mut rows, reply.clone());
+        assert_eq!(bodies(&rows), ["First", "Question", "Second"]);
+
+        // Without turn ids there is nothing to tie it to the earlier reply either.
+        let mut rows = vec![chunk(1, TimelineKind::Assistant, "First", None)];
+        rows[0].turn_id = None;
+        apply_live_row(&mut rows, chunk(2, TimelineKind::User, "Question", None));
+        reply.turn_id = None;
+        apply_live_row(&mut rows, reply);
+        assert_eq!(bodies(&rows), ["First", "Question", "Second"]);
+    }
+
+    #[test]
+    fn unknown_updates_merge_their_input_and_output_apart() {
+        let unknown = |seq: u64, status, input: Option<&str>, output: Option<&str>| {
+            let mut row = tool(seq, "call-1", status, None);
+            if let Some(view) = row.tool.as_mut() {
+                let value = |text: Option<&str>| {
+                    text.map(|text| UnknownValue {
+                        text: Some(text.to_owned()),
+                        object: true,
+                    })
+                };
+                let detail = UnknownDetail {
+                    input: value(input),
+                    output: value(output),
+                };
+                view.kind = ToolKind::Unknown;
+                view.detail = detail.text();
+                view.unknown = Some(detail);
+            }
+            row
+        };
+        let mut rows = Vec::new();
+        apply_live_row(
+            &mut rows,
+            unknown(1, ToolStatus::Running, Some("{\"query\":\"x\"}"), None),
+        );
+        apply_live_row(
+            &mut rows,
+            unknown(2, ToolStatus::Completed, None, Some("{\"hits\":3}")),
+        );
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(
+            call.detail.as_deref(),
+            Some("{\"query\":\"x\"}\n{\"hits\":3}")
+        );
+        // A value that is no object never replaces an object.
+        let mut scalar = unknown(3, ToolStatus::Completed, None, None);
+        if let Some(view) = scalar.tool.as_mut() {
+            view.unknown = Some(UnknownDetail {
+                input: None,
+                output: Some(UnknownValue {
+                    text: Some("\"done\"".to_owned()),
+                    object: false,
+                }),
+            });
+        }
+        apply_live_row(&mut rows, scalar);
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(
+            call.detail.as_deref(),
+            Some("{\"query\":\"x\"}\n{\"hits\":3}")
+        );
+    }
+
+    #[test]
+    fn the_running_turns_last_reply_sits_compact_over_the_working_indicator() {
+        let rows = vec![
+            chunk(1, TimelineKind::User, "直して", None),
+            chunk(2, TimelineKind::Assistant, "直しています", Some("m1")),
+        ];
+        let items = present(&rows, true);
+        assert!(matches!(
+            items[1],
+            StreamItem::Assistant {
+                footer_below: true,
+                streaming: true,
+                ..
+            }
+        ));
+        assert!(matches!(items[2], StreamItem::Running { .. }));
+    }
+
+    #[test]
+    fn a_reset_keeps_a_tool_row_with_a_later_update_and_its_state() {
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, tool(10, "call-1", ToolStatus::Running, None));
+        apply_live_row(
+            &mut rows,
+            tool(50, "call-1", ToolStatus::Completed, Some("done")),
+        );
+        retain_after(&mut rows, Some("epoch-a"), Some(20));
+        assert_eq!(rows.len(), 1);
+        // The refetched tail was read while the call still ran.
+        let mut snapshot = tool(10, "call-1", ToolStatus::Running, None);
+        if let Some(position) = snapshot.position.as_mut() {
+            position.covers = vec![(10, 30)];
+        }
+        merge_history(&mut rows, vec![snapshot]);
+        assert_eq!(rows.len(), 1);
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.detail.as_deref(), Some("done"));
+
+        // A tool row wholly before the kept seq still goes.
+        retain_after(&mut rows, Some("epoch-a"), Some(60));
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn a_history_row_over_the_middle_chunks_keeps_the_reply_in_order() {
+        let mut rows = Vec::new();
+        for (seq, text) in [(5, "A"), (6, "B"), (7, "C"), (8, "D")] {
+            apply_live_row(
+                &mut rows,
+                chunk(seq, TimelineKind::Assistant, text, Some("m1")),
+            );
+        }
+        let mut projected = chunk(6, TimelineKind::Assistant, "BC", Some("m1"));
+        if let Some(position) = projected.position.as_mut() {
+            position.covers = vec![(6, 7)];
+        }
+        merge_history(&mut rows, vec![projected]);
+        assert_eq!(bodies(&rows), ["ABCD"]);
+        let position = rows[0].position.as_ref().expect("a daemon row");
+        assert_eq!((position.seq, position.covers.clone()), (5, vec![(5, 8)]));
+    }
+
+    fn compaction(seq: u64, loading: bool, trigger: Option<CompactionTrigger>) -> TimelineEntry {
+        let marker = Compaction {
+            loading,
+            trigger,
+            pre_tokens: None,
+        };
+        TimelineEntry {
+            title: "Compaction".to_owned(),
+            marker: Some(TimelineMarker::Compaction(marker)),
+            ..chunk(seq, TimelineKind::System, &marker.label(), None)
+        }
+    }
+
+    #[test]
+    fn a_completed_compaction_updates_the_loading_marker_in_place() {
+        let mut rows = vec![chunk(8, TimelineKind::Assistant, "前置き", Some("m1"))];
+        apply_live_row(&mut rows, compaction(9, true, None));
+        assert_eq!(bodies(&rows)[1], "コンテキストを圧縮中...");
+        apply_live_row(
+            &mut rows,
+            compaction(10, false, Some(CompactionTrigger::Auto)),
+        );
+        assert_eq!(
+            bodies(&rows),
+            ["前置き", "コンテキストが自動的に圧縮されました"]
+        );
+        assert_eq!(rows[1].id, "agent-epoch-a-9");
+        let position = rows[1].position.as_ref().expect("a daemon row");
+        assert_eq!(position.covers, vec![(9, 10)]);
+        // A completion with no loading marker before it adds its own.
+        apply_live_row(&mut rows, compaction(11, false, None));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].body, "コンテキストを圧縮しました");
+        let mut counted = compaction(12, true, None);
+        counted.marker = Some(TimelineMarker::Compaction(Compaction {
+            loading: false,
+            trigger: None,
+            pre_tokens: Some(48_600),
+        }));
+        assert_eq!(
+            counted.compaction().map(Compaction::label).as_deref(),
+            Some("コンテキストを圧縮しました（49Kトークン）")
+        );
+    }
+
+    #[test]
+    fn compaction_markers_read_with_history_fold_once() {
+        // Unprojected history rows fold as live ones do.
+        let mut rows = Vec::new();
+        merge_history(
+            &mut rows,
+            vec![
+                compaction(9, true, None),
+                compaction(10, false, Some(CompactionTrigger::Manual)),
+            ],
+        );
+        assert_eq!(bodies(&rows), ["コンテキストが手動で圧縮されました"]);
+
+        // A folded marker read again, whole or in part, stays one completed marker.
+        let mut live = Vec::new();
+        apply_live_row(&mut live, compaction(9, true, None));
+        apply_live_row(
+            &mut live,
+            compaction(10, false, Some(CompactionTrigger::Auto)),
+        );
+        for read in [
+            vec![compaction(10, false, Some(CompactionTrigger::Auto))],
+            vec![compaction(9, true, None)],
+            vec![
+                compaction(9, true, None),
+                compaction(10, false, Some(CompactionTrigger::Auto)),
+            ],
+        ] {
+            let mut rows = live.clone();
+            merge_history(&mut rows, read.clone());
+            assert_eq!(
+                bodies(&rows),
+                ["コンテキストが自動的に圧縮されました"],
+                "{read:?}"
+            );
+            let position = rows[0].position.as_ref().expect("a daemon row");
+            assert_eq!(position.covers, vec![(9, 10)], "{read:?}");
+        }
+    }
+
+    #[test]
+    fn a_history_row_in_a_gap_a_live_chunk_folded_across_splits_the_reply() {
+        // Live 1 and live 3 arrive before the catch-up read of the tool call at 2.
+        let mut rows = Vec::new();
+        apply_live_row(
+            &mut rows,
+            chunk(1, TimelineKind::Assistant, "A", Some("m1")),
+        );
+        apply_live_row(
+            &mut rows,
+            chunk(3, TimelineKind::Assistant, "C", Some("m1")),
+        );
+        assert_eq!(bodies(&rows), ["AC"]);
+        merge_history(
+            &mut rows,
+            vec![tool(2, "call-1", ToolStatus::Completed, None)],
+        );
+        assert_eq!(bodies(&rows), ["A", "Tool call completed", "C"]);
+        assert_eq!(rows[2].id, "agent-epoch-a-3");
+
+        // A row already shown (a steering prompt the live chunk continued across) splits
+        // nothing.
+        let mut rows = vec![chunk(1, TimelineKind::Assistant, "Hello", Some("m1"))];
+        apply_live_row(&mut rows, chunk(2, TimelineKind::User, "wait", None));
+        apply_live_row(
+            &mut rows,
+            chunk(3, TimelineKind::Assistant, " world", Some("m1")),
+        );
+        merge_history(&mut rows, vec![chunk(2, TimelineKind::User, "wait", None)]);
+        assert_eq!(bodies(&rows), ["Hello world", "wait"]);
+    }
+
+    #[test]
+    fn a_history_tool_row_never_takes_a_settled_call_back_to_running() {
+        let mut rows = Vec::new();
+        apply_live_row(
+            &mut rows,
+            tool(3, "call-1", ToolStatus::Completed, Some("ok")),
+        );
+        merge_history(
+            &mut rows,
+            vec![tool(3, "call-1", ToolStatus::Running, Some("later"))],
+        );
+        let call = rows[0].tool.as_ref().expect("a tool row");
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.detail.as_deref(), Some("later"));
+        assert!(!rows[0].streaming);
+        assert_eq!(rows[0].body, "Tool call completed");
+    }
+
+    #[test]
+    fn delivered_prompts_and_provider_switches_start_turns_without_turn_ids() {
+        let mut rows = vec![
+            chunk(1, TimelineKind::User, "直して", None),
+            chunk(2, TimelineKind::Assistant, "直しました", Some("m1")),
+            tool(3, "call-message", ToolStatus::Completed, None),
+            chunk(4, TimelineKind::Assistant, "返信しました", Some("m2")),
+            TimelineEntry {
+                marker: Some(TimelineMarker::ProviderSwitch),
+                ..chunk(
+                    5,
+                    TimelineKind::System,
+                    "Claude から Codex に切り替えました",
+                    None,
+                )
+            },
+            chunk(6, TimelineKind::Assistant, "続けます", Some("m3")),
+        ];
+        if let Some(view) = rows[2].tool.as_mut() {
+            view.name = "agent_message".to_owned();
+            view.kind = ToolKind::PlainText;
+        }
+        for row in &mut rows {
+            row.turn_id = None;
+        }
+        let items = present(&rows, false);
+        let footers: Vec<Option<&str>> = items
+            .iter()
+            .filter_map(|item| match item {
+                StreamItem::Footer(footer) => Some(footer.copy_text.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            footers,
+            [Some("直しました"), Some("返信しました"), Some("続けます")]
+        );
+    }
+
+    #[test]
+    fn message_timestamps_read_like_upstreams_hover_time() {
+        let jst = |millis: i64| LocalTime::at_offset(millis, 9 * 3600);
+        let now = iso_millis("2026-12-13T09:41:00Z").expect("a time");
+        let at = |iso: &str| iso_millis(iso).expect("a time");
+        // 18:41 JST the same day; a single-digit hour has no leading zero.
+        assert_eq!(
+            format_message_timestamp(at("2026-12-13T09:41:07Z"), now, jst),
+            "18:41"
+        );
+        assert_eq!(
+            format_message_timestamp(at("2026-12-13T00:05:00Z"), now, jst),
+            "9:05"
+        );
+        // The JST day before, though the same UTC day as the morning above.
+        assert_eq!(
+            format_message_timestamp(at("2026-12-12T14:59:00Z"), now, jst),
+            "土曜日 23:59"
+        );
+        assert_eq!(
+            format_message_timestamp(at("2026-12-07T01:00:00Z"), now, jst),
+            "月曜日 10:00"
+        );
+        // A week ago reads as a date.
+        assert_eq!(
+            format_message_timestamp(at("2026-12-06T01:00:00Z"), now, jst),
+            "2026年12月6日, 10:00"
+        );
+    }
+
+    #[test]
+    fn summaries_and_durations_read_like_upstream() {
+        assert_eq!(format_duration(47_000), "47s");
+        assert_eq!(format_duration(120_000), "2m");
+        assert_eq!(format_duration(1_777_000), "29m 37s");
+        assert_eq!(format_duration(3_900_000), "1h 5m");
+        assert_eq!(humanize_tool_name("web_fetch"), "Web fetch");
+        assert_eq!(humanize_tool_name("mcp__github__x"), "mcp__github__x");
+        let thought = chunk(1, TimelineKind::Reasoning, "…", None);
+        assert_eq!(work_summary(&[&thought]), "思考");
+        let calls = [
+            tool(1, "a", ToolStatus::Completed, None),
+            tool(2, "b", ToolStatus::Completed, None),
+        ];
+        let mut read = tool(3, "c", ToolStatus::Completed, None);
+        let mut search = tool(4, "d", ToolStatus::Completed, None);
+        if let Some(view) = read.tool.as_mut() {
+            view.kind = ToolKind::Read;
+            view.file_path = Some("README.md".to_owned());
+        }
+        if let Some(view) = search.tool.as_mut() {
+            view.kind = ToolKind::Search;
+        }
+        let run: Vec<&TimelineEntry> = calls.iter().chain([&read, &search]).collect();
+        assert_eq!(
+            work_summary(&run),
+            "2個のコマンドを実行, 1個のファイルを読み取り, および 1回検索"
+        );
+    }
+}

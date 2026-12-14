@@ -1,12 +1,16 @@
 {
   "events": [
-    { "type": "tap", "key": "agent-counter", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "tap", "key": "agent-claude", "t": 0.30, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "tap", "key": "workspace-ws-plugins", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "tap", "key": "workspace-ws-paseo", "t": 0.25, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "tap", "key": "tab-agent-claude", "t": 0.40, "hold": 0.03, "wait_s": 1.0 },
     { "type": "tap", "key": "composer", "t": 0.50, "hold": 0.03 },
     { "type": "type", "text": "hello from headless", "t": 0.70, "every": 0.01 },
     { "type": "key", "name": "Enter", "t": 1.20 },
     { "type": "tap", "key": "interrupt", "t": 1.45, "hold": 0.03 },
-    { "type": "tap", "key": "plugin-counter-increment", "t": 1.75, "hold": 0.03 },
-    { "type": "mark", "name": "primary-flow-complete", "t": 2.00 }
+    { "type": "mark", "name": "prompt-interrupted", "t": 1.55 },
+    { "type": "tap", "key": "new-tab-button", "t": 1.60, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "tap", "key": "new-tab-plugin-local-example-counter", "t": 1.75, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "tap", "key": "plugin-counter-increment", "t": 1.90, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "mark", "name": "primary-flow-complete", "t": 2.10 }
   ]
 }

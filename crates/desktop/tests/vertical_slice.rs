@@ -11,12 +11,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
-use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
+use paseo_daemon::{DaemonConfig, DaemonHandle};
 use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
 use paseo_desktop::state::{
     ConnectionStatus, PluginActionKind, PluginActionOutcome, PluginInstallation,
-    PluginRuntimeSnapshot, PluginStatus, TimelineKind,
+    PluginRuntimeSnapshot, PluginStatus, TimelineEntry, TimelineKind,
 };
+use paseo_desktop::timeline::{self, ToolStatus};
 use paseo_plugin_ui::{NeutralNode, NeutralUiTree};
 use paseo_protocol::{
     AgentCreateFields, AgentCreateRequest, AgentSessionConfig, AgentSnapshot,
@@ -27,6 +28,14 @@ use paseo_protocol::{
 };
 use tempfile::TempDir;
 use tokio::time::timeout;
+
+#[path = "support/offline_daemon.rs"]
+mod offline_daemon;
+
+/// `paseo_daemon::start_daemon` without the user's `gh` or Claude login.
+async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, paseo_daemon::DaemonError> {
+    paseo_daemon::start_daemon_with_integrations(config, offline_daemon::integrations()).await
+}
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -40,12 +49,14 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 
 fn bridge_options(home: &TempDir) -> BridgeOptions {
     BridgeOptions {
+        daemon_integrations: offline_daemon::integrations(),
         home: home.path().to_path_buf(),
         auto_start_daemon: false,
         connect_timeout: Duration::from_secs(2),
         reconnect_initial: Duration::from_millis(50),
         reconnect_max: Duration::from_millis(200),
         daemon_shutdown_timeout: Duration::from_secs(1),
+        usage_reports: true,
     }
 }
 
@@ -381,6 +392,46 @@ async fn create_fake_agent_stashing(
     *payload.agent.into_option().expect("created agent snapshot")
 }
 
+/// Subscribes the test client to an agent's timeline, as upstream's clients do: a daemon that
+/// gates modern connections delivers `agent_stream` only through such a subscription. A daemon
+/// that predates the request rejects it and streams implicitly, which is accepted too.
+async fn observe_timeline_stashing(
+    client: &mut DaemonClient,
+    stash: &mut VecDeque<SessionOutboundMessage>,
+    agent_id: &str,
+) {
+    let request_id = new_request_id();
+    bounded(async {
+        client
+            .send(paseo_client::timeline_subscription_request(
+                &request_id,
+                vec![agent_id.to_owned()],
+            ))
+            .await
+            .expect("timeline subscription should send");
+        loop {
+            match client.next_session_message().await {
+                Ok(SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { payload })
+                    if payload.request_id == request_id =>
+                {
+                    assert!(
+                        payload.subscription_id.is_some(),
+                        "a modern daemon assigns the timeline subscription id"
+                    );
+                    return;
+                }
+                Ok(other) => stash.push_back(other),
+                Err(paseo_client::ClientError::Rpc {
+                    request_id: rejected,
+                    ..
+                }) if rejected == request_id => return,
+                Err(error) => panic!("timeline subscription failed: {error}"),
+            }
+        }
+    })
+    .await;
+}
+
 async fn fetch_agent_snapshot_stashing(
     client: &mut DaemonClient,
     stash: &mut VecDeque<SessionOutboundMessage>,
@@ -487,16 +538,22 @@ fn wait_for_agent_in_bridge_directory(
     });
 }
 
+/// Waits until the bridge shows assistant text for an agent, live or in the history it reads
+/// once the agent's timeline subscription is accepted (a prompt sent right after selecting the
+/// agent can stream before that).
 fn wait_for_assistant_timeline_text(events: &Receiver<BridgeEvent>, agent_id: &str, needle: &str) {
+    let shows = |entry: &paseo_desktop::state::TimelineEntry| {
+        entry.kind == TimelineKind::Assistant && entry.body.contains(needle)
+    };
     wait_for_event(events, |event| match event {
         BridgeEvent::AgentTimeline {
             agent_id: actual,
             entry,
-        } => {
-            actual == agent_id
-                && entry.kind == TimelineKind::Assistant
-                && entry.body.contains(needle)
-        }
+        } => actual == agent_id && shows(entry),
+        BridgeEvent::AgentTimelineHistory {
+            agent_id: actual,
+            entries,
+        } => actual == agent_id && entries.iter().any(shows),
         _ => false,
     });
 }
@@ -799,8 +856,16 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
         &stream_record_dir,
     )
     .await;
+    observe_timeline_stashing(&mut client, &mut stash, &stream_agent.id).await;
     wait_for_agent_in_bridge_directory(&bridge.events, &workspace_id, &stream_agent.id);
 
+    // The desktop prompts the selected agent, whose timeline it subscribes to.
+    bridge
+        .commands
+        .send(BridgeCommand::SelectAgent {
+            agent_id: stream_agent.id.clone(),
+        })
+        .expect("select the stream agent");
     bridge
         .commands
         .send(BridgeCommand::SendPrompt {
@@ -844,8 +909,15 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
         &interrupt_record_dir,
     )
     .await;
+    observe_timeline_stashing(&mut client, &mut stash, &interrupt_agent.id).await;
     wait_for_agent_in_bridge_directory(&bridge.events, &workspace_id, &interrupt_agent.id);
 
+    bridge
+        .commands
+        .send(BridgeCommand::SelectAgent {
+            agent_id: interrupt_agent.id.clone(),
+        })
+        .expect("select the interrupt agent");
     bridge
         .commands
         .send(BridgeCommand::SendPrompt {
@@ -1134,4 +1206,117 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
         user_frame_count, 2,
         "the interrupted and continuation prompts should both use the same provider process"
     );
+}
+
+/// A real tool call's running updates and its completion reach the desktop as separate live rows.
+/// Every update carries the turn the call started in, so folded as upstream's reducer folds them
+/// (by call id and turn), they show as one completed tool row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streamed_tool_call_and_its_result_fold_into_one_completed_row() {
+    let Some(fake_claude) = fake_claude_path() else {
+        eprintln!(
+            "skipping tool-fold test: paseo-agent-fake-claude is not present next to the test target directory"
+        );
+        return;
+    };
+    let home = tempfile::tempdir().expect("temporary tool-fold daemon home");
+    write_vertical_slice_config(&home, &fake_claude);
+    let workspace_path = home.path().join("workspace");
+    fs::create_dir(&workspace_path).expect("create workspace directory");
+    let record_dir = workspace_path.join("fake-claude-tool-record");
+    fs::create_dir(&record_dir).expect("create tool fake-Claude record directory");
+
+    let daemon = start_test_daemon(&home).await;
+    let endpoint = daemon.local_addr().to_string();
+    let bridge = spawn_test_bridge(&home);
+    wait_for_event(&bridge.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. })
+        )
+    });
+    let mut client = bounded(DaemonClient::connect(
+        &endpoint,
+        home.path(),
+        Duration::from_secs(2),
+        &test_identity(),
+    ))
+    .await
+    .expect("tool-fold client should connect");
+    let mut stash = VecDeque::new();
+    let (workspace_id, _) =
+        create_workspace_stashing(&mut client, &mut stash, &workspace_path).await;
+    subscribe_agent_directory(&mut client, &mut stash).await;
+    let agent = create_fake_agent_stashing(
+        &mut client,
+        &mut stash,
+        &workspace_id,
+        &workspace_path,
+        "stream-tool",
+        &record_dir,
+    )
+    .await;
+    wait_for_agent_in_bridge_directory(&bridge.events, &workspace_id, &agent.id);
+
+    bridge
+        .commands
+        .send(BridgeCommand::SelectAgent {
+            agent_id: agent.id.clone(),
+        })
+        .expect("select the tool agent");
+    bridge
+        .commands
+        .send(BridgeCommand::SendPrompt {
+            agent_id: agent.id.clone(),
+            text: "run a tool".to_owned(),
+        })
+        .expect("send the tool prompt");
+
+    // Fold every row the desktop is sent for the agent, as the UI does, until the call settles.
+    let mut rows = Vec::new();
+    let mut live_tool_rows = 0;
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let settled = |rows: &[TimelineEntry]| {
+        rows.iter().any(|row| {
+            row.tool
+                .as_ref()
+                .is_some_and(|tool| tool.status == ToolStatus::Completed)
+        })
+    };
+    while !settled(&rows) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the tool call to complete: {rows:?}"
+        );
+        match bridge.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(BridgeEvent::AgentTimeline { agent_id, entry }) if agent_id == agent.id => {
+                if entry.kind == TimelineKind::Tool {
+                    live_tool_rows += 1;
+                }
+                timeline::apply_live_row(&mut rows, entry);
+            }
+            Ok(BridgeEvent::AgentTimelineHistory { agent_id, entries }) if agent_id == agent.id => {
+                timeline::merge_history(&mut rows, entries);
+            }
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("bridge event channel disconnected before the tool call completed")
+            }
+        }
+    }
+    assert!(
+        live_tool_rows >= 2,
+        "the call's start and completion arrive as separate live rows: {rows:?}"
+    );
+    let tools: Vec<&TimelineEntry> = rows
+        .iter()
+        .filter(|row| row.kind == TimelineKind::Tool)
+        .collect();
+    assert_eq!(tools.len(), 1, "one row per tool call: {rows:?}");
+    assert!(!tools[0].streaming, "the completed call no longer runs");
+    assert_eq!(tools[0].body, "Tool call completed");
+
+    bounded(client.close()).await;
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
 }
