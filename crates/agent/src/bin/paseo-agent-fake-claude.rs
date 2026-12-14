@@ -323,6 +323,11 @@ fn run() -> Result<(), String> {
         std::process::exit(0);
     }
 
+    let missing_resume = if script == "missing-resume" {
+        flag_value(&args, "--resume")
+    } else {
+        None
+    };
     let mut interrupted_once = false;
     let mut user_turn_sequence = 0_u64;
     let mut current_user_uuid: Option<String> = None;
@@ -347,6 +352,21 @@ fn run() -> Result<(), String> {
                     .and_then(Value::as_str)
                     .unwrap_or("user-unknown");
                 user_turn_sequence += 1;
+                if user_turn_sequence == 1
+                    && let Some(id) = missing_resume.as_deref()
+                {
+                    emit(
+                        json!({
+                            "type":"result", "subtype":"error_during_execution", "is_error":true,
+                            "errors":[format!("No conversation found with session ID: {id}")],
+                            "duration_ms":1, "duration_api_ms":1, "num_turns":1, "total_cost_usd":0.0,
+                            "usage":{"input_tokens":1,"output_tokens":0}, "uuid":"result-missing",
+                            "session_id":id, "user_message_uuid":user_uuid
+                        }),
+                        false,
+                    )?;
+                    continue;
+                }
                 let turn_sequence = user_turn_sequence;
                 current_user_uuid = Some(user_uuid.to_string());
                 if first_user_uuid.is_none() {
@@ -760,6 +780,11 @@ fn run() -> Result<(), String> {
             }
             _ => {}
         }
+    }
+    if missing_resume.is_some()
+        && let Some(directory) = record_dir
+    {
+        fs::write(directory.join("missing-resume-eof"), "").map_err(|error| error.to_string())?;
     }
     Ok(())
 }

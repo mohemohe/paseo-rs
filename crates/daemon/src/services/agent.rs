@@ -1070,7 +1070,7 @@ impl AgentService {
             agent_config.model.as_deref(),
             independent_ultracode,
         ));
-        record.launch_env = Some(launch.env.clone());
+        record.launch_env = request.fields.env.clone();
         record.internal = request.fields.internal.filter(|value| *value);
         record.background = request.fields.background.filter(|value| *value);
         record.archived_at = StoredOptionalNullable::Null;
@@ -3113,6 +3113,8 @@ async fn remove_session_handle(inner: &AgentServiceInner, agent_id: &str, genera
             .is_some_and(|session| session.generation == generation)
         {
             sessions.remove(agent_id);
+            // Finish waiters may have seen the failure while the queue still had a closing actor.
+            note_agent_change(inner);
         }
     }
     let mut state = inner.state.lock().await;
@@ -3399,8 +3401,20 @@ fn missing_resumed_conversation_error<'a>(error: &'a str, session_id: &str) -> O
 async fn invalidate_missing_resumed_conversation(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    error: &str,
-) {
+    event: &AgentStreamEvent,
+) -> bool {
+    let AgentStreamEvent::TurnFailed {
+        error,
+        code: Some(code),
+        ..
+    } = event
+    else {
+        return false;
+    };
+    if code != "error_during_execution" || !error.contains("No conversation found with session ID:")
+    {
+        return false;
+    }
     let storage = inner.storage.clone();
     let update_agent_id = agent_id.to_owned();
     let error = error.to_owned();
@@ -3427,10 +3441,17 @@ async fn invalidate_missing_resumed_conversation(
     })
     .await;
     if let Ok(Ok(true)) = invalidated {
+        // This child cannot run its submitted successors. Project the failure as terminal.
+        if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+            live.queued_successor_turns.clear();
+            live.pending_turn_ids.clear();
+        }
         eprintln!(
             "agent resume failed: code={AGENT_RESUME_FAILED_CODE} reason=session_not_found agent_id={agent_id} resume_session=true; invalidated persisted session"
         );
+        return true;
     }
+    false
 }
 
 async fn with_agent_database<T>(
@@ -4897,6 +4918,15 @@ async fn monitor_session(
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
+                if invalidate_missing_resumed_conversation(inner.clone(), &agent_id, &event).await {
+                    // Make retries wait for teardown before publishing the failure. The
+                    // monitor wrapper removes this generation and wakes waiting senders.
+                    commands.close();
+                    handle_session_event(inner, &agent_id, event, false).await;
+                    let _ = session.close().await;
+                    // Ignore shutdown diagnostics so they cannot replace Claude's error.
+                    return;
+                }
                 if terminal {
                     flush_agent_queue(inner.clone(), &agent_id, &mut session, &mut None).await;
                 }
@@ -5160,17 +5190,22 @@ async fn settle_and_relaunch(
     while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         match tokio::time::timeout_at(deadline, session.next_event()).await {
             Ok(Some(event)) => {
+                let missing =
+                    invalidate_missing_resumed_conversation(inner.clone(), agent_id, &event).await;
                 let terminal = is_terminal_turn_event(&event);
                 let terminal_provider_in_turn = terminal
                     && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
                 handle_session_event(inner.clone(), agent_id, event, terminal_provider_in_turn)
                     .await;
+                if missing {
+                    return config::relaunch(inner, agent_id, session, true).await;
+                }
             }
             // The process is gone or the turn outlasted the wait: the relaunch replaces it.
             Ok(None) | Err(_) => break,
         }
     }
-    config::relaunch(inner, agent_id, session).await
+    config::relaunch(inner, agent_id, session, false).await
 }
 
 async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> Result<(), String> {
@@ -5316,10 +5351,6 @@ async fn handle_session_event(
             record.updated_at = now;
         })
         .await;
-    }
-
-    if let AgentStreamEvent::TurnFailed { error, .. } = &event {
-        invalidate_missing_resumed_conversation(inner.clone(), agent_id, error).await;
     }
 
     let mut updated_record = None;
@@ -6456,6 +6487,36 @@ mod tests {
             );
         }
         record
+    }
+
+    #[tokio::test]
+    async fn missing_conversation_ends_submitted_successors_and_wakes_finish_waiters() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let id = "agent-resume-test";
+        inner
+            .storage
+            .upsert(record_with_persistence(Some(SESSION_ID)))
+            .unwrap();
+        let (_, actor) = register_fake_session(&inner, id).await;
+        note_queued_successor_dispatch(inner.clone(), id, "next".to_owned()).await;
+        let event = AgentStreamEvent::TurnFailed {
+            provider: "claude".to_owned(),
+            turn_id: Some("first".to_owned()),
+            error: format!("No conversation found with session ID: {SESSION_ID}"),
+            code: Some("error_during_execution".to_owned()),
+            diagnostic: None,
+        };
+        assert!(invalidate_missing_resumed_conversation(inner.clone(), id, &event).await);
+        handle_session_event(inner.clone(), id, event, false).await;
+        assert_eq!(
+            inner.storage.get(id).unwrap().unwrap().last_status,
+            paseo_core::agent_storage::AgentStatus::Error
+        );
+
+        let changes = inner.agent_changes.subscribe();
+        actor.stop(&inner, id).await;
+        assert!(changes.has_changed().unwrap());
     }
 
     #[test]

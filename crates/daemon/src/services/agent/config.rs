@@ -573,7 +573,7 @@ pub(super) async fn relaunch_if_needed(
     {
         return Ok(());
     }
-    relaunch(inner, agent_id, session).await
+    relaunch(inner, agent_id, session, false).await
 }
 
 /// Replaces the session's Claude process with one launched from the stored record, resuming
@@ -584,19 +584,27 @@ pub(super) async fn relaunch(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ClaudeAgentSession,
+    missing: bool,
 ) -> Result<(), String> {
     let record = load_agent_record(&inner, agent_id).await?;
     let selection = match session
         .session_id()
         .or_else(|| stored_resume_session_id(&record))
     {
-        Some(session_id) => ClaudeSessionSelection::Resume(session_id),
-        None => ClaudeSessionSelection::New,
+        Some(session_id) if !missing => ClaudeSessionSelection::Resume(session_id),
+        _ => ClaudeSessionSelection::New,
     };
     let (spec, settings) = claude_launch_for_record(inner.clone(), &record, selection)
         .await
         .map_err(|(_, error)| error)?;
-    retire_provider(inner.clone(), agent_id, session).await;
+    // A missing result can also be buffered when refresh starts retiring the child.
+    let (spec, settings) = if retire_provider(inner.clone(), agent_id, session).await {
+        claude_launch_for_record(inner.clone(), &record, ClaudeSessionSelection::New)
+            .await
+            .map_err(|(_, error)| error)?
+    } else {
+        (spec, settings)
+    };
     let mut relaunched = ClaudeAgentSession::start(spec)
         .await
         .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
@@ -619,14 +627,19 @@ pub(super) async fn retire_provider(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ClaudeAgentSession,
-) {
+) -> bool {
     let mut unsettled = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let _ = session.close().await;
     while let Some(event) = session.try_next_event() {
         if is_terminal_turn_event(&event) {
             unsettled = false;
         }
+        let missing =
+            super::invalidate_missing_resumed_conversation(inner.clone(), agent_id, &event).await;
         handle_session_event(inner.clone(), agent_id, event, false).await;
+        if missing {
+            return true;
+        }
     }
     if unsettled {
         // Upstream forceSettleTimedOutRun: the interrupted turn outlasted the deadline.
@@ -642,6 +655,7 @@ pub(super) async fn retire_provider(
         )
         .await;
     }
+    false
 }
 
 /// Which request a config change answers.
