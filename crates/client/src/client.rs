@@ -11,10 +11,14 @@ use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
 use paseo_protocol::{
-    ClientType, HelloCapabilities, HelloClientInfo, HelloClientPlatform, MaxUtf16String,
-    NonEmptyString, ServerInfoStatusPayload, SessionInboundMessage, SessionOutboundMessage,
-    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, decode_ws_outbound,
-    encode_ws_inbound,
+    ClientType, FileBeginMetadata, FileTransferEncodeError, FileTransferEncoding,
+    FileUploadRequestPayload, HelloCapabilities, HelloClientInfo, HelloClientPlatform,
+    MaxUtf16String, NonEmptyString, OutboundRead, RpcErrorPayload, ServerInfoStatusPayload,
+    SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage,
+    SessionOutboundMessage, SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest,
+    UploadedFileAttachment, UsageListReportsRequestPayload, UsageReportEntry, WS_PROTOCOL_VERSION,
+    WSInboundMessage, WSOutboundMessage, decode_ws_outbound, encode_file_begin, encode_file_chunk,
+    encode_file_end, encode_ws_inbound, read_ws_outbound_lenient,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -25,6 +29,42 @@ use uuid::Uuid;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Upstream `CLIENT_CAPS.ownedSubscriptions` hello capability.
+const OWNED_SUBSCRIPTIONS_CAPABILITY: &str = "owned_subscriptions";
+/// Upstream server_info feature for host-owned subscriptions.
+const OWNED_SUBSCRIPTIONS_FEATURE: &str = "ownedSubscriptions";
+/// Upstream `LegacySubscriptions` local listener id prefix.
+const LEGACY_SUBSCRIPTION_PREFIX: &str = "legacy:";
+/// Upstream server_info feature: a legacy host accepts
+/// `agent.timeline.set_subscription.request`.
+const SELECTIVE_AGENT_TIMELINE_FEATURE: &str = "selectiveAgentTimeline";
+/// Upstream server_info feature: a legacy host accepts
+/// `session.events.set_subscription.request` for the legacy event set.
+const EXPLICIT_EVENT_SUBSCRIPTIONS_FEATURE: &str = "explicitEventSubscriptions";
+/// Upstream `assertSubscriptionSnapshot` error (`packages/client/src/connection/owned.ts`).
+pub const OMITTED_SUBSCRIPTION_ID: &str = "The host omitted its subscription ID";
+/// Upstream server_info feature: the host serves `usage.list_reports.request`.
+const USAGE_SOURCES_FEATURE: &str = "usageSources";
+/// Upstream server_info feature: the host serves `project.list.request`.
+const PROJECT_LIST_FEATURE: &str = "projectList";
+/// Upstream server_info feature: the host serves the legacy `provider.usage.list.request`.
+const PROVIDER_USAGE_LIST_FEATURE: &str = "providerUsageList";
+/// Upstream server_info feature: the host accepts the
+/// `status.usage_report_changed` event subscription.
+const USAGE_REPORT_UPDATES_FEATURE: &str = "usageReportUpdates";
+/// Upstream `server_info.features.uploadedImageAttachments`: the host reads `uploaded_file`
+/// attachments with `role: "image"` back as images.
+const UPLOADED_IMAGE_ATTACHMENTS_FEATURE: &str = "uploadedImageAttachments";
+const CREATION_LIFECYCLE_FEATURE: &str = "creationLifecycle";
+/// Events a legacy host can deliver through `session.events.set_subscription.request`
+/// (upstream `isLegacyEvent`, `packages/client/src/connection/legacy.ts`).
+const LEGACY_SESSION_EVENTS: [SessionEventSubscription; 5] = [
+    SessionEventSubscription::ProjectUpdate,
+    SessionEventSubscription::ProvidersSnapshotUpdate,
+    SessionEventSubscription::AgentAttentionRequired,
+    SessionEventSubscription::AgentPermissionRequest,
+    SessionEventSubscription::AgentPermissionResolved,
+];
 
 type DaemonWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type DaemonWriter = SplitSink<DaemonWebSocket, Message>;
@@ -73,7 +113,22 @@ pub enum ClientError {
     Closed {
         message: String,
     },
+    /// A daemon frame answering request `request_id` could not be decoded by
+    /// this client. As upstream, only that request fails; the connection stays
+    /// usable. [`DaemonClient::request`] reports the same condition as
+    /// [`ClientError::Protocol`].
+    InvalidResponse {
+        request_id: String,
+        response_type: String,
+        message: String,
+    },
+    /// The daemon answered a request with `rpc_error`; the connection stays
+    /// usable.
     Rpc {
+        /// The rejected request's id.
+        request_id: String,
+        /// Upstream `requestType`, when the daemon reports it.
+        request_type: Option<String>,
         code: Option<String>,
         message: String,
     },
@@ -97,6 +152,15 @@ impl ClientError {
             message: message.into(),
         }
     }
+
+    fn rpc(payload: RpcErrorPayload) -> Self {
+        Self::Rpc {
+            request_id: payload.request_id,
+            request_type: payload.request_type,
+            code: payload.code,
+            message: payload.error,
+        }
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -106,6 +170,7 @@ impl fmt::Display for ClientError {
             | Self::Protocol { message }
             | Self::Timeout { message }
             | Self::Closed { message }
+            | Self::InvalidResponse { message, .. }
             | Self::Rpc { message, .. } => formatter.write_str(message),
         }
     }
@@ -118,6 +183,19 @@ pub struct DaemonClient {
     reader: Option<DaemonReader>,
     server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
+    unrecognized_frames: u64,
+    /// The transport failed or the daemon closed the connection.
+    transport_lost: bool,
+}
+
+/// An accepted `agent.timeline.set_subscription.request` or
+/// `session.events.set_subscription.request`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedSubscription {
+    pub request_id: String,
+    /// The host-assigned id that tags this subscription's frames. Always set on
+    /// an owned connection; `None` on a legacy host, whose frames are untagged.
+    pub subscription_id: Option<String>,
 }
 
 impl DaemonClient {
@@ -183,6 +261,8 @@ impl DaemonClient {
                                 reader: Some(reader),
                                 server_info: *payload,
                                 request_timeout,
+                                unrecognized_frames: 0,
+                                transport_lost: false,
                             });
                         }
                         WSOutboundMessage::HelloRejected {
@@ -214,9 +294,277 @@ impl DaemonClient {
         &self.server_info
     }
 
+    /// Whether subscriptions on this connection are host-owned (upstream
+    /// `ConnectionSubscriptions.restore`): the daemon advertises the
+    /// `ownedSubscriptions` feature and this client always advertises the
+    /// `owned_subscriptions` capability.
+    pub fn owned_subscriptions(&self) -> bool {
+        server_owns_subscriptions(&self.server_info)
+    }
+
+    /// The `subscribe` field for a directory subscription request. A modern
+    /// daemon assigns subscription ids and rejects client-chosen ones, so the
+    /// request carries none and the caller reads the id from the response's
+    /// `subscriptionId`. Against a legacy daemon the id is a local
+    /// `legacy:<uuid>` listener id, as the upstream client sends.
+    pub fn subscribe_request(&self) -> SubscribeRequest {
+        subscribe_request_for(&self.server_info)
+    }
+
+    /// Whether this connection takes `agent.timeline.set_subscription.request`:
+    /// always on an owned connection, and on a legacy host only when it
+    /// advertises `selectiveAgentTimeline` (upstream `LegacySubscriptions.request`).
+    /// Otherwise the host streams every agent's timeline implicitly.
+    pub fn takes_timeline_subscriptions(&self) -> bool {
+        self.owned_subscriptions()
+            || server_feature(&self.server_info, SELECTIVE_AGENT_TIMELINE_FEATURE)
+    }
+
+    /// Whether this connection takes `session.events.set_subscription.request`:
+    /// always on an owned connection, and on a legacy host only when it
+    /// advertises `explicitEventSubscriptions`. Otherwise the host broadcasts
+    /// permission and attention events implicitly.
+    pub fn takes_event_subscriptions(&self) -> bool {
+        self.owned_subscriptions()
+            || server_feature(&self.server_info, EXPLICIT_EVENT_SUBSCRIPTIONS_FEATURE)
+    }
+
+    /// The events request to send for `events`, or `None` when this
+    /// connection takes no event subscription or none of the events: a legacy
+    /// host only knows the legacy event set (upstream `isLegacyEvent`), and
+    /// `status.usage_report_changed` is only requested from hosts advertising
+    /// `usageReportUpdates` (older hosts reject it).
+    pub fn events_subscription_request(
+        &self,
+        request_id: &str,
+        events: &[SessionEventSubscription],
+        notifications: Option<bool>,
+    ) -> Option<SessionInboundMessage> {
+        if !self.takes_event_subscriptions() {
+            return None;
+        }
+        let owned = self.owned_subscriptions();
+        let usage_updates = self.supports_usage_report_updates();
+        let events: Vec<SessionEventSubscription> = events
+            .iter()
+            .copied()
+            .filter(|event| owned || LEGACY_SESSION_EVENTS.contains(event))
+            .filter(|event| {
+                usage_updates || *event != SessionEventSubscription::StatusUsageReportChanged
+            })
+            .collect();
+        if events.is_empty() && !owned {
+            return None;
+        }
+        Some(events_subscription_request(
+            request_id,
+            events,
+            notifications,
+        ))
+    }
+
+    /// Whether the host serves usage reports (upstream `supportsUsageReports`:
+    /// the `usageSources` or legacy `providerUsageList` feature).
+    pub fn supports_usage_reports(&self) -> bool {
+        server_feature(&self.server_info, USAGE_SOURCES_FEATURE)
+            || server_feature(&self.server_info, PROVIDER_USAGE_LIST_FEATURE)
+    }
+
+    /// Whether the host serves `usage.list_reports.request` (feature `usageSources`), the only
+    /// usage request [`Self::list_usage_reports`] sends.
+    pub fn supports_usage_sources(&self) -> bool {
+        server_feature(&self.server_info, USAGE_SOURCES_FEATURE)
+    }
+
+    /// Whether the host serves `project.list.request` (feature `projectList`).
+    pub fn supports_project_list(&self) -> bool {
+        server_feature(&self.server_info, PROJECT_LIST_FEATURE)
+    }
+
+    /// Whether the host pushes `status` / `usage_report_changed` to sources
+    /// subscribed to `status.usage_report_changed` (feature `usageReportUpdates`).
+    pub fn supports_usage_report_updates(&self) -> bool {
+        server_feature(&self.server_info, USAGE_REPORT_UPDATES_FEATURE)
+    }
+
+    /// Whether the host takes images as uploaded files (`uploaded_file` with
+    /// `role: "image"`; feature `uploadedImageAttachments`) instead of inline base64.
+    pub fn supports_uploaded_image_attachments(&self) -> bool {
+        server_feature(&self.server_info, UPLOADED_IMAGE_ATTACHMENTS_FEATURE)
+    }
+
+    /// Whether the host keeps creations by `idempotencyKey` (feature `creationLifecycle`):
+    /// a create sent again under the same key resumes or answers the first one instead of
+    /// starting another (upstream `CreationClient`).
+    pub fn supports_creation_lifecycle(&self) -> bool {
+        server_feature(&self.server_info, CREATION_LIFECYCLE_FEATURE)
+    }
+
+    /// Upstream `listUsageReports` against a host with `usageSources`: sends
+    /// `usage.list_reports.request` and collects every
+    /// `usage.list_reports.update` until `usage.list_reports.response`.
+    /// A response `error` is returned as [`ClientError::Protocol`]. Hosts that
+    /// only offer the legacy `provider.usage.list.request` are not supported.
+    pub async fn list_usage_reports(
+        &mut self,
+        request: UsageListReportsRequestPayload,
+    ) -> Result<Vec<UsageReportEntry>, ClientError> {
+        if !self.supports_usage_reports() {
+            return Err(ClientError::protocol("Update the host to see usage."));
+        }
+        if request.agent_id.is_some() && request.report_ids.is_some() {
+            return Err(ClientError::protocol(
+                "agentId and reportIds cannot be combined",
+            ));
+        }
+        if !server_feature(&self.server_info, USAGE_SOURCES_FEATURE) {
+            return Err(ClientError::protocol(
+                "this host only offers legacy provider usage, which this client does not read",
+            ));
+        }
+        let request_id = request.request_id.clone();
+        self.send(SessionInboundMessage::UsageListReports(Box::new(request)))
+            .await?;
+        let mut reports = Vec::new();
+        loop {
+            match self.next_response(&request_id).await? {
+                SessionOutboundMessage::UsageListReportsUpdate { payload } => {
+                    reports.push(*payload.report);
+                }
+                SessionOutboundMessage::UsageListReportsResponse { payload } => {
+                    return match payload.error.into_option() {
+                        Some(error) => Err(ClientError::protocol(error)),
+                        None => Ok(reports),
+                    };
+                }
+                _ => {
+                    return Err(ClientError::protocol(
+                        "expected usage.list_reports.update or usage.list_reports.response from daemon",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The host-assigned id from a subscribe response. On an owned connection
+    /// every subscribe response must carry a non-empty id; a missing one is the
+    /// protocol error upstream's client reconnects on ("The host omitted its
+    /// subscription ID"). A legacy host strips the id, so `None` is accepted.
+    pub fn accept_subscription_id(
+        &self,
+        subscription_id: Option<&str>,
+    ) -> Result<Option<String>, ClientError> {
+        accept_subscription_id_for(self.owned_subscriptions(), subscription_id)
+    }
+
+    /// Subscribes this connection to the timelines of `agent_ids` and waits for
+    /// the response. Returns `Ok(None)` when the connection takes no timeline
+    /// subscription (a legacy host streams every timeline). An `rpc_error` is
+    /// returned as [`ClientError::Rpc`]; callers may then rely on implicit
+    /// delivery. Frames that arrive before the response are not kept.
+    pub async fn observe_timeline(
+        &mut self,
+        agent_ids: Vec<String>,
+    ) -> Result<Option<ObservedSubscription>, ClientError> {
+        if !self.takes_timeline_subscriptions() {
+            return Ok(None);
+        }
+        let request_id = new_request_id();
+        let response = self
+            .request(
+                timeline_subscription_request(&request_id, agent_ids),
+                &request_id,
+            )
+            .await?;
+        let SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { payload } = response
+        else {
+            return Err(ClientError::protocol(
+                "expected agent.timeline.set_subscription.response from daemon",
+            ));
+        };
+        let subscription_id = self.accept_subscription_id(payload.subscription_id.as_deref())?;
+        Ok(Some(ObservedSubscription {
+            request_id,
+            subscription_id,
+        }))
+    }
+
+    /// Subscribes this connection to session `events` and waits for the
+    /// response. Returns `Ok(None)` when the connection takes no event
+    /// subscription for these events (see [`Self::events_subscription_request`]).
+    pub async fn observe_events(
+        &mut self,
+        events: &[SessionEventSubscription],
+        notifications: Option<bool>,
+    ) -> Result<Option<ObservedSubscription>, ClientError> {
+        let request_id = new_request_id();
+        let Some(message) = self.events_subscription_request(&request_id, events, notifications)
+        else {
+            return Ok(None);
+        };
+        let response = self.request(message, &request_id).await?;
+        let SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload } = response
+        else {
+            return Err(ClientError::protocol(
+                "expected session.events.set_subscription.response from daemon",
+            ));
+        };
+        let subscription_id = self.accept_subscription_id(payload.subscription_id.as_deref())?;
+        Ok(Some(ObservedSubscription {
+            request_id,
+            subscription_id,
+        }))
+    }
+
+    /// Releases a host-owned subscription and waits for the echo. The host
+    /// answers even for ids it does not know.
+    pub async fn release_subscription(&mut self, subscription_id: &str) -> Result<(), ClientError> {
+        let request_id = new_request_id();
+        let response = self
+            .request(
+                subscription_release_request(&request_id, subscription_id),
+                &request_id,
+            )
+            .await?;
+        match response {
+            SessionOutboundMessage::SubscriptionReleaseResponse { .. } => Ok(()),
+            _ => Err(ClientError::protocol(
+                "expected subscription.release.response from daemon",
+            )),
+        }
+    }
+
+    /// How many daemon frames this connection skipped because it could not
+    /// decode them and they answered no request.
+    pub fn unrecognized_frames(&self) -> u64 {
+        self.unrecognized_frames
+    }
+
     /// Send a session message without waiting for a response. Used by
     /// streaming commands that interleave requests with unsolicited frames.
+    /// Whether the transport failed or the daemon closed the connection: every later request
+    /// on this client fails, and only a new connection can reach the daemon again.
+    pub fn is_closed(&self) -> bool {
+        self.transport_lost
+    }
+
+    /// Notes a failure of the connection itself (not of one request) in `result`.
+    fn note_transport<T>(&mut self, result: Result<T, ClientError>) -> Result<T, ClientError> {
+        if matches!(
+            result,
+            Err(ClientError::Closed { .. } | ClientError::Connect { .. })
+        ) {
+            self.transport_lost = true;
+        }
+        result
+    }
+
     pub async fn send(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
+        let result = self.write_message(message).await;
+        self.note_transport(result)
+    }
+
+    async fn write_message(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
         let outbound = WSInboundMessage::Session { message };
         let text = encode_ws_inbound(&outbound).map_err(|error| {
             ClientError::protocol(format!("failed to encode daemon request: {error}"))
@@ -231,11 +579,122 @@ impl DaemonClient {
         Ok(())
     }
 
+    /// Send one binary frame (a file-transfer frame) without waiting for anything.
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), ClientError> {
+        let result = self.write_binary(bytes).await;
+        self.note_transport(result)
+    }
+
+    async fn write_binary(&mut self, bytes: Vec<u8>) -> Result<(), ClientError> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
+        writer.send(Message::binary(bytes)).await.map_err(|error| {
+            ClientError::connect(format!("failed to send daemon file frame: {error}"))
+        })?;
+        Ok(())
+    }
+
+    /// Upload a file to the daemon (upstream `uploadFile`): `file.upload.request`, then the
+    /// bytes as `FileBegin`, 128 KiB `FileChunk`s and `FileEnd` binary frames, then the
+    /// `file.upload.response`. Returns the stored file, which a message can attach (with
+    /// `role: "image"` for an image).
+    pub async fn upload_file(
+        &mut self,
+        file_name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        modified_at: Option<&str>,
+    ) -> Result<UploadedFileAttachment, ClientError> {
+        if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+            return Err(ClientError::protocol(format!(
+                "File exceeds the {MAX_UPLOAD_BYTES} byte upload limit ({} bytes)",
+                bytes.len()
+            )));
+        }
+        let file_name = NonEmptyString::new(file_name)
+            .map_err(|_| ClientError::protocol("an uploaded file needs a file name"))?;
+        let mime_type = NonEmptyString::new(mime_type)
+            .map_err(|_| ClientError::protocol("an uploaded file needs a MIME type"))?;
+        let request_id = new_request_id();
+        let modified_at = modified_at
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(iso8601_now);
+        let size = bytes.len() as u64;
+        self.send(SessionInboundMessage::FileUpload(Box::new(
+            FileUploadRequestPayload {
+                file_name: file_name.clone(),
+                mime_type: mime_type.clone(),
+                size,
+                modified_at: modified_at.clone(),
+                request_id: request_id.clone(),
+            },
+        )))
+        .await?;
+        let encode_error =
+            |error: FileTransferEncodeError| ClientError::protocol(error.to_string());
+        self.send_binary(
+            encode_file_begin(
+                &request_id,
+                &FileBeginMetadata {
+                    mime: mime_type.as_str().to_owned(),
+                    size,
+                    encoding: FileTransferEncoding::Binary,
+                    modified_at,
+                    revision: None,
+                    file_name: Some(file_name.as_str().to_owned()),
+                },
+            )
+            .map_err(encode_error)?,
+        )
+        .await?;
+        for chunk in bytes.chunks(UPLOAD_CHUNK_BYTES) {
+            self.send_binary(encode_file_chunk(&request_id, chunk).map_err(encode_error)?)
+                .await?;
+        }
+        self.send_binary(encode_file_end(&request_id).map_err(encode_error)?)
+            .await?;
+        // The host answers once the whole file is stored, which for a large file can take
+        // longer than a short connection default.
+        let deadline = self.request_timeout.max(DEFAULT_REQUEST_TIMEOUT);
+        match self.next_response_within(&request_id, deadline).await? {
+            SessionOutboundMessage::FileUploadResponse { payload } => {
+                let payload = *payload;
+                match (payload.file.into_option(), payload.error.into_option()) {
+                    (Some(file), None) => Ok(file),
+                    (_, Some(error)) => Err(ClientError::protocol(error)),
+                    (None, None) => Err(ClientError::protocol(
+                        "the daemon answered the upload without a file",
+                    )),
+                }
+            }
+            other => Err(ClientError::protocol(format!(
+                "unexpected response to file.upload.request: {}",
+                response_type_name(&other)
+            ))),
+        }
+    }
+
     /// Receive the next session message from the daemon, skipping non-session
     /// frames (pongs, binary frames). No timeout is applied here; callers wrap
     /// the call in their own deadline. Unlike `request`, this returns
     /// unsolicited frames such as subscription updates and agent stream events.
+    /// An `rpc_error` frame is returned as [`ClientError::Rpc`]; it rejects one
+    /// request only, and the connection remains readable afterwards.
+    ///
+    /// As upstream's client (`handleJsonPayload`), a frame this client cannot
+    /// decode (invalid JSON, an unknown message type or enum value, a malformed
+    /// message) is skipped with a warning that names only its type, and the
+    /// connection stays open. When such a frame answers a request (a
+    /// response-shaped message with a string `requestId`), it is returned as
+    /// [`ClientError::InvalidResponse`] for that request instead.
     pub async fn next_session_message(&mut self) -> Result<SessionOutboundMessage, ClientError> {
+        let result = self.read_session_message().await;
+        self.note_transport(result)
+    }
+
+    async fn read_session_message(&mut self) -> Result<SessionOutboundMessage, ClientError> {
         let reader = self
             .reader
             .as_mut()
@@ -248,24 +707,36 @@ impl DaemonClient {
                 ClientError::connect(format!("failed while reading daemon frames: {error}"))
             })?;
             match frame {
-                Message::Text(text) => {
-                    let outbound = decode_ws_outbound(text.as_str()).map_err(|error| {
-                        ClientError::protocol(format!("invalid daemon frame: {}", error.message))
-                    })?;
-                    match outbound {
+                Message::Text(text) => match read_ws_outbound_lenient(text.as_str()) {
+                    OutboundRead::Decoded(read) => match read.data {
                         WSOutboundMessage::Session { message } => {
                             if let SessionOutboundMessage::RpcError { payload } = message {
                                 let payload = *payload;
-                                return Err(ClientError::Rpc {
-                                    code: payload.code,
-                                    message: payload.error,
-                                });
+                                return Err(ClientError::rpc(payload));
                             }
                             return Ok(message);
                         }
                         WSOutboundMessage::Pong | WSOutboundMessage::HelloRejected { .. } => {}
+                    },
+                    OutboundRead::Unrecognized(unrecognized) => {
+                        if let Some(correlation) = unrecognized.correlation {
+                            // The decode error is not included: it can quote payload values.
+                            return Err(ClientError::InvalidResponse {
+                                message: format!(
+                                    "Response validation failed for {}",
+                                    correlation.response_type
+                                ),
+                                request_id: correlation.request_id,
+                                response_type: correlation.response_type,
+                            });
+                        }
+                        self.unrecognized_frames = self.unrecognized_frames.saturating_add(1);
+                        eprintln!(
+                            "paseo: skipped a daemon message this client does not recognize ({})",
+                            unrecognized.log_type()
+                        );
                     }
-                }
+                },
                 Message::Close(frame) => {
                     let detail = frame
                         .map(|frame| frame.reason.to_string())
@@ -283,13 +754,53 @@ impl DaemonClient {
         message: SessionInboundMessage,
         request_id: &str,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        self.send(message).await?;
+        let deadline = self.request_timeout;
+        self.request_with_timeout(message, request_id, deadline)
+            .await
+    }
 
+    /// [`Self::request`] with its own deadline, for requests the host may take longer to
+    /// answer than the connection's default (a provider launch, a live config change).
+    pub async fn request_with_timeout(
+        &mut self,
+        message: SessionInboundMessage,
+        request_id: &str,
+        deadline: Duration,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        self.send(message).await?;
+        self.next_response_within(request_id, deadline).await
+    }
+
+    /// Waits for the next session message correlated with `request_id`
+    /// (`payload.requestId`), skipping unrelated frames. An `rpc_error` is
+    /// returned as [`ClientError::Rpc`].
+    async fn next_response(
+        &mut self,
+        request_id: &str,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        let deadline = self.request_timeout;
+        self.next_response_within(request_id, deadline).await
+    }
+
+    async fn next_response_within(
+        &mut self,
+        request_id: &str,
+        deadline: Duration,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        let result = self.read_response_within(request_id, deadline).await;
+        self.note_transport(result)
+    }
+
+    async fn read_response_within(
+        &mut self,
+        request_id: &str,
+        deadline: Duration,
+    ) -> Result<SessionOutboundMessage, ClientError> {
         let reader = self
             .reader
             .as_mut()
             .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-        timeout(self.request_timeout, async {
+        timeout(deadline, async {
             loop {
                 let Some(incoming) = reader.next().await else {
                     return Err(ClientError::closed(
@@ -310,10 +821,7 @@ impl DaemonClient {
                         };
                         if let SessionOutboundMessage::RpcError { payload } = message {
                             let payload = *payload;
-                            return Err(ClientError::Rpc {
-                                code: payload.code,
-                                message: payload.error,
-                            });
+                            return Err(ClientError::rpc(payload));
                         }
                         return Ok(message);
                     }
@@ -366,6 +874,46 @@ enum ResponseFrame {
     Unrelated,
 }
 
+/// Upstream `uploadFile`'s default chunk size.
+pub const UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
+/// The largest file [`DaemonClient::upload_file`] sends: upstream's daemon reads uploaded
+/// images back up to 50 MiB (`MAX_UPLOADED_IMAGE_BYTES`).
+pub const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+
+fn response_type_name(message: &SessionOutboundMessage) -> String {
+    serde_json::to_value(message)
+        .ok()
+        .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// The current UTC time as an ISO-8601 string with milliseconds (JavaScript `toISOString`).
+fn iso8601_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let millis = now.subsec_millis();
+    let seconds = now.as_secs();
+    let days = seconds / 86_400;
+    let time = seconds % 86_400;
+    // Civil date from days since the epoch (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        time / 3_600,
+        time % 3_600 / 60,
+        time % 60
+    )
+}
+
 /// Upstream `extractCorrelatedResponseIdentity`
 /// (`packages/client/src/daemon-client-core.ts`): `rpc_error` and
 /// `*_response` / `*.response` / `*/response` session messages answer requests.
@@ -388,7 +936,8 @@ fn is_response_message_type(message_type: &str) -> bool {
 /// instead of surfacing later as a timeout. Well-formed events and responses to
 /// other requests are skipped, as upstream does.
 fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame, ClientError> {
-    let value = serde_json::from_str::<Value>(text).map_err(|error| {
+    // Same normalization as the protocol readers: upstream can send lone surrogate escapes.
+    let value = paseo_protocol::json::parse_wire_json(text).map_err(|error| {
         ClientError::protocol(format!(
             "daemon sent a malformed frame (invalid JSON) while request {request_id} was pending: {error}"
         ))
@@ -442,6 +991,81 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
 
 pub fn new_request_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+/// Upstream `info.features?.ownedSubscriptions === true`.
+fn server_owns_subscriptions(server_info: &ServerInfoStatusPayload) -> bool {
+    server_feature(server_info, OWNED_SUBSCRIPTIONS_FEATURE)
+}
+
+/// Upstream `info.features?.<feature> === true`.
+fn server_feature(server_info: &ServerInfoStatusPayload, feature: &str) -> bool {
+    server_info
+        .features
+        .as_ref()
+        .and_then(|features| features.get(feature))
+        == Some(&Value::Bool(true))
+}
+
+fn accept_subscription_id_for(
+    owned: bool,
+    subscription_id: Option<&str>,
+) -> Result<Option<String>, ClientError> {
+    match subscription_id.filter(|id| !id.is_empty()) {
+        Some(id) => Ok(Some(id.to_owned())),
+        None if owned => Err(ClientError::protocol(OMITTED_SUBSCRIPTION_ID)),
+        None => Ok(None),
+    }
+}
+
+/// `agent.timeline.set_subscription.request` for `agent_ids`, without cursors
+/// (this client does not use `timelineFreshnessCheck`).
+pub fn timeline_subscription_request(
+    request_id: &str,
+    agent_ids: Vec<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::AgentTimelineSetSubscription(Box::new(
+        SetAgentTimelineSubscriptionRequestPayload {
+            request_id: request_id.to_owned(),
+            agent_ids,
+            cursors: None,
+        },
+    ))
+}
+
+/// `session.events.set_subscription.request` for `events`. Prefer
+/// [`DaemonClient::events_subscription_request`], which applies the legacy
+/// host rules.
+pub fn events_subscription_request(
+    request_id: &str,
+    events: Vec<SessionEventSubscription>,
+    notifications: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::SessionEventsSetSubscription(Box::new(
+        SessionEventsSetSubscriptionRequestPayload {
+            request_id: request_id.to_owned(),
+            events,
+            notifications,
+        },
+    ))
+}
+
+/// `subscription.release.request` for a host-assigned subscription id.
+pub fn subscription_release_request(
+    request_id: &str,
+    subscription_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::SubscriptionRelease {
+        request_id: request_id.to_owned(),
+        subscription_id: subscription_id.to_owned(),
+    }
+}
+
+fn subscribe_request_for(server_info: &ServerInfoStatusPayload) -> SubscribeRequest {
+    SubscribeRequest {
+        subscription_id: (!server_owns_subscriptions(server_info))
+            .then(|| format!("{LEGACY_SUBSCRIPTION_PREFIX}{}", Uuid::new_v4())),
+    }
 }
 
 fn get_or_create_client_id(home: &Path, identity: &ClientIdentity) -> Result<String, ClientError> {
@@ -571,15 +1195,15 @@ fn os_name() -> Option<&'static str> {
 
 fn default_capabilities() -> HelloCapabilities {
     let mut extra = BTreeMap::new();
+    // Binary-frame capabilities (`terminal_chunked_replay`, `binary_chunking_v1`,
+    // `plugin_binary_payloads`) are not advertised: this client ignores binary
+    // frames, so a host would send output it can never read.
     for key in [
         "agent_active_turn_behaviors",
-        "terminal_chunked_replay",
-        "binary_chunking_v1",
-        "owned_subscriptions",
+        OWNED_SUBSCRIPTIONS_CAPABILITY,
         "projected_subagent_timeline",
         "workspace_setup_blocked",
         "workspace_setup_observation",
-        "plugin_binary_payloads",
     ] {
         extra.insert(key.to_owned(), Value::Bool(true));
     }
@@ -599,7 +1223,10 @@ fn default_capabilities() -> HelloCapabilities {
         compact_provider_snapshots: Some(true),
         provider_snapshot_references: Some(true),
         timeline_replacement_invalidation: Some(true),
-        timeline_rewind_operations: Some(true),
+        // Without this capability the host sends `agent.timeline.replacement`
+        // (refetch) instead of `agent.timeline.rewind`, which this client does
+        // not apply.
+        timeline_rewind_operations: None,
         timeline_notifications: Some(true),
         plugin_timeline_items: Some(true),
         timeline_provider_switches: Some(true),
@@ -631,6 +1258,55 @@ mod tests {
         let desktop_hello = hello_json(&desktop);
         assert_eq!(desktop_hello["clientType"], "browser");
         assert_eq!(desktop_hello["clientInfo"]["appKind"], "desktop");
+    }
+
+    #[test]
+    fn hello_advertises_owned_subscriptions() {
+        let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+        assert_eq!(
+            hello_json(&identity)["capabilities"]["owned_subscriptions"],
+            true
+        );
+    }
+
+    fn server_info_with_features(features: serde_json::Value) -> ServerInfoStatusPayload {
+        let mut payload = serde_json::json!({
+            "status": "server_info",
+            "protocolVersion": 1,
+            "serverId": "srv_1",
+        });
+        if !features.is_null() {
+            payload["features"] = features;
+        }
+        serde_json::from_value(payload).expect("server_info decodes")
+    }
+
+    #[test]
+    fn modern_daemons_assign_subscription_ids() {
+        let modern = server_info_with_features(serde_json::json!({ "ownedSubscriptions": true }));
+        assert!(server_owns_subscriptions(&modern));
+        let request = subscribe_request_for(&modern);
+        assert_eq!(request.subscription_id, None);
+        assert_eq!(
+            serde_json::to_value(&request).expect("subscribe serializes"),
+            serde_json::json!({}),
+            "a modern subscribe request must not carry a client-chosen id"
+        );
+    }
+
+    #[test]
+    fn legacy_daemons_receive_a_local_listener_id() {
+        for legacy in [
+            server_info_with_features(serde_json::Value::Null),
+            server_info_with_features(serde_json::json!({})),
+            server_info_with_features(serde_json::json!({ "ownedSubscriptions": false })),
+        ] {
+            assert!(!server_owns_subscriptions(&legacy));
+            let id = subscribe_request_for(&legacy)
+                .subscription_id
+                .expect("legacy subscribe carries an id");
+            assert!(id.starts_with(LEGACY_SUBSCRIPTION_PREFIX), "{id}");
+        }
     }
 
     const SERVER_INFO_FRAME: &str = include_str!(concat!(
@@ -797,6 +1473,101 @@ mod tests {
         assert_eq!(payload.request_id, REQUEST_ID);
     }
 
+    /// Upstream truncates long tool output by UTF-16 units and keeps an unmatched
+    /// surrogate half (`retainTextPrefix` in `agent-timeline-content.ts`), which
+    /// `JSON.stringify` sends as a lone `\ud83d` escape.
+    #[tokio::test]
+    async fn frames_with_lone_surrogate_escapes_still_decode() {
+        let event = r#"{"type":"session","message":{"type":"activity_log","payload":{"id":"log-1","timestamp":"2026-12-07T10:41:57.123Z","type":"error","content":"cut \udc00"}}}"#;
+        let response = r#"{"type":"session","message":{"type":"fetch_agent_timeline_response","payload":{"requestId":"req-1","agentId":"agent-1","agent":null,"direction":"tail","projection":"projected","epoch":"epoch-1","reset":false,"staleCursor":false,"gap":false,"window":{"minSeq":1,"maxSeq":2,"nextSeq":3},"startCursor":null,"endCursor":null,"hasOlder":false,"hasNewer":false,"entries":[{"provider":"claude","item":{"type":"assistant_message","text":"tool output \ud83d"},"timestamp":"2026-11-22T00:00:00.000Z","seqStart":1,"seqEnd":1,"sourceSeqRanges":[{"startSeq":1,"endSeq":1}],"collapsed":[]},{"provider":"claude","item":{"type":"assistant_message","text":"😀 \\ud83d"},"timestamp":"2026-11-22T00:00:01.000Z","seqStart":2,"seqEnd":2,"sourceSeqRanges":[{"startSeq":2,"endSeq":2}],"collapsed":[]}],"error":null}}}"#;
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = fake_daemon(vec![event.to_owned(), response.to_owned()]).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let result = client.request(ping(), REQUEST_ID).await;
+        client.close().await;
+        server.await.expect("fake daemon task");
+        let message = result.expect("the timeline page decodes");
+        let SessionOutboundMessage::FetchAgentTimelineResponse { payload } = message else {
+            panic!("expected fetch_agent_timeline_response, got {message:?}");
+        };
+        let texts = payload
+            .entries
+            .iter()
+            .map(|entry| match &entry.item {
+                paseo_protocol::AgentTimelineItem::AssistantMessage { text, .. } => text.as_str(),
+                other => panic!("expected an assistant message, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["tool output \u{fffd}", "😀 \\ud83d"]);
+
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = fake_daemon(vec![event.to_owned()]).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        client.send(ping()).await.expect("send request");
+        let message = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("activity_log arrives")
+            .expect("activity_log decodes");
+        client.close().await;
+        server.await.expect("fake daemon task");
+        let SessionOutboundMessage::ActivityLog { payload } = message else {
+            panic!("expected activity_log, got {message:?}");
+        };
+        assert_eq!(payload.content, "cut \u{fffd}");
+    }
+
+    #[tokio::test]
+    async fn rejected_requests_leave_the_event_stream_readable() {
+        let home = tempfile::tempdir().expect("client home");
+        let rejection = serde_json::json!({
+            "type": "session",
+            "message": {
+                "type": "rpc_error",
+                "payload": {
+                    "requestId": "fetch-1",
+                    "requestType": "fetch_workspaces_request",
+                    "error": "Request failed: Subscription IDs are assigned by the host",
+                    "code": "handler_error",
+                },
+            },
+        })
+        .to_string();
+        let (listen, server) =
+            fake_daemon(vec![rejection, ACTIVITY_LOG_FRAME.trim().to_owned()]).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        client.send(ping()).await.expect("send request");
+        let rejected = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("rpc_error arrives");
+        match rejected {
+            Err(ClientError::Rpc {
+                request_id,
+                request_type,
+                code,
+                message,
+            }) => {
+                assert_eq!(request_id, "fetch-1");
+                assert_eq!(request_type.as_deref(), Some("fetch_workspaces_request"));
+                assert_eq!(code.as_deref(), Some("handler_error"));
+                assert_eq!(
+                    message,
+                    "Request failed: Subscription IDs are assigned by the host"
+                );
+            }
+            other => panic!("expected an rpc rejection, got {other:?}"),
+        }
+        let next = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("the stream continues after a rejection")
+            .expect("activity_log decodes");
+        assert!(
+            matches!(next, SessionOutboundMessage::ActivityLog { .. }),
+            "expected activity_log after the rejection, got {next:?}"
+        );
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
     #[tokio::test]
     async fn next_session_message_decodes_activity_log() {
         let home = tempfile::tempdir().expect("client home");
@@ -817,5 +1588,493 @@ mod tests {
         );
         client.close().await;
         server.await.expect("fake daemon task");
+    }
+
+    #[test]
+    fn hello_advertises_no_binary_frame_or_rewind_capabilities() {
+        let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+        let capabilities = hello_json(&identity)["capabilities"].clone();
+        for absent in [
+            "plugin_binary_payloads",
+            "binary_chunking_v1",
+            "terminal_chunked_replay",
+            "timeline_rewind_operations",
+        ] {
+            assert!(
+                capabilities.get(absent).is_none(),
+                "{absent} must not be advertised: {capabilities}"
+            );
+        }
+        for present in [
+            "owned_subscriptions",
+            "selective_agent_timeline",
+            "explicit_event_subscriptions",
+            "timeline_replacement_invalidation",
+        ] {
+            assert_eq!(capabilities[present], true, "{present}: {capabilities}");
+        }
+    }
+
+    #[test]
+    fn owned_connections_require_a_host_assigned_subscription_id() {
+        match accept_subscription_id_for(true, None) {
+            Err(ClientError::Protocol { message }) => assert_eq!(message, OMITTED_SUBSCRIPTION_ID),
+            other => panic!("expected the omitted-id protocol error, got {other:?}"),
+        }
+        assert!(matches!(
+            accept_subscription_id_for(true, Some("")),
+            Err(ClientError::Protocol { .. })
+        ));
+        assert_eq!(
+            accept_subscription_id_for(true, Some("sub-1")).expect("id accepted"),
+            Some("sub-1".to_owned())
+        );
+        assert_eq!(
+            accept_subscription_id_for(false, None).expect("legacy hosts strip the id"),
+            None
+        );
+    }
+
+    const OWNED_SERVER_INFO_FRAME: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true}}}}"#;
+
+    /// One-connection fake daemon that answers the hello with `server_info`
+    /// and every later client frame with the frames `respond` returns for it.
+    async fn scripted_daemon(
+        server_info: &'static str,
+        respond: impl Fn(&Value) -> Vec<String> + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake daemon");
+        let listen = listener
+            .local_addr()
+            .expect("fake daemon address")
+            .to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("websocket handshake");
+            let hello = socket.next().await;
+            assert!(matches!(hello, Some(Ok(Message::Text(_)))), "hello frame");
+            socket
+                .send(Message::text(server_info))
+                .await
+                .expect("send server_info");
+            let mut received = Vec::new();
+            while let Some(Ok(message)) = socket.next().await {
+                match message {
+                    Message::Text(text) => {
+                        let request: Value =
+                            serde_json::from_str(text.as_str()).expect("client frame is JSON");
+                        for frame in respond(&request) {
+                            socket.send(Message::text(frame)).await.expect("send frame");
+                        }
+                        received.push(request);
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            received
+        });
+        (listen, server)
+    }
+
+    fn request_message(request: &Value) -> (&str, &str) {
+        let message = &request["message"];
+        (
+            message["type"].as_str().unwrap_or_default(),
+            message["requestId"].as_str().unwrap_or_default(),
+        )
+    }
+
+    fn session_frame(message: Value) -> String {
+        serde_json::json!({ "type": "session", "message": message }).to_string()
+    }
+
+    #[tokio::test]
+    async fn unrecognized_frames_are_skipped_and_the_connection_stays_readable() {
+        let home = tempfile::tempdir().expect("client home");
+        let frames = vec![
+            r#"{"type":"session","message":{"type":"future.event","payload":{"x":1}}}"#.to_owned(),
+            r#"{"type":"session","message":{"type":"agent_stream","payload":{"agentId":"a","timestamp":"t","event":{"type":"future_event"}}}}"#.to_owned(),
+            "{not json".to_owned(),
+            r#"{"type":"future.envelope"}"#.to_owned(),
+            ACTIVITY_LOG_FRAME.trim().to_owned(),
+        ];
+        let (listen, server) = fake_daemon(frames).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        client.send(ping()).await.expect("send request");
+        let message = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("the known event arrives")
+            .expect("unknown frames do not fail the stream");
+        assert!(
+            matches!(message, SessionOutboundMessage::ActivityLog { .. }),
+            "expected activity_log after the skipped frames, got {message:?}"
+        );
+        assert_eq!(client.unrecognized_frames(), 4);
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn non_server_info_statuses_are_delivered_as_other_status() {
+        let home = tempfile::tempdir().expect("client home");
+        let frames = vec![
+            r#"{"type":"session","message":{"type":"status","payload":{"status":"error","message":"Invalid message"}}}"#.to_owned(),
+        ];
+        let (listen, server) = fake_daemon(frames).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        client.send(ping()).await.expect("send request");
+        let message = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("status arrives")
+            .expect("status/error decodes");
+        let SessionOutboundMessage::OtherStatus { payload } = message else {
+            panic!("expected a non-server_info status, got {message:?}");
+        };
+        assert_eq!(payload.status, "error");
+        assert_eq!(client.unrecognized_frames(), 0);
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_response_fails_only_its_request() {
+        let home = tempfile::tempdir().expect("client home");
+        let frames = vec![
+            r#"{"type":"session","message":{"type":"fetch_agents_response","payload":{"requestId":"req-1","entries":"not a list"}}}"#.to_owned(),
+            ACTIVITY_LOG_FRAME.trim().to_owned(),
+        ];
+        let (listen, server) = fake_daemon(frames).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        client.send(ping()).await.expect("send request");
+        match timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("the invalid response arrives")
+        {
+            Err(ClientError::InvalidResponse {
+                request_id,
+                response_type,
+                message,
+            }) => {
+                assert_eq!(request_id, REQUEST_ID);
+                assert_eq!(response_type, "fetch_agents_response");
+                assert_eq!(
+                    message,
+                    "Response validation failed for fetch_agents_response"
+                );
+            }
+            other => panic!("expected an invalid response error, got {other:?}"),
+        }
+        let next = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .expect("the stream continues")
+            .expect("activity_log decodes");
+        assert!(matches!(next, SessionOutboundMessage::ActivityLog { .. }));
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn owned_connections_observe_timelines_and_events_and_release_them() {
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |request| {
+            let (kind, request_id) = request_message(request);
+            match kind {
+                "agent.timeline.set_subscription.request" => {
+                    vec![session_frame(serde_json::json!({
+                        "type": "agent.timeline.set_subscription.response",
+                        "payload": {
+                            "subscriptionId": "sub-timeline",
+                            "agentIds": request["message"]["agentIds"].clone(),
+                            "requestId": request_id,
+                        },
+                    }))]
+                }
+                "session.events.set_subscription.request" => {
+                    vec![session_frame(serde_json::json!({
+                        "type": "session.events.set_subscription.response",
+                        "payload": { "requestId": request_id, "subscriptionId": "sub-events" },
+                    }))]
+                }
+                "subscription.release.request" => vec![session_frame(serde_json::json!({
+                    "type": "subscription.release.response",
+                    "payload": {
+                        "requestId": request_id,
+                        "subscriptionId": request["message"]["subscriptionId"].clone(),
+                    },
+                }))],
+                _ => Vec::new(),
+            }
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(client.takes_timeline_subscriptions());
+        assert!(client.takes_event_subscriptions());
+
+        let timeline = client
+            .observe_timeline(vec!["agent-1".to_owned()])
+            .await
+            .expect("timeline subscription accepted")
+            .expect("owned connections take timeline subscriptions");
+        assert_eq!(timeline.subscription_id.as_deref(), Some("sub-timeline"));
+        let events = client
+            .observe_events(
+                &[
+                    SessionEventSubscription::AgentPermissionRequest,
+                    SessionEventSubscription::StatusServerInfo,
+                ],
+                Some(false),
+            )
+            .await
+            .expect("events subscription accepted")
+            .expect("owned connections take event subscriptions");
+        assert_eq!(events.subscription_id.as_deref(), Some("sub-events"));
+        client
+            .release_subscription("sub-timeline")
+            .await
+            .expect("release is echoed");
+        client.close().await;
+
+        let received = server.await.expect("fake daemon task");
+        let kinds: Vec<&str> = received
+            .iter()
+            .map(|request| request_message(request).0)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "agent.timeline.set_subscription.request",
+                "session.events.set_subscription.request",
+                "subscription.release.request",
+            ]
+        );
+        assert_eq!(
+            received[0]["message"]["agentIds"],
+            serde_json::json!(["agent-1"])
+        );
+        assert!(received[0]["message"].get("cursors").is_none());
+        assert_eq!(
+            received[1]["message"]["events"],
+            serde_json::json!(["agent_permission_request", "status.server_info"])
+        );
+        assert_eq!(received[1]["message"]["notifications"], false);
+        assert_eq!(received[2]["message"]["subscriptionId"], "sub-timeline");
+    }
+
+    #[tokio::test]
+    async fn an_owned_subscribe_response_without_an_id_is_a_protocol_error() {
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |request| {
+            let (_, request_id) = request_message(request);
+            vec![session_frame(serde_json::json!({
+                "type": "agent.timeline.set_subscription.response",
+                "payload": { "agentIds": [], "requestId": request_id },
+            }))]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        match client.observe_timeline(Vec::new()).await {
+            Err(ClientError::Protocol { message }) => assert_eq!(message, OMITTED_SUBSCRIPTION_ID),
+            other => panic!("expected the omitted-id protocol error, got {other:?}"),
+        }
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn legacy_hosts_without_the_features_take_no_subscription_requests() {
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = scripted_daemon(SERVER_INFO_FRAME, |_| Vec::new()).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(!client.takes_timeline_subscriptions());
+        assert!(!client.takes_event_subscriptions());
+        assert_eq!(
+            client
+                .observe_timeline(vec!["agent-1".to_owned()])
+                .await
+                .expect("nothing to send"),
+            None
+        );
+        assert_eq!(
+            client
+                .observe_events(&[SessionEventSubscription::AgentPermissionRequest], None)
+                .await
+                .expect("nothing to send"),
+            None
+        );
+        client.close().await;
+        assert!(server.await.expect("fake daemon task").is_empty());
+    }
+
+    const EXPLICIT_EVENTS_SERVER_INFO_FRAME: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"explicitEventSubscriptions":true}}}}"#;
+
+    #[tokio::test]
+    async fn legacy_hosts_with_explicit_events_receive_only_the_legacy_event_set() {
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) =
+            scripted_daemon(EXPLICIT_EVENTS_SERVER_INFO_FRAME, |_| Vec::new()).await;
+        let client = connect_fake(&listen, home.path()).await;
+        assert!(!client.owned_subscriptions());
+        assert!(client.takes_event_subscriptions());
+        assert!(!client.takes_timeline_subscriptions());
+        let message = client
+            .events_subscription_request(
+                "req-events",
+                &[
+                    SessionEventSubscription::AgentPermissionRequest,
+                    SessionEventSubscription::StatusServerInfo,
+                ],
+                Some(true),
+            )
+            .expect("the legacy event is still requested");
+        let SessionInboundMessage::SessionEventsSetSubscription(payload) = message else {
+            panic!("expected an events subscription request");
+        };
+        assert_eq!(
+            payload.events,
+            [SessionEventSubscription::AgentPermissionRequest]
+        );
+        assert_eq!(
+            client.events_subscription_request(
+                "req-none",
+                &[SessionEventSubscription::StatusServerInfo],
+                None
+            ),
+            None,
+            "a legacy host is not asked for events it cannot deliver"
+        );
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
+    const USAGE_SERVER_INFO_FRAME: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"usageSources":true,"usageReportUpdates":true}}}}"#;
+
+    fn usage_report(id: &str) -> Value {
+        serde_json::json!({
+            "id": id, "account": {}, "fetchedAt": "2026-12-12T00:00:00.000Z",
+            "sourceId": "claude", "sourceLabel": "Claude",
+            "report": {"status": "available", "windows": [
+                {"id": "weekly", "label": "Weekly", "shortLabel": "wk", "summary": true, "usedPct": 12}
+            ]},
+        })
+    }
+
+    #[tokio::test]
+    async fn usage_report_subscriptions_require_the_usage_report_updates_feature() {
+        let home = tempfile::tempdir().expect("client home");
+        let events = [
+            SessionEventSubscription::ProjectUpdate,
+            SessionEventSubscription::CheckoutStatusUpdate,
+            SessionEventSubscription::StatusUsageReportChanged,
+        ];
+        for (server_info, expected) in [
+            (OWNED_SERVER_INFO_FRAME, &events[..2]),
+            (USAGE_SERVER_INFO_FRAME, &events[..]),
+        ] {
+            let (listen, server) = scripted_daemon(server_info, |_| Vec::new()).await;
+            let client = connect_fake(&listen, home.path()).await;
+            let Some(SessionInboundMessage::SessionEventsSetSubscription(payload)) =
+                client.events_subscription_request("req-events", &events, None)
+            else {
+                panic!("expected an events subscription request");
+            };
+            assert_eq!(payload.events, expected);
+            client.close().await;
+            server.await.expect("fake daemon task");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_usage_reports_collects_updates_until_the_response() {
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = scripted_daemon(USAGE_SERVER_INFO_FRAME, |request| {
+            let (message_type, request_id) = request_message(request);
+            assert_eq!(message_type, "usage.list_reports.request");
+            assert_eq!(request["message"]["forceRefresh"], true);
+            vec![
+                session_frame(serde_json::json!({
+                    "type": "usage.list_reports.update",
+                    "payload": {"requestId": "someone-else", "report": usage_report("other")},
+                })),
+                session_frame(serde_json::json!({
+                    "type": "usage.list_reports.update",
+                    "payload": {"requestId": request_id, "report": usage_report("claude:a")},
+                })),
+                session_frame(serde_json::json!({
+                    "type": "usage.list_reports.update",
+                    "payload": {"requestId": request_id, "report": usage_report("claude:b")},
+                })),
+                session_frame(serde_json::json!({
+                    "type": "usage.list_reports.response",
+                    "payload": {"requestId": request_id, "error": null},
+                })),
+            ]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(client.supports_usage_reports());
+        assert!(client.supports_usage_report_updates());
+        let reports = client
+            .list_usage_reports(UsageListReportsRequestPayload {
+                request_id: "req-usage".to_owned(),
+                force_refresh: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("usage reports");
+        let ids: Vec<&str> = reports.iter().map(|report| report.id.as_str()).collect();
+        assert_eq!(ids, ["claude:a", "claude:b"]);
+        client.close().await;
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn list_usage_reports_surfaces_errors_and_unsupported_hosts() {
+        let home = tempfile::tempdir().expect("client home");
+        let (listen, server) = scripted_daemon(USAGE_SERVER_INFO_FRAME, |request| {
+            let (_, request_id) = request_message(request);
+            vec![session_frame(serde_json::json!({
+                "type": "usage.list_reports.response",
+                "payload": {"requestId": request_id, "error": "Usage is off on this host."},
+            }))]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        match client
+            .list_usage_reports(UsageListReportsRequestPayload {
+                request_id: "req-usage".to_owned(),
+                ..Default::default()
+            })
+            .await
+        {
+            Err(ClientError::Protocol { message }) => {
+                assert_eq!(message, "Usage is off on this host.");
+            }
+            other => panic!("expected the response error, got {other:?}"),
+        }
+        client.close().await;
+        server.await.expect("fake daemon task");
+
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |_| Vec::new()).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(!client.supports_usage_reports());
+        assert!(matches!(
+            client
+                .list_usage_reports(UsageListReportsRequestPayload {
+                    request_id: "req-usage".to_owned(),
+                    ..Default::default()
+                })
+                .await,
+            Err(ClientError::Protocol { .. })
+        ));
+        client.close().await;
+        assert!(
+            server.await.expect("fake daemon task").is_empty(),
+            "nothing is sent to a host without usage reports"
+        );
     }
 }
