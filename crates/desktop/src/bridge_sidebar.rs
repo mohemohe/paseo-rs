@@ -140,6 +140,8 @@ impl CheckoutFacts {
 pub(crate) struct SidebarRequests {
     pub(crate) labels: Option<LabelSubscription>,
     pending: BTreeMap<String, Pending>,
+    project_actions: BTreeMap<String, PendingProjectAction>,
+    project_removals: BTreeMap<String, ProjectRemoval>,
     // Keep only the latest header read per cwd, separate from archive preflights.
     checkout_reads: BTreeMap<String, String>,
     selected_checkout: Option<(String, String)>,
@@ -150,7 +152,130 @@ pub(crate) struct SidebarRequests {
     usage_listed: BTreeMap<String, BTreeSet<String>>,
 }
 
+#[derive(Debug)]
+struct ProjectRemoval {
+    project_id: String,
+    reply: crate::bridge::ProjectReply<Result<(), String>>,
+}
+
+#[derive(Debug)]
+struct PendingProjectAction {
+    project_id: String,
+    reply: crate::bridge::ProjectReply<Result<Option<String>, String>>,
+}
+
 impl SidebarRequests {
+    pub(crate) fn project_request(
+        &mut self,
+        project_id: String,
+        action: crate::bridge::ProjectAction,
+        reply: crate::bridge::ProjectReply<Result<Option<String>, String>>,
+    ) -> SessionInboundMessage {
+        use crate::bridge::ProjectAction::*;
+        let id = new_request_id();
+        let request = match action {
+            Rename(name) => paseo_client::project_rename_request(&id, &project_id, name),
+            SetIcon(source) => paseo_client::project_icon_set_request(&id, &project_id, source),
+            GetIcon => paseo_client::project_icon_get_request(&id, &project_id),
+        };
+        self.project_actions
+            .insert(id, PendingProjectAction { project_id, reply });
+        request
+    }
+
+    pub(crate) fn finish_project_action(&mut self, message: &SessionOutboundMessage) -> bool {
+        use SessionOutboundMessage::*;
+        let (id, project, accepted, error, data) = match message {
+            ProjectRenameResponse { payload: p } => (
+                &p.request_id,
+                &p.project_id,
+                p.accepted,
+                p.error.as_option(),
+                None,
+            ),
+            ProjectIconSetResponse { payload: p } => (
+                &p.request_id,
+                &p.project_id,
+                p.accepted,
+                p.error.as_option(),
+                None,
+            ),
+            ProjectIconGetResponse { payload: p } => (
+                &p.request_id,
+                &p.project_id,
+                true,
+                p.error.as_option(),
+                p.icon.as_option().map(|icon| icon.data.clone()),
+            ),
+            _ => return false,
+        };
+        if let Some(target) = self.project_actions.remove(id) {
+            target.reply.send(if let Some(error) = error {
+                Err(error.clone())
+            } else if !accepted || project != &target.project_id {
+                Err("Project action failed".into())
+            } else {
+                Ok(data)
+            });
+        }
+        true
+    }
+
+    pub(crate) fn remove_project_request(
+        &mut self,
+        project_id: String,
+        reply: crate::bridge::ProjectReply<Result<(), String>>,
+    ) -> SessionInboundMessage {
+        let id = new_request_id();
+        let request = paseo_client::project_remove_request(&id, &project_id);
+        self.project_removals
+            .insert(id, ProjectRemoval { project_id, reply });
+        request
+    }
+
+    pub(crate) fn reject_project_remove(&mut self, error: &paseo_client::ClientError) -> bool {
+        use paseo_client::ClientError;
+        let (ClientError::Rpc {
+            request_id,
+            message,
+            ..
+        }
+        | ClientError::InvalidResponse {
+            request_id,
+            message,
+            ..
+        }) = error
+        else {
+            return false;
+        };
+        if let Some(target) = self.project_actions.remove(request_id) {
+            target.reply.send(Err(message.clone()));
+            return true;
+        }
+        let Some(target) = self.project_removals.remove(request_id) else {
+            return false;
+        };
+        target.reply.send(Err(message.clone()));
+        true
+    }
+
+    pub(crate) fn finish_project_remove(
+        &mut self,
+        response: &paseo_protocol::ProjectRemoveResponsePayload,
+    ) -> Option<String> {
+        let target = self.project_removals.remove(&response.request_id)?;
+        let result = if let Some(error) = response.error.as_option() {
+            Err(error.clone())
+        } else if !response.accepted || response.project_id != target.project_id {
+            Err("プロジェクトの削除に失敗しました".into())
+        } else {
+            Ok(())
+        };
+        let removed = result.is_ok();
+        target.reply.send(result);
+        removed.then_some(target.project_id)
+    }
+
     pub(crate) fn select_checkout(&mut self, workspace: Option<&WorkspaceDescriptor>) {
         let selected = workspace
             .filter(|ws| {

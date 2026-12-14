@@ -22,7 +22,8 @@ pub(crate) struct RowActions {
     pub(crate) pinning: bool,
     mark_unread: bool,
     pub(crate) undo: bool,
-    local: bool,
+    pub(crate) local: bool,
+    pub(crate) project: crate::sidebar_project_menu::ProjectActions,
     renames: BTreeMap<String, Rename>,
     reading: BTreeSet<String>,
     finder: Vec<Receiver<bool>>,
@@ -35,6 +36,7 @@ impl RowActions {
             pinning: true,
             mark_unread: true,
             local: true,
+            project: crate::sidebar_project_menu::ProjectActions::mock(),
             undo: true,
             ..Self::default()
         }
@@ -147,15 +149,7 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
                 .icon(&icons::FOLDER_OPEN)
                 .on_select_tx(move |s: &mut State, tx| {
                     close_row_menu(s);
-                    if s.live_mode && s.row_actions.local && s.is_connected() {
-                        match editors::open_folder(path.clone()) {
-                            Ok(result) => {
-                                s.row_actions.finder.push(result);
-                                tx.wake_after(Duration::from_millis(50));
-                            }
-                            Err(_) => toast(s, "Couldn't open folder"),
-                        }
-                    }
+                    open_folder(s, path.clone(), tx);
                 }),
         );
     }
@@ -179,8 +173,21 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
     }))
 }
 
+pub(crate) fn open_folder(s: &mut State, path: String, tx: &mut Tx) {
+    if s.live_mode && s.row_actions.local && s.is_connected() {
+        match editors::open_folder(path) {
+            Ok(result) => {
+                s.row_actions.finder.push(result);
+                tx.wake_after(Duration::from_millis(50));
+            }
+            Err(_) => toast(s, "Couldn't open folder"),
+        }
+    }
+}
+
 pub(crate) fn poll_finder(state: &mut State, tx: &mut Tx) -> bool {
     use std::sync::mpsc::TryRecvError;
+    let changed = crate::sidebar_project_menu::poll(state, tx);
     let mut failed = false;
     state
         .row_actions
@@ -198,7 +205,7 @@ pub(crate) fn poll_finder(state: &mut State, tx: &mut Tx) -> bool {
     if failed {
         toast(state, "Couldn't open folder");
     }
-    failed
+    changed || failed
 }
 
 fn begin_rename(state: &mut State, id: &str, tx: &mut Tx) {
@@ -408,6 +415,7 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent, tx: &mut Tx
             actions.mark_unread = mark_unread;
             actions.undo = undo;
             actions.local = local && cfg!(target_os = "macos");
+            crate::sidebar_project_menu::query_support(state, tx);
         }
         Catalog(labels) => sidebar_labels::catalog(state, labels),
         Renamed {
@@ -443,6 +451,9 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent, tx: &mut Tx
 
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == Key::Escape {
+        if crate::sidebar_project_menu::escape(state) {
+            return true;
+        }
         if state.row_menu.is_some() {
             close_row_menu(state);
             return true;

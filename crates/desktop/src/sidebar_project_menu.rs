@@ -1,0 +1,604 @@
+//! Project header actions on the current host.
+use crate::bridge::{BridgeCommand, ProjectAction, ProjectHeaders, ProjectReply};
+use crate::project_icons::{self, Icons, Picker, Response};
+use crate::sidebar_model::ProjectGroup;
+use crate::state::State;
+use crate::theme::{Theme, metrics, type_scale};
+use crate::view::action_button;
+use crate::{icons, sidebar_actions, sidebar_archive, sidebar_rows};
+use paseo_protocol::ProjectIconSource;
+use rune::Tx;
+use rune::{Color, El, PointerPress, col, el, icon, row, text};
+use rune::{Key, TextEdit};
+use rune_kit::TextInput;
+use rune_kit::{Dialog, Kit, Menu, MenuItem, Placement};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct ProjectActions {
+    menu: Option<(String, Option<PointerPress>)>,
+    confirmation: Option<(String, String)>,
+    supported: bool,
+    support: Option<Receiver<ProjectHeaders>>,
+    headers: ProjectHeaders,
+    pub(crate) icons: Icons,
+    editing: Option<String>,
+    input: TextEdit,
+    picker: Option<(String, Picker)>,
+    saving: Option<Response>,
+    pending: Option<Receiver<Result<(), String>>>,
+}
+
+impl ProjectActions {
+    pub(crate) fn mock() -> Self {
+        Self {
+            supported: true,
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn open(s: &mut State, id: &str, point: Option<PointerPress>) {
+    if sidebar_archive::selecting(s) {
+        return;
+    }
+    sidebar_actions::close_row_menu(s);
+    s.open_menu = None;
+    s.row_actions.project.menu = Some((id.to_owned(), point));
+}
+
+fn close(s: &mut State) {
+    s.row_actions.project.menu = None;
+}
+
+fn cancel(s: &mut State) {
+    if s.row_actions.project.pending.is_none() {
+        s.row_actions.project.confirmation = None;
+    }
+}
+
+pub(crate) fn escape(s: &mut State) -> bool {
+    if s.row_actions.project.confirmation.is_some() {
+        cancel(s);
+        return true;
+    }
+    s.row_actions.project.editing.take().is_some() || s.row_actions.project.menu.take().is_some()
+}
+
+fn can_open(local: bool, path: &str) -> bool {
+    let path = Path::new(path);
+    local && path.is_absolute() && path.is_dir()
+}
+
+pub(crate) fn button(
+    s: &State,
+    group: &ProjectGroup<'_>,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let id = group.key.clone();
+    let target = s
+        .row_actions
+        .project
+        .menu
+        .as_ref()
+        .filter(|(key, _)| key == &id);
+    let expanded = target.is_some();
+    let trigger_id = id.clone();
+    let label = "プロジェクトアクション";
+    let trigger = el()
+        .key(format!("project-{id}-menu-button"))
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(24.0, 24.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(t.interaction_highlight)
+        .group_opacity(if expanded { 1.0 } else { 0.0 }, 1.0)
+        .expanded(expanded)
+        .child(icon(&icons::ELLIPSIS_VERTICAL, metrics::ICON_SM).color(t.foreground_muted))
+        .on_press(move |s: &mut State| {
+            if expanded {
+                close(s)
+            } else {
+                open(s, &trigger_id, None)
+            }
+        });
+    let mut menu = Menu::new(format!("project-{id}-menu"))
+        .trigger(trigger)
+        .label(label)
+        .open(expanded)
+        .placement(Placement::BottomEnd);
+    if let Some((_, point)) = target {
+        if let Some(p) = point {
+            menu = menu.at(p.x, p.y);
+        }
+        menu = menu
+            .min_width(232.0)
+            .padding(4.0)
+            .surface_fill(t.surface1)
+            .inner_border(1.0);
+        if can_open(s.row_actions.local, &group.root_path) {
+            let path = group.root_path.clone();
+            menu = menu.item(
+                MenuItem::new("Open in file manager")
+                    .key(format!("project-menu-open-folder-{id}"))
+                    .icon(&icons::FOLDER_OPEN)
+                    .on_select_tx(move |s: &mut State, tx| {
+                        close(s);
+                        sidebar_rows::open_folder(s, path.clone(), tx);
+                    }),
+            );
+        }
+        let project = &s.row_actions.project;
+        let busy = project.saving.is_some() || project.picker.is_some();
+        if s.is_connected()
+            && (s.projects.iter().any(|p| p.id == id)
+                || s.workspaces.iter().any(|w| w.project_id == id))
+        {
+            let key = id.clone();
+            let name = group.name.clone();
+            menu = menu.item(
+                MenuItem::new("Rename project…")
+                    .key(format!("project-menu-rename-{id}"))
+                    .disabled(busy)
+                    .on_select_tx(move |s: &mut State, tx| {
+                        close(s);
+                        let project = &mut s.row_actions.project;
+                        project.editing = Some(key.clone());
+                        project.input = TextEdit::new(&name);
+                        project.input.set_selection(0, name.len());
+                        tx.focus(format!("project-rename-{key}"), false);
+                    }),
+            );
+            if project.headers.icons {
+                let key = id.clone();
+                menu = menu.item(
+                    MenuItem::new("Change icon…")
+                        .key(format!("project-menu-change-icon-{id}"))
+                        .disabled(busy)
+                        .on_select_tx(move |s: &mut State, tx| {
+                            close(s);
+                            s.row_actions.project.picker =
+                                Some((key.clone(), project_icons::pick()));
+                            tx.wake_after(WAIT);
+                        }),
+                );
+                if project.headers.revisions.get(&id).is_some_and(|v| v.1) {
+                    let key = id.clone();
+                    menu = menu.item(
+                        MenuItem::new("Reset icon")
+                            .key(format!("project-menu-reset-icon-{id}"))
+                            .disabled(busy)
+                            .on_select_tx(move |s: &mut State, tx| {
+                                close(s);
+                                save(
+                                    s,
+                                    key.clone(),
+                                    ProjectAction::SetIcon(ProjectIconSource::Automatic),
+                                    tx,
+                                );
+                            }),
+                    );
+                }
+            }
+        }
+        let name = group.name.clone();
+        let enabled = s.row_actions.project.supported
+            && s.is_connected()
+            && (s.projects.iter().any(|p| p.id == id)
+                || s.workspaces.iter().any(|w| w.project_id == id));
+        menu = menu.item(
+            MenuItem::new("プロジェクトを削除")
+                .key(format!("project-menu-remove-{id}"))
+                .danger(true)
+                .disabled(!enabled)
+                .on_select(move |s: &mut State| {
+                    close(s);
+                    s.row_actions.project.confirmation = Some((id.clone(), name.clone()));
+                }),
+        );
+    }
+    menu.on_close(close).build(kit, layer)
+}
+
+fn save(s: &mut State, id: String, action: ProjectAction, tx: &mut Tx) {
+    s.row_actions.project.saving = Some(project_icons::request(
+        s.bridge_commands.as_ref(),
+        id,
+        action,
+    ));
+    tx.wake_after(WAIT);
+}
+
+fn commit(s: &mut State, tx: &mut Tx) {
+    let project = &mut s.row_actions.project;
+    if let Some(id) = project.editing.take() {
+        let name = project.input.text.trim();
+        let name = (!name.is_empty()).then(|| name.to_owned());
+        save(s, id, ProjectAction::Rename(name), tx);
+    }
+}
+
+pub(crate) fn editor(s: &State, id: &str, kit: &Kit) -> Option<El> {
+    let project = &s.row_actions.project;
+    (project.editing.as_deref() == Some(id)).then(|| {
+        TextInput::new(&project.input)
+            .plain()
+            .label("Rename project")
+            .width(None)
+            .height(20.)
+            .text_style(type_scale::BASE)
+            .on_edit(|s: &mut State| &mut s.row_actions.project.input)
+            .on_key(|s: &mut State, event, _| {
+                if event.key == Key::Escape {
+                    s.row_actions.project.editing = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .on_submit(|s: &mut State, tx| {
+                commit(s, tx);
+                tx.blur();
+            })
+            .on_blur(commit)
+            .build(kit)
+            .key(format!("project-rename-{id}"))
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+    })
+}
+
+pub(crate) fn dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let Some((_, name)) = &s.row_actions.project.confirmation else {
+        return;
+    };
+    let pending = s.row_actions.project.pending.is_some();
+    let title = "プロジェクトを削除しますか？";
+    let message = format!(
+        "\"{name}\"をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。"
+    );
+    let label = if pending { "削除中..." } else { "削除" };
+    Dialog::new("project-remove-dialog", title)
+        .open(true)
+        .width(460.0)
+        .fit()
+        .header(false)
+        .child(
+            col()
+                .w_full()
+                .padding(20.0)
+                .gap(12.0)
+                .child(
+                    text(title)
+                        .w_full()
+                        .wrap()
+                        .font(type_scale::XL)
+                        .color(t.foreground),
+                )
+                .child(
+                    text(message)
+                        .w_full()
+                        .wrap()
+                        .font(type_scale::BASE)
+                        .color(t.foreground_muted),
+                ),
+        )
+        .footer(
+            row()
+                .gap(8.0)
+                .child(action_button(
+                    "project-remove-cancel",
+                    "キャンセル",
+                    "キャンセル",
+                    !pending,
+                    t.surface3,
+                    t.foreground,
+                    |s, _| cancel(s),
+                ))
+                .child(action_button(
+                    "project-remove-confirm",
+                    label,
+                    label,
+                    !pending,
+                    t.destructive,
+                    Color::WHITE,
+                    confirm,
+                )),
+        )
+        .on_close(cancel)
+        .build(kit, layer);
+}
+
+const WAIT: Duration = Duration::from_millis(50);
+const OFFLINE: &str = "ホストが接続されていません";
+
+pub(crate) fn query_support(s: &mut State, tx: &mut Tx) {
+    let (reply, rx) = ProjectReply::channel();
+    let project = &mut s.row_actions.project;
+    project.supported = false;
+    project.headers = ProjectHeaders::default();
+    project.icons = Icons::default();
+    project.picker = None;
+    project.editing = None;
+    if let Some(commands) = &s.bridge_commands
+        && commands
+            .send(BridgeCommand::WatchProjectHeaders(reply))
+            .is_ok()
+    {
+        project.support = Some(rx);
+        tx.wake_after(WAIT);
+    }
+}
+
+fn confirm(s: &mut State, tx: &mut Tx) {
+    let project = &s.row_actions.project;
+    let Some((id, _)) = &project.confirmation else {
+        return;
+    };
+    if project.pending.is_some() || !project.supported {
+        return;
+    }
+    let (reply, rx) = ProjectReply::channel();
+    if s.is_connected()
+        && let Some(commands) = &s.bridge_commands
+        && commands
+            .send(BridgeCommand::RemoveProject {
+                project_id: id.clone(),
+                reply,
+            })
+            .is_ok()
+    {
+        s.row_actions.project.pending = Some(rx);
+        tx.wake_after(WAIT);
+    } else {
+        cancel(s);
+        sidebar_archive::toast(s, OFFLINE);
+    }
+}
+
+pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    let project = &mut s.row_actions.project;
+    let mut changed = false;
+    if let Some(rx) = &project.support
+        && let Some(headers) = rx.try_iter().last()
+    {
+        project.supported = headers.remove;
+        project.icons.update(&headers, s.bridge_commands.as_ref());
+        project.headers = headers;
+        changed = true;
+    }
+    let (ready, pending) = project.icons.poll(&s.compose.image_cache);
+    changed |= ready;
+    if pending {
+        tx.wake_after(WAIT);
+    }
+    let mut failure = None;
+    if let Some((id, rx)) = &project.picker {
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => tx.wake_after(WAIT),
+            result => {
+                match result.unwrap_or_else(|_| Err("File picker failed".into())) {
+                    Ok(Some(source)) => {
+                        project.saving = Some(project_icons::request(
+                            s.bridge_commands.as_ref(),
+                            id.clone(),
+                            ProjectAction::SetIcon(source),
+                        ))
+                    }
+                    Ok(None) => {}
+                    Err(error) => failure = Some(error),
+                }
+                project.picker = None;
+                changed = true;
+            }
+        }
+    }
+    if let Some(rx) = &project.saving {
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => tx.wake_after(WAIT),
+            result => {
+                failure = result.unwrap_or_else(|_| Err(OFFLINE.into())).err();
+                project.saving = None;
+                changed = true;
+            }
+        }
+    }
+    if let Some(rx) = &project.pending {
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => tx.wake_after(WAIT),
+            result => {
+                project.pending = None;
+                project.confirmation = None;
+                if let Err(error) = result.unwrap_or_else(|_| Err(OFFLINE.into())) {
+                    sidebar_archive::toast(s, error);
+                }
+                changed = true;
+            }
+        }
+    }
+    if let Some(error) = failure {
+        sidebar_archive::toast(s, error);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge_sidebar::SidebarRequests;
+    use paseo_protocol::SessionInboundMessage;
+    use rune::{Env, Runtime};
+
+    fn runtime() -> (Runtime<State>, Receiver<BridgeCommand>) {
+        let mut state = State::default();
+        let (commands, rx) = std::sync::mpsc::channel();
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        for w in &mut state.workspaces {
+            if w.project_id == "proj-awayuki" {
+                w.project_root_path = "/".into();
+            }
+        }
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        (rt, rx)
+    }
+
+    #[test]
+    fn header_actions_cancel_then_submit_once() {
+        let (mut rt, rx) = runtime();
+        rt.click("project-proj-awayuki-menu-button");
+        assert!(rt.find("project-menu-open-folder-proj-awayuki").is_some());
+        rt.click("project-menu-remove-proj-awayuki");
+        assert!(rt.find("project-remove-confirm").is_some());
+        rt.click("project-remove-cancel");
+        assert!(rt.state.row_actions.project.confirmation.is_none());
+        assert!(rx.try_recv().is_err());
+
+        let (x, y) = rt.find("project-proj-awayuki").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("project-menu-open-folder-proj-awayuki").is_some());
+        rt.click("project-menu-remove-proj-awayuki");
+        rt.click("project-remove-confirm");
+        assert!(rt.state.row_actions.project.pending.is_some());
+        rt.update(confirm);
+        let BridgeCommand::RemoveProject { project_id, reply } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(project_id, "proj-awayuki");
+        assert!(rx.try_recv().is_err());
+        reply.send(Err("failed".into()));
+        rt.update(|s, tx| {
+            assert!(poll(s, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sidebar-toast-stage").is_some());
+        assert!(rt.state.row_actions.project.confirmation.is_none());
+        assert!(rt.find("project-proj-awayuki").is_some());
+    }
+
+    #[test]
+    fn project_rename_trims_and_resets() {
+        for (input, expected) in [("  New name  ", Some("New name")), ("   ", None)] {
+            let (mut rt, rx) = runtime();
+            rt.click("project-proj-awayuki-menu-button");
+            assert!(rt.find("project-menu-change-icon-proj-awayuki").is_none());
+            rt.click("project-menu-rename-proj-awayuki");
+            assert!(rt.find("project-rename-proj-awayuki").is_some());
+            rt.update(|s, tx| {
+                s.row_actions.project.input = TextEdit::new(input);
+                commit(s, tx);
+            });
+            let BridgeCommand::ProjectAction {
+                project_id,
+                action,
+                reply,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            let mut sidebar = SidebarRequests::default();
+            let SessionInboundMessage::ProjectRename(req) =
+                sidebar.project_request(project_id, action, reply)
+            else {
+                panic!()
+            };
+            assert_eq!(req.project_id, "proj-awayuki");
+            assert_eq!(req.custom_name.as_option().map(String::as_str), expected);
+        }
+    }
+
+    #[test]
+    fn icon_actions_require_support_and_reset_requires_custom_revision() {
+        for custom in [false, true] {
+            let (mut rt, rx) = runtime();
+            let headers = &mut rt.state.row_actions.project.headers;
+            headers.icons = true;
+            headers
+                .revisions
+                .insert("proj-awayuki".into(), (None, custom));
+            rt.click("project-proj-awayuki-menu-button");
+            assert!(rt.find("project-menu-change-icon-proj-awayuki").is_some());
+            assert_eq!(
+                rt.find("project-menu-reset-icon-proj-awayuki").is_some(),
+                custom
+            );
+            if custom {
+                rt.click("project-menu-reset-icon-proj-awayuki");
+                let BridgeCommand::ProjectAction {
+                    project_id,
+                    action: ProjectAction::SetIcon(ProjectIconSource::Automatic),
+                    reply,
+                } = rx.try_recv().unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(project_id, "proj-awayuki");
+                reply.send(Err("invalid icon".into()));
+                rt.update(|s, tx| {
+                    assert!(poll(s, tx));
+                });
+                rt.frame(1. / 60.);
+                assert!(rt.find("sidebar-toast-stage").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_actions() {
+        assert!(!can_open(true, "."));
+        assert!(!can_open(true, "/missing-paseo-directory-for-test"));
+        let (mut rt, rx) = runtime();
+        rt.update(|s, tx| {
+            s.row_actions.local = false;
+            query_support(s, tx);
+        });
+        let BridgeCommand::WatchProjectHeaders(reply) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        reply.send(ProjectHeaders::default());
+        rt.update(|s, tx| {
+            poll(s, tx);
+        });
+        rt.click("project-proj-awayuki-menu-button");
+        assert!(rt.find("project-menu-open-folder-proj-awayuki").is_none());
+        rt.click("project-menu-remove-proj-awayuki");
+        assert!(rt.state.row_actions.project.confirmation.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_accepted_response_drops_project() {
+        let mut sidebar = SidebarRequests::default();
+        for (accepted, error, removed) in [
+            (true, None, true),
+            (false, None, false),
+            (true, Some("error"), false),
+        ] {
+            let (reply, rx) = ProjectReply::channel();
+            let SessionInboundMessage::ProjectRemove(request) =
+                sidebar.remove_project_request("second".into(), reply)
+            else {
+                panic!()
+            };
+            assert_eq!(request.project_id, "second");
+            let response = serde_json::from_value(serde_json::json!({
+                "requestId":request.request_id,"projectId":"second","accepted":accepted,"error":error
+            })).unwrap();
+            assert_eq!(
+                sidebar.finish_project_remove(&response).as_deref(),
+                removed.then_some("second")
+            );
+            assert_eq!(rx.try_recv().unwrap().is_ok(), removed);
+        }
+    }
+}
