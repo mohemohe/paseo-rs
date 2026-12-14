@@ -95,6 +95,7 @@ async fn ls_across_directories_with_filters_and_archive() {
     assert_eq!(row["shortId"], &id[..7]);
     assert_eq!(row["labels"], json!({"team":"a=b"}));
     assert_eq!(row["background"], false);
+    assert_eq!(row["backgroundWork"], json!({"count": 0}));
     assert_eq!(row.get("archivedAt"), Some(&Value::Null));
     assert_eq!(
         row.as_object()
@@ -116,6 +117,7 @@ async fn ls_across_directories_with_filters_and_archive() {
             "lastUserMessageAt",
             "archivedAt",
             "background",
+            "backgroundWork",
             "labels",
             "workspaceId"
         ])

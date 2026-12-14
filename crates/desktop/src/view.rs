@@ -14,6 +14,7 @@ mod onboarding;
 mod session;
 mod settings;
 mod sidebar;
+mod tracks;
 mod workspace;
 
 #[cfg(test)]

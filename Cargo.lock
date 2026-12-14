@@ -3532,6 +3532,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "paseo-agent",
+ "paseo-client",
  "paseo-core",
  "paseo-plugin-compiler",
  "paseo-plugin-runtime",

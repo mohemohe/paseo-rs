@@ -1018,15 +1018,14 @@ impl ConfigTarget {
     }
 }
 
-/// Claude already switched modes before delivering the approval. Only mirror its
-/// acknowledged mode here, while the session actor still serializes config changes.
-pub(super) async fn sync_plan_mode(
+/// Returns true when persistence already published the updated snapshot.
+pub(super) async fn sync_observed_mode(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     mode: Option<String>,
-) -> Result<(), String> {
-    let Some(mode) = mode else {
-        return Ok(());
+) -> Result<bool, String> {
+    let Some(mode) = mode.filter(|id| parse_claude_permission_mode(id).is_ok()) else {
+        return Ok(false);
     };
     let record = load_agent_record(&inner, agent_id).await?;
     let configured = record
@@ -1034,7 +1033,7 @@ pub(super) async fn sync_plan_mode(
         .as_option()
         .and_then(|config| config.mode_id.as_option());
     if configured == Some(&mode) && record.last_mode_id.as_option() == Some(&mode) {
-        return Ok(());
+        return Ok(false);
     }
     persist_record_change(
         inner,
@@ -1044,7 +1043,8 @@ pub(super) async fn sync_plan_mode(
             ..RecordChange::default()
         },
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 async fn persist_record_change(
@@ -1054,9 +1054,11 @@ async fn persist_record_change(
 ) -> Result<(), String> {
     let storage = inner.storage.clone();
     let update_id = agent_id.to_owned();
+    let mode_changed = change.mode.is_some();
     let now = iso8601_utc_now();
-    let updated = tokio::task::spawn_blocking(move || {
-        storage.update_with(&update_id, |record| {
+    let (updated, model_changed) = tokio::task::spawn_blocking(move || {
+        let mut model_changed = false;
+        let updated = storage.update_with(&update_id, |record| {
             let config = match &mut record.config {
                 StoredOptionalNullable::Value(config) => config,
                 slot => {
@@ -1068,6 +1070,7 @@ async fn persist_record_change(
                 }
             };
             if let Some(model) = change.model {
+                model_changed = config.model.as_option() != model.as_ref();
                 config.model = match model {
                     Some(model) => StoredOptionalNullable::Value(model),
                     None => StoredOptionalNullable::Missing,
@@ -1094,12 +1097,21 @@ async fn persist_record_change(
                 record.controls = stored_controls(&controls);
             }
             record.updated_at = now.clone();
-        })
+        });
+        (updated, model_changed)
     })
     .await
-    .map_err(|error| format!("agent storage task failed: {error}"))?
-    .map_err(io_error_message)?;
-    if let Some(record) = updated {
+    .map_err(|error| format!("agent storage task failed: {error}"))?;
+    if let Some(record) = updated.map_err(io_error_message)? {
+        if mode_changed || model_changed {
+            let mut state = inner.state.lock().await;
+            if mode_changed && let Some(live) = state.live.get_mut(agent_id) {
+                live.mode = None;
+            }
+            if model_changed && let Some(usage) = state.last_usage.get_mut(agent_id) {
+                usage.context_window_max_tokens = None;
+            }
+        }
         broadcast_agent_upsert(inner, record, None).await;
     }
     Ok(())
@@ -1434,6 +1446,44 @@ async fn set_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_change_only_invalidates_the_cached_window_limit() {
+        use super::super::tests::{counting_failed_resumer, test_inner};
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Default::default()));
+        let id = "agent-model-change";
+        let mut record = StoredAgentRecord::minimal(id, "claude", "/tmp", iso8601_utc_now());
+        record.config = StoredOptionalNullable::Value(SerializableAgentConfig {
+            model: StoredOptionalNullable::Value("haiku".into()),
+            ..Default::default()
+        });
+        inner.storage.upsert(record).unwrap();
+        inner.state.lock().await.last_usage.insert(
+            id.into(),
+            serde_json::from_str(r#"{"contextWindowUsedTokens":9,"contextWindowMaxTokens":12345}"#)
+                .unwrap(),
+        );
+        for (model, expected) in [("haiku", 12345.), ("sonnet[1m]", 1000000.)] {
+            persist_record_change(
+                inner.clone(),
+                id,
+                RecordChange {
+                    model: Some(Some(model.into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let saved = load_agent_record(&inner, id).await.unwrap();
+            let usage = snapshot_from_record_live(inner.clone(), &saved)
+                .await
+                .last_usage
+                .unwrap();
+            assert_eq!(usage.context_window_used_tokens, Some(9.));
+            assert_eq!(usage.context_window_max_tokens, Some(expected));
+        }
+    }
 
     #[test]
     fn claude_launch_options_check_nested_schema_and_reserve_live_patches_for_flags() {

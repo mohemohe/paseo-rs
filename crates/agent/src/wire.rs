@@ -303,6 +303,16 @@ pub struct ClaudeResultMessage {
 }
 
 impl ClaudeResultMessage {
+    /// modelUsage can also include earlier turns and sidechains.
+    pub(crate) fn context_window(&self, model: Option<&str>) -> Option<f64> {
+        let models = self.raw.get("modelUsage")?.as_object()?;
+        let entry = models.get(model.filter(|id| !id.is_empty())?)?;
+        entry
+            .get("contextWindow")?
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0)
+    }
+
     pub(crate) fn consumed_user_message_uuids(&self) -> Vec<String> {
         let plural_present = self.user_message_uuids_present || !self.user_message_uuids.is_empty();
         let mut consumed = if plural_present {
@@ -316,6 +326,60 @@ impl ClaudeResultMessage {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClaudeTaskPatch {
+    pub status: Option<String>,
+    pub is_backgrounded: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClaudeBackgroundTask {
+    pub task_id: String,
+    pub task_type: String,
+    pub description: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub enum ClaudeTaskEvent {
+    TaskStarted {
+        #[serde(default)]
+        task_id: String,
+        tool_use_id: Option<String>,
+        task_type: Option<String>,
+        subagent_type: Option<String>,
+        description: Option<String>,
+        prompt: Option<String>,
+        skip_transcript: Option<bool>,
+        is_backgrounded: Option<bool>,
+    },
+    TaskUpdated {
+        #[serde(default)]
+        task_id: String,
+        #[serde(default)]
+        patch: ClaudeTaskPatch,
+    },
+    TaskProgress {
+        #[serde(default)]
+        task_id: String,
+        #[serde(default)]
+        usage: Value,
+    },
+    TaskNotification {
+        #[serde(default)]
+        task_id: String,
+        tool_use_id: Option<String>,
+        status: Option<String>,
+        summary: Option<String>,
+    },
+    BackgroundTasksChanged {
+        #[serde(default)]
+        tasks: Vec<ClaudeBackgroundTask>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClaudeInboundFrame {
     ControlRequest(ClaudeControlRequest),
@@ -324,6 +388,7 @@ pub enum ClaudeInboundFrame {
         request_id: String,
     },
     SystemInit(ClaudeSystemInit),
+    Task(ClaudeTaskEvent),
     SystemStatus {
         permission_mode: Option<String>,
         compacting: bool,
@@ -834,6 +899,15 @@ impl ClaudeWireCodec {
                 }))
             }
             "system" => match map.get("subtype").and_then(Value::as_str) {
+                Some(
+                    "task_started"
+                    | "task_updated"
+                    | "task_progress"
+                    | "task_notification"
+                    | "background_tasks_changed",
+                ) => Ok(serde_json::from_value(value.clone())
+                    .map(ClaudeInboundFrame::Task)
+                    .unwrap_or_else(|_| ClaudeInboundFrame::UnknownMessage(value))),
                 Some("status") => Ok(ClaudeInboundFrame::SystemStatus {
                     permission_mode: optional_string(map, "permissionMode"),
                     compacting: map.get("status").and_then(Value::as_str) == Some("compacting"),
@@ -1023,13 +1097,8 @@ impl ClaudeWireCodec {
             let line = match std::str::from_utf8(line) {
                 Ok(line) => line,
                 Err(_) => {
-                    self.poisoned = true;
-                    return (
-                        frames,
-                        Some(ClaudeProtocolError::InvalidUtf8 {
-                            line_preview: preview_bytes(line),
-                        }),
-                    );
+                    eprintln!("WARN skipping non-UTF-8 Claude stdout line");
+                    continue;
                 }
             };
             match Self::decode_line(line) {
@@ -1067,12 +1136,8 @@ impl ClaudeWireCodec {
         if self.buffer.is_empty() {
             return Ok(Vec::new());
         }
-        let preview = preview_bytes(&self.buffer);
-        self.buffer.clear();
-        self.poisoned = true;
-        Err(ClaudeProtocolError::UnterminatedLine {
-            line_preview: preview,
-        })
+        // EOF terminates the last line just like a newline.
+        self.feed_chunk(b"\n")
     }
 }
 

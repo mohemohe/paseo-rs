@@ -9,7 +9,7 @@ use paseo_desktop::bridge::{
     self, BridgeEvent, BridgeHandle, BridgeOptions, permission_request_parts,
 };
 use paseo_desktop::state::{
-    ConnectionStatus, PermissionRequest, PluginInstallation, PluginStatus, State,
+    ConnectionStatus, PendingPermission, PluginInstallation, PluginStatus, State,
 };
 use paseo_protocol::{
     AgentPermissionRequest, OptionalNullable, PermissionRequestKind, ToolCallDetail,
@@ -158,8 +158,15 @@ fn bare_bash_request(
     }
 }
 
-fn assert_permission_card_rendered(projection: PermissionRequest, expected_detail: &str) -> f32 {
-    let scroll_key = format!("permission-scroll-{}-{}", projection.agent_id, projection.id);
+fn assert_permission_card_rendered(projection: PendingPermission, expected_detail: &str) -> f32 {
+    let suffix = format!(
+        "{}:{}-{}",
+        projection.agent_id.len(),
+        projection.agent_id,
+        projection.id
+    );
+    let scroll_key = format!("permission-scroll-{suffix}");
+    let detail_key = format!("permission-detail-{suffix}");
     let mut state = State::default();
     state.live_mode = true;
     state.workspaces[0].agents[0]
@@ -172,11 +179,11 @@ fn assert_permission_card_rendered(projection: PermissionRequest, expected_detai
         Env::new(true, 1.0),
     );
     runtime.frame(0.0);
-    assert!(runtime.find("permission-card").is_some());
+    assert!(runtime.find(&format!("permission-card-{suffix}")).is_some());
     let detail = runtime
         .elements()
         .into_iter()
-        .find(|element| element.key.as_deref() == Some("permission-detail"))
+        .find(|element| element.key.as_deref() == Some(detail_key.as_str()))
         .expect("permission detail");
     assert_eq!(detail.text.as_deref(), Some(expected_detail));
     let scroll = runtime
@@ -194,7 +201,10 @@ fn unbroken_shell_argument_wraps_inside_the_permission_scroll_area() {
     let request = bare_bash_request(input_with_command(&command), None);
     let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
     let height = assert_permission_card_rendered(projection, &command);
-    assert!(height > 200.0, "long argument must wrap beyond the viewport");
+    assert!(
+        height > 200.0,
+        "long argument must wrap beyond the viewport"
+    );
 }
 
 #[test]

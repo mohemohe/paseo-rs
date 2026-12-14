@@ -78,6 +78,11 @@ fn event_type(event: &AgentStreamEvent) -> &'static str {
         AgentStreamEvent::PermissionRequested { .. } => "permission_requested",
         AgentStreamEvent::PermissionResolved { .. } => "permission_resolved",
         AgentStreamEvent::AttentionRequired { .. } => "attention_required",
+        AgentStreamEvent::UsageUpdated { .. } => "usage_updated",
+        AgentStreamEvent::ModeChanged { .. } => "mode_changed",
+        AgentStreamEvent::ProviderSubagentUpserted { .. } => "provider_subagent_upserted",
+        AgentStreamEvent::ProviderSubagentTimeline { .. } => "provider_subagent_timeline",
+        AgentStreamEvent::BackgroundWorkChanged { .. } => "background_work_changed",
     }
 }
 
@@ -242,11 +247,14 @@ fn codec_rejects_transport_corruption_explicitly() {
     ));
 
     let mut codec = ClaudeWireCodec::new();
-    let invalid_utf8 = codec.feed_chunk(b"{\xff}\n").expect_err("invalid UTF-8");
-    assert!(matches!(
-        invalid_utf8,
-        ClaudeProtocolError::InvalidUtf8 { .. }
-    ));
+    assert!(codec.feed_chunk(b"{\xff}\n").unwrap().is_empty());
+    assert_eq!(
+        codec
+            .feed_chunk(b"{\"type\":\"keep_alive\"}\n")
+            .unwrap()
+            .len(),
+        1
+    );
 
     let mut codec = ClaudeWireCodec::with_max_line_bytes(4);
     let oversized = codec.feed_chunk(b"12345\n").expect_err("oversized line");
@@ -255,14 +263,70 @@ fn codec_rejects_transport_corruption_explicitly() {
         ClaudeProtocolError::OversizedLine { .. }
     ));
 
+    for residual in [b"  \t".as_slice(), b"{not-json", b"\xff"] {
+        let mut codec = ClaudeWireCodec::new();
+        assert!(codec.feed_chunk(residual).unwrap().is_empty());
+        assert!(codec.finish_eof().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn codec_decodes_final_result_without_newline_once() {
     let mut codec = ClaudeWireCodec::new();
-    codec
-        .feed_chunk(b"{\"type\":\"keep_alive\"}")
-        .expect("unterminated bytes are buffered");
+    let line = br#"{"type":"result","subtype":"success","is_error":false,"result":"done","uuid":"result-1","session_id":"session-1"}"#;
+    assert!(codec.feed_chunk(line).unwrap().is_empty());
     assert!(matches!(
-        codec.finish_eof().expect_err("unterminated EOF"),
-        ClaudeProtocolError::UnterminatedLine { .. }
+        codec.finish_eof().unwrap().as_slice(),
+        [ClaudeInboundFrame::Result(_)]
     ));
+    assert!(codec.finish_eof().unwrap().is_empty());
+}
+
+#[test]
+fn codec_preserves_frames_on_both_sides_of_invalid_utf8() {
+    let mut codec = ClaudeWireCodec::new();
+    let frames = codec
+        .feed_chunk(b"{\"type\":\"before\"}\n\xff\n{\"type\":\"after\"}\n")
+        .unwrap();
+    assert!(matches!(
+        frames.as_slice(),
+        [ClaudeInboundFrame::UnknownMessage(a), ClaudeInboundFrame::UnknownMessage(b)]
+            if a["type"] == "before" && b["type"] == "after"
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_utf8_line_and_final_result_without_newline_complete_turn() {
+    let (_temp, mut session) = start_fake("non-utf8-final-result").await;
+    session.send_prompt("hello").await.expect("prompt");
+    let events = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut events = Vec::new();
+        while let Some(event) = session.next_event().await {
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .expect("Claude event stream did not close");
+    assert!(matches!(
+        session.process_state(),
+        ClaudeProcessState::Exited {
+            code: Some(0),
+            signal: None
+        }
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|event| event_type(event) == "turn_completed")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event_type(event) == "turn_failed")
+    );
+    assert!(timeline_texts(&events).contains(&"assistant:Hello world".to_string()));
+    session.close().await.expect("close");
 }
 
 #[test]
@@ -547,6 +611,78 @@ async fn second_prompt_in_one_stream_session_retains_partial_output() {
     assert!(
         second_texts.contains(&"reasoning:short reasoning".to_string()),
         "second-turn reasoning partials must also survive replay filtering: {second_texts:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn subagent_timeline_is_separate_and_background_shell_can_stop_after_turn() {
+    use paseo_protocol::ProviderSubagentStatus;
+
+    let (temp, mut session) = start_fake("subagents").await;
+    assert_eq!(
+        read_stdin_lines(&temp)[0]["request"],
+        serde_json::json!({
+            "subtype":"initialize","forwardSubagentText":true,"perTaskStopAffordance":true
+        })
+    );
+    session.send_prompt("inspect files").await.expect("prompt");
+    let events = collect_until(&mut session, "turn_completed").await;
+    let parent = timeline_texts(&events);
+    assert!(
+        parent
+            .iter()
+            .any(|text| text == "assistant:Parent finished")
+    );
+    assert!(
+        !parent
+            .iter()
+            .any(|text| text.contains("Child found README.md"))
+    );
+    let statuses = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentStreamEvent::ProviderSubagentUpserted { subagent, .. }
+                if subagent.id == "toolu_task_1" =>
+            {
+                Some(subagent.status)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses,
+        [
+            ProviderSubagentStatus::Running,
+            ProviderSubagentStatus::Completed
+        ]
+    );
+    assert!(events.iter().any(|event| matches!(event,
+        AgentStreamEvent::ProviderSubagentTimeline {
+            subagent_id, item: AgentTimelineItem::AssistantMessage { text, .. }, ..
+        } if subagent_id == "toolu_task_1" && text == "Child found README.md"
+    )));
+    let shell = events
+        .iter()
+        .find_map(|event| match event {
+            AgentStreamEvent::BackgroundWorkChanged { items, .. } => items.first(),
+            _ => None,
+        })
+        .expect("background shell");
+    assert_eq!(shell.task_id, "bash-1");
+    assert_eq!(shell.kind, "shell");
+    assert_eq!(shell.command.as_deref(), Some("sleep 20"));
+    assert_eq!(shell.description.as_deref(), Some("Wait briefly"));
+    assert!(shell.can_stop);
+
+    session
+        .control()
+        .stop_task(&shell.task_id)
+        .await
+        .expect("stop shell");
+    let updates = collect_until(&mut session, "background_work_changed").await;
+    assert!(
+        matches!(updates.last(), Some(AgentStreamEvent::BackgroundWorkChanged { items, .. }) if items.is_empty())
     );
     session.close().await.expect("close");
 }
@@ -2307,4 +2443,27 @@ async fn permission_plan_switches_before_approval_and_retries_failure() {
         assert_eq!(frames[index - 1]["request"]["mode"], expected);
         assert_eq!(frames[index]["response"]["response"]["behavior"], "allow");
     }
+}
+
+#[tokio::test]
+async fn context_usage_and_mode_precede_provider_window_completion() {
+    let (_temp, mut session) = start_fake("context-usage").await;
+    session.send_prompt("usage").await.expect("prompt");
+    let events = collect_until(&mut session, "turn_completed").await;
+    let updates: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentStreamEvent::UsageUpdated { usage, .. } => usage.context_window_used_tokens,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates, [15., 19., 7.]);
+    assert_eq!(events.iter().filter(|event| matches!(event, AgentStreamEvent::ModeChanged {current_mode_id:Some(id),..} if id=="plan")).count(),1);
+    assert_eq!(
+        session.current_permission_mode_id().as_deref(),
+        Some("plan")
+    );
+    assert!(
+        matches!(events.last(), Some(AgentStreamEvent::TurnCompleted { usage:Some(u),.. }) if u.context_window_max_tokens==Some(1000000.))
+    );
 }

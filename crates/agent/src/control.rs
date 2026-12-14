@@ -109,6 +109,7 @@ pub(crate) enum PendingControlKind {
     Initialize,
     Interrupt,
     CancelAsyncMessage,
+    StopTask,
     SetPermissionMode,
     SetModel,
     ApplyFlagSettings,
@@ -120,6 +121,7 @@ impl PendingControlKind {
             Self::Initialize => "req-init",
             Self::Interrupt => "req-int",
             Self::CancelAsyncMessage => "req-cancel",
+            Self::StopTask => "req-stop-task",
             Self::SetPermissionMode => "req-mode",
             Self::SetModel => "req-model",
             Self::ApplyFlagSettings => "req-flags",
@@ -754,6 +756,20 @@ impl ClaudeControlClient {
         }
     }
 
+    /// Wait for Claude to acknowledge a provider background task stop.
+    pub async fn stop_task(&self, task_id: &str) -> Result<(), ClaudeError> {
+        self.send_request_with_timeout(
+            PendingControlKind::StopTask,
+            ClaudeControlRequestInner::Unknown {
+                subtype: "stop_task".into(),
+                raw: Map::from_iter([("task_id".into(), Value::String(task_id.into()))]),
+            },
+            Duration::from_secs(15),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// `Query.setPermissionMode(mode)`. Live: no restart.
     pub async fn set_permission_mode(
         &self,
@@ -834,7 +850,12 @@ impl ClaudeControlClient {
         let success = self
             .send_request(
                 PendingControlKind::Initialize,
-                ClaudeControlRequestInner::Initialize(ClaudeInitializeRequest::default()),
+                ClaudeControlRequestInner::Initialize(ClaudeInitializeRequest {
+                    extra: Map::from_iter([
+                        ("forwardSubagentText".into(), Value::Bool(true)),
+                        ("perTaskStopAffordance".into(), Value::Bool(true)),
+                    ]),
+                }),
             )
             .await?;
         let response = success.response.unwrap_or_default();

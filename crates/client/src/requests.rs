@@ -3,19 +3,19 @@
 
 use paseo_protocol::{
     AgentConfigApply, AgentConfigApplyRequestPayload, AgentPersistenceHandle, AgentTimelineCursor,
-    CheckoutCommitRequestPayload, CreationKind, CreationSubscribeRequest, DirectorySyncRequest,
-    EntityMetadata, FetchWorkspaceRequest, FetchWorkspacesRequestPayload,
+    AgentTimelineDirection, CheckoutCommitRequestPayload, CreationKind, CreationSubscribeRequest,
+    DirectorySyncRequest, EntityMetadata, FetchWorkspaceRequest, FetchWorkspacesRequestPayload,
     GetProvidersSnapshotRequestPayload, ListProviderCatalogRequestPayload, ProjectIconGetRequest,
     ProjectIconRequest, ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest,
-    ProjectRenameRequest, ProviderControlsListRequestPayload,
-    ProviderDiagnosticRequestPayload, ProviderDraftConfig,
-    ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
-    ProviderInstallationUpdateRequestPayload, ProviderInstallationUpdateSubscribeRequestPayload,
-    RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
-    SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
-    SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelColor,
-    WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest, WorkspaceLabelDeleteRequest,
-    WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest, WorkspaceMetadataUpdateRequest,
+    ProjectRenameRequest, ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload,
+    ProviderDraftConfig, ProviderInstallationCheckUpdatesRequestPayload,
+    ProviderInstallationInspectRequestPayload, ProviderInstallationUpdateRequestPayload,
+    ProviderInstallationUpdateSubscribeRequestPayload, RefreshAgentRequestPayload,
+    RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage, SetAgentModeRequestPayload,
+    SetAgentModelRequestPayload, SetAgentThinkingRequestPayload, SubscribeRequest,
+    UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelColor, WorkspaceLabelDefinition,
+    WorkspaceLabelDeleteInspectRequest, WorkspaceLabelDeleteRequest, WorkspaceLabelSyncCursor,
+    WorkspaceLabelUpdateRequest, WorkspaceMetadataUpdateRequest,
 };
 
 pub fn fetch_workspace_request(request_id: &str, workspace_id: &str) -> SessionInboundMessage {
@@ -226,6 +226,62 @@ pub fn workspace_archive_undo_request(
     SessionInboundMessage::WorkspaceArchiveUndo {
         workspace_id: workspace_id.to_owned(),
         request_id: request_id.to_owned(),
+    }
+}
+
+pub fn list_provider_subagents_request(
+    request_id: &str,
+    parent_agent_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ListProviderSubagents {
+        request_id: request_id.to_owned(),
+        parent_agent_id: parent_agent_id.to_owned(),
+    }
+}
+
+pub fn fetch_provider_subagent_timeline_request(
+    request_id: &str,
+    parent_agent_id: &str,
+    subagent_id: &str,
+    direction: Option<AgentTimelineDirection>,
+    cursor: Option<AgentTimelineCursor>,
+    limit: Option<u64>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FetchProviderSubagentTimeline {
+        request_id: request_id.to_owned(),
+        parent_agent_id: parent_agent_id.to_owned(),
+        subagent_id: subagent_id.to_owned(),
+        direction,
+        cursor,
+        limit,
+    }
+}
+
+pub fn detach_agent_request(request_id: &str, agent_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::DetachAgent {
+        request_id: request_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+    }
+}
+
+pub fn list_background_work_request(request_id: &str, agent_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ListBackgroundWork {
+        request_id: request_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+    }
+}
+
+pub fn stop_background_work_request(
+    request_id: &str,
+    agent_id: &str,
+    item_id: &str,
+    stop_token: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::StopBackgroundWork {
+        request_id: request_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        item_id: item_id.to_owned(),
+        stop_token: stop_token.to_owned(),
     }
 }
 

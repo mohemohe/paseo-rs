@@ -54,7 +54,7 @@ use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
 use crate::state::{
     AgentSession, AgentStatus, ConnectionStatus, GitAction, HistoryEntry, MAX_PLUGIN_LOG_ENTRIES,
-    PermissionRequest, PluginActionKind, PluginActionOutcome, PluginInstallation, PluginLogEntry,
+    PendingPermission, PluginActionKind, PluginActionOutcome, PluginInstallation, PluginLogEntry,
     PluginLogStream, PluginRuntimeSnapshot, PluginStatus, TimelineEntry, TimelineKind,
     TimelinePosition, Workspace,
 };
@@ -63,6 +63,8 @@ use crate::timeline::{
     UnknownDetail, UnknownValue,
 };
 
+mod tracks;
+pub use tracks::{TrackCommand, TrackEvent};
 mod workspace_actions;
 mod workspace_labels;
 pub use workspace_actions::{WorkspaceAction, WorkspaceActionEvent};
@@ -153,8 +155,9 @@ pub enum ProjectAction {
 }
 
 /// Commands sent by the UI thread to the daemon bridge.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    Track(TrackCommand),
     ArchiveAgents(Vec<String>),
     RenameAgent {
         agent_id: String,
@@ -188,7 +191,7 @@ pub enum BridgeCommand {
     RespondPermission {
         agent_id: String,
         permission_id: String,
-        approved: bool,
+        response: AgentPermissionResponse,
     },
     /// Enable one installed plugin after an explicit user action.
     EnablePlugin {
@@ -318,13 +321,12 @@ impl std::fmt::Debug for BridgeCommand {
             Self::RespondPermission {
                 agent_id,
                 permission_id,
-                approved,
+                ..
             } => formatter
                 .debug_struct("RespondPermission")
                 .field("agent_id", agent_id)
                 .field("permission_id", permission_id)
-                .field("approved", approved)
-                .finish(),
+                .finish_non_exhaustive(),
             Self::EnablePlugin { plugin_id } => formatter
                 .debug_struct("EnablePlugin")
                 .field("plugin_id", plugin_id)
@@ -365,6 +367,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("plugin_id", plugin_id)
                 .field("pill_key", pill_key)
                 .finish(),
+            Self::Track(_) => formatter.write_str("Track"),
             Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
@@ -456,6 +459,7 @@ impl std::fmt::Debug for BridgeCommand {
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    Track(TrackEvent),
     AgentArchiveFinished {
         agent_id: String,
         error: Option<String>,
@@ -521,7 +525,7 @@ pub enum BridgeEvent {
     /// A live permission request was added to an agent.
     AgentPermissionRequested {
         agent_id: String,
-        request: PermissionRequest,
+        request: PendingPermission,
     },
     /// A response could not be delivered or confirmed before the deadline.
     PermissionResponseFailed {
@@ -1250,11 +1254,9 @@ impl LiveSubscriptions {
             return None;
         }
         let request_id = new_request_id();
-        let message = client.events_subscription_request(
-            &request_id,
-            &DESKTOP_SESSION_EVENTS,
-            Some(false),
-        )?;
+        let mut events = DESKTOP_SESSION_EVENTS.to_vec();
+        tracks::extend_subscriptions(client, &mut events);
+        let message = client.events_subscription_request(&request_id, &events, Some(false))?;
         self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
         Some(message)
     }
@@ -1780,7 +1782,7 @@ pub(crate) enum ControlCommand {
     RespondPermission {
         agent_id: String,
         permission_id: String,
-        approved: bool,
+        response: AgentPermissionResponse,
     },
     ListPlugins,
     EnablePlugin {
@@ -2337,6 +2339,16 @@ fn drain_disconnected_commands(
                     let _ = emit(events, waker, event);
                 }
             }
+            Ok(BridgeCommand::Track(command)) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::Track(TrackEvent::Finished {
+                        command,
+                        error: Some("Host disconnected".into()),
+                    }),
+                );
+            }
             Ok(BridgeCommand::ArchiveAgents(ids)) => {
                 for agent_id in ids {
                     let _ = emit(
@@ -2784,6 +2796,7 @@ async fn run_connected(
     let mut requested_agent: Option<(String, u64)> = None;
     let mut live = LiveSubscriptions::for_client(&events_client);
     let mut sidebar = SidebarRequests::default();
+    let mut track_requests = tracks::Requests::default();
     let usage_supported = usage_reports && events_client.supports_usage_reports();
     sidebar.legacy_usage = usage_supported && !events_client.supports_usage_sources();
     if !usage_supported {
@@ -2809,6 +2822,11 @@ async fn run_connected(
         events,
         waker,
         workspace_actions::features(&events_client, &endpoint),
+    );
+    let _ = emit(
+        events,
+        waker,
+        BridgeEvent::Track(tracks::features(&events_client)),
     );
     if events_client.supports_workspace_labels() {
         let replica = cache
@@ -2920,6 +2938,12 @@ async fn run_connected(
                         {
                             continue 'connected;
                         }
+                        if let Some(event) = track_requests.reply(&message, &mut directory) {
+                            if !emit(events, waker, BridgeEvent::Track(event)) {
+                                break 'connected LoopExit::Shutdown;
+                            }
+                            continue 'connected;
+                        }
                         if let Some(status) = sidebar.checkout_status(&message) {
                             if directory.update_checkout(status) && directory.ready()
                                 && !emit_directory(&mut directory, events, waker)
@@ -2991,7 +3015,7 @@ async fn run_connected(
                         }
                     }
                     Err(ref error) if sidebar.reject_project_remove(error) => {}
-                    Err(error) => match sidebar_rejection(&mut sidebar, error) {
+                    Err(error) => match track_requests.rejection(error).or_else(|error| sidebar_rejection(&mut sidebar, error)) {
                         Ok(event) => {
                             if matches!(event, BridgeEvent::UsageFailed { .. }) {
                                 usage_due = Some(time::Instant::now() + USAGE_RETRY_INTERVAL);
@@ -3364,6 +3388,11 @@ async fn run_connected(
                 }
             }
             _ = command_tick.tick() => {
+                for event in track_requests.expire(time::Instant::now()) {
+                    if !emit(events, waker, BridgeEvent::Track(event)) {
+                        break 'connected LoopExit::Shutdown;
+                    }
+                }
                 if live.expired(time::Instant::now()) {
                     break 'connected LoopExit::Disconnected("Daemon subscription timed out".to_owned());
                 }
@@ -3399,6 +3428,21 @@ async fn run_connected(
                                 };
                                 emit(&events, &waker, event);
                             });
+                        }
+                        Ok(BridgeCommand::Track(command)) => {
+                            if matches!(command, TrackCommand::Detach { .. })
+                                && !tracks::supports_detach(&events_client)
+                            {
+                                let _ = emit(events, waker, BridgeEvent::Track(TrackEvent::Finished {
+                                    command,
+                                    error: Some("Host does not support Detach".into()),
+                                }));
+                                continue;
+                            }
+                            let request = track_requests.start(command);
+                            if let Err(error) = events_client.send(request).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                         }
                         Ok(BridgeCommand::SelectAgent { agent_id }) => {
                             *desired_agent = Some(agent_id.clone());
@@ -3562,13 +3606,13 @@ async fn run_connected(
                         Ok(BridgeCommand::RespondPermission {
                             agent_id,
                             permission_id,
-                            approved,
+                            response,
                         }) => {
                             if control_commands
                                 .try_send(ControlCommand::RespondPermission {
                                     agent_id: agent_id.clone(),
                                     permission_id: permission_id.clone(),
-                                    approved,
+                                    response,
                                 })
                                 .is_err()
                             {
@@ -3578,14 +3622,6 @@ async fn run_connected(
                                     BridgeEvent::PermissionResponseFailed {
                                         agent_id,
                                         permission_id,
-                                    },
-                                );
-                                let _ = emit(
-                                    events,
-                                    waker,
-                                    BridgeEvent::Error {
-                                        title: "Permission response not sent".to_owned(),
-                                        message: "The daemon command queue is full".to_owned(),
                                     },
                                 );
                             }
@@ -4382,14 +4418,14 @@ async fn control_loop(
             ControlCommand::RespondPermission {
                 agent_id,
                 permission_id,
-                approved,
+                response,
             } => {
                 respond_permission_control_events(
                     &mut client,
                     &events,
                     agent_id,
                     permission_id,
-                    approved,
+                    response,
                 )
                 .await
             }
@@ -5185,26 +5221,13 @@ async fn respond_permission_control_events(
     events: &tokio_mpsc::Sender<ControlEvent>,
     agent_id: String,
     permission_id: String,
-    approved: bool,
+    response: AgentPermissionResponse,
 ) -> Vec<ControlEvent> {
     const WAIT: Duration = Duration::from_secs(15);
     let failed = ControlEvent::Emit(Box::new(BridgeEvent::PermissionResponseFailed {
         agent_id: agent_id.clone(),
         permission_id: permission_id.clone(),
     }));
-    let response = if approved {
-        AgentPermissionResponse::Allow {
-            selected_action_id: None,
-            updated_input: None,
-            updated_permissions: None,
-        }
-    } else {
-        AgentPermissionResponse::Deny {
-            selected_action_id: None,
-            message: None,
-            interrupt: None,
-        }
-    };
     let message = SessionInboundMessage::AgentPermissionResponse {
         agent_id: agent_id.clone(),
         request_id: permission_id.clone(),
@@ -5224,41 +5247,26 @@ async fn respond_permission_control_events(
                 });
                 return Vec::new();
             }
-            Ok(Err(error)) => {
-                return vec![failed, ControlEvent::agent_client_failed(agent_id, error)];
-            }
-            Err(_) => return vec![failed],
+            Ok(Err(_)) | Err(_) => return vec![failed],
         }
     }
-    let error = match client
+    match client
         .request_with_timeout(message, &permission_id, WAIT)
         .await
     {
         Ok(SessionOutboundMessage::AgentPermissionResolved { payload })
             if payload.agent_id == agent_id && payload.request_id == permission_id =>
         {
-            return vec![ControlEvent::Emit(Box::new(
+            vec![ControlEvent::Emit(Box::new(
                 BridgeEvent::AgentPermissionResolved {
                     agent_id,
                     permission_id,
                 },
-            ))];
+            ))]
         }
-        Ok(_) => ControlEvent::agent_failed(
-            agent_id,
-            "unexpected daemon response to the permission response",
-        ),
-        Err(paseo_client::ClientError::Rpc { code, message, .. }) => ControlEvent::agent_failed(
-            agent_id,
-            format!(
-                "daemon did not accept the permission response: {}",
-                daemon_error_message(code, message)
-            ),
-        ),
-        Err(paseo_client::ClientError::Timeout { .. }) => return vec![failed],
-        Err(error) => ControlEvent::agent_client_failed(agent_id, error),
-    };
-    vec![failed, error]
+        // Permission errors belong to the pending card, not the global agent error banner.
+        _ => vec![failed],
+    }
 }
 
 async fn fetch_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory, String> {
@@ -5497,6 +5505,21 @@ fn process_session_message(
                 return false;
             }
             !directory.ready() || emit_directory(directory, events, waker)
+        }
+        SessionOutboundMessage::ProviderSubagentUpdate { payload } => {
+            tracks::provider_update(*payload, directory, live)
+                .is_none_or(|event| emit(events, waker, BridgeEvent::Track(event)))
+        }
+        SessionOutboundMessage::AgentBackgroundWorkUpdate { payload } => {
+            !live.routes_event(payload.subscription_id.as_ref())
+                || emit(
+                    events,
+                    waker,
+                    BridgeEvent::Track(TrackEvent::Background {
+                        parent: payload.agent_id,
+                        items: payload.items,
+                    }),
+                )
         }
         SessionOutboundMessage::ProjectUpdate { payload } => {
             // Upstream `applyProjectDeltaToBatch`: an upsert renames the project and its
@@ -5760,6 +5783,11 @@ fn process_session_message(
                         },
                     );
                 }
+                AgentStreamEvent::UsageUpdated { .. }
+                | AgentStreamEvent::ModeChanged { .. }
+                | AgentStreamEvent::ProviderSubagentUpserted { .. }
+                | AgentStreamEvent::ProviderSubagentTimeline { .. }
+                | AgentStreamEvent::BackgroundWorkChanged { .. } => {}
                 AgentStreamEvent::ThreadStarted { .. }
                 | AgentStreamEvent::AttentionRequired { .. }
                 | AgentStreamEvent::TurnStarted { .. }
@@ -5996,6 +6024,11 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
             for agent in &mut agents {
                 let record = &directory.agents[&agent.id];
                 agent.subagent = is_workspace_subagent(directory, &record.snapshot);
+                // Tracks span workspaces on this host. A foreign parent can
+                // reuse a local id and must never expose an unrelated Detach.
+                if !local_parent(directory, &record.snapshot) {
+                    agent.parent_agent_id = None;
+                }
                 agent.config.project = record
                     .project
                     .as_ref()
@@ -6049,12 +6082,20 @@ pub(crate) fn workspace_agents(
         .into_iter()
         .map(|snapshot| {
             let mut session = agent_session(snapshot);
-            for permission in &mut session.pending_permissions {
+            for permission in session.pending_permissions.iter_mut() {
                 permission.workspace_id = workspace_id.to_owned();
             }
             session
         })
         .collect()
+}
+
+fn local_parent(directory: &DirectoryState, snapshot: &AgentSnapshot) -> bool {
+    snapshot
+        .labels
+        .get("paseo.parent-server-id")
+        .map(|id| id.trim())
+        .is_none_or(|id| id.is_empty() || id == directory.server_id)
 }
 
 fn is_workspace_subagent(directory: &DirectoryState, snapshot: &AgentSnapshot) -> bool {
@@ -6078,7 +6119,7 @@ fn is_workspace_subagent(directory: &DirectoryState, snapshot: &AgentSnapshot) -
     };
     // Missing/blank means local. An explicit server must match the connected
     // server, so it cannot match while directory.server_id is still empty.
-    if label("paseo.parent-server-id").is_some_and(|id| id != directory.server_id) {
+    if !local_parent(directory, snapshot) {
         return false;
     }
     // Include archived parents. Only a known different workspace makes a local child a root.
@@ -6119,6 +6160,10 @@ fn agent_workspace_id(
 }
 
 fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
+    let background_count = snapshot
+        .background_work
+        .as_ref()
+        .map_or(0, |work| work.running_count.unwrap_or(work.count) as usize);
     AgentSession {
         id: snapshot.id.clone(),
         provider_session_id: snapshot
@@ -6151,10 +6196,14 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
             }
             .to_owned()
         }),
-        background_work: snapshot
-            .background_work
-            .as_ref()
-            .is_some_and(|work| work.running_count.unwrap_or(work.count) > 0),
+        parent_agent_id: snapshot
+            .labels
+            .get("paseo.parent-agent-id")
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        background_count,
+        background_work: background_count > 0,
         activity_at: snapshot
             .attention_timestamp
             .as_value()
@@ -6169,7 +6218,7 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
 fn permission_request(
     snapshot: &AgentSnapshot,
     request: &paseo_protocol::AgentPermissionRequest,
-) -> PermissionRequest {
+) -> PendingPermission {
     permission_request_parts(
         &snapshot.id,
         snapshot.workspace_id.as_deref().unwrap_or_default(),
@@ -6181,7 +6230,7 @@ pub fn permission_request_parts(
     agent_id: &str,
     workspace_id: &str,
     request: &paseo_protocol::AgentPermissionRequest,
-) -> PermissionRequest {
+) -> PendingPermission {
     let summary = request
         .title
         .clone()
@@ -6199,13 +6248,130 @@ pub fn permission_request_parts(
             "Review this action before approving it; no permission is granted automatically."
                 .to_owned()
         });
-    PermissionRequest {
+    let input = request.input.clone().unwrap_or_default();
+    let plan = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("planText"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .or_else(|| input.get("plan").and_then(Value::as_str))
+        .map(str::to_owned);
+    PendingPermission {
         id: request.id.clone(),
         workspace_id: workspace_id.to_owned(),
         agent_id: agent_id.to_owned(),
         tool_name: request.name.clone(),
+        kind: request.kind,
+        actions: request.actions.clone().unwrap_or_default(),
+        plan,
+        preview: permission_preview(request),
+        input,
         summary,
         detail,
+    }
+}
+
+const MAX_PERMISSION_PREVIEW_BYTES: usize = 256 * 1024;
+
+fn permission_body(body: &str) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    if body.len() <= MAX_PERMISSION_PREVIEW_BYTES {
+        return Some(body.to_owned());
+    }
+    let note = "\n[Preview truncated at 256 KiB]";
+    let end = body.floor_char_boundary(MAX_PERMISSION_PREVIEW_BYTES - note.len());
+    Some(format!("{}{note}", &body[..end]))
+}
+
+fn permission_preview(request: &paseo_protocol::AgentPermissionRequest) -> Option<ToolCallView> {
+    // Timeline sources discard long content before display. Review the original proposal.
+    let preview = |detail: &ToolCallDetail| {
+        let view = tool_display_with_body(
+            &request.id,
+            &request.name,
+            &timeline::ToolSource {
+                detail: detail.clone(),
+                json_previews: [None, None],
+                cwd: None,
+                metadata: Default::default(),
+            },
+            ToolStatus::Running,
+            None,
+            match detail {
+                ToolCallDetail::Write { .. } => |body| {
+                    if body.is_empty() {
+                        Some("(empty file)".into())
+                    } else {
+                        permission_body(body)
+                    }
+                },
+                _ => permission_body,
+            },
+        );
+        view.detail.is_some().then_some(view)
+    };
+    if let Some(detail @ (ToolCallDetail::Write { .. } | ToolCallDetail::Edit { .. })) =
+        &request.detail
+        && let Some(view) = preview(detail)
+    {
+        return Some(view);
+    }
+
+    // Some providers only supply raw input, or an Edit detail without MultiEdit's edits.
+    let input = request.input.as_ref()?;
+    let field = |key: &str| input.get(key).and_then(Value::as_str);
+    let file_path = field("file_path")
+        .or_else(|| field("filePath"))
+        .unwrap_or_default()
+        .to_owned();
+    match request.name.to_ascii_lowercase().as_str() {
+        "write" => preview(&ToolCallDetail::Write {
+            file_path,
+            content: Some(field("content")?.to_owned()),
+        }),
+        "edit" | "multiedit" => {
+            let unified_diff = field("unified_diff")
+                .or_else(|| field("unifiedDiff"))
+                .map(str::to_owned)
+                .or_else(|| {
+                    let edits = input.get("edits")?.as_array()?;
+                    let mut lines = Vec::new();
+                    for edit in edits {
+                        append_edit_lines(
+                            &mut lines,
+                            edit.get("old_string")
+                                .or_else(|| edit.get("oldString"))
+                                .and_then(Value::as_str),
+                            edit.get("new_string")
+                                .or_else(|| edit.get("newString"))
+                                .and_then(Value::as_str),
+                        );
+                    }
+                    (!lines.is_empty()).then(|| lines.join("\n"))
+                });
+            preview(&ToolCallDetail::Edit {
+                file_path,
+                old_string: field("old_string")
+                    .or_else(|| field("oldString"))
+                    .map(str::to_owned),
+                new_string: field("new_string")
+                    .or_else(|| field("newString"))
+                    .map(str::to_owned),
+                unified_diff,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn append_edit_lines(lines: &mut Vec<String>, old: Option<&str>, new: Option<&str>) {
+    for (prefix, value) in [('-', old), ('+', new)] {
+        if let Some(value) = value {
+            lines.extend(value.lines().map(|line| format!("{prefix}{line}")));
+        }
     }
 }
 
@@ -6628,12 +6794,30 @@ pub(crate) fn tool_display(
     status: ToolStatus,
     error: Option<String>,
 ) -> ToolCallView {
+    tool_display_with_body(
+        call_id,
+        name,
+        source,
+        status,
+        error,
+        timeline::bounded_detail,
+    )
+}
+
+fn tool_display_with_body(
+    call_id: &str,
+    name: &str,
+    source: &timeline::ToolSource,
+    status: ToolStatus,
+    error: Option<String>,
+    body: fn(&str) -> Option<String>,
+) -> ToolCallView {
     let detail = &source.detail;
     let cwd = source.cwd.as_deref();
     let text = |value: &str| Some(value.trim().to_owned()).filter(|value| !value.is_empty());
     let shown_path = |value: &str| text(value).map(|path| strip_cwd_prefix(&path, cwd));
     let optional = |value: &Option<String>| value.as_deref().and_then(text);
-    let bounded = |value: &Option<String>| value.as_deref().and_then(timeline::bounded_detail);
+    let bounded = |value: &Option<String>| value.as_deref().and_then(body);
     let (kind, display_name, summary, detail_text, file_path) = match detail {
         ToolCallDetail::Shell {
             command, output, ..
@@ -6660,15 +6844,8 @@ pub(crate) fn tool_display(
             unified_diff,
         } => {
             let diff = unified_diff.clone().or_else(|| {
-                let lines = |prefix: char, value: &Option<String>| {
-                    value
-                        .iter()
-                        .flat_map(|value| value.lines())
-                        .map(|line| format!("{prefix}{line}"))
-                        .collect::<Vec<_>>()
-                };
-                let mut changed = lines('-', old_string);
-                changed.extend(lines('+', new_string));
+                let mut changed = Vec::new();
+                append_edit_lines(&mut changed, old_string.as_deref(), new_string.as_deref());
                 (!changed.is_empty()).then(|| changed.join("\n"))
             });
             (
@@ -6814,6 +6991,134 @@ fn display_time(timestamp: &str) -> String {
         .filter(|time| !time.is_empty())
         .unwrap_or(timestamp)
         .to_owned()
+}
+
+#[cfg(test)]
+mod permission_projection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn project(value: Value) -> PendingPermission {
+        let request = serde_json::from_value(value).expect("permission request");
+        permission_request_parts("agent", "workspace", &request)
+    }
+
+    #[test]
+    fn permission_plan_prefers_metadata_then_input() {
+        let mut request = json!({
+            "id":"plan", "provider":"claude", "name":"ExitPlanMode", "kind":"plan",
+            "metadata":{"planText":"# Proposed"}, "input":{"plan":"# Fallback"}
+        });
+        assert_eq!(project(request.clone()).plan.as_deref(), Some("# Proposed"));
+        for missing in [json!(""), Value::Null, json!(123)] {
+            request["metadata"]["planText"] = missing;
+            assert_eq!(project(request.clone()).plan.as_deref(), Some("# Fallback"));
+        }
+    }
+
+    #[test]
+    fn permission_preview_shows_proposed_writes_and_edits() {
+        for (name, detail, input, kind, expected) in [
+            (
+                "Write",
+                json!({"type":"write","filePath":"file","content":"proposed"}),
+                json!({}),
+                ToolKind::Write,
+                "proposed",
+            ),
+            (
+                "Write",
+                json!({"type":"write","filePath":"file","content":""}),
+                json!({}),
+                ToolKind::Write,
+                "(empty file)",
+            ),
+            (
+                "Write",
+                json!({"type":"write","filePath":"file"}),
+                json!({"content":""}),
+                ToolKind::Write,
+                "(empty file)",
+            ),
+            (
+                "Write",
+                json!({"type":"write","filePath":"file"}),
+                json!({"content":"raw"}),
+                ToolKind::Write,
+                "raw",
+            ),
+            (
+                "Edit",
+                json!({"type":"edit","filePath":"file","oldString":"one","newString":"two"}),
+                json!({}),
+                ToolKind::Edit,
+                "-one\n+two",
+            ),
+            (
+                "Edit",
+                json!({"type":"edit","filePath":"file","unifiedDiff":"@@ diff","oldString":"one"}),
+                json!({}),
+                ToolKind::Edit,
+                "@@ diff",
+            ),
+            (
+                "MultiEdit",
+                json!({"type":"edit","filePath":"file"}),
+                json!({"edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}),
+                ToolKind::Edit,
+                "-a\n+b\n-c\n+d",
+            ),
+        ] {
+            let request = project(json!({
+                "id":"tool", "provider":"claude", "name":name, "kind":"tool",
+                "detail":detail, "input":input
+            }));
+            let preview = request.preview.expect("permission preview");
+            assert_eq!(preview.kind, kind);
+            assert_eq!(preview.detail.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn permission_preview_keeps_long_replacements_and_marks_the_byte_limit() {
+        let old = "a".repeat(5000);
+        let preview = project(json!({
+            "id":"tool", "provider":"claude", "name":"Edit", "kind":"tool",
+            "detail":{"type":"edit","filePath":"file","oldString":old,"newString":"replacement"}
+        }))
+        .preview
+        .unwrap();
+        assert_eq!(preview.detail.unwrap(), format!("-{old}\n+replacement"));
+
+        let content = "文".repeat(MAX_PERMISSION_PREVIEW_BYTES);
+        let preview = project(json!({
+            "id":"tool", "provider":"claude", "name":"Write", "kind":"tool",
+            "input":{"content":content}
+        }))
+        .preview
+        .unwrap();
+        let body = preview.detail.unwrap();
+        assert!(body.len() <= MAX_PERMISSION_PREVIEW_BYTES);
+        assert!(body.starts_with(&"文".repeat(5000)));
+        assert!(body.ends_with("[Preview truncated at 256 KiB]"));
+    }
+
+    #[test]
+    fn permission_response_debug_omits_answers() {
+        let command = BridgeCommand::RespondPermission {
+            agent_id: "agent".into(),
+            permission_id: "request".into(),
+            response: AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: Some(BTreeMap::from([(
+                    "answers".into(),
+                    json!({"question":"secret"}),
+                )])),
+                updated_permissions: None,
+            },
+        };
+        assert!(!format!("{command:?}").contains("secret"));
+    }
 }
 
 #[cfg(test)]
@@ -8302,6 +8607,12 @@ mod sidebar_projection_tests {
         parent.workspace_id = Some("wks_b".into());
         upsert_agent(&mut directory, parent, None);
         assert!(!projected(&directory));
+        assert_eq!(
+            directory_snapshot(&directory)[0].agents[0]
+                .parent_agent_id
+                .as_deref(),
+            Some("agt_1")
+        );
     }
 
     #[test]
@@ -8332,6 +8643,9 @@ mod sidebar_projection_tests {
         assert!(session.requires_attention);
         assert_eq!(session.attention_reason.as_deref(), Some("finished"));
         assert!(session.background_work);
+        assert_eq!(session.background_count, 1);
+        snapshot.background_work.as_mut().unwrap().running_count = None;
+        assert_eq!(agent_session(&snapshot).background_count, 2);
         assert_eq!(session.activity_at, "2026-01-03T00:00:00.000Z");
         assert!(!session.background);
 

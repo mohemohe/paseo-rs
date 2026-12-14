@@ -11,18 +11,18 @@ use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
 use paseo_protocol::{
-    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, ClientType, DaemonUpdatePhase,
-    DaemonUpdateResult, FileBeginMetadata, FileTransferEncodeError, FileTransferEncoding,
-    FileUploadRequestPayload, HelloCapabilities, HelloClientInfo, HelloClientPlatform,
-    MaxUtf16String, NonEmptyString, OutboundRead, ProviderUsageListResponse, RestartRequestedAck,
-    RpcErrorPayload, ServerInfoStatusPayload, SessionEventSubscription,
-    SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage, SessionOutboundMessage,
-    SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest, UploadedFileAttachment,
-    UsageListReportsRequestPayload, UsageReportEntry, WORKSPACE_ARCHIVE_UNDO_FEATURE,
-    WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE, WS_PROTOCOL_VERSION, WSInboundMessage,
-    WSOutboundMessage, WorkspaceLabelListResponsePayload, WorkspaceLabelSyncCursor,
-    decode_ws_outbound, encode_file_begin, encode_file_chunk, encode_file_end, encode_ws_inbound,
-    is_response_message_type, read_ws_outbound_lenient,
+    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AgentTimelineCursor,
+    AgentTimelineDirection, ClientType, DaemonUpdatePhase, DaemonUpdateResult, FileBeginMetadata,
+    FileTransferEncodeError, FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities,
+    HelloClientInfo, HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead,
+    ProviderUsageListResponse, RestartRequestedAck, RpcErrorPayload, ServerInfoStatusPayload,
+    SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage,
+    SessionOutboundMessage, SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest,
+    UploadedFileAttachment, UsageListReportsRequestPayload, UsageReportEntry,
+    WORKSPACE_ARCHIVE_UNDO_FEATURE, WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE,
+    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WorkspaceLabelListResponsePayload,
+    WorkspaceLabelSyncCursor, decode_ws_outbound, encode_file_begin, encode_file_chunk,
+    encode_file_end, encode_ws_inbound, is_response_message_type, read_ws_outbound_lenient,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -835,6 +835,88 @@ impl DaemonClient {
                 "unexpected response to file.upload.request: {}",
                 response_type_name(&other)
             ))),
+        }
+    }
+
+    pub async fn list_provider_subagents(
+        &mut self,
+        parent_agent_id: &str,
+    ) -> Result<paseo_protocol::ProviderSubagentListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::list_provider_subagents_request(&request_id, parent_agent_id);
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::ProviderSubagentListResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.provider_subagents.list.response",
+            )),
+        }
+    }
+
+    pub async fn fetch_provider_subagent_timeline(
+        &mut self,
+        parent_agent_id: &str,
+        subagent_id: &str,
+        direction: Option<AgentTimelineDirection>,
+        cursor: Option<AgentTimelineCursor>,
+        limit: Option<u64>,
+    ) -> Result<paseo_protocol::ProviderSubagentTimelineResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fetch_provider_subagent_timeline_request(
+            &request_id,
+            parent_agent_id,
+            subagent_id,
+            direction,
+            cursor,
+            limit,
+        );
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::ProviderSubagentTimelineResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.provider_subagents.timeline.get.response",
+            )),
+        }
+    }
+
+    pub async fn detach_agent(
+        &mut self,
+        agent_id: &str,
+    ) -> Result<paseo_protocol::AgentActionAck, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::detach_agent_request(&request_id, agent_id);
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentDetachResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol("expected agent.detach.response")),
+        }
+    }
+
+    pub async fn list_background_work(
+        &mut self,
+        agent_id: &str,
+    ) -> Result<paseo_protocol::AgentBackgroundWorkListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::list_background_work_request(&request_id, agent_id);
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentBackgroundWorkListResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.background_work.list.response",
+            )),
+        }
+    }
+
+    pub async fn stop_background_work(
+        &mut self,
+        agent_id: &str,
+        item_id: &str,
+        stop_token: &str,
+    ) -> Result<paseo_protocol::AgentBackgroundWorkStopResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message =
+            crate::stop_background_work_request(&request_id, agent_id, item_id, stop_token);
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentBackgroundWorkStopResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.background_work.stop.response",
+            )),
         }
     }
 
@@ -1983,6 +2065,8 @@ mod tests {
             );
         }
         for present in [
+            "provider_subagents",
+            "projected_subagent_timeline",
             "owned_subscriptions",
             "selective_agent_timeline",
             "explicit_event_subscriptions",
@@ -2068,6 +2152,37 @@ mod tests {
 
     fn session_frame(message: Value) -> String {
         serde_json::json!({ "type": "session", "message": message }).to_string()
+    }
+
+    #[tokio::test]
+    async fn stop_background_work_correlates_by_request_id() {
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            assert_eq!(kind, "agent.background_work.stop.request");
+            assert!(!id.is_empty());
+            assert_eq!(request["message"]["agentId"], "a");
+            assert_eq!(request["message"]["itemId"], "task");
+            assert_eq!(request["message"]["stopToken"], "token");
+            let reply = |request_id: &str, error: Option<&str>| {
+                session_frame(serde_json::json!({
+                    "type":"agent.background_work.stop.response",
+                    "payload":{"agentId":"a","itemId":"task","requestId":request_id,"error":error}
+                }))
+            };
+            vec![reply("unrelated", Some("expired")), reply(id, None)]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let response = client
+            .stop_background_work("a", "task", "token")
+            .await
+            .unwrap();
+        assert_eq!(response.item_id, "task");
+        assert_ne!(response.request_id, "unrelated");
+        assert!(response.error.into_option().is_none());
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

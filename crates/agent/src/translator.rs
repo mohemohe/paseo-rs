@@ -5,8 +5,9 @@ use crate::wire::{
 };
 use paseo_protocol::OptionalNullable;
 use paseo_protocol::{
-    AgentPermissionRequest, AgentStreamEvent, AgentTimelineItem, AgentUsage, CompactionStatus,
-    CompactionTrigger, NotificationLevel, PermissionRequestKind, ToolCallDetail, ToolCallStatus,
+    AgentMode, AgentPermissionRequest, AgentStreamEvent, AgentTimelineItem, AgentUsage,
+    CompactionStatus, CompactionTrigger, NotificationLevel, PermissionRequestKind, ToolCallDetail,
+    ToolCallStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -31,15 +32,15 @@ fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEven
     }
 }
 
-/// MVP translator from verified Claude stream-json output to Paseo's provider-neutral event stream.
-///
-/// Deliberate MVP boundaries: normal unknown output types are ignored for forward
-/// compatibility; sidechain
-/// (`parent_tool_use_id`) frames are ignored rather than guessed into the main transcript;
-/// and tool `turn_id` ownership is inherited from the active tagged boundary when Claude omits it.
+/// Parent and child streams each have independent timeline, tool and usage state.
 pub struct ClaudeEventTranslator {
+    subagents: crate::subagents::Tracker,
     session_id: Option<String>,
     configured_model: Option<String>,
+    current_mode: Option<String>,
+    context_max: Option<f64>,
+    request_usage: Option<RequestUsage>,
+    last_used: Option<f64>,
     result_meter: ClaudeResultMeter,
     compaction_marker_open: bool,
     awaiting_compaction_summary: bool,
@@ -54,7 +55,7 @@ pub struct ClaudeEventTranslator {
     interruption_records: Vec<TurnInterruption>,
     released_deferred_result_settlement: ReleasedDeferredSettlement,
     assembler: TimelineAssembler,
-    tools: HashMap<String, ToolEntry>,
+    pub(crate) tools: HashMap<String, ToolEntry>,
     settled_tool_ids: HashSet<String>,
     settled_tool_order: VecDeque<String>,
     result_cleanup_tool_ids: Vec<String>,
@@ -71,6 +72,79 @@ pub struct ClaudeEventTranslator {
     /// Results so far (upstream `completedResultTurns`): only the first one's whole-request
     /// totals describe the context window.
     completed_result_turns: u64,
+}
+
+// Keep the advertised modes in sync with daemon/services/agent/config.rs.
+fn claude_modes() -> Vec<AgentMode> {
+    let mode = |id: &str, label: &str, description: &str, icon: &str, tier: &str| AgentMode {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        description: Some(description.to_owned()),
+        icon: Some(icon.to_owned()),
+        color_tier: Some(tier.to_owned()),
+        is_unattended: None,
+    };
+    vec![
+        mode(
+            "plan",
+            "Plan Mode",
+            "Analyze the codebase without executing tools or edits",
+            "ShieldEllipsis",
+            "planning",
+        ),
+        mode(
+            "default",
+            "Always Ask",
+            "Prompts for permission the first time a tool is used",
+            "Shield",
+            "safe",
+        ),
+        mode(
+            "acceptEdits",
+            "Accept File Edits",
+            "Automatically approves edit-focused tools without prompting",
+            "ShieldPlus",
+            "moderate",
+        ),
+        mode(
+            "auto",
+            "Auto mode",
+            "Uses a model classifier to review permission prompts automatically",
+            "ShieldCheck",
+            "moderate",
+        ),
+    ]
+}
+
+#[derive(Default)]
+struct RequestUsage {
+    input: Option<f64>,
+    creation: Option<f64>,
+    read: Option<f64>,
+    output: Option<f64>,
+}
+
+impl RequestUsage {
+    fn merge(&mut self, usage: &Value) {
+        let count = |key: &str| {
+            usage
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+        };
+        self.input = count("input_tokens").or(self.input);
+        self.creation = count("cache_creation_input_tokens").or(self.creation);
+        self.read = count("cache_read_input_tokens").or(self.read);
+        self.output = count("output_tokens").or(self.output);
+    }
+
+    fn total(&self) -> Option<f64> {
+        let total: f64 = [self.input, self.creation, self.read, self.output]
+            .into_iter()
+            .flatten()
+            .sum();
+        (total.is_finite() && total > 0.0).then_some(total)
+    }
 }
 
 /// The context window a result's turn used (upstream `buildResultUsage`): the last usage
@@ -461,8 +535,13 @@ impl Default for ClaudeEventTranslator {
 impl ClaudeEventTranslator {
     pub fn new() -> Self {
         Self {
+            subagents: Default::default(),
             session_id: None,
             configured_model: None,
+            current_mode: None,
+            context_max: None,
+            request_usage: None,
+            last_used: None,
             result_meter: ClaudeResultMeter::default(),
             compaction_marker_open: false,
             awaiting_compaction_summary: false,
@@ -499,9 +578,30 @@ impl ClaudeEventTranslator {
         self.turn_open
     }
 
+    pub(crate) fn has_settled_result(&self) -> bool {
+        self.completed_result_turns > 0 && !self.has_open_turn()
+    }
+
     pub(crate) fn set_configured_model(&mut self, model: Option<String>) {
+        if self.active_model() != model.as_deref() {
+            self.context_max = None;
+        }
         self.configured_model = model;
         self.result_meter.runtime_model = None;
+    }
+
+    fn active_model(&self) -> Option<&str> {
+        self.result_meter
+            .runtime_model
+            .as_deref()
+            .or(self.configured_model.as_deref())
+    }
+
+    fn observe_runtime_model(&mut self, model: &str) {
+        if self.active_model() != Some(model) {
+            self.context_max = None;
+        }
+        self.result_meter.runtime_model = Some(model.to_owned());
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -519,6 +619,8 @@ impl ClaudeEventTranslator {
                 });
             }
             Some(existing) if existing != session_id => {
+                events.extend(self.subagents.retire());
+                self.subagents = Default::default();
                 self.result_meter = ClaudeResultMeter::default();
                 events.push(timeline(
                     AgentTimelineItem::Error {
@@ -670,6 +772,8 @@ impl ClaudeEventTranslator {
         self.compaction_marker_open = false;
         self.awaiting_compaction_summary = false;
         self.compacted_context_tokens = None;
+        self.request_usage = None;
+        self.last_used = None;
         let mut index = 0;
         while index < self.interruption_records.len() {
             if self.interruption_records[index].deferred_result.is_none() {
@@ -843,10 +947,50 @@ impl ClaudeEventTranslator {
         events
     }
 
+    pub(crate) fn set_current_mode(&mut self, mode: Option<String>) {
+        self.current_mode = mode;
+    }
+
+    fn usage_event(&self, used: Option<f64>, turn_id: Option<String>) -> AgentStreamEvent {
+        let request = self.request_usage.as_ref();
+        AgentStreamEvent::UsageUpdated {
+            provider: PROVIDER.into(),
+            turn_id,
+            usage: AgentUsage {
+                input_tokens: request.and_then(|r| r.input),
+                cached_input_tokens: request.and_then(|r| r.read),
+                output_tokens: request.and_then(|r| r.output),
+                total_cost_usd: None,
+                context_window_used_tokens: used,
+                context_window_max_tokens: self.context_max,
+            },
+        }
+    }
+
+    fn update_usage(
+        &mut self,
+        usage: &Value,
+        delta: bool,
+        turn_id: Option<String>,
+    ) -> Option<AgentStreamEvent> {
+        if !delta {
+            self.request_usage = Some(RequestUsage::default());
+        }
+        let request = self.request_usage.as_mut()?;
+        request.merge(usage);
+        let total = request.total()?;
+        if self.last_used.replace(total) == Some(total) {
+            return None;
+        }
+        Some(self.usage_event(Some(total), turn_id))
+    }
+
     fn translate_system_init(&mut self, init: &ClaudeSystemInit) -> Vec<AgentStreamEvent> {
+        self.current_mode = Some(init.permission_mode.clone());
         let mut events = self.ensure_thread(&init.session_id);
+        events.extend(self.subagents.init(&init.claude_code_version));
         if !init.model.is_empty() {
-            self.result_meter.runtime_model = Some(init.model.clone());
+            self.observe_runtime_model(&init.model);
         }
         if self.tagged_turn_awaiting_init.is_some() {
             self.tagged_turn_awaiting_init = None;
@@ -1318,6 +1462,15 @@ impl ClaudeEventTranslator {
         } else {
             self.turn_id_or_inherited(explicit_turn_id)
         };
+        match event_type {
+            "message_start" if stream.event["message"]["model"] != "<synthetic>" => events.extend(
+                self.update_usage(&stream.event["message"]["usage"], false, turn_id.clone()),
+            ),
+            "message_delta" => {
+                events.extend(self.update_usage(&stream.event["usage"], true, turn_id.clone()))
+            }
+            _ => {}
+        }
         let assembled = self.assembler.consume_stream_event(&stream.event);
         for event in assembled {
             if matches!(
@@ -1336,8 +1489,9 @@ impl ClaudeEventTranslator {
     fn observe_assistant_model(&mut self, message: &Value) {
         if let Some(model) = message.get("model").and_then(Value::as_str)
             && !model.is_empty()
+            && model != "<synthetic>"
         {
-            self.result_meter.runtime_model = Some(model.to_owned());
+            self.observe_runtime_model(model);
         }
     }
 
@@ -1364,6 +1518,11 @@ impl ClaudeEventTranslator {
             events.extend(self.open_tagged_successor_turn(successor_turn_id));
         }
         let turn_id = self.turn_id_or_inherited(explicit_turn_id);
+        if assistant.message["model"] != "<synthetic>"
+            && let Some(usage) = assistant.message.get("usage").filter(|v| v.is_object())
+        {
+            events.extend(self.update_usage(usage, false, turn_id.clone()));
+        }
         let content = assistant
             .message
             .get("content")
@@ -1381,13 +1540,19 @@ impl ClaudeEventTranslator {
             }
             events.push(event);
         }
+        let child = assistant
+            .parent_tool_use_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
         for block in content.iter().filter_map(Value::as_object) {
-            if matches!(
-                block.get("type").and_then(Value::as_str),
-                Some("tool_use" | "server_tool_use" | "mcp_tool_use")
-            ) && let Some(event) = self.start_or_update_tool(block, None, turn_id.clone())
-            {
-                events.push(event);
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
+                    events.extend(self.start_or_update_tool(block, None, turn_id.clone()));
+                }
+                Some(kind) if child && kind.ends_with("tool_result") => {
+                    events.extend(self.finish_tool(block, None));
+                }
+                _ => {}
             }
         }
         events
@@ -1421,7 +1586,14 @@ impl ClaudeEventTranslator {
                         ));
                     }
                 }
-                Some("tool_result") => {
+                Some(kind)
+                    if kind == "tool_result"
+                        || (user
+                            .parent_tool_use_id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty())
+                            && kind.ends_with("tool_result")) =>
+                {
                     if let Some(event) = self.finish_tool(block, user.tool_use_result.as_ref()) {
                         events.push(event);
                     }
@@ -2307,8 +2479,9 @@ impl ClaudeEventTranslator {
         // without usage: only the session's first result reports its own totals as the context.
         let first_result = self.completed_result_turns == 0;
         self.completed_result_turns += 1;
-        // Paseo's Rust protocol only carries usage on turn completion. As in
-        // buildResultUsage, postTokens is the fallback for the next result.
+        if let Some(max) = result.context_window(self.active_model()) {
+            self.context_max = Some(max);
+        }
         let compacted_context_tokens = self.compacted_context_tokens.take();
         let transition = self.classify_result(result);
         let mut events = self.ensure_thread(&result.session_id);
@@ -2402,6 +2575,19 @@ impl ClaudeEventTranslator {
         if closes_open_generation {
             events.extend(self.close_active_generation());
         }
+        let usage = result.usage.as_ref().map(|usage| AgentUsage {
+            input_tokens: usage.get("input_tokens").and_then(Value::as_f64),
+            cached_input_tokens: usage.get("cache_read_input_tokens").and_then(Value::as_f64),
+            output_tokens: usage.get("output_tokens").and_then(Value::as_f64),
+            total_cost_usd: result.total_cost_usd,
+            context_window_max_tokens: self.context_max,
+            context_window_used_tokens: self
+                .request_usage
+                .as_ref()
+                .and_then(RequestUsage::total)
+                .or_else(|| result_context_window_used_tokens(usage, first_result))
+                .or(compacted_context_tokens),
+        });
         if failed {
             let error = if result.subtype == ClaudeResultSubtype::Success && result.is_error {
                 result
@@ -2439,6 +2625,13 @@ impl ClaudeEventTranslator {
                 .collect::<Vec<_>>();
             let mut failure_events =
                 self.fail_tools(provisional_cleanup_tool_ids.clone(), turn_id.clone());
+            if let Some(usage) = usage {
+                failure_events.push(AgentStreamEvent::UsageUpdated {
+                    provider: PROVIDER.into(),
+                    turn_id: turn_id.clone(),
+                    usage,
+                });
+            }
             failure_events.push(AgentStreamEvent::TurnFailed {
                 provider: PROVIDER.to_string(),
                 turn_id: turn_id.clone(),
@@ -2587,15 +2780,6 @@ impl ClaudeEventTranslator {
                 ));
             }
         }
-        let usage = result.usage.as_ref().map(|usage| AgentUsage {
-            input_tokens: usage.get("input_tokens").and_then(Value::as_f64),
-            cached_input_tokens: usage.get("cache_read_input_tokens").and_then(Value::as_f64),
-            output_tokens: usage.get("output_tokens").and_then(Value::as_f64),
-            total_cost_usd: result.total_cost_usd,
-            context_window_max_tokens: None,
-            context_window_used_tokens: result_context_window_used_tokens(usage, first_result)
-                .or(compacted_context_tokens),
-        });
         events.push(AgentStreamEvent::TurnCompleted {
             provider: PROVIDER.to_string(),
             turn_id,
@@ -3040,23 +3224,55 @@ impl ClaudeEventTranslator {
         Some(ids)
     }
 
+    pub(crate) fn finish_subagents(&mut self) -> Vec<AgentStreamEvent> {
+        self.subagents.retire()
+    }
+
+    pub(crate) fn translate_content(
+        &mut self,
+        frame: &ClaudeInboundFrame,
+    ) -> Vec<AgentStreamEvent> {
+        match frame {
+            ClaudeInboundFrame::StreamEvent(f) => self.translate_stream_event(f),
+            ClaudeInboundFrame::Assistant(f) => self.translate_assistant(f),
+            ClaudeInboundFrame::User(f) => self.translate_user(f),
+            _ => unreachable!(),
+        }
+    }
+
     pub fn translate_frame(&mut self, frame: &ClaudeInboundFrame) -> Vec<AgentStreamEvent> {
         match frame {
             ClaudeInboundFrame::SystemInit(init) => self.translate_system_init(init),
-            ClaudeInboundFrame::SystemStatus { compacting, .. } => {
+            ClaudeInboundFrame::SystemStatus {
+                compacting,
+                permission_mode,
+            } => {
+                let mut events = Vec::new();
+                if let Some(mode) = permission_mode
+                    && crate::ClaudePermissionMode::parse(mode).is_ok()
+                    && self.current_mode.as_ref() != Some(mode)
+                {
+                    self.current_mode = Some(mode.clone());
+                    events.push(AgentStreamEvent::ModeChanged {
+                        provider: PROVIDER.into(),
+                        current_mode_id: self.current_mode.clone(),
+                        available_modes: claude_modes(),
+                    });
+                }
                 if !compacting || self.compaction_marker_open {
-                    return Vec::new();
+                    return events;
                 }
                 self.compaction_marker_open = true;
                 self.awaiting_compaction_summary = true;
-                vec![timeline(
+                events.push(timeline(
                     AgentTimelineItem::Compaction {
                         status: CompactionStatus::Loading,
                         trigger: None,
                         pre_tokens: None,
                     },
                     None,
-                )]
+                ));
+                events
             }
             ClaudeInboundFrame::CompactBoundary {
                 trigger,
@@ -3065,18 +3281,23 @@ impl ClaudeEventTranslator {
             } => {
                 self.compaction_marker_open = false;
                 self.compacted_context_tokens = *post_tokens;
-                vec![timeline(
-                    AgentTimelineItem::Compaction {
-                        status: CompactionStatus::Completed,
-                        trigger: Some(if trigger.as_deref() == Some("manual") {
-                            CompactionTrigger::Manual
-                        } else {
-                            CompactionTrigger::Auto
-                        }),
-                        pre_tokens: *pre_tokens,
-                    },
-                    None,
-                )]
+                self.request_usage = None;
+                self.last_used = None;
+                vec![
+                    timeline(
+                        AgentTimelineItem::Compaction {
+                            status: CompactionStatus::Completed,
+                            trigger: Some(if trigger.as_deref() == Some("manual") {
+                                CompactionTrigger::Manual
+                            } else {
+                                CompactionTrigger::Auto
+                            }),
+                            pre_tokens: *pre_tokens,
+                        },
+                        None,
+                    ),
+                    self.usage_event(*post_tokens, None),
+                ]
             }
             ClaudeInboundFrame::Notification {
                 key,
@@ -3101,18 +3322,23 @@ impl ClaudeEventTranslator {
                 )]
             }
 
-            ClaudeInboundFrame::StreamEvent(stream) if stream.parent_tool_use_id.is_none() => {
-                self.translate_stream_event(stream)
-            }
-            ClaudeInboundFrame::Assistant(assistant) if assistant.parent_tool_use_id.is_none() => {
-                self.translate_assistant(assistant)
-            }
-            ClaudeInboundFrame::User(user) if user.parent_tool_use_id.is_none() => {
-                self.translate_user(user)
-            }
+            ClaudeInboundFrame::Task(task) => self.subagents.task(task),
             ClaudeInboundFrame::StreamEvent(_)
             | ClaudeInboundFrame::Assistant(_)
-            | ClaudeInboundFrame::User(_) => Vec::new(),
+            | ClaudeInboundFrame::User(_) => {
+                let parent = match frame {
+                    ClaudeInboundFrame::StreamEvent(f) => &f.parent_tool_use_id,
+                    ClaudeInboundFrame::Assistant(f) => &f.parent_tool_use_id,
+                    ClaudeInboundFrame::User(f) => &f.parent_tool_use_id,
+                    _ => unreachable!(),
+                };
+                if let Some(id) = parent.as_deref().filter(|id| !id.is_empty()) {
+                    return self.subagents.sidechain(id, frame);
+                }
+                let mut events = self.translate_content(frame);
+                events.extend(self.subagents.observe(frame, None, &events, &self.tools));
+                events
+            }
             ClaudeInboundFrame::Result(result) => self.translate_result(result),
             ClaudeInboundFrame::UnknownMessage(message) => {
                 if self.logged_unknown_frames.insert((
@@ -3461,6 +3687,7 @@ impl ClaudeEventTranslator {
             InterruptionTarget::BoundaryMiss => {}
         }
         if emit_cancellation {
+            events.extend(self.subagents.interrupt());
             events.push(AgentStreamEvent::TurnCanceled {
                 provider: PROVIDER.to_string(),
                 turn_id: None,
@@ -3832,9 +4059,9 @@ impl ClaudeEventTranslator {
 }
 
 #[derive(Clone, Debug)]
-struct ToolEntry {
+pub(crate) struct ToolEntry {
     name: String,
-    input: BTreeMap<String, Value>,
+    pub(crate) input: BTreeMap<String, Value>,
     partial_json: String,
     turn_id: Option<String>,
     generation: u64,
@@ -4533,6 +4760,208 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_cancels_foreground_legacy_and_declared_children() {
+        use paseo_protocol::ProviderSubagentStatus;
+        let mut t = ClaudeEventTranslator::new();
+        t.turn_open = true;
+        translate_json(
+            &mut t,
+            json!({"type":"assistant","uuid":"a","session_id":"s","message":{"content":[
+                {"type":"tool_use","id":"background","name":"Task","input":{"run_in_background":true}}
+            ]}}),
+        );
+        for id in ["foreground", "background"] {
+            translate_json(
+                &mut t,
+                json!({"type":"stream_event","uuid":"stream","parent_tool_use_id":id,"session_id":"s","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"child"}}}),
+            );
+        }
+        translate_json(
+            &mut t,
+            json!({"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent","tool_use_id":"declared"}),
+        );
+        t.note_interrupt_started("req".into());
+        let events = t.note_interrupted("req", None);
+        assert!(events.iter().any(|e|matches!(e,AgentStreamEvent::ProviderSubagentUpserted{subagent,..} if subagent.id=="foreground" && subagent.status==ProviderSubagentStatus::Canceled)));
+        let failed = t.finish_subagents();
+        assert!(events.iter().any(|e|matches!(e,AgentStreamEvent::ProviderSubagentUpserted{subagent,..} if subagent.id=="declared" && subagent.status==ProviderSubagentStatus::Canceled)));
+        assert_eq!(failed.len(), 1);
+        assert!(failed.iter().all(|e|matches!(e,AgentStreamEvent::ProviderSubagentUpserted{subagent,..} if subagent.status==ProviderSubagentStatus::Failed)));
+    }
+
+    #[test]
+    fn request_usage_merges_deltas_and_deduplicates_snapshots() {
+        let mut t = ClaudeEventTranslator::new();
+        t.translate_frame(&system_init_frame("init"));
+        let stream = |id: &str, event: Value| json!({"type":"stream_event","session_id":"session-test","uuid":id,"event":event});
+        let start = json!({"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}});
+        let delta = |n: u64| json!({"type":"message_delta","usage":{"output_tokens":n}});
+        let used = |events: Vec<AgentStreamEvent>| {
+            events.into_iter().find_map(|e| match e {
+                AgentStreamEvent::UsageUpdated { usage, .. } => usage.context_window_used_tokens,
+                _ => None,
+            })
+        };
+        assert_eq!(
+            used(translate_json(&mut t, stream("a", start.clone()))),
+            Some(10.)
+        );
+        assert_eq!(
+            used(translate_json(&mut t, stream("b", delta(2)))),
+            Some(12.)
+        );
+        let mut child = stream("child", delta(50));
+        child["parent_tool_use_id"] = json!("tool");
+        assert_eq!(used(translate_json(&mut t, child)), None);
+        assert_eq!(
+            used(translate_json(&mut t, stream("c", delta(4)))),
+            Some(14.)
+        );
+        let mut snapshot = json!({"type":"assistant","uuid":"snapshot","session_id":"session-test","message":{"content":[],"usage":{"input_tokens":5,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}});
+        assert_eq!(used(translate_json(&mut t, snapshot.clone())), None);
+        snapshot["message"]["usage"]["output_tokens"] = json!(6);
+        snapshot["parent_tool_use_id"] = json!("child");
+        assert_eq!(used(translate_json(&mut t, snapshot.clone())), None);
+        snapshot["parent_tool_use_id"] = Value::Null;
+        assert_eq!(used(translate_json(&mut t, snapshot)), Some(16.));
+        assert_eq!(used(translate_json(&mut t, stream("d", start))), Some(10.));
+        let mut result = success_result();
+        result.usage = Some(BTreeMap::from([("input_tokens".into(), json!(999))]));
+        assert_eq!(
+            completed_context_tokens(&t.translate_result(&result)),
+            Some(10.)
+        );
+    }
+
+    #[test]
+    fn synthetic_error_preserves_real_request_usage_and_model() {
+        let mut t = ClaudeEventTranslator::new();
+        t.translate_frame(&system_init_frame("init"));
+        translate_json(
+            &mut t,
+            json!({"type":"assistant","session_id":"session-test","uuid":"a","message":{"id":"a","model":"active","content":[],"usage":{"input_tokens":42}}}),
+        );
+        let events = translate_json(
+            &mut t,
+            json!({"type":"assistant","session_id":"session-test","uuid":"b","message":{"id":"b","model":"<synthetic>","content":[{"type":"text","text":"Rate limited"}],"usage":{"input_tokens":0,"output_tokens":0}}}),
+        );
+        assert!(events.iter().any(|e|matches!(e,AgentStreamEvent::Timeline{item,..} if matches!(&**item,AgentTimelineItem::AssistantMessage{text,..} if text=="Rate limited"))));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentStreamEvent::UsageUpdated { .. }))
+        );
+        let mut result = error_result();
+        result.usage = Some(BTreeMap::new());
+        result.raw = json!({"modelUsage":{"active":{"contextWindow":200000},"child":{"contextWindow":1000}}});
+        let events = t.translate_result(&result);
+        assert!(
+            matches!(events.as_slice(),[..,AgentStreamEvent::UsageUpdated{usage,..},AgentStreamEvent::TurnFailed{..}] if usage.context_window_used_tokens==Some(42.) && usage.context_window_max_tokens==Some(200000.)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn failed_results_publish_active_model_usage_before_failure() {
+        for mut result in [
+            error_result(),
+            result_message(ClaudeResultSubtype::Success, true),
+        ] {
+            let mut t = ClaudeEventTranslator::new();
+            t.turn_open = true;
+            t.observe_assistant_model(&json!({"model":"active"}));
+            result.usage = Some(BTreeMap::from([("input_tokens".into(), json!(42))]));
+            result.raw = json!({"modelUsage":{"child":{"contextWindow":20},"active":{"contextWindow":1000000}}});
+            let events = t.translate_result(&result);
+            assert!(
+                matches!(events.as_slice(), [.., AgentStreamEvent::UsageUpdated { usage, turn_id, .. },
+                AgentStreamEvent::TurnFailed { turn_id: failed_turn, .. }]
+                if turn_id == failed_turn && usage.context_window_used_tokens == Some(42.)
+                    && usage.context_window_max_tokens == Some(1000000.)),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_window_tracks_active_model_and_survives_compaction() {
+        let mut t = ClaudeEventTranslator::new();
+        t.translate_frame(&system_init_frame("init"));
+        translate_json(
+            &mut t,
+            json!({"type":"assistant","uuid":"a","session_id":"session-test","message":{"model":"active","content":[],"usage":{"input_tokens":9}}}),
+        );
+        let mut result = success_result();
+        result.usage = Some(BTreeMap::new());
+        result.raw =
+            json!({"modelUsage":{"child":{"contextWindow":20},"active":{"contextWindow":1000000}}});
+        assert!(
+            matches!(t.translate_result(&result).last(),Some(AgentStreamEvent::TurnCompleted{usage:Some(u),..}) if u.context_window_max_tokens==Some(1000000.))
+        );
+        assert_eq!(result.context_window(Some("missing")), None);
+        result.raw = json!({"modelUsage":{"other":{"contextWindow":200000}}});
+        assert_eq!(result.context_window(Some("active")), None);
+        assert_eq!(result.context_window(None), None);
+        assert_eq!(result.context_window(Some("other")), Some(200000.));
+        result.raw = json!({"modelUsage":{"active":{"contextWindow":0}}});
+        assert_eq!(result.context_window(Some("active")), None);
+        let events = translate_json(
+            &mut t,
+            json!({"type":"system","subtype":"compact_boundary"}),
+        );
+        assert!(
+            matches!(events.as_slice(),[AgentStreamEvent::Timeline{..},AgentStreamEvent::UsageUpdated{usage,turn_id:None,..}] if usage.context_window_max_tokens==Some(1000000.) && usage.context_window_used_tokens.is_none() && usage.input_tokens.is_none())
+        );
+        assert!(
+            t.update_usage(&json!({"output_tokens":4}), true, None)
+                .is_none()
+        );
+        assert!(
+            matches!(t.update_usage(&json!({"input_tokens":9}),false,None),Some(AgentStreamEvent::UsageUpdated{usage,..}) if usage.context_window_max_tokens==Some(1000000.))
+        );
+    }
+
+    #[test]
+    fn model_switch_drops_provider_window_until_matching_result() {
+        let mut t = ClaudeEventTranslator::new();
+        t.observe_assistant_model(&json!({"model":"old"}));
+        let mut result = success_result();
+        result.raw = json!({"modelUsage":{"old":{"contextWindow":1000000}}});
+        t.translate_result(&result);
+        assert_eq!(t.context_max, Some(1000000.));
+
+        t.set_configured_model(Some("new".into()));
+        assert!(matches!(
+            t.usage_event(Some(42.), None),
+            AgentStreamEvent::UsageUpdated { usage, .. } if usage.context_window_max_tokens.is_none()
+        ));
+        t.translate_result(&result);
+        assert_eq!(t.context_max, None);
+        result.raw = json!({"modelUsage":{"new":{"contextWindow":200000}}});
+        t.translate_result(&result);
+        assert_eq!(t.context_max, Some(200000.));
+        t.observe_assistant_model(&json!({"model":"new"}));
+        assert_eq!(t.context_max, Some(200000.));
+        t.observe_assistant_model(&json!({"model":"next"}));
+        assert_eq!(t.context_max, None);
+    }
+
+    #[test]
+    fn status_only_emits_valid_mode_transitions() {
+        let mut t = ClaudeEventTranslator::new();
+        t.translate_frame(&system_init_frame("init"));
+        let status = |mode: &str| json!({"type":"system","subtype":"status","permissionMode":mode});
+        for mode in ["default", "invalid"] {
+            assert!(translate_json(&mut t, status(mode)).is_empty());
+        }
+        assert!(
+            matches!(translate_json(&mut t,status("plan")).as_slice(),[AgentStreamEvent::ModeChanged{current_mode_id:Some(id),available_modes,..}] if id=="plan" && available_modes.iter().any(|m| m.id=="default"))
+        );
+        assert!(translate_json(&mut t, status("plan")).is_empty());
+        assert_eq!(translate_json(&mut t, status("default")).len(), 1);
+    }
+
+    #[test]
     fn system_compaction_deduplicates_markers_and_carries_usage_to_completion() {
         let mut translator = ClaudeEventTranslator::new();
         translator.translate_frame(&system_init_frame("init"));
@@ -4559,14 +4988,17 @@ mod tests {
         );
         assert_eq!(
             boundary,
-            vec![timeline(
-                AgentTimelineItem::Compaction {
-                    status: CompactionStatus::Completed,
-                    trigger: Some(CompactionTrigger::Manual),
-                    pre_tokens: Some(128.0),
-                },
-                None
-            )]
+            vec![
+                timeline(
+                    AgentTimelineItem::Compaction {
+                        status: CompactionStatus::Completed,
+                        trigger: Some(CompactionTrigger::Manual),
+                        pre_tokens: Some(128.0),
+                    },
+                    None
+                ),
+                translator.usage_event(Some(32.0), None)
+            ]
         );
         let user = json!({"type":"user","message":{"content":[{"type":"text","text":"summary"}]}});
         assert!(translate_json(&mut translator, user.clone()).is_empty());
@@ -4586,14 +5018,17 @@ mod tests {
         );
         assert_eq!(
             auto,
-            vec![timeline(
-                AgentTimelineItem::Compaction {
-                    status: CompactionStatus::Completed,
-                    trigger: Some(CompactionTrigger::Auto),
-                    pre_tokens: Some(40.0),
-                },
-                None
-            )]
+            vec![
+                timeline(
+                    AgentTimelineItem::Compaction {
+                        status: CompactionStatus::Completed,
+                        trigger: Some(CompactionTrigger::Auto),
+                        pre_tokens: Some(40.0),
+                    },
+                    None
+                ),
+                translator.usage_event(None, None)
+            ]
         );
     }
 
