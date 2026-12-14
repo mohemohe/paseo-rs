@@ -68,12 +68,14 @@ fn timestamp(raw: &str) -> Option<i64> {
             .then(|| s.parse::<i64>().ok())
             .flatten()
     };
-    let time = |s: &str| {
-        if s.len() != 5 || s.get(2..3)? != ":" {
-            return None;
-        }
+    let time = |s: &str, allow_compact: bool| {
+        let minute_start = match s.len() {
+            4 if allow_compact => 2,
+            5 if s.get(2..3)? == ":" => 3,
+            _ => return None,
+        };
         let h = number(s.get(..2)?)?;
-        let m = number(s.get(3..)?)?;
+        let m = number(s.get(minute_start..)?)?;
         (h < 24 && m < 60).then_some(h * 60 + m)
     };
     let mut parts = raw.splitn(2, ['T', 't']);
@@ -107,7 +109,7 @@ fn timestamp(raw: &str) -> Option<i64> {
     let Some(rest) = rest else {
         return Some(days * 86_400_000);
     };
-    let minutes = time(rest.get(..5)?)?;
+    let minutes = time(rest.get(..5)?, false)?;
     let suffix = rest.get(5..)?;
     let (seconds, mut zone) = if let Some(tail) = suffix.strip_prefix(':') {
         (number(tail.get(..2)?)?, tail.get(2..)?)
@@ -137,8 +139,8 @@ fn timestamp(raw: &str) -> Option<i64> {
             return Some(local_seconds(&local)? * 1000 + ms);
         }
         "Z" | "z" => 0,
-        _ if zone.starts_with('+') => time(&zone[1..])?,
-        _ if zone.starts_with('-') => -time(&zone[1..])?,
+        _ if zone.starts_with('+') => time(&zone[1..], true)?,
+        _ if zone.starts_with('-') => -time(&zone[1..], true)?,
         _ => return None,
     };
     Some(((days * 1440 + minutes - offset) * 60 + seconds) * 1000 + ms)
@@ -840,8 +842,24 @@ mod tests {
             "2026-12-15T09:60Z",
             "2026-12-15T09:00.123Z",
             "2026-12-15T09:00+09:60",
+            "2026-12-15T09:00+0960",
+            "2026-12-15T09:00-2400",
+            "2026-12-15T09:00+090",
+            "2026-12-15T0900+0900",
         ] {
             assert_eq!(timestamp(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn since_accepts_compact_offsets_at_each_time_precision() {
+        for precision in ["", ":17", ":17.123"] {
+            for (compact, extended) in [("+0900", "+09:00"), ("-0530", "-05:30")] {
+                let local = format!("2026-12-15T09:00{precision}");
+                let expected = timestamp(&format!("{local}{extended}")).unwrap();
+                let input = format!("{local}{compact}");
+                assert_eq!(timestamp(&input), Some(expected), "{input}");
+            }
         }
     }
 
