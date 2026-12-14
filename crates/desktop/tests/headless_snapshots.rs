@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 21] = [
+const SCENES: [&str; 22] = [
     "default",
     "session-streaming",
     "timeline-tools",
@@ -45,6 +45,7 @@ const SCENES: [&str; 21] = [
     "sidebar-label-create",
     "sidebar-selection",
     "archive-confirm",
+    "commit-dialog",
 ];
 
 /// Scenes also rendered in the light theme, as `<scene>-light.png`.

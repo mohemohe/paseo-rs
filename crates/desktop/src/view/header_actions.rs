@@ -7,8 +7,8 @@ use rune_kit::{Kit, Menu, MenuItem};
 
 use crate::icons;
 use crate::sidebar_actions::{
-    SECONDARY_GIT_ACTIONS, choose_editor, git_action_unavailable, open_in_editor, preferred_editor,
-    primary_git_action, run_git_action,
+    choose_editor, git_action_unavailable, open_in_editor, preferred_editor, primary_git_action,
+    run_git_action, secondary_git_actions,
 };
 use crate::state::{
     EditorTarget, GitAction, GitActionStatus, ShellMenu, State, Workspace, set_open_menu,
@@ -142,12 +142,21 @@ fn git_icon(action: GitAction) -> &'static Icon {
         GitAction::Pull => &icons::DOWNLOAD,
         GitAction::Push => &icons::UPLOAD,
         GitAction::PullAndPush => &icons::ARROW_DOWN_UP,
+        GitAction::MergeLocally => &icons::GIT_MERGE,
+        GitAction::UpdateFromBase => &icons::GIT_BRANCH,
+        GitAction::Refresh => &icons::ROTATE_CW,
     }
 }
 
-/// The git split button (upstream `GitActionsSplitButton` over `buildGitActions`): the primary
-/// action for the checkout's state with its progress, and プル / プッシュ / プルしてプッシュ in the
-/// menu, muted while unavailable. Without a git checkout or a primary action it is not shown.
+fn base_label(base: &str) -> &str {
+    let name = base
+        .strip_prefix("refs/heads/")
+        .or_else(|| base.strip_prefix("refs/remotes/"))
+        .unwrap_or(base);
+    name.strip_prefix("origin/").unwrap_or(name)
+}
+
+/// A checkout always has a menu, even when there is no primary action.
 pub(super) fn git_actions_button(
     state: &State,
     workspace: &Workspace,
@@ -155,51 +164,76 @@ pub(super) fn git_actions_button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
-    let git = workspace.git?;
-    let primary_action = primary_git_action(workspace)?;
+    let git = workspace.git.as_ref()?;
+    let primary = primary_git_action(workspace);
     let progress = state.git_actions.get(&workspace.id);
     let pending = progress.is_some_and(|entry| entry.status == GitActionStatus::Pending);
-    let caption = |action: GitAction| -> &'static str {
-        match progress {
-            Some(entry) if entry.action == action => match entry.status {
-                GitActionStatus::Pending => action.pending_label(),
-                GitActionStatus::Succeeded => action.success_label(),
-            },
-            _ => action.label(),
-        }
+    let caption = |action: GitAction| match progress {
+        Some(entry) if entry.action == action => match entry.status {
+            GitActionStatus::Pending => action.pending_label().to_owned(),
+            GitActionStatus::Succeeded => action.success_label().to_owned(),
+        },
+        _ if action == GitAction::UpdateFromBase => format!(
+            "{}から更新",
+            git.base_ref.as_deref().map(base_label).unwrap_or("ベース")
+        ),
+        _ => action.label().to_owned(),
     };
-    let glyph = if pending {
-        icon(&icons::LOADER_CIRCLE, metrics::ICON_MD).color(t.foreground)
-    } else {
-        icon(git_icon(primary_action), metrics::ICON_MD).color(t.foreground_muted)
-    };
-    let mut primary = split_primary(
-        "changes-primary-cta",
-        primary_action.label().to_owned(),
-        glyph,
-        text(caption(primary_action))
-            .key("changes-primary-cta-label")
-            .font(type_scale::base())
-            .color(t.foreground),
-        t,
-    );
-    if pending {
-        primary = primary.disabled(true).opacity(0.6);
-    } else {
-        primary = primary.on_press(move |state: &mut State| run_git_action(state, primary_action));
-    }
+    let mut frame = split_frame("changes-actions", t);
     let open = state.open_menu == Some(ShellMenu::Git);
-    let caret = split_caret("changes-primary-cta-caret", "その他のオプション", open, t)
-        .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Git));
+    // Retain the running action's caption when the checkout update changes the primary.
+    let caret = if let Some(action) = progress.map(|entry| entry.action).or(primary) {
+        let glyph = if pending {
+            icon(&icons::LOADER_CIRCLE, metrics::ICON_MD).color(t.foreground)
+        } else {
+            icon(git_icon(action), metrics::ICON_MD).color(t.foreground_muted)
+        };
+        let button = split_primary(
+            "changes-primary-cta",
+            caption(action),
+            glyph,
+            text(caption(action))
+                .key("changes-primary-cta-label")
+                .font(type_scale::base())
+                .color(t.foreground)
+                .truncate(),
+            t,
+        )
+        .max_w(240.0);
+        frame.push_child(if pending || Some(action) != primary {
+            button.disabled(true).opacity(0.6)
+        } else {
+            button.on_press(move |state: &mut State| run_git_action(state, action))
+        });
+        split_caret("changes-primary-cta-caret", "その他のオプション", open, t)
+    } else {
+        row()
+            .key("changes-primary-cta-caret")
+            .role("button")
+            .label("Git 操作")
+            .focusable(true)
+            .expanded(open)
+            .h_full()
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .hover_fill(t.surface2)
+            .child(icon(&icons::GIT_BRANCH, metrics::ICON_MD).color(t.foreground_muted))
+            .child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_extra_muted))
+    }
+    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Git));
     let mut menu = Menu::new("changes-primary-cta-menu")
         .label("その他のオプション")
         .trigger(caret)
         .open(open)
         .min_width(200.0);
-    for action in SECONDARY_GIT_ACTIONS {
+    for action in secondary_git_actions(state, git) {
+        if matches!(action, GitAction::UpdateFromBase | GitAction::Refresh) {
+            menu = menu.separator();
+        }
         let item = MenuItem::new(caption(action)).key(format!("changes-menu-{}", action.key()));
         // Upstream mutes an unavailable action; choosing it shows why instead of running it.
-        let item = match git_action_unavailable(&git, action) {
+        let item = match git_action_unavailable(git, action) {
             Some(message) => item
                 .lead(icon(git_icon(action), metrics::ICON_SM).color(t.foreground_extra_muted))
                 .help(message),
@@ -215,9 +249,5 @@ pub(super) fn git_actions_button(
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
         .h_full();
-    Some(
-        split_frame("changes-actions", t)
-            .child(primary)
-            .child(caret),
-    )
+    Some(frame.child(caret))
 }

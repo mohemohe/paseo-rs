@@ -126,7 +126,7 @@ pub enum WorkspaceKind {
 }
 
 /// The git facts the header's git actions read from the descriptor and checkout status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitSummary {
     pub is_dirty: bool,
     /// Commits the upstream branch does not have (`aheadOfOrigin`); none without an upstream.
@@ -135,6 +135,11 @@ pub struct GitSummary {
     pub behind: Option<u64>,
     /// Commits ahead of the base branch (`aheadBehind.ahead`).
     pub ahead_of_base: u64,
+    pub behind_of_base: u64,
+    /// Exact ref from checkout status, with the legacy display ref as fallback.
+    pub base_ref: Option<String>,
+    pub on_base: bool,
+    pub can_merge_locally: bool,
     /// The checkout has an origin remote (`remoteUrl`).
     pub has_remote: bool,
     pub is_paseo_owned_worktree: bool,
@@ -379,6 +384,38 @@ pub enum GitAction {
     Push,
     /// `checkout_pull_request`, then `checkout_push_request` once the pull succeeded.
     PullAndPush,
+    UpdateFromBase,
+    MergeLocally,
+    Refresh,
+}
+
+/// Fully specified operation, captured before handing control to the bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitRequest {
+    Commit {
+        message: Option<String>,
+        paths: Option<Vec<String>>,
+    },
+    Pull,
+    Push,
+    PullAndPush,
+    UpdateFromBase(String),
+    MergeLocally(String),
+    Refresh,
+}
+
+impl GitRequest {
+    pub fn action(&self) -> GitAction {
+        match self {
+            Self::Commit { .. } => GitAction::Commit,
+            Self::Pull => GitAction::Pull,
+            Self::Push => GitAction::Push,
+            Self::PullAndPush => GitAction::PullAndPush,
+            Self::UpdateFromBase(_) => GitAction::UpdateFromBase,
+            Self::MergeLocally(_) => GitAction::MergeLocally,
+            Self::Refresh => GitAction::Refresh,
+        }
+    }
 }
 
 impl GitAction {
@@ -388,6 +425,9 @@ impl GitAction {
             Self::Pull => "pull",
             Self::Push => "push",
             Self::PullAndPush => "pull-and-push",
+            Self::UpdateFromBase => "update-from-base",
+            Self::MergeLocally => "merge-locally",
+            Self::Refresh => "refresh",
         }
     }
 
@@ -398,6 +438,9 @@ impl GitAction {
             Self::Pull => "プル",
             Self::Push => "プッシュ",
             Self::PullAndPush => "プルしてプッシュ",
+            Self::UpdateFromBase => "ベースから更新",
+            Self::MergeLocally => "ローカルでマージ",
+            Self::Refresh => "更新",
         }
     }
 
@@ -407,6 +450,9 @@ impl GitAction {
             Self::Pull => "プル中...",
             Self::Push => "プッシュ中...",
             Self::PullAndPush => "プルしてプッシュ中...",
+            Self::UpdateFromBase => "更新中...",
+            Self::MergeLocally => "マージ中...",
+            Self::Refresh => "更新中...",
         }
     }
 
@@ -416,6 +462,9 @@ impl GitAction {
             Self::Pull => "プルしました",
             Self::Push => "プッシュしました",
             Self::PullAndPush => "プルしてプッシュしました",
+            Self::UpdateFromBase => "更新しました",
+            Self::MergeLocally => "マージしました",
+            Self::Refresh => "更新しました",
         }
     }
 
@@ -425,6 +474,9 @@ impl GitAction {
             Self::Pull => "プルに失敗しました",
             Self::Push => "プッシュに失敗しました",
             Self::PullAndPush => "プルしてプッシュに失敗しました",
+            Self::UpdateFromBase => "ベースからの更新に失敗しました",
+            Self::MergeLocally => "マージに失敗しました",
+            Self::Refresh => "更新に失敗しました",
         }
     }
 }
@@ -786,9 +838,13 @@ pub enum MockOutgoingAction {
     },
     /// プロジェクトを追加: the live app asks for a folder first.
     AddProjectRequested,
+    CommitDiffRequested {
+        cwd: String,
+        request_id: String,
+    },
     GitActionRequested {
         workspace_id: String,
-        action: GitAction,
+        request: GitRequest,
     },
     OpenInEditorRequested {
         editor_id: String,
@@ -966,6 +1022,8 @@ pub struct State {
     pub usage_error: Option<String>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
+    pub(crate) commit_dialog: Option<crate::commit::DialogState>,
+    pub(crate) commit_message: TextEdit,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
     pub server_info: Option<ServerInfoView>,
@@ -1286,6 +1344,8 @@ impl Default for State {
             usage_reports: mock_usage_reports(),
             usage_error: None,
             git_actions: BTreeMap::new(),
+            commit_dialog: None,
+            commit_message: TextEdit::new(""),
             editors: mock_editors(),
             server_info: None,
             host_name: TextEdit::new(""),
@@ -1370,6 +1430,7 @@ impl State {
         self.usage_reports.clear();
         self.usage_error = None;
         self.git_actions.clear();
+        crate::commit::close(self);
         self.history = HistoryState::NotLoaded;
         self.command_center = None;
         self.compose.reset_for_live();
@@ -1378,6 +1439,7 @@ impl State {
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
         crate::sidebar_rows::disconnect(self);
+        crate::commit::close(self);
         self.pin_pending.clear();
         if self.creating_workspace.take().is_some() {
             self.visible_error = Some(VisibleError {
@@ -2063,6 +2125,12 @@ impl State {
         self.editors
             .iter()
             .filter(move |editor| editor.id != "xcode" || xcode)
+    }
+
+    pub(crate) fn host_supports(&self, feature: &str) -> bool {
+        self.server_info
+            .as_ref()
+            .is_some_and(|server| server.features.contains(feature))
     }
 
     pub fn selected_workspace(&self) -> Option<&Workspace> {
@@ -3199,6 +3267,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     }
     state.server_info = Some(info);
     if changed_host {
+        crate::commit::close(state);
         state.confirm_restart = false;
         state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
         state.host_providers = None;
