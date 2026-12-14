@@ -108,13 +108,14 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(event.key, Key::Escape)
         && state.page == state::Page::Workspace
-        && state.selected_agent().is_some_and(|agent| {
-            matches!(
-                agent.status,
-                state::AgentStatus::Streaming | state::AgentStatus::WaitingForPermission
-            )
-        })
         && matches!(state.active_tab, state::ActiveTab::Agent)
+        && (composer::can_withdraw(state)
+            || state.selected_agent().is_some_and(|agent| {
+                matches!(
+                    agent.status,
+                    state::AgentStatus::Streaming | state::AgentStatus::WaitingForPermission
+                )
+            }))
     {
         state::interrupt_selected_agent(state);
         return true;

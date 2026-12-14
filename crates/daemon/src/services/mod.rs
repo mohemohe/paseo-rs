@@ -13,6 +13,7 @@ use crate::integrations::DaemonIntegrations;
 
 pub(crate) mod agent;
 pub(crate) mod events;
+pub(crate) mod file_explorer;
 pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;

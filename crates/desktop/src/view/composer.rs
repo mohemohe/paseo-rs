@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use rune::{Color, El, Icon, Key, KeyEvent, Pixels, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
 use crate::composer::{
@@ -301,8 +301,7 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
             state
                 .compose
                 .thumbnails
-                .get(&id)
-                .map(|thumbnail| &thumbnail.pixels),
+                .get(&id),
             t,
         ),
         AttachmentKind::File { status, .. } => {
@@ -345,17 +344,22 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
 }
 
 /// Upstream `AttachmentThumbnail` in its `AttachmentFrame`: a 48 pt image, or the empty frame
-/// until (or unless) its pixels arrive.
-pub(crate) fn image_thumbnail(pixels: Option<&Pixels>, t: &Theme) -> El {
-    let mut frame = el()
+/// until its pixels arrive or decoding fails.
+pub(crate) fn image_thumbnail(thumbnail: Option<&composer::Thumbnail>, t: &Theme) -> El {
+    let frame = el()
         .size(composer::THUMBNAIL_POINTS, composer::THUMBNAIL_POINTS)
         .radius(6.0)
         .border(1.0, t.border_accent)
         .fill(t.surface2);
-    if let Some(pixels) = pixels {
-        frame = frame.pixels_fit(pixels, SurfaceFit::Fill);
+    match thumbnail {
+        Some(image) if image.failed() => frame.center().child(
+            icon(&icons::IMAGE, metrics::ICON_MD)
+                .color(t.foreground_muted)
+                .label("画像を読み込めません"),
+        ),
+        Some(image) => frame.pixels_fit(&image.pixels, SurfaceFit::Fill),
+        None => frame,
     }
-    frame
 }
 
 /// Upstream `AttachmentLabel` in its `AttachmentFrame`: a file's icon, name and subtitle.
@@ -401,8 +405,7 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
             state
                 .compose
                 .thumbnails
-                .get(&attachment.id)
-                .map(|thumbnail| &thumbnail.pixels),
+                .get(&attachment.id),
             t,
         ),
         AttachmentKind::File { .. } => file_label(
@@ -493,7 +496,7 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
         composer::submit(state, tx);
         return true;
     }
-    if matches!(event.key, Key::Escape) && agent_running(state) {
+    if matches!(event.key, Key::Escape) && (agent_running(state) || composer::can_withdraw(state)) {
         interrupt_selected_agent(state);
         return true;
     }
@@ -536,19 +539,24 @@ fn palette(value: &str, fallback: Color) -> Color {
 
 /// How much of the toolbar shows, widest first (upstream `ComposerControlDensity`): carets
 /// and the effort label go first, with the toggles folding into one 機能 menu, then the mode
-/// label, then the model label. Upstream folds the controls into the model's sheet at its two
-/// narrowest steps; here they stay as icons, and the controls clip should even those not fit,
-/// so the send / stop disc always shows.
+/// label. The last two steps fold the settings into the model menu, then hide its label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Density {
     Full,
     Condensed,
     Tight,
+    Compact,
     IconOnly,
 }
 
 impl Density {
-    const LADDER: [Self; 4] = [Self::Full, Self::Condensed, Self::Tight, Self::IconOnly];
+    const LADDER: [Self; 5] = [
+        Self::Full,
+        Self::Condensed,
+        Self::Tight,
+        Self::Compact,
+        Self::IconOnly,
+    ];
 
     fn carets(self) -> bool {
         self == Self::Full
@@ -563,7 +571,11 @@ impl Density {
     }
 
     fn model_label(self) -> bool {
-        self <= Self::Tight
+        self != Self::IconOnly
+    }
+
+    fn folded(self) -> bool {
+        self >= Self::Compact
     }
 
     fn aggregate_toggles(self) -> bool {
@@ -589,45 +601,49 @@ fn labelled_width(label: &str, caret: bool) -> f32 {
 /// The widest density whose controls fit `available` points (upstream
 /// `resolveComposerControlDensity`, without hysteresis: the toolbar's width does not depend on
 /// what it shows).
-fn density(view: &ControlsView, available: f32) -> Density {
+fn density(view: &ControlsView, available: f32) -> (Density, f32) {
     const GAP: f32 = 4.0;
+    const FAMILY_WIDTH: f32 = 56.0;
     let slot = metrics::TOOLBAR_BUTTON;
-    let thinking = view.thinking_label().filter(|_| !view.thinking.is_empty());
-    let mode = view.mode_label().filter(|_| !view.modes.is_empty());
+    let thinking = view.thinking_label().unwrap_or_default();
+    let mode = view.mode_label().unwrap_or_default();
     for step in Density::LADDER {
-        let mut widths = vec![slot];
-        widths.push(if step.model_label() {
-            labelled_width(&view.model_label, step.carets())
-        } else {
-            slot
-        });
-        if let Some(label) = &thinking {
-            widths.push(if step.thinking_label() {
-                labelled_width(label, step.carets())
-            } else {
-                slot
-            });
-        }
-        if let Some(label) = &mode {
-            widths.push(if step.mode_label() {
-                labelled_width(label, step.carets())
-            } else {
-                slot
-            });
-        }
-        if step.aggregate_toggles() {
-            if !view.toggles.is_empty() {
-                widths.push(slot);
+        // Reserve attachment and any separate settings first. The model can use the rest.
+        let mut remaining = available - slot - GAP;
+        if !step.folded() {
+            if view.model_loading || !view.thinking.is_empty() {
+                remaining -= GAP
+                    + if step.thinking_label() {
+                        labelled_width(&thinking, step.carets())
+                    } else {
+                        slot
+                    };
             }
-        } else {
-            widths.extend(view.toggles.iter().map(|_| slot));
+            if !view.modes.is_empty() {
+                remaining -= GAP
+                    + if step.mode_label() {
+                        labelled_width(&mode, step.carets())
+                    } else {
+                        slot
+                    };
+            }
+            let toggles = if step.aggregate_toggles() {
+                view.toggles.len().min(1)
+            } else {
+                view.toggles.len()
+            };
+            remaining -= (slot + GAP) * toggles as f32;
         }
-        let needed = widths.iter().sum::<f32>() + GAP * (widths.len() - 1) as f32;
-        if needed <= available {
-            return step;
+        let floor = match step {
+            Density::Full | Density::Condensed => labelled_width(&view.model_label, step.carets()),
+            Density::Tight | Density::Compact => labelled_width("", false) + FAMILY_WIDTH,
+            Density::IconOnly => slot,
+        };
+        if remaining >= floor {
+            return (step, remaining);
         }
     }
-    Density::IconOnly
+    (Density::IconOnly, slot)
 }
 
 fn toolbar(
@@ -639,8 +655,12 @@ fn toolbar(
     layer: &mut Vec<El>,
 ) -> El {
     let mut right = row().key("composer-actions").gap(4.0).center_y();
-    // Upstream shows the meter for every agent, empty until the agent reports usage.
-    let ring = view.filter(|view| matches!(view.target, ControlTarget::Agent { .. }));
+    // Reserve both icon buttons, both discs and the three gaps before showing the meter.
+    const WITH_RING: f32 = 2.0 * metrics::TOOLBAR_BUTTON + 2.0 * DISC + 4.0 + 8.0 + 4.0;
+    let ring = view.filter(|view| {
+        matches!(view.target, ControlTarget::Agent { .. })
+            && toolbar_width.is_none_or(|width| width >= WITH_RING)
+    });
     if let Some(view) = ring {
         right.push_child(context_ring(view.usage, t));
     }
@@ -659,23 +679,29 @@ fn toolbar(
     let mut controls = vec![attach_menu(state, t, kit, layer)];
     if let Some(view) = view {
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
-        let density = toolbar_width.map_or(Density::Full, |width| {
+        let (density, model_width) = toolbar_width.map_or((Density::Full, 0.0), |width| {
             density(view, width - actions_width - 8.0)
         });
-        controls.push(model_menu(state, view, density, t, kit, layer));
-        if !view.thinking.is_empty() {
-            controls.push(thinking_menu(state, view, density, t, kit, layer));
+        let mut model = model_menu(state, view, density, t, kit, layer);
+        if matches!(density, Density::Tight | Density::Compact) {
+            model = model.max_w(model_width);
         }
-        if !view.modes.is_empty() {
-            controls.push(mode_menu(state, view, density, t, kit, layer));
-        }
-        if density.aggregate_toggles() {
-            if !view.toggles.is_empty() {
-                controls.push(features_menu(state, view, t, kit, layer));
+        controls.push(model);
+        if !density.folded() {
+            if view.model_loading || !view.thinking.is_empty() {
+                controls.push(thinking_menu(state, view, density, t, kit, layer));
             }
-        } else {
-            for toggle in &view.toggles {
-                controls.push(toggle_button(toggle, t));
+            if !view.modes.is_empty() {
+                controls.push(mode_menu(state, view, density, t, kit, layer));
+            }
+            if density.aggregate_toggles() {
+                if !view.toggles.is_empty() {
+                    controls.push(features_menu(state, view, t, kit, layer));
+                }
+            } else {
+                for toggle in &view.toggles {
+                    controls.push(toggle_button(toggle, t));
+                }
             }
         }
     }
@@ -804,32 +830,45 @@ fn model_menu(
     layer: &mut Vec<El>,
 ) -> El {
     let open = state.open_menu == Some(ShellMenu::ComposerModel);
+    let glyph = if view.model_loading {
+        &icons::LOADER_CIRCLE
+    } else {
+        &icons::ASTERISK
+    };
+    let help = if density.folded() {
+        "エージェント設定"
+    } else {
+        "モデルを変更"
+    };
     let trigger = control_pill(
         "composer-model",
-        icon(&icons::ASTERISK, metrics::ICON_MD).color(t.foreground_muted),
+        icon(glyph, metrics::ICON_MD).color(t.foreground_muted),
         view.model_label.clone(),
-        "モデルを変更",
+        help,
         open,
         PillParts {
             label: density.model_label(),
             caret: density.carets(),
         },
         t,
-    )
-    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
-    // Without a catalogue for the agent's provider (the desktop loads Claude's only) there is
-    // nothing to choose from: the pill names the model and stays shut.
-    if view.models.is_empty() {
+    );
+    // A missing catalogue disables model and effort selection only.
+    if view.models.is_empty()
+        && (!density.folded() || (!view.model_loading && view.modes.is_empty() && view.toggles.is_empty()))
+    {
         return trigger.disabled(true);
     }
+    let trigger = trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
     let mut menu = Menu::new("composer-model-menu")
-        .label("モデルを変更")
+        .label(help)
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
         // Upstream's single-pane model browser is 360 wide.
-        .min_width(360.0)
-        .group_label(view.provider_label.clone());
+        .min_width(360.0);
+    if !view.models.is_empty() {
+        menu = menu.group_label(view.provider_label.clone());
+    }
     let item = |model: &composer::ModelChoice| {
         let id = model.id.clone();
         MenuItem::new(model.label.clone())
@@ -850,6 +889,23 @@ fn model_menu(
             .group_label(format!("以前のモデル ({legacy})"));
         for model in view.models.iter().filter(|model| model.legacy) {
             menu = menu.item(item(model));
+        }
+    }
+    if density.folded() {
+        if view.model_loading {
+            menu = menu.group_label("思考").item(
+                MenuItem::new("読み込み中")
+                    .key("composer-thinking-loading")
+                    .disabled(true),
+            );
+        } else if !view.models.is_empty() && !view.thinking.is_empty() {
+            menu = thinking_rows(menu.separator().group_label("思考"), view, t);
+        }
+        if !view.modes.is_empty() {
+            menu = mode_rows(menu, view, t);
+        }
+        if !view.toggles.is_empty() {
+            menu = feature_rows(menu, view, t);
         }
     }
     menu.on_close(|state: &mut State| set_open_menu(state, None))
@@ -876,19 +932,23 @@ fn thinking_menu(
             caret: density.carets(),
         },
         t,
-    )
-    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
-    // Without a catalogue for the agent's provider the model's efforts are unknown: the pill
-    // names the current one and stays shut, as the model pill does.
-    if view.models.is_empty() {
+    );
+    if view.model_loading || view.models.is_empty() {
         return trigger.disabled(true);
     }
-    let mut menu = Menu::new("composer-thinking-menu")
+    let trigger = trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
+    let menu = Menu::new("composer-thinking-menu")
         .label("思考モード")
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
         .min_width(200.0);
+    thinking_rows(menu, view, t)
+        .on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+fn thinking_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
     for choice in &view.thinking {
         let id = choice.id.clone();
         menu = menu.item(
@@ -901,8 +961,7 @@ fn thinking_menu(
                 }),
         );
     }
-    menu.on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+    menu
 }
 
 /// A dropdown row's glyph at upstream's `md` icon size (the kit's own row icon is 14 pt).
@@ -945,12 +1004,19 @@ fn mode_menu(
         t,
     )
     .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerMode));
-    let mut menu = Menu::new("composer-mode-menu")
+    let menu = Menu::new("composer-mode-menu")
         .label("権限モードを変更")
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
-        .min_width(260.0)
+        .min_width(260.0);
+    mode_rows(menu, view, t)
+        .on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+fn mode_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
+    menu = menu
         // Upstream ja `agentControls.mode.title` (its search field is not implemented).
         .group_label("モード");
     // Upstream's mode rows show the icon and the sentence-cased label only.
@@ -964,8 +1030,7 @@ fn mode_menu(
             composer::apply_change(state, ConfigChange::Mode(id.clone()));
         }));
     }
-    menu.on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+    menu
 }
 
 /// The toggles folded into one Settings2 button (upstream's aggregated features, ja
@@ -992,13 +1057,19 @@ fn features_menu(
     )
     .expanded(open)
     .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerFeatures));
-    let mut menu = Menu::new("composer-features-menu")
+    let menu = Menu::new("composer-features-menu")
         .label("機能")
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
-        .min_width(200.0)
-        .group_label("機能");
+        .min_width(200.0);
+    feature_rows(menu, view, t)
+        .on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+fn feature_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
+    menu = menu.group_label("機能");
     for toggle in &view.toggles {
         let key = toggle.key.clone();
         let glyph: &'static Icon = match toggle.key.as_str() {
@@ -1014,8 +1085,7 @@ fn features_menu(
                 .on_select(move |state: &mut State| composer::toggle_option(state, &key)),
         );
     }
-    menu.on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+    menu
 }
 
 /// An icon-only provider toggle: muted when off, its highlight colour when on.

@@ -376,7 +376,11 @@ fn command_center_filters_and_moves_with_the_keyboard() {
     );
     press(&mut rt, Key::Down);
     press(&mut rt, Key::Down);
-    assert_eq!(rt.state.command_center.as_ref().unwrap().active, 0, "wraps");
+    assert_eq!(
+        sidebar_actions::active_command_index(&rt.state, &results),
+        Some(0),
+        "wraps"
+    );
     press(&mut rt, Key::Up);
     press(&mut rt, Key::Enter);
     assert!(rt.state.command_center.is_none());
@@ -388,6 +392,119 @@ fn command_center_filters_and_moves_with_the_keyboard() {
     assert!(rt.find("command-center-empty").is_some());
     press(&mut rt, Key::Escape);
     assert!(rt.state.command_center.is_none());
+}
+
+fn libesim_search() -> Runtime<State> {
+    let mut rt = runtime(State::default());
+    rt.click("sidebar-search");
+    type_text(&mut rt, "libesim");
+    rt
+}
+
+fn insert_first_match(rt: &mut Runtime<State>) {
+    rt.update(|state, _| {
+        let mut workspace = state
+            .workspaces
+            .iter()
+            .find(|w| w.id == "ws-libesim-317")
+            .unwrap()
+            .clone();
+        workspace.id = "ws-inserted".into();
+        workspace.title = Some("LIBESIM inserted".into());
+        workspace.agents.clear();
+        workspace.pinned_at = Some("2026-12-14T00:00:00Z".into());
+        state.workspaces.push(workspace);
+    });
+    rt.frame(1.0 / 60.0);
+    let results = sidebar_actions::command_results(&rt.state);
+    assert_eq!(results[0].key(), "command-center-workspace-ws-inserted");
+}
+
+fn highlighted_command(rt: &Runtime<State>) -> Option<String> {
+    rt.state
+        .command_center
+        .as_ref()
+        .unwrap()
+        .active_key
+        .borrow()
+        .clone()
+}
+
+#[test]
+fn command_center_keeps_moved_selection_after_insertion() {
+    let mut rt = libesim_search();
+    press(&mut rt, Key::Down);
+    insert_first_match(&mut rt);
+    assert_eq!(
+        highlighted_command(&rt).as_deref(),
+        Some("command-center-workspace-ws-libesim-318")
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected_workspace, "ws-libesim-318");
+}
+
+#[test]
+fn command_center_enter_ignores_removed_highlight_before_repaint() {
+    for (removed, remaining) in [
+        ("ws-libesim-317", "ws-libesim-318"),
+        ("ws-libesim-318", "ws-libesim-317"),
+    ] {
+        let mut rt = libesim_search();
+        if removed == "ws-libesim-318" {
+            press(&mut rt, Key::Down);
+        }
+        let before = rt.state.selected_workspace.clone();
+        let key = format!("command-center-workspace-{removed}");
+        assert_eq!(highlighted_command(&rt), Some(key.clone()));
+        rt.update(|state, _| {
+            state.workspaces.retain(|w| w.id != removed);
+            sidebar_actions::choose_active_command(state);
+        });
+        assert_eq!(rt.state.selected_workspace, before);
+        assert_eq!(highlighted_command(&rt), Some(key));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            highlighted_command(&rt),
+            Some(format!("command-center-workspace-{remaining}"))
+        );
+    }
+}
+
+#[test]
+fn command_center_falls_back_when_selection_disappears() {
+    let mut rt = libesim_search();
+    press(&mut rt, Key::Down);
+    rt.update(|state, _| state.workspaces.retain(|w| w.id != "ws-libesim-318"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        highlighted_command(&rt).as_deref(),
+        Some("command-center-workspace-ws-libesim-317")
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected_workspace, "ws-libesim-317");
+}
+
+#[test]
+fn command_center_follows_first_until_moved() {
+    let mut rt = libesim_search();
+    insert_first_match(&mut rt);
+    assert_eq!(
+        highlighted_command(&rt).as_deref(),
+        Some("command-center-workspace-ws-inserted")
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected_workspace, "ws-inserted");
+}
+
+#[test]
+fn command_center_enter_without_results_does_nothing() {
+    let mut rt = libesim_search();
+    let before = rt.state.selected_workspace.clone();
+    type_text(&mut rt, "-no-match");
+    assert_eq!(highlighted_command(&rt), None);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.command_center.is_some());
+    assert_eq!(rt.state.selected_workspace, before);
 }
 
 #[test]

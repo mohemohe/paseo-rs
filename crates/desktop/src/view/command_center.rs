@@ -6,8 +6,8 @@ use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::icons;
 use crate::sidebar_actions::{
-    CommandResult, close_command_center, command_center_key, command_query_changed,
-    command_results, run_command,
+    CommandResult, active_command_index, close_command_center, command_center_key,
+    command_query_changed, command_results, run_command,
 };
 use crate::state::State;
 use crate::theme::{Theme, metrics, type_scale};
@@ -17,24 +17,17 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
         return;
     };
     let results = command_results(state);
-    let active_key = results.get(center.active).map(CommandResult::key);
+    let active = active_command_index(state, &results);
+    let active_key = active.map(|index| results[index].key());
     let input = TextInput::new(&center.query)
         .placeholder("ワークスペースとアクションを検索...")
         .label("検索")
         .leading_icon(&icons::SEARCH)
         .plain()
         .width(None)
-        .active_descendant(active_key.clone())
+        .active_descendant(active_key)
         .autofocus()
-        .on_edit(|state: &mut State| {
-            &mut state
-                .command_center
-                .get_or_insert_with(|| crate::state::CommandCenter {
-                    query: rune::TextEdit::new(""),
-                    active: 0,
-                })
-                .query
-        })
+        .on_edit(|state: &mut State| &mut state.command_center.get_or_insert_default().query)
         .on_change(|state: &mut State, _| command_query_changed(state))
         .on_key(command_center_key)
         .build(kit);
@@ -72,7 +65,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                     .pb(4.0),
             );
         }
-        list.push_child(result_row(result, index == center.active, t));
+        list.push_child(result_row(result, Some(index) == active, t));
     }
     let body = col()
         .key("command-center")

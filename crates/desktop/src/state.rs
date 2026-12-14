@@ -429,8 +429,19 @@ pub enum HistoryState {
 /// The 検索 quick switcher (upstream command center) while it is open.
 pub struct CommandCenter {
     pub query: TextEdit,
-    /// The highlighted result.
-    pub active: usize,
+    /// The view can observe a changed result set through &State before the next key event.
+    pub active_key: std::cell::RefCell<Option<String>>,
+    pub following_first: bool,
+}
+
+impl Default for CommandCenter {
+    fn default() -> Self {
+        Self {
+            query: TextEdit::new(""),
+            active_key: Default::default(),
+            following_first: true,
+        }
+    }
 }
 
 /// A workspace row's context menu, opened by a secondary press (at its point) or its "…".
@@ -778,6 +789,7 @@ pub struct State {
     composer_drafts: BTreeMap<ComposerDraftKey, String>,
     composer_owner: Option<ComposerDraftKey>,
     pub pending_permission: Option<PermissionRequest>,
+    pub(crate) permission_responses: BTreeSet<(String, String)>,
     pub plugins: Vec<PluginInstallation>,
     pub selected_plugin: String,
     pub plugin_actions: BTreeMap<String, PluginActionState>,
@@ -1034,6 +1046,7 @@ impl Default for State {
             composer_drafts: BTreeMap::new(),
             composer_owner: Some(ComposerDraftKey::new("ws-paseo", "agent-claude")),
             pending_permission: None,
+            permission_responses: BTreeSet::new(),
             plugins: vec![PluginInstallation {
                 id: "local-example".to_owned(),
                 title: "Local example".to_owned(),
@@ -1130,6 +1143,7 @@ impl State {
         self.composer_drafts.clear();
         self.composer_owner = None;
         self.pending_permission = None;
+        self.permission_responses.clear();
         self.plugins.clear();
         self.selected_plugin.clear();
         self.plugin_actions.clear();
@@ -1411,6 +1425,12 @@ impl State {
             }
         }
 
+        self.permission_responses.retain(|(agent_id, request_id)| {
+            workspaces.iter().flat_map(|ws| &ws.agents).any(|agent| {
+                agent.id == *agent_id
+                    && agent.pending_permissions.iter().any(|p| p.id == *request_id)
+            })
+        });
         self.workspaces = workspaces;
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
@@ -1620,6 +1640,8 @@ impl State {
     /// Removes a resolved permission from the live projection. Returns true when the selected
     /// agent is affected.
     pub(crate) fn resolve_live_permission(&mut self, agent_id: &str, permission_id: &str) -> bool {
+        self.permission_responses
+            .remove(&(agent_id.to_owned(), permission_id.to_owned()));
         let mut affected = false;
         'workspaces: for workspace in &mut self.workspaces {
             for agent in &mut workspace.agents {
@@ -2435,6 +2457,7 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     let Some((workspace_id, agent_id, status)) = selected else {
         return;
     };
+    composer::withdraw_pending_sends(state, &agent_id);
     if !matches!(
         status,
         AgentStatus::Streaming | AgentStatus::WaitingForPermission
@@ -2510,6 +2533,10 @@ pub(crate) fn respond_to_permission(state: &mut State, approved: bool) {
             });
             return;
         }
+        let key = (request.agent_id.clone(), request.id.clone());
+        if state.permission_responses.contains(&key) {
+            return;
+        }
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::RespondPermission {
@@ -2519,7 +2546,9 @@ pub(crate) fn respond_to_permission(state: &mut State, approved: bool) {
                 })
                 .is_ok()
         });
-        if !sent {
+        if sent {
+            state.permission_responses.insert(key);
+        } else {
             state.visible_error = Some(VisibleError {
                 title: "Permission response not sent".to_owned(),
                 message: "The daemon bridge is not available".to_owned(),

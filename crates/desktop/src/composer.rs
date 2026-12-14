@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use paseo_protocol::{
@@ -21,7 +22,7 @@ use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
 use crate::bridge::BridgeCommand;
 use crate::state::{
-    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, State,
+    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, ShellMenu, State,
     TimelineKind, VisibleError, WorkspaceTab, WorkspaceTabSlot, select_agent,
 };
 
@@ -324,12 +325,62 @@ pub enum SendBehavior {
     Queue,
 }
 
+/// Shared only by the pending row and its bridge command. Each attempt (even a resend
+/// with the same message id) starts pending and can leave that state just once.
+#[derive(Clone, Default)]
+pub struct SendDispatch {
+    state: Arc<AtomicU8>,
+    /// Integration tests can hold one lane between uploads without slowing other sends.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_after_upload: Option<Arc<tokio::sync::Barrier>>,
+}
+
+impl SendDispatch {
+    const PENDING: u8 = 0;
+    const WITHDRAWN: u8 = 1;
+    const DISPATCHED: u8 = 2;
+    const FAILED: u8 = 3;
+
+    fn claim(&self, outcome: u8) -> bool {
+        self.state
+            .compare_exchange(Self::PENDING, outcome, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(crate) fn withdraw(&self) -> bool {
+        self.claim(Self::WITHDRAWN)
+    }
+
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == Self::WITHDRAWN
+    }
+
+    pub(crate) fn try_dispatch(&self) -> bool {
+        self.claim(Self::DISPATCHED)
+    }
+
+    /// A preparation error racing Stop is reported only if it won.
+    pub(crate) fn fail(&self) -> bool {
+        self.claim(Self::FAILED)
+    }
+}
+
+impl PartialEq for SendDispatch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl Eq for SendDispatch {}
+
 /// A message for an existing agent (`send_agent_message_request`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct OutgoingMessage {
     /// The composer send this message comes from, answered with
     /// `BridgeEvent::MessageSendFinished`; `None` for sends nothing waits on.
     pub send_id: Option<u64>,
+    pub dispatch: SendDispatch,
     /// The client message id (`messageId`): a resend of a failed message reuses it, so the
     /// daemon answers from its receipt when the first send was delivered after all.
     pub message_id: String,
@@ -630,8 +681,29 @@ impl ConfigOverlay {
 
 /// A thumbnail's pixels, with the decode handle that fills them.
 pub(crate) struct Thumbnail {
-    _image: Option<Image>,
+    image: Option<Image>,
+    failure_reported: bool,
     pub(crate) pixels: Pixels,
+}
+
+/// Pixel updates repaint directly, but a failed decode needs a new element tree.
+pub(crate) fn poll_thumbnail_errors(store: &mut ComposerStore) -> bool {
+    let mut changed = false;
+    for tile in store.thumbnails.values_mut().chain(store.message_thumbnails.values_mut()) {
+        if !tile.failure_reported && tile.failed() {
+            tile.failure_reported = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+impl Thumbnail {
+    pub(crate) fn failed(&self) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|image| image.error().is_some() || image.is_not_found())
+    }
 }
 
 /// A sent message's text and attachments: shown as a user row at the end of its agent's
@@ -641,13 +713,13 @@ pub(crate) struct Thumbnail {
 struct PendingSend {
     key: ComposerDraftKey,
     agent_id: String,
+    dispatch: SendDispatch,
     /// The message id it was sent under, which the daemon's `user_message` row carries.
     sent_id: String,
     text: String,
     attachments: Vec<ComposerAttachment>,
-    /// The message id a resend of this message may reuse; `None` when this send already was
-    /// such a resend, so a message the daemon keeps refusing under its id gets a fresh one.
-    message_id: Option<String>,
+    /// A refused retry needs a fresh id so a remembered refusal cannot repeat forever.
+    reused_id: bool,
     /// The daemon accepted it: only its pending row is left, until the timeline shows it.
     accepted: bool,
 }
@@ -776,12 +848,11 @@ pub struct ComposerStore {
     pub pending_selection: Option<(String, String)>,
     /// A file drag is over the conversation column (its drop backdrop shows).
     pub drop_hover: bool,
-    /// The catalogue is from an earlier connection: it stays shown until the current daemon's
-    /// arrives.
-    catalog_stale: bool,
     pub(crate) thumbnails: HashMap<u64, Thumbnail>,
     /// Thumbnails of the uploaded images timeline prompts list, by their path.
     pub(crate) message_thumbnails: HashMap<String, Thumbnail>,
+    fetching_images: HashSet<String>,
+    retry_images: HashSet<String>,
     pub(crate) image_cache: Rc<ImageCache>,
     picked_sender: Sender<PickedFiles>,
     picked: Receiver<PickedFiles>,
@@ -813,9 +884,10 @@ impl Default for ComposerStore {
             notices: BTreeMap::new(),
             pending_selection: None,
             drop_hover: false,
-            catalog_stale: false,
             thumbnails: HashMap::new(),
             message_thumbnails: HashMap::new(),
+            fetching_images: HashSet::new(),
+            retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
             picked_sender,
             picked,
@@ -893,9 +965,10 @@ impl ComposerStore {
         self.notices.clear();
         self.pending_selection = None;
         self.drop_hover = false;
-        self.catalog_stale = false;
         self.thumbnails.clear();
         self.message_thumbnails.clear();
+        self.fetching_images.clear();
+        self.retry_images.clear();
     }
 
     /// Forgets everything a closed draft kept besides its text: its attachments, choices and
@@ -1134,6 +1207,7 @@ pub(crate) struct ControlsView {
     pub models: Vec<ModelChoice>,
     pub model_id: Option<String>,
     pub model_label: String,
+    pub model_loading: bool,
     pub thinking: Vec<ThinkingChoice>,
     pub thinking_id: Option<String>,
     pub modes: Vec<ModeChoice>,
@@ -1144,6 +1218,9 @@ pub(crate) struct ControlsView {
 
 impl ControlsView {
     pub(crate) fn thinking_label(&self) -> Option<String> {
+        if self.model_loading {
+            return Some("読み込み中".to_owned());
+        }
         let id = self.thinking_id.as_deref()?;
         let label = self
             .thinking
@@ -1235,7 +1312,11 @@ fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
         .unwrap_or_else(|| "Claude".to_owned())
 }
 
-fn model_label(model: Option<&ModelChoice>, id: Option<&str>) -> String {
+fn model_label(model: Option<&ModelChoice>, id: Option<&str>, loading: bool) -> String {
+    if loading {
+        // Upstream ja modelSelector.loadingShort.
+        return id.map_or_else(|| "読み込み中".to_owned(), |id| format!("{id} · 読み込み中"));
+    }
     match (model, id) {
         (Some(model), _) => model.label.clone(),
         (None, Some(id)) => id.to_owned(),
@@ -1247,6 +1328,12 @@ fn model_label(model: Option<&ModelChoice>, id: Option<&str>) -> String {
 pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let key = state.selected_composer_key()?;
     let store = &state.compose;
+    let loading = state.live_mode
+        && state.is_connected()
+        && store
+            .catalog
+            .as_ref()
+            .is_none_or(|catalog| catalog.loading && catalog.models.is_empty());
     if key.is_draft() {
         let default = DraftConfig::default();
         let draft = store.drafts.get(&key).unwrap_or(&default);
@@ -1302,6 +1389,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
                 ..control.clone()
             })
             .collect();
+        let model_loading = loading && provider == PROVIDER_CLAUDE;
         return Some(ControlsView {
             target: ControlTarget::Draft(key),
             provider_label: if provider == PROVIDER_CLAUDE {
@@ -1312,7 +1400,8 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
             models: catalog
                 .map(|catalog| catalog.models.clone())
                 .unwrap_or_default(),
-            model_label: model_label(model, model_id.as_deref()),
+            model_label: model_label(model, model_id.as_deref(), model_loading),
+            model_loading,
             model_id,
             thinking,
             thinking_id,
@@ -1327,6 +1416,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
         agent,
         store.catalog.as_ref(),
         store.overlays.get(&agent.id),
+        loading && agent.config.provider == PROVIDER_CLAUDE,
     ))
 }
 
@@ -1334,6 +1424,7 @@ fn agent_controls_view(
     agent: &AgentSession,
     catalog: Option<&ProviderCatalog>,
     overlay: Option<&ConfigOverlay>,
+    model_loading: bool,
 ) -> ControlsView {
     let config = &agent.config;
     let catalog = catalog.filter(|catalog| catalog.provider == config.provider);
@@ -1396,7 +1487,8 @@ fn agent_controls_view(
         models: catalog
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default(),
-        model_label: model_label(model, model_id.as_deref()),
+        model_label: model_label(model, model_id.as_deref(), model_loading),
+        model_loading,
         model_id,
         thinking,
         thinking_id,
@@ -1647,7 +1739,7 @@ pub(crate) fn toggle_option(state: &mut State, key: &str) {
 /// failed request only [`retry_failed_requests`] asks again, on its backoff.
 pub(crate) fn ensure_catalog(state: &mut State) {
     if !state.live_mode
-        || (state.compose.catalog.is_some() && !state.compose.catalog_stale)
+        || state.compose.catalog.is_some()
         || state.compose.catalog_requested
         || state.compose.catalog_failed
         || !state.is_connected()
@@ -1763,9 +1855,13 @@ pub(crate) fn draft_controls_failed(
 
 /// The catalogue arrived (or the connection came back): drafts ask for their controls again.
 pub(crate) fn catalog_loaded(state: &mut State, catalog: ProviderCatalog) {
+    // The bridge has a separate control event queue per connection. Ignore replies
+    // once disconnect has cancelled the outstanding request.
+    if !state.compose.catalog_requested {
+        return;
+    }
     state.compose.catalog_requested = false;
     state.compose.catalog_failed = false;
-    state.compose.catalog_stale = false;
     if !catalog.loading {
         state.compose.catalog_retry.reset();
     }
@@ -1779,6 +1875,9 @@ pub(crate) fn catalog_loaded(state: &mut State, catalog: ProviderCatalog) {
 /// The catalogue request failed (an error, a timeout, a snapshot without Claude, or a full
 /// command queue): it is asked again on a backoff instead of never.
 pub(crate) fn catalog_failed(state: &mut State) {
+    if !state.compose.catalog_requested {
+        return;
+    }
     state.compose.catalog_requested = false;
     state.compose.catalog_failed = true;
 }
@@ -1829,12 +1928,19 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 
 /// The connection dropped: nothing in flight will be answered.
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
+    state.compose.retry_images.extend(state.compose.fetching_images.drain());
     let reverted = !state.compose.overlays.is_empty();
     state.compose.overlays.clear();
     state.compose.drop_hover = false;
-    // The next connection may reach another daemon, or another Claude version: its catalogue
-    // is asked for again, the old one shown meanwhile.
-    state.compose.catalog_stale = state.compose.catalog.is_some();
+    if state.live_mode {
+        state.compose.catalog = None;
+        if matches!(
+            state.open_menu,
+            Some(ShellMenu::ComposerModel | ShellMenu::ComposerThinking)
+        ) {
+            state.open_menu = None;
+        }
+    }
     state.compose.catalog_requested = false;
     state.compose.catalog_failed = false;
     state.compose.catalog_retry.reset();
@@ -2001,7 +2107,8 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
                 id,
                 Thumbnail {
                     pixels: image.pixels().clone(),
-                    _image: Some(image),
+                    failure_reported: false,
+                    image: Some(image),
                 },
             );
             push_attachment(
@@ -2105,7 +2212,8 @@ pub(crate) fn add_image_bytes(state: &mut State, png: Arc<[u8]>) {
         id,
         Thumbnail {
             pixels: image.pixels().clone(),
-            _image: Some(image),
+            failure_reported: false,
+            image: Some(image),
         },
     );
     push_attachment(
@@ -2136,7 +2244,8 @@ pub(crate) fn add_image_with_pixels(
     state.compose.thumbnails.insert(
         id,
         Thumbnail {
-            _image: None,
+            image: None,
+            failure_reported: false,
             pixels,
         },
     );
@@ -2401,11 +2510,14 @@ fn send_message(
             .remove(&key)
             .filter(|resend| resend.text == text && resend.attachment_ids == attachment_ids)
             .map(|resend| resend.message_id);
-        let message_id = reused.clone().unwrap_or_else(client_message_id);
+        let reused_id = reused.is_some();
+        let message_id = reused.unwrap_or_else(client_message_id);
+        let dispatch = SendDispatch::default();
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
                     send_id: Some(send_id),
+                    dispatch: dispatch.clone(),
                     message_id: message_id.clone(),
                     agent_id: agent_id.clone(),
                     text: text.clone(),
@@ -2427,10 +2539,11 @@ fn send_message(
                 PendingSend {
                     key,
                     agent_id,
-                    sent_id: message_id.clone(),
+                    dispatch,
+                    sent_id: message_id,
                     text,
                     attachments,
-                    message_id: reused.is_none().then_some(message_id),
+                    reused_id,
                     accepted: false,
                 },
             );
@@ -2834,7 +2947,7 @@ pub(crate) fn agent_create_failed(
 /// if it was closed meanwhile), unless the user has written or attached something there since.
 fn restore_creation(state: &mut State, key: &ComposerDraftKey, creation: Creation) {
     if recover_closed_draft(state, key, &creation) {
-        put_back(state, key, creation.prompt, creation.attachments);
+        put_back(state, key, creation.prompt, creation.attachments, false);
     } else {
         state.compose.drop_thumbnails(&creation.attachments);
     }
@@ -2871,7 +2984,25 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
     }
 }
 
-/// The daemon answered (or could not be asked for) composer send `send_id`. An accepted
+pub(crate) fn can_withdraw(state: &State) -> bool {
+    state.selected_composer_key().is_some_and(|key| {
+        !key.is_draft() && state.compose.pending_sends.values().any(|send| {
+            send.agent_id == key.agent_id && !send.accepted
+                && send.dispatch.state.load(Ordering::Relaxed) == SendDispatch::PENDING
+        })
+    })
+}
+
+/// Let the bridge finish any current upload and report withdrawals in lane order.
+pub(crate) fn withdraw_pending_sends(state: &State, agent_id: &str) {
+    for pending in state.compose.pending_sends.values() {
+        if pending.agent_id == agent_id && !pending.accepted {
+            pending.dispatch.withdraw();
+        }
+    }
+}
+
+/// The bridge finished composer send `send_id` (including a withdrawal). An accepted
 /// message keeps only its pending row, until the timeline shows the message; a failed one,
 /// whose error the bridge reports on its own, goes back into its composer.
 pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: bool) {
@@ -2936,9 +3067,51 @@ pub(crate) fn pending_rows<'a>(state: &'a State, agent_id: &str) -> Vec<PendingR
         .collect()
 }
 
-/// Starts decoding the thumbnails of the uploaded images that `entries`' prompts list. The
-/// daemon names where it stored each image; one on this machine is read from there, others keep
-/// their empty frame.
+fn request_message_image(state: &mut State, path: String) {
+    if state.live_mode {
+        if !state.compose.fetching_images.insert(path.clone()) {
+            return;
+        }
+        if state.bridge_commands.as_ref().is_some_and(|commands| {
+            commands.send(BridgeCommand::FetchMessageImage { path: path.clone() }).is_ok()
+        }) {
+            return;
+        }
+        state.compose.fetching_images.remove(&path);
+    }
+    cache_message_image(state, path, None);
+}
+
+pub(crate) fn retry_message_images(state: &mut State) {
+    for path in std::mem::take(&mut state.compose.retry_images) {
+        request_message_image(state, path);
+    }
+}
+
+pub(crate) fn finish_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
+    if state.compose.fetching_images.remove(&path) {
+        // Only fail_in_flight schedules retries. A completed error (including
+        // an oversized file) uses the local fallback permanently.
+        cache_message_image(state, path, bytes);
+    }
+}
+
+fn cache_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
+    let cache = &state.compose.image_cache;
+    let image = match bytes {
+        Some(bytes) => cache.load_scaled(bytes, THUMBNAIL_POINTS, THUMBNAIL_SCALE),
+        None => cache.file_scaled(Path::new(&path), THUMBNAIL_POINTS, THUMBNAIL_SCALE),
+    };
+    state.compose.message_thumbnails.insert(
+        path,
+        Thumbnail {
+            pixels: image.pixels().clone(),
+            failure_reported: false,
+            image: Some(image),
+        },
+    );
+}
+
 pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state::TimelineEntry]) {
     for image in entries
         .iter()
@@ -2948,18 +3121,7 @@ pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state
         if image.path.is_empty() || state.compose.message_thumbnails.contains_key(&image.path) {
             continue;
         }
-        let decoded = state.compose.image_cache.file_scaled(
-            Path::new(&image.path),
-            THUMBNAIL_POINTS,
-            THUMBNAIL_SCALE,
-        );
-        state.compose.message_thumbnails.insert(
-            image.path.clone(),
-            Thumbnail {
-                pixels: decoded.pixels().clone(),
-                _image: Some(decoded),
-            },
-        );
+        request_message_image(state, image.path.clone());
     }
     // Past a few dozen, the thumbnails no timeline shows any more (one reset, or an agent
     // gone) are dropped.
@@ -2977,6 +3139,7 @@ pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state
             .compose
             .message_thumbnails
             .retain(|path, _| shown.contains(path.as_str()));
+        state.compose.retry_images.retain(|path| shown.contains(path.as_str()));
     }
 }
 
@@ -3002,68 +3165,69 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
         &pending.key,
         pending.text.clone(),
         pending.attachments,
+        pending.dispatch.withdrawn(),
     );
-    // Only a message put back on its own is sent again unchanged under its id.
-    if put == PutBack::Alone
-        && let Some(message_id) = pending.message_id
-    {
+    // A withdrawal never consumed the retry, even if this was already a resend.
+    if put == PutBack::Alone && (!pending.reused_id || pending.dispatch.withdrawn()) {
         state.compose.resends.insert(
             pending.key,
             Resend {
                 text: pending.text,
                 attachment_ids,
-                message_id,
+                message_id: pending.sent_id,
             },
         );
     }
 }
 
-/// Puts sent content back into `key`'s composer: into an empty composer, or after what an
-/// earlier failed send put back there, so several sends failing together all come back. It is
-/// dropped when the user has written or attached something there since (upstream's draft
-/// revision check).
+/// Restore in lane order. Only withdrawals may precede newer user input.
+/// Track the restored prefix separately so the next withdrawal joins before that input.
 fn put_back(
     state: &mut State,
     key: &ComposerDraftKey,
     text: String,
     attachments: Vec<ComposerAttachment>,
+    withdrawn: bool,
 ) -> PutBack {
-    let current_ids: Vec<u64> = state
-        .compose
-        .attachments
-        .get(key)
-        .map(|list| list.iter().map(|attachment| attachment.id).collect())
-        .unwrap_or_default();
+    let current = state.composer_text(key);
+    let current_ids: Vec<_> = state.compose.attachments.get(key).into_iter().flatten()
+        .map(|attachment| attachment.id)
+        .collect();
+    let previous = state.compose.restored.get(key).filter(|restored| {
+        if withdrawn {
+            current.starts_with(&restored.text) && current_ids.starts_with(&restored.attachment_ids)
+        } else {
+            current == restored.text && current_ids == restored.attachment_ids
+        }
+    });
     let put = if state.composer_is_empty(key) {
         PutBack::Alone
-    } else if state.compose.restored.get(key).is_some_and(|restored| {
-        restored.text == state.composer_text(key) && restored.attachment_ids == current_ids
-    }) {
+    } else if withdrawn || previous.is_some() {
         PutBack::Joined
     } else {
-        PutBack::Dropped
+        state.compose.drop_thumbnails(&attachments);
+        return PutBack::Dropped;
     };
-    let text = match put {
-        PutBack::Dropped => {
-            state.compose.drop_thumbnails(&attachments);
-            return put;
-        }
-        PutBack::Alone => text,
-        PutBack::Joined => {
-            // The joined message is not any one earlier send: it gets a fresh id.
-            state.compose.resends.remove(key);
-            let earlier = state.composer_text(key).to_owned();
-            match (earlier.is_empty(), text.is_empty()) {
-                (true, _) => text,
-                (false, true) => earlier,
-                (false, false) => format!("{earlier}\n\n{text}"),
-            }
-        }
+    let (earlier, mut newer) = current.split_at(previous.map_or(0, |r| r.text.len()));
+    if !earlier.is_empty() {
+        newer = newer.strip_prefix("\n\n").unwrap_or(newer);
+    }
+    let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_owned(),
+        (_, true) => a.to_owned(),
+        _ => format!("{a}\n\n{b}"),
     };
-    state.set_composer_text(key, text.clone());
+    let text = join(earlier, &text);
+    let merged = join(&text, newer);
+    let index = previous.map_or(0, |r| r.attachment_ids.len());
+    state.compose.resends.remove(key);
+    state.set_composer_text(key, merged);
     let list = state.compose.attachments.entry(key.clone()).or_default();
-    list.extend(attachments);
+    let newer = list.split_off(index);
+    let mut seen: HashSet<_> = list.iter().map(|attachment| attachment.id).collect();
+    list.extend(attachments.into_iter().filter(|attachment| seen.insert(attachment.id)));
     let attachment_ids = list.iter().map(|attachment| attachment.id).collect();
+    list.extend(newer.into_iter().filter(|attachment| seen.insert(attachment.id)));
     if list.is_empty() {
         state.compose.attachments.remove(key);
     }

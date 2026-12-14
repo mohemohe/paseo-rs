@@ -185,6 +185,7 @@ pub enum BridgeCommand {
         seq: u64,
         change: ConfigChange,
     },
+    FetchMessageImage { path: String },
     /// Upload a file for a composer attachment (`file.upload.request` and binary frames).
     UploadFile {
         attachment_id: u64,
@@ -324,6 +325,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("seq", seq)
                 .field("change", change)
                 .finish_non_exhaustive(),
+            Self::FetchMessageImage { .. } => formatter.write_str("FetchMessageImage"),
             Self::UploadFile {
                 attachment_id,
                 mime_type,
@@ -397,6 +399,11 @@ pub enum BridgeEvent {
     AgentPermissionRequested {
         agent_id: String,
         request: PermissionRequest,
+    },
+    /// A response could not be delivered or confirmed before the deadline.
+    PermissionResponseFailed {
+        agent_id: String,
+        permission_id: String,
     },
     /// A live permission request was resolved or is no longer pending.
     AgentPermissionResolved {
@@ -489,8 +496,8 @@ pub enum BridgeEvent {
         draft_id: String,
         model: Option<String>,
     },
-    /// The daemon accepted composer send `send_id`, or it failed (its error is reported
-    /// separately).
+    /// The daemon accepted composer send `send_id`, or it failed or was withdrawn.
+    /// Only failures have a separate error event.
     MessageSendFinished {
         send_id: u64,
         accepted: bool,
@@ -502,6 +509,8 @@ pub enum BridgeEvent {
         error: Option<String>,
         notice: Option<ProviderNotice>,
     },
+    MessageImageLoaded { path: String, bytes: Vec<u8> },
+    MessageImageFailed { path: String },
     /// An attachment's upload finished.
     FileUploadFinished {
         attachment_id: u64,
@@ -581,6 +590,22 @@ impl BridgeHandle {
     pub fn shutdown(&self, timeout: Duration) -> bool {
         let _ = self.commands.send(BridgeCommand::Shutdown);
         self.done.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// Let integration tests drive Rune with controlled channels and the real event handler.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn composer_test_channels(
+    state: &mut crate::state::State,
+    commands: Sender<BridgeCommand>,
+    events: Receiver<BridgeEvent>,
+) -> fn(&mut crate::state::State, &mut rune::Tx) {
+    state.enter_live_mode();
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(events);
+    |state, tx| {
+        crate::live::poll(state, 0.0, tx);
     }
 }
 
@@ -1490,6 +1515,7 @@ pub(crate) enum ControlCommand {
 /// is unbounded: none may fail only because many were asked for at once (one upload per
 /// attached file).
 enum ComposerCommand {
+    FetchMessageImage { path: String },
     SendMessage(Box<OutgoingMessage>),
     CreateAgent(Box<NewAgentRequest>, Option<Box<ForkSetup>>),
     ForkContext {
@@ -1525,6 +1551,7 @@ enum ComposerLane {
         workspace_id: String,
         draft_id: String,
     },
+    Images,
     Uploads,
 }
 
@@ -1538,6 +1565,7 @@ impl ComposerCommand {
                 workspace_id: request.workspace_id.clone(),
                 draft_id: request.draft_id.clone(),
             },
+            Self::FetchMessageImage { .. } => ComposerLane::Images,
             Self::UploadFile { .. } => ComposerLane::Uploads,
         }
     }
@@ -1873,17 +1901,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
     const DISCONNECTED: &str = "The desktop is not connected to the daemon";
     match command {
         BridgeCommand::SendMessage(message) => {
-            let mut events = vec![BridgeEvent::Error {
-                title: crate::composer::FAILED_TO_SEND.to_owned(),
-                message: DISCONNECTED.to_owned(),
-            }];
-            if let Some(send_id) = message.send_id {
-                events.push(BridgeEvent::MessageSendFinished {
-                    send_id,
-                    accepted: false,
-                });
-            }
-            events
+            failed_composer_command_events(ComposerCommand::SendMessage(message), DISCONNECTED)
         }
         BridgeCommand::ForkContext { request_id, .. } => vec![BridgeEvent::ForkContextFinished {
             request_id,
@@ -1905,6 +1923,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
                 notice: None,
             }]
         }
+        BridgeCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
         BridgeCommand::UploadFile { attachment_id, .. } => vec![BridgeEvent::FileUploadFinished {
             attachment_id,
             result: Err(DISCONNECTED.to_owned()),
@@ -1941,6 +1960,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::CreateForkAgent(..)
                 | BridgeCommand::ForkContext { .. }
                 | BridgeCommand::SetAgentConfig { .. }
+                | BridgeCommand::FetchMessageImage { .. }
                 | BridgeCommand::UploadFile { .. }
                 | BridgeCommand::FetchProviders { .. }
                 | BridgeCommand::FetchDraftControls(_)),
@@ -2822,6 +2842,7 @@ async fn run_connected(
                                 &composer_commands,
                                 ComposerCommand::SendMessage(Box::new(OutgoingMessage {
                                     send_id: None,
+                                    dispatch: Default::default(),
                                     message_id: crate::composer::client_message_id(),
                                     agent_id,
                                     text,
@@ -2883,6 +2904,14 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::FetchMessageImage { path }) => {
+                            queue_composer_command(
+                                &composer_commands,
+                                ComposerCommand::FetchMessageImage { path },
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::UploadFile {
                             attachment_id,
                             path,
@@ -2939,12 +2968,20 @@ async fn run_connected(
                         }) => {
                             if control_commands
                                 .try_send(ControlCommand::RespondPermission {
-                                    agent_id,
-                                    permission_id,
+                                    agent_id: agent_id.clone(),
+                                    permission_id: permission_id.clone(),
                                     approved,
                                 })
                                 .is_err()
                             {
+                                let _ = emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::PermissionResponseFailed {
+                                        agent_id,
+                                        permission_id,
+                                    },
+                                );
                                 let _ = emit(
                                     events,
                                     waker,
@@ -3154,10 +3191,13 @@ fn queue_composer_command(
 fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Vec<BridgeEvent> {
     match command {
         ComposerCommand::SendMessage(message_to_send) => {
-            let mut events = vec![BridgeEvent::Error {
-                title: crate::composer::FAILED_TO_SEND.to_owned(),
-                message: message.to_owned(),
-            }];
+            let mut events = Vec::new();
+            if message_to_send.dispatch.fail() {
+                events.push(BridgeEvent::Error {
+                    title: crate::composer::FAILED_TO_SEND.to_owned(),
+                    message: message.to_owned(),
+                });
+            }
             if let Some(send_id) = message_to_send.send_id {
                 events.push(BridgeEvent::MessageSendFinished {
                     send_id,
@@ -3184,6 +3224,7 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
                 notice: None,
             }]
         }
+        ComposerCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
         ComposerCommand::UploadFile { attachment_id, .. } => {
             vec![BridgeEvent::FileUploadFinished {
                 attachment_id,
@@ -3404,7 +3445,10 @@ async fn composer_loop(
         while running.len() < MAX_COMPOSER_CONNECTIONS
             && let Some(lane) = ready.pop_front()
         {
-            let Some(command) = queued.get_mut(&lane).and_then(VecDeque::pop_front) else {
+            let Some(queue) = queued.get_mut(&lane) else {
+                continue;
+            };
+            let Some(command) = next_composer_command(queue, &events).await else {
                 queued.remove(&lane);
                 continue;
             };
@@ -3463,6 +3507,26 @@ async fn composer_loop(
             else => return,
         }
     }
+}
+
+/// Skip withdrawn sends without opening a connection. Report them in lane order so
+/// several restored messages join oldest first, even behind a slow upload.
+async fn next_composer_command(
+    queue: &mut VecDeque<ComposerCommand>,
+    events: &tokio_mpsc::Sender<ControlEvent>,
+) -> Option<ComposerCommand> {
+    while let Some(command) = queue.pop_front() {
+        if let ComposerCommand::SendMessage(message) = &command
+            && message.dispatch.withdrawn()
+        {
+            for event in withdrawn_send_events(message.send_id) {
+                events.send(event).await.ok()?;
+            }
+        } else {
+            return Some(command);
+        }
+    }
+    None
 }
 
 /// A composer request's outcome: its events, and the connection it ran on (`None` when none
@@ -3531,6 +3595,9 @@ async fn run_composer_command(
             change,
         } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::apply_config(&mut client, agent_id, provider, seq, change).await,
+        ))],
+        ComposerCommand::FetchMessageImage { path } => vec![ControlEvent::Emit(Box::new(
+            bridge_composer::fetch_message_image(&mut client, path).await,
         ))],
         ComposerCommand::UploadFile {
             attachment_id,
@@ -3665,10 +3732,10 @@ async fn control_loop(
                 agent_id,
                 permission_id,
                 approved,
-            } => respond_permission_control_event(&mut client, agent_id, permission_id, approved)
-                .await
-                .into_iter()
-                .collect(),
+            } => {
+                respond_permission_control_events(&mut client, &events, agent_id, permission_id, approved)
+                    .await
+            }
             ControlCommand::ListPlugins => list_plugins_control_events(&mut client).await,
             ControlCommand::EnablePlugin { plugin_id } => {
                 plugin_mutation_control_events(&mut client, plugin_id, PluginActionKind::Enable)
@@ -4300,6 +4367,18 @@ fn timeline_page_history(
     }
 }
 
+fn withdrawn_send_events(send_id: Option<u64>) -> Vec<ControlEvent> {
+    send_id
+        .into_iter()
+        .map(|send_id| {
+            ControlEvent::Emit(Box::new(BridgeEvent::MessageSendFinished {
+                send_id,
+                accepted: false,
+            }))
+        })
+        .collect()
+}
+
 /// Sends a composer message; a failure is reported, and a composer send is answered with
 /// `MessageSendFinished` either way so its draft is forgotten or put back.
 async fn send_message_control_events(
@@ -4309,11 +4388,12 @@ async fn send_message_control_events(
 ) -> Vec<ControlEvent> {
     let agent_id = message.agent_id.clone();
     let send_id = message.send_id;
+    let dispatch = message.dispatch.clone();
     let message_id = message.message_id.clone();
     let request_id = new_request_id();
     let failure =
         match bridge_composer::send_message_request(client, message, &request_id, prepared).await {
-            Ok(request) => {
+            Ok(request) if dispatch.try_dispatch() => {
                 // The daemon answers once the message is dispatched, which can first relaunch
                 // Claude for a config change: the connection's short default would give up on a
                 // send that still goes through.
@@ -4333,10 +4413,11 @@ async fn send_message_control_events(
                 }
                 failure
             }
-            Err(error) => Some(ControlEvent::agent_failed(
+            Err(error) if dispatch.fail() => Some(ControlEvent::agent_failed(
                 agent_id,
                 format!("the message's attachments could not be sent: {error}"),
             )),
+            _ => return withdrawn_send_events(send_id),
         };
     let accepted = failure.is_none();
     let mut events: Vec<ControlEvent> = failure.into_iter().collect();
@@ -4415,12 +4496,18 @@ async fn interrupt_agent_control_event(
     }
 }
 
-async fn respond_permission_control_event(
+async fn respond_permission_control_events(
     client: &mut DaemonClient,
+    events: &tokio_mpsc::Sender<ControlEvent>,
     agent_id: String,
     permission_id: String,
     approved: bool,
-) -> Option<ControlEvent> {
+) -> Vec<ControlEvent> {
+    const WAIT: Duration = Duration::from_secs(15);
+    let failed = ControlEvent::Emit(Box::new(BridgeEvent::PermissionResponseFailed {
+        agent_id: agent_id.clone(),
+        permission_id: permission_id.clone(),
+    }));
     let response = if approved {
         AgentPermissionResponse::Allow {
             selected_action_id: None,
@@ -4443,42 +4530,53 @@ async fn respond_permission_control_event(
         // A legacy host resolves the permission on the events connection and need not answer
         // this one: send only (upstream `respondToPermission`), so the serial control loop
         // does not wait out a reply that never comes before the next prompt or interrupt.
-        return client
-            .send(message)
-            .await
-            .err()
-            .map(|error| ControlEvent::agent_client_failed(agent_id, error));
+        match time::timeout(WAIT, client.send(message)).await {
+            Ok(Ok(())) => {
+                // Keep the timer on this connection's channel so it cannot affect a reconnect.
+                let events = events.clone();
+                tokio::spawn(async move {
+                    time::sleep(WAIT).await;
+                    let _ = events.send(failed).await;
+                });
+                return Vec::new();
+            }
+            Ok(Err(error)) => {
+                return vec![failed, ControlEvent::agent_client_failed(agent_id, error)];
+            }
+            Err(_) => return vec![failed],
+        }
     }
-    let result = client.request(message, &permission_id).await;
-    permission_response_event(agent_id, result)
-}
-
-/// Control event for an owned host's answer to a permission response; `None` when it was taken.
-/// The host answers the requester with `agent_permission_resolved` (upstream
-/// `respondToPermissionAndWait`), or with `rpc_error` when it could not apply the response. A
-/// timeout is not reported: the resolution still reaches the events connection.
-fn permission_response_event(
-    agent_id: String,
-    result: Result<SessionOutboundMessage, paseo_client::ClientError>,
-) -> Option<ControlEvent> {
-    match result {
-        Ok(SessionOutboundMessage::AgentPermissionResolved { .. })
-        | Err(paseo_client::ClientError::Timeout { .. }) => None,
-        Ok(_other) => Some(ControlEvent::agent_failed(
+    let error = match client
+        .request_with_timeout(message, &permission_id, WAIT)
+        .await
+    {
+        Ok(SessionOutboundMessage::AgentPermissionResolved { payload })
+            if payload.agent_id == agent_id && payload.request_id == permission_id =>
+        {
+            return vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::AgentPermissionResolved {
+                    agent_id,
+                    permission_id,
+                },
+            ))];
+        }
+        Ok(_) => ControlEvent::agent_failed(
             agent_id,
             "unexpected daemon response to the permission response",
-        )),
+        ),
         Err(paseo_client::ClientError::Rpc { code, message, .. }) => {
-            Some(ControlEvent::agent_failed(
+            ControlEvent::agent_failed(
                 agent_id,
                 format!(
                     "daemon did not accept the permission response: {}",
                     daemon_error_message(code, message)
                 ),
-            ))
+            )
         }
-        Err(error) => Some(ControlEvent::agent_client_failed(agent_id, error)),
-    }
+        Err(paseo_client::ClientError::Timeout { .. }) => return vec![failed],
+        Err(error) => ControlEvent::agent_client_failed(agent_id, error),
+    };
+    vec![failed, error]
 }
 
 async fn fetch_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory, String> {
@@ -5321,8 +5419,8 @@ pub fn permission_request_parts(
                 .description
                 .clone()
                 .or_else(|| request.title.clone())
+                .map(|detail| bounded_permission_detail(&detail))
         })
-        .map(|detail| bounded_permission_detail(&detail))
         .unwrap_or_else(|| {
             "Review this action before approving it; no permission is granted automatically."
                 .to_owned()
@@ -5352,7 +5450,7 @@ fn permission_action_detail(request: &paseo_protocol::AgentPermissionRequest) ->
 
 fn permission_tool_detail_text(detail: &ToolCallDetail) -> Option<String> {
     match detail {
-        ToolCallDetail::Shell { command, .. } => non_empty_permission_text(command),
+        ToolCallDetail::Shell { command, .. } => return permission_command(command),
         ToolCallDetail::Read { file_path, .. }
         | ToolCallDetail::Edit { file_path, .. }
         | ToolCallDetail::Write { file_path, .. } => non_empty_permission_text(file_path),
@@ -5387,12 +5485,25 @@ fn permission_tool_detail_text(detail: &ToolCallDetail) -> Option<String> {
             .or_else(|| non_empty_permission_text(worktree_path))
             .or_else(|| non_empty_permission_text(branch_name)),
     }
+    .map(|detail| bounded_permission_detail(&detail))
+}
+
+fn permission_command(command: &str) -> Option<String> {
+    let command = command.trim_end_matches('\n');
+    (!command.is_empty()).then(|| command.to_owned())
 }
 
 fn permission_input_detail(tool_name: &str, input: &BTreeMap<String, Value>) -> Option<String> {
     let tool_name = tool_name.to_ascii_lowercase();
     let relevant = if matches!(tool_name.as_str(), "bash" | "powershell" | "shell") {
-        input.get("command").and_then(Value::as_str)
+        if let Some(command) = input
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(permission_command)
+        {
+            return Some(command);
+        }
+        None
     } else if matches!(
         tool_name.as_str(),
         "edit" | "multiedit" | "write" | "read" | "notebookedit"
@@ -5408,6 +5519,7 @@ fn permission_input_detail(tool_name: &str, input: &BTreeMap<String, Value>) -> 
     relevant
         .and_then(non_empty_permission_text)
         .or_else(|| compact_permission_input(input))
+        .map(|detail| bounded_permission_detail(&detail))
 }
 
 fn compact_permission_input(input: &BTreeMap<String, Value>) -> Option<String> {
@@ -7081,6 +7193,77 @@ mod sidebar_projection_tests {
 }
 
 #[cfg(test)]
+mod composer_withdrawal_tests {
+    use super::*;
+    use crate::composer::SendDispatch;
+
+    #[test]
+    fn withdrawal_and_dispatch_are_mutually_exclusive() {
+        let send = SendDispatch::default();
+        assert!(send.try_dispatch());
+        assert!(!send.withdraw());
+        assert!(!send.try_dispatch());
+
+        let send = SendDispatch::default();
+        assert!(send.withdraw());
+        assert!(!send.try_dispatch());
+        assert!(!send.fail());
+
+        let send = SendDispatch::default();
+        let other = send.clone();
+        let stop = thread::spawn(move || other.withdraw());
+        let dispatched = send.try_dispatch();
+        assert_ne!(dispatched, stop.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn withdrawn_sends_leave_the_config_change_in_the_lane() {
+        let send = |id| {
+            ComposerCommand::SendMessage(Box::new(OutgoingMessage {
+                send_id: Some(id),
+                dispatch: Default::default(),
+                message_id: format!("msg_{id}"),
+                agent_id: "a".to_owned(),
+                text: "hello".to_owned(),
+                behavior: SendBehavior::Steer,
+                images: Vec::new(),
+                attachments: Vec::new(),
+            }))
+        };
+        let change = ComposerCommand::SetAgentConfig {
+            agent_id: "a".to_owned(),
+            provider: "claude".to_owned(),
+            seq: 9,
+            change: ConfigChange::Mode("plan".to_owned()),
+        };
+        let mut queue = VecDeque::from([send(1), change, send(2)]);
+        for command in &queue {
+            assert_eq!(command.lane(), ComposerLane::Agent("a".to_owned()));
+            if let ComposerCommand::SendMessage(message) = command {
+                assert!(message.dispatch.withdraw());
+            }
+        }
+        let (events, mut received) = tokio_mpsc::channel(4);
+        assert!(matches!(
+            next_composer_command(&mut queue, &events).await,
+            Some(ComposerCommand::SetAgentConfig { seq: 9, .. })
+        ));
+        assert_eq!(received.len(), 1);
+        assert!(next_composer_command(&mut queue, &events).await.is_none());
+        for id in [1, 2] {
+            assert!(matches!(
+                received.try_recv(),
+                Ok(ControlEvent::Emit(event)) if *event == BridgeEvent::MessageSendFinished {
+                    send_id: id,
+                    accepted: false,
+                }
+            ));
+        }
+        assert!(received.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod disconnected_command_tests {
     use std::sync::mpsc::channel;
 
@@ -7103,6 +7286,7 @@ mod disconnected_command_tests {
             },
             BridgeCommand::SendMessage(Box::new(OutgoingMessage {
                 send_id: Some(3),
+                dispatch: Default::default(),
                 message_id: "msg_test".to_owned(),
                 agent_id: "agent-1".to_owned(),
                 text: "hello".to_owned(),

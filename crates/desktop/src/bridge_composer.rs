@@ -28,7 +28,8 @@ use crate::bridge::BridgeEvent;
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE,
-    ProviderCatalog, ProviderNotice, SendBehavior, ThinkingChoice, ToggleControl, UploadedFile,
+    ProviderCatalog, ProviderNotice, SendBehavior, SendDispatch, ThinkingChoice, ToggleControl,
+    UploadedFile,
 };
 use crate::timeline::NoticeLevel;
 
@@ -95,15 +96,19 @@ impl PreparedSends {
 }
 
 /// Reads (off the runtime's worker threads) the images of a message and uploads or encodes
-/// them.
+/// them. A withdrawn send can leave a prefix of completed uploads for an unchanged retry.
 async fn prepare_images(
     client: &mut DaemonClient,
     images: Vec<ComposerImage>,
-) -> Result<PreparedImages, String> {
+    prepared: &mut PreparedImages,
+    dispatch: Option<&SendDispatch>,
+) -> Result<(), String> {
     let upload = client.supports_uploaded_image_attachments();
-    let mut prepared = PreparedImages::default();
     let mut inline_bytes = 0_usize;
-    for image in images {
+    for image in images.into_iter().skip(prepared.uploaded.len()) {
+        if dispatch.is_some_and(SendDispatch::withdrawn) {
+            break;
+        }
         let (file_name, bytes) = match image.source {
             ImageSource::Bytes(bytes) => (image_file_name(&image.mime_type), bytes.to_vec()),
             ImageSource::Path(path) => {
@@ -114,6 +119,9 @@ async fn prepare_images(
                 (name, read_file(path).await?)
             }
         };
+        if dispatch.is_some_and(SendDispatch::withdrawn) {
+            break;
+        }
         if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES {
             return Err(format!("{file_name} is larger than 50 MB"));
         }
@@ -130,6 +138,13 @@ async fn prepare_images(
                 path: file.path,
                 role: Some(UploadedFileRole::Image),
             });
+            #[cfg(debug_assertions)]
+            if prepared.uploaded.len() == 1
+                && let Some(gate) = dispatch.and_then(|send| send.pause_after_upload.as_ref())
+            {
+                gate.wait().await;
+                gate.wait().await;
+            }
         } else {
             let data = composer::base64_encode(&bytes);
             inline_bytes = inline_bytes.saturating_add(data.len());
@@ -144,7 +159,7 @@ async fn prepare_images(
             });
         }
     }
-    Ok(prepared)
+    Ok(())
 }
 
 /// Upstream `resolveUploadedImageFileName` for an image without a file name: `image.<subtype>`.
@@ -212,16 +227,16 @@ pub(crate) async fn send_message_request(
     prepared: &Mutex<PreparedSends>,
 ) -> Result<SessionInboundMessage, String> {
     let lock = || prepared.lock().unwrap_or_else(PoisonError::into_inner);
-    let earlier = take_prepared(&mut lock().by_message, &message.message_id);
-    let images = match earlier {
-        Some(images) => images,
-        None => prepare_images(client, message.images).await?,
-    };
-    keep_prepared(
-        &mut lock().by_message,
-        message.message_id.clone(),
-        images.clone(),
-    );
+    let mut images = take_prepared(&mut lock().by_message, &message.message_id).unwrap_or_default();
+    let result = prepare_images(client, message.images, &mut images, Some(&message.dispatch)).await;
+    if !images.uploaded.is_empty() {
+        keep_prepared(
+            &mut lock().by_message,
+            message.message_id.clone(),
+            images.clone(),
+        );
+    }
+    result?;
     let PreparedImages {
         inline: images,
         uploaded,
@@ -296,10 +311,14 @@ pub(crate) async fn create_agent(
     let earlier = take_prepared(&mut lock().by_creation, &requested_id);
     let images = match earlier {
         Some(images) => images,
-        None => match prepare_images(client, std::mem::take(&mut request.images)).await {
-            Ok(prepared) => prepared,
-            Err(message) => return failed(message),
-        },
+        None => {
+            let mut images = PreparedImages::default();
+            let sources = std::mem::take(&mut request.images);
+            if let Err(message) = prepare_images(client, sources, &mut images, None).await {
+                return failed(message);
+            }
+            images
+        }
     };
     keep_prepared(
         &mut lock().by_creation,
@@ -607,6 +626,85 @@ pub(crate) async fn apply_config(
         error,
         notice,
     }
+}
+
+pub(crate) async fn fetch_message_image(client: &mut DaemonClient, path: String) -> BridgeEvent {
+    match read_message_image(client, path.trim()).await {
+        Some(bytes) => BridgeEvent::MessageImageLoaded { path, bytes },
+        None => BridgeEvent::MessageImageFailed { path },
+    }
+}
+
+async fn read_message_image(client: &mut DaemonClient, path: &str) -> Option<Vec<u8>> {
+    // Resolve the daemon's filesystem root independently of the desktop's OS.
+    let cwd = if path.starts_with('/') {
+        "/".to_owned()
+    } else if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        "~".to_owned()
+    } else if let [drive, b':', b'/' | b'\\', ..] = path.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        format!("{}:/", char::from(*drive))
+    } else {
+        let mut parts = path.strip_prefix("\\\\")?.split('\\');
+        let host = parts.next().filter(|s| !s.is_empty())?;
+        let share = parts.next().filter(|s| !s.is_empty())?;
+        format!("\\\\{host}\\{share}")
+    };
+    let request_id = new_request_id();
+    let request = paseo_protocol::FileExplorerRequest {
+        cwd,
+        path: Some(path.to_owned()),
+        mode: "file".into(),
+        request_id: request_id.clone(),
+        accept_binary: None,
+        // DaemonClient uses connect_async defaults (16 MiB frame, 64 MiB message).
+        // 4 * ceil(11 MiB / 3) = 15,379,116 bytes, leaving >1 MiB for JSON.
+        max_bytes: Some(11 * 1024 * 1024),
+    };
+    let SessionOutboundMessage::FileExplorerResponse { payload } = client
+        .request_with_timeout(
+            SessionInboundMessage::FileExplorer(Box::new(request)),
+            &request_id,
+            Duration::from_secs(30),
+        )
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let file = payload.file?;
+    if payload.error.is_some() || file.encoding != "base64" {
+        return None;
+    }
+    decode_image_content(&file.content?)
+}
+
+fn decode_image_content(content: &str) -> Option<Vec<u8>> {
+    let digits = content.trim_end_matches('=');
+    if !content.len().is_multiple_of(4) || content.len() - digits.len() > 2 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(content.len() / 4 * 3);
+    let mut bits = 0u16;
+    let mut count = 0;
+    for digit in digits.bytes() {
+        let value = match digit {
+            b'A'..=b'Z' => digit - b'A',
+            b'a'..=b'z' => digit - b'a' + 26,
+            b'0'..=b'9' => digit - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u16::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    (bits & ((1 << count) - 1) == 0).then_some(bytes)
 }
 
 /// `file.upload.request` plus the file's binary frames.

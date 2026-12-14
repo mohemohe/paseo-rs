@@ -49,6 +49,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = composer::drain_picked_files(state);
+    changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
     let mut stick_timeline_to_bottom = false;
     loop {
@@ -66,6 +67,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 };
                 state.fail_pending_fork();
                 state.fail_in_flight_sidebar_requests(STOPPED);
+                state.permission_responses.clear();
                 state.bridge_events = None;
                 composer::fail_in_flight(state, STOPPED);
                 state.fail_in_flight_plugin_requests(
@@ -84,8 +86,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     ConnectionStatus::Disconnected { reason } => Some(reason.clone()),
                     _ => None,
                 };
+                state.permission_responses.clear();
                 state.connection = status;
                 if connected {
+                    composer::retry_message_images(state);
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
@@ -207,6 +211,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.finish_thought(&agent_id);
                 state.upsert_live_permission(&agent_id, &request);
             }
+            BridgeEvent::PermissionResponseFailed {
+                agent_id,
+                permission_id,
+            } => {
+                state.permission_responses.remove(&(agent_id, permission_id));
+            }
             BridgeEvent::AgentPermissionResolved {
                 agent_id,
                 permission_id,
@@ -272,6 +282,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 notice,
             } => {
                 composer::finish_config_change(state, &agent_id, seq, error, notice);
+            }
+            BridgeEvent::MessageImageLoaded { path, bytes } => {
+                composer::finish_message_image(state, path, Some(bytes));
+            }
+            BridgeEvent::MessageImageFailed { path } => {
+                composer::finish_message_image(state, path, None);
             }
             BridgeEvent::FileUploadFinished {
                 attachment_id,

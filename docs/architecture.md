@@ -30,12 +30,14 @@ Every `paseo-rs` invocation creates a Tokio multi-thread runtime in its own proc
 
 The Rune UI thread only renders and drains in-memory channels in its `poll` hook. Live work runs elsewhere:
 
-1. `paseo-desktop-bridge`: an OS thread that owns a two-worker Tokio runtime (workers named `paseo-desktop-bridge-tokio`). It resolves the endpoint, optionally starts an in-process daemon, and keeps the daemon connections: one for subscriptions and events, one for control requests (agent and timeline fetches, interrupts, permission answers, the provider catalogue, plugin catalog/RPC traffic), and composer connections for sends, uploads, agent creation and config changes (up to four requests at once, in order per agent, per draft and among uploads).
+1. `paseo-desktop-bridge`: an OS thread that owns a two-worker Tokio runtime (workers named `paseo-desktop-bridge-tokio`). It resolves the endpoint, optionally starts an in-process daemon, and keeps the daemon connections: one for subscriptions and events, one for control requests (agent and timeline fetches, interrupts, permission answers, the provider catalogue, plugin catalog/RPC traffic), and composer connections for sends, uploads, sent-image downloads, agent creation and config changes (up to four requests at once, in order per agent, per draft, among uploads and separately among image downloads).
 2. `paseo-desktop-plugin-panels`: an OS thread that supervises plugin client runtimes and decodes catalog bundles.
 3. `paseo-plugin-ui-<id>`: one Boa thread per plugin client runtime. Bounded runtime shutdown may use a short-lived `paseo-plugin-ui-shutdown` helper thread.
 4. `paseo-file-picker`: a short-lived thread per opened file dialog (the composer's 画像を追加 / ファイルをアップロード), which hands the picked paths back to the UI thread.
 
 The UI thread and bridge exchange owned messages over standard channels, with a Rune waker to schedule redraws. Plugin trees reach the UI as owned values; presses go back as handler IDs plus a tree revision, and stale revisions are rejected. When the desktop starts its own in-process daemon, that daemon's service tasks and any Claude child processes belong to the desktop process, and the daemon is shut down when the desktop quits.
+
+Each composer send shares an atomic state with its pending row. Stop can withdraw it until the bridge claims dispatch immediately before issuing the message request. The bridge finishes an upload already in progress, retains completed image references for an unchanged retry, and reports withdrawals in lane order. The interrupt travels independently on the control connection.
 
 The live bridge is installed only in the non-headless startup path (`paseo_desktop::start`). The headless scene spec has no setup hook, so scene snapshots and tree dumps do no network, daemon, agent, or plugin work.
 

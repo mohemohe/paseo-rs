@@ -158,7 +158,8 @@ fn bare_bash_request(
     }
 }
 
-fn assert_permission_card_rendered(projection: PermissionRequest, expected_detail: &str) {
+fn assert_permission_card_rendered(projection: PermissionRequest, expected_detail: &str) -> f32 {
+    let scroll_key = format!("permission-scroll-{}-{}", projection.agent_id, projection.id);
     let mut state = State::default();
     state.live_mode = true;
     state.workspaces[0].agents[0]
@@ -172,12 +173,28 @@ fn assert_permission_card_rendered(projection: PermissionRequest, expected_detai
     );
     runtime.frame(0.0);
     assert!(runtime.find("permission-card").is_some());
-    let detail_text = runtime
+    let detail = runtime
         .elements()
         .into_iter()
         .find(|element| element.key.as_deref() == Some("permission-detail"))
-        .and_then(|element| element.text);
-    assert!(detail_text.as_deref() == Some(expected_detail));
+        .expect("permission detail");
+    assert_eq!(detail.text.as_deref(), Some(expected_detail));
+    let scroll = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(scroll_key.as_str()))
+        .expect("permission scroll area");
+    assert!(detail.rect[2] <= scroll.rect[2]);
+    detail.rect[3]
+}
+
+#[test]
+fn unbroken_shell_argument_wraps_inside_the_permission_scroll_area() {
+    let command = format!("echo {}", "x".repeat(3_000));
+    let request = bare_bash_request(input_with_command(&command), None);
+    let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
+    let height = assert_permission_card_rendered(projection, &command);
+    assert!(height > 200.0, "long argument must wrap beyond the viewport");
 }
 
 #[test]
@@ -196,8 +213,36 @@ fn permission_detail_is_bounded_at_character_granularity() {
     let request = bare_bash_request(input_with_command(&command), None);
     let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
 
+    assert_eq!(projection.detail, command);
+
+    let request = bare_bash_request(
+        input_with_command(&command),
+        Some(ToolCallDetail::Plan {
+            text: "界".repeat(1_100),
+        }),
+    );
+    let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
     assert!(projection.detail.chars().count() == 1_000);
     assert!(projection.detail.ends_with('…'));
+}
+
+#[test]
+fn long_multiline_shell_permission_reaches_the_card_in_full() {
+    let command = format!(
+        "{}printf unique-end-marker  ",
+        "  echo こんにちは\n".repeat(120)
+    );
+    let detail = ToolCallDetail::Shell {
+        command: format!("{command}\n\n"),
+        cwd: None,
+        output: None,
+        exit_code: OptionalNullable::Missing,
+    };
+    for parsed in [Some(detail), None] {
+        let request = bare_bash_request(input_with_command(&command), parsed);
+        let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
+        assert_permission_card_rendered(projection, &command);
+    }
 }
 
 #[test]

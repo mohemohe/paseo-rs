@@ -1365,6 +1365,70 @@ fn base64_matches_the_standard_alphabet() {
 }
 
 #[test]
+fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
+    let (mut state, received) = live_state();
+    open_new_agent_tab(&mut state);
+    let model = "claude-sonnet-5-5";
+    apply_change(&mut state, ConfigChange::Model(Some(model.to_owned())));
+    apply_change(&mut state, ConfigChange::Thinking(Some("high".to_owned())));
+    let key = state.selected_composer_key().unwrap();
+    assert_eq!(view_of(&state).model_label, "Sonnet 5.5");
+    drain(&received);
+
+    for menu in [ShellMenu::ComposerModel, ShellMenu::ComposerThinking] {
+        state.open_menu = Some(menu);
+        state.connection = ConnectionStatus::Disconnected {
+            reason: "closed".to_owned(),
+        };
+        fail_in_flight(&mut state, "closed");
+        assert!(state.open_menu.is_none());
+        assert!(state.compose.catalog.is_none());
+        catalog_loaded(&mut state, ProviderCatalog::mock_claude());
+        catalog_failed(&mut state);
+        assert!(state.compose.catalog.is_none());
+        assert!(view_of(&state).models.is_empty());
+
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "127.0.0.1:0".to_owned(),
+        };
+        ensure_draft_controls(&mut state);
+        assert!(matches!(
+            drain(&received).as_slice(),
+            [BridgeCommand::FetchProviders { .. }]
+        ));
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(view_of(&rt.state).models.is_empty());
+    assert!(rt.elements().iter().any(|element| {
+        element.key.as_deref() == Some("composer-model")
+            && element.label.as_deref() == Some("モデルを変更: claude-sonnet-5-5 · 読み込み中")
+    }));
+    assert!(rt.elements().iter().any(|element| {
+        element.key.as_deref() == Some("composer-thinking")
+            && element.label.as_deref() == Some("思考モード: 読み込み中")
+    }));
+    for trigger in ["composer-model", "composer-thinking"] {
+        rt.click(trigger);
+        assert!(rt.state.open_menu.is_none());
+    }
+    let draft = &rt.state.compose.drafts[&key];
+    assert_eq!(draft.model.as_deref(), Some(model));
+    assert_eq!(draft.thinking_option_id.as_deref(), Some("high"));
+
+    let mut next = ProviderCatalog::mock_claude();
+    next.models[0].id = "new-model".to_owned();
+    next.models.truncate(1);
+    rt.update(move |state, _| catalog_loaded(state, next));
+    let view = view_of(&rt.state);
+    assert!(!view.model_loading);
+    assert_eq!(view.models.len(), 1);
+    assert_eq!(view.models[0].id, "new-model");
+    assert_eq!(view.model_id.as_deref(), Some(model));
+    assert_eq!(view.thinking_id.as_deref(), Some("high"));
+}
+
+#[test]
 fn a_loading_catalogue_is_asked_for_again_until_ready() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
@@ -1379,7 +1443,14 @@ fn a_loading_catalogue_is_asked_for_again_until_ready() {
         loading: true,
         ..ProviderCatalog::default()
     };
-    rt.update(move |state, _| catalog_loaded(state, loading));
+    rt.update(move |state, _| {
+        state.compose.catalog = None;
+        ensure_catalog(state);
+        catalog_loaded(state, loading);
+    });
+    let view = view_of(&rt.state);
+    assert!(view.model_loading);
+    assert!(view.model_label.contains("読み込み中"));
     drain(&received);
 
     rt.update(|state, tx| retry_failed_requests(state, 10.0, tx));
@@ -1634,6 +1705,82 @@ fn a_draft_sent_clears_its_composer_and_a_failure_puts_the_draft_back() {
 }
 
 #[test]
+fn thumbnail_glyph_only_appears_for_failed_decodes() {
+    let mut valid = tiny_png();
+    // Complete the fixture's PNG header with a one-pixel IDAT and IEND.
+    valid.extend_from_slice(&[
+        0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]);
+    for (bytes, failed) in [(valid, false), (b"garbage".to_vec(), true)] {
+        let (mut state, _) = live_state();
+        add_image_bytes(&mut state, Arc::from(bytes));
+        let thumbnail = state.compose.thumbnails.values().next().expect("thumbnail");
+        let image = thumbnail.image.as_ref().expect("decode handle");
+        assert_eq!(image.wait().is_err(), failed);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.elements().iter().any(|el| el.label.as_deref() == Some("画像を読み込めません")),
+            failed
+        );
+    }
+}
+
+#[test]
+fn message_images_deduplicate_and_retry_after_disconnect() {
+    let (mut state, received) = live_state();
+    let path = "/remote/shot.png".to_owned();
+    let entries = [crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "shot.png".into(),
+        }],
+        ..Default::default()
+    }];
+    load_message_thumbnails(&mut state, &entries);
+    load_message_thumbnails(&mut state, &entries);
+    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    fail_in_flight(&mut state, "offline");
+    finish_message_image(&mut state, path.clone(), None);
+    assert!(state.compose.message_thumbnails.is_empty());
+    retry_message_images(&mut state);
+    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    finish_message_image(&mut state, path.clone(), None);
+    let thumbnail = &state.compose.message_thumbnails[&path];
+    assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
+    assert!(thumbnail.failed());
+    fail_in_flight(&mut state, "offline again");
+    retry_message_images(&mut state);
+    assert!(drain(&received).is_empty(), "completed errors stay local");
+}
+
+#[test]
+fn poll_rebuilds_a_rendered_thumbnail_on_decode_failure_once() {
+    let (mut state, _received) = live_state();
+    add_image_bytes(&mut state, Arc::from(&b"invalid png"[..]));
+    let key = state.selected_composer_key().unwrap();
+    let id = state.compose.attachments[&key][0].id;
+    // Hold the decode result back until the first frame, independent of worker speed.
+    let image = state.compose.thumbnails.get_mut(&id).unwrap().image.take().unwrap();
+    let mut rt = runtime(state);
+    let glyph = |rt: &Runtime<State>| rt.elements().iter().any(|e| {
+        e.label.as_deref() == Some("画像を読み込めません")
+    });
+    rt.frame(0.0);
+    assert!(!glyph(&rt));
+    assert!(image.wait().is_err());
+    rt.update(move |state, tx| {
+        state.compose.thumbnails.get_mut(&id).unwrap().image = Some(image);
+        assert!(crate::live::poll(state, 0.0, tx));
+        assert!(!poll_thumbnail_errors(&mut state.compose));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(glyph(&rt));
+}
+
+#[test]
 fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
     let (mut state, _received) = live_state();
     let agent = state
@@ -1658,12 +1805,11 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
     });
     let entries = agent.timeline.clone();
     load_message_thumbnails(&mut state, &entries);
-    assert!(
-        state
-            .compose
-            .message_thumbnails
-            .contains_key("/nonexistent/uploads/upload_1/shot.png")
-    );
+    let path = "/nonexistent/uploads/upload_1/shot.png";
+    assert!(!state.compose.message_thumbnails.contains_key(path));
+    finish_message_image(&mut state, path.into(), None);
+    let thumbnail = &state.compose.message_thumbnails[path];
+    assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
     let mut rt = runtime(state);
     rt.frame(0.0);
     let inside = |row: &str| {
@@ -1688,6 +1834,9 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
             .any(|element| element.label.as_deref() == Some("shot.png")),
         "the image's thumbnail"
     );
+    assert!(inside("image-only")
+        .iter()
+        .any(|element| element.label.as_deref() == Some("画像を読み込めません")));
     assert!(
         inside("files-only")
             .iter()
@@ -1818,6 +1967,129 @@ fn stream_selected(state: &mut State) {
     let workspace_id = state.selected_workspace.clone();
     let agent_id = state.selected_agent.clone();
     state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Streaming);
+}
+
+#[test]
+fn escape_restores_only_undispatched_sends_in_order_once() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    let key = rt.state.selected_composer_key().unwrap();
+    let active = send_with_file(&mut rt, &received, "already dispatched");
+    let dispatched = rt.state.compose.pending_sends[&active].dispatch.clone();
+    assert!(dispatched.try_dispatch());
+    let first = send_with_file(&mut rt, &received, "first");
+    let second = send_with_file(&mut rt, &received, "second");
+
+    rt.update(|state, tx| assert!(crate::on_key(state, &KeyEvent::from(Key::Escape), tx)));
+    assert_eq!(interrupts(&received), 1);
+    assert!(!dispatched.withdrawn());
+    for id in [first, second] {
+        let pending = &rt.state.compose.pending_sends[&id];
+        assert!(pending.dispatch.withdrawn());
+        assert!(!pending.dispatch.try_dispatch());
+    }
+    rt.update(move |state, _| {
+        message_send_finished(state, active, true);
+        message_send_finished(state, first, false);
+        message_send_finished(state, second, false);
+        // Late completions cannot put either message back again.
+        message_send_finished(state, first, false);
+        message_send_finished(state, second, true);
+    });
+    assert_eq!(rt.state.composer.text, "first\n\nsecond");
+    assert_eq!(rt.state.compose.attachments[&key].len(), 2);
+    let rows = pending_rows(&rt.state, &key.agent_id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "already dispatched");
+    assert!(rt.state.visible_error.is_none());
+}
+
+#[test]
+fn app_escape_withdraws_an_idle_upload_without_composer_focus() {
+    let (mut state, received) = live_state();
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    state.set_agent_status(&workspace, &agent, AgentStatus::Idle);
+    let mut rt = runtime(state);
+    let id = send_with_file(&mut rt, &received, "pending");
+    rt.update(|state, tx| assert!(crate::on_key(state, &KeyEvent::from(Key::Escape), tx)));
+    assert!(rt.state.compose.pending_sends[&id].dispatch.withdrawn());
+    assert_eq!(interrupts(&received), 0);
+}
+
+#[test]
+fn idle_escape_withdraws_before_new_input_without_interrupting() {
+    let (mut state, received) = live_state();
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    state.set_agent_status(&workspace, &agent, AgentStatus::Idle);
+    let mut rt = runtime(state);
+    let key = rt.state.selected_composer_key().unwrap();
+    let first = send_with_file(&mut rt, &received, "first");
+    let second = send_with_file(&mut rt, &received, "second");
+    rt.frame(0.0);
+    rt.click(view::COMPOSER_INPUT_KEY);
+    assert!(can_withdraw(&rt.state));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(interrupts(&received), 0);
+    let a = rt.state.compose.pending_sends[&first].attachments[0].clone();
+    let b = rt.state.compose.pending_sends[&second].attachments[0].id;
+    let first_id = a.id;
+    rt.update(move |state, _| {
+        assert!(state.compose.pending_sends[&first].dispatch.withdrawn());
+        assert!(state.compose.pending_sends[&second].dispatch.withdrawn());
+        state.selected_composer_mut().replace_text("newer".to_owned());
+        add_image_bytes(state, Arc::from(&b"png"[..]));
+        let key = state.selected_composer_key().unwrap();
+        state.compose.attachments.get_mut(&key).unwrap().push(a);
+        for id in [first, second, first] {
+            message_send_finished(state, id, false);
+        }
+    });
+    assert_eq!(rt.state.composer.text, "first
+
+second
+
+newer");
+    assert_eq!(rt.state.composer.anchor, rt.state.composer.text.len());
+    assert_eq!(rt.state.composer.focus, rt.state.composer.anchor);
+    let list = &rt.state.compose.attachments[&key];
+    assert_eq!(list.len(), 3);
+    assert_eq!((list[0].id, list[1].id), (first_id, b));
+    assert_ne!(list[2].id, first_id);
+}
+
+#[test]
+fn interrupt_preserves_other_agents_and_merges_newer_input() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    let first = send_with_file(&mut rt, &received, "other agent");
+    rt.update(|state, _| {
+        select_agent(state, "ws-paseo", "agent-review");
+        stream_selected(state);
+    });
+    drain(&received);
+    let second = send_with_file(&mut rt, &received, "withdraw me");
+    rt.update(|state, _| {
+        state
+            .selected_composer_mut()
+            .replace_text("newer".to_owned());
+        crate::state::interrupt_selected_agent(state);
+    });
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::InterruptAgent { agent_id }] if agent_id == "agent-review"
+    ));
+    let other = &rt.state.compose.pending_sends[&first];
+    assert!(other.dispatch.try_dispatch());
+    assert!(rt.state.compose.pending_sends[&second].dispatch.withdrawn());
+    rt.update(move |state, _| message_send_finished(state, second, false));
+    assert_eq!(rt.state.composer.text, "withdraw me\n\nnewer");
+    assert!(pending_rows(&rt.state, "agent-review").is_empty());
+    assert_eq!(pending_rows(&rt.state, "agent-claude").len(), 1);
 }
 
 /// The focused element's path (a text area focuses its inner input, under the composer's key).
@@ -2063,6 +2335,118 @@ fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
         .find(|toggle| toggle.key == "fast_mode")
         .map(|toggle| toggle.value);
     assert_eq!(after, before.map(|value| !value));
+}
+
+#[test]
+fn folded_model_menu_keeps_agent_settings_reachable() {
+    for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0] {
+        let mut state = State::default();
+        stream_selected(&mut state);
+        let window = width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
+        let mut rt = Runtime::new(state, view, (window, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let rect = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let row = rect("composer-toolbar");
+        assert_eq!(rect("composer-box")[2], width, "{row:?}");
+        assert_eq!(rt.find("composer-context").is_some(), row[2] >= 128.0);
+        if width == 68.0 {
+            // Rune's 420 pt window minimum leaves less than three buttons can occupy.
+            assert_eq!(row[2], 48.0);
+            continue;
+        }
+        if width < 214.0 {
+            let controls = rect("composer-controls");
+            let model = rect("composer-model");
+            assert!(model[0] + model[2] <= controls[0] + controls[2]);
+        }
+        for key in ["composer-attach", "composer-model", "interrupt", "composer-context"] {
+            if key == "composer-context" && row[2] < 128.0 {
+                continue;
+            }
+            let [x, y, w, h] = rect(key);
+            assert!(
+                x >= row[0] && x + w <= row[0] + row[2],
+                "{key} {:?} {row:?}",
+                rect(key)
+            );
+            assert!(y >= row[1] && y + h <= row[1] + row[3]);
+        }
+        if width >= 310.0 {
+            for key in ["composer-thinking", "composer-mode", "composer-features"] {
+                let [x, _, w, _] = rect(key);
+                assert!(x >= row[0] && x + w <= row[0] + row[2], "{key}");
+            }
+            continue;
+        }
+        assert_eq!(rect("composer-model")[2] == 28.0, width < 214.0);
+        for key in [
+            "composer-thinking",
+            "composer-mode",
+            "composer-features",
+            "composer-toggle-fast_mode",
+        ] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+        let fast = |state: &State| {
+            view_of(state)
+                .toggles
+                .iter()
+                .find(|toggle| toggle.key == "fast_mode")
+                .unwrap()
+                .value
+        };
+        let before = fast(&rt.state);
+        for key in [
+            "composer-thinking-low",
+            "composer-mode-plan",
+            "composer-feature-fast_mode",
+        ] {
+            rt.click("composer-model");
+            assert!(rt.find("composer-model-claude-opus-5-5").is_some());
+            rt.click(key);
+            assert!(rt.state.open_menu.is_none(), "{key}");
+        }
+        let controls = view_of(&rt.state);
+        assert_eq!(controls.thinking_id.as_deref(), Some("low"));
+        assert_eq!(controls.mode_id.as_deref(), Some("plan"));
+        assert_ne!(fast(&rt.state), before);
+    }
+}
+
+#[test]
+fn folded_effort_is_disabled_while_loading() {
+    let (mut state, _received) = live_state();
+    state.compose.catalog = None;
+    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.click("composer-model");
+    assert!(rt.find("composer-thinking-loading").is_some());
+    rt.click("composer-thinking-loading");
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+}
+
+#[test]
+fn folded_settings_without_a_model_catalogue_still_offer_mode_and_features() {
+    let mut state = State::default();
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    state.agent_mut(&workspace, &agent).unwrap().config.provider = "other".to_owned();
+    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.click("composer-model");
+    assert!(rt.find("composer-thinking-low").is_none());
+    assert!(rt.find("composer-feature-fast_mode").is_some());
+    rt.click("composer-mode-plan");
+    assert_eq!(view_of(&rt.state).mode_id.as_deref(), Some("plan"));
 }
 
 #[test]
