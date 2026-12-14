@@ -1440,7 +1440,8 @@ fn timeline_item_identity(item: &Value) -> Option<String> {
     }
 }
 
-fn is_timeline_turn_trigger(item: &Value) -> bool {
+/// A user or daemon-delivered prompt, or a switch to a new provider.
+pub fn is_timeline_turn_trigger(item: &Value) -> bool {
     match item_type(item) {
         "user_message" | "provider_switch" => true,
         "tool_call" => matches!(
@@ -1463,7 +1464,8 @@ fn continues_timeline_turn(
     next_turn_id: Option<&str>,
     next_is_trigger: bool,
 ) -> bool {
-    if previous_turn_id.is_some() || next_turn_id.is_some() {
+    // A missing ID falls back to visible triggers (protocol/timeline-turn.ts).
+    if previous_turn_id.is_some() && next_turn_id.is_some() {
         return previous_turn_id == next_turn_id;
     }
     !next_is_trigger
@@ -4529,6 +4531,15 @@ mod tests {
         object_key_utf16_len, object_key_utf16_units, parse_json_document, parse_json_number_value,
         serialize_exact_json_value, truncate_utf16_units_with_cost,
     };
+
+    #[test]
+    fn footer_walk_uses_triggers_when_a_turn_id_is_missing() {
+        assert!(super::continues_timeline_turn(Some("a"), None, false));
+        assert!(super::continues_timeline_turn(None, Some("a"), false));
+        assert!(!super::continues_timeline_turn(Some("a"), None, true));
+        assert!(!super::continues_timeline_turn(Some("a"), Some("b"), false));
+        assert!(super::continues_timeline_turn(Some("a"), Some("a"), true));
+    }
 
     #[test]
     fn integer_form_numbers_fall_back_to_finite_floats_on_overflow() {

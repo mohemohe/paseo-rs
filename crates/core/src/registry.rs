@@ -2,14 +2,16 @@ use crate::atomic_file::{
     AtomicFileOperations, AtomicPublication, SystemAtomicFileOperations,
     write_file_atomic_with_publication_check,
 };
-use crate::paths::{are_equivalent_paths, last_path_segment};
+use crate::paths::{are_equivalent_paths, last_path_segment, normalize_path_for_identity};
 use crate::storage_json::{RequiredNullable, optional_nonnull};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+pub mod workspace_labels;
 
 pub type JsonObject = Map<String, Value>;
 
@@ -174,6 +176,9 @@ pub trait RegistryRecord: Clone + Serialize + DeserializeOwned + PartialEq {
     fn archived_at(&self) -> Option<&str>;
     fn set_archived_at(&mut self, value: Option<String>);
     fn set_updated_at(&mut self, value: String);
+    fn references_checkout(&self, _root: &Path) -> bool {
+        false
+    }
     fn validate(&self) -> Result<(), String> {
         Ok(())
     }
@@ -195,6 +200,11 @@ impl RegistryRecord for ProjectRecord {
 }
 
 impl RegistryRecord for WorkspaceRecord {
+    fn references_checkout(&self, root: &Path) -> bool {
+        std::iter::once(&self.cwd)
+            .chain(&self.worktree_root)
+            .any(|path| Path::new(&normalize_path_for_identity(path)).starts_with(root))
+    }
     fn id(&self) -> &str {
         &self.workspace_id
     }
@@ -213,7 +223,9 @@ impl RegistryRecord for WorkspaceRecord {
 }
 
 struct Cache<T> {
+    removing: HashSet<PathBuf>,
     loaded: bool,
+    mutations_blocked: bool,
     baseline: Option<Vec<u8>>,
     order: Vec<String>,
     records: HashMap<String, T>,
@@ -222,7 +234,9 @@ struct Cache<T> {
 impl<T> Default for Cache<T> {
     fn default() -> Self {
         Self {
+            removing: HashSet::new(),
             loaded: false,
+            mutations_blocked: false,
             baseline: None,
             order: Vec::new(),
             records: HashMap::new(),
@@ -361,6 +375,20 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
         staged_order: Vec<String>,
         staged_records: HashMap<String, T>,
     ) -> io::Result<()> {
+        if staged_order == state.order && staged_records == state.records {
+            return Ok(());
+        }
+        self.persist_staged(state, staged_order, staged_records)
+    }
+
+    /// Label transactions must durably write both files, even if the
+    /// workspace cache already matches a rollback image.
+    fn persist_staged(
+        &self,
+        state: &mut Cache<T>,
+        staged_order: Vec<String>,
+        staged_records: HashMap<String, T>,
+    ) -> io::Result<()> {
         let mut operations = SystemAtomicFileOperations::new();
         self.commit_staged_with_operations(
             state,
@@ -387,8 +415,8 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
         operations: &mut dyn AtomicFileOperations,
         after_stage: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        if staged_order == state.order && staged_records == state.records {
-            return Ok(());
+        if state.mutations_blocked {
+            return Err(io::Error::other(workspace_labels::STORAGE_UNCERTAIN));
         }
         let serialized = Self::serialize(&staged_order, &staged_records)?;
         let expected_baseline = state.baseline.clone();
@@ -419,6 +447,7 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
         record.validate().map_err(io_invalid)?;
         self.ensure()?;
         let mut state = self.lock();
+        Self::check_removal(&state, &record)?;
         let mut staged_order = state.order.clone();
         let mut staged_records = state.records.clone();
         let id = record.id().to_owned();
@@ -427,6 +456,18 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
         }
         staged_records.insert(id, record);
         self.commit_staged(&mut state, staged_order, staged_records)
+    }
+
+    fn check_removal(state: &Cache<T>, record: &T) -> io::Result<()> {
+        if record.archived_at().is_none()
+            && state
+                .removing
+                .iter()
+                .any(|root| record.references_checkout(root))
+        {
+            return Err(io::Error::other("Workspace checkout is being removed"));
+        }
+        Ok(())
     }
 
     fn update_with_locked(
@@ -440,6 +481,7 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
         };
         update(&mut record);
         record.validate().map_err(io_invalid)?;
+        Self::check_removal(state, &record)?;
         let staged_order = state.order.clone();
         let mut staged_records = state.records.clone();
         staged_records.insert(id.to_owned(), record.clone());
@@ -542,6 +584,41 @@ impl RegistryPaths {
 
 pub type ProjectRegistry = FileBackedRegistry<ProjectRecord>;
 pub type WorkspaceRegistry = FileBackedRegistry<WorkspaceRecord>;
+
+/// Keep new workspace and agent registrations out of a checkout during Git
+/// removal without holding the registry mutex while running Git.
+pub struct CheckoutRemoval<'a> {
+    registry: &'a WorkspaceRegistry,
+    root: PathBuf,
+}
+
+impl Drop for CheckoutRemoval<'_> {
+    fn drop(&mut self) {
+        self.registry.lock().removing.remove(&self.root);
+    }
+}
+
+impl WorkspaceRegistry {
+    /// The caller supplies the canonical checkout root. Reserve before reading
+    /// active records so resolving their real paths never holds the cache lock.
+    pub fn reserve_checkout_removal(&self, root: &Path) -> io::Result<Option<CheckoutRemoval<'_>>> {
+        if !self.lock().removing.insert(root.to_owned()) {
+            return Ok(None);
+        }
+        let reservation = CheckoutRemoval {
+            registry: self,
+            root: root.to_owned(),
+        };
+        if self
+            .list_active()?
+            .iter()
+            .any(|record| record.references_checkout(root))
+        {
+            return Ok(None);
+        }
+        Ok(Some(reservation))
+    }
+}
 
 pub fn apply_metadata_patch(metadata: &mut JsonObject, patch: JsonObject) {
     for (key, value) in patch {
@@ -856,6 +933,27 @@ mod tests {
         staged_order.push(record.workspace_id.clone());
         staged_records.insert(record.workspace_id.clone(), record);
         (staged_order, staged_records)
+    }
+
+    #[test]
+    fn checkout_removal_excludes_new_references_until_release() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = WorkspaceRegistry::new(temp.path().join("workspaces.json"));
+        let root = temp.path().canonicalize()?.join("tree");
+        fs::create_dir(&root)?;
+        let mut sibling = workspace();
+        sibling.cwd = root.join("src").to_string_lossy().into_owned();
+        registry.upsert(sibling.clone())?;
+        assert!(registry.reserve_checkout_removal(&root)?.is_none());
+        registry.archive(&sibling.workspace_id, "2026-01-02T00:00:00Z")?;
+        let removal = registry.reserve_checkout_removal(&root)?.unwrap();
+        assert!(registry.clone().unarchive(&sibling.workspace_id).is_err());
+        assert!(registry.clone().upsert(sibling.clone()).is_err());
+        registry.upsert(workspace())?;
+        assert_eq!(registry.list_active()?.len(), 1);
+        drop(removal);
+        assert!(registry.unarchive(&sibling.workspace_id)?);
+        Ok(())
     }
 
     #[test]

@@ -519,11 +519,27 @@ fn parse_git_worktree_entries(output: &str) -> Vec<GitWorktreeEntry> {
     entries
 }
 
-fn has_paseo_worktree_metadata(worktree_root: &Path) -> bool {
+/// A placement hint. Deletion also requires checking the repository's worktree registration.
+pub fn has_paseo_worktree_metadata(worktree_root: &Path) -> bool {
     let Ok(git_dir) = git_dir_for_worktree_root(worktree_root) else {
         return false;
     };
-    let Ok(text) = fs::read_to_string(git_dir.join("paseo").join("worktree.json")) else {
+    has_paseo_worktree_metadata_in_git_dir(&git_dir)
+}
+
+/// Check the creation marker in a specific Git registration. A symlink to
+/// another registration's marker does not establish ownership of this one.
+pub fn has_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> bool {
+    let directory = git_dir.join("paseo");
+    let path = directory.join("worktree.json");
+    if !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+    {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
