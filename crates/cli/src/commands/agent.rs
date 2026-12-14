@@ -233,6 +233,7 @@ async fn existing_run_workspace(
     let message = SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
         request_id: request_id.clone(),
         filter: Some(WorkspaceDirectoryFilter {
+            cwd: None,
             query: Some(id.to_owned()),
             project_id: None,
             id_prefix: None,
