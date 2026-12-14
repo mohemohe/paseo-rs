@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use paseo_client::{
-    ClientIdentity, DaemonClient, agent_config_apply_request, agent_fork_context_request,
-    list_provider_models_request, new_request_id, provider_controls_list_request,
-    providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
-    set_agent_thinking_request,
+    ClientError, ClientIdentity, DaemonClient, agent_config_apply_request,
+    agent_fork_context_request, list_provider_models_request, new_request_id,
+    provider_controls_list_request, providers_snapshot_request, refresh_agent_request,
+    set_agent_mode_request, set_agent_model_request, set_agent_thinking_request,
 };
 use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
 use paseo_protocol::{
@@ -403,6 +403,33 @@ async fn composer_flow_against_the_paseo_rs_daemon() {
         .await
         .expect("shutdown timed out")
         .expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn upstream_refresh_rejects_an_unknown_agent() {
+    let Some((_, listen, _)) = interop::upstream() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut client = connect(&listen, home.path()).await;
+    let id = new_request_id();
+    let request = refresh_agent_request(&id, &new_request_id());
+    let result = timeout(TEST_TIMEOUT, client.request(request, &id))
+        .await
+        .expect("refresh timed out");
+    client.close().await;
+    let Err(ClientError::Rpc {
+        request_id,
+        request_type,
+        code,
+        ..
+    }) = result
+    else {
+        panic!("expected rpc_error, got {result:?}");
+    };
+    assert_eq!(request_id, id);
+    assert_eq!(request_type.as_deref(), Some("refresh_agent_request"));
+    assert_eq!(code.as_deref(), Some("agent_refresh_failed"));
 }
 
 #[tokio::test]
