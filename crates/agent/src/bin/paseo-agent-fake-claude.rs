@@ -223,6 +223,13 @@ fn run() -> Result<(), String> {
                 == Some("initialize")
         })
         .ok_or_else(|| "first stdin frame was not an initialize control request".to_string())?;
+    if script == "subagents" {
+        for flag in ["forwardSubagentText", "perTaskStopAffordance"] {
+            if first["request"][flag] != true {
+                return Err(format!("missing initialize flag {flag}"));
+            }
+        }
+    }
     if script == "initialize-silent" {
         std::thread::sleep(Duration::from_millis(hold_open_ms()));
         return Ok(());
@@ -426,6 +433,36 @@ fn run() -> Result<(), String> {
                     }
                 }
                 match script.as_str() {
+                    "subagents" => emit_subagent_turn(user_uuid)?,
+                    "context-usage" => {
+                        emit_system_init(user_uuid, true)?;
+                        let usage = json!({"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4});
+                        emit_many_one_write(&[
+                            json!({"type":"stream_event","uuid":stream_event_uuid(turn_sequence,1),"session_id":SESSION_ID,"event":{"type":"message_start","message":{"id":"msg","model":"test-model","usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}}}),
+                            json!({"type":"stream_event","uuid":stream_event_uuid(turn_sequence,2),"session_id":SESSION_ID,"event":{"type":"message_delta","usage":{"output_tokens":4}}}),
+                            json!({"type":"assistant","uuid":"snapshot","session_id":SESSION_ID,"message":{"id":"msg","model":"test-model","content":[],"usage":usage}}),
+                            json!({"type":"system","subtype":"status","permissionMode":"plan"}),
+                            json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"post_tokens":7}}),
+                            json!({"type":"result","subtype":"success","uuid":"result","session_id":SESSION_ID,"user_message_uuid":user_uuid,"is_error":false,"usage":usage,"modelUsage":{"test-model":{"contextWindow":1000000}}}),
+                        ])?;
+                    }
+                    "non-utf8-final-result" => {
+                        let assistant = json!({
+                            "type":"assistant", "uuid":"assistant-final", "session_id":SESSION_ID,
+                            "user_message_uuid":user_uuid, "parent_tool_use_id":null,
+                            "message":{"id":"msg-final","role":"assistant","model":"claude-sonnet-4-5",
+                                "content":[{"type":"text","text":"Hello world"}],"stop_reason":"end_turn"}
+                        });
+                        let result = json!({
+                            "type":"result", "subtype":"success", "is_error":false,
+                            "result":"done", "uuid":"result-final", "session_id":SESSION_ID,
+                            "user_message_uuid":user_uuid
+                        });
+                        let mut stdout = io::stdout().lock();
+                        stdout.write_all(b"\xff\n").map_err(|e| e.to_string())?;
+                        write!(stdout, "{assistant}\n{result}").map_err(|e| e.to_string())?;
+                        return stdout.flush().map_err(|e| e.to_string());
+                    }
                     "deferred-untagged-result" => {
                         if deferred_first_user_uuid.is_none() {
                             emit_system_init(user_uuid, true)?;
@@ -668,6 +705,13 @@ fn run() -> Result<(), String> {
                         request_id,
                         frame.get("request").unwrap_or(&Value::Null),
                     )?;
+                } else if subtype == "stop_task" && script == "subagents" {
+                    emit_many_one_write(&[
+                        json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{}}}),
+                        json!({"type":"system","subtype":"task_notification","session_id":SESSION_ID,
+                            "task_id":frame["request"]["task_id"],"tool_use_id":"toolu_bash_1","status":"stopped"}),
+                        json!({"type":"system","subtype":"background_tasks_changed","session_id":SESSION_ID,"tasks":[]}),
+                    ])?;
                 } else if subtype == "interrupt" {
                     let first_interrupt = !interrupted_once;
                     interrupted_once = true;
@@ -1193,6 +1237,58 @@ fn emit_stream_reply(user_uuid: &str, partial: bool, turn_sequence: u64) -> Resu
         }),
         false,
     )
+}
+
+fn emit_subagent_turn(user_uuid: &str) -> Result<(), String> {
+    emit_system_init(user_uuid, true)?;
+    let assistant = |id: &str, parent: Option<&str>, block: Value| {
+        json!({
+            "type":"assistant","uuid":id,"session_id":SESSION_ID,"user_message_uuid":user_uuid,
+            "parent_tool_use_id":parent,
+            "message":{"role":"assistant","model":session_model(),"id":id,"content":[block]}
+        })
+    };
+    emit_many_one_write(&[
+        assistant(
+            "launch-task",
+            None,
+            json!({
+                "type":"tool_use","id":"toolu_task_1","name":"Task",
+                "input":{"description":"Inspect files","prompt":"List the files","subagent_type":"general-purpose"}
+            }),
+        ),
+        json!({"type":"system","subtype":"task_started","session_id":SESSION_ID,
+            "task_type":"local_agent","task_id":"agent-1","tool_use_id":"toolu_task_1",
+            "description":"Inspect files","prompt":"List the files","subagent_type":"general-purpose"}),
+        assistant(
+            "child-text",
+            Some("toolu_task_1"),
+            json!({"type":"text","text":"Child found README.md"}),
+        ),
+        assistant(
+            "launch-bash",
+            None,
+            json!({
+                "type":"tool_use","id":"toolu_bash_1","name":"Bash",
+                "input":{"description":"Wait briefly","command":"sleep 20","run_in_background":true}
+            }),
+        ),
+        json!({"type":"system","subtype":"task_started","session_id":SESSION_ID,
+            "task_type":"local_bash","task_id":"bash-1","tool_use_id":"toolu_bash_1"}),
+        json!({"type":"system","subtype":"background_tasks_changed","session_id":SESSION_ID,
+            "tasks":[{"task_type":"local_bash","task_id":"bash-1"}]}),
+        json!({"type":"system","subtype":"task_notification","session_id":SESSION_ID,
+            "task_id":"agent-1","tool_use_id":"toolu_task_1","status":"completed"}),
+        json!({"type":"user","uuid":"task-result","session_id":SESSION_ID,"parent_tool_use_id":null,
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_task_1",
+                "content":"Inspection complete","is_error":false}]}}),
+        assistant(
+            "parent-text",
+            None,
+            json!({"type":"text","text":"Parent finished"}),
+        ),
+    ])?;
+    emit_result(user_uuid, true, false)
 }
 
 fn emit_stream_tool_turn(user_uuid: &str, turn_sequence: u64) -> Result<(), String> {

@@ -1193,6 +1193,17 @@ async fn run_actor(
                         explicitly_settled_result =
                             settle_result_turns(&shared, &result.consumed_user_message_uuids());
                     }
+                    if let ClaudeInboundFrame::SystemStatus {
+                        permission_mode: Some(mode),
+                        ..
+                    } = &frame
+                        && crate::ClaudePermissionMode::parse(mode).is_ok()
+                    {
+                        // Include host-initiated switches in the baseline before observing Claude's status.
+                        let mut state = lock_control(&shared.control);
+                        translator.set_current_mode(state.current_mode.clone());
+                        state.observe_mode(mode);
+                    }
                     let translated = translator.translate_frame(&frame);
                     let result_cleanup_tool_ids = translator.take_result_cleanup_tool_ids();
                     resolve_permissions_for_tool_use_ids(
@@ -1255,51 +1266,11 @@ async fn run_actor(
                     .await;
                 }
             }
-            ActorInput::StdoutEof => {
-                stdout_eof = true;
-                if !shared.closing.load(Ordering::SeqCst)
-                    && !failed
-                    && let Some((code, signal)) = exit_status
-                {
-                    await_stderr_flush(&shared).await;
-                    let error = unexpected_end_error(&shared, code, signal);
-                    fail_protocol(
-                        &shared,
-                        &events,
-                        &process_command,
-                        &mut translator,
-                        error,
-                        exit_status,
-                    )
-                    .await;
-                }
-                // If the waiter has not reported yet, defer classification. Pipe
-                // EOF and process exit are separate events; classifying here would
-                // race nonzero exits and misreport them as plain EOF.
-                if exit_status.is_some() {
-                    break;
-                }
-            }
+            ActorInput::StdoutEof => stdout_eof = true,
             ActorInput::Exited(code, signal) => {
                 exit_status = Some((code, signal));
                 if !matches!(shared.state(), ClaudeProcessState::ProtocolFailed { .. }) {
                     shared.set_state(ClaudeProcessState::Exited { code, signal });
-                }
-                if stdout_eof {
-                    if !shared.closing.load(Ordering::SeqCst) && !failed {
-                        await_stderr_flush(&shared).await;
-                        let error = unexpected_end_error(&shared, code, signal);
-                        fail_protocol(
-                            &shared,
-                            &events,
-                            &process_command,
-                            &mut translator,
-                            error,
-                            exit_status,
-                        )
-                        .await;
-                    }
-                    break;
                 }
             }
             ActorInput::WaitFailed(message) => {
@@ -1328,6 +1299,33 @@ async fn run_actor(
             }
         }
 
+        // The waiter can report exit before the reader delivers a buffered
+        // final result. Only classify the exit once both notifications arrive.
+        if stdout_eof && let Some((code, signal)) = exit_status {
+            if !shared.closing.load(Ordering::SeqCst) && !failed {
+                if code == Some(0)
+                    && signal.is_none()
+                    && translator.has_settled_result()
+                    && shared.user_turn_ids().is_empty()
+                {
+                    cancel_pending_controls(&shared, &events, "Claude session ended");
+                    shared.close_stdin();
+                } else {
+                    await_stderr_flush(&shared).await;
+                    let error = unexpected_end_error(&shared, code, signal);
+                    fail_protocol(
+                        &shared,
+                        &events,
+                        &process_command,
+                        &mut translator,
+                        error,
+                        exit_status,
+                    )
+                    .await;
+                }
+            }
+            break;
+        }
         if second_notification_deadline.is_none()
             && (stdout_eof || exit_status.is_some() || wait_failed)
         {
@@ -1335,6 +1333,7 @@ async fn run_actor(
                 Some(tokio::time::Instant::now() + END_NOTIFICATION_WAIT);
         }
     }
+    emit_translator_events(&shared, &events, translator.finish_subagents());
 }
 
 fn settle_result_turns(shared: &Arc<SharedSession>, consumed_turns: &[String]) -> bool {
@@ -1693,12 +1692,6 @@ fn handle_frame(
 ) -> FrameControlEffect {
     let mut control_effect = FrameControlEffect::None;
     match frame {
-        ClaudeInboundFrame::SystemStatus {
-            permission_mode: Some(mode),
-            ..
-        } => {
-            lock_control(&shared.control).observe_mode(mode);
-        }
         ClaudeInboundFrame::ControlRequest(request) => match &request.request {
             ClaudeControlRequestInner::CanUseTool(can_use_tool) => {
                 if translator.canceled_tool_evidence_contains(&can_use_tool.tool_use_id) {
@@ -1971,21 +1964,14 @@ fn unexpected_end_error(
     }
 }
 
-async fn fail_protocol(
-    shared: &Arc<SharedSession>,
+fn cancel_pending_controls(
+    shared: &SharedSession,
     events: &UnboundedSender<AgentStreamEvent>,
-    process_command: &UnboundedSender<ProcessCommand>,
-    translator: &mut ClaudeEventTranslator,
-    error: ClaudeError,
-    exit_status: Option<(Option<i32>, Option<i32>)>,
+    reason: &str,
 ) {
-    translator.release_tool_state_for_close();
-    shared.set_state(ClaudeProcessState::ProtocolFailed {
-        error: error.to_string(),
-    });
     let permissions = {
         let mut state = lock_control(&shared.control);
-        state.fail_all(&error.to_string())
+        state.fail_all(reason)
     };
     for permission in permissions {
         let _ = events.send(AgentStreamEvent::PermissionResolved {
@@ -1998,6 +1984,22 @@ async fn fail_protocol(
             },
         });
     }
+}
+
+async fn fail_protocol(
+    shared: &Arc<SharedSession>,
+    events: &UnboundedSender<AgentStreamEvent>,
+    process_command: &UnboundedSender<ProcessCommand>,
+    translator: &mut ClaudeEventTranslator,
+    error: ClaudeError,
+    exit_status: Option<(Option<i32>, Option<i32>)>,
+) {
+    emit_translator_events(shared, events, translator.finish_subagents());
+    translator.release_tool_state_for_close();
+    shared.set_state(ClaudeProcessState::ProtocolFailed {
+        error: error.to_string(),
+    });
+    cancel_pending_controls(shared, events, &error.to_string());
     let diagnostic = match &error {
         ClaudeError::UnexpectedEof { stderr_tail, .. }
         | ClaudeError::UnexpectedExit { stderr_tail, .. } => {
@@ -2289,6 +2291,54 @@ mod tests {
             "the unconsumed third prompt must remain active: {:?}",
             shared.state()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clean_exit_requires_a_settled_result_in_either_notification_order() {
+        for exit_first in [false, true] {
+            for (code, settled) in [(0, true), (1, true), (0, false)] {
+                let shared = test_shared();
+                begin_test_turn(&shared, "turn-fast");
+                if !settled {
+                    shared.begin_user_turn("turn-pending".into());
+                }
+                let (input, actor, mut events) = spawn_test_actor_with_events(shared.clone());
+                if exit_first {
+                    input.send(ActorInput::Exited(Some(code), None)).unwrap();
+                }
+                input
+                    .send(ActorInput::Frame(successful_result_frame("turn-fast")))
+                    .unwrap();
+                input.send(ActorInput::StdoutEof).unwrap();
+                if !exit_first {
+                    input.send(ActorInput::Exited(Some(code), None)).unwrap();
+                }
+                drop(input);
+                actor.await.unwrap();
+                let clean = settled && code == 0;
+                assert_eq!(
+                    matches!(
+                        shared.state(),
+                        ClaudeProcessState::Exited {
+                            code: Some(0),
+                            signal: None
+                        }
+                    ),
+                    clean
+                );
+                assert_eq!(
+                    matches!(shared.state(), ClaudeProcessState::ProtocolFailed { .. }),
+                    !clean
+                );
+                let mut failures = 0;
+                while let Ok(event) = events.try_recv() {
+                    if matches!(event, AgentStreamEvent::TurnFailed { .. }) {
+                        failures += 1;
+                    }
+                }
+                assert_eq!(failures, usize::from(!clean));
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
