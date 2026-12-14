@@ -223,6 +223,7 @@ async fn teardown_daemon(runtime: Arc<DaemonRuntime>) {
 
 async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     let _ = runtime.shutdown_tx.send_replace(true);
+    runtime.services.provider_installation.shutdown().await;
 
     let (accept_task, heartbeat) = {
         let mut tasks = runtime.tasks.lock().await;

@@ -7,6 +7,7 @@ use paseo_protocol::{
     ListProviderCatalogRequestPayload, ProviderControlsListRequestPayload,
     ProviderDiagnosticRequestPayload, ProviderDraftConfig,
     ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
+    ProviderInstallationUpdateRequestPayload, ProviderInstallationUpdateSubscribeRequestPayload,
     RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
     SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
     SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelDefinition,
@@ -324,6 +325,32 @@ impl crate::DaemonClient {
             ProviderInstallationCheckUpdatesRequestPayload {
                 provider: provider.to_owned(),
                 refresh,
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
+
+    /// `provider.installation.update.request` (upstream `updateProvider`).
+    pub fn provider_installation_update_request(
+        request_id: &str,
+        provider: &str,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationUpdate(Box::new(
+            ProviderInstallationUpdateRequestPayload {
+                provider: provider.to_owned(),
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
+
+    /// `provider.installation.update.subscribe.request` (upstream `observeProviderUpdates`).
+    pub fn provider_installation_update_subscribe_request(
+        request_id: &str,
+        provider: &str,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(Box::new(
+            ProviderInstallationUpdateSubscribeRequestPayload {
+                provider: provider.to_owned(),
                 request_id: request_id.to_owned(),
             },
         ))

@@ -1,4 +1,4 @@
-//! Exercise the daemon.read provider RPCs with a temporary launcher and offline release feed.
+//! Exercise provider RPCs with a temporary shell launcher and offline release feed.
 #![cfg(unix)]
 
 use std::fs;
@@ -18,6 +18,10 @@ type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const INSPECT: &str = "provider.installation.inspect";
 const CHECK: &str = "provider.installation.check_updates";
 const DIAGNOSTIC: &str = "provider_diagnostic";
+const UPDATE: &str = "provider.installation.update";
+const SUBSCRIBE: &str = "provider.installation.update.subscribe";
+const PROGRESS: &str = "provider.installation.update.progress";
+const CLEARED: &str = "provider.installation.update.cleared";
 
 fn write_launcher(path: &Path) {
     fs::write(
@@ -27,12 +31,27 @@ fn write_launcher(path: &Path) {
 shift
 case "$*" in
     --version)
+        echo probe >> "$CLAUDE_CONFIG_DIR/probes"
         if [ -f "$CLAUDE_CONFIG_DIR/stderr" ]; then
             cat "$CLAUDE_CONFIG_DIR/version" >&2
         else
             cat "$CLAUDE_CONFIG_DIR/version"
         fi ;;
     "auth status") echo "Signed in for testing" ;;
+    update)
+        cd "$CLAUDE_CONFIG_DIR" || exit 2
+        echo run >> runs
+        if [ -f stop ]; then kill -TERM "$$"; fi
+        if [ -f flood ]; then
+            cat flood
+            echo tail
+        fi
+        printf 'starting\n\343'
+        echo warning >&2
+        while [ -f hold ]; do sleep 0.02; done
+        printf '\201\202\n'
+        echo finished > done
+        if [ -f fail ]; then exit 3; fi ;;
     *) exit 1 ;;
 esac
 "#,
@@ -72,14 +91,20 @@ async fn start(
     .start_with_release_fetcher(fetch)
     .await
     .unwrap();
+    let client = connect(&handle, "installation-test", false, "daemon.read").await;
+    (handle, client)
+}
+
+async fn connect(handle: &DaemonHandle, id: &str, modern: bool, permission: &str) -> Client {
     let (mut client, _) = connect_async(format!("ws://{}/ws", handle.local_addr()))
         .await
         .unwrap();
     client
         .send(Message::text(
             json!({
-                "type":"hello", "clientId":"installation-test", "clientType":"cli",
-                "protocolVersion":1, "sessionPermissions":["daemon.read"]
+                "type":"hello", "clientId":id, "clientType":"cli",
+                "protocolVersion":1, "sessionPermissions":[permission],
+                "capabilities":{"owned_subscriptions":modern}
             })
             .to_string(),
         ))
@@ -90,7 +115,16 @@ async fn start(
         status["payload"]["features"]["providerInstallation"], true,
         "{status}"
     );
-    (handle, client)
+    client
+}
+
+async fn send(client: &mut Client, message: Value) {
+    client
+        .send(Message::text(
+            json!({"type":"session","message":message}).to_string(),
+        ))
+        .await
+        .unwrap();
 }
 
 async fn rpc(client: &mut Client, operation: &str, provider: &str, refresh: bool) -> Value {
@@ -101,12 +135,7 @@ async fn rpc(client: &mut Client, operation: &str, provider: &str, refresh: bool
     if refresh {
         message["refresh"] = json!(true);
     }
-    client
-        .send(Message::text(
-            json!({"type":"session","message":message}).to_string(),
-        ))
-        .await
-        .unwrap();
+    send(client, message).await;
     let response = receive(client).await;
     assert_eq!(
         response["type"],
@@ -120,6 +149,255 @@ async fn rpc(client: &mut Client, operation: &str, provider: &str, refresh: bool
         assert_eq!(payload.get("error"), Some(&Value::Null), "{payload}");
     }
     payload.clone()
+}
+
+#[tokio::test]
+async fn update_is_shared_streams_deltas_and_invalidates_reads_after_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let exe = home.join("claude");
+    write_launcher(&exe);
+    fs::write(home.join("hold"), "").unwrap();
+    fs::write(home.join("version"), "2.0.0 (Claude Code)").unwrap();
+    let calls = AtomicUsize::new(0);
+    let (handle, mut reader) = start(home, move |_| {
+        Ok(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            "3.0.0"
+        } else {
+            "2.0.0"
+        }
+        .to_owned())
+    })
+    .await;
+    assert_eq!(
+        rpc(&mut reader, CHECK, "claude", false).await["updateCheck"]["status"],
+        "available"
+    );
+    let mut observer = connect(&handle, "observer", true, "daemon.read").await;
+    let sub = rpc(&mut observer, SUBSCRIBE, "claude", false).await;
+    assert_eq!(sub.get("update"), Some(&Value::Null));
+    assert!(sub["subscriptionId"].is_string());
+    let mut manager = connect(&handle, "manager", true, "daemon.manage").await;
+    let running = rpc(&mut manager, UPDATE, "claude", false).await["update"].clone();
+    let op = &running["operation"];
+    assert_eq!(op["status"], "running");
+    assert!(uuid::Uuid::parse_str(op["id"].as_str().unwrap()).is_ok());
+    assert!(op["startedAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(running["output"], json!([]));
+    assert_eq!(progress(&mut observer, &sub).await, running);
+    let mut output = Vec::new();
+    while output.len() < 3 {
+        let delta = progress(&mut observer, &sub).await;
+        assert_eq!(delta["operation"], *op);
+        assert_eq!(delta["output"].as_array().unwrap().len(), 1);
+        output.push(delta["output"][0].clone());
+    }
+    assert_eq!(
+        output[0],
+        json!({"type":"message","text":format!("Running {} --wrapper update\n", exe.display())})
+    );
+    assert!(output.contains(&json!({"type":"stdout","text":"starting\n"})));
+    assert!(output.contains(&json!({"type":"stderr","text":"warning\n"})));
+
+    manager.close(None).await.unwrap();
+    let mut other = connect(&handle, "other", false, "daemon.manage").await;
+    let current = json!({"operation":op,"output":output});
+    assert_eq!(
+        rpc(&mut other, UPDATE, "claude", false).await["update"],
+        current
+    );
+    let mut late = connect(&handle, "late", true, "daemon.read").await;
+    let second = rpc(&mut late, SUBSCRIBE, "claude", false).await;
+    assert_eq!(second["update"], current);
+    assert_ne!(second["subscriptionId"], sub["subscriptionId"]);
+    fs::remove_file(home.join("hold")).unwrap();
+    let delta = progress(&mut observer, &sub).await;
+    assert_eq!(delta["output"], json!([{"type":"stdout","text":"あ\n"}]));
+    output.push(delta["output"][0].clone());
+    assert_eq!(progress(&mut late, &second).await, delta);
+    let settled = progress(&mut observer, &sub).await;
+    assert_eq!(progress(&mut late, &second).await, settled);
+    assert_eq!(settled["output"], json!([]));
+    let done = &settled["operation"];
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["id"], op["id"]);
+    assert_eq!(done["startedAt"], op["startedAt"]);
+    assert!(done["finishedAt"].is_string());
+    assert_eq!(
+        done["message"],
+        "Claude Code is updated. New agents use the new version; running agents keep theirs until restarted."
+    );
+    assert_eq!(fs::read_to_string(home.join("runs")).unwrap(), "run\n");
+    assert_eq!(
+        rpc(&mut reader, CHECK, "claude", false).await["updateCheck"]["status"],
+        "current"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("probes")).unwrap(),
+        "probe\nprobe\n"
+    );
+    let snapshot = rpc(&mut observer, SUBSCRIBE, "claude", false).await;
+    assert_eq!(
+        snapshot["update"],
+        json!({"operation":done,"output":output})
+    );
+    handle.shutdown().await.unwrap();
+}
+
+async fn progress(client: &mut Client, sub: &Value) -> Value {
+    let frame = receive(client).await;
+    assert_eq!(frame["type"], PROGRESS, "{frame}");
+    let payload = &frame["payload"];
+    assert_eq!(payload["subscriptionId"], sub["subscriptionId"]);
+    assert_eq!(payload["provider"], "claude");
+    assert!(payload.get("requestId").is_none());
+    json!({"operation":payload["operation"], "output":payload["output"]})
+}
+
+#[tokio::test]
+async fn failed_updates_clear_only_on_refresh_and_release_stops_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let exe = home.join("claude");
+    let (handle, mut reader) = start(home, |_| Ok("2.0.0".into())).await;
+    let mut manager = connect(&handle, "manager", true, "daemon.manage").await;
+    let mut observer = connect(&handle, "observer", true, "daemon.read").await;
+    let sub = rpc(&mut observer, SUBSCRIBE, "claude", false).await;
+    for (mode, reason, refresh) in [
+        ("missing", "Claude Code is not installed".to_owned(), CHECK),
+        (
+            "fail",
+            format!("{} --wrapper update exited with code 3", exe.display()),
+            INSPECT,
+        ),
+        (
+            "stop",
+            format!("{} --wrapper update stopped by SIGTERM", exe.display()),
+            CHECK,
+        ),
+    ] {
+        if mode == "fail" {
+            write_launcher(&exe);
+            fs::write(home.join("version"), "2.0.0 (Claude Code)").unwrap();
+        }
+        fs::write(home.join(mode), "").unwrap();
+        let start = rpc(&mut manager, UPDATE, "claude", false).await["update"].clone();
+        assert_eq!(start["operation"]["status"], "running");
+        assert_eq!(progress(&mut observer, &sub).await, start);
+        let failed = loop {
+            let delta = progress(&mut observer, &sub).await;
+            if delta["operation"]["status"] != "running" {
+                break delta;
+            }
+        };
+        assert_eq!(failed["output"], json!([]));
+        let op = &failed["operation"];
+        assert_eq!(op["id"], start["operation"]["id"]);
+        assert_eq!(op["status"], "failed");
+        assert_eq!(op["message"], reason);
+        rpc(&mut reader, refresh, "claude", false).await;
+        let mut late = connect(&handle, mode, true, "daemon.read").await;
+        let latest = rpc(&mut late, SUBSCRIBE, "claude", false).await;
+        assert_eq!(latest["update"]["operation"], *op);
+        send(&mut late, json!({"type":"subscription.release.request","requestId":"release","subscriptionId":latest["subscriptionId"]})).await;
+        assert_eq!(
+            receive(&mut late).await["type"],
+            "subscription.release.response"
+        );
+        rpc(&mut reader, refresh, "claude", true).await;
+        assert_eq!(
+            receive(&mut observer).await,
+            json!({
+                "type":CLEARED, "payload":{"provider":"claude","operationId":op["id"],"subscriptionId":sub["subscriptionId"]}
+            })
+        );
+        assert_eq!(
+            rpc(&mut late, SUBSCRIBE, "claude", false)
+                .await
+                .get("update"),
+            Some(&Value::Null)
+        );
+    }
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_snapshot_keeps_bounded_tail_and_shutdown_aborts_the_updater() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_launcher(&home.join("claude"));
+    fs::write(home.join("hold"), "").unwrap();
+    fs::write(home.join("flood"), "🚀".repeat(40_000)).unwrap();
+    let (handle, _reader) = start(home, |_| panic!("unexpected release lookup")).await;
+    let mut observer = connect(&handle, "observer", true, "daemon.read").await;
+    let sub = rpc(&mut observer, SUBSCRIBE, "claude", false).await;
+    let mut manager = connect(&handle, "manager", true, "daemon.manage").await;
+    rpc(&mut manager, UPDATE, "claude", false).await;
+    let mut stdout = String::new();
+    while !stdout.ends_with("starting\n") {
+        let delta = progress(&mut observer, &sub).await;
+        assert_eq!(delta["operation"]["status"], "running");
+        for entry in delta["output"].as_array().unwrap() {
+            if entry["type"] == "stdout" {
+                stdout.push_str(entry["text"].as_str().unwrap());
+            }
+        }
+    }
+    assert_eq!(stdout, format!("{}tail\nstarting\n", "🚀".repeat(40_000)));
+    let mut late = connect(&handle, "late", true, "daemon.read").await;
+    let update = rpc(&mut late, SUBSCRIBE, "claude", false).await["update"].clone();
+    assert_eq!(update["truncated"], true);
+    let output = update["output"].as_array().unwrap();
+    let units: usize = output
+        .iter()
+        .map(|entry| entry["text"].as_str().unwrap().encode_utf16().count())
+        .sum();
+    assert!(units <= 65_536);
+    let retained: String = output
+        .iter()
+        .filter(|entry| entry["type"] == "stdout")
+        .map(|entry| entry["text"].as_str().unwrap())
+        .collect();
+    assert!(retained.contains('🚀') && stdout.ends_with(&retained));
+
+    handle.shutdown().await.unwrap();
+    fs::remove_file(home.join("hold")).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!home.join("done").exists(), "updater survived shutdown");
+}
+
+#[tokio::test]
+async fn update_permissions_legacy_and_unsupported_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, mut reader) = start(dir.path(), |_| panic!("unexpected release lookup")).await;
+    send(
+        &mut reader,
+        json!({"type":format!("{SUBSCRIBE}.request"),"requestId":"legacy","provider":"claude"}),
+    )
+    .await;
+    assert_eq!(
+        receive(&mut reader).await,
+        json!({
+            "type":format!("{SUBSCRIBE}.response"),
+            "payload":{"provider":"claude","requestId":"legacy","update":null,"error":"Provider update observation requires owned subscriptions"}
+        })
+    );
+    send(
+        &mut reader,
+        json!({"type":format!("{UPDATE}.request"),"requestId":"denied","provider":"claude"}),
+    )
+    .await;
+    let denied = receive(&mut reader).await;
+    assert_eq!(denied["type"], "rpc_error");
+    assert_eq!(denied["payload"]["code"], "access_denied");
+    let mut manager = connect(&handle, "manager", true, "daemon.manage").await;
+    assert_eq!(
+        rpc(&mut manager, UPDATE, "other", false)
+            .await
+            .get("update"),
+        Some(&Value::Null)
+    );
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]

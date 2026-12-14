@@ -1554,18 +1554,27 @@ pub(crate) async fn dispatch(
             )
             .await;
         }
-        // Only the wire types are supported until update execution and subscriptions land.
-        SessionInboundMessage::ProviderInstallationUpdate(_)
-        | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_) => {
-            if let Some(id) = inbound_request_id(&message) {
-                ctx.send_rpc_error(
-                    id,
-                    Some(inbound_message_type(&message).to_owned()),
-                    "Provider updates are not supported",
-                    Some("unsupported_request".to_owned()),
-                )
+        SessionInboundMessage::ProviderInstallationUpdate(request) => {
+            let result = services
+                .provider_installation
+                .update(&services.agent, &request.provider)
                 .await;
-            }
+            let (update, error) = installation_result(result);
+            ctx.send_session(SessionOutboundMessage::ProviderInstallationUpdateResponse {
+                payload: Box::new(paseo_protocol::ProviderInstallationUpdateResponsePayload {
+                    provider: request.provider,
+                    request_id: request.request_id,
+                    update,
+                    error,
+                }),
+            })
+            .await;
+        }
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(request) => {
+            services
+                .provider_installation
+                .subscribe(&ctx, *request)
+                .await;
         }
         SessionInboundMessage::ListProviderModels(payload) => {
             services

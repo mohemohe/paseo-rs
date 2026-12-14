@@ -1,8 +1,7 @@
-//! Claude's read-only diagnostic and installation operations. Keep one cache per
-//! daemon and invalidate it when the provider launcher or reported version changes.
-use std::collections::BTreeMap;
+//! Daemon-wide provider installation reads, update operations and observers.
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,15 +10,27 @@ use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
     ProviderInstallation, ProviderInstallationInspection as Inspection,
-    ProviderInstallationUpdateCheck as Check,
+    ProviderInstallationUpdate as Update, ProviderInstallationUpdateCheck as Check,
+    ProviderInstallationUpdateClearedPayload as Cleared,
+    ProviderInstallationUpdateOperation as Operation, ProviderInstallationUpdateOutput as Output,
+    ProviderInstallationUpdateOutputType as OutputType,
+    ProviderInstallationUpdateProgressPayload as Progress,
+    ProviderInstallationUpdateSubscribeRequestPayload as SubscribeRequest,
+    ProviderInstallationUpdateSubscribeResponsePayload as SubscribeResponse,
+    SessionOutboundMessage, WSOutboundMessage, encode_ws_outbound,
 };
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinHandle;
 
 use super::agent::AgentService;
+use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
 
 const SHORT_TTL: Duration = Duration::from_secs(30);
 const CHECK_TTL: Duration = Duration::from_secs(3600);
+const OUTPUT_LIMIT: usize = 65_536;
+const UPDATED: &str = "Claude Code is updated. New agents use the new version; running agents keep theirs until restarted.";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ClaudeCommand {
@@ -47,9 +58,107 @@ type ReleaseFetcher = dyn Fn(&str) -> Result<String, String> + Send + Sync;
 type InspectionCache = Cached<ClaudeCommand, (Inspection, Option<PathBuf>)>;
 type CheckCache = Cached<(ClaudeCommand, String), Check>;
 
-pub(crate) struct ProviderInstallationService {
+#[derive(Default)]
+struct ReadCaches {
     inspection: Mutex<Option<InspectionCache>>,
     check: Mutex<Option<CheckCache>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    latest: HashMap<String, RetainedUpdate>,
+    observers: HashMap<String, (String, OutboundSender)>,
+    caches: Arc<ReadCaches>,
+    stopping: bool,
+}
+
+struct RetainedUpdate {
+    operation: Operation,
+    output: VecDeque<Output>,
+    units: usize,
+    truncated: bool,
+    task: JoinHandle<()>,
+}
+
+impl RetainedUpdate {
+    fn snapshot(&self) -> Update {
+        Update {
+            operation: self.operation.clone(),
+            output: self.output.iter().cloned().collect(),
+            truncated: self.truncated.then_some(true),
+        }
+    }
+
+    // JavaScript string lengths are UTF-16 code units. Publish only the kept part.
+    fn append(&mut self, mut entry: Output) -> Output {
+        let mut units = entry.text.encode_utf16().count();
+        if units > OUTPUT_LIMIT {
+            let utf16: Vec<_> = entry
+                .text
+                .encode_utf16()
+                .skip(units - OUTPUT_LIMIT)
+                .collect();
+            entry.text = String::from_utf16_lossy(&utf16);
+            units = OUTPUT_LIMIT;
+            self.truncated = true;
+        }
+        self.units += units;
+        self.output.push_back(entry.clone());
+        while self.units > OUTPUT_LIMIT {
+            let dropped = self.output.pop_front().expect("retained output");
+            self.units -= dropped.text.encode_utf16().count();
+            self.truncated = true;
+        }
+        entry
+    }
+}
+
+impl Registry {
+    fn observers(&self, provider: &str) -> Vec<(String, OutboundSender)> {
+        self.observers
+            .iter()
+            .filter(|(_, (name, _))| name == provider)
+            .map(|(id, (_, sender))| (id.clone(), sender.clone()))
+            .collect()
+    }
+}
+
+async fn publish(
+    observers: Vec<(String, OutboundSender)>,
+    message: impl Fn(String) -> SessionOutboundMessage,
+) {
+    futures_util::future::join_all(observers.into_iter().map(|(id, sender)| {
+        let frame = WSOutboundMessage::Session {
+            message: message(id),
+        };
+        let text = encode_ws_outbound(&frame).expect("protocol outbound values serialize");
+        async move { sender.send_text(text).await }
+    }))
+    .await;
+}
+
+async fn progress(
+    observers: Vec<(String, OutboundSender)>,
+    provider: &str,
+    operation: &Operation,
+    output: Option<Output>,
+) {
+    publish(observers, |id| {
+        SessionOutboundMessage::ProviderInstallationUpdateProgress {
+            payload: Box::new(Progress {
+                subscription_id: Some(id),
+                provider: provider.to_owned(),
+                operation: operation.clone(),
+                output: output.iter().cloned().collect(),
+            }),
+        }
+    })
+    .await;
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderInstallationService {
+    registry: Arc<Mutex<Registry>>,
     fetch: Arc<ReleaseFetcher>,
 }
 
@@ -64,9 +173,280 @@ impl ProviderInstallationService {
         fetch: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            inspection: Mutex::default(),
-            check: Mutex::default(),
+            registry: Arc::default(),
             fetch: Arc::new(fetch),
+        }
+    }
+
+    pub(crate) async fn update(
+        &self,
+        agent: &AgentService,
+        provider: &str,
+    ) -> Result<Option<Update>, String> {
+        if provider != "claude" {
+            return Ok(None);
+        }
+        let mut registry = self.registry.lock().await;
+        if registry.stopping {
+            return Err("The daemon is stopping".into());
+        }
+        if let Some(update) = registry.latest.get(provider)
+            && matches!(update.operation, Operation::Running { .. })
+        {
+            return Ok(Some(update.snapshot()));
+        }
+
+        let operation = Operation::Running {
+            id: uuid::Uuid::new_v4().to_string(),
+            started_at: iso8601_utc_now(),
+        };
+        // Capture the audience now. A later subscriber already sees the running snapshot.
+        let observers = registry.observers(provider);
+        let start = operation.clone();
+        let service = self.clone();
+        let agent = agent.clone();
+        let name = provider.to_owned();
+        let task = tokio::spawn(async move {
+            progress(observers, &name, &start, None).await;
+            let result = service.run_command(&agent, &name).await;
+            service.settle(&name, result).await;
+        });
+        let update = RetainedUpdate {
+            operation,
+            output: VecDeque::new(),
+            units: 0,
+            truncated: false,
+            task,
+        };
+        let snapshot = update.snapshot();
+        registry.latest.insert(provider.to_owned(), update);
+        Ok(Some(snapshot))
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let updates = {
+            let mut registry = self.registry.lock().await;
+            registry.stopping = true;
+            std::mem::take(&mut registry.latest)
+        };
+        for update in updates.into_values() {
+            update.task.abort();
+            let _ = update.task.await;
+        }
+    }
+
+    pub(crate) async fn subscribe(&self, ctx: &SessionContext, request: SubscribeRequest) {
+        let SubscribeRequest {
+            provider,
+            request_id,
+        } = request;
+        let ids = if ctx.owned_subscriptions() {
+            ctx.begin_subscription(&request_id, None)
+        } else {
+            Err("Provider update observation requires owned subscriptions")
+        };
+        let mut response = SubscribeResponse {
+            provider,
+            request_id,
+            subscription_id: None,
+            update: None.into(),
+            error: None.into(),
+        };
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(error) => {
+                response.error = Some(error.to_owned()).into();
+                ctx.send_session(
+                    SessionOutboundMessage::ProviderInstallationUpdateSubscribeResponse {
+                        payload: Box::new(response),
+                    },
+                )
+                .await;
+                return;
+            }
+        };
+
+        // Hold the publication lock through enqueue so even the first delta follows the reply.
+        let mut registry = self.registry.lock().await;
+        response.subscription_id = Some(ids.response_id.clone());
+        response.update = registry
+            .latest
+            .get(&response.provider)
+            .map(RetainedUpdate::snapshot)
+            .into();
+        registry.observers.insert(
+            ids.id.clone(),
+            (
+                response.provider.clone(),
+                ctx.subscription_outbound(&ids.id),
+            ),
+        );
+
+        let state = self.registry.clone();
+        let id = ids.id.clone();
+        let mut disconnect = ctx.disconnect_watch();
+        let (stop, stopped) = oneshot::channel();
+        let watcher = tokio::spawn(async move {
+            tokio::select! {
+                _ = disconnect.wait_for(|closed| *closed) => {}
+                _ = stopped => {}
+            }
+            state.lock().await.observers.remove(&id);
+        });
+        let displaced = ctx.register_subscription(
+            "provider-update",
+            ids,
+            Box::new(move || {
+                Box::pin(async move {
+                    let _ = stop.send(());
+                    let _ = watcher.await;
+                })
+            }),
+        );
+        ctx.send_session(
+            SessionOutboundMessage::ProviderInstallationUpdateSubscribeResponse {
+                payload: Box::new(response),
+            },
+        )
+        .await;
+        drop(registry);
+        for release in displaced {
+            release().await;
+        }
+    }
+
+    async fn read_caches(&self, provider: &str, refresh: bool) -> Arc<ReadCaches> {
+        let mut registry = self.registry.lock().await;
+        if refresh
+            && let Some(update) = registry.latest.get(provider)
+            && let Operation::Failed { id, .. } = &update.operation
+        {
+            let operation_id = id.clone();
+            registry.latest.remove(provider);
+            publish(registry.observers(provider), |id| {
+                SessionOutboundMessage::ProviderInstallationUpdateCleared {
+                    payload: Box::new(Cleared {
+                        subscription_id: Some(id),
+                        provider: provider.to_owned(),
+                        operation_id: operation_id.clone(),
+                    }),
+                }
+            })
+            .await;
+        }
+        registry.caches.clone()
+    }
+
+    async fn report(&self, provider: &str, r#type: OutputType, text: String) {
+        let mut registry = self.registry.lock().await;
+        let observers = registry.observers(provider);
+        if let Some(update) = registry.latest.get_mut(provider) {
+            let kept = update.append(Output { r#type, text });
+            progress(observers, provider, &update.operation, Some(kept)).await;
+        }
+    }
+
+    async fn settle(&self, provider: &str, result: Result<(), String>) {
+        let mut registry = self.registry.lock().await;
+        if result.is_ok() {
+            // An in-flight read can finish against its old cache without restoring stale data.
+            registry.caches = Arc::default();
+        }
+        let observers = registry.observers(provider);
+        let Some(update) = registry.latest.get_mut(provider) else {
+            return;
+        };
+        let Operation::Running { id, started_at } = update.operation.clone() else {
+            return;
+        };
+        let finished_at = iso8601_utc_now();
+        update.operation = match result {
+            Ok(()) => Operation::Succeeded {
+                id,
+                started_at,
+                finished_at,
+                message: Some(UPDATED.into()),
+            },
+            Err(message) => Operation::Failed {
+                id,
+                started_at,
+                finished_at,
+                message,
+            },
+        };
+        progress(observers, provider, &update.operation, None).await;
+    }
+
+    async fn run_command(&self, agent: &AgentService, provider: &str) -> Result<(), String> {
+        let (mut command, _) = agent.installation_launch().await?;
+        let executable = ClaudeCliLocator::with_executable(&command.executable)
+            .locate()
+            .map_err(|_| "Claude Code is not installed")?;
+        command.args.push("update".into());
+        let line = format!("{} {}", executable.display(), command.args.join(" "));
+        self.report(provider, OutputType::Message, format!("Running {line}\n"))
+            .await;
+        let mut child = tokio::process::Command::new(executable)
+            .args(command.args)
+            .envs(command.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (status, (), ()) = tokio::try_join!(
+            child.wait(),
+            self.read_stream(provider, OutputType::Stdout, stdout),
+            self.read_stream(provider, OutputType::Stderr, stderr),
+        )
+        .map_err(|error| error.to_string())?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(code) => Err(format!("{line} exited with code {code}")),
+            None => Err(format!("{line} stopped by {}", signal_name(status))),
+        }
+    }
+
+    async fn read_stream(
+        &self,
+        provider: &str,
+        kind: OutputType,
+        mut stream: impl AsyncRead + Unpin,
+    ) -> std::io::Result<()> {
+        let mut buffer = vec![0; 16 * 1024];
+        let mut pending = 0;
+        loop {
+            let n = stream.read(&mut buffer[pending..]).await?;
+            let bytes = &buffer[..pending + n];
+            // Preserve an incomplete UTF-8 character across reads, including on stderr.
+            let mut end = bytes.len();
+            if n != 0 {
+                let mut rest = bytes;
+                while let Err(error) = std::str::from_utf8(rest) {
+                    rest = &rest[error.valid_up_to()..];
+                    let Some(invalid) = error.error_len() else {
+                        end -= rest.len();
+                        break;
+                    };
+                    rest = &rest[invalid..];
+                }
+            }
+            if end != 0 {
+                self.report(
+                    provider,
+                    kind.clone(),
+                    String::from_utf8_lossy(&bytes[..end]).into_owned(),
+                )
+                .await;
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            pending = bytes.len() - end;
+            buffer.copy_within(end..end + pending, 0);
         }
     }
 
@@ -163,7 +543,8 @@ impl ProviderInstallationService {
             return Ok(None);
         }
         let (command, _) = agent.installation_launch().await?;
-        let (inspection, _) = self.read_inspection(command, refresh).await;
+        let caches = self.read_caches(provider, refresh).await;
+        let (inspection, _) = Self::read_inspection(&caches, command, refresh).await;
         Ok(Some(ProviderInstallation {
             install_url: Some("https://code.claude.com/docs/en/setup#install-claude-code".into()),
             update_url: Some("https://code.claude.com/docs/en/setup#update-claude-code".into()),
@@ -173,12 +554,12 @@ impl ProviderInstallationService {
     }
 
     async fn read_inspection(
-        &self,
+        caches: &ReadCaches,
         command: ClaudeCommand,
         refresh: bool,
     ) -> (Inspection, Option<PathBuf>) {
         let requested = Instant::now();
-        let mut cache = self.inspection.lock().await;
+        let mut cache = caches.inspection.lock().await;
         if let Some(entry) = cache
             .as_ref()
             .filter(|entry| entry.fresh(&command, requested, refresh))
@@ -222,7 +603,8 @@ impl ProviderInstallationService {
             return Ok(None);
         }
         let (command, _) = agent.installation_launch().await?;
-        let (inspection, path) = self.read_inspection(command.clone(), refresh).await;
+        let caches = self.read_caches(provider, refresh).await;
+        let (inspection, path) = Self::read_inspection(&caches, command.clone(), refresh).await;
         let version = match inspection {
             Inspection::NotInstalled => return Ok(Some(unknown("Not installed"))),
             Inspection::Error { message } => return Ok(Some(Check::Error { message })),
@@ -236,7 +618,7 @@ impl ProviderInstallationService {
             } => version,
         };
         let requested = Instant::now();
-        let mut cache = self.check.lock().await;
+        let mut cache = caches.check.lock().await;
         let key = (command, version);
         if let Some(entry) = cache
             .as_ref()
@@ -274,6 +656,33 @@ impl ProviderInstallationService {
         });
         Ok(Some(value))
     }
+}
+
+#[cfg(unix)]
+fn signal_name(status: ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    // Node reports the symbolic name. BSD and Linux use different signal numbers.
+    let signal = status.signal().unwrap_or_default();
+    let names = if cfg!(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )) {
+        "HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM URG STOP TSTP CONT CHLD TTIN TTOU IO XCPU XFSZ VTALRM PROF WINCH INFO USR1 USR2"
+    } else {
+        "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS"
+    };
+    names
+        .split_ascii_whitespace()
+        .nth((signal - 1) as usize)
+        .map(|name| format!("SIG{name}"))
+        .unwrap_or_else(|| signal.to_string())
+}
+
+#[cfg(not(unix))]
+fn signal_name(status: ExitStatus) -> String {
+    status.to_string()
 }
 
 async fn diagnostic_output(mut command: Command) -> String {
