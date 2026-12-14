@@ -14,24 +14,13 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 
 fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
-    let path = fake_claude_path();
-    if path.is_none() {
-        eprintln!(
-            "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
-        );
-    }
-    path
+    fake_claude::find()
+        .map_err(|reason| eprintln!("skipping {test_name}: {reason}"))
+        .ok()
 }
 
 fn write_fake_claude_config(home: &TempDir, fake_claude: &Path, script: Option<&str>) {
@@ -79,6 +68,7 @@ fn cli_command(home: &Path) -> Command {
         .env_remove("PASEO_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_AGENT_ID")
+        .env_remove("PASEO_WORKSPACE_ID")
         .stdin(Stdio::null());
     command
 }
@@ -300,6 +290,58 @@ async fn workspace_create_and_ls() {
         "workspace ls should contain the created workspace: {listed}"
     );
 
+    shutdown_test_daemon(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_run_resolves_exact_workspace_from_env() {
+    let Some(fake) = require_fake_claude("agent_run_resolves_exact_workspace_from_env") else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    write_fake_claude_config(&home, &fake, Some("stream"));
+    let handle = start_test_daemon(&home).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let args = ["--json", "workspace", "create", cwd.to_str().unwrap()];
+    let output = run_cli(home.path(), &args);
+    assert_success(&output, &args);
+    let created = parse_json_stdout(&output, "workspace create");
+    let id = created["workspaceId"].as_str().unwrap();
+    let args = [
+        "--json",
+        "agent",
+        "run",
+        "--cwd",
+        home.path().to_str().unwrap(),
+        "hello",
+    ];
+    let output = run_cli_with_env(
+        home.path(),
+        &args,
+        &[("PASEO_WORKSPACE_ID", &format!(" {id} "))],
+    );
+    assert_success(&output, &args);
+    assert_eq!(parse_json_stdout(&output, "agent run")["cwd"], json!(cwd));
+    let missing = run_cli_with_env(home.path(), &args, &[("PASEO_WORKSPACE_ID", "wks_unknown")]);
+    assert!(!missing.status.success());
+    assert!(
+        stderr_text(&missing).contains("WORKSPACE_NOT_FOUND"),
+        "{missing:?}"
+    );
+    let agents = parse_json_stdout(
+        &run_cli(home.path(), &["--json", "agent", "ls", "--global"]),
+        "agent ls",
+    );
+    assert_eq!(agents.as_array().unwrap().len(), 1);
+    assert_eq!(agents[0]["workspaceId"], id);
+    assert_eq!(agents[0]["cwd"], json!(cwd));
+    let workspaces = parse_json_stdout(
+        &run_cli(home.path(), &["--json", "workspace", "ls"]),
+        "workspace ls",
+    );
+    assert_eq!(workspaces.as_array().unwrap().len(), 1);
+    assert_eq!(workspaces[0]["workspaceId"], id);
     shutdown_test_daemon(handle).await;
 }
 
