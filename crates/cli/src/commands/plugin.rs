@@ -10,7 +10,7 @@ use paseo_protocol::{
 use crate::client::new_request_id;
 use crate::commands::daemon_request;
 use crate::home::{GlobalOptions, expand_user_path};
-use crate::output::{CliError, print_json};
+use crate::output::{CliError, QuietId, output_options, print_json, print_output};
 
 pub fn command() -> Command {
     let mut plugin = Command::new("plugin")
@@ -103,13 +103,15 @@ async fn list(plugin_id: Option<&str>, global: &GlobalOptions) -> Result<(), Cli
             ));
         }
     }
-    if global.json {
-        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
-        print_json(&value)
-    } else {
+    let value = serde_json::to_value(&payload).map_err(json_output_error)?;
+    let ids = payload
+        .plugins
+        .iter()
+        .map(|plugin| plugin.id.as_str().to_owned())
+        .collect();
+    print_output(&value, QuietId::Values(ids), || {
         print_plugin_table(&payload.plugins);
-        Ok(())
-    }
+    })
 }
 
 async fn logs(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
@@ -166,7 +168,7 @@ async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
     let SessionOutboundMessage::PluginDirectoryInstallResponse { payload } = response else {
         return Err(unexpected_response("plugin.directory.install.response"));
     };
-    print_mutation(*payload, global)
+    print_mutation(*payload)
 }
 
 #[derive(Clone, Copy)]
@@ -199,7 +201,7 @@ async fn mutate(
         | (Mutation::Reload, SessionOutboundMessage::PluginReloadResponse { payload }) => *payload,
         _ => return Err(unexpected_response("plugin mutation response")),
     };
-    print_mutation(payload, global)
+    print_mutation(payload)
 }
 
 async fn remove(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
@@ -215,26 +217,22 @@ async fn remove(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError>
         return Err(unexpected_response("plugin.remove.response"));
     };
     let payload: PluginRemoveResponsePayload = *payload;
-    if global.json {
-        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
-        print_json(&value)
-    } else {
-        println!("removed {plugin_id_text}");
-        Ok(())
-    }
+    let value = serde_json::to_value(&payload).map_err(json_output_error)?;
+    print_output(
+        &value,
+        QuietId::Values(vec![plugin_id_text.clone()]),
+        || {
+            println!("removed {plugin_id_text}");
+        },
+    )
 }
 
-fn print_mutation(
-    payload: PluginMutationResponsePayload,
-    global: &GlobalOptions,
-) -> Result<(), CliError> {
-    if global.json {
-        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
-        print_json(&value)
-    } else {
+fn print_mutation(payload: PluginMutationResponsePayload) -> Result<(), CliError> {
+    let value = serde_json::to_value(&payload).map_err(json_output_error)?;
+    let id = payload.plugin.id.as_str().to_owned();
+    print_output(&value, QuietId::Values(vec![id]), || {
         print_plugin_table(std::slice::from_ref(&payload.plugin));
-        Ok(())
-    }
+    })
 }
 
 fn json_output_error(error: serde_json::Error) -> CliError {
@@ -293,10 +291,12 @@ fn print_plugin_table(plugins: &[PluginListItem]) {
         println!("no plugins configured");
         return;
     }
-    println!(
-        "{:<20} {:<10} {:<8} DIRECTORY",
-        "PLUGIN", "STATUS", "ENABLED"
-    );
+    if !output_options().no_headers {
+        println!(
+            "{:<20} {:<10} {:<8} DIRECTORY",
+            "PLUGIN", "STATUS", "ENABLED"
+        );
+    }
     for plugin in plugins {
         println!(
             "{:<20} {:<10} {:<8} {}",
@@ -318,7 +318,9 @@ fn print_log_table(entries: &[PluginLogEntry]) {
         println!("no logs");
         return;
     }
-    println!("{:<24} {:<8} MESSAGE", "TIME", "STREAM");
+    if !output_options().no_headers {
+        println!("{:<24} {:<8} MESSAGE", "TIME", "STREAM");
+    }
     for entry in entries {
         println!(
             "{:<24} {:<8} {}",

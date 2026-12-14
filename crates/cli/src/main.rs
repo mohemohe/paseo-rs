@@ -12,7 +12,9 @@ use std::time::Duration;
 use clap::ArgMatches;
 
 use crate::home::GlobalOptions;
-use crate::output::{CliError, print_error};
+use crate::output::{
+    CliError, OutputFormat, OutputOptions, parse_output_format, print_error, set_output_options,
+};
 
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -24,10 +26,18 @@ fn main() -> ExitCode {
             return ExitCode::from(error.exit_code() as u8);
         }
     };
-    let global = match global_options(&matches) {
+    let output = match resolve_output(&matches) {
+        Ok(output) => output,
+        Err(error) => {
+            print_error(&error, OutputFormat::Table);
+            return ExitCode::FAILURE;
+        }
+    };
+    set_output_options(output);
+    let global = match global_options(&matches, output) {
         Ok(global) => global,
         Err(error) => {
-            print_error(&error, flag_at_any_level(&matches, "json"));
+            print_error(&error, output.format);
             return ExitCode::FAILURE;
         }
     };
@@ -35,14 +45,14 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => {
             let error = CliError::unknown(format!("failed to start async runtime: {error}"));
-            print_error(&error, global.json);
+            print_error(&error, global.output.format);
             return ExitCode::FAILURE;
         }
     };
     let exit_code = match runtime.block_on(dispatch(&matches, &global)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            print_error(&error, global.json);
+            print_error(&error, global.output.format);
             ExitCode::FAILURE
         }
     };
@@ -53,6 +63,9 @@ fn main() -> ExitCode {
 async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     match matches.subcommand() {
         Some(("agent", submatches)) => commands::agent::run(submatches, global).await,
+        Some((name @ ("ls" | "run" | "send" | "wait" | "stop"), args)) => {
+            commands::agent::run_shortcut(name, args, global).await
+        }
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
         Some(("plugin", submatches)) => commands::plugin::run(submatches, global).await,
         Some(("workspace", submatches)) => commands::workspace::run(submatches, global).await,
@@ -61,13 +74,31 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
     }
 }
 
-fn global_options(matches: &ArgMatches) -> Result<GlobalOptions, CliError> {
+fn resolve_output(matches: &ArgMatches) -> Result<OutputOptions, CliError> {
+    let format = if flag_at_any_level(matches, "json") {
+        OutputFormat::Json
+    } else {
+        parse_output_format(
+            unique_global_value(matches, "format")?
+                .as_deref()
+                .unwrap_or("table"),
+        )?
+    };
+    Ok(OutputOptions {
+        format,
+        quiet: flag_at_any_level(matches, "quiet"),
+        no_headers: flag_at_any_level(matches, "no-headers"),
+    })
+}
+
+fn global_options(matches: &ArgMatches, output: OutputOptions) -> Result<GlobalOptions, CliError> {
     let home = unique_global_value(matches, "home")?;
     let host = unique_global_value(matches, "host")?;
     Ok(GlobalOptions {
         home,
         host,
-        json: flag_at_any_level(matches, "json"),
+        json: output.structured(),
+        output,
     })
 }
 
@@ -99,4 +130,41 @@ fn flag_at_any_level(matches: &ArgMatches, name: &str) -> bool {
         || matches
             .subcommand()
             .is_some_and(|(_, submatches)| flag_at_any_level(submatches, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_output_flags() -> Result<(), Box<dyn std::error::Error>> {
+        let matches = commands::root_command().try_get_matches_from([
+            "paseo-rs",
+            "-q",
+            "workspace",
+            "-o",
+            " YAML ",
+            "ls",
+            "--no-headers",
+        ])?;
+        let output = resolve_output(&matches)?;
+        assert_eq!(
+            output,
+            OutputOptions {
+                format: OutputFormat::Yaml,
+                quiet: true,
+                no_headers: true
+            }
+        );
+        assert!(global_options(&matches, output)?.json);
+        for args in [
+            ["--json", "agent", "ls", "--format", "bogus"],
+            ["--format", "bogus", "plugin", "ls", "--json"],
+        ] {
+            let matches = commands::root_command()
+                .try_get_matches_from(std::iter::once("paseo-rs").chain(args))?;
+            assert_eq!(resolve_output(&matches)?.format, OutputFormat::Json);
+        }
+        Ok(())
+    }
 }

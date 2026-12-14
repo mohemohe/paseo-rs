@@ -177,7 +177,7 @@ PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-desktop --locked --lib li
 
 `composer_interop` runs the composer flow (provider snapshot and model list, option controls, a file upload, an agent created with a model, mode, thinking option and an uploaded image, then `set_agent_mode`/`set_agent_model`/`set_agent_thinking` and `agent.config.apply`) against that daemon and the paseo-rs daemon, and checks the fake's recorded argv, content blocks and `controls.jsonl` are the same for both. With the configuration above, upstream’s discovery probe lacks the stdio permission flag the fake requires. The Rust probe succeeds with an empty model list. Neither adds Mythos to the manifest catalogue in this test.
 
-The bridge and composer tests set `PASEO_FAKE_CLAUDE_SCRIPT` per agent through `agent.create`'s `env`, which upstream layers over the provider `env`. Agents the CLI creates get the provider's script, so to see the CLI's permission path, restart the daemon with `"PASEO_FAKE_CLAUDE_SCRIPT": "permission-allow"`.
+The bridge and composer tests set `PASEO_FAKE_CLAUDE_SCRIPT` per agent through `agent.create`'s `env`, which upstream layers over the provider `env`. To exercise the CLI permission path, add `--env PASEO_FAKE_CLAUDE_SCRIPT=permission-allow` to `agent run`.
 
 The upstream tests find the running daemon through `$home/paseo.pid`. Check the CLI against the same daemon with its own temporary home, for example:
 
@@ -185,13 +185,13 @@ The upstream tests find the running daemon through `$home/paseo.pid`. Check the 
 export PASEO_HOME=$(mktemp -d)
 paseo-rs --host 127.0.0.1:<free port> daemon status
 paseo-rs --host 127.0.0.1:<free port> workspace create && paseo-rs --host 127.0.0.1:<free port> workspace ls
-paseo-rs --host 127.0.0.1:<free port> agent run --timeout 30 "say hello"   # prints the fake's "Hello world"
+paseo-rs --host 127.0.0.1:<free port> agent run --wait-timeout 30s "say hello"   # prints the agent result
 paseo-rs --host 127.0.0.1:<free port> agent send --timeout 30 <id> "again"
 paseo-rs --host 127.0.0.1:<free port> agent wait --timeout 30 <id>
 paseo-rs --host 127.0.0.1:<free port> agent ls
 ```
 
-With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 1) and print the pending request, and `agent stop` interrupts the agent. Expected warnings in the upstream 0.20.3 daemon log include `Claude model discovery failed` (upstream’s probe starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
+With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 0), and `agent stop` interrupts the agent. Expected warnings in the upstream 0.20.3 daemon log include `Claude model discovery failed` (upstream’s probe starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
 
 ## macOS app bundles
 

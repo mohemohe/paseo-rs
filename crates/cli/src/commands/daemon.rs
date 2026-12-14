@@ -12,7 +12,7 @@ use crate::home::{
     DaemonTarget, GlobalOptions, env_var_raw, normalize_host_target, read_running_lock,
     resolve_connection_target, select_daemon_target,
 };
-use crate::output::{CliError, print_json};
+use crate::output::{CliError, QuietId, print_output};
 
 const STATUS_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 
@@ -139,12 +139,12 @@ async fn wait_for_shutdown_signal_impl() -> std::io::Result<()> {
 async fn status(global: &GlobalOptions) -> Result<(), CliError> {
     let target = select_daemon_target(global, false)?;
     match target {
-        DaemonTarget::Instance { home } => local_status(&home, global.json).await,
-        DaemonTarget::Endpoint { host } => endpoint_status(&host, global.json).await,
+        DaemonTarget::Instance { home } => local_status(&home).await,
+        DaemonTarget::Endpoint { host } => endpoint_status(&host).await,
     }
 }
 
-async fn local_status(home: &Path, json: bool) -> Result<(), CliError> {
+async fn local_status(home: &Path) -> Result<(), CliError> {
     let lock = read_running_lock(home)?;
     let listen = lock
         .listen
@@ -173,15 +173,10 @@ async fn local_status(home: &Path, json: bool) -> Result<(), CliError> {
         "connected": connected,
         "serverInfo": server_info,
     });
-    if json {
-        print_json(&output)
-    } else {
-        print_status_human(&output);
-        Ok(())
-    }
+    print_status(&output)
 }
 
-async fn endpoint_status(host: &str, json: bool) -> Result<(), CliError> {
+async fn endpoint_status(host: &str) -> Result<(), CliError> {
     let connection = resolve_connection_target(&DaemonTarget::Endpoint {
         host: host.to_owned(),
     })?;
@@ -203,18 +198,19 @@ async fn endpoint_status(host: &str, json: bool) -> Result<(), CliError> {
         "connected": true,
         "serverInfo": server_info,
     });
-    if json {
-        print_json(&output)
-    } else {
-        print_status_human(&output);
-        Ok(())
-    }
+    print_status(&output)
 }
 
 fn server_info_json(info: &paseo_protocol::ServerInfoStatusPayload) -> Value {
     serde_json::json!({
         "serverId": info.server_id.as_str(),
         "version": info.version.as_deref(),
+    })
+}
+
+fn print_status(output: &Value) -> Result<(), CliError> {
+    print_output(output, QuietId::Values(vec!["daemon".to_owned()]), || {
+        print_status_human(output);
     })
 }
 
