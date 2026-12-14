@@ -91,7 +91,7 @@ target/debug/paseo-rs agent wait <agent-id>
 target/debug/paseo-rs agent stop <agent-id>
 ```
 
-The daemon launches Claude with `--include-partial-messages`, so assistant text streams as it is generated. Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, effort, permission mode, and Fast/Ultracode settings, then delivers the message. On resume, the agent's saved environment overrides the current `agents.providers.claude.env` in `config.json`. New agents save only caller-supplied variables. Older records may also override changes to provider variables saved at creation. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id and closes the old Claude process so the next message starts a new session.
+`agent run` prints only the result when it returns. It does not stream assistant text to stdout. Its JSON fields are `agentId`, `status`, `provider`, `cwd` and `title`. Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, effort, permission mode, and Fast/Ultracode settings, then delivers the message. On resume, the agent's saved environment overrides the current `agents.providers.claude.env` in `config.json`. New agents save only caller-supplied variables. Older records may also override changes to provider variables saved at creation. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id and closes the old Claude process so the next message starts a new session.
 
 Use `paseo-rs agent reload <id>` to resume a stopped agent without sending a prompt. This requires a saved Claude session id. For a live agent, reload interrupts any running turn and restarts Claude on the same session, keeping the agent id and timeline. Queued prompts wait until the restart finishes.
 
@@ -152,27 +152,38 @@ Global options (accepted at any subcommand level):
 
 - `--home <dir>`: local daemon home (otherwise `PASEO_HOME`, then `~/.paseo`)
 - `--host <host:port>`: connect directly to a daemon endpoint (`PASEO_HOST` is also read; `--home`/`--host` and `PASEO_HOME`/`PASEO_HOST` cannot be combined)
-- `--json`: JSON output
+- `-o` / `--format table|json|yaml` selects the output format. Tables (the default) widen to fit cells without truncation, as upstream does.
+- `--json` overrides `--format`.
+- `-q` / `--quiet` prints only IDs on success, one per line (`agent ls` uses the first seven characters), regardless of format.
+- `--no-headers` hides table headers.
 
-Subcommands:
+Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait` and `stop`):
 
 - `daemon run [--listen <host:port>]` (`--listen` overrides `PASEO_LISTEN`, `config.json` `daemon.listen`, and `127.0.0.1:${PORT:-6767}`), `daemon status`
 - `workspace create [path]` (also `--path`, `--title`, `--project`, `--background`/`--no-background`, and `--isolation local|worktree` with the worktree options `--mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge`), `workspace ls [--background]`
 - `agent ls [-g|--global]`
-- `agent run <prompt> [--cwd <path>] [--title <title>] [--mode <mode>] [--provider claude] [--no-wait] [--timeout <seconds>]`, plus `--new-workspace local|worktree` with `--worktree-mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge` to create a workspace first and start the agent in it
-- `agent send <id> [prompt] [--prompt-file <path>] [--no-wait] [--timeout <seconds>]`
+- `agent run <prompt> [--cwd <path>] [--title <title>] [--mode <mode>] [--provider claude] [--model <model>] [--thinking <id>] [--env <key=value>] [--label <key=value>] [--image <path>] [--workspace <id>] [--no-wait] [--wait-timeout <duration>]`, plus `--new-workspace local|worktree` with `--worktree-mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge` to create a workspace first and start the agent in it
+- `agent send <id> (<prompt> | --prompt <text> | --prompt-file <path>) [--image <path>] [--behavior queue|steer|interrupt] [--no-wait] [--timeout <duration>]`
 - `agent reload <id>`
-- `agent stop <id>`, `agent wait <id> [--timeout <seconds>]`
+- `agent stop <id>`, `agent wait <id> [--timeout <duration>]`
 - `plugin ls [id]`, `plugin logs <id>`, `plugin install <source> [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
 
-Run `paseo-rs <group> <command> --help` for details. A worktree workspace (`--isolation worktree` or `--new-workspace worktree`) is a git worktree that paseo-rs creates under `$PASEO_HOME/worktrees/<repo hash>/<slug>`, in `branch-off` mode (the default: a new branch from `--base`, or from upstream's default base ref when omitted) or `checkout-branch` mode (an existing `--branch`). Worktree options without `--isolation worktree` / `--new-workspace worktree` are rejected. `checkout-pr` (`--pr-number`, `--forge`) and providers other than `claude` are rejected with an explicit error.
+You can repeat `--env`, `--label` and `--image`. For `agent run`, choose either an existing workspace with `--workspace <id>` or a new one with `--new-workspace`. The hidden `--worktree <name>` creates a worktree workspace. Other hidden aliases are `--name` for `--title`, `--timeout` for `--wait-timeout`, and `--detach` or the deprecated `-d` / `--background` for `--no-wait`.
+
+Wait limits accept positive durations such as `30` (seconds), `30s`, `5m`, `2h30m` or `1d`. For `idle` and `timeout`, `agent wait` includes `Last 5 activity items:` in its message when recent activity is available.
+
+**Check the result status in scripts.** `run`, `send` and `wait` exit 0 even when the daemon returns a final result of `timeout`, `permission` or `error`. Command failures such as invalid durations, connection failures and RPC deadlines exit 1.
+
+Run `paseo-rs <group> <command> --help` for details. A worktree workspace (`--isolation worktree` or `--new-workspace worktree`) is a git worktree that paseo-rs creates under `$PASEO_HOME/worktrees/<repo hash>/<slug>`, in `branch-off` mode (the default: a new branch from `--base`, or from upstream's default base ref when omitted) or `checkout-branch` mode (an existing `--branch`). Worktree options require a worktree workspace. `checkout-pr` (`--pr-number`, `--forge`) and providers other than `claude` are rejected with an explicit error.
 
 ### Error codes
 
-Errors are printed to stderr as `Error [CODE]: message`, or with `--json` as `{"error":{"code":...,"message":...}}`. Codes worth knowing:
+Errors are printed to stderr as `Error [CODE]: message`, or as an `error` object with `code`, `message` and optional `details` in JSON or YAML. Codes worth knowing:
 
 - `DAEMON_UNREACHABLE`: the daemon could not be reached or closed the connection.
 - `DAEMON_REQUEST_TIMEOUT`: the daemon did not answer a request in time.
+- `DAEMON_CONNECTION_LOST` occurs after two consecutive silent probes while waiting. The CLI pings after 10 seconds and again 10 seconds after each probe finishes, with a 15-second deadline per probe. Any incoming frame counts as activity.
+- `WAIT_FAILED` covers wait RPC errors, RPC deadline expiry, and heartbeat expiry after `agent wait` connects. Target selection and initial connection failures keep their original codes, such as `TARGET_AMBIGUOUS` and `DAEMON_UNREACHABLE`. Validation errors and `AGENT_NOT_FOUND` also keep their own codes.
 - `DAEMON_PROTOCOL_ERROR`: the daemon sent a frame the client cannot use (invalid JSON, no envelope or message type, a response without a request id that does not decode, or a response to this request that does not decode, reported as `Response validation failed for <type>: ...`). The request fails at once instead of timing out.
 - `CONFIG_INVALID` (`daemon run`): `config.json` could not be read or parsed.
 - `LISTEN_INVALID` (`daemon run`): a malformed listen value, such as a bad or out-of-range port, an invalid extra listener, or an unparseable string.
