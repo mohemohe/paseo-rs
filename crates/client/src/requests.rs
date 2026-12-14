@@ -3,19 +3,23 @@
 
 use paseo_protocol::{
     AgentConfigApply, AgentConfigApplyRequestPayload, AgentPersistenceHandle, AgentTimelineCursor,
-    CheckoutCommitRequestPayload, CreationKind, CreationSubscribeRequest, DirectorySyncRequest,
-    EntityMetadata, FetchWorkspaceRequest, FetchWorkspacesRequestPayload,
+    CheckoutCommitRequestPayload, CheckoutDiffCompare, CheckoutDiffGetRequestPayload,
+    CheckoutMergeFromBaseRequestPayload, CheckoutMergeRequestPayload, CheckoutMergeStrategy,
+    CheckoutSwitchBranchRequestPayload, CreationKind, CreationSubscribeRequest,
+    DirectorySyncRequest, EntityMetadata, FetchWorkspaceRequest, FetchWorkspacesRequestPayload,
     GetProvidersSnapshotRequestPayload, ListProviderCatalogRequestPayload, ProjectIconGetRequest,
     ProjectIconRequest, ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest,
-    ProjectRenameRequest, ProviderControlsListRequestPayload,
-    ProviderDiagnosticRequestPayload, ProviderDraftConfig,
-    ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
-    ProviderInstallationUpdateRequestPayload, ProviderInstallationUpdateSubscribeRequestPayload,
-    RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
-    SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
-    SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelColor,
-    WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest, WorkspaceLabelDeleteRequest,
-    WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest, WorkspaceMetadataUpdateRequest,
+    ProjectRenameRequest, ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload,
+    ProviderDraftConfig, ProviderInstallationCheckUpdatesRequestPayload,
+    ProviderInstallationInspectRequestPayload, ProviderInstallationUpdateRequestPayload,
+    ProviderInstallationUpdateSubscribeRequestPayload, RefreshAgentRequestPayload,
+    RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage, SetAgentModeRequestPayload,
+    SetAgentModelRequestPayload, SetAgentThinkingRequestPayload, StashListRequestPayload,
+    StashPopRequestPayload, StashSaveRequestPayload, SubscribeRequest,
+    UsageListReportsRequestPayload, WorkspaceBaseBranchSetRequestPayload, WorkspaceIds,
+    WorkspaceLabelColor, WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest,
+    WorkspaceLabelDeleteRequest, WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest,
+    WorkspaceMetadataUpdateRequest,
 };
 
 pub fn fetch_workspace_request(request_id: &str, workspace_id: &str) -> SessionInboundMessage {
@@ -350,10 +354,22 @@ pub fn checkout_commit_request(
     message: Option<String>,
     add_all: Option<bool>,
 ) -> SessionInboundMessage {
+    checkout_commit_request_with_paths(request_id, cwd, message, add_all, None)
+}
+
+/// Only send paths when the host advertises checkoutCommitPaths.
+pub fn checkout_commit_request_with_paths(
+    request_id: &str,
+    cwd: &str,
+    message: Option<String>,
+    add_all: Option<bool>,
+    paths: Option<Vec<String>>,
+) -> SessionInboundMessage {
     SessionInboundMessage::CheckoutCommit(Box::new(CheckoutCommitRequestPayload {
         cwd: cwd.to_owned(),
         message,
         add_all,
+        paths,
         request_id: request_id.to_owned(),
     }))
 }
@@ -373,6 +389,111 @@ pub fn checkout_push_request(request_id: &str, cwd: &str) -> SessionInboundMessa
         cwd: cwd.to_owned(),
         request_id: request_id.to_owned(),
     }
+}
+
+pub fn checkout_refresh_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutRefresh {
+        cwd: cwd.to_owned(),
+        request_id: request_id.to_owned(),
+    }
+}
+
+pub fn checkout_switch_branch_request(
+    request_id: &str,
+    cwd: &str,
+    branch: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutSwitchBranch(Box::new(CheckoutSwitchBranchRequestPayload {
+        cwd: cwd.to_owned(),
+        branch: branch.to_owned(),
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn stash_save_request(
+    request_id: &str,
+    cwd: &str,
+    branch: Option<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::StashSave(Box::new(StashSaveRequestPayload {
+        cwd: cwd.to_owned(),
+        branch,
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn stash_pop_request(request_id: &str, cwd: &str, stash_index: u32) -> SessionInboundMessage {
+    SessionInboundMessage::StashPop(Box::new(StashPopRequestPayload {
+        cwd: cwd.to_owned(),
+        stash_index,
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn stash_list_request(
+    request_id: &str,
+    cwd: &str,
+    paseo_only: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::StashList(Box::new(StashListRequestPayload {
+        cwd: cwd.to_owned(),
+        paseo_only,
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn checkout_merge_request(
+    request_id: &str,
+    cwd: &str,
+    base_ref: Option<String>,
+    strategy: Option<CheckoutMergeStrategy>,
+    require_clean_target: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutMerge(Box::new(CheckoutMergeRequestPayload {
+        cwd: cwd.to_owned(),
+        base_ref,
+        strategy,
+        require_clean_target,
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn checkout_merge_from_base_request(
+    request_id: &str,
+    cwd: &str,
+    base_ref: Option<String>,
+    require_clean_target: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutMergeFromBase(Box::new(CheckoutMergeFromBaseRequestPayload {
+        cwd: cwd.to_owned(),
+        base_ref,
+        require_clean_target,
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn workspace_base_branch_set_request(
+    request_id: &str,
+    workspace_id: &str,
+    base_ref: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceBaseBranchSet(Box::new(WorkspaceBaseBranchSetRequestPayload {
+        workspace_id: workspace_id.to_owned(),
+        base_ref: base_ref.to_owned(),
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn checkout_diff_get_request(
+    request_id: &str,
+    cwd: &str,
+    compare: CheckoutDiffCompare,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutDiffGet(Box::new(CheckoutDiffGetRequestPayload {
+        cwd: cwd.to_owned(),
+        compare,
+        request_id: request_id.to_owned(),
+    }))
 }
 
 /// `set_agent_mode_request` (upstream `setAgentMode`).
@@ -675,6 +796,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkout_action_builders() {
+        assert_eq!(
+            wire(checkout_refresh_request("r", "/repo")),
+            json!({"type":"checkout.refresh.request","cwd":"/repo","requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_switch_branch_request("r", "/repo", "topic")),
+            json!({"type":"checkout_switch_branch_request","cwd":"/repo","branch":"topic","requestId":"r"})
+        );
+        assert_eq!(
+            wire(stash_save_request("r", "/repo", Some("topic".into()))),
+            json!({"type":"stash_save_request","cwd":"/repo","branch":"topic","requestId":"r"})
+        );
+        assert_eq!(
+            wire(stash_pop_request("r", "/repo", 0)),
+            json!({"type":"stash_pop_request","cwd":"/repo","stashIndex":0,"requestId":"r"})
+        );
+        assert_eq!(
+            wire(stash_list_request("r", "/repo", Some(false))),
+            json!({"type":"stash_list_request","cwd":"/repo","paseoOnly":false,"requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_merge_request(
+                "r",
+                "/repo",
+                Some("main".into()),
+                Some(CheckoutMergeStrategy::Squash),
+                Some(true)
+            )),
+            json!({"type":"checkout_merge_request","cwd":"/repo","baseRef":"main","strategy":"squash","requireCleanTarget":true,"requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_merge_from_base_request(
+                "r",
+                "/repo",
+                Some("main".into()),
+                Some(false)
+            )),
+            json!({"type":"checkout_merge_from_base_request","cwd":"/repo","baseRef":"main","requireCleanTarget":false,"requestId":"r"})
+        );
+        assert_eq!(
+            wire(workspace_base_branch_set_request("r", "ws", "main")),
+            json!({"type":"workspace.base_branch.set.request","workspaceId":"ws","baseRef":"main","requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_diff_get_request(
+                "r",
+                "/repo",
+                CheckoutDiffCompare {
+                    mode: paseo_protocol::CheckoutDiffMode::Base,
+                    base_ref: Some("main".into()),
+                    ignore_whitespace: Some(false)
+                }
+            )),
+            json!({"type":"checkout.diff.get.request","cwd":"/repo","compare":{"mode":"base","baseRef":"main","ignoreWhitespace":false},"requestId":"r"})
+        );
+
+        assert_eq!(
+            wire(checkout_commit_request_with_paths(
+                "r",
+                "/repo",
+                None,
+                None,
+                Some(vec!["a".into()])
+            )),
+            json!({"type":"checkout_commit_request","cwd":"/repo","paths":["a"],"requestId":"r"})
+        );
+    }
     #[test]
     fn builders_encode_the_upstream_request_shapes() {
         assert_eq!(

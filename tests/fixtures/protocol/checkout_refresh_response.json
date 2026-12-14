@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"checkout.refresh.response","payload":{"cwd":"/repo","success":true,"error":null,"requestId":"req-checkout_refresh"}}}
