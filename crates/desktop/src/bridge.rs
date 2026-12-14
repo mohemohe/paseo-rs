@@ -66,6 +66,7 @@ use crate::timeline::{
     UnknownDetail, UnknownValue,
 };
 
+mod queue;
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
 mod workspace_actions;
@@ -160,6 +161,19 @@ pub enum ProjectAction {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    SyncQueue {
+        agent_id: String,
+    },
+    WithdrawQueued {
+        agent_id: String,
+        message_id: String,
+        edit: bool,
+    },
+    PromoteQueued {
+        agent_id: String,
+        message_id: String,
+        behavior: paseo_protocol::ActiveTurnBehavior,
+    },
     Track(TrackCommand),
     ArchiveAgents(Vec<String>),
     RenameAgent {
@@ -314,6 +328,9 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("agent_id", agent_id)
                 .finish(),
             Self::DeselectAgent => formatter.write_str("DeselectAgent"),
+            Self::SyncQueue { .. } => formatter.write_str("SyncQueue"),
+            Self::WithdrawQueued { .. } => formatter.write_str("WithdrawQueued"),
+            Self::PromoteQueued { .. } => formatter.write_str("PromoteQueued"),
             Self::SendPrompt { agent_id, .. } => formatter
                 .debug_struct("SendPrompt")
                 .field("agent_id", agent_id)
@@ -466,6 +483,20 @@ impl std::fmt::Debug for BridgeCommand {
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    QueueSupported(bool),
+    QueueSnapshot {
+        agent_id: String,
+        snapshot: paseo_protocol::AgentQueueSnapshot,
+        cursor: paseo_protocol::SyncCursor,
+    },
+    QueueUpdate {
+        agent_id: String,
+        update: paseo_protocol::AgentQueueUpdatePayload,
+    },
+    QueueEdit {
+        agent_id: String,
+        item: Box<paseo_protocol::QueuedItem>,
+    },
     /// Release only this agent's Stop button; the existing error event carries details.
     InterruptFailed {
         agent_id: String,
@@ -2207,6 +2238,11 @@ async fn run_bridge(
                     .collect(),
             }),
         );
+        emit(
+            &events,
+            &waker,
+            BridgeEvent::QueueSupported(session.events_client.supports_agent_message_queue()),
+        );
         let endpoint = session.endpoint.clone();
         if !emit(
             &events,
@@ -2216,7 +2252,7 @@ async fn run_bridge(
             break;
         }
 
-        match run_connected(
+        let exit = run_connected(
             *session,
             &commands,
             &events,
@@ -2225,8 +2261,9 @@ async fn run_bridge(
             &mut cache,
             &prepared_sends,
         )
-        .await
-        {
+        .await;
+        emit(&events, &waker, BridgeEvent::QueueSupported(false));
+        match exit {
             LoopExit::Shutdown => break,
             LoopExit::RestartOwned => {
                 emit(
@@ -2432,7 +2469,10 @@ fn drain_disconnected_commands(
                 | BridgeCommand::WatchProjectHeaders(_)
                 | BridgeCommand::RemoveProject { .. },
             ) => {}
-            Ok(BridgeCommand::SendPrompt { .. })
+            Ok(BridgeCommand::SyncQueue { .. })
+            | Ok(BridgeCommand::WithdrawQueued { .. })
+            | Ok(BridgeCommand::PromoteQueued { .. })
+            | Ok(BridgeCommand::SendPrompt { .. })
             | Ok(BridgeCommand::InterruptAgent { .. })
             | Ok(BridgeCommand::RespondPermission { .. })
             | Ok(BridgeCommand::EnablePlugin { .. })
@@ -2885,8 +2925,14 @@ async fn run_connected(
     });
     // The footer's usage is read on connect and every five minutes (upstream `useUsageHostReports`).
     let mut usage_due = usage_supported.then(|| time::Instant::now() + USAGE_POLL_INTERVAL);
+    let mut queue = queue::QueueRequests::default();
+    let queue_supported = events_client.supports_agent_message_queue();
     let initial_requests = [
         live.events_request(&events_client),
+        desired_agent
+            .as_deref()
+            .filter(|_| queue_supported)
+            .map(|id| queue.subscribe(id)),
         live.timeline_request(desired_agent.as_deref()),
         usage_supported.then(|| sidebar.usage_request(false)),
         project_list,
@@ -2943,7 +2989,7 @@ async fn run_connected(
             message = events_client.next_session_message() => {
                 match message {
                     Ok(message) => {
-                        let actions = match live.observe(&message) {
+                        let mut actions = match live.observe(&message) {
                             Ok(actions) => actions,
                             Err(reason) => {
                                 // Upstream's client closes the transport and reconnects.
@@ -2952,6 +2998,11 @@ async fn run_connected(
                                 ));
                             }
                         };
+                        if let Some(event) = queue.reply(&message, &mut actions.release)
+                            && !emit(events, waker, event)
+                        {
+                            break 'connected LoopExit::Shutdown;
+                        }
                         for subscription_id in actions.release {
                             let release = live.release_request(&subscription_id);
                             if let Err(error) = events_client.send(release).await {
@@ -3054,7 +3105,14 @@ async fn run_connected(
                         }
                     }
                     Err(ref error) if sidebar.reject_project_remove(error) => {}
-                    Err(error) => match track_requests.rejection(error).or_else(|error| sidebar_rejection(&mut sidebar, error)) {
+                    Err(error) => match track_requests.rejection(error).or_else(|error| {
+                        if let paseo_client::ClientError::Rpc { request_id, .. }
+                            | paseo_client::ClientError::InvalidResponse { request_id, .. } = &error
+                        {
+                            queue.reject(request_id);
+                        }
+                        sidebar_rejection(&mut sidebar, error)
+                    }) {
                         Ok(event) => {
                             if matches!(event, BridgeEvent::UsageFailed { .. }) {
                                 usage_due = Some(time::Instant::now() + USAGE_RETRY_INTERVAL);
@@ -3432,7 +3490,7 @@ async fn run_connected(
                         break 'connected LoopExit::Shutdown;
                     }
                 }
-                if live.expired(time::Instant::now()) {
+                if live.expired(time::Instant::now()) || queue.expired(time::Instant::now()) {
                     break 'connected LoopExit::Disconnected("Daemon subscription timed out".to_owned());
                 }
                 if let Some(message) = sidebar.labels.as_mut().and_then(LabelSubscription::retry)
@@ -3483,8 +3541,25 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
+                        Ok(command @ (BridgeCommand::WithdrawQueued { .. } | BridgeCommand::PromoteQueued { .. })) => {
+                            if queue_supported && let Err(error) = events_client.send(queue.action(command)).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(BridgeCommand::SyncQueue { agent_id }) => {
+                            if queue_supported && desired_agent.as_ref() == Some(&agent_id)
+                                && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
+                            {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
                         Ok(BridgeCommand::SelectAgent { agent_id }) => {
                             *desired_agent = Some(agent_id.clone());
+                            if queue_supported && queue.selected() != Some(agent_id.as_str())
+                                && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
+                            {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                             if let Some(message) = live.timeline_request(Some(&agent_id))
                                 && let Err(error) = events_client.send(message).await
                             {
@@ -3504,6 +3579,9 @@ async fn run_connected(
                         Ok(BridgeCommand::DeselectAgent) => {
                             *desired_agent = None;
                             requested_agent = None;
+                            if let Err(error) = queue.select(&mut events_client, &mut live, None).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                             if let Some(message) = live.timeline_request(None)
                                 && let Err(error) = events_client.send(message).await
                             {
@@ -3516,6 +3594,7 @@ async fn run_connected(
                             queue_composer_command(
                                 &composer_commands,
                                 ComposerCommand::SendMessage(Box::new(OutgoingMessage {
+                                    restored_attachments: Vec::new(),
                                     send_id: None,
                                     dispatch: Default::default(),
                                     message_id: crate::composer::client_message_id(),
@@ -3868,6 +3947,13 @@ async fn run_connected(
         }
     };
 
+    if let Some(id) = queue.release() {
+        let _ = time::timeout(
+            Duration::from_millis(250),
+            events_client.send(live.release_request(&id)),
+        )
+        .await;
+    }
     if let Some(labels) = sidebar.labels {
         if let Some(release) = labels.release() {
             // Lost transports implicitly release. On a clean exit explicitly relinquish
@@ -8783,6 +8869,7 @@ mod composer_withdrawal_tests {
     async fn withdrawn_sends_leave_the_config_change_in_the_lane() {
         let send = |id| {
             ComposerCommand::SendMessage(Box::new(OutgoingMessage {
+                restored_attachments: Vec::new(),
                 send_id: Some(id),
                 dispatch: Default::default(),
                 message_id: format!("msg_{id}"),
@@ -8848,6 +8935,7 @@ mod disconnected_command_tests {
                 mime_type: "application/pdf".to_owned(),
             },
             BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+                restored_attachments: Vec::new(),
                 send_id: Some(3),
                 dispatch: Default::default(),
                 message_id: "msg_test".to_owned(),

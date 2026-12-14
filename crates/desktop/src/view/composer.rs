@@ -5,6 +5,7 @@
 //! right).
 
 mod fullscreen;
+mod queue;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -70,6 +71,11 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
         && let Some(pills) = pills_row(state, t, layer)
     {
         column.push_child(pills);
+    }
+    if !key.is_draft()
+        && let Some(track) = queue::track(state, &key.agent_id, t)
+    {
+        column.push_child(track);
     }
     if let Some(notice) = composer::selected_notice(state) {
         column.push_child(
@@ -470,10 +476,11 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
     // Upstream ja `composer.attachments.removeImage` / `removeFile`.
     let remove_label = match attachment.kind {
         AttachmentKind::Image(_) => "画像添付ファイルを削除",
-        AttachmentKind::File { .. } => "ファイル添付ファイルを削除",
+        AttachmentKind::File { .. } | AttachmentKind::Restored(_) => "ファイル添付ファイルを削除",
     };
     let body = match &attachment.kind {
         AttachmentKind::Image(_) => image_thumbnail(state.compose.thumbnails.get(&id), t),
+        AttachmentKind::Restored(_) => sent_attachment(state, attachment, t),
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
                 UploadStatus::Uploading => ("アップロード中…".to_owned(), t.foreground_muted),
@@ -574,7 +581,7 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
         AttachmentKind::Image(_) => {
             image_thumbnail(state.compose.thumbnails.get(&attachment.id), t)
         }
-        AttachmentKind::File { .. } => file_label(
+        AttachmentKind::File { .. } | AttachmentKind::Restored(_) => file_label(
             &attachment.name,
             file_type_label(&attachment.name),
             t.foreground_muted,
@@ -679,8 +686,7 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
     surface
 }
 
-/// Mod+Enter sends like Enter (upstream's alternate send queues while a turn runs, which the
-/// desktop does not offer without a queued-messages track); Escape interrupts.
+/// Intercept Mod+Enter before TextArea handles plain Enter. Escape interrupts.
 fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.open_menu.is_none() && completion::key(state, event, tx) {
         return true;
@@ -692,7 +698,7 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
         return true;
     }
     if matches!(event.key, Key::Enter) && (event.mods.cmd || event.mods.ctrl) && !event.mods.shift {
-        composer::submit(state, tx);
+        composer::submit_modified(state, tx);
         return true;
     }
     if matches!(event.key, Key::Escape) && (agent_running(state) || composer::can_withdraw(state)) {

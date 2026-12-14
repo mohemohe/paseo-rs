@@ -7,6 +7,8 @@
 //! "新しいエージェント" tab, or a workspace without agents) keeps its choices until the first
 //! message creates the agent with them.
 
+pub(crate) mod queue;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -277,8 +279,9 @@ pub enum UploadStatus {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AttachmentKind {
+    Restored(Box<paseo_protocol::AgentAttachment>),
     Image(ComposerImage),
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
     File {
@@ -288,7 +291,7 @@ pub enum AttachmentKind {
 }
 
 /// An attachment pill inside the composer box.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComposerAttachment {
     pub id: u64,
     pub name: String,
@@ -369,8 +372,9 @@ impl PartialEq for SendDispatch {
 impl Eq for SendDispatch {}
 
 /// A message for an existing agent (`send_agent_message_request`).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct OutgoingMessage {
+    pub restored_attachments: Vec<paseo_protocol::AgentAttachment>,
     /// The composer send this message comes from, answered with
     /// `BridgeEvent::MessageSendFinished`; `None` for sends nothing waits on.
     pub send_id: Option<u64>,
@@ -725,6 +729,8 @@ struct PendingSend {
     attachments: Vec<ComposerAttachment>,
     /// A refused retry needs a fresh id so a remembered refusal cannot repeat forever.
     reused_id: bool,
+    /// A queue request stays recoverable until admission, but has no optimistic timeline row.
+    queued: bool,
     /// The daemon accepted it: only its pending row is left, until the timeline shows it.
     accepted: bool,
 }
@@ -810,7 +816,7 @@ struct PickedFiles {
 /// A draft's agent creation that was sent and not yet answered. Its prompt and attachments
 /// left the composer when it was sent (upstream's draft tab clears on submit) and go back
 /// should it fail.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Creation {
     /// The prompt it was sent with, shown as the draft's pending message and tab title.
     pub prompt: String,
@@ -2741,7 +2747,7 @@ fn outgoing_attachments(
                 status: UploadStatus::Uploaded(file),
                 ..
             } => files.push(file.clone()),
-            AttachmentKind::File { .. } => {}
+            AttachmentKind::File { .. } | AttachmentKind::Restored(_) => {}
         }
     }
     (images, files)
@@ -2783,6 +2789,35 @@ pub(crate) fn exit_fullscreen(state: &mut State) -> bool {
 
 /// Sends a message to the selected agent or creates a new agent from a draft.
 pub(crate) fn submit(state: &mut State, tx: &mut Tx) {
+    submit_with_action(state, tx, false);
+}
+
+pub(crate) fn submit_modified(state: &mut State, tx: &mut Tx) {
+    let alternate = state.settings.send_shortcut == crate::preferences::SendShortcut::Enter;
+    submit_with_action(state, tx, alternate);
+}
+
+fn send_behavior(state: &State, agent: &AgentSession, alternate: bool) -> SendBehavior {
+    use crate::preferences::SendBehavior as Preference;
+
+    let preference = state.settings.send_behavior;
+    let supported = state.supports_agent_message_queue();
+    // Upstream resolveActiveSendBehavior: a permission prompt would strand a
+    // default queued send behind a turn waiting for the user.
+    let queue_by_default = preference == Preference::Queue && agent.pending_permissions.is_empty();
+    if supported && agent.status.can_interrupt() && (queue_by_default != alternate) {
+        return SendBehavior::Queue;
+    }
+    // Upstream submitMessage sends directly with interrupt for the Queue
+    // preference. Keep steering on hosts predating agentMessageQueue.
+    match preference {
+        Preference::Queue if !supported => SendBehavior::Steer,
+        Preference::Steer => SendBehavior::Steer,
+        Preference::Queue | Preference::Interrupt => SendBehavior::Interrupt,
+    }
+}
+
+fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     state.sync_composer_owner();
     if !can_send(state) {
         return;
@@ -2802,7 +2837,7 @@ pub(crate) fn submit(state: &mut State, tx: &mut Tx) {
     if key.is_draft() {
         create_agent(state, tx, key, text, images, attachments);
     } else {
-        send_message(state, tx, key, text, images, attachments);
+        send_message(state, tx, key, text, images, attachments, alternate);
     }
 }
 
@@ -2813,12 +2848,14 @@ fn send_message(
     text: String,
     images: Vec<ComposerImage>,
     attachments: Vec<UploadedFile>,
+    alternate: bool,
 ) {
     let Some(agent) = state.selected_agent() else {
         return;
     };
     let agent_id = agent.id.clone();
     if state.live_mode {
+        let behavior = send_behavior(state, agent, alternate);
         let send_id = state.compose.next_send_id();
         let attachment_ids: Vec<u64> = state
             .compose
@@ -2839,17 +2876,23 @@ fn send_message(
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+                    restored_attachments: state
+                        .compose
+                        .attachments
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|a| match &a.kind {
+                            AttachmentKind::Restored(value) => Some((**value).clone()),
+                            _ => None,
+                        })
+                        .collect(),
                     send_id: Some(send_id),
                     dispatch: dispatch.clone(),
                     message_id: message_id.clone(),
                     agent_id: agent_id.clone(),
                     text: text.clone(),
-                    behavior: match state.settings.send_behavior {
-                        crate::preferences::SendBehavior::Interrupt => SendBehavior::Interrupt,
-                        // Without a queue track, queued messages would disappear until dispatch.
-                        crate::preferences::SendBehavior::Steer
-                        | crate::preferences::SendBehavior::Queue => SendBehavior::Steer,
-                    },
+                    behavior,
                     images,
                     attachments,
                 })))
@@ -2857,7 +2900,7 @@ fn send_message(
         });
         if sent {
             // Cleared at once, as upstream does, but kept until the daemon accepts the message
-            // so a failed send can put it back; meanwhile it shows as a pending row. The
+            // so a failed send can put it back. Only direct sends show a pending row. The
             // attachments leave the composer before it is cleared, keeping their thumbnails.
             let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
             state.clear_composer_draft(&key);
@@ -2872,10 +2915,13 @@ fn send_message(
                     text,
                     attachments,
                     reused_id,
+                    queued: behavior == SendBehavior::Queue,
                     accepted: false,
                 },
             );
-            tx.scroll_to_bottom("timeline-scroll");
+            if behavior != SendBehavior::Queue {
+                tx.scroll_to_bottom("timeline-scroll");
+            }
         } else {
             state.visible_error = Some(VisibleError {
                 title: FAILED_TO_SEND.to_owned(),
@@ -3363,7 +3409,7 @@ fn is_recorded(state: &State, agent_id: &str, message_id: &str) -> bool {
         })
 }
 
-/// Forgets accepted sends whose prompt the timeline now shows (upstream
+/// Forgets admitted queue requests and direct sends the timeline now shows (upstream
 /// `observeMessageSubmissionCanonical`).
 pub(crate) fn forget_recorded_sends(state: &mut State) {
     let recorded: Vec<u64> = state
@@ -3371,7 +3417,16 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
         .pending_sends
         .iter()
         .filter(|(_, pending)| {
-            pending.accepted && is_recorded(state, &pending.agent_id, &pending.sent_id)
+            // A subscription update can precede (or outlive) the send RPC reply.
+            if pending.queued {
+                pending.accepted
+                    || state
+                        .queued_items(&pending.agent_id)
+                        .iter()
+                        .any(|i| i.id == pending.sent_id)
+            } else {
+                pending.accepted && is_recorded(state, &pending.agent_id, &pending.sent_id)
+            }
         })
         .map(|(send_id, _)| *send_id)
         .collect();
@@ -3389,7 +3444,9 @@ pub(crate) fn pending_rows<'a>(state: &'a State, agent_id: &str) -> Vec<PendingR
         .pending_sends
         .values()
         .filter(|pending| {
-            pending.agent_id == agent_id && !is_recorded(state, agent_id, &pending.sent_id)
+            !pending.queued
+                && pending.agent_id == agent_id
+                && !is_recorded(state, agent_id, &pending.sent_id)
         })
         .map(|pending| PendingRow {
             id: &pending.sent_id,

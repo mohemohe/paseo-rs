@@ -98,6 +98,52 @@ pub(crate) fn composer_autocomplete_scene(state: &mut State) {
     crate::completion::mock_files(state);
 }
 
+/// A dispatching message, an editable attachment and a message from another agent.
+fn composer_queue_scene(state: &mut State) {
+    use paseo_protocol::{AgentAttachment, QueuedItem, QueuedMessageSender, QueuedMessageState};
+
+    session_streaming_scene(state);
+    let user = |seq, text: &str| QueuedItem {
+        id: format!("queued-{seq}"),
+        seq,
+        enqueued_at: "2026-06-01T12:30:00Z".into(),
+        text: text.into(),
+        attachments: None,
+        sender: QueuedMessageSender::User,
+        held: false,
+        state: QueuedMessageState::Queued,
+        provider_switch: None,
+    };
+    state.mock_queue(
+        state.selected_agent.clone(),
+        vec![
+            QueuedItem {
+                state: QueuedMessageState::Dispatching,
+                ..user(1, "フィルタの使用例も追加してください。")
+            },
+            QueuedItem {
+                attachments: Some(vec![AgentAttachment::UploadedFile {
+                    id: "examples".into(),
+                    file_name: "examples.md".into(),
+                    mime_type: "text/markdown".into(),
+                    size: 128,
+                    path: "/mock/examples.md".into(),
+                    role: None,
+                }]),
+                ..user(2, "添付のサンプルと説明が一致するか確認してください。")
+            },
+            QueuedItem {
+                sender: QueuedMessageSender::AgentMessage {
+                    agent_id: "reviewer".into(),
+                    server_id: None,
+                    title: Some("レビュー担当".into()),
+                },
+                ..user(3, "複数の条件を指定する場合のテストを追加しました。")
+            },
+        ],
+    );
+}
+
 /// More tracks than fit in the conversation column, including the right edge fade.
 fn composer_tracks_scene(state: &mut State) {
     *state = State::default();
@@ -509,6 +555,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-attachments", composer_attachments_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),
+    ("composer-queue", composer_queue_scene),
     ("composer-cancelling", composer_cancelling_scene),
     ("model-menu", model_menu_scene),
     ("mode-menu", mode_menu_scene),

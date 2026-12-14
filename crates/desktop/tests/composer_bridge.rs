@@ -122,20 +122,7 @@ impl Fixture {
         .expect("test daemon should start");
         let endpoint = daemon.local_addr().to_string();
 
-        let bridge = bridge::spawn(
-            BridgeOptions {
-                daemon_integrations: offline_daemon::integrations(),
-                home: home.path().to_path_buf(),
-                auto_start_daemon: false,
-                connect_timeout: Duration::from_secs(2),
-                reconnect_initial: Duration::from_millis(50),
-                reconnect_max: Duration::from_millis(200),
-                daemon_shutdown_timeout: Duration::from_secs(1),
-                usage_reports: false,
-            },
-            Arc::new(|| {}),
-        )
-        .expect("bridge thread should start");
+        let bridge = Self::spawn_bridge(home.path());
         wait_for_event(&bridge.events, |event| {
             matches!(
                 event,
@@ -205,6 +192,23 @@ impl Fixture {
             workspace_path,
             record_dir,
         })
+    }
+
+    fn spawn_bridge(home: &Path) -> BridgeHandle {
+        bridge::spawn(
+            BridgeOptions {
+                daemon_integrations: offline_daemon::integrations(),
+                home: home.to_path_buf(),
+                auto_start_daemon: false,
+                connect_timeout: Duration::from_secs(2),
+                reconnect_initial: Duration::from_millis(50),
+                reconnect_max: Duration::from_millis(200),
+                daemon_shutdown_timeout: Duration::from_secs(1),
+                usage_reports: false,
+            },
+            Arc::new(|| {}),
+        )
+        .expect("bridge thread should start")
     }
 
     fn send(&self, command: BridgeCommand) {
@@ -391,7 +395,7 @@ fn has_text(blocks: &[Value], needle: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn bridge_autocomplete_returns_workspace_entries_and_draft_commands() {
-    let Some(fixture) = Fixture::start().await else {
+    let Some(fixture) = Fixture::start_with_script("slash-commands").await else {
         return;
     };
     // The fixture's default workspace is inside protected daemon state.
@@ -455,11 +459,11 @@ async fn bridge_autocomplete_returns_workspace_entries_and_draft_commands() {
     let event = wait_for_event(&fixture.bridge.events, |event| {
         matches!(event, BridgeEvent::ListCommands { .. })
     });
-    // The daemon supplies rewind even when fake Claude advertises no commands.
+    // Draft discovery forwards the provider’s command and argument hint.
     assert!(
         matches!(&event, BridgeEvent::ListCommands { request_id, commands: Some(commands) }
             if request_id == &id && commands.iter().any(|command|
-                command.name == "rewind" && command.argument_hint == "[user_message_uuid]")),
+                command.name == "review" && command.argument_hint == "[path]")),
         "{event:?}"
     );
     fixture.shutdown().await;
@@ -747,6 +751,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     // A message with an image and an uploaded file, queued behind any running turn.
     let file = fixture.upload(9, "trace.txt", b"stack trace\n");
     fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+        restored_attachments: vec![],
         send_id: None,
         dispatch: Default::default(),
         message_id: format!("msg_{}", new_request_id()),
@@ -854,6 +859,109 @@ async fn bridge_uploads_many_attachments_picked_at_once() {
         }
     }
 
+    fixture.shutdown().await;
+}
+
+/// Exercise the real startup feature flag, initial subscription and subsequent deltas
+/// (including a message from a separate connection) while fake Claude waits for interrupt.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn composer_queues_and_withdraws_during_a_running_turn() {
+    use paseo_desktop::state::{AgentStatus, State, TimelineKind};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    let Some(fixture) = Fixture::start_with_script("interrupt").await else {
+        return;
+    };
+    let agent_id = fixture.empty_agent("draft:queue");
+    fixture.send(BridgeCommand::SendPrompt {
+        agent_id: agent_id.clone(),
+        text: "running".into(),
+    });
+    wait_until(|| (fixture.user_frames().len() == 1).then_some(()));
+
+    let BridgeHandle {
+        commands,
+        events,
+        done,
+    } = Fixture::spawn_bridge(fixture.home.path());
+    let mut state = State::default();
+    let poll = bridge::composer_test_channels(&mut state, commands.clone(), events);
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    wait_until(|| {
+        rt.update(poll);
+        rt.state
+            .selected_agent()
+            .filter(|agent| agent.id == agent_id && agent.status == AgentStatus::Streaming)
+            .map(|_| ())
+    });
+    rt.frame(0.0);
+    rt.click("composer");
+    rt.key(KeyEvent::from(Key::Text("local queue".into())));
+    rt.frame(0.016);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.016);
+
+    for text in ["local queue", "remote queue"] {
+        if text == "remote queue" {
+            fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+                send_id: None,
+                dispatch: Default::default(),
+                message_id: new_request_id(),
+                agent_id: agent_id.clone(),
+                text: text.into(),
+                behavior: SendBehavior::Queue,
+                images: vec![],
+                attachments: vec![],
+                restored_attachments: vec![],
+            })));
+        }
+        let id = wait_until(|| {
+            rt.update(poll);
+            let item = rt.state.queued_items(&agent_id).first()?;
+            assert_eq!(item.text, text);
+            Some(item.id.clone())
+        });
+        assert!(
+            !rt.state
+                .selected_agent()
+                .unwrap()
+                .timeline
+                .iter()
+                .any(|row| row.kind == TimelineKind::User && row.body == text)
+        );
+        rt.update(|state, _| {
+            state.withdraw_queued(&agent_id, &id, false);
+        });
+        wait_until(|| {
+            rt.update(poll);
+            rt.state.queued_items(&agent_id).is_empty().then_some(())
+        });
+    }
+    // Provider discovery launches other fake processes. The interrupt script rolls
+    // stdin.jsonl over on each launch, so include the earlier sessions as well.
+    let users = std::fs::read_dir(&fixture.record_dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("stdin"))
+        .flat_map(|entry| read_json_lines(&entry.path()))
+        .filter(|frame| frame["type"] == "user")
+        .count();
+    assert_eq!(users, 1);
+    commands.send(BridgeCommand::Shutdown).unwrap();
+    done.recv_timeout(BRIDGE_SHUTDOWN_TIMEOUT)
+        .expect("desktop bridge shutdown");
     fixture.shutdown().await;
 }
 
@@ -1057,6 +1165,7 @@ async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
         change: ConfigChange::Model(Some("claude-opus-5".to_owned())),
     });
     fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+        restored_attachments: vec![],
         send_id: Some(1),
         dispatch: Default::default(),
         message_id: new_request_id(),

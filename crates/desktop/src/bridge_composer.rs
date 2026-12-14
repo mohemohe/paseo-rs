@@ -243,9 +243,9 @@ pub(crate) async fn send_message_request(
     } = images;
     // Upstream's order: the uploaded files, then the uploaded images.
     let attachments: Vec<AgentAttachment> = message
-        .attachments
+        .restored_attachments
         .into_iter()
-        .map(uploaded_attachment)
+        .chain(message.attachments.into_iter().map(uploaded_attachment))
         .chain(uploaded)
         .collect();
     Ok(SessionInboundMessage::SendAgentMessage(Box::new(

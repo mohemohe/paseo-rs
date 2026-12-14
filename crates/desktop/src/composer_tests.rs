@@ -2361,6 +2361,84 @@ fn running_turn_uses_the_selected_wire_behavior_with_queue_falling_back_to_steer
 }
 
 #[test]
+fn queue_shortcuts_choose_the_default_or_alternate_only_during_a_turn() {
+    use crate::preferences::{
+        SendBehavior as Pref,
+        SendShortcut::{Enter, ModEnter},
+    };
+    use SendBehavior::{Interrupt, Queue, Steer};
+
+    for (preference, shortcut, modified, running, expected) in [
+        (Pref::Steer, Enter, false, true, Steer),
+        (Pref::Steer, Enter, true, true, Queue),
+        (Pref::Interrupt, Enter, true, true, Queue),
+        (Pref::Queue, Enter, false, true, Queue),
+        (Pref::Queue, Enter, true, true, Interrupt),
+        (Pref::Steer, ModEnter, true, true, Steer),
+        (Pref::Queue, ModEnter, true, true, Queue),
+        (Pref::Steer, Enter, true, false, Steer),
+        (Pref::Queue, Enter, false, false, Interrupt),
+        (Pref::Queue, Enter, true, false, Interrupt),
+    ] {
+        let (mut state, received) = live_state();
+        state.queue_supported = true;
+        if running {
+            stream_selected(&mut state);
+        } else {
+            state.set_agent_status("ws-paseo", "agent-claude", AgentStatus::Idle);
+        }
+        state.settings.send_shortcut = shortcut;
+        state.settings.send_behavior = preference;
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.click(view::COMPOSER_INPUT_KEY);
+        rt.key(KeyEvent::from(Key::Text("next".into())));
+        rt.frame(0.0);
+        drain(&received);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: modified,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        let commands = drain(&received);
+        let [BridgeCommand::SendMessage(message)] = commands.as_slice() else {
+            panic!("expected one SendMessage, got {commands:?}");
+        };
+        assert_eq!(
+            message.behavior, expected,
+            "{preference:?} {shortcut:?} modified={modified} running={running}"
+        );
+        assert!(rt.state.composer.text.is_empty());
+        assert_eq!(
+            pending_rows(&rt.state, &message.agent_id).is_empty(),
+            expected == Queue
+        );
+        if expected == Queue {
+            let id = message.send_id.unwrap();
+            assert!(can_withdraw(&rt.state));
+            rt.update(|state, _| message_send_finished(state, id, true));
+            assert!(rt.state.compose.pending_sends.is_empty());
+            assert!(!can_withdraw(&rt.state));
+        }
+    }
+}
+
+#[test]
+fn queue_default_interrupts_a_pending_permission_prompt() {
+    let (mut state, _) = live_state();
+    state.queue_supported = true;
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    let request = crate::state::sample_permission(&state);
+    state.upsert_live_permission(&request.agent_id, &request);
+    let agent = state.selected_agent().unwrap();
+    assert_eq!(send_behavior(&state, agent, false), SendBehavior::Interrupt);
+    assert_eq!(send_behavior(&state, agent, true), SendBehavior::Queue);
+}
+
+#[test]
 fn command_enter_in_the_composer_sends() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
@@ -3861,4 +3939,106 @@ fn escape_dismisses_picker_from_favorite_star() {
     rt.key(Key::Escape.into());
     rt.frame(0.);
     assert!(rt.state.open_menu.is_none());
+}
+
+fn queue_item(seq: u64) -> paseo_protocol::QueuedItem {
+    serde_json::from_value(serde_json::json!({
+        "id": format!("q{seq}"), "seq": seq, "text": "queued",
+        "enqueuedAt": "2026-12-15T00:00:00Z", "sender": {"kind":"user"},
+        "held": false, "state":"queued"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn queue_deltas_sort_by_delivery_order_and_resync_once_on_gap_or_epoch_change() {
+    use paseo_protocol::{
+        AgentQueueSnapshot, AgentQueueUpdatePayload, SyncCursor, VersionedQueuedItem,
+    };
+    for (epoch, prev) in [("new", 6), ("current", 7)] {
+        let (mut state, received) = live_state();
+        let agent = state.selected_agent.clone();
+        let version = |seq| VersionedQueuedItem {
+            seq: 4,
+            value: queue_item(seq),
+        };
+        state.queue_snapshot(
+            agent.clone(),
+            AgentQueueSnapshot {
+                items: vec![version(3), version(1)],
+                ..Default::default()
+            },
+            SyncCursor {
+                epoch: "current".into(),
+                after_seq: 4,
+            },
+        );
+        assert_eq!(state.queued_items(&agent)[0].seq, 1);
+        let mut update = AgentQueueUpdatePayload {
+            subscription_id: None,
+            epoch: "current".into(),
+            prev_seq: 4,
+            seq: 6,
+            event: Default::default(),
+        };
+        update
+            .event
+            .removals
+            .push(paseo_protocol::VersionedRemoval {
+                id: "q1".into(),
+                seq: 5,
+            });
+        update.event.upserts.push(VersionedQueuedItem {
+            seq: 6,
+            value: queue_item(2),
+        });
+        state.queue_update(agent.clone(), update.clone());
+        assert_eq!(state.queued_items(&agent), [queue_item(2), queue_item(3)]);
+        update.epoch = epoch.into();
+        update.prev_seq = prev;
+        update.seq = 8;
+        update.event.upserts[0].value = queue_item(4);
+        state.queue_update(agent.clone(), update.clone());
+        state.queue_update(agent.clone(), update);
+        assert_eq!(state.queued_items(&agent), [queue_item(2), queue_item(3)]);
+        assert!(
+            matches!(drain(&received).as_slice(),[BridgeCommand::SyncQueue{agent_id}] if agent_id==&agent)
+        );
+    }
+}
+
+#[test]
+fn queue_actions_wait_for_withdrawal_and_merge_the_returned_message() {
+    let (mut state, received) = live_state();
+    let agent = state.selected_agent.clone();
+    state.mock_queue(agent.clone(), vec![queue_item(1)]);
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    drain(&received);
+    rt.click("queue-send-q1");
+    rt.click("queue-cancel-q1");
+    rt.click("queue-edit-q1");
+    assert!(matches!(drain(&received).as_slice(),[
+        BridgeCommand::PromoteQueued{agent_id,message_id,behavior:paseo_protocol::ActiveTurnBehavior::Steer},
+        BridgeCommand::WithdrawQueued{edit:false,..},
+        BridgeCommand::WithdrawQueued{edit:true,..}
+    ] if agent_id==&agent && message_id=="q1"));
+    assert!(rt.state.composer.text.is_empty());
+    assert_eq!(rt.state.queued_items(&agent).len(), 1);
+    let mut item = queue_item(1);
+    let attachment = paseo_protocol::AgentAttachment::from(fork_history());
+    item.attachments = Some(vec![attachment.clone()]);
+    item.text = "returned".into();
+    rt.update(|s, tx| {
+        let key = s.selected_composer_key().unwrap();
+        s.set_composer_text(&key, "draft".into());
+        s.restore_queued(&agent, item);
+        assert_eq!(s.composer.text, "returned\n\ndraft");
+        assert_eq!(s.compose.attachments[&key].len(), 1);
+        submit(s, tx);
+    });
+    assert!(
+        matches!(drain(&received).as_slice(),[BridgeCommand::SendMessage(msg)] if msg.restored_attachments == [attachment])
+    );
 }

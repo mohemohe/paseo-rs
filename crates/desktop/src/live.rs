@@ -120,6 +120,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             _ => None,
         };
         match event {
+            BridgeEvent::QueueSupported(supported) => {
+                state.queue_supported = supported;
+                state.queues.clear();
+            }
+            BridgeEvent::QueueSnapshot {
+                agent_id,
+                snapshot,
+                cursor,
+            } => state.queue_snapshot(agent_id, snapshot, cursor),
+            BridgeEvent::QueueUpdate { agent_id, update } => state.queue_update(agent_id, update),
+            BridgeEvent::QueueEdit { agent_id, item } => {
+                state.restore_queued(&agent_id, *item);
+                if state.selected_agent().is_some_and(|a| a.id == agent_id) {
+                    tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+                }
+            }
             BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
                 server_id,

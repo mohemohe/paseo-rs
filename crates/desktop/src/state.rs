@@ -994,6 +994,8 @@ impl From<&AppSettings> for AppearanceDrafts {
 
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
+    pub(crate) queue_supported: bool,
+    pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) tracks: crate::tracks::Tracks,
     /// Agent ID to workspace and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, usize)>,
@@ -1419,6 +1421,8 @@ impl Default for State {
             mock_clock: 0,
             live_mode: false,
             tracks: Default::default(),
+            queue_supported: false,
+            queues: Default::default(),
             bridge_commands: None,
             bridge_events: None,
             bridge_done: None,
