@@ -429,8 +429,19 @@ pub enum HistoryState {
 /// The 検索 quick switcher (upstream command center) while it is open.
 pub struct CommandCenter {
     pub query: TextEdit,
-    /// The highlighted result.
-    pub active: usize,
+    /// The view can observe a changed result set through &State before the next key event.
+    pub active_key: std::cell::RefCell<Option<String>>,
+    pub following_first: bool,
+}
+
+impl Default for CommandCenter {
+    fn default() -> Self {
+        Self {
+            query: TextEdit::new(""),
+            active_key: Default::default(),
+            following_first: true,
+        }
+    }
 }
 
 /// A workspace row's context menu, opened by a secondary press (at its point) or its "…".

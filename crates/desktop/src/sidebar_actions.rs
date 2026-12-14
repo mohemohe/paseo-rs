@@ -2,7 +2,7 @@
 //! sends bridge commands and never mutates daemon-owned data optimistically; mock mode records
 //! the intent in `outgoing_actions` and applies it to the deterministic state.
 
-use rune::{PointerPress, TextEdit, Tx};
+use rune::{PointerPress, Tx};
 
 use crate::bridge::{BridgeCommand, WorkspaceAction};
 use crate::sidebar_model::{self, ProjectInfo};
@@ -556,10 +556,7 @@ pub(crate) fn toggle_command_center(state: &mut State) {
     }
     state.row_menu = None;
     state.open_menu = None;
-    state.command_center = Some(CommandCenter {
-        query: TextEdit::new(""),
-        active: 0,
-    });
+    state.command_center = Some(CommandCenter::default());
 }
 
 pub(crate) fn close_command_center(state: &mut State) {
@@ -569,38 +566,51 @@ pub(crate) fn close_command_center(state: &mut State) {
 /// The query changed: the first result is highlighted again.
 pub(crate) fn command_query_changed(state: &mut State) {
     if let Some(center) = &mut state.command_center {
-        center.active = 0;
+        center.following_first = true;
+        *center.active_key.get_mut() = None;
     }
+}
+
+/// Resolve against this projection and remember any fallback so a returning item
+/// cannot reclaim the highlight after it disappeared.
+pub(crate) fn active_command_index(state: &State, results: &[CommandResult]) -> Option<usize> {
+    let center = state.command_center.as_ref()?;
+    let mut key = center.active_key.borrow_mut();
+    if !center.following_first
+        && let Some(active) = key.as_ref()
+        && let Some(index) = results.iter().position(|result| result.key() == *active)
+    {
+        return Some(index);
+    }
+    *key = results.first().map(CommandResult::key);
+    key.as_ref().map(|_| 0)
 }
 
 /// Moves the highlight by `delta`, wrapping at both ends.
 pub(crate) fn move_command_selection(state: &mut State, delta: isize) {
-    let count = command_results(state).len();
-    if let Some(center) = &mut state.command_center
-        && count > 0
+    let results = command_results(state);
+    if let Some(active) = active_command_index(state, &results)
+        && let Some(center) = &mut state.command_center
     {
-        let next = (center.active as isize + delta).rem_euclid(count as isize);
-        center.active = next as usize;
+        let next = (active as isize + delta).rem_euclid(results.len() as isize);
+        center.following_first = false;
+        *center.active_key.get_mut() = Some(results[next as usize].key());
     }
 }
 
 /// Scrolls the highlighted result into the overlay's viewport.
 fn reveal_active_command(state: &State, tx: &mut Tx) {
-    let Some(active) = state.command_center.as_ref().map(|center| center.active) else {
-        return;
-    };
-    if let Some(result) = command_results(state).into_iter().nth(active) {
-        tx.scroll_into_view(result.key());
+    let results = command_results(state);
+    if let Some(active) = active_command_index(state, &results) {
+        tx.scroll_into_view(results[active].key());
     }
 }
 
 /// Runs the highlighted result (Return).
 pub(crate) fn choose_active_command(state: &mut State) {
-    let Some(active) = state.command_center.as_ref().map(|center| center.active) else {
-        return;
-    };
-    if let Some(result) = command_results(state).into_iter().nth(active) {
-        run_command(state, &result);
+    let results = command_results(state);
+    if let Some(active) = active_command_index(state, &results) {
+        run_command(state, &results[active]);
     }
 }
 
