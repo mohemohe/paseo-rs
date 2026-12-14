@@ -17,6 +17,7 @@ struct DirectoryRow {
     record: StoredAgentRecord,
     priority: u8,
     live: Option<Box<LiveAgentState>>,
+    usage: Option<paseo_protocol::AgentUsage>,
     match_class: MatchClass,
     project: paseo_protocol::ProjectPlacement,
 }
@@ -30,6 +31,7 @@ impl DirectoryRow {
             agent: snapshot_from_captured_live(
                 &self.record,
                 self.live.map(|live| *live),
+                self.usage,
                 provider.filter(|_| self.record.provider == "claude"),
             ),
             project: self.project,
@@ -43,6 +45,8 @@ impl DirectoryRow {
         if let Some(live) = live {
             if !live.pending_permissions.is_empty() {
                 self.priority = 0;
+            } else if live.background.summary().is_some_and(|work| work.count > 0) {
+                self.priority = self.priority.min(2);
             }
             self.live = Some(Box::new(live.clone()));
         }
@@ -440,6 +444,7 @@ pub(super) async fn list(
         let state = inner.state.lock().await;
         for row in &mut rows {
             row.capture_live(state.live.get(&row.record.id));
+            row.usage = state.last_usage.get(&row.record.id).cloned();
         }
     }
     let (rows, info) = page(request, rows)?;
@@ -619,7 +624,7 @@ pub(super) fn subscriber_accepts(
 }
 
 fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
-    snapshot_from_captured_live(record, None, None)
+    snapshot_from_captured_live(record, None, None, None)
 }
 
 fn directory_rows(
@@ -647,6 +652,7 @@ fn directory_rows(
             Some(DirectoryRow {
                 priority: status_priority(&snapshot),
                 live: None,
+                usage: None,
                 record: record.clone(),
                 project,
                 match_class,

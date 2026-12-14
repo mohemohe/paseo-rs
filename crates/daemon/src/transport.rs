@@ -832,6 +832,12 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("agentDetach".to_owned(), Value::Bool(true)),
+            ("providerSubagents".to_owned(), Value::Bool(true)),
+            ("providerSubagentNesting".to_owned(), Value::Bool(true)),
+            ("agentBackgroundWork".to_owned(), Value::Bool(true)),
+            ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
+            ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
             (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
             (
                 SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
@@ -1435,6 +1441,19 @@ mod tests {
     use super::*;
     use crate::router::iso8601_utc_from_unix_ms;
     use std::fs;
+
+    #[test]
+    fn server_advertises_nested_provider_subagents() {
+        let info = build_server_info(&StartupLock {
+            lock_started_at: String::new(),
+            server_id: "test".into(),
+            hostname: "localhost".into(),
+            desktop_managed: false,
+        });
+        let features = info.features.unwrap();
+        assert_eq!(features["providerSubagents"], true);
+        assert_eq!(features["providerSubagentNesting"], true);
+    }
 
     #[test]
     fn agent_send_negotiates_provenance_and_active_turn_behaviors() {

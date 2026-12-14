@@ -731,6 +731,7 @@ fn required_permission_for_inbound(
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
         | SessionInboundMessage::SendAgentMessage(_)
+        | SessionInboundMessage::StopBackgroundWork { .. }
         | SessionInboundMessage::ArchiveAgent { .. }
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
@@ -746,11 +747,15 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE)
         }
         SessionInboundMessage::AgentForkContext { .. }
+        | SessionInboundMessage::ListProviderSubagents { .. }
+        | SessionInboundMessage::FetchProviderSubagentTimeline { .. }
+        | SessionInboundMessage::ListBackgroundWork { .. }
         | SessionInboundMessage::WorkspaceLabelList { .. }
         | SessionInboundMessage::WaitForFinish(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::WorkspaceClearAttention { .. }
+        | SessionInboundMessage::DetachAgent { .. }
         | SessionInboundMessage::UpdateAgent { .. }
         | SessionInboundMessage::WorkspaceMarkUnread { .. }
         | SessionInboundMessage::ResumeAgent(_)
@@ -844,6 +849,15 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
+        SessionInboundMessage::ListProviderSubagents { .. } => {
+            "agent.provider_subagents.list.request"
+        }
+        SessionInboundMessage::FetchProviderSubagentTimeline { .. } => {
+            "agent.provider_subagents.timeline.get.request"
+        }
+        SessionInboundMessage::DetachAgent { .. } => "agent.detach.request",
+        SessionInboundMessage::ListBackgroundWork { .. } => "agent.background_work.list.request",
+        SessionInboundMessage::StopBackgroundWork { .. } => "agent.background_work.stop.request",
         SessionInboundMessage::ArchiveAgent { .. } => "archive_agent_request",
         SessionInboundMessage::UpdateAgent { .. } => "update_agent_request",
         SessionInboundMessage::CancelAgent { .. } => "cancel_agent_request",
@@ -928,6 +942,11 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::ListProviderSubagents { request_id, .. }
+        | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
+        | SessionInboundMessage::DetachAgent { request_id, .. }
+        | SessionInboundMessage::ListBackgroundWork { request_id, .. }
+        | SessionInboundMessage::StopBackgroundWork { request_id, .. }
         | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => {
@@ -1474,6 +1493,68 @@ pub(crate) async fn dispatch(
             })
             .await;
         }
+        SessionInboundMessage::ListProviderSubagents {
+            request_id,
+            parent_agent_id,
+        } => {
+            ctx.send_session(
+                services
+                    .agent
+                    .list_children(request_id, parent_agent_id)
+                    .await,
+            )
+            .await;
+        }
+        SessionInboundMessage::FetchProviderSubagentTimeline {
+            request_id,
+            parent_agent_id,
+            subagent_id,
+            direction,
+            cursor,
+            limit,
+        } => {
+            ctx.send_session(
+                services
+                    .agent
+                    .child_timeline(
+                        request_id,
+                        parent_agent_id,
+                        subagent_id,
+                        direction,
+                        cursor,
+                        limit,
+                    )
+                    .await,
+            )
+            .await;
+        }
+        SessionInboundMessage::DetachAgent {
+            request_id,
+            agent_id,
+        } => {
+            ctx.send_session(services.agent.detach(request_id, agent_id).await)
+                .await;
+        }
+        SessionInboundMessage::ListBackgroundWork {
+            request_id,
+            agent_id,
+        } => {
+            services
+                .agent
+                .handle_list_background_work(&ctx, request_id, agent_id)
+                .await
+        }
+        SessionInboundMessage::StopBackgroundWork {
+            request_id,
+            agent_id,
+            item_id,
+            stop_token,
+        } => {
+            services
+                .agent
+                .handle_stop_background_work(&ctx, request_id, agent_id, item_id, stop_token)
+                .await
+        }
         // An authorized upload is begun by the connection's read loop, ahead of its frames.
         SessionInboundMessage::FileUpload(_) => {}
     }
@@ -1573,6 +1654,55 @@ mod subscription_ownership_tests {
 
     fn noop_release() -> SubscriptionReleaseHandle {
         Box::new(|| -> SubscriptionReleaseFuture { Box::pin(async {}) })
+    }
+
+    #[test]
+    fn provider_work_permissions_are_scoped_per_operation() {
+        let scoped = |permission| {
+            let ctx = test_context(true);
+            ctx.set_effective_permissions(vec![permission]);
+            ctx
+        };
+        let hub = scoped(DaemonPermission::HubExecute);
+        let reader = scoped(DaemonPermission::WorkspaceRead);
+        let writer = scoped(DaemonPermission::WorkspaceWrite);
+        for request in [
+            SessionInboundMessage::ListProviderSubagents {
+                request_id: "list".into(),
+                parent_agent_id: "a".into(),
+            },
+            SessionInboundMessage::FetchProviderSubagentTimeline {
+                request_id: "timeline".into(),
+                parent_agent_id: "a".into(),
+                subagent_id: "b".into(),
+                direction: None,
+                cursor: None,
+                limit: None,
+            },
+            SessionInboundMessage::ListBackgroundWork {
+                request_id: "background".into(),
+                agent_id: "a".into(),
+            },
+        ] {
+            assert!(reader.allows_inbound(&request));
+            assert!(!hub.allows_inbound(&request));
+        }
+        let detach = SessionInboundMessage::DetachAgent {
+            request_id: "detach".into(),
+            agent_id: "a".into(),
+        };
+        assert!(writer.allows_inbound(&detach));
+        assert!(!reader.allows_inbound(&detach));
+        assert!(!hub.allows_inbound(&detach));
+        let stop = SessionInboundMessage::StopBackgroundWork {
+            request_id: "stop".into(),
+            agent_id: "a".into(),
+            item_id: "i".into(),
+            stop_token: "t".into(),
+        };
+        assert!(writer.allows_inbound(&stop));
+        assert!(hub.allows_inbound(&stop));
+        assert!(!reader.allows_inbound(&stop));
     }
 
     #[tokio::test]
