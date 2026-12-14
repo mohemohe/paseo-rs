@@ -196,8 +196,36 @@ fn permission_detail_is_bounded_at_character_granularity() {
     let request = bare_bash_request(input_with_command(&command), None);
     let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
 
+    assert_eq!(projection.detail, command);
+
+    let request = bare_bash_request(
+        input_with_command(&command),
+        Some(ToolCallDetail::Plan {
+            text: "界".repeat(1_100),
+        }),
+    );
+    let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
     assert!(projection.detail.chars().count() == 1_000);
     assert!(projection.detail.ends_with('…'));
+}
+
+#[test]
+fn long_multiline_shell_permission_reaches_the_card_in_full() {
+    let command = format!(
+        "{}printf unique-end-marker  ",
+        "  echo こんにちは\n".repeat(120)
+    );
+    let detail = ToolCallDetail::Shell {
+        command: format!("{command}\n\n"),
+        cwd: None,
+        output: None,
+        exit_code: OptionalNullable::Missing,
+    };
+    for parsed in [Some(detail), None] {
+        let request = bare_bash_request(input_with_command(&command), parsed);
+        let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
+        assert_permission_card_rendered(projection, &command);
+    }
 }
 
 #[test]

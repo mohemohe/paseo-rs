@@ -144,6 +144,95 @@ fn live_prompt_submission_uses_bridge_without_mock_echo() {
 }
 
 #[test]
+fn live_permission_response_blocks_duplicates_until_failure_resolution_or_disconnect() {
+    let mut state = State::default();
+    let permission = sample_permission(&state);
+    state.workspaces[0].agents[0]
+        .pending_permissions
+        .push(permission.clone());
+    let (commands, received) = std::sync::mpsc::channel();
+    let (events, incoming) = std::sync::mpsc::channel();
+    state.live_mode = true;
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(incoming);
+    let mut rt = runtime(state);
+    let check_buttons = |rt: &mut Runtime<State>, enabled| {
+        rt.frame(0.0);
+        for key in ["permission-approve", "permission-deny"] {
+            let button = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some(key))
+                .unwrap();
+            assert_eq!(button.focusable, enabled);
+        }
+    };
+    let deliver = |rt: &mut Runtime<State>, event| {
+        events.send(event).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.0);
+    };
+    check_buttons(&mut rt, true);
+    rt.click("permission-approve");
+    check_buttons(&mut rt, false);
+    rt.update(|state, _| {
+        respond_to_permission(state, true);
+        respond_to_permission(state, false);
+    });
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::RespondPermission { approved: true, .. })
+    ));
+    assert!(received.try_recv().is_err());
+
+    deliver(
+        &mut rt,
+        BridgeEvent::PermissionResponseFailed {
+            agent_id: permission.agent_id.clone(),
+            permission_id: permission.id.clone(),
+        },
+    );
+    check_buttons(&mut rt, true);
+    rt.click("permission-deny");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::RespondPermission {
+            approved: false,
+            ..
+        })
+    ));
+    check_buttons(&mut rt, false);
+    deliver(
+        &mut rt,
+        BridgeEvent::AgentPermissionResolved {
+            agent_id: permission.agent_id.clone(),
+            permission_id: permission.id.clone(),
+        },
+    );
+    assert!(rt.state.permission_responses.is_empty());
+    assert!(rt.find("permission-card").is_none());
+
+    deliver(
+        &mut rt,
+        BridgeEvent::AgentPermissionRequested {
+            agent_id: permission.agent_id.clone(),
+            request: permission,
+        },
+    );
+    rt.click("permission-approve");
+    check_buttons(&mut rt, false);
+    deliver(
+        &mut rt,
+        BridgeEvent::ConnectionChanged(crate::state::ConnectionStatus::Disconnected {
+            reason: "offline".into(),
+        }),
+    );
+    assert!(rt.state.permission_responses.is_empty());
+}
+
+#[test]
 fn live_permission_response_uses_bridge_without_mock_action_log() {
     let mut rt = runtime(State::default());
     let permission = sample_permission(&rt.state);

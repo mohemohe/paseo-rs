@@ -66,6 +66,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 };
                 state.fail_pending_fork();
                 state.fail_in_flight_sidebar_requests(STOPPED);
+                state.permission_responses.clear();
                 state.bridge_events = None;
                 composer::fail_in_flight(state, STOPPED);
                 state.fail_in_flight_plugin_requests(
@@ -84,6 +85,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     ConnectionStatus::Disconnected { reason } => Some(reason.clone()),
                     _ => None,
                 };
+                state.permission_responses.clear();
                 state.connection = status;
                 if connected {
                     state.notify_selected_agent();
@@ -206,6 +208,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::AgentPermissionRequested { agent_id, request } => {
                 state.finish_thought(&agent_id);
                 state.upsert_live_permission(&agent_id, &request);
+            }
+            BridgeEvent::PermissionResponseFailed {
+                agent_id,
+                permission_id,
+            } => {
+                state.permission_responses.remove(&(agent_id, permission_id));
             }
             BridgeEvent::AgentPermissionResolved {
                 agent_id,

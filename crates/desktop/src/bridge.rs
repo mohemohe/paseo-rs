@@ -398,6 +398,11 @@ pub enum BridgeEvent {
         agent_id: String,
         request: PermissionRequest,
     },
+    /// A response could not be delivered or confirmed before the deadline.
+    PermissionResponseFailed {
+        agent_id: String,
+        permission_id: String,
+    },
     /// A live permission request was resolved or is no longer pending.
     AgentPermissionResolved {
         agent_id: String,
@@ -2939,12 +2944,20 @@ async fn run_connected(
                         }) => {
                             if control_commands
                                 .try_send(ControlCommand::RespondPermission {
-                                    agent_id,
-                                    permission_id,
+                                    agent_id: agent_id.clone(),
+                                    permission_id: permission_id.clone(),
                                     approved,
                                 })
                                 .is_err()
                             {
+                                let _ = emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::PermissionResponseFailed {
+                                        agent_id,
+                                        permission_id,
+                                    },
+                                );
                                 let _ = emit(
                                     events,
                                     waker,
@@ -3665,10 +3678,10 @@ async fn control_loop(
                 agent_id,
                 permission_id,
                 approved,
-            } => respond_permission_control_event(&mut client, agent_id, permission_id, approved)
-                .await
-                .into_iter()
-                .collect(),
+            } => {
+                respond_permission_control_events(&mut client, &events, agent_id, permission_id, approved)
+                    .await
+            }
             ControlCommand::ListPlugins => list_plugins_control_events(&mut client).await,
             ControlCommand::EnablePlugin { plugin_id } => {
                 plugin_mutation_control_events(&mut client, plugin_id, PluginActionKind::Enable)
@@ -4415,12 +4428,18 @@ async fn interrupt_agent_control_event(
     }
 }
 
-async fn respond_permission_control_event(
+async fn respond_permission_control_events(
     client: &mut DaemonClient,
+    events: &tokio_mpsc::Sender<ControlEvent>,
     agent_id: String,
     permission_id: String,
     approved: bool,
-) -> Option<ControlEvent> {
+) -> Vec<ControlEvent> {
+    const WAIT: Duration = Duration::from_secs(15);
+    let failed = ControlEvent::Emit(Box::new(BridgeEvent::PermissionResponseFailed {
+        agent_id: agent_id.clone(),
+        permission_id: permission_id.clone(),
+    }));
     let response = if approved {
         AgentPermissionResponse::Allow {
             selected_action_id: None,
@@ -4443,42 +4462,50 @@ async fn respond_permission_control_event(
         // A legacy host resolves the permission on the events connection and need not answer
         // this one: send only (upstream `respondToPermission`), so the serial control loop
         // does not wait out a reply that never comes before the next prompt or interrupt.
-        return client
-            .send(message)
-            .await
-            .err()
-            .map(|error| ControlEvent::agent_client_failed(agent_id, error));
+        match time::timeout(WAIT, client.send(message)).await {
+            Ok(Ok(())) => {
+                // Keep the timer on this connection's channel so it cannot affect a reconnect.
+                let events = events.clone();
+                tokio::spawn(async move {
+                    time::sleep(WAIT).await;
+                    let _ = events.send(failed).await;
+                });
+                return Vec::new();
+            }
+            Ok(Err(error)) => {
+                return vec![failed, ControlEvent::agent_client_failed(agent_id, error)];
+            }
+            Err(_) => return vec![failed],
+        }
     }
-    let result = client.request(message, &permission_id).await;
-    permission_response_event(agent_id, result)
-}
-
-/// Control event for an owned host's answer to a permission response; `None` when it was taken.
-/// The host answers the requester with `agent_permission_resolved` (upstream
-/// `respondToPermissionAndWait`), or with `rpc_error` when it could not apply the response. A
-/// timeout is not reported: the resolution still reaches the events connection.
-fn permission_response_event(
-    agent_id: String,
-    result: Result<SessionOutboundMessage, paseo_client::ClientError>,
-) -> Option<ControlEvent> {
-    match result {
-        Ok(SessionOutboundMessage::AgentPermissionResolved { .. })
-        | Err(paseo_client::ClientError::Timeout { .. }) => None,
-        Ok(_other) => Some(ControlEvent::agent_failed(
+    let error = match time::timeout(WAIT, client.request(message, &permission_id)).await {
+        Ok(Ok(SessionOutboundMessage::AgentPermissionResolved { payload }))
+            if payload.agent_id == agent_id && payload.request_id == permission_id =>
+        {
+            return vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::AgentPermissionResolved {
+                    agent_id,
+                    permission_id,
+                },
+            ))];
+        }
+        Ok(Ok(_)) => ControlEvent::agent_failed(
             agent_id,
             "unexpected daemon response to the permission response",
-        )),
-        Err(paseo_client::ClientError::Rpc { code, message, .. }) => {
-            Some(ControlEvent::agent_failed(
+        ),
+        Ok(Err(paseo_client::ClientError::Rpc { code, message, .. })) => {
+            ControlEvent::agent_failed(
                 agent_id,
                 format!(
                     "daemon did not accept the permission response: {}",
                     daemon_error_message(code, message)
                 ),
-            ))
+            )
         }
-        Err(error) => Some(ControlEvent::agent_client_failed(agent_id, error)),
-    }
+        Ok(Err(paseo_client::ClientError::Timeout { .. })) | Err(_) => return vec![failed],
+        Ok(Err(error)) => ControlEvent::agent_client_failed(agent_id, error),
+    };
+    vec![failed, error]
 }
 
 async fn fetch_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory, String> {
@@ -5321,8 +5348,8 @@ pub fn permission_request_parts(
                 .description
                 .clone()
                 .or_else(|| request.title.clone())
+                .map(|detail| bounded_permission_detail(&detail))
         })
-        .map(|detail| bounded_permission_detail(&detail))
         .unwrap_or_else(|| {
             "Review this action before approving it; no permission is granted automatically."
                 .to_owned()
@@ -5352,7 +5379,7 @@ fn permission_action_detail(request: &paseo_protocol::AgentPermissionRequest) ->
 
 fn permission_tool_detail_text(detail: &ToolCallDetail) -> Option<String> {
     match detail {
-        ToolCallDetail::Shell { command, .. } => non_empty_permission_text(command),
+        ToolCallDetail::Shell { command, .. } => return permission_command(command),
         ToolCallDetail::Read { file_path, .. }
         | ToolCallDetail::Edit { file_path, .. }
         | ToolCallDetail::Write { file_path, .. } => non_empty_permission_text(file_path),
@@ -5387,12 +5414,25 @@ fn permission_tool_detail_text(detail: &ToolCallDetail) -> Option<String> {
             .or_else(|| non_empty_permission_text(worktree_path))
             .or_else(|| non_empty_permission_text(branch_name)),
     }
+    .map(|detail| bounded_permission_detail(&detail))
+}
+
+fn permission_command(command: &str) -> Option<String> {
+    let command = command.trim_end_matches('\n');
+    (!command.is_empty()).then(|| command.to_owned())
 }
 
 fn permission_input_detail(tool_name: &str, input: &BTreeMap<String, Value>) -> Option<String> {
     let tool_name = tool_name.to_ascii_lowercase();
     let relevant = if matches!(tool_name.as_str(), "bash" | "powershell" | "shell") {
-        input.get("command").and_then(Value::as_str)
+        if let Some(command) = input
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(permission_command)
+        {
+            return Some(command);
+        }
+        None
     } else if matches!(
         tool_name.as_str(),
         "edit" | "multiedit" | "write" | "read" | "notebookedit"
@@ -5408,6 +5448,7 @@ fn permission_input_detail(tool_name: &str, input: &BTreeMap<String, Value>) -> 
     relevant
         .and_then(non_empty_permission_text)
         .or_else(|| compact_permission_input(input))
+        .map(|detail| bounded_permission_detail(&detail))
 }
 
 fn compact_permission_input(input: &BTreeMap<String, Value>) -> Option<String> {

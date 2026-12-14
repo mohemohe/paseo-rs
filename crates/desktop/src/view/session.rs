@@ -107,7 +107,10 @@ pub(super) fn session_content(
                 .child(entries),
         );
     if let Some(request) = state.selected_permission_request() {
-        pane.push_child(permission_card(request, t));
+        let responding = state
+            .permission_responses
+            .contains(&(request.agent_id.clone(), request.id.clone()));
+        pane.push_child(permission_card(request, responding, t));
     }
     let pane = pane.child(super::composer::composer(
         state,
@@ -1052,7 +1055,7 @@ fn running_indicator(
     col().w_full().pt(4.0).pb(32.0).child(content)
 }
 
-fn permission_card(request: &PermissionRequest, t: &Theme) -> El {
+fn permission_card(request: &PermissionRequest, responding: bool, t: &Theme) -> El {
     col()
         .key("permission-card")
         .role("group")
@@ -1093,12 +1096,20 @@ fn permission_card(request: &PermissionRequest, t: &Theme) -> El {
                 .wrap(),
         )
         .child(
-            text(request.detail.clone())
-                .key("permission-detail")
-                .font(type_scale::CODE)
-                .color(t.foreground_muted)
+            col()
+                .key(format!("permission-scroll-{}-{}", request.agent_id, request.id))
                 .w_full()
-                .wrap(),
+                .max_h(200.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text(request.detail.clone())
+                        .key("permission-detail")
+                        .font(type_scale::CODE)
+                        .color(t.foreground_muted)
+                        .w_full()
+                        .wrap()
+                        .selectable(true),
+                ),
         )
         .child(
             row()
@@ -1109,7 +1120,7 @@ fn permission_card(request: &PermissionRequest, t: &Theme) -> El {
                     "permission-deny",
                     "Deny",
                     "Deny permission request",
-                    true,
+                    !responding,
                     t.destructive,
                     Color::WHITE,
                     |state, _| respond_to_permission(state, false),
@@ -1118,7 +1129,7 @@ fn permission_card(request: &PermissionRequest, t: &Theme) -> El {
                     "permission-approve",
                     "Approve",
                     "Approve permission request",
-                    true,
+                    !responding,
                     t.accent,
                     t.accent_foreground,
                     |state, _| respond_to_permission(state, true),
