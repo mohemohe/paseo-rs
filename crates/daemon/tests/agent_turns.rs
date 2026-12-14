@@ -31,24 +31,13 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 
 fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
-    let path = fake_claude_path();
-    if path.is_none() {
-        eprintln!(
-            "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
-        );
-    }
-    path
+    fake_claude::find()
+        .map_err(|error| eprintln!("skipping {test_name}: {error}"))
+        .ok()
 }
 
 fn write_fake_claude_config(home: &TempDir, fake_claude: &std::path::Path) {
@@ -1050,6 +1039,59 @@ async fn unsubscribed_creator_receives_permission_resolution_answered_by_another
     );
 
     shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_finish_includes_a_queue_restored_at_startup() {
+    let Some(_) = require_fake_claude("wait_for_finish_includes_a_queue_restored_at_startup")
+    else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy();
+    let record_dir = workdir.path().join("fake-claude-record");
+    // Give the first client time to issue its wait while the new session is still loading.
+    let mut create = create_agent_message("create", &cwd, "initialize-delayed", None);
+    create["env"]["PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS"] = json!("250");
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record_dir);
+    create["env"]["PASEO_FAKE_CLAUDE_REPLY"] = json!("finished after restart");
+    let agent_id = create_agent_with_message(&mut client, "create", create).await;
+    drop(client);
+    shutdown_cleanly(handle).await;
+
+    // Simulate shutdown between admission and dispatch. No client retries the send.
+    let prompt = "queued before restart";
+    enqueue_interrupt_owned_message(&home, &agent_id, "restart-message", prompt);
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "wait_for_finish_request",
+            "requestId": "wait-restored",
+            "agentId": agent_id,
+            "timeoutMs": 4000,
+        }),
+    )
+    .await;
+    let waited = receive_session_type(&mut client, "wait_for_finish_response").await;
+    let payload = &waited["payload"];
+    assert_eq!(payload["requestId"], "wait-restored");
+    assert_eq!(payload["status"], "idle", "{waited}");
+    assert_eq!(payload["lastMessage"], "finished after restart", "{waited}");
+    assert_eq!(recorded_user_prompts(&record_dir, prompt), 1);
+
+    drop(client);
+    shutdown_cleanly(handle).await;
+    let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA])
+        .expect("open restored queue");
+    assert!(
+        create_sqlite_agent_message_queue_store(&database)
+            .list_by_recipient(&agent_id)
+            .expect("read restored queue")
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2235,5 +2277,252 @@ async fn late_fetch_agent_and_fetch_agents_include_live_permission_state() {
         "fetch_agents should include the pending permission: {entry}"
     );
 
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn peer_message_steers_only_with_capability_and_projects_as_tool_call() {
+    let Some(_) =
+        require_fake_claude("peer_message_steers_only_with_capability_and_projects_as_tool_call")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut hello = hello_message(None);
+    hello["capabilities"] = json!({"agent_active_turn_behaviors":true});
+    let mut modern = connect_with_hello_message(handle.local_addr(), hello).await;
+    let record = workdir.path().join("peer-record");
+    let mut create = create_agent_message(
+        "recipient",
+        &workdir.path().to_string_lossy(),
+        "interrupt",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut modern, "recipient", create).await;
+    send_prompt(&mut modern, "start", &id, "hold").await;
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut modern, &id, "running").await;
+
+    let peer = json!({
+        "type":"send_agent_message_request", "requestId":"modern", "agentId":id,
+        "sourceAgentId":"peer", "sourceAgentServerId":"remote", "text":"  Hi🌏"
+    });
+    send_session_message(&mut modern, peer.clone()).await;
+    let response = receive_send_response(&mut modern, "modern").await;
+    assert_eq!(
+        response["payload"]["activeTurnBehavior"], "steer",
+        "{response}"
+    );
+    let message_id = response["payload"]["messageId"]
+        .as_str()
+        .expect("generated message id");
+    wait_for_recorded_user_frames(&record, 2).await;
+    let steer = &recorded_user_frames(&record)[1];
+    assert_eq!(steer["priority"], "next", "{steer}");
+    assert_eq!(
+        steer["message"]["content"][0]["text"],
+        format!(
+            "Hi🌏\n\n<paseo-message kind=\"agent-message\" message-id=\"{message_id}\" source-agent-id=\"peer\" source-server-id=\"remote\" length=\"4\"/>"
+        )
+    );
+
+    send_session_message(
+        &mut modern,
+        json!({
+            "type":"fetch_agent_timeline_request", "requestId":"timeline", "agentId":id,
+            "direction":"tail", "projection":"projected"
+        }),
+    )
+    .await;
+    let timeline = receive_session_type(&mut modern, "fetch_agent_timeline_response").await;
+    let items = timeline["payload"]["entries"]
+        .as_array()
+        .expect("timeline entries")
+        .iter()
+        .map(|entry| &entry["item"]);
+    let mut calls = items.clone().filter(|item| item["name"] == "agent_message");
+    let call = calls
+        .next()
+        .unwrap_or_else(|| panic!("missing peer call: {timeline}"));
+    assert!(calls.next().is_none(), "{timeline}");
+    assert_eq!(call["type"], "tool_call");
+    assert_eq!(call["callId"], format!("paseo-agent-message:{message_id}"));
+    assert_eq!(call["status"], "completed");
+    assert_eq!(call.get("error"), Some(&Value::Null));
+    assert_eq!(
+        call["detail"],
+        json!({"type":"plain_text","text":"Hi🌏","icon":"bot"})
+    );
+    assert_eq!(
+        call["agentMessage"],
+        json!({"event":"message","sender":{"id":"peer","serverId":"remote"},"text":"Hi🌏"})
+    );
+    let users = items
+        .filter(|item| item["type"] == "user_message")
+        .map(|item| &item["text"])
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec![&json!("hold")], "{timeline}");
+
+    let mut legacy = connect_with_hello(handle.local_addr()).await;
+    let mut queued = peer.clone();
+    queued["requestId"] = json!("legacy");
+    queued["text"] = json!("wait");
+    send_session_message(&mut legacy, queued).await;
+    let response = receive_send_response(&mut legacy, "legacy").await;
+    assert_eq!(
+        response["payload"]["activeTurnBehavior"], "queue",
+        "{response}"
+    );
+    assert_eq!(response["payload"]["deliveryStatus"], "queued");
+    assert_eq!(recorded_user_frames(&record).len(), 2);
+    let mut urgent = peer;
+    urgent["requestId"] = json!("follow-up");
+    urgent["messageId"] = json!("client-follow-up");
+    urgent["text"] = json!("  ask  ");
+    urgent["attachments"] =
+        json!([{"type":"text","mimeType":"text/plain","contextKind":"chat_history","text":"old"}]);
+    send_session_message(&mut modern, urgent).await;
+    let response = receive_send_response(&mut modern, "follow-up").await;
+    assert_eq!(
+        response["payload"]["activeTurnBehavior"], "steer",
+        "{response}"
+    );
+    wait_for_recorded_user_frames(&record, 3).await;
+    let frames = recorded_user_frames(&record);
+    let batch = &frames[2];
+    assert_eq!(batch["priority"], "next");
+    let content = &batch["message"]["content"];
+    assert!(
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("wait\n\n<paseo-message "),
+        "{batch}"
+    );
+    assert!(
+        content[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("old\n\nask\n\n<paseo-message "),
+        "{batch}"
+    );
+
+    send_session_message(
+        &mut modern,
+        json!({
+            "type":"fetch_agent_timeline_request", "requestId":"batch", "agentId":id,
+            "direction":"tail", "projection":"projected"
+        }),
+    )
+    .await;
+    let timeline = receive_session_type(&mut modern, "fetch_agent_timeline_response").await;
+    let entries = timeline["payload"]["entries"].as_array().unwrap();
+    let turn = &entries
+        .iter()
+        .find(|entry| entry["item"]["type"] == "user_message")
+        .unwrap()["turnId"];
+    assert!(turn.is_string(), "{timeline}");
+    let mut bodies = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry["item"]["name"] == "agent_message")
+    {
+        assert_eq!(&entry["turnId"], turn, "{timeline}");
+        bodies.push(entry["item"]["agentMessage"]["text"].as_str().unwrap());
+    }
+    assert_eq!(bodies, ["Hi🌏", "wait", "old\n\nask"]);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn plan_approval_updates_reported_mode_once() {
+    let Some(_) = require_fake_claude("plan_approval_updates_reported_mode_once") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let record = workdir.path().join("plan-record");
+    let mut create = create_agent_message(
+        "plan",
+        &workdir.path().to_string_lossy(),
+        "permission-plan",
+        None,
+    );
+    create["config"]["modeId"] = json!("plan");
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "plan", create).await;
+    send_prompt(&mut client, "start", &id, "plan").await;
+    let permission = receive_session_type(&mut client, "agent_permission_request").await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"agent_permission_response", "agentId":id,
+            "requestId":permission["payload"]["request"]["id"],
+            "response":{"behavior":"allow","selectedActionId":"implement"}
+        }),
+    )
+    .await;
+    receive_session_type(&mut client, "agent_permission_resolved").await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    send_session_message(
+        &mut client,
+        json!({"type":"fetch_agent_request","agentId":id,"requestId":"after-plan"}),
+    )
+    .await;
+    let fetched = receive_session_type(&mut client, "fetch_agent_response").await;
+    assert_eq!(
+        fetched["payload"]["agent"]["currentModeId"], "acceptEdits",
+        "{fetched}"
+    );
+    assert_eq!(
+        recorded_frames(&record)
+            .iter()
+            .filter(|frame| frame["request"]["subtype"] == "set_permission_mode"
+                && frame["request"]["mode"] == "acceptEdits")
+            .count(),
+        1
+    );
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn invalid_question_answer_reports_actionable_error_and_allows_retry() {
+    let Some(_) =
+        require_fake_claude("invalid_question_answer_reports_actionable_error_and_allows_retry")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let id = create_agent(
+        &mut client,
+        "question",
+        &workdir.path().to_string_lossy(),
+        "permission-question",
+    )
+    .await;
+    send_prompt(&mut client, "start", &id, "ask").await;
+    let permission = receive_session_type(&mut client, "agent_permission_request").await;
+    let request_id = permission["payload"]["request"]["id"]
+        .as_str()
+        .expect("request id");
+    let mut answer = json!({
+        "type":"agent_permission_response","agentId":id,"requestId":request_id,
+        "response":{"behavior":"allow"}
+    });
+    send_session_message(&mut client, answer.clone()).await;
+    let error = receive_session_type(&mut client, "rpc_error").await;
+    assert_eq!(error["payload"]["code"], "handler_error");
+    assert_eq!(
+        error["payload"]["error"],
+        format!(
+            "Request failed: Permission request '{request_id}' requires updatedInput.answers keyed by a question's full text or header, with a non-empty string value. The request is still pending; retry with that shape."
+        )
+    );
+    answer["response"]["updatedInput"] = json!({"answers":{"Color":"green"}});
+    send_session_message(&mut client, answer).await;
+    receive_session_type(&mut client, "agent_permission_resolved").await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
     shutdown_cleanly(handle).await;
 }

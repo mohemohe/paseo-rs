@@ -4,6 +4,7 @@ mod directory;
 mod fork_context;
 mod history;
 mod prompt;
+mod queue_recovery;
 mod resume;
 mod turn_metrics;
 mod workspace_actions;
@@ -176,27 +177,23 @@ struct AgentServiceInner {
     /// held in its message queue, so waits on an agent's state (`wait_for_finish_request`)
     /// re-check it.
     agent_changes: watch::Sender<u64>,
-    /// The hand-offs of an agent's queue to a session under way, by agent id: a send that
-    /// admitted a row, or a retry that resumes the queue, holds a [`QueueClaim`] until its
-    /// hand-off ends. Another agent's queue rows were left by an earlier daemon or a hand-off
-    /// that ended, and with no session or load of the agent nothing dispatches them until a
-    /// send resumes it. A plain mutex, so a claim ends wherever its holder is dropped.
+    /// Admission, retry and startup recovery hold a [`QueueClaim`] until hand-off ends.
+    /// A plain mutex lets the claim wake waiters even when its task is aborted.
     claimed_queues: std::sync::Mutex<HashMap<String, usize>>,
     /// `claude --version` of each Claude executable probed so far (`None` when its output had
     /// no version), for the version-dependent Ultracode rules.
     claude_versions: std::sync::Mutex<HashMap<PathBuf, Option<String>>>,
-    /// Agent creations under way, which outlive the request that started them (see
-    /// [`AgentService::create_agent`]); daemon teardown finishes them before it releases the
-    /// home.
+    /// Creations and background queue resumes can outlive the requesting connection.
+    /// Teardown drains both before releasing the daemon home.
     creations: std::sync::Mutex<CreationTasks>,
     #[cfg(test)]
     subscription_hooks: SubscriptionTestHooks,
 }
 
-/// The daemon's agent creation tasks.
+/// Daemon-owned creation and queue recovery tasks drained together at teardown.
 #[derive(Default)]
 struct CreationTasks {
-    /// Teardown began: no creation starts any more.
+    /// Teardown began: no more launches.
     closed: bool,
     tasks: JoinSet<()>,
 }
@@ -259,7 +256,7 @@ enum QueueFlushOutcome {
     /// The live actor owns the queue: it dispatched the next message, or the queue is waiting
     /// for the running turn, held, or already being dispatched.
     Owned,
-    /// The dispatch did not happen; its message is back in the queue.
+    /// The actor could not take ownership of this dispatch.
     DispatchFailed(String),
 }
 
@@ -319,6 +316,12 @@ struct AgentServiceState {
     /// Queued messages whose hand-off to a live session is in flight, by receipt key. A
     /// repeated send of the message shares the hand-off's outcome instead of starting its own.
     queued_handoffs: HashMap<String, QueuedHandoff>,
+    /// Only sessions that requested this receipt can observe its dispatch error.
+    queue_listeners: HashMap<String, HashMap<u64, oneshot::Sender<&'static str>>>,
+    /// A provider submission or permanent discard whose SQLite cleanup failed.
+    settled_queue_rows: HashSet<(String, Utf16Text)>,
+    /// If SQLite cannot persist a hold, live flushes and waits still honor it.
+    unpersisted_holds: HashSet<String>,
     /// How often each agent's queue was stopped, by agent id (upstream counts stops in the
     /// recipient's inbox, delivery.ts:1134). It outlives the agent's provider sessions, so a
     /// replacement session does not reset it.
@@ -339,6 +342,8 @@ struct QueuedHandoff {
     /// Set by the session actor when it discarded the message because its prompt could not be
     /// resolved: the hand-off is rejected with this error.
     discarded: Option<String>,
+    /// The actor may fail between the SQLite insert and listener registration.
+    dispatch_failure: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -822,8 +827,7 @@ impl AgentService {
             .map_err(|_| "agent creation task failed: it was aborted".to_owned())?
     }
 
-    /// Daemon teardown: no agent creation starts any more, and those under way get `grace` to
-    /// finish before they are aborted.
+    /// Daemon teardown gives creations and background queue resumes `grace` to finish.
     pub(crate) async fn finish_creations(&self, grace: std::time::Duration) {
         let mut tasks = {
             let mut creations = self
@@ -944,7 +948,11 @@ impl AgentService {
             return Err(format!("Agent already exists: {agent_id}"));
         }
 
-        let launch = resolve_claude_launch(inner.clone(), request.fields.env.as_ref()).await?;
+        let provider = claude_provider(&inner).await?;
+        if provider.enabled == Some(false) {
+            return Err("Provider 'claude' is disabled".into());
+        }
+        let launch = resolve_claude_launch(&inner, &provider, request.fields.env.as_ref())?;
         let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
         let probe = locator
             .probe_version()
@@ -986,7 +994,7 @@ impl AgentService {
         let settings = config::model_settings(
             agent_config.model.as_deref(),
             agent_config.thinking_option_id.as_deref(),
-            &agent_config.provider_options.clone().unwrap_or_default(),
+            &config::effective_options(&provider, agent_config.provider_options.as_ref()),
             independent_ultracode,
         );
         let mut launch_options = ClaudeSessionOptions {
@@ -1068,7 +1076,7 @@ impl AgentService {
             agent_config.model.as_deref(),
             independent_ultracode,
         ));
-        record.launch_env = Some(launch.env.clone());
+        record.launch_env = request.fields.env.clone();
         record.internal = request.fields.internal.filter(|value| *value);
         record.background = request.fields.background.filter(|value| *value);
         record.archived_at = StoredOptionalNullable::Null;
@@ -1085,6 +1093,7 @@ impl AgentService {
         if let Some(receipt) = receipt {
             let ready = snapshot_from_record_with_live(
                 &record,
+                Some(&provider),
                 Some(capabilities.clone()),
                 request.fields.config.mode_id.clone(),
             );
@@ -1101,6 +1110,7 @@ impl AgentService {
                         &agent_id,
                         &initial_prompt,
                         &turn_id,
+                        None,
                     )
                     .await;
                     initial_turn = Some(turn_id);
@@ -1134,6 +1144,7 @@ impl AgentService {
 
         let snapshot = snapshot_from_record_with_live(
             &record,
+            Some(&provider),
             Some(capabilities),
             request.fields.config.mode_id.clone(),
         );
@@ -1346,19 +1357,41 @@ impl AgentService {
         let queue_requested = request.source_agent_id.is_some()
             || request.active_turn_behavior == Some(AgentActiveTurnBehavior::Queue);
         let result = if queue_requested {
-            let behavior = if request.source_agent_id.is_some() {
-                request
-                    .active_turn_behavior
-                    .unwrap_or(AgentActiveTurnBehavior::Steer)
-            } else {
+            let requested = request
+                .active_turn_behavior
+                .unwrap_or(AgentActiveTurnBehavior::Steer);
+            let behavior = if !ctx.supports_agent_active_turn_behaviors()
+                && requested != AgentActiveTurnBehavior::Interrupt
+            {
                 AgentActiveTurnBehavior::Queue
+            } else {
+                requested
             };
-            send_queued_message(inner.clone(), &agent_id, &request, behavior).await
+            let title = request
+                .source_agent_id
+                .as_ref()
+                .filter(|_| request.source_agent_server_id.is_none())
+                .and_then(|id| records.iter().find(|record| record.id == id.as_str()))
+                .and_then(|record| record.title.as_option())
+                .filter(|title| !title.is_empty())
+                .cloned();
+            send_queued_message(
+                inner.clone(),
+                &agent_id,
+                &request,
+                QueuedDelivery {
+                    behavior,
+                    requested,
+                    title,
+                    requester: Some(ctx.clone()),
+                },
+            )
+            .await
         } else {
             let behavior = request
                 .active_turn_behavior
                 .unwrap_or(AgentActiveTurnBehavior::Interrupt);
-            send_direct_message(inner.clone(), &agent_id, &request, behavior).await
+            send_direct_message(inner.clone(), &agent_id, &request, behavior, ctx).await
         };
         send_agent_message_response(ctx, &request_id, &agent_id, result).await;
     }
@@ -1703,14 +1736,14 @@ async fn send_queued_message(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     request: &SendAgentMessageRequestPayload,
-    behavior: AgentActiveTurnBehavior,
+    delivery: QueuedDelivery,
 ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
     // Upstream resolves the prompt before admitting it anywhere: an unreadable uploaded image
     // rejects the send instead of failing its later dispatch.
     send_request_prompt(&inner, request).await?;
     let agent_id = agent_id.to_owned();
     let request = request.clone();
-    tokio::spawn(async move { admit_queued_message(inner, &agent_id, &request, behavior).await })
+    tokio::spawn(async move { admit_queued_message(inner, &agent_id, &request, delivery).await })
         .await
         .map_err(|error| format!("agent message queue task failed: {error}"))?
 }
@@ -1719,22 +1752,28 @@ async fn admit_queued_message(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     request: &SendAgentMessageRequestPayload,
-    behavior: AgentActiveTurnBehavior,
+    delivery: QueuedDelivery,
 ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
     let message_id = request
         .message_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let admission =
-        accept_queued_message_with_receipt(inner.clone(), agent_id, &message_id, request, behavior)
-            .await?;
+    let behavior = delivery.behavior;
+    let admission = accept_queued_message_with_receipt(
+        inner.clone(),
+        agent_id,
+        &message_id,
+        request,
+        &delivery,
+    )
+    .await?;
     match admission {
         QueuedMessageAdmission::Inserted { outcome, claim } => {
             let receipt =
                 queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
             let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
             settle_queued_handoff(&inner, agent_id, &message_id, &outcome, result.clone()).await;
-            // The hand-off ended: a session took the queue, or the row was withdrawn.
+            // Even a failed withdrawal ends this attempt. The durable row still owns delivery.
             drop(claim);
             result.map(|()| Some(receipt))
         }
@@ -1751,13 +1790,10 @@ async fn admit_queued_message(
                 .map(|()| Some(receipt))
         }
         // Upstream answers a matching duplicate with the queue's existing receipt
-        // (delivery.ts:1259-1264): the earlier send already handed the message off. A row a
-        // daemon restart left unheld has no session to dispatch it, so the retry resumes one.
+        // (delivery.ts:1259-1264). Resume if its original session has since stopped.
         QueuedMessageAdmission::AlreadyQueued { held } => {
+            resume_on_retry(&inner, agent_id, &message_id, held).await;
             let receipt = queued_send_receipt(inner.clone(), agent_id, message_id, behavior).await;
-            if !held {
-                resume_queue_for_retry(inner, agent_id).await;
-            }
             Ok(Some(receipt))
         }
         QueuedMessageAdmission::AlreadyDelivered => Ok(None),
@@ -1777,9 +1813,10 @@ async fn send_direct_message(
     agent_id: &str,
     request: &SendAgentMessageRequestPayload,
     behavior: AgentActiveTurnBehavior,
+    ctx: &SessionContext,
 ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
     if let Some(message_id) = request.message_id.as_deref() {
-        return match send_direct_with_receipt(inner, agent_id, message_id, request, behavior)
+        return match send_direct_with_receipt(inner, agent_id, message_id, request, behavior, ctx)
             .await?
         {
             DirectSendAdmission::Delivered => Ok(None),
@@ -1817,27 +1854,79 @@ async fn send_request_prompt(
     Ok(prompt)
 }
 
-/// Hands the agent's queue, which now holds `message_id`, to its live session, loading the
-/// stored agent when none is running (upstream dispatches queued messages through
-/// `ensureAgentLoaded`, agent-prompt.ts:535). The send is accepted only once a live actor has
-/// taken the queue. A session that stopped before taking it is re-resolved once; when no
-/// session takes the queue (or a live one fails to dispatch it), the message is taken back,
-/// so a rejected send leaves nothing queued. A row already gone counts as accepted only when
-/// the session actor recorded delivering it.
-async fn hand_queue_to_session(
-    inner: Arc<AgentServiceInner>,
-    agent_id: &str,
-    message_id: &str,
-) -> Result<(), SendAgentError> {
-    let mut failure = SendAgentError::Rejected(agent_session_stopped_message());
-    for _ in 0..QUEUE_HANDOFF_ATTEMPTS {
-        let commands = match ensure_agent_session(inner.clone(), agent_id).await {
-            Ok(commands) => commands,
-            Err(error) => {
-                failure = SendAgentError::Resume(error);
-                break;
+impl AgentServiceState {
+    fn watch_dispatch(&mut self, key: &str, ctx: Option<&SessionContext>) {
+        let Some(ctx) = ctx else { return };
+        let handoff = self.queued_handoffs.get(key);
+        if handoff.is_some_and(|h| h.delivered) {
+            return;
+        }
+        let (send, receive) = oneshot::channel();
+        if let Some(reason) = handoff.and_then(|h| h.dispatch_failure) {
+            let _ = send.send(reason);
+        } else {
+            let listeners = self.queue_listeners.entry(key.to_owned()).or_default();
+            listeners.retain(|_, sender| !sender.is_closed());
+            listeners.insert(ctx.connection_id(), send);
+        }
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let mut disconnected = ctx.disconnect_watch();
+            let result = tokio::select! {
+                _ = disconnected.wait_for(|closed| *closed) => return,
+                result = receive => result,
+            };
+            if let Ok(reason) = result {
+                ctx.send_activity_log_error(format!(
+                    "Failed to dispatch queued agent message: {reason}"
+                ))
+                .await;
             }
-        };
+        });
+    }
+
+    fn dispatch_failed(&mut self, agent_id: &str, message_id: &str, reason: &'static str) {
+        let key = direct_message_receipt_key(agent_id, message_id);
+        if let Some(handoff) = self.queued_handoffs.get_mut(&key) {
+            handoff.dispatch_failure = Some(reason);
+        }
+        if let Some(listeners) = self.queue_listeners.remove(&key) {
+            for sender in listeners.into_values() {
+                let _ = sender.send(reason);
+            }
+        }
+    }
+}
+
+// Never forward the provider's error detail (it can contain arbitrary stderr).
+fn dispatch_failure_reason(error: &SendAgentError) -> &'static str {
+    use AgentResumeFailureReason::*;
+    let SendAgentError::Resume(error) = error else {
+        return "Claude stopped before taking the queued message";
+    };
+    match error.reason {
+        AgentNotFound => "The agent is no longer available",
+        ProviderUnavailable => "The agent's provider is unavailable",
+        WorkingDirectoryMissing => "The agent's working directory is missing",
+        InvalidConfiguration => "The agent configuration is invalid",
+        Storage => "Unable to read the stored agent",
+        ClaudeCliUnavailable => "Claude Code CLI is not available",
+        ClaudeExited => "Claude exited while resuming the agent",
+        ClaudeInitializeTimeout => "Claude took too long to initialize",
+        ClaudeLaunchFailed => "Unable to start Claude",
+    }
+}
+
+/// Only retry a lost hand-off. A live actor owns ordinary failures and holds its queue.
+async fn offer_queue(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: Option<&str>,
+) -> Result<(), SendAgentError> {
+    for _ in 0..QUEUE_HANDOFF_ATTEMPTS {
+        let commands = ensure_agent_session(inner.clone(), agent_id)
+            .await
+            .map_err(SendAgentError::Resume)?;
         let (done, taken) = oneshot::channel();
         if commands
             .send(SessionCommand::FlushQueue { done })
@@ -1847,82 +1936,98 @@ async fn hand_queue_to_session(
             continue;
         }
         match taken.await {
-            Ok(QueueFlushOutcome::Owned) => {
-                // The actor took the queue but discarded this message as undeliverable.
-                return match queued_message_discarded(&inner, agent_id, message_id).await {
-                    Some(error) => Err(SendAgentError::Rejected(error)),
-                    None => Ok(()),
-                };
+            Ok(QueueFlushOutcome::Owned) => return Ok(()),
+            Ok(QueueFlushOutcome::DispatchFailed(_)) => {
+                eprintln!("queued message dispatch failed: agent_id={agent_id}");
+                hold_agent_queue(inner.clone(), agent_id).await;
+                if let Some(id) = message_id {
+                    inner.state.lock().await.dispatch_failed(
+                        agent_id,
+                        id,
+                        "Claude could not start the queued turn",
+                    );
+                }
+                return Ok(());
             }
-            // A live actor could not dispatch the queue.
-            Ok(QueueFlushOutcome::DispatchFailed(error)) => {
-                failure = SendAgentError::Rejected(error);
-                break;
-            }
-            // The actor stopped before it took the queue: its teardown finishes before the
-            // next attempt loads the agent again.
-            Err(_) => failure = SendAgentError::Rejected(agent_session_stopped_message()),
+            Err(_) => continue,
         }
     }
-    match withdraw_queued_message(inner.clone(), agent_id, message_id).await? {
-        WithdrawStoreResult::Withdrawn { .. } => Err(failure),
-        // A dispatch already has the message: the queue owner took it.
-        WithdrawStoreResult::AlreadyDispatching => Ok(()),
-        // The row is gone: accepted only if a session actor recorded delivering it.
-        WithdrawStoreResult::NotFound => {
+    Err(SendAgentError::Rejected(agent_session_stopped_message()))
+}
+
+async fn hand_queue_to_session(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<(), SendAgentError> {
+    let Err(failure) = offer_queue(&inner, agent_id, Some(message_id)).await else {
+        return match queued_message_discarded(&inner, agent_id, message_id).await {
+            Some(error) => Err(SendAgentError::Rejected(error)),
+            None => Ok(()),
+        };
+    };
+    match withdraw_queued_message(inner.clone(), agent_id, message_id).await {
+        Ok(WithdrawStoreResult::Withdrawn { .. }) => Err(failure),
+        Ok(WithdrawStoreResult::AlreadyDispatching) => Ok(()),
+        Ok(WithdrawStoreResult::NotFound) => {
             if queued_message_delivered(&inner, agent_id, message_id).await {
                 Ok(())
             } else {
                 Err(failure)
             }
         }
+        Err(error) => {
+            // No confirmed withdrawal: the next flush can still deliver this row.
+            eprintln!("queued message withdrawal failed: agent_id={agent_id} error={error}");
+            let mut state = inner.state.lock().await;
+            state.dispatch_failed(agent_id, message_id, dispatch_failure_reason(&failure));
+            Ok(())
+        }
     }
 }
 
-/// Hands the agent's queue to a session for a retried message whose unheld row has no session
-/// dispatching it, as after a daemon restart: upstream releases a restored queue once its
-/// recipient resumes (delivery.ts:1222-1226), while here sends are the only resume path. It
-/// runs on a daemon task, so the retry is answered from the queue's receipt whatever happens
-/// here, and the row is never withdrawn: a failed load or dispatch holds the queue until the
-/// next prompt, as upstream `handleDispatchError` does (delivery.ts:757-760). The queue is
-/// claimed before the retry is answered, so a wait that follows it waits for the dispatch;
-/// the claim ends with the task, however it ends.
-async fn resume_queue_for_retry(inner: Arc<AgentServiceInner>, agent_id: &str) {
-    let claim = claim_agent_queue(&inner, agent_id);
-    let agent_id = agent_id.to_owned();
-    tokio::spawn(async move {
-        let _claim = claim;
-        // A live session owns the queue: its running turn's end or its dispatch flushes it.
-        if matches!(live_session(&inner, &agent_id).await, LiveSession::Open(_)) {
-            return;
-        }
-        for _ in 0..QUEUE_HANDOFF_ATTEMPTS {
-            let commands = match ensure_agent_session(inner.clone(), &agent_id).await {
-                Ok(commands) => commands,
-                Err(error) => {
-                    error.log(&agent_id);
-                    hold_agent_queue(inner, &agent_id).await;
-                    return;
-                }
-            };
-            let (done, taken) = oneshot::channel();
-            if commands
-                .send(SessionCommand::FlushQueue { done })
-                .await
-                .is_err()
-            {
-                continue;
+async fn resume_on_retry(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+    held: bool,
+) {
+    if !held && !matches!(live_session(inner, agent_id).await, LiveSession::Open(_)) {
+        resume_owned_queue(
+            claim_agent_queue(inner, agent_id),
+            Some(message_id.to_owned()),
+        );
+    }
+}
+
+/// Both startup and an accepted retry own the claim before returning to the caller.
+/// A failed restart never withdraws an already accepted row.
+fn resume_owned_queue(claim: QueueClaim, retry_id: Option<String>) {
+    let inner = claim.inner.clone();
+    let mut tasks = inner
+        .creations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if tasks.closed {
+        return;
+    }
+    while tasks.tasks.try_join_next().is_some() {}
+    tasks.tasks.spawn(async move {
+        let inner = &claim.inner;
+        let id = &claim.agent_id;
+        if let Err(error) = offer_queue(inner, id, retry_id.as_deref()).await {
+            if let SendAgentError::Resume(resume) = &error {
+                resume.log(id);
             }
-            match taken.await {
-                Ok(QueueFlushOutcome::Owned) => return,
-                // The actor put the row back; the detail can carry provider stderr.
-                Ok(QueueFlushOutcome::DispatchFailed(_)) => {
-                    eprintln!("queued message dispatch failed: agent_id={agent_id}");
-                    hold_agent_queue(inner, &agent_id).await;
-                    return;
-                }
-                // The actor stopped before it took the queue: the next attempt loads it again.
-                Err(_) => {}
+            let reason = dispatch_failure_reason(&error);
+            eprintln!("queued message dispatch failed: agent_id={id} reason={reason}");
+            hold_agent_queue(inner.clone(), id).await;
+            if let Some(message_id) = retry_id {
+                inner
+                    .state
+                    .lock()
+                    .await
+                    .dispatch_failed(id, &message_id, reason);
             }
         }
     });
@@ -1969,6 +2074,9 @@ async fn settle_queued_handoff(
 ) {
     let key = direct_message_receipt_key(agent_id, message_id);
     let mut state = inner.state.lock().await;
+    if result.is_err() {
+        state.queue_listeners.remove(&key);
+    }
     outcome.send_replace(Some(result));
     if state
         .queued_handoffs
@@ -2339,12 +2447,13 @@ struct QueueOwnedMessage {
     message_id: String,
     behavior: AgentActiveTurnBehavior,
     fingerprint: Option<String>,
+    held: bool,
 }
 
 enum DirectMessageClaimAdmission {
     Claimed,
     AlreadyOwned,
-    QueueOwned(QueuedSendReceipt),
+    QueueOwned(QueueOwnedMessage),
 }
 
 enum DirectMessageClaimStep {
@@ -2358,6 +2467,7 @@ async fn send_direct_with_receipt(
     message_id: &str,
     request: &SendAgentMessageRequestPayload,
     behavior: AgentActiveTurnBehavior,
+    ctx: &SessionContext,
 ) -> Result<DirectSendAdmission, SendAgentError> {
     let key = direct_message_receipt_key(agent_id, message_id);
     let fingerprint = send_message_fingerprint(request, behavior);
@@ -2368,7 +2478,11 @@ async fn send_direct_with_receipt(
         DirectMessageClaimAdmission::AlreadyOwned => {
             return Ok(DirectSendAdmission::Delivered);
         }
-        DirectMessageClaimAdmission::QueueOwned(receipt) => {
+        DirectMessageClaimAdmission::QueueOwned(row) => {
+            // A matching direct retry can also find a durable queued receipt.
+            inner.state.lock().await.watch_dispatch(&key, Some(ctx));
+            resume_on_retry(&inner, agent_id, message_id, row.held).await;
+            let receipt = queued_send_receipt(inner, agent_id, row.message_id, row.behavior).await;
             return Ok(DirectSendAdmission::Queued(receipt));
         }
         DirectMessageClaimAdmission::Claimed => {}
@@ -2479,15 +2593,8 @@ async fn direct_message_claim_step_locked(
     }
     if let Some(queue_owned) = queued_direct_message(inner.clone(), agent_id, message_id).await? {
         return if queue_owned.fingerprint.as_deref() == Some(fingerprint) {
-            let receipt = queued_send_receipt(
-                inner.clone(),
-                agent_id,
-                queue_owned.message_id,
-                queue_owned.behavior,
-            )
-            .await;
             Ok(DirectMessageClaimStep::Admit(
-                DirectMessageClaimAdmission::QueueOwned(receipt),
+                DirectMessageClaimAdmission::QueueOwned(queue_owned),
             ))
         } else {
             Err("agent_request_key_conflict".to_owned())
@@ -2514,7 +2621,8 @@ async fn queued_direct_message(
     agent_id: &str,
     message_id: &str,
 ) -> Result<Option<QueueOwnedMessage>, String> {
-    let items = list_agent_queue(inner, agent_id).await?;
+    // Even if receipt persistence failed, a submitted row still owns this id.
+    let items = persisted_agent_queue(&inner, agent_id).await?;
     Ok(items
         .into_iter()
         .find(|item| {
@@ -2535,6 +2643,7 @@ async fn queued_direct_message(
                 .fingerprint
                 .map(|fingerprint| fingerprint.lossy().to_owned());
             QueueOwnedMessage {
+                held: item.held || item.state == QueuedMessageState::Dispatching,
                 message_id,
                 behavior,
                 fingerprint,
@@ -3064,6 +3173,8 @@ async fn remove_session_handle(inner: &AgentServiceInner, agent_id: &str, genera
             .is_some_and(|session| session.generation == generation)
         {
             sessions.remove(agent_id);
+            // Finish waiters may have seen the failure while the queue still had a closing actor.
+            note_agent_change(inner);
         }
     }
     let mut state = inner.state.lock().await;
@@ -3350,8 +3461,20 @@ fn missing_resumed_conversation_error<'a>(error: &'a str, session_id: &str) -> O
 async fn invalidate_missing_resumed_conversation(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    error: &str,
-) {
+    event: &AgentStreamEvent,
+) -> bool {
+    let AgentStreamEvent::TurnFailed {
+        error,
+        code: Some(code),
+        ..
+    } = event
+    else {
+        return false;
+    };
+    if code != "error_during_execution" || !error.contains("No conversation found with session ID:")
+    {
+        return false;
+    }
     let storage = inner.storage.clone();
     let update_agent_id = agent_id.to_owned();
     let error = error.to_owned();
@@ -3378,10 +3501,17 @@ async fn invalidate_missing_resumed_conversation(
     })
     .await;
     if let Ok(Ok(true)) = invalidated {
+        // This child cannot run its submitted successors. Project the failure as terminal.
+        if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+            live.queued_successor_turns.clear();
+            live.pending_turn_ids.clear();
+        }
         eprintln!(
             "agent resume failed: code={AGENT_RESUME_FAILED_CODE} reason=session_not_found agent_id={agent_id} resume_session=true; invalidated persisted session"
         );
+        return true;
     }
+    false
 }
 
 async fn with_agent_database<T>(
@@ -3401,12 +3531,20 @@ where
     .map_err(|error| format!("SQLite worker failed: {error}"))?
 }
 
+struct QueuedDelivery {
+    behavior: AgentActiveTurnBehavior,
+    // Receipt identity must survive a reconnect with different hello capabilities.
+    requested: AgentActiveTurnBehavior,
+    title: Option<String>,
+    requester: Option<SessionContext>,
+}
+
 async fn enqueue_agent_message(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     request: &SendAgentMessageRequestPayload,
     message_id: &str,
-    behavior: AgentActiveTurnBehavior,
+    delivery: &QueuedDelivery,
 ) -> Result<(EnqueueStoreResult, QueueClaim), String> {
     let source = request.source_agent_id.as_ref().map(|source_agent_id| {
         let mut source = json!({
@@ -3421,12 +3559,15 @@ async fn enqueue_agent_message(
                 Value::String(server_id.as_str().to_owned()),
             );
         }
+        if let Some(title) = &delivery.title {
+            source["title"] = Value::String(title.clone());
+        }
         LosslessJson::from_value(source)
     });
     let fingerprint = request
         .message_id
         .as_ref()
-        .map(|_| Utf16Text::from(send_message_fingerprint(request, behavior)));
+        .map(|_| Utf16Text::from(send_message_fingerprint(request, delivery.requested)));
     let attachments = prompt::queued_attachments(
         inner.paseo_home.clone(),
         request.images.clone().unwrap_or_default(),
@@ -3451,7 +3592,7 @@ async fn enqueue_agent_message(
         provider_switch: None,
         unarchive: false,
         clear_pending_permissions: false,
-        urgency: match behavior {
+        urgency: match delivery.behavior {
             AgentActiveTurnBehavior::Steer => {
                 Some(paseo_core::agent_message_queue::QueuedMessageUrgency::Steer)
             }
@@ -3486,10 +3627,10 @@ async fn accept_queued_message_with_receipt(
     agent_id: &str,
     message_id: &str,
     request: &SendAgentMessageRequestPayload,
-    behavior: AgentActiveTurnBehavior,
+    delivery: &QueuedDelivery,
 ) -> Result<QueuedMessageAdmission, String> {
     let key = direct_message_receipt_key(agent_id, message_id);
-    let fingerprint = send_message_fingerprint(request, behavior);
+    let fingerprint = send_message_fingerprint(request, delivery.requested);
     loop {
         let lock = message_receipt_lock(inner.clone(), &key).await;
         let guard = lock.lock().await;
@@ -3500,7 +3641,7 @@ async fn accept_queued_message_with_receipt(
             agent_id,
             message_id,
             request,
-            behavior,
+            delivery,
         )
         .await;
         drop(guard);
@@ -3521,7 +3662,7 @@ async fn accept_queued_message_step_locked(
     agent_id: &str,
     message_id: &str,
     request: &SendAgentMessageRequestPayload,
-    behavior: AgentActiveTurnBehavior,
+    delivery: &QueuedDelivery,
 ) -> Result<AcceptQueuedMessageStep, String> {
     let claim_wait = {
         let state = inner.state.lock().await;
@@ -3561,6 +3702,7 @@ async fn accept_queued_message_step_locked(
             if handoff.fingerprint != fingerprint {
                 return Err("agent_request_key_conflict".to_owned());
             }
+            state.watch_dispatch(key, delivery.requester.as_ref());
             return Ok(AcceptQueuedMessageStep::Done(
                 QueuedMessageAdmission::HandingOff(outcome.subscribe()),
             ));
@@ -3575,19 +3717,23 @@ async fn accept_queued_message_step_locked(
                 outcome: Arc::downgrade(&outcome),
                 delivered: false,
                 discarded: None,
+                dispatch_failure: None,
             },
         );
         outcome
     };
     let enqueued =
-        enqueue_agent_message(inner.clone(), agent_id, request, message_id, behavior).await;
+        enqueue_agent_message(inner.clone(), agent_id, request, message_id, delivery).await;
+    let mut state = inner.state.lock().await;
     let admission = match enqueued {
         Ok((EnqueueStoreResult::Inserted { .. }, claim)) => {
+            state.watch_dispatch(key, delivery.requester.as_ref());
             return Ok(AcceptQueuedMessageStep::Done(
                 QueuedMessageAdmission::Inserted { outcome, claim },
             ));
         }
         Ok((EnqueueStoreResult::Duplicate { record }, _)) => {
+            state.watch_dispatch(key, delivery.requester.as_ref());
             Ok(QueuedMessageAdmission::AlreadyQueued { held: record.held })
         }
         Ok((EnqueueStoreResult::Conflict, _)) => Ok(QueuedMessageAdmission::Conflict),
@@ -3595,7 +3741,6 @@ async fn accept_queued_message_step_locked(
         Err(error) => Err(error),
     };
     // This send wrote no row, so it has no hand-off to run (its claim has ended).
-    let mut state = inner.state.lock().await;
     if state
         .queued_handoffs
         .get(key)
@@ -3611,18 +3756,25 @@ async fn snapshot_from_record_live(
     record: &StoredAgentRecord,
 ) -> AgentSnapshot {
     let live = inner.state.lock().await.live.get(&record.id).cloned();
-    snapshot_from_captured_live(record, live)
+    let provider = if record.provider == "claude" {
+        claude_provider(&inner).await.ok()
+    } else {
+        None
+    };
+    snapshot_from_captured_live(record, live, provider.as_ref())
 }
 
 fn snapshot_from_captured_live(
     record: &StoredAgentRecord,
     live: Option<LiveAgentState>,
+    provider: Option<&paseo_core::config::ProviderOverride>,
 ) -> AgentSnapshot {
-    let mut snapshot = if live.is_some() {
-        snapshot_from_record_with_live(record, Some(claude_live_capabilities()), None)
-    } else {
-        snapshot_from_record(record)
-    };
+    let mut snapshot = snapshot_from_record_with_live(
+        record,
+        provider,
+        live.as_ref().map(|_| claude_live_capabilities()),
+        None,
+    );
     if let Some(live) = live {
         snapshot.active_turn = match live.active_turn {
             Some(active_turn) => OptionalNullable::Value(active_turn),
@@ -4029,27 +4181,33 @@ async fn agent_exists(inner: Arc<AgentServiceInner>, agent_id: String) -> Result
     .map_err(|error| format!("agent storage task failed: {error}"))?
 }
 
-async fn resolve_claude_launch(
-    inner: Arc<AgentServiceInner>,
-    launch_env: Option<&BTreeMap<String, String>>,
-) -> Result<ClaudeLaunch, String> {
-    let inner_clone = inner.clone();
+async fn claude_provider(
+    inner: &AgentServiceInner,
+) -> Result<paseo_core::config::ProviderOverride, String> {
+    let home = inner.paseo_home.clone();
     let persisted = tokio::task::spawn_blocking(move || {
-        read_persisted_config(&inner_clone.paseo_home, true).map_err(|error| error.to_string())
+        read_persisted_config(&home, true).map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| format!("config read task failed: {error}"))??;
 
-    let provider_override = persisted
+    Ok(persisted
         .agents
-        .as_ref()
-        .and_then(|agents| agents.providers.as_ref())
-        .and_then(|providers| providers.get("claude"));
+        .and_then(|agents| agents.providers)
+        .and_then(|mut providers| providers.remove("claude"))
+        .unwrap_or_default())
+}
+
+fn resolve_claude_launch(
+    inner: &AgentServiceInner,
+    provider: &paseo_core::config::ProviderOverride,
+    launch_env: Option<&BTreeMap<String, String>>,
+) -> Result<ClaudeLaunch, String> {
     let mut executable = inner
         .claude_executable
         .clone()
         .unwrap_or_else(|| PathBuf::from("claude"));
-    if let Some(command) = provider_override.and_then(|provider| provider.command.as_ref()) {
+    if let Some(command) = provider.command.as_ref() {
         if command.len() > 1 {
             return Err(
                 "custom Claude command argv beyond the executable is not supported by paseo-rs MVP"
@@ -4060,9 +4218,7 @@ async fn resolve_claude_launch(
             executable = PathBuf::from(expand_tilde(custom));
         }
     }
-    let mut env = provider_override
-        .and_then(|provider| provider.env.clone())
-        .unwrap_or_default();
+    let mut env = provider.env.clone().unwrap_or_default();
     // Upstream `createProviderEnv` (providers/claude/agent.ts:1976) applies the provider's
     // configured env first and the agent's launch env as an overlay.
     if let Some(launch_env) = launch_env {
@@ -4397,12 +4553,9 @@ fn stored_required_string(value: &StoredOptionalNullable<String>) -> RequiredNul
     RequiredNullable::from(value.as_option().cloned())
 }
 
-fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
-    snapshot_from_record_with_live(record, None, None)
-}
-
 fn snapshot_from_record_with_live(
     record: &StoredAgentRecord,
+    provider: Option<&paseo_core::config::ProviderOverride>,
     capabilities: Option<AgentCapabilityFlags>,
     live_mode_id: Option<String>,
 ) -> AgentSnapshot {
@@ -4448,6 +4601,10 @@ fn snapshot_from_record_with_live(
     let options: Option<paseo_protocol::ProviderOptions> = config
         .and_then(|config| config.provider_options.as_option())
         .map(|options| options.clone().into_iter().collect());
+    let options = match provider {
+        Some(provider) => Some(config::effective_options(provider, options.as_ref())),
+        None => options,
+    };
     // Upstream `toAgentPayload`: the provider's controls, `features` built from them for apps
     // that predate controls, and the provider's modes.
     let controls = config::record_controls(record);
@@ -4672,6 +4829,15 @@ async fn monitor_session(
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
+                if invalidate_missing_resumed_conversation(inner.clone(), &agent_id, &event).await {
+                    // Make retries wait for teardown before publishing the failure. The
+                    // monitor wrapper removes this generation and wakes waiting senders.
+                    commands.close();
+                    handle_session_event(inner, &agent_id, event, false).await;
+                    let _ = session.close().await;
+                    // Ignore shutdown diagnostics so they cannot replace Claude's error.
+                    return;
+                }
                 if terminal {
                     flush_agent_queue(inner.clone(), &agent_id, &mut session, &mut None).await;
                 }
@@ -4778,8 +4944,15 @@ async fn handle_session_command(
                 before_dispatch,
             )
             .await;
-            if let Ok(message_id) = &result {
-                prompt::record_submitted_prompt(inner.clone(), agent_id, &prompt, message_id).await;
+            if let Ok((message_id, steered_turn)) = &result {
+                prompt::record_submitted_prompt(
+                    inner.clone(),
+                    agent_id,
+                    &prompt,
+                    message_id,
+                    steered_turn.as_deref(),
+                )
+                .await;
                 let current_stop_generation =
                     current_queue_stop_generation(inner.clone(), agent_id).await;
                 let stop_intervened = current_stop_generation != queue_stop_generation;
@@ -4817,8 +4990,7 @@ async fn handle_session_command(
         }
         SessionCommand::Interrupt { respond } => {
             if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
-                note_queue_stop(inner.clone(), agent_id).await;
-                let _ = mark_agent_queue_held(inner.clone(), agent_id).await;
+                hold_agent_queue(inner.clone(), agent_id).await;
             }
             let result = interrupt_active_turn(session).await;
             let _ = respond.send(result);
@@ -4829,10 +5001,30 @@ async fn handle_session_command(
             response,
             respond,
         } => {
-            let result = session
-                .respond_permission(&request_id, response)
-                .await
-                .map_err(|error| error.to_string());
+            let approves_plan = matches!(response, AgentPermissionResponsePayload::Allow { .. })
+                && inner
+                    .state
+                    .lock()
+                    .await
+                    .live
+                    .get(agent_id)
+                    .and_then(|live| live.pending_permissions.get(&request_id))
+                    .is_some_and(|request| {
+                        request.kind == paseo_protocol::PermissionRequestKind::Plan
+                    });
+            let result = match session.respond_permission(&request_id, response).await {
+                Ok(()) if approves_plan => {
+                    config::sync_plan_mode(inner, agent_id, session.current_permission_mode_id())
+                        .await
+                }
+                Ok(()) => Ok(()),
+                Err(ClaudeError::Control(ClaudeControlError::Remote {
+                    error_code: Some(code),
+                    error,
+                    ..
+                })) if code == "question_answer_required" => Err(error),
+                Err(error) => Err(error.to_string()),
+            };
             let _ = respond.send(result);
             None
         }
@@ -4865,6 +5057,16 @@ async fn submit_turn(
     Ok(id)
 }
 
+async fn steering_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<String> {
+    let state = inner.state.lock().await;
+    let live = state.live.get(agent_id)?;
+    // The provider can accept a steer before TurnStarted reaches the actor.
+    live.active_turn
+        .as_ref()
+        .map(|turn| turn.turn_id.clone())
+        .or_else(|| live.pending_turn_ids.front().cloned())
+}
+
 async fn dispatch_direct_prompt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
@@ -4872,18 +5074,22 @@ async fn dispatch_direct_prompt(
     prompt: &prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
     mut before_dispatch: Option<DispatchBoundary>,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     if behavior == AgentActiveTurnBehavior::Queue {
         return Err("queue behavior must be admitted through the durable message queue".to_owned());
     }
     wait_for_dispatch_boundary(&mut before_dispatch).await?;
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let content = prompt.to_claude();
-    match behavior {
-        AgentActiveTurnBehavior::Steer if in_turn => session
+    if behavior == AgentActiveTurnBehavior::Steer && in_turn {
+        let turn = steering_turn(&inner, agent_id).await;
+        return session
             .steer(content)
             .await
-            .map_err(|error| error.to_string()),
+            .map(|id| (id, turn))
+            .map_err(|error| error.to_string());
+    }
+    let id = match behavior {
         AgentActiveTurnBehavior::Steer => {
             config::relaunch_if_needed(inner.clone(), agent_id, session).await?;
             submit_turn(&inner, agent_id, session, content).await
@@ -4901,7 +5107,8 @@ async fn dispatch_direct_prompt(
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
-    }
+    }?;
+    Ok((id, None))
 }
 
 /// How long an interrupt-and-replace waits for the interrupted turn to end before it relaunches
@@ -4935,17 +5142,22 @@ async fn settle_and_relaunch(
     while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         match tokio::time::timeout_at(deadline, session.next_event()).await {
             Ok(Some(event)) => {
+                let missing =
+                    invalidate_missing_resumed_conversation(inner.clone(), agent_id, &event).await;
                 let terminal = is_terminal_turn_event(&event);
                 let terminal_provider_in_turn = terminal
                     && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
                 handle_session_event(inner.clone(), agent_id, event, terminal_provider_in_turn)
                     .await;
+                if missing {
+                    return config::relaunch(inner, agent_id, session, true).await;
+                }
             }
             // The process is gone or the turn outlasted the wait: the relaunch replaces it.
             Ok(None) | Err(_) => break,
         }
     }
-    config::relaunch(inner, agent_id, session).await
+    config::relaunch(inner, agent_id, session, false).await
 }
 
 async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> Result<(), String> {
@@ -5051,6 +5263,14 @@ async fn handle_session_event(
     mut event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
 ) {
+    // Marked submissions already have a local timeline row. Claude may echo
+    // their text in a user frame alongside independent tool results.
+    if let AgentStreamEvent::Timeline { item, .. } = &event
+        && let AgentTimelineItem::UserMessage { text, .. } = item.as_ref()
+        && prompt::is_marked_echo(text)
+    {
+        return;
+    }
     if matches!(&event, AgentStreamEvent::TurnStarted { .. })
         && take_queue_reopen_on_turn_started(inner.clone(), agent_id).await
     {
@@ -5091,10 +5311,6 @@ async fn handle_session_event(
             record.updated_at = now;
         })
         .await;
-    }
-
-    if let AgentStreamEvent::TurnFailed { error, .. } = &event {
-        invalidate_missing_resumed_conversation(inner.clone(), agent_id, error).await;
     }
 
     let mut updated_record = None;
@@ -5659,6 +5875,57 @@ fn wire_status_name(status: AgentStatus) -> &'static str {
     }
 }
 
+/// Upstream delivery.ts release: peers sweep through the last urgent row,
+/// leaving human-queued messages for idle delivery.
+fn queue_release(
+    mut items: Vec<PersistedQueuedMessage>,
+    running: bool,
+) -> (Vec<PersistedQueuedMessage>, Option<QueuedMessageUrgency>) {
+    items.retain(|item| item.state == QueuedMessageState::Queued && !item.held);
+    if !running {
+        items.truncate(1);
+        return (items, None);
+    }
+    let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
+        return (Vec::new(), None);
+    };
+    items.truncate(last + 1);
+    items.retain(|item| item.source.is_some() || item.urgency.is_some());
+    let urgency = if items
+        .iter()
+        .any(|item| item.urgency == Some(QueuedMessageUrgency::Interrupt))
+    {
+        QueuedMessageUrgency::Interrupt
+    } else {
+        QueuedMessageUrgency::Steer
+    };
+    (items, Some(urgency))
+}
+
+/// A background flush has no hand-off caller to settle a storage failure. If the
+/// initial read failed, the hold itself returns the affected rows.
+async fn queue_storage_failure(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    mut ids: Vec<Utf16Text>,
+    error: String,
+) -> QueueFlushOutcome {
+    eprintln!("queued message storage failure: agent_id={agent_id} error={error}");
+    let held = hold_agent_queue(inner.clone(), agent_id).await;
+    if ids.is_empty() {
+        ids.extend(held.into_iter().map(|row| row.id));
+    }
+    let mut state = inner.state.lock().await;
+    for id in ids {
+        state.dispatch_failed(
+            agent_id,
+            id.lossy(),
+            "Unable to access the agent message queue",
+        );
+    }
+    QueueFlushOutcome::Owned
+}
+
 /// Dispatches the next queued message. `ack` answers a send waiting for the actor to take the
 /// queue: it is answered here, before waiting on the provider, when the dispatch must first
 /// interrupt the running turn; otherwise the caller answers it with the returned outcome. A
@@ -5670,106 +5937,160 @@ async fn flush_agent_queue(
     session: &mut ClaudeAgentSession,
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
-    let (item, ids, submitted, text, in_turn) = loop {
+    let (items, ids, submitted, urgency) = 'prepare: loop {
         let items = match list_agent_queue(inner.clone(), agent_id).await {
             Ok(items) => items,
-            Err(error) => return QueueFlushOutcome::DispatchFailed(error),
+            Err(error) if ack.is_some() => return QueueFlushOutcome::DispatchFailed(error),
+            Err(error) => return queue_storage_failure(inner, agent_id, Vec::new(), error).await,
         };
-        if items.iter().all(|item| item.held) {
+        let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+        let (items, urgency) = queue_release(items, running);
+        if items.is_empty() {
             return QueueFlushOutcome::Owned;
         }
-        let Some(item) = items
-            .into_iter()
-            .find(|item| item.state == QueuedMessageState::Queued)
-        else {
-            return QueueFlushOutcome::Owned;
-        };
-        let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-        if in_turn && item.urgency.is_none() {
-            // The running turn's end flushes the queue again.
-            return QueueFlushOutcome::Owned;
-        }
-        let ids = vec![item.id.clone()];
-        match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
-            Ok(marked) if marked.is_empty() => return QueueFlushOutcome::Owned,
-            Ok(_) => {}
-            Err(error) => return QueueFlushOutcome::DispatchFailed(error),
-        }
-        match prompt::queued_prompt(inner.paseo_home.clone(), &item).await {
-            Ok(prompt) => {
-                let text = prompt.to_claude();
-                break (item, ids, prompt, text, in_turn);
+        let mut submitted = Vec::with_capacity(items.len());
+        for item in &items {
+            match prompt::queued_prompt(inner.paseo_home.clone(), item).await {
+                Ok(prompt) => submitted.push(prompt),
+                Err(error) => {
+                    discard_queued_message(&inner, agent_id, item, vec![item.id.clone()], &error)
+                        .await;
+                    continue 'prepare;
+                }
             }
-            // Upstream `discard` (delivery.ts:661-668): a message whose prompt cannot be
-            // resolved can never be delivered, so it leaves the queue and the next one goes.
-            Err(error) => discard_queued_message(&inner, agent_id, &item, ids, &error).await,
+        }
+        let ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
+            Ok(marked)
+                if marked.len() != ids.len()
+                    || marked.iter().any(|row| row.held)
+                    || running
+                        != matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) =>
+            {
+                // Withdrawal or turn change invalidated the selected prefix. The session
+                // actor owns this retry. Re-select for the new turn, including idle ordering.
+                let marked_ids = marked.into_iter().map(|item| item.id).collect();
+                if let Err(error) =
+                    revert_agent_queue_dispatching(inner.clone(), agent_id, marked_ids).await
+                {
+                    return queue_storage_failure(inner, agent_id, ids, error).await;
+                }
+                continue;
+            }
+            Ok(_) => break (items, ids, submitted, urgency),
+            Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
         }
     };
-    let receipt = item
-        .fingerprint
-        .as_ref()
-        .map(|fingerprint| (item.id.lossy().to_owned(), fingerprint.lossy().to_owned()));
-    // The turn may have ended while the row was marked and its prompt read: a steer then starts
-    // the next turn, which must first take a relaunch a config change is waiting for.
-    let in_turn = in_turn && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-    let result = match (in_turn, item.urgency) {
-        (true, Some(QueuedMessageUrgency::Steer)) => {
+    let text = prompt::combine(&submitted);
+    let mut steered_turn = None;
+    let result = match urgency {
+        Some(QueuedMessageUrgency::Steer) => {
+            steered_turn = steering_turn(&inner, agent_id).await;
             session.steer(text).await.map_err(|error| error.to_string())
         }
-        (true, Some(QueuedMessageUrgency::Interrupt)) => {
+        Some(QueuedMessageUrgency::Interrupt) => {
             // The dispatching row is this actor's now; the interrupt waits on the provider.
             if let Some(done) = ack.take() {
                 let _ = done.send(QueueFlushOutcome::Owned);
             }
-            match interrupt_active_turn(session).await {
-                Ok(()) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await {
+            match session.interrupt(false).await {
+                Ok(_) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await {
                     Ok(()) => submit_turn(&inner, agent_id, session, text).await,
                     Err(error) => Err(error),
                 },
-                Err(error) => Err(error),
+                Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
+                    // Cancellation is a stop checkpoint, not a failed dispatch.
+                    if let Err(error) =
+                        revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await
+                    {
+                        eprintln!(
+                            "queued message hand-back failed: agent_id={agent_id} error={error}"
+                        );
+                    }
+                    hold_agent_queue(inner, agent_id).await;
+                    return QueueFlushOutcome::Owned;
+                }
+                Err(error) => Err(error.to_string()),
             }
         }
-        (true, None) => return QueueFlushOutcome::Owned,
-        (false, _) => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
+        None => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
             Ok(()) => submit_turn(&inner, agent_id, session, text).await,
             Err(error) => Err(error),
         },
     };
     match result {
         Ok(turn_id) => {
-            prompt::record_submitted_prompt(inner.clone(), agent_id, &submitted, &turn_id).await;
-            note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
-            // Recorded before the row leaves the queue, so a hand-off that then finds no row
-            // knows the message was delivered.
-            note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
-            if let Some((message_id, fingerprint)) = receipt
-                && complete_agent_message_receipt(
+            for prompt in &submitted {
+                prompt::record_submitted_prompt(
                     inner.clone(),
                     agent_id,
-                    &message_id,
-                    &fingerprint,
+                    prompt,
+                    &turn_id,
+                    steered_turn.as_deref(),
                 )
-                .await
-                .is_err()
-            {
-                return QueueFlushOutcome::Owned;
+                .await;
             }
-            // The agent runs before its row leaves the queue, so a wait for the row's dispatch
-            // never reads the state the predecessor turn left.
+            note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
+            let mut receipt_failed = false;
+            for item in &items {
+                note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
+                if let Some(fingerprint) = &item.fingerprint {
+                    receipt_failed |= complete_agent_message_receipt(
+                        inner.clone(),
+                        agent_id,
+                        item.id.lossy(),
+                        fingerprint.lossy(),
+                    )
+                    .await
+                    .is_err();
+                }
+            }
+            // Mark running before a wait can observe the dispatch as settled, even if
+            // receipt persistence or removal failed. Never revert a submitted row.
             record_user_message(inner.clone(), agent_id).await;
-            let _ = remove_agent_queue_items(inner, agent_id, ids).await;
+            finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
             QueueFlushOutcome::Owned
         }
-        Err(error) => {
-            if ack.is_some() {
-                // The waiting send is told of the failure and settles the row itself.
-                let _ = revert_agent_queue_dispatching(inner, agent_id, ids).await;
-            } else {
-                settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+        Err(error) if ack.is_some() && !provider_session_live(session) => {
+            // The monitor drops the acknowledgement. The owner retries on a new session.
+            if let Err(reason) = revert_agent_queue_dispatching(inner, agent_id, ids).await {
+                eprintln!("queued message hand-back failed: agent_id={agent_id} error={reason}");
             }
             QueueFlushOutcome::DispatchFailed(error)
         }
+        Err(_) => {
+            settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+            QueueFlushOutcome::Owned
+        }
     }
+}
+
+/// When cleanup fails, keep the durable dispatch marker for restart reconciliation.
+/// Exclude the row from live flushes and waits, including an undeliverable queued row
+/// whose removal would otherwise make preparation loop forever.
+async fn finish_queue_rows(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+    receipt_failed: bool,
+) {
+    if receipt_failed {
+        eprintln!("queued message receipt write failed: agent_id={agent_id}");
+    } else {
+        match remove_agent_queue_items(inner.clone(), agent_id, ids.clone()).await {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("queued message cleanup failed: agent_id={agent_id} error={error}")
+            }
+        }
+    }
+    inner
+        .state
+        .lock()
+        .await
+        .settled_queue_rows
+        .extend(ids.into_iter().map(|id| (agent_id.to_owned(), id)));
+    note_agent_change(inner);
 }
 
 /// Removes a queued message that can never be delivered (upstream `discard`,
@@ -5783,25 +6104,40 @@ async fn discard_queued_message(
     error: &str,
 ) {
     let key = direct_message_receipt_key(agent_id, item.id.lossy());
-    if let Some(handoff) = inner.state.lock().await.queued_handoffs.get_mut(&key) {
-        handoff.discarded = Some(error.to_owned());
+    {
+        let mut state = inner.state.lock().await;
+        if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
+            handoff.discarded = Some(error.to_owned());
+        }
+        state.dispatch_failed(
+            agent_id,
+            item.id.lossy(),
+            "Unable to prepare the queued prompt",
+        );
     }
-    let _ = remove_agent_queue_items(inner.clone(), agent_id, ids).await;
+    finish_queue_rows(inner, agent_id, ids, false).await;
     eprintln!("queued message discarded: agent_id={agent_id} error={error}");
 }
 
-/// A queued dispatch failed after its send was already answered (a queued interrupt's early
-/// acknowledgement, or a turn-end flush): no sender will take the row back, so the actor
-/// settles it as upstream's `handleDispatchError` does (delivery.ts:757-760): the row goes
-/// back into the queue and the queue is held until the next prompt reopens it, which also
-/// loads the agent again when this session is gone.
+/// Ordinary failures are held until the next prompt, including a turn-end flush
+/// or a queued interrupt whose caller has already received its acceptance.
 async fn settle_unanswered_queue_dispatch_failure(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     ids: Vec<Utf16Text>,
 ) {
-    let _ = revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await;
-    hold_agent_queue(inner, agent_id).await;
+    if let Err(error) = revert_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
+        eprintln!("queued message hand-back failed: agent_id={agent_id} error={error}");
+    }
+    hold_agent_queue(inner.clone(), agent_id).await;
+    let mut state = inner.state.lock().await;
+    for id in ids {
+        state.dispatch_failed(
+            agent_id,
+            id.lossy(),
+            "Claude could not start the queued turn",
+        );
+    }
 }
 
 /// A hand-off of an agent's queue to a session, counted in
@@ -5854,9 +6190,7 @@ fn claim_agent_queue(inner: &Arc<AgentServiceInner>, agent_id: &str) -> QueueCla
 }
 
 /// Whether a dispatch of the agent's queue can be under way or still to come: it has a
-/// session, a load in flight, or a hand-off of its queue under way. Otherwise its rows were
-/// left by an earlier daemon or a hand-off that ended, and nothing dispatches them until a
-/// send resumes the agent.
+/// session, a load in flight, or an admission, retry or startup claim.
 async fn agent_queue_can_dispatch(inner: &AgentServiceInner, agent_id: &str) -> bool {
     // Read before the load and the session: a hand-off ends only after the load it awaited
     // retired, and a load retires only after it registered its session.
@@ -5882,9 +6216,17 @@ async fn agent_queue_can_dispatch(inner: &AgentServiceInner, agent_id: &str) -> 
 
 /// Holds the agent's queue after a dispatch failed with no sender to take its row back
 /// (upstream `hold`, delivery.ts:759): the next prompt reopens it.
-async fn hold_agent_queue(inner: Arc<AgentServiceInner>, agent_id: &str) {
+async fn hold_agent_queue(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Vec<PersistedQueuedMessage> {
     note_queue_stop(inner.clone(), agent_id).await;
-    let _ = mark_agent_queue_held(inner, agent_id).await;
+    mark_agent_queue_held(inner, agent_id)
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("failed to hold agent queue: agent_id={agent_id} error={error}");
+            Vec::new()
+        })
 }
 
 /// The session actor submitted `message_id`: a hand-off still waiting on it is accepted.
@@ -5894,13 +6236,15 @@ async fn note_queued_message_delivered(
     message_id: &str,
 ) {
     let key = direct_message_receipt_key(agent_id, message_id);
-    if let Some(handoff) = inner.state.lock().await.queued_handoffs.get_mut(&key) {
+    let mut state = inner.state.lock().await;
+    state.queue_listeners.remove(&key);
+    if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
         handoff.delivered = true;
     }
 }
 
-async fn list_agent_queue(
-    inner: Arc<AgentServiceInner>,
+async fn persisted_agent_queue(
+    inner: &AgentServiceInner,
     agent_id: &str,
 ) -> Result<Vec<PersistedQueuedMessage>, String> {
     let recipient_id = agent_id.to_owned();
@@ -5910,6 +6254,28 @@ async fn list_agent_queue(
             .map_err(|error| error.to_string())
     })
     .await
+}
+
+async fn list_agent_queue(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Result<Vec<PersistedQueuedMessage>, String> {
+    let mut items = persisted_agent_queue(&inner, agent_id).await?;
+    let state = inner.state.lock().await;
+    if state.unpersisted_holds.contains(agent_id) {
+        for row in &mut items {
+            row.held = true;
+            row.urgency = None;
+        }
+    }
+    if !state.settled_queue_rows.is_empty() {
+        items.retain(|row| {
+            !state
+                .settled_queue_rows
+                .contains(&(row.recipient_id.clone(), row.id.clone()))
+        });
+    }
+    Ok(items)
 }
 
 async fn mark_agent_queue_held(
@@ -5923,6 +6289,14 @@ async fn mark_agent_queue_held(
             .map_err(|error| error.to_string())
     })
     .await;
+    if result.is_err() {
+        inner
+            .state
+            .lock()
+            .await
+            .unpersisted_holds
+            .insert(agent_id.to_owned());
+    }
     note_agent_change(&inner);
     result
 }
@@ -5937,7 +6311,10 @@ async fn clear_agent_queue_held(
             .clear_held(&recipient_id)
             .map_err(|error| error.to_string())
     })
-    .await
+    .await?;
+    inner.state.lock().await.unpersisted_holds.remove(agent_id);
+    note_agent_change(&inner);
+    Ok(())
 }
 
 async fn mark_agent_queue_dispatching(
@@ -6169,6 +6546,36 @@ mod tests {
             );
         }
         record
+    }
+
+    #[tokio::test]
+    async fn missing_conversation_ends_submitted_successors_and_wakes_finish_waiters() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let id = "agent-resume-test";
+        inner
+            .storage
+            .upsert(record_with_persistence(Some(SESSION_ID)))
+            .unwrap();
+        let (_, actor) = register_fake_session(&inner, id).await;
+        note_queued_successor_dispatch(inner.clone(), id, "next".to_owned()).await;
+        let event = AgentStreamEvent::TurnFailed {
+            provider: "claude".to_owned(),
+            turn_id: Some("first".to_owned()),
+            error: format!("No conversation found with session ID: {SESSION_ID}"),
+            code: Some("error_during_execution".to_owned()),
+            diagnostic: None,
+        };
+        assert!(invalidate_missing_resumed_conversation(inner.clone(), id, &event).await);
+        handle_session_event(inner.clone(), id, event, false).await;
+        assert_eq!(
+            inner.storage.get(id).unwrap().unwrap().last_status,
+            paseo_core::agent_storage::AgentStatus::Error
+        );
+
+        let changes = inner.agent_changes.subscribe();
+        actor.stop(&inner, id).await;
+        assert!(changes.has_changed().unwrap());
     }
 
     #[test]
@@ -6571,12 +6978,42 @@ mod tests {
             LIFECYCLE_AGENT,
             &queued_request(message_id),
             message_id,
-            AgentActiveTurnBehavior::Queue,
+            &QueuedDelivery {
+                behavior: AgentActiveTurnBehavior::Queue,
+                requested: AgentActiveTurnBehavior::Queue,
+                title: None,
+                requester: None,
+            },
         )
         .await
         .expect("enqueue the test message");
         // The claim ends here: no hand-off of the row is under way.
         assert!(matches!(result, (EnqueueStoreResult::Inserted { .. }, _)));
+    }
+
+    #[tokio::test]
+    async fn urgent_peer_releases_earlier_peers_only() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(
+            home.path(),
+            counting_failed_resumer(Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+        );
+        for id in ["human", "legacy", "urgent", "later"] {
+            enqueue_test_message(&inner, id).await;
+        }
+        let mut rows = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
+        for row in &mut rows[1..] {
+            row.source = Some(LosslessJson::from_value(
+                json!({"kind":"agent-message","agentId":"peer"}),
+            ));
+        }
+        assert!(queue_release(rows.clone(), true).0.is_empty());
+        for urgency in [QueuedMessageUrgency::Steer, QueuedMessageUrgency::Interrupt] {
+            rows[2].urgency = Some(urgency);
+            let (batch, selected) = queue_release(rows.clone(), true);
+            assert_eq!(selected, Some(urgency));
+            assert_eq!(batch, rows[1..=2]);
+        }
     }
 
     async fn queued_message_ids(inner: &Arc<AgentServiceInner>) -> Vec<String> {
@@ -6699,6 +7136,148 @@ mod tests {
         );
     }
 
+    async fn block_queue_removal(inner: &AgentServiceInner, block: bool) {
+        with_agent_database(inner.paseo_home.clone(), move |database| {
+            database
+                .write(|connection| {
+                    connection.execute_batch(if block {
+                    "CREATE TRIGGER prevent_queue_delete BEFORE DELETE ON agent_message_queue_items
+                     BEGIN SELECT RAISE(ABORT, 'simulate failed deletion'); END;"
+                } else {
+                    "DROP TRIGGER prevent_queue_delete;"
+                })?;
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_withdrawal_keeps_an_accepted_row_for_the_next_flush() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Arc::default()));
+        block_queue_removal(&inner, true).await;
+        let receipt = send_queued_test_message(&inner, "survives")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.message_id, "survives");
+        assert_eq!(queued_message_ids(&inner).await, ["survives"]);
+        assert!(!agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await);
+        block_queue_removal(&inner, false).await;
+
+        let (_sender, mut session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        let owner = inner.clone();
+        let actor = tokio::spawn(async move {
+            let Some(SessionCommand::FlushQueue { done }) = session.commands.recv().await else {
+                panic!("expected flush");
+            };
+            let rows = list_agent_queue(owner.clone(), LIFECYCLE_AGENT)
+                .await
+                .unwrap();
+            let (batch, _) = queue_release(rows, false);
+            assert_eq!(batch[0].id.lossy(), "survives");
+            let ids = vec![batch[0].id.clone()];
+            mark_agent_queue_dispatching(owner.clone(), LIFECYCLE_AGENT, ids.clone())
+                .await
+                .unwrap();
+            note_queued_message_delivered(&owner, LIFECYCLE_AGENT, "survives").await;
+            finish_queue_rows(&owner, LIFECYCLE_AGENT, ids, false).await;
+            done.send(QueueFlushOutcome::Owned).unwrap();
+        });
+        send_queued_test_message(&inner, "next").await.unwrap();
+        bounded(actor).await.unwrap();
+        assert_eq!(queued_message_ids(&inner).await, ["next"]);
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_neither_blocks_wait_nor_repeats_a_delivered_message_on_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        enqueue_test_message(&inner, "completed").await;
+        let ids = vec![Utf16Text::from("completed")];
+        let rows = mark_agent_queue_dispatching(inner.clone(), LIFECYCLE_AGENT, ids.clone())
+            .await
+            .unwrap();
+        complete_agent_message_receipt(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            "completed",
+            rows[0].fingerprint.as_ref().unwrap().lossy(),
+        )
+        .await
+        .unwrap();
+        block_queue_removal(&inner, true).await;
+        finish_queue_rows(&inner, LIFECYCLE_AGENT, ids, false).await;
+        assert!(queued_message_ids(&inner).await.is_empty());
+        let _claim = claim_agent_queue(&inner, LIFECYCLE_AGENT);
+        assert_eq!(
+            bounded(spawn_wait_for_finish(&inner)).await.unwrap().status,
+            paseo_protocol::WaitForFinishStatus::Idle
+        );
+        block_queue_removal(&inner, false).await;
+        let restarted = test_inner(home.path(), counting_failed_resumer(Arc::default()));
+        let service = AgentService {
+            inner: restarted.clone(),
+        };
+        service.prepare_queue_recovery().await.unwrap().start();
+        assert!(queued_message_ids(&restarted).await.is_empty());
+        assert!(!agent_queue_can_dispatch(&restarted, LIFECYCLE_AGENT).await);
+    }
+
+    #[tokio::test]
+    async fn retried_queue_resume_failure_only_notifies_the_requesting_session() {
+        let home = tempfile::tempdir().unwrap();
+        let (launched, mut launches) = mpsc::unbounded_channel();
+        let inner = test_inner(home.path(), gated_resumer(Arc::default(), launched));
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        enqueue_test_message(&inner, "retry").await;
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let mut client = test_connection(1);
+        let mut other = test_connection(2);
+        register_agent_observer(inner.clone(), &other.ctx, LIFECYCLE_AGENT.into()).await;
+        service
+            .handle_send(&client.ctx, queued_request("retry"))
+            .await;
+        let response = drain_session_messages(&mut client.frames);
+        assert_eq!(response[0]["payload"]["accepted"], true);
+        assert_eq!(response[0]["payload"]["deliveryStatus"], "queued");
+        let finish = bounded(launches.recv()).await.unwrap();
+        finish
+            .send(Err(AgentResumeError::new(
+                AgentResumeFailureReason::ClaudeExited,
+                "private stderr dump",
+            )))
+            .unwrap();
+        let Some(crate::router::OutboundFrame::Text(text)) = bounded(client.frames.recv()).await
+        else {
+            panic!("expected an activity log");
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        let log = &frame["message"];
+        assert_eq!(log["type"], "activity_log");
+        assert_eq!(log["payload"]["type"], "error");
+        assert_eq!(
+            log["payload"]["content"],
+            "Failed to dispatch queued agent message: Claude exited while resuming the agent"
+        );
+        assert!(uuid::Uuid::parse_str(log["payload"]["id"].as_str().unwrap()).is_ok());
+        assert!(log["payload"]["timestamp"].as_str().unwrap().ends_with('Z'));
+        assert!(drain_session_messages(&mut other.frames).is_empty());
+        assert!(
+            list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
+                .await
+                .unwrap()[0]
+                .held
+        );
+        assert!(!agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await);
+    }
+
     fn counting_failed_resumer(launches: Arc<std::sync::atomic::AtomicUsize>) -> AgentResumer {
         Arc::new(move |_inner, _agent_id| {
             let launches = launches.clone();
@@ -6717,7 +7296,12 @@ mod tests {
             inner.clone(),
             LIFECYCLE_AGENT,
             &queued_request(message_id),
-            AgentActiveTurnBehavior::Queue,
+            QueuedDelivery {
+                behavior: AgentActiveTurnBehavior::Queue,
+                requested: AgentActiveTurnBehavior::Queue,
+                title: None,
+                requester: None,
+            },
         )
         .await
     }
@@ -6934,7 +7518,24 @@ mod tests {
             home.path(),
             counting_failed_resumer(Arc::new(std::sync::atomic::AtomicUsize::new(0))),
         );
-        enqueue_test_message(&inner, "interrupting").await;
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        let (_commands, mut session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let mut requester = test_connection(71);
+        let mut observer = test_connection(72);
+        register_agent_observer(inner.clone(), &observer.ctx, LIFECYCLE_AGENT.into()).await;
+        let send = service.handle_send(&requester.ctx, queued_request("interrupting"));
+        let accept = async {
+            let Some(SessionCommand::FlushQueue { done }) = session.commands.recv().await else {
+                panic!("expected flush");
+            };
+            done.send(QueueFlushOutcome::Owned).unwrap();
+        };
+        bounded(async { tokio::join!(send, accept) }).await;
+        let response = drain_session_messages(&mut requester.frames);
+        assert_eq!(response[0]["payload"]["accepted"], true);
         let ids = vec![Utf16Text::from("interrupting")];
         let marked = mark_agent_queue_dispatching(inner.clone(), LIFECYCLE_AGENT, ids.clone())
             .await
@@ -6942,6 +7543,17 @@ mod tests {
         assert_eq!(marked.len(), 1);
 
         settle_unanswered_queue_dispatch_failure(inner.clone(), LIFECYCLE_AGENT, ids).await;
+        let Some(crate::router::OutboundFrame::Text(text)) = bounded(requester.frames.recv()).await
+        else {
+            panic!("expected dispatch failure");
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["message"]["type"], "activity_log");
+        assert_eq!(
+            frame["message"]["payload"]["content"],
+            "Failed to dispatch queued agent message: Claude could not start the queued turn"
+        );
+        assert!(drain_session_messages(&mut observer.frames).is_empty());
 
         let items = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
             .await
@@ -7242,58 +7854,180 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_wait_for_finish_does_not_wait_for_a_queue_row_an_earlier_daemon_left() {
-        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    async fn a_wait_for_finish_waits_for_recovery_and_the_restored_turn() {
+        let home = tempfile::tempdir().unwrap();
         {
-            // The earlier daemon admitted the row, then stopped before a session took it.
             let earlier = test_inner(home.path(), default_agent_resumer());
             store_idle_agent_with_a_previous_reply(&earlier).await;
-            enqueue_test_message(&earlier, "stranded-message").await;
+            enqueue_test_message(&earlier, "restored").await;
+            mark_agent_queue_dispatching(earlier, LIFECYCLE_AGENT, vec!["restored".into()])
+                .await
+                .unwrap();
         }
-        let inner = test_inner(home.path(), default_agent_resumer());
-
-        let answered = bounded(spawn_wait_for_finish(&inner))
-            .await
-            .expect("wait task");
-        assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
+        let (launched, mut launches) = mpsc::unbounded_channel();
+        let inner = test_inner(home.path(), gated_resumer(Arc::default(), launched));
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let recovery = service.prepare_queue_recovery().await.unwrap();
         assert_eq!(
-            answered.last_message.as_option().map(String::as_str),
-            Some("previous reply"),
-            "with no session to dispatch the row, the wait answers the stored agent"
+            list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
+                .await
+                .unwrap()[0]
+                .state,
+            QueuedMessageState::Queued
         );
-        assert_eq!(
-            queued_message_ids(&inner).await,
-            ["stranded-message"],
-            "the row waits for the next send to resume the agent"
-        );
-
-        // Once a retry of it claims the queue, a wait waits for the row's dispatch again.
-        let retry = claim_agent_queue(&inner, LIFECYCLE_AGENT);
-        let overlapping = claim_agent_queue(&inner, LIFECYCLE_AGENT);
-        let mut unsettled_waits = signal_unsettled_waits(&inner);
+        let mut signals = signal_unsettled_waits(&inner);
         let mut wait = spawn_wait_for_finish(&inner);
-        expect_unsettled(
-            &mut unsettled_waits,
-            &mut wait,
-            "before the claimed row was dispatched",
-        )
-        .await;
-
-        // The claim lasts until the last of the overlapping hand-offs ends.
-        drop(retry);
-        assert!(
-            agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await,
-            "a hand-off still under way can dispatch the row"
-        );
-        // Once it ends with no session to take the row, the wait wakes and answers the
-        // stored agent.
-        drop(overlapping);
-        let answered = bounded(wait).await.expect("wait task");
+        expect_unsettled(&mut signals, &mut wait, "before the recovery task started").await;
+        recovery.start();
+        let finish = bounded(launches.recv()).await.unwrap();
+        let (commands, mut session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        finish.send(Ok(commands)).unwrap();
+        let Some(SessionCommand::FlushQueue { done }) = bounded(session.commands.recv()).await
+        else {
+            panic!("recovery did not flush the queue");
+        };
+        record_user_message(inner.clone(), LIFECYCLE_AGENT).await;
+        remove_agent_queue_items(inner.clone(), LIFECYCLE_AGENT, vec!["restored".into()])
+            .await
+            .unwrap();
+        done.send(QueueFlushOutcome::Owned).unwrap();
+        expect_unsettled(&mut signals, &mut wait, "during the restored turn").await;
+        run_admitted_turn(&inner).await;
+        let answered = bounded(wait).await.unwrap();
         assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
         assert_eq!(
             answered.last_message.as_option().map(String::as_str),
-            Some("previous reply")
+            Some("admitted reply")
         );
+        assert!(inner.claimed_queues.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovery_purges_deleted_and_archived_recipients() {
+        for archived in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let inner = test_inner(home.path(), counting_failed_resumer(Arc::default()));
+            if archived {
+                store_idle_agent_with_a_previous_reply(&inner).await;
+                inner
+                    .storage
+                    .update_with(LIFECYCLE_AGENT, |record| {
+                        record.archived_at = StoredOptionalNullable::Value(iso8601_utc_now());
+                    })
+                    .unwrap();
+            }
+            enqueue_test_message(&inner, "obsolete").await;
+            let service = AgentService {
+                inner: inner.clone(),
+            };
+            let recovery = service.prepare_queue_recovery().await.unwrap();
+            assert!(!agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await);
+            assert!(queued_message_ids(&inner).await.is_empty());
+            recovery.start();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_replays_an_older_identical_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        enqueue_test_message(&inner, "unsent").await;
+        persist_timeline_event(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            "claude",
+            &AgentTimelineItem::UserMessage {
+                client_message_id: None,
+                message_id: None,
+                text: "queued prompt".into(),
+                images: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Separate the two events deterministically even on a millisecond clock.
+        with_agent_database(inner.paseo_home.clone(), |database| {
+            create_sqlite_agent_message_queue_store(database)
+                .mark_dispatching(LIFECYCLE_AGENT, ["unsent"], "2099-01-01T00:00:00.000Z")
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap();
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let _recovery = service.prepare_queue_recovery().await.unwrap();
+        let rows = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
+        assert_eq!(rows[0].state, QueuedMessageState::Queued);
+    }
+
+    #[tokio::test]
+    async fn recovery_completes_submitted_receipts_and_leaves_held_work_paused() {
+        let home = tempfile::tempdir().unwrap();
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = test_inner(home.path(), counting_failed_resumer(launches.clone()));
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        enqueue_test_message(&inner, "submitted").await;
+        persist_timeline_event(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            "claude",
+            &AgentTimelineItem::UserMessage {
+                client_message_id: Some("submitted".into()),
+                message_id: None,
+                text: "queued prompt".into(),
+                images: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        mark_agent_queue_dispatching(inner.clone(), LIFECYCLE_AGENT, vec!["submitted".into()])
+            .await
+            .unwrap();
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        // A directory at the receipt path prevents atomic replacement even as root.
+        let key = direct_message_receipt_key(LIFECYCLE_AGENT, "submitted");
+        let path = direct_message_receipt_path(home.path(), &key);
+        std::fs::create_dir_all(&path).unwrap();
+        service.prepare_queue_recovery().await.unwrap().start();
+        let rows = persisted_agent_queue(&inner, LIFECYCLE_AGENT).await.unwrap();
+        assert_eq!(rows[0].state, QueuedMessageState::Dispatching);
+        assert!(!rows[0].held);
+        assert!(!agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await);
+        let _session = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        assert!(agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await);
+        assert_eq!(
+            bounded(spawn_wait_for_finish(&inner)).await.unwrap().status,
+            paseo_protocol::WaitForFinishStatus::Idle
+        );
+
+        enqueue_test_message(&inner, "held").await;
+        mark_agent_queue_held(inner.clone(), LIFECYCLE_AGENT)
+            .await
+            .unwrap();
+        std::fs::remove_dir(path).unwrap();
+        service.prepare_queue_recovery().await.unwrap().start();
+        assert_eq!(queued_message_ids(&inner).await, ["held"]);
+        assert!(
+            send_queued_test_message(&inner, "submitted")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            bounded(spawn_wait_for_finish(&inner)).await.unwrap().status,
+            paseo_protocol::WaitForFinishStatus::Idle
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

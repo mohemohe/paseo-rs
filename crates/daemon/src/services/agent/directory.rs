@@ -22,9 +22,16 @@ struct DirectoryRow {
 }
 
 impl DirectoryRow {
-    fn into_entry(self) -> AgentDirectoryResponseEntry {
+    fn into_entry(
+        self,
+        provider: Option<&paseo_core::config::ProviderOverride>,
+    ) -> AgentDirectoryResponseEntry {
         AgentDirectoryResponseEntry {
-            agent: snapshot_from_captured_live(&self.record, self.live.map(|live| *live)),
+            agent: snapshot_from_captured_live(
+                &self.record,
+                self.live.map(|live| *live),
+                provider.filter(|_| self.record.provider == "claude"),
+            ),
             project: self.project,
             search_score: None,
             search_matches: None,
@@ -436,7 +443,15 @@ pub(super) async fn list(
         }
     }
     let (rows, info) = page(request, rows)?;
-    let entries = rows.into_iter().map(DirectoryRow::into_entry).collect();
+    let provider = if rows.iter().any(|row| row.record.provider == "claude") {
+        claude_provider(&inner).await.ok()
+    } else {
+        None
+    };
+    let entries = rows
+        .into_iter()
+        .map(|row| row.into_entry(provider.as_ref()))
+        .collect();
     Ok((entries, info))
 }
 
@@ -601,6 +616,10 @@ pub(super) fn subscriber_accepts(
 ) -> bool {
     placement
         .is_some_and(|(project, background)| filter.matches(agent, project, *background).is_some())
+}
+
+fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
+    snapshot_from_captured_live(record, None, None)
 }
 
 fn directory_rows(
@@ -803,7 +822,7 @@ mod tests {
         let token = info.next_cursor.as_option().unwrap();
         let wire: Value = serde_json::from_slice(&base64url_decode(token).unwrap()).unwrap();
         assert_eq!(wire["values"]["status_priority"], 0);
-        let agent = rows.pop().unwrap().into_entry().agent;
+        let agent = rows.pop().unwrap().into_entry(None).agent;
         assert_eq!(agent.id, "running");
         assert_eq!(agent.pending_permissions[0].id, "p");
     }

@@ -479,8 +479,8 @@ async fn settled_wait(
 }
 
 /// Whether the wait no longer waits for the `undispatched` rows (upstream `waitForDispatch`):
-/// each left the queue, the agent asks for a permission, the queue is held, or nothing can
-/// dispatch them (rows an earlier daemon left, which no session or load of this one takes).
+/// each left the queue, the agent asks for a permission, the queue is held, or the last
+/// owner (including a startup recovery task) exited without a session to dispatch them.
 async fn dispatch_settled(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,

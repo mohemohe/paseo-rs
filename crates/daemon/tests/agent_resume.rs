@@ -175,6 +175,7 @@ async fn create_agent_with_script(
             },
             "env": {
                 "PASEO_FAKE_CLAUDE_SCRIPT": script,
+                "PASEO_FAKE_CLAUDE_B": "2",
                 "PASEO_FAKE_CLAUDE_RECORD_DIR": record_dir.to_string_lossy(),
             }
         }),
@@ -901,4 +902,81 @@ async fn queued_message_retry_after_restart_resumes_the_agent_and_dispatches_it_
 
     drop(client);
     shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn missing_resumed_conversation_retires_child_before_next_send() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let stopped = stopped_agent_with_completed_turn(&fake, None).await;
+    let id = &stopped.agent_id;
+    set_stored_fake_script(stopped.home.path(), id, "missing-resume");
+    let handle = start_test_daemon(stopped.home.path()).await;
+    let mut client = connect(handle.local_addr()).await;
+    send_prompt(&mut client, "missing", id, "second prompt").await;
+    let expected = format!(
+        "No conversation found with session ID: {}",
+        stopped.session_id
+    );
+    loop {
+        let message = receive_session_message(&mut client).await;
+        assert!(
+            !is_stream_event(&message, id, "turn_completed"),
+            "{message}"
+        );
+        if is_stream_event(&message, id, "turn_failed") {
+            assert_eq!(message["payload"]["event"]["error"], expected);
+            break;
+        }
+    }
+    assert_eq!(
+        flag_value(&recorded_argv(&stopped.record_dir), "--resume"),
+        Some(stopped.session_id.as_str())
+    );
+    bounded(async {
+        while !stopped.record_dir.join("missing-resume-eof").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let agent = fetch_agent(&mut client, "failed", id).await;
+    assert!(agent["persistence"].is_null(), "{agent}");
+    assert_eq!(agent["lastError"], expected, "{agent}");
+    run_turn(&mut client, "fresh", id, "third prompt", None).await;
+    assert!(flag_value(&recorded_argv(&stopped.record_dir), "--resume").is_none());
+    drop(client);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn resume_overlays_request_env_on_current_provider_env() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let home = tempfile::tempdir().unwrap();
+    let workdir = tempfile::tempdir().unwrap();
+    let dir = home.path().join("record");
+    let mut agent_id = None;
+    for a in ["1", "3"] {
+        let config = json!({"agents":{"providers":{"claude":{
+            "command":[fake], "env":{"PASEO_FAKE_CLAUDE_A":a,"PASEO_FAKE_CLAUDE_B":"default"}
+        }}}});
+        std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let handle = start_test_daemon(home.path()).await;
+        let mut client = connect(handle.local_addr()).await;
+        let id = match &agent_id {
+            Some(id) => id,
+            None => {
+                agent_id.insert(create_agent(&mut client, "create", workdir.path(), &dir).await)
+            }
+        };
+        run_turn(&mut client, "send", id, "hello", None).await;
+        let env: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("env.json")).unwrap()).unwrap();
+        assert_eq!(env["PASEO_FAKE_CLAUDE_A"], a);
+        assert_eq!(env["PASEO_FAKE_CLAUDE_B"], "2");
+        assert_eq!(
+            flag_value(&recorded_argv(&dir), "--resume").is_some(),
+            a == "3"
+        );
+        drop(client);
+        shutdown_cleanly(handle).await;
+    }
 }

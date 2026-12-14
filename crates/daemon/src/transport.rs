@@ -387,6 +387,15 @@ async fn start_daemon_with_options(
             return Err(error);
         }
     };
+    // Claim every restored queue before advertising readiness. No provider is launched
+    // until we know the pid lock update succeeded.
+    let recovery = match services.agent.prepare_queue_recovery().await {
+        Ok(recovery) => recovery,
+        Err(message) => {
+            cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+            return Err(DaemonError::Internal { message });
+        }
+    };
     let update_home = home.clone();
     let update_listen = format_actual_listen(local_addr);
     let update_server_id = acquisition.server_id.clone();
@@ -409,6 +418,7 @@ async fn start_daemon_with_options(
         return Err(error);
     }
 
+    recovery.start();
     let server_info = Arc::new(build_server_info(&acquisition));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
@@ -747,6 +757,26 @@ fn base64url_9_bytes(bytes: [u8; 9]) -> String {
     output
 }
 
+fn set_delivery_capabilities(
+    ctx: &SessionContext,
+    capabilities: Option<&paseo_protocol::HelloCapabilities>,
+) {
+    ctx.set_delivery_capabilities(DeliveryCapabilities {
+        background_agents: capabilities.and_then(|caps| caps.background_agents) == Some(true),
+        agent_active_turn_behaviors: capabilities
+            .and_then(|caps| caps.extra.get("agent_active_turn_behaviors"))
+            == Some(&Value::Bool(true)),
+        selective_agent_timeline: capabilities.and_then(|caps| caps.selective_agent_timeline)
+            == Some(true),
+        explicit_event_subscriptions: capabilities
+            .and_then(|caps| caps.explicit_event_subscriptions)
+            == Some(true),
+        timeline_rewind_operations: capabilities.and_then(|caps| caps.timeline_rewind_operations)
+            == Some(true),
+        reasoning_merge_enum: capabilities.and_then(|caps| caps.reasoning_merge_enum) == Some(true),
+    });
+}
+
 fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
     ServerInfoStatusPayload {
         status: ServerInfoStatusLiteral,
@@ -791,6 +821,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("workspaceLabels".to_owned(), Value::Bool(true)),
             ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
             ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
+            ("agentMessageProvenance".to_owned(), Value::Bool(true)),
+            ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
             ("agentForkContext".to_owned(), Value::Bool(true)),
             ("agentForkContextCursor".to_owned(), Value::Bool(true)),
             // Upstream's agent composer: the provider catalogue, per-agent config changes,
@@ -1206,28 +1238,7 @@ async fn handle_text_message(
                     .and_then(|caps| caps.extra.get(OWNED_SUBSCRIPTIONS_CAPABILITY))
                     == Some(&Value::Bool(true)),
             );
-            ctx.set_delivery_capabilities(DeliveryCapabilities {
-                background_agents: capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.background_agents)
-                    == Some(true),
-                selective_agent_timeline: capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.selective_agent_timeline)
-                    == Some(true),
-                explicit_event_subscriptions: capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.explicit_event_subscriptions)
-                    == Some(true),
-                timeline_rewind_operations: capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.timeline_rewind_operations)
-                    == Some(true),
-                reasoning_merge_enum: capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.reasoning_merge_enum)
-                    == Some(true),
-            });
+            set_delivery_capabilities(ctx, capabilities.as_deref());
             let negotiated_permissions =
                 effective_permissions(server_info, session_permissions.as_deref());
             let server_info = encode_server_info(server_info, &negotiated_permissions);
@@ -1396,6 +1407,35 @@ mod tests {
     use super::*;
     use crate::router::iso8601_utc_from_unix_ms;
     use std::fs;
+
+    #[test]
+    fn agent_send_negotiates_provenance_and_active_turn_behaviors() {
+        let info = build_server_info(&StartupLock {
+            lock_started_at: String::new(),
+            server_id: "test".into(),
+            hostname: "localhost".into(),
+            desktop_managed: false,
+        });
+        let features = info.features.unwrap();
+        assert_eq!(features["agentMessageProvenance"], Value::Bool(true));
+        assert_eq!(features["agentActiveTurnBehaviors"], Value::Bool(true));
+        assert!(!features.contains_key("agentMessageBatching"));
+
+        for (hello, expected) in [
+            ("null", false),
+            ("{}", false),
+            (r#"{"agent_active_turn_behaviors":false}"#, false),
+            (r#"{"agent_active_turn_behaviors":true}"#, true),
+        ] {
+            let (_, disconnect) = watch::channel(false);
+            let (outbound, _) = outbound_channel(1, disconnect.clone());
+            let ctx = SessionContext::new(1, outbound, disconnect);
+            let handler = ctx.clone();
+            let capabilities: Option<_> = serde_json::from_str(hello).unwrap();
+            set_delivery_capabilities(&ctx, capabilities.as_ref());
+            assert_eq!(handler.supports_agent_active_turn_behaviors(), expected);
+        }
+    }
 
     fn listen_error(listen: &str) -> DaemonError {
         parse_loopback_tcp_listen(listen).expect_err("listen target must be rejected")

@@ -38,18 +38,17 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
+
 fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let binary = executable.parent()?.parent()?.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    if binary.is_file() {
-        Some(binary)
-    } else {
-        eprintln!("skipping {test_name}: paseo-agent-fake-claude is not built");
-        None
+    let path = fake_claude::find().ok();
+    if path.is_none() {
+        eprintln!(
+            "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
+        );
     }
+    path
 }
 
 struct Fixture {
@@ -81,6 +80,11 @@ impl Fixture {
             handle,
             client,
         }
+    }
+
+    fn configure(&self, provider: Value) {
+        let config = json!({"agents":{"providers":{"claude":provider}}});
+        std::fs::write(self.home.path().join("config.json"), config.to_string()).unwrap();
     }
 
     fn cwd(&self) -> String {
@@ -186,6 +190,7 @@ async fn connect(addr: SocketAddr) -> ClientWebSocket {
                 "clientId": "agent-config-test",
                 "clientType": "cli",
                 "protocolVersion": 1,
+                "capabilities": {"agent_active_turn_behaviors": true},
             })
             .to_string(),
         )),
@@ -276,7 +281,9 @@ fn assert_accepted(payload: &Value) {
 
 #[tokio::test]
 async fn create_applies_model_mode_thinking_and_options_and_sends_images() {
-    let Some(fake) = require_fake_claude("create_applies_model_mode_thinking_and_options") else {
+    let Some(fake) =
+        require_fake_claude("create_applies_model_mode_thinking_and_options_and_sends_images")
+    else {
         return;
     };
     let mut fixture = Fixture::start(&fake).await;
@@ -412,6 +419,9 @@ async fn live_config_changes_reach_the_running_claude_session() {
         .await;
     assert_accepted(&thinking);
 
+    // The new default matches the patch, but the live process still has Fast off.
+    fixture.configure(json!({"command":[fake],"options":{"fast_mode":true}}));
+
     fixture
         .send(json!({
             "type": "agent.config.apply.request",
@@ -505,10 +515,13 @@ async fn live_config_changes_reach_the_running_claude_session() {
 
 #[tokio::test]
 async fn thinking_default_relaunches_claude_before_the_next_prompt() {
-    let Some(fake) = require_fake_claude("thinking_default_relaunches_claude") else {
+    let Some(fake) =
+        require_fake_claude("thinking_default_relaunches_claude_before_the_next_prompt")
+    else {
         return;
     };
     let mut fixture = Fixture::start(&fake).await;
+    fixture.configure(json!({"command":[fake],"params":{"fast_mode":true}}));
     let cwd = fixture.cwd();
     let agent = fixture
         .create_agent(json!({
@@ -531,6 +544,25 @@ async fn thinking_default_relaunches_claude_before_the_next_prompt() {
             .any(|arg| arg == "--effort=high")
     );
     wait_for_user_frames(&record_dir, 1).await;
+    assert!(
+        recorded_argv(&record_dir)
+            .iter()
+            .any(|arg| arg.contains(r#""fastMode":true"#))
+    );
+    assert_eq!(agent["options"]["fast_mode"], true, "{agent}");
+    let path = fixture
+        .home
+        .path()
+        .join("agents")
+        .join(paseo_core::agent_storage::project_dir_name_from_cwd(&cwd))
+        .join(format!("{agent_id}.json"));
+    let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(
+        stored["config"]["providerOptions"]
+            .get("fast_mode")
+            .is_none()
+    );
+    fixture.configure(json!({"command":[fake],"enabled":false,"options":{"fast_mode":false}}));
     // The first turn gives Claude a session to resume.
     fixture.wait_for_status(&agent_id, "idle").await;
 
@@ -568,6 +600,10 @@ async fn thinking_default_relaunches_claude_before_the_next_prompt() {
         argv.iter().any(|arg| arg == "--model=claude-opus-5-5"),
         "{argv:?}"
     );
+    assert!(
+        argv.iter().any(|arg| arg.contains(r#""fastMode":false"#)),
+        "{argv:?}"
+    );
     // The relaunched process records its own stdin.
     let frames = wait_for_user_frames(&record_dir, 1).await;
     assert_eq!(frames[0]["message"]["content"][0]["text"], "next turn");
@@ -579,7 +615,9 @@ async fn thinking_default_relaunches_claude_before_the_next_prompt() {
 
 #[tokio::test]
 async fn provider_catalogue_lists_claude_models_modes_and_controls() {
-    let Some(fake) = require_fake_claude("provider_catalogue_lists_claude_models") else {
+    let Some(fake) =
+        require_fake_claude("provider_catalogue_lists_claude_models_modes_and_controls")
+    else {
         return;
     };
     let mut fixture = Fixture::start(&fake).await;
@@ -1308,8 +1346,9 @@ async fn permission_request_id(fixture: &mut Fixture) -> String {
 
 #[tokio::test]
 async fn a_queued_message_whose_image_is_gone_is_discarded_without_blocking_the_queue() {
-    let Some(fake) = require_fake_claude("a_queued_message_whose_image_is_gone_is_discarded")
-    else {
+    let Some(fake) = require_fake_claude(
+        "a_queued_message_whose_image_is_gone_is_discarded_without_blocking_the_queue",
+    ) else {
         return;
     };
     let mut fixture = Fixture::start(&fake).await;
@@ -1377,7 +1416,8 @@ async fn a_queued_message_whose_image_is_gone_is_discarded_without_blocking_the_
 
 #[tokio::test]
 async fn create_without_a_model_uses_the_catalogue_default_and_reports_usage() {
-    let Some(fake) = require_fake_claude("create_without_a_model_uses_the_catalogue_default")
+    let Some(fake) =
+        require_fake_claude("create_without_a_model_uses_the_catalogue_default_and_reports_usage")
     else {
         return;
     };
@@ -1424,5 +1464,130 @@ async fn create_without_a_model_uses_the_catalogue_default_and_reports_usage() {
     assert_eq!(usage["contextWindowUsedTokens"], 6.0, "{fetched}");
     assert_eq!(usage["contextWindowMaxTokens"], 1_000_000.0, "{fetched}");
 
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_checks_enabled_before_probing_and_tolerates_version_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(fake) =
+        require_fake_claude("catalog_checks_enabled_before_probing_and_tolerates_version_failure")
+    else {
+        return;
+    };
+    let mut fixture = Fixture::start(&fake).await;
+    let probe = fixture.workdir.path().join("probe");
+    let marker = probe.with_extension("called");
+    std::fs::write(
+        &probe,
+        r#"#!/bin/sh
+echo called > "$0.called"
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.configure(json!({"command":[probe],"enabled":false}));
+    fixture.send(json!({"type":"agent.create.request","requestId":"disabled","config":{"provider":"claude","cwd":fixture.cwd()}})).await;
+    let result = fixture.response("agent.create.response", "disabled").await;
+    assert_eq!(result["error"], "Provider 'claude' is disabled");
+    assert!(result["agent"].is_null());
+    fixture
+        .send(json!({"type":"get_providers_snapshot_request","requestId":"blank","cwd":"  "}))
+        .await;
+    let snapshot = fixture
+        .response("get_providers_snapshot_response", "blank")
+        .await;
+    assert!(snapshot.get("cwd").is_none());
+    assert_eq!(snapshot["entries"][0]["enabled"], false);
+    assert_eq!(snapshot["entries"][0]["status"], "unavailable");
+    for (provider, error) in [
+        ("claude", "Provider claude is disabled"),
+        ("codex", "Unknown provider: codex"),
+        ("claude", "Provider claude is not available"),
+    ] {
+        if error.ends_with("not available") {
+            fixture.configure(json!({"command":[probe.with_extension("missing")]}));
+        }
+        for kind in ["models", "modes"] {
+            fixture.send(json!({"type":format!("list_provider_{kind}_request"),"requestId":kind,"provider":provider,"cwd":" ./missing "})).await;
+            let response = fixture
+                .response(&format!("list_provider_{kind}_response"), kind)
+                .await;
+            assert_eq!(response["provider"], provider);
+            assert!(response["fetchedAt"].is_string());
+            assert_eq!(response["error"], error);
+            assert!(response.get(kind).is_none());
+        }
+    }
+    assert!(!marker.exists());
+    fixture.configure(json!({"command":[probe]}));
+    fixture.send(json!({"type":"get_providers_snapshot_request","requestId":"relative","cwd":" ./missing/../absent "})).await;
+    let snapshot = fixture
+        .response("get_providers_snapshot_response", "relative")
+        .await;
+    assert_eq!(
+        snapshot["cwd"],
+        json!(std::env::current_dir().unwrap().join("absent"))
+    );
+    assert_eq!(snapshot["entries"][0]["status"], "ready");
+    assert!(marker.exists());
+
+    for (id, version) in [("old", "2.1.283"), ("new", "2.1.284")] {
+        std::fs::write(
+            &probe,
+            format!("#!/bin/sh\necho {version} > \"$0.called\"\necho {version}\n"),
+        )
+        .unwrap();
+        fixture
+            .send(json!({"type":"list_provider_models_request","requestId":id,"provider":"claude"}))
+            .await;
+        let result = fixture.response("list_provider_models_response", id).await;
+        assert!(result["models"].is_array(), "{result}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), version);
+        std::fs::remove_file(&marker).unwrap();
+        fixture
+            .send(json!({
+                "type": "provider.controls.list.request",
+                "requestId": id,
+                "draftConfig": {"provider":"claude","cwd":fixture.cwd(),"model":"claude-opus-5-5"}
+            }))
+            .await;
+        let controls = fixture
+            .response("provider.controls.list.response", id)
+            .await;
+        let has_ultracode = controls["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|control| control["key"] == "ultracode");
+        assert_eq!(has_ultracode, id == "new", "{controls}");
+        assert!(!marker.exists(), "draft controls re-probed {version}");
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn draft_options_replace_params_and_merge_owned_values() {
+    let Some(fake) = require_fake_claude("draft_options_replace_params_and_merge_owned_values")
+    else {
+        return;
+    };
+    let mut fixture = Fixture::start(&fake).await;
+    fixture.configure(json!({"command":[fake],"params":{"legacy":true},"options":{
+        "fast_mode":true,"ultracode":true,"nested":{"keep":1,"items":[1,2]}
+    }}));
+    fixture.send(json!({"type":"provider.controls.list.request","requestId":"draft","draftConfig":{
+        "provider":"claude","cwd":fixture.cwd(),"model":"claude-opus-5-5",
+        "featureValues":{"fast_mode":true},"providerOptions":{"fast_mode":false,"nested":{"items":[3]}}
+    }})).await;
+    let payload = fixture
+        .response("provider.controls.list.response", "draft")
+        .await;
+    assert_eq!(
+        payload["options"],
+        json!({"fast_mode":false,"ultracode":true,"nested":{"keep":1,"items":[3]}})
+    );
     fixture.shutdown().await;
 }

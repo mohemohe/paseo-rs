@@ -7,9 +7,12 @@
 //! files and keeps every attachment with the row).
 
 use super::*;
-use paseo_agent::{ClaudePromptInput, build_claude_prompt};
+use paseo_agent::{ClaudePromptBlock, ClaudePromptInput, build_claude_prompt};
 use paseo_core::agent_message_queue::PersistedQueuedMessage;
-use paseo_protocol::{AgentAttachment, ImageAttachment, UploadedImage};
+use paseo_protocol::{
+    AgentAttachment, AgentMessage, AgentMessageEvent, AgentMessageSender, ImageAttachment,
+    ToolCallDetail, ToolCallStatus, UploadedImage,
+};
 
 use crate::services::upload::{resolve_uploaded_images, write_uploaded_image};
 
@@ -18,6 +21,8 @@ use crate::services::upload::{resolve_uploaded_images, write_uploaded_image};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct AgentPrompt {
     pub(super) text: String,
+    queue_id: Option<String>,
+    sender: Option<AgentMessageSender>,
     pub(super) images: Vec<ImageAttachment>,
     pub(super) attachments: Vec<AgentAttachment>,
     /// The client's optional id (`messageId` of a send, `clientMessageId` of a create).
@@ -30,7 +35,41 @@ pub(super) struct AgentPrompt {
 impl AgentPrompt {
     /// The Claude user-message content (upstream `buildAgentPrompt` + `toSdkUserMessage`).
     pub(super) fn to_claude(&self) -> ClaudePromptInput {
-        build_claude_prompt(&self.text, &self.images, &self.attachments)
+        let input = build_claude_prompt(&self.text, &self.images, &self.attachments);
+        if self.sender.is_none() && !reserved(&self.text) {
+            return input;
+        }
+        let id = self
+            .queue_id
+            .clone()
+            .or_else(|| self.client_message_id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let marked = envelope(&Self::body(&input), &id, self.sender.as_ref());
+        match input {
+            ClaudePromptInput::Text(_) => ClaudePromptInput::Text(marked),
+            ClaudePromptInput::Blocks(mut blocks) => {
+                blocks.retain(|block| matches!(block, ClaudePromptBlock::Image { .. }));
+                blocks.insert(0, ClaudePromptBlock::Text(marked));
+                ClaudePromptInput::Blocks(blocks)
+            }
+        }
+    }
+
+    fn body(input: &ClaudePromptInput) -> String {
+        let text = match input {
+            ClaudePromptInput::Text(text) => text.clone(),
+            ClaudePromptInput::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ClaudePromptBlock::Text(text) | ClaudePromptBlock::Attachment(text) => {
+                        Some(text.as_str())
+                    }
+                    ClaudePromptBlock::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        };
+        text.trim_start_matches(is_javascript_whitespace).to_owned()
     }
 
     /// Whether there is nothing to send: blank text and no images or attachments.
@@ -39,6 +78,41 @@ impl AgentPrompt {
             && self.images.is_empty()
             && self.attachments.is_empty()
     }
+}
+
+/// Upstream delivery.ts combine: join strings, otherwise preserve block order.
+pub(super) fn combine(prompts: &[AgentPrompt]) -> ClaudePromptInput {
+    let mut inputs = prompts
+        .iter()
+        .map(AgentPrompt::to_claude)
+        .collect::<Vec<_>>();
+    if inputs.len() == 1 {
+        return inputs.pop().unwrap();
+    }
+    if inputs
+        .iter()
+        .all(|input| matches!(input, ClaudePromptInput::Text(_)))
+    {
+        return ClaudePromptInput::Text(
+            inputs
+                .into_iter()
+                .map(|input| match input {
+                    ClaudePromptInput::Text(text) => text,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+    }
+    ClaudePromptInput::Blocks(
+        inputs
+            .into_iter()
+            .flat_map(|input| match input {
+                ClaudePromptInput::Text(text) => vec![ClaudePromptBlock::Text(text)],
+                ClaudePromptInput::Blocks(blocks) => blocks,
+            })
+            .collect(),
+    )
 }
 
 /// Upstream `resolveAgentPrompt`: reads uploaded images (`uploaded_file` with `role: "image"`)
@@ -55,8 +129,8 @@ pub(super) async fn resolve_prompt(
             text,
             images: resolved.images,
             attachments: resolved.attachments,
-            client_message_id: None,
             uploaded_images: resolved.uploaded,
+            ..Default::default()
         })
     })
     .await
@@ -115,6 +189,16 @@ pub(super) async fn queued_prompt(
         .fingerprint
         .is_some()
         .then(|| item.id.lossy().to_owned());
+    prompt.queue_id = Some(item.id.lossy().to_owned());
+    if let Some(source) = item.source.as_ref().map(LosslessJson::lossy_value)
+        && source["kind"] == "agent-message"
+    {
+        prompt.sender = Some(AgentMessageSender {
+            id: serde_json::from_value(source["agentId"].clone()).map_err(|e| e.to_string())?,
+            server_id: source["serverId"].as_str().map(str::to_owned),
+            title: source["title"].as_str().map(str::to_owned),
+        });
+    }
     Ok(prompt)
 }
 
@@ -125,23 +209,51 @@ pub(super) async fn record_submitted_prompt(
     agent_id: &str,
     prompt: &AgentPrompt,
     provider_message_id: &str,
+    steered_turn: Option<&str>,
 ) {
     let message_id = prompt
         .client_message_id
         .as_deref()
         .unwrap_or(provider_message_id);
-    let turn_id = prompt
-        .client_message_id
-        .is_none()
-        .then_some(provider_message_id);
+    let turn_id = steered_turn.or_else(|| {
+        prompt
+            .client_message_id
+            .is_none()
+            .then_some(provider_message_id)
+    });
     let event = AgentStreamEvent::Timeline {
         provider: "claude".to_owned(),
-        item: Box::new(AgentTimelineItem::UserMessage {
-            text: trim_javascript_whitespace(&prompt.text).to_owned(),
-            message_id: Some(message_id.to_owned()),
-            client_message_id: prompt.client_message_id.clone(),
-            images: (!prompt.uploaded_images.is_empty()).then(|| prompt.uploaded_images.clone()),
-        }),
+        item: Box::new(
+            if let (Some(sender), Some(id)) = (&prompt.sender, &prompt.queue_id) {
+                let text =
+                    AgentPrompt::body(&build_claude_prompt(&prompt.text, &[], &prompt.attachments));
+                AgentTimelineItem::ToolCall {
+                    call_id: format!("paseo-agent-message:{id}"),
+                    name: "agent_message".into(),
+                    status: ToolCallStatus::Completed,
+                    error: Value::Null,
+                    metadata: None,
+                    detail: ToolCallDetail::PlainText {
+                        label: None,
+                        text: Some(text.clone()),
+                        icon: Some("bot".into()),
+                    },
+                    agent_message: Some(Box::new(AgentMessage {
+                        event: AgentMessageEvent::Message,
+                        sender: sender.clone(),
+                        text,
+                    })),
+                }
+            } else {
+                AgentTimelineItem::UserMessage {
+                    text: trim_javascript_whitespace(&prompt.text).to_owned(),
+                    message_id: Some(message_id.to_owned()),
+                    client_message_id: prompt.client_message_id.clone(),
+                    images: (!prompt.uploaded_images.is_empty())
+                        .then(|| prompt.uploaded_images.clone()),
+                }
+            },
+        ),
         turn_id: turn_id.map(str::to_owned),
         turn_metrics: None,
     };
@@ -205,4 +317,204 @@ pub(super) fn fingerprint_prompt(request: &SendAgentMessageRequestPayload) -> Va
             .filter_map(|attachment| serde_json::to_value(attachment).ok()),
     );
     Value::Array(blocks)
+}
+
+fn reserved(text: &str) -> bool {
+    ["<paseo-message", "<paseo-system"].iter().any(|prefix| {
+        text.match_indices(prefix).any(|(i, _)| {
+            !text[i + prefix.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
+}
+
+fn envelope(body: &str, id: &str, sender: Option<&AgentMessageSender>) -> String {
+    let mut result = format!("{body}\n\n<paseo-message");
+    let mut attr = |name: &str, value: &str| {
+        let escaped = value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
+        result.push_str(&format!(" {name}=\"{escaped}\""));
+    };
+    attr(
+        "kind",
+        if sender.is_some() {
+            "agent-message"
+        } else {
+            "user-message"
+        },
+    );
+    attr("message-id", id);
+    if let Some(sender) = sender {
+        attr("source-agent-id", sender.id.as_str());
+        if let Some(server) = &sender.server_id {
+            attr("source-server-id", server);
+        }
+        if let Some(title) = &sender.title {
+            attr("source-agent-title", title);
+        }
+    }
+    attr("length", &body.encode_utf16().count().to_string());
+    result.push_str("/>");
+    result
+}
+
+/// Recognize only the complete suffix produced by this daemon, including its
+/// UTF-16 boundary. Literal marker examples inside a human prompt remain intact.
+pub(super) fn is_marked_echo(mut text: &str) -> bool {
+    loop {
+        let Some((body, marker)) = text.rsplit_once("\n\n<paseo-message ") else {
+            return false;
+        };
+        let mut rest = marker;
+        fn take_attr<'a>(rest: &mut &'a str, prefix: &str) -> Option<&'a str> {
+            let (value, tail) = rest.strip_prefix(prefix)?.split_once('"')?;
+            if value.is_empty() || value.contains(['<', '>']) {
+                return None;
+            }
+            *rest = tail;
+            Some(value)
+        }
+        let kind = take_attr(&mut rest, "kind=\"");
+        if take_attr(&mut rest, " message-id=\"").is_none() {
+            return false;
+        }
+        match kind {
+            Some("agent-message") => {
+                if take_attr(&mut rest, " source-agent-id=\"").is_none() {
+                    return false;
+                }
+                take_attr(&mut rest, " source-server-id=\"");
+                take_attr(&mut rest, " source-agent-title=\"");
+            }
+            Some("user-message") => {}
+            _ => return false,
+        }
+        let Some(mut remaining) =
+            take_attr(&mut rest, " length=\"").and_then(|n| n.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        if rest != "/>" {
+            return false;
+        }
+        // A combined prompt has one length per envelope. Walk back over each body.
+        let mut chars = body.chars();
+        while remaining > 0 {
+            let Some(next) = chars
+                .next_back()
+                .and_then(|c| remaining.checked_sub(c.len_utf16()))
+            else {
+                return false;
+            };
+            remaining = next;
+        }
+        if chars.as_str().is_empty() {
+            return true;
+        }
+        let Some(previous) = chars.as_str().strip_suffix("\n\n") else {
+            return false;
+        };
+        text = previous;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marked_history_uses_normalized_typed_text() {
+        let prompt = AgentPrompt {
+            text: "  ask  ".into(),
+            queue_id: Some("q".into()),
+            sender: Some(serde_json::from_value(json!({"id":"bot"})).unwrap()),
+            attachments: serde_json::from_value(json!([
+                {"type":"text","mimeType":"text/plain","contextKind":"chat_history","text":"old"}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt.to_claude().to_content()[0]["text"],
+            r#"old
+
+ask
+
+<paseo-message kind="agent-message" message-id="q" source-agent-id="bot" length="8"/>"#
+        );
+    }
+
+    #[test]
+    fn marked_attachments_are_inside_body_and_images_stay_separate() {
+        let prompt = AgentPrompt {
+            text: "ask".into(),
+            queue_id: Some("q".into()),
+            sender: Some(serde_json::from_value(json!({"id":"bot"})).unwrap()),
+            images: vec![ImageAttachment {
+                data: "R0lG".into(),
+                mime_type: "image/gif".into(),
+            }],
+            attachments: serde_json::from_value(json!([
+                {"type":"text","mimeType":"text/plain","text":"end"},
+                {"type":"text","mimeType":"text/plain","contextKind":"chat_history","text":"  old"}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt.to_claude().to_content(),
+            json!([
+                {"type":"text", "text":"old\n\nask\n\nend\n\n<paseo-message kind=\"agent-message\" message-id=\"q\" source-agent-id=\"bot\" length=\"13\"/>"},
+                {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lG"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn marked_peer_trims_trailing_space_and_escapes_attributes() {
+        let prompt = AgentPrompt {
+            text: "\u{feff} \t🌏& ".into(),
+            queue_id: Some("a&b".into()),
+            sender: Some(serde_json::from_value(json!({"id":"<bot>", "title":"\"'&"})).unwrap()),
+            ..Default::default()
+        };
+        let ClaudePromptInput::Text(text) = prompt.to_claude() else {
+            panic!()
+        };
+        assert_eq!(
+            text,
+            "🌏&\n\n<paseo-message kind=\"agent-message\" message-id=\"a&amp;b\" source-agent-id=\"&lt;bot&gt;\" source-agent-title=\"&quot;&apos;&amp;\" length=\"3\"/>"
+        );
+        assert!(is_marked_echo(&text));
+        assert!(is_marked_echo(&format!("{text}\n\n{text}")));
+        assert!(!is_marked_echo(&format!("extra{text}")));
+        let sender = serde_json::from_value(json!({"id":"bot"})).unwrap();
+        assert_eq!(
+            envelope("x", "id", Some(&sender)),
+            "x\n\n<paseo-message kind=\"agent-message\" message-id=\"id\" source-agent-id=\"bot\" length=\"1\"/>"
+        );
+    }
+
+    #[test]
+    fn human_marker_requires_reserved_word_boundary() {
+        assert!(!reserved("<paseo-messages> <paseo-system_>"));
+        assert!(reserved("example <paseo-message/>"));
+        let prompt = AgentPrompt {
+            text: " <paseo-system>".into(),
+            client_message_id: Some("id".into()),
+            ..Default::default()
+        };
+        let ClaudePromptInput::Text(text) = prompt.to_claude() else {
+            panic!()
+        };
+        assert_eq!(
+            text,
+            "<paseo-system>\n\n<paseo-message kind=\"user-message\" message-id=\"id\" length=\"14\"/>"
+        );
+        assert!(is_marked_echo(&text));
+        assert!(is_marked_echo(&format!("{text}\n\n{text}")));
+    }
 }

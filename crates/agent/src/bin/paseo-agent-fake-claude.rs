@@ -323,6 +323,11 @@ fn run() -> Result<(), String> {
         std::process::exit(0);
     }
 
+    let missing_resume = if script == "missing-resume" {
+        flag_value(&args, "--resume")
+    } else {
+        None
+    };
     let mut interrupted_once = false;
     let mut user_turn_sequence = 0_u64;
     let mut current_user_uuid: Option<String> = None;
@@ -347,6 +352,21 @@ fn run() -> Result<(), String> {
                     .and_then(Value::as_str)
                     .unwrap_or("user-unknown");
                 user_turn_sequence += 1;
+                if user_turn_sequence == 1
+                    && let Some(id) = missing_resume.as_deref()
+                {
+                    emit(
+                        json!({
+                            "type":"result", "subtype":"error_during_execution", "is_error":true,
+                            "errors":[format!("No conversation found with session ID: {id}")],
+                            "duration_ms":1, "duration_api_ms":1, "num_turns":1, "total_cost_usd":0.0,
+                            "usage":{"input_tokens":1,"output_tokens":0}, "uuid":"result-missing",
+                            "session_id":id, "user_message_uuid":user_uuid
+                        }),
+                        false,
+                    )?;
+                    continue;
+                }
                 let turn_sequence = user_turn_sequence;
                 current_user_uuid = Some(user_uuid.to_string());
                 if first_user_uuid.is_none() {
@@ -451,17 +471,32 @@ fn run() -> Result<(), String> {
                         }
                         std::thread::sleep(Duration::from_millis(500));
                     }
-                    "permission-allow" | "permission-deny" | "permission-cancel" => {
+                    "permission-allow"
+                    | "permission-deny"
+                    | "permission-cancel"
+                    | "permission-question"
+                    | "permission-plan"
+                    | "permission-plan-retry" => {
+                        let (tool, input) = match script.as_str() {
+                            "permission-question" => (
+                                "AskUserQuestion",
+                                json!({"questions":[{"question":"Which color?", "header":"Color", "allowOther":true}], "context":"original"}),
+                            ),
+                            "permission-plan" | "permission-plan-retry" => {
+                                ("ExitPlanMode", json!({"plan":"Ship"}))
+                            }
+                            _ => ("Bash", json!({"command":"true"})),
+                        };
                         emit_system_init(user_uuid, true)?;
                         emit(
                             json!({
-                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":{"command":"true"}}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":tool,"input":input}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
                             }),
                             false,
                         )?;
                         emit(
                             json!({
-                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"toolu_fake000000000000000001"}
+                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":tool,"input":input,"tool_use_id":"toolu_fake000000000000000001"}
                             }),
                             false,
                         )?;
@@ -746,6 +781,11 @@ fn run() -> Result<(), String> {
             _ => {}
         }
     }
+    if missing_resume.is_some()
+        && let Some(directory) = record_dir
+    {
+        fs::write(directory.join("missing-resume-eof"), "").map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -870,7 +910,9 @@ fn handle_session_config_request(
     if script == "controls-silent" {
         return Ok(());
     }
-    if script == "controls-unsupported" {
+    if script == "controls-unsupported"
+        || (script == "permission-plan-retry" && request_id == "req-mode-0001")
+    {
         return emit(
             json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":format!("Unsupported control request subtype: {subtype}"),"error_code":"unsupported_subtype"}}),
             false,

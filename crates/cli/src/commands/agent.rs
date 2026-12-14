@@ -1411,6 +1411,27 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     };
 
     let mut client = connect(global).await?;
+    let source_agent_id = std::env::var("PASEO_AGENT_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| paseo_protocol::NonEmptyString::new(value).ok());
+
+    if source_agent_id.is_some()
+        && client
+            .server_info()
+            .features
+            .as_ref()
+            .and_then(|features| features.get("agentMessageProvenance"))
+            != Some(&serde_json::Value::Bool(true))
+    {
+        client.close().await;
+        return Err(CliError::new(
+            "UNSUPPORTED_HOST",
+            "Update the Paseo host to send messages with agent provenance.",
+        ));
+    }
+
     let agent = match resolve_agent(&mut client, identifier).await {
         Ok(agent) => agent,
         Err(error) => {
@@ -1419,12 +1440,6 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
         }
     };
     let agent_id = agent.id.clone();
-    let source_agent_id = std::env::var("PASEO_AGENT_ID")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .and_then(|value| paseo_protocol::NonEmptyString::new(value).ok());
-
     let request_id = new_request_id();
     let send = |request_id: &str| {
         SessionInboundMessage::SendAgentMessage(Box::new(SendAgentMessageRequestPayload {
