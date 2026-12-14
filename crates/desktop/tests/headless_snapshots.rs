@@ -55,10 +55,8 @@ const HEIGHT: u32 = 800;
 
 /// A pixel differs when any channel differs by more than this.
 const CHANNEL_TOLERANCE: u8 = 16;
-/// At most this fraction of pixels may differ: about 200 pixels at 1280x800, room for
-/// anti-aliasing differences between GPUs but well under a changed word of text (the
-/// `default` and `plugin-counter` scenes differ by a few short labels, about 0.15%).
-const MAX_DIFFERING_FRACTION: f64 = 0.0002;
+const MAX_UNEXPLAINED_FRACTION: f64 = 0.0002;
+const MAX_EXPLAINABLE_FRACTION: f64 = 0.005;
 
 const UPDATE_ENV: &str = "PASEO_UPDATE_GOLDEN";
 
@@ -156,19 +154,196 @@ fn assert_not_blank(image: &Decoded, scene: &str) {
     );
 }
 
-/// The fraction of pixels whose largest channel difference exceeds [`CHANNEL_TOLERANCE`].
-fn differing_fraction(actual: &Decoded, golden: &Decoded) -> f64 {
-    let differing = actual
-        .pixels()
-        .iter()
-        .zip(golden.pixels())
-        .filter(|(a, g)| {
-            a.iter()
-                .zip(g.iter())
-                .any(|(a, g)| a.abs_diff(*g) > CHANNEL_TOLERANCE)
+struct Differences {
+    total: usize,
+    raw: usize,
+    explainable: usize,
+}
+
+impl Differences {
+    fn unexplained(&self) -> usize {
+        self.raw - self.explainable
+    }
+
+    fn passes(&self) -> bool {
+        self.unexplained() as f64 <= self.total as f64 * MAX_UNEXPLAINED_FRACTION
+            && self.explainable as f64 <= self.total as f64 * MAX_EXPLAINABLE_FRACTION
+    }
+}
+
+fn matches(a: &[u8; 4], b: &[u8; 4]) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| a.abs_diff(*b) <= CHANNEL_TOLERANCE)
+}
+
+fn luma([r, g, b, a]: [u8; 4]) -> f64 {
+    let alpha = f64::from(a) / 255.0;
+    let blend = |c: u8| 255.0 + (f64::from(c) - 255.0) * alpha;
+    0.29889531 * blend(r) + 0.58662247 * blend(g) + 0.11448223 * blend(b)
+}
+
+fn neighbors(image: &Decoded, i: usize) -> impl Iterator<Item = usize> {
+    let width = image.width as usize;
+    let (x, y) = (i % width, i / width);
+    let rows = y.saturating_sub(1)..=(y + 1).min(image.height as usize - 1);
+    (x.saturating_sub(1)..=(x + 1).min(width - 1))
+        .flat_map(move |col| rows.clone().map(move |row| row * width + col))
+        .filter(move |&j| j != i)
+}
+
+fn has_many_siblings(image: &Decoded, i: usize) -> bool {
+    let width = image.width as usize;
+    let (x, y) = (i % width, i / width);
+    let border = x == 0 || y == 0 || x + 1 == width || y + 1 == image.height as usize;
+    let pixels = image.pixels();
+    let mut count = usize::from(border);
+    for j in neighbors(image, i) {
+        if pixels[j] == pixels[i] {
+            count += 1;
+            if count >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Pixelmatch treats an intermediate shade as AA only when at least one
+// extreme belongs to a flat region at the same position in both images.
+fn antialiased(image: &Decoded, i: usize, other: &Decoded) -> bool {
+    let pixels = image.pixels();
+    let center = luma(pixels[i]);
+    let mut zeroes = 0;
+    let mut darkest = (0.0, i);
+    let mut brightest = (0.0, i);
+    for j in neighbors(image, i) {
+        let delta = luma(pixels[j]) - center;
+        if delta == 0.0 {
+            zeroes += 1;
+            if zeroes > 2 {
+                return false;
+            }
+        } else if delta < darkest.0 {
+            darkest = (delta, j);
+        } else if delta > brightest.0 {
+            brightest = (delta, j);
+        }
+    }
+    if darkest.1 == i || brightest.1 == i {
+        return false;
+    }
+    [darkest.1, brightest.1]
+        .into_iter()
+        .any(|j| has_many_siblings(image, j) && has_many_siblings(other, j))
+}
+
+fn compare(a: &Decoded, b: &Decoded) -> Differences {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let mut diff = Differences {
+        total: a.pixels().len(),
+        raw: 0,
+        explainable: 0,
+    };
+    for (i, (left, right)) in a.pixels().iter().zip(b.pixels()).enumerate() {
+        if matches(left, right) {
+            continue;
+        }
+        diff.raw += 1;
+        if antialiased(a, i, b) || antialiased(b, i, a) {
+            diff.explainable += 1;
+        }
+    }
+    diff
+}
+
+fn fixture(black: impl Fn(u32, u32) -> bool) -> Decoded {
+    grayscale(100, 100, |x, y| if black(x, y) { 0 } else { 255 })
+}
+
+fn grayscale(width: u32, height: u32, shade: impl Fn(u32, u32) -> u8) -> Decoded {
+    let rgba = (0..width * height)
+        .flat_map(|i| {
+            let c = shade(i % width, i / width);
+            [c, c, c, 255]
         })
-        .count();
-    differing as f64 / (actual.width as f64 * actual.height as f64)
+        .collect();
+    Decoded {
+        width,
+        height,
+        rgba,
+    }
+}
+
+#[test]
+fn identical_images_pass() {
+    let image = fixture(|x, _| x < 50);
+    let diff = compare(&image, &image);
+    assert_eq!(diff.raw, 0);
+    assert!(diff.passes());
+}
+
+fn gray_edge(width: u32, height: u32, changed: u32) -> Decoded {
+    grayscale(width, height, |x, y| match y {
+        0..50 => 0,
+        50 if x < changed => 128,
+        50 => 64,
+        _ => 255,
+    })
+}
+
+#[test]
+fn edge_aa_noise_passes_up_to_the_limit() {
+    let edge = gray_edge(100, 100, 0);
+    let diff = compare(&edge, &gray_edge(100, 100, 50));
+    assert_eq!((diff.raw, diff.explainable), (50, 50));
+    assert!(diff.passes());
+    let over = compare(&edge, &gray_edge(100, 100, 51));
+    assert_eq!(over.explainable, 51);
+    assert!(!over.passes());
+}
+
+#[test]
+fn thinning_an_opaque_border_fails() {
+    let border = |rows: u32| {
+        grayscale(500, 200, |_, y| {
+            if (100..100 + rows).contains(&y) {
+                0
+            } else {
+                255
+            }
+        })
+    };
+    let diff = compare(&border(2), &border(1));
+    assert_eq!((diff.raw, diff.unexplained()), (500, 500));
+    assert!(!diff.passes());
+}
+
+#[test]
+fn changing_edge_coverage_passes() {
+    let diff = compare(&gray_edge(400, 200, 0), &gray_edge(400, 200, 400));
+    assert_eq!((diff.raw, diff.explainable), (400, 400));
+    assert!(diff.passes());
+}
+
+#[test]
+fn solid_block_change_fails() {
+    let block = fixture(|x, y| x < 20 && y < 20);
+    let diff = compare(&block, &fixture(|_, _| false));
+    assert_eq!(diff.unexplained(), 400);
+    assert!(!diff.passes());
+}
+
+#[test]
+fn missing_text_fails_even_when_background_matches_nearby() {
+    let letter_h = fixture(|x, y| {
+        (40..=46).contains(&y) && (40..=44).contains(&x) && (x == 40 || x == 44 || y == 43)
+    });
+    let blank = fixture(|_, _| false);
+    for diff in [compare(&blank, &letter_h), compare(&letter_h, &blank)] {
+        assert_eq!(diff.unexplained(), 17);
+        assert!(!diff.passes());
+    }
 }
 
 /// Keeps a failing render where a developer can open it next to the golden.
@@ -243,15 +418,14 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
                             kept.display()
                         ));
                     } else {
-                        let fraction = differing_fraction(&actual, &golden);
-                        if fraction > MAX_DIFFERING_FRACTION {
+                        let diff = compare(&actual, &golden);
+                        if !diff.passes() {
                             let kept = keep_actual(scene, &bytes);
                             failures.push(format!(
-                                "{scene}: {:.3}% of pixels differ from {} (allowed {:.3}%; actual kept at {}; \
+                                "{scene}: raw={}, AA={}, unexplained={} compared with {} (actual kept at {}; \
                                  run with {UPDATE_ENV}=1 after an intentional UI change)",
-                                fraction * 100.0,
+                                diff.raw, diff.explainable, diff.unexplained(),
                                 golden_path.display(),
-                                MAX_DIFFERING_FRACTION * 100.0,
                                 kept.display()
                             ));
                         }
@@ -267,7 +441,8 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
     let (_, default) = &rendered[0];
     for (scene, image) in &rendered[1..] {
         assert!(
-            differing_fraction(image, default) > MAX_DIFFERING_FRACTION,
+            compare(image, default).raw as f64
+                > image.pixels().len() as f64 * MAX_UNEXPLAINED_FRACTION,
             "{scene} renders the same pixels as default"
         );
     }

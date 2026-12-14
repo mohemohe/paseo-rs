@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::{BoxFuture, FutureExt, Shared, join_all};
 use paseo_plugin_compiler::{CompiledPlugin, PluginRequirements};
 use paseo_plugin_runtime::{
     PluginError, PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream, PluginRuntime,
@@ -173,14 +174,17 @@ impl Drop for InFlightStartGuard {
     }
 }
 
-// Rust threads cannot be force-killed. The bounded shutdown path therefore
-// waits for starts and worker shutdown only until PLUGIN_SHUTDOWN_TIMEOUT;
-// unlike upstream's child-process SIGTERM/SIGKILL fallback
-// (`plugins/runtime.ts:1839-1855`), a still-stuck Boa worker is detached
-// after that deadline rather than terminated.
+type DrainingWorker = Shared<BoxFuture<'static, ()>>;
+
+/// Rust cannot force-kill an in-process Boa thread. After a shutdown timeout
+/// we keep its join task independently of the plugin's visible failure state.
+/// Starts for the same ID wait up to another shutdown timeout and fail if the
+/// old worker is still running. Daemon shutdown uses one deadline for all workers.
 #[derive(Clone)]
 pub(crate) struct PluginRuntimeController {
     states: Arc<Mutex<HashMap<String, PluginRuntimeState>>>,
+    draining: Arc<Mutex<HashMap<String, DrainingWorker>>>,
+    shutdown_timeout: Duration,
     logs: Arc<Mutex<HashMap<String, PluginLogState>>>,
     pending: Arc<Mutex<HashMap<u64, PendingInvocation>>>,
     next_invocation: Arc<AtomicU64>,
@@ -192,6 +196,8 @@ impl Default for PluginRuntimeController {
     fn default() -> Self {
         Self {
             states: Arc::new(Mutex::new(HashMap::new())),
+            draining: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_timeout: PLUGIN_SHUTDOWN_TIMEOUT,
             logs: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_invocation: Arc::new(AtomicU64::new(1)),
@@ -271,6 +277,17 @@ impl PluginRuntimeController {
     }
 
     async fn run_start(&self, plugin_id: &str, source_path: &Path) -> Result<(), String> {
+        if !self
+            .wait_for_draining(Some(plugin_id), Instant::now() + self.shutdown_timeout)
+            .await
+        {
+            return Err(self.record_start_failure(
+                plugin_id,
+                format!(
+                    "previous worker for plugin {plugin_id} is still running after shutdown timeout"
+                ),
+            ));
+        }
         let directory = source_path.to_path_buf();
         let runtime_plugin_id = plugin_id.to_owned();
         let (log_store, log_sink) = self.log_store_and_sink(plugin_id);
@@ -329,41 +346,41 @@ impl PluginRuntimeController {
                 };
                 if reject_for_shutdown {
                     if let Some(runtime) = runtime {
-                        let shutdown = tokio::task::spawn_blocking(move || runtime.shutdown());
-                        if tokio::time::timeout(PLUGIN_SHUTDOWN_TIMEOUT, shutdown)
-                            .await
-                            .is_err()
-                        {
-                            eprintln!(
-                                "plugin worker for {plugin_id} did not stop within the shutdown deadline"
-                            );
-                        }
+                        let _ = self
+                            .shutdown_worker(
+                                plugin_id,
+                                Arc::new(runtime),
+                                Instant::now() + self.shutdown_timeout,
+                            )
+                            .await;
                     }
                     return Err(format!("Plugin runtime is shutting down: {plugin_id}"));
                 }
                 self.append_log(plugin_id, PluginLogStream::Stdout, "[paseo] Plugin ready");
                 Ok(())
             }
-            Err(error) => {
-                self.states
-                    .lock()
-                    .expect("plugin runtime state mutex poisoned")
-                    .insert(
-                        plugin_id.to_owned(),
-                        PluginRuntimeState::Failed(error.clone()),
-                    );
-                self.append_log(
-                    plugin_id,
-                    PluginLogStream::Stderr,
-                    format!("[paseo] Plugin failed to load: {error}"),
-                );
-                Err(error)
-            }
+            Err(error) => Err(self.record_start_failure(plugin_id, error)),
         }
     }
 
+    fn record_start_failure(&self, plugin_id: &str, error: String) -> String {
+        self.states
+            .lock()
+            .expect("plugin runtime state mutex poisoned")
+            .insert(
+                plugin_id.to_owned(),
+                PluginRuntimeState::Failed(error.clone()),
+            );
+        self.append_log(
+            plugin_id,
+            PluginLogStream::Stderr,
+            format!("[paseo] Plugin failed to load: {error}"),
+        );
+        error
+    }
+
     pub(crate) async fn stop(&self, plugin_id: &str) -> Result<(), String> {
-        let deadline = Instant::now() + PLUGIN_SHUTDOWN_TIMEOUT;
+        let deadline = Instant::now() + self.shutdown_timeout;
         let controller = self.clone();
         let task_plugin_id = plugin_id.to_owned();
         let (sender, receiver) = oneshot::channel();
@@ -418,20 +435,7 @@ impl PluginRuntimeController {
         );
 
         let result = if let Some(runtime) = runtime {
-            let shutdown = tokio::task::spawn_blocking(move || runtime.shutdown());
-            match tokio::time::timeout_at(deadline, shutdown).await {
-                Ok(Ok(result)) => result.map(|_| ()).map_err(|error| error.to_string()),
-                Ok(Err(error)) => Err(format!("plugin shutdown task failed: {error}")),
-                Err(_) => {
-                    eprintln!(
-                        "plugin worker for {plugin_id} did not stop within the shutdown deadline"
-                    );
-                    Err(format!(
-                        "plugin shutdown timed out after {}ms",
-                        PLUGIN_SHUTDOWN_TIMEOUT.as_millis()
-                    ))
-                }
-            }
+            self.shutdown_worker(plugin_id, runtime, deadline).await
         } else {
             Ok(())
         };
@@ -463,9 +467,59 @@ impl PluginRuntimeController {
         }
     }
 
+    async fn shutdown_worker(
+        &self,
+        plugin_id: &str,
+        runtime: Arc<PluginRuntime>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let mut shutdown = tokio::task::spawn_blocking(move || runtime.shutdown());
+        match tokio::time::timeout_at(deadline, &mut shutdown).await {
+            Ok(Ok(result)) => result.map(|_| ()).map_err(|error| error.to_string()),
+            Ok(Err(error)) => Err(format!("plugin shutdown task failed: {error}")),
+            Err(_) => {
+                // Register before changing Stopping to Failed, which permits a retry.
+                self.draining
+                    .lock()
+                    .expect("plugin drain mutex poisoned")
+                    .insert(plugin_id.to_owned(), shutdown.map(drop).boxed().shared());
+                eprintln!(
+                    "plugin worker for {plugin_id} did not stop within the shutdown deadline"
+                );
+                Err(format!(
+                    "plugin shutdown timed out after {}ms",
+                    self.shutdown_timeout.as_millis()
+                ))
+            }
+        }
+    }
+
+    async fn wait_for_draining(&self, plugin_id: Option<&str>, deadline: Instant) -> bool {
+        // Keep the handle in the registry across retries and concurrent stop_all.
+        let workers = {
+            let mut draining = self.draining.lock().expect("plugin drain mutex poisoned");
+            draining.retain(|_, worker| worker.clone().now_or_never().is_none());
+            match plugin_id {
+                Some(id) => draining.get(id).cloned().into_iter().collect::<Vec<_>>(),
+                None => draining.values().cloned().collect(),
+            }
+        };
+        if workers.is_empty() {
+            return true;
+        }
+        let finished = tokio::time::timeout_at(deadline, join_all(workers))
+            .await
+            .is_ok();
+        self.draining
+            .lock()
+            .expect("plugin drain mutex poisoned")
+            .retain(|_, worker| worker.peek().is_none());
+        finished
+    }
+
     pub(crate) async fn stop_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let deadline = Instant::now() + PLUGIN_SHUTDOWN_TIMEOUT;
+        let deadline = Instant::now() + self.shutdown_timeout;
         let plugin_ids = {
             let states = self
                 .states
@@ -484,13 +538,14 @@ impl PluginRuntimeController {
         };
 
         let stop_running = async {
-            futures_util::future::join_all(plugin_ids.into_iter().map(|plugin_id| async move {
+            join_all(plugin_ids.into_iter().map(|plugin_id| async move {
                 let _ = self.stop_with_deadline(&plugin_id, deadline).await;
             }))
             .await;
         };
         let starts_empty = self.inflight_starts.wait_empty_until(deadline);
-        let (starts_empty, _) = tokio::join!(starts_empty, stop_running);
+        let draining = self.wait_for_draining(None, deadline);
+        let (starts_empty, _, _) = tokio::join!(starts_empty, stop_running, draining);
         if !starts_empty {
             eprintln!(
                 "one or more plugin starts did not finish within the shutdown deadline; a plugin worker may still be stopping"
@@ -655,12 +710,12 @@ impl PluginRuntimeController {
                 PluginRuntimeState::Failed(message.clone()),
             );
         }
-        self.reject_pending(plugin_id, &message);
         self.append_log(
             plugin_id,
             PluginLogStream::Stderr,
             format!("[paseo] {message}"),
         );
+        self.reject_pending(plugin_id, &message);
     }
 
     pub(crate) fn status(&self, plugin_id: &str) -> PluginRuntimeStatusSnapshot {
@@ -777,6 +832,135 @@ mod tests {
             })) => Arc::clone(runtime),
             _ => panic!("plugin {plugin_id} should be running with a server worker"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_waits_for_timed_out_worker_before_creating_a_replacement() {
+        let id = "local-example";
+        let controller = PluginRuntimeController {
+            shutdown_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let plugin = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            local_plugin_fixture().join("paseo-plugin.json"),
+            plugin.path().join("paseo-plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.path().join("index.server.ts"),
+            r#"export default function contribute() {
+                console.log("worker started");
+                return () => {
+                    console.log("cleanup started");
+                    console.log("cleanup finished");
+                };
+            }"#,
+        )
+        .unwrap();
+
+        // Hold the real Boa thread inside its cleanup callback without a JS busy loop.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let store = PluginLogStore::default();
+        let output = store.clone();
+        let sink = PluginLogSink::from_handler(move |entry| {
+            let cleanup = entry.message == "cleanup started";
+            output.push(entry);
+            if cleanup {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }
+        });
+        controller
+            .logs
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), PluginLogState { store, sink });
+        controller.start(id, plugin.path()).await.unwrap();
+        assert_eq!(
+            controller.stop(id).await.unwrap_err(),
+            "plugin shutdown timed out after 200ms"
+        );
+
+        // Reload clears the failure and calls stop again before starting.
+        controller.clear_failure(id);
+        controller.stop(id).await.unwrap();
+        let retry = Instant::now();
+        let error = controller.start(id, plugin.path()).await.unwrap_err();
+        assert!(retry.elapsed() >= controller.shutdown_timeout);
+        assert_eq!(
+            error,
+            "previous worker for plugin local-example is still running after shutdown timeout"
+        );
+        assert_eq!(
+            controller.status(id),
+            PluginRuntimeStatusSnapshot {
+                status: PluginRuntimeStatus::Failed,
+                error: Some(error.clone()),
+            }
+        );
+        let logs = controller.logs(id);
+        assert!(
+            logs.iter()
+                .any(|entry| entry.stream == PluginLogStream::Stderr
+                    && entry.message == format!("[paseo] Plugin failed to load: {error}"))
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|entry| entry.message == "worker started")
+                .count(),
+            1
+        );
+        assert!(logs.iter().any(|entry| entry.message == "cleanup started"));
+        assert!(!logs.iter().any(|entry| entry.message == "cleanup finished"));
+        assert!(controller.catalog().is_empty());
+
+        drop(release);
+        controller.start(id, plugin.path()).await.unwrap();
+        assert_eq!(controller.status(id).status, PluginRuntimeStatus::Running);
+        assert!(controller.draining.lock().unwrap().is_empty());
+        let events = controller
+            .logs(id)
+            .into_iter()
+            .map(|entry| entry.message)
+            .filter(|message| !message.starts_with("[paseo]"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                "worker started",
+                "cleanup started",
+                "cleanup finished",
+                "worker started"
+            ]
+        );
+        controller.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn stop_all_waits_for_draining_workers_but_leaves_stuck_ones_tracked() {
+        let controller = PluginRuntimeController {
+            shutdown_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let (finish, worker) = oneshot::channel::<()>();
+        {
+            let mut draining = controller.draining.lock().unwrap();
+            draining.insert("finishing".to_owned(), worker.map(drop).boxed().shared());
+            draining.insert("stuck".to_owned(), std::future::pending().boxed().shared());
+        }
+
+        let started = Instant::now();
+        let stop = tokio::time::timeout(Duration::from_secs(2), controller.stop_all());
+        let (result, ()) = tokio::join!(stop, async {
+            tokio::task::yield_now().await;
+            finish.send(()).unwrap();
+        });
+        result.expect("stop_all must be bounded");
+        assert!(started.elapsed() >= controller.shutdown_timeout);
+        let draining = controller.draining.lock().unwrap();
+        assert!(!draining.contains_key("finishing"));
+        assert!(draining.contains_key("stuck"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

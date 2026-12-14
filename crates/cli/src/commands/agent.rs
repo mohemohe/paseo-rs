@@ -7,10 +7,11 @@ use paseo_core::paths::resolve_path_string;
 use paseo_protocol::{
     ActiveScope, AgentCreateFields, AgentCreateRequest, AgentPermissionRequest,
     AgentRefreshedStatusPayload, AgentSessionConfig, AgentSnapshot, AgentStatus, AgentStreamEvent,
-    AgentTimelineItem, FetchAgentsRequestPayload, OptionalNullable, PageLimit, PageRequest,
-    SendAgentMessageRequestPayload, SessionEventSubscription, SessionInboundMessage,
-    SessionOutboundMessage, UuidString, WaitForFinishRequestPayload, WaitForFinishResponsePayload,
-    WaitForFinishStatus, WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
+    AgentTimelineItem, FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, OptionalNullable,
+    PageLimit, PageRequest, SendAgentMessageRequestPayload, SessionEventSubscription,
+    SessionInboundMessage, SessionOutboundMessage, UuidString, WaitForFinishRequestPayload,
+    WaitForFinishResponsePayload, WaitForFinishStatus, WorkspaceCreateRequestPayload,
+    WorkspaceCreateSource, WorkspaceDescriptor, WorkspaceDirectoryFilter, WorkspacePageRequest,
 };
 
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
@@ -222,6 +223,43 @@ fn run_workspace_source(
         })),
         None => Ok(None),
     }
+}
+
+async fn existing_run_workspace(
+    client: &mut DaemonClient,
+    id: &str,
+) -> Result<WorkspaceDescriptor, CliError> {
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
+        request_id: request_id.clone(),
+        filter: Some(WorkspaceDirectoryFilter {
+            query: Some(id.to_owned()),
+            project_id: None,
+            id_prefix: None,
+            include_internal: None,
+            include_background: None,
+        }),
+        page: Some(WorkspacePageRequest {
+            limit: PageLimit::new(200).expect("valid page limit"),
+            cursor: None,
+        }),
+        include_background: None,
+        sort: None,
+        subscribe: None,
+        sync: None,
+    }));
+    let response = client
+        .request(message, &request_id)
+        .await
+        .map_err(crate::client::ClientError::into_cli_error)?;
+    let SessionOutboundMessage::FetchWorkspacesResponse { payload } = response else {
+        return Err(unexpected_response("fetch_workspaces_response"));
+    };
+    payload
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| CliError::new("WORKSPACE_NOT_FOUND", format!("Workspace not found: {id}")))
 }
 
 /// Upstream `resolveRunWorkspace` (run.ts:573-597): create the workspace and report it on stderr.
@@ -535,9 +573,28 @@ struct AgentListItem {
     workspace_id: Option<String>,
 }
 
+fn display_model(runtime: Option<&str>, saved: Option<&str>) -> Option<String> {
+    runtime
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .or_else(|| {
+            saved
+                .map(str::trim)
+                .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("default"))
+        })
+        .map(str::to_owned)
+}
+
 impl AgentListItem {
     fn from_snapshot(agent: &AgentSnapshot) -> Self {
-        let model = agent.model.as_option().filter(|model| !model.is_empty());
+        let model = display_model(
+            agent
+                .runtime_info
+                .as_ref()
+                .and_then(|info| info.model.as_value())
+                .map(String::as_str),
+            agent.model.as_option().map(String::as_str),
+        );
         let provider = match model {
             Some(model) => format!("{}/{}", agent.provider, model),
             None => agent.provider.clone(),
@@ -1008,12 +1065,12 @@ async fn wait_for_finish(
 }
 
 /// Reads frames until the daemon answers the `agent.create` request `request_id`, keeping the
-/// other frames in `stash`. Returns the error of an agent created in `error` state.
+/// other frames in `stash`. Returns the created snapshot.
 async fn admit_create(
     client: &mut DaemonClient,
     request_id: &str,
     stash: &mut VecDeque<SessionOutboundMessage>,
-) -> Result<Option<String>, CliError> {
+) -> Result<Box<AgentSnapshot>, CliError> {
     let receive = async {
         loop {
             let incoming = client
@@ -1042,21 +1099,24 @@ async fn admit_create(
     if let Some(error) = payload.error.as_option() {
         return Err(CliError::new("AGENT_CREATE_FAILED", error.clone()));
     }
-    let Some(agent) = payload.agent.as_option() else {
+    let Some(agent) = payload.agent.into_option() else {
         return Err(CliError::new(
             "AGENT_CREATE_FAILED",
             "The daemon did not return the created agent",
         ));
     };
-    if agent.status == AgentStatus::Error {
-        return Ok(Some(
-            agent
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "Agent finished with error".to_owned()),
-        ));
-    }
-    Ok(None)
+    Ok(agent)
+}
+
+fn run_title<'a>(
+    created: &'a AgentSnapshot,
+    final_agent: Option<&'a AgentSnapshot>,
+) -> Option<&'a str> {
+    final_agent
+        .unwrap_or(created)
+        .title
+        .as_option()
+        .map(String::as_str)
 }
 
 /// Reports a permission the wait ended on; the daemon may not name it (a stored agent).
@@ -1128,15 +1188,24 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     let workspace_source = run_workspace_source(matches, &cwd)?;
 
     let mut client = connect(global).await?;
-    let (workspace_id, cwd) = match workspace_source {
-        Some(source) => match create_run_workspace(&mut client, source).await {
-            Ok(workspace) => (Some(workspace.id), workspace.workspace_directory),
-            Err(error) => {
-                client.close().await;
-                return Err(error);
-            }
-        },
-        None => (None, cwd),
+    let workspace = if let Some(source) = workspace_source {
+        create_run_workspace(&mut client, source).await.map(Some)
+    } else if let Ok(id) = std::env::var("PASEO_WORKSPACE_ID")
+        && !id.trim().is_empty()
+    {
+        existing_run_workspace(&mut client, id.trim())
+            .await
+            .map(Some)
+    } else {
+        Ok(None)
+    };
+    let (workspace_id, cwd) = match workspace {
+        Ok(Some(workspace)) => (Some(workspace.id), workspace.workspace_directory),
+        Ok(None) => (None, cwd),
+        Err(error) => {
+            client.close().await;
+            return Err(error);
+        }
     };
 
     let agent_uuid = uuid::Uuid::new_v4().to_string();
@@ -1153,7 +1222,7 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
                 model: None,
                 thinking_option_id: None,
                 feature_values: None,
-                title: match title.clone() {
+                title: match title {
                     Some(title) => OptionalNullable::Value(title),
                     None => OptionalNullable::Missing,
                 },
@@ -1250,20 +1319,28 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         .map_err(crate::client::ClientError::into_cli_error)?;
     let mut stash = VecDeque::new();
     let mut stream = TurnStream::new(agent_uuid.clone(), observation, !global.json);
-    let state = match admit_create(&mut client, &request_id, &mut stash).await {
-        Ok(None) => {
-            wait_for_finish(&mut client, &agent_uuid, timeout, stash, Some(&mut stream)).await
-        }
-        Ok(Some(error)) => Ok(FinishState {
-            status: WaitForFinishStatus::Error,
-            final_agent: None,
-            error: Some(error),
-            last_message: None,
-        }),
-        Err(error) => Err(error),
-    };
-    let mut state = match state {
-        Ok(state) => state,
+    let result = async {
+        let created = admit_create(&mut client, &request_id, &mut stash).await?;
+        let state = if created.status == AgentStatus::Error {
+            FinishState {
+                status: WaitForFinishStatus::Error,
+                final_agent: None,
+                error: Some(
+                    created
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "Agent finished with error".to_owned()),
+                ),
+                last_message: None,
+            }
+        } else {
+            wait_for_finish(&mut client, &agent_uuid, timeout, stash, Some(&mut stream)).await?
+        };
+        Ok((created, state))
+    }
+    .await;
+    let (created, mut state) = match result {
+        Ok(result) => result,
         Err(error) => {
             stream.end_line();
             client.close().await;
@@ -1278,7 +1355,7 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     stream.end_line();
     client.close().await;
 
-    let resolved_title = title;
+    let resolved_title = run_title(&created, state.final_agent.as_deref());
     let (status, text) = match state.status {
         // The streamed text of the turn, completed from the daemon's last assistant message
         // when the stream fell short of it.
@@ -1302,7 +1379,7 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         status,
         "claude",
         &cwd,
-        resolved_title.as_deref(),
+        resolved_title,
         text.as_deref(),
     );
     let exit_code = wait_status_exit_code(status);
@@ -1810,6 +1887,51 @@ fn permission_kind_name(request: &AgentPermissionRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_model_prefers_runtime_then_non_default_saved_model() {
+        assert_eq!(
+            display_model(Some(" live "), Some("saved")).as_deref(),
+            Some("live")
+        );
+        assert_eq!(
+            display_model(Some(" "), Some(" saved ")).as_deref(),
+            Some("saved")
+        );
+        assert_eq!(display_model(None, Some(" DeFaUlT ")), None);
+        assert_eq!(display_model(None, Some(" ")), None);
+        assert_eq!(
+            display_model(Some("default"), None).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn run_title_uses_final_snapshot_even_when_untitled() {
+        use serde_json::json;
+        let snapshot = |title: Option<&str>| -> AgentSnapshot {
+            serde_json::from_value(json!({
+                "id": "test", "provider": "claude", "cwd": "/repo", "model": null,
+                "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
+                "lastUserMessageAt": null, "status": "idle",
+                "capabilities": {
+                    "supportsStreaming": true, "supportsSessionPersistence": true,
+                    "supportsDynamicModes": true, "supportsMcpServers": true,
+                    "supportsReasoningStream": true, "supportsToolInvocations": true
+                },
+                "currentModeId": null, "availableModes": [], "pendingPermissions": [],
+                "persistence": null, "title": title
+            }))
+            .unwrap()
+        };
+        let created = snapshot(Some("created"));
+        assert_eq!(run_title(&created, None), Some("created"));
+        assert_eq!(
+            run_title(&created, Some(&snapshot(Some("final")))),
+            Some("final")
+        );
+        assert_eq!(run_title(&created, Some(&snapshot(None))), None);
+    }
 
     #[tokio::test]
     async fn reload_rejects_blank_ids_before_connecting() {

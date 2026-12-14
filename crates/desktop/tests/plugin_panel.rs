@@ -344,13 +344,11 @@ fn wait_for_reload_success(events: &Receiver<BridgeEvent>) {
     });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
-    let home = tempfile::tempdir().expect("temporary daemon home");
-    write_plugin_test_config(&home);
-    let plugin_root = tempfile::tempdir().expect("temporary plugin root");
-    let plugin_path = copy_local_plugin(&plugin_root.path().join("local-example"));
-    let daemon = start_test_daemon(&home).await;
+async fn start_counter_bridge(
+    home: &TempDir,
+    plugin_path: &str,
+) -> (DaemonHandle, BridgeHandle, String) {
+    let daemon = start_test_daemon(home).await;
     let endpoint = daemon.local_addr().to_string();
 
     let mut installer = bounded(DaemonClient::connect(
@@ -361,12 +359,12 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
     ))
     .await
     .expect("installer client should connect");
-    install_local_plugin(&mut installer, &plugin_path).await;
+    install_local_plugin(&mut installer, plugin_path).await;
     let workspace_path = home.path().join("workspace");
     let (workspace_id, workspace_name) = create_workspace(&mut installer, &workspace_path).await;
     bounded(installer.close()).await;
 
-    let bridge = spawn_test_bridge(&home);
+    let bridge = spawn_test_bridge(home);
     wait_for_event(&bridge.events, |event| {
         matches!(
             event,
@@ -380,6 +378,17 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
             workspace_name: workspace_name.clone(),
         })
         .expect("send plugin workspace input");
+
+    (daemon, bridge, workspace_name)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
+    let home = tempfile::tempdir().expect("temporary daemon home");
+    write_plugin_test_config(&home);
+    let plugin_root = tempfile::tempdir().expect("temporary plugin root");
+    let plugin_path = copy_local_plugin(&plugin_root.path().join("local-example"));
+    let (daemon, bridge, workspace_name) = start_counter_bridge(&home, &plugin_path).await;
 
     let initial_plugin = settle_counter_plugin(
         &bridge.events,
@@ -465,6 +474,70 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
     let reloaded_text = tree_text(counter_tree(&reloaded_plugin));
     assert!(reloaded_text.contains("The RPC has not run yet."));
 
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_requirements_gate_client_evaluation() {
+    let home = tempfile::tempdir().expect("temporary daemon home");
+    write_plugin_test_config(&home);
+    let plugin_root = tempfile::tempdir().expect("temporary plugin root");
+    let plugin_path = copy_local_plugin(&plugin_root.path().join("local-example"));
+    let manifest = Path::new(&plugin_path).join("paseo-plugin.json");
+    let write_requirements = |requirements: serde_json::Value| {
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "id": "local-example", "requirements": requirements
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_requirements(serde_json::json!({"paseo": "<0.20.0", "app": ">=99.0.0"}));
+    let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path).await;
+
+    let expect_blocked = |expected: &str| {
+        wait_for_event(&bridge.events, |event| {
+            let BridgeEvent::PluginPanelsUpdated { plugins } = event else {
+                return false;
+            };
+            let Some(plugin) = plugins.iter().find(|p| p.plugin_id == "local-example") else {
+                return false;
+            };
+            if plugin.error.is_none() {
+                return false;
+            }
+            assert_eq!(plugin.error.as_deref(), Some(expected));
+            assert!(plugin.panels.is_empty());
+            assert!(plugin.command_center_items.is_empty());
+            true
+        });
+    };
+    let reload = || {
+        bridge
+            .commands
+            .send(BridgeCommand::ReloadPlugin {
+                plugin_id: "local-example".to_owned(),
+            })
+            .unwrap();
+    };
+    expect_blocked(
+        r#"Plugin "local-example" requires Paseo app >=99.0.0. Your app is 0.21.1. Use a compatible plugin version or update the app."#,
+    );
+
+    // The daemon accepts <0.20.0. An explicit app range overrides it on desktop.
+    write_requirements(serde_json::json!({"paseo": "<0.20.0", "app": ">=0.21.0"}));
+    reload();
+    let running = wait_for_counter_plugin(&bridge.events, "RPC counter: 0", false);
+    assert!(running.error.is_none());
+
+    write_requirements(serde_json::json!({"paseo": "<0.20.0"}));
+    reload();
+    expect_blocked(
+        r#"Plugin "local-example" requires Paseo <0.20.0. Your app is 0.21.1. Use a compatible plugin version or update the app."#,
+    );
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;
 }

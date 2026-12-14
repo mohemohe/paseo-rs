@@ -1,5 +1,5 @@
 use clap::{Arg, ArgAction, Command};
-use paseo_core::paths::resolve_path_string;
+use paseo_core::paths::{looks_like_definite_windows_path, resolve_path_string};
 use paseo_protocol::{
     ChangeRequestCheckoutSource, ChangeRequestKindLiteral, FetchWorkspacesRequestPayload,
     NonEmptyString, PageLimit, SessionInboundMessage, SessionOutboundMessage,
@@ -10,7 +10,7 @@ use paseo_protocol::{
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
 use crate::commands::daemon_request;
 use crate::home::{
-    GlobalOptions, expand_user_path, resolve_connection_target, select_daemon_target,
+    DaemonTarget, GlobalOptions, expand_user_path, resolve_connection_target, select_daemon_target,
 };
 use crate::output::{CliError, print_json};
 
@@ -281,6 +281,19 @@ fn assert_absent(values: &[&Option<String>], message: &str) -> Result<(), String
     }
 }
 
+fn resolve_caller_path(input: &str, target: &DaemonTarget) -> String {
+    if matches!(target, DaemonTarget::Instance { .. })
+        && input != "~"
+        && !input.starts_with("~/")
+        && !input.starts_with(['/', '\\'])
+        && !looks_like_definite_windows_path(input)
+    {
+        resolve_path_string(input)
+    } else {
+        input.to_owned()
+    }
+}
+
 async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let isolation = matches
         .get_one::<String>("isolation")
@@ -303,9 +316,10 @@ async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<()
         ));
     }
     let project_id = matches.get_one::<String>("project").cloned();
+    let target = select_daemon_target(global, false)?;
     let caller_path = positional
         .or(option_path)
-        .map(|input| resolve_path_string(&expand_user_path(input)));
+        .map(|input| resolve_caller_path(input, &target));
     let source = if isolation == "worktree" {
         // Upstream: a worktree source defaults to the current directory unless a project names it.
         let source_path = caller_path.or_else(|| {
@@ -563,4 +577,40 @@ fn unexpected_response(expected: &str) -> CliError {
         "DAEMON_PROTOCOL_ERROR",
         format!("expected {expected} from daemon"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caller_paths_depend_on_daemon_target() {
+        let local = DaemonTarget::Instance {
+            home: "home".into(),
+        };
+        let remote = DaemonTarget::Endpoint {
+            host: "example.invalid:1234".into(),
+        };
+        let cwd = std::env::current_dir().unwrap();
+        for input in ["foo", "./foo"] {
+            assert_eq!(
+                resolve_caller_path(input, &local),
+                cwd.join("foo").to_string_lossy()
+            );
+            assert_eq!(resolve_caller_path(input, &remote), input);
+        }
+        for input in [
+            "~",
+            "~/foo",
+            "/a/../foo",
+            r"C:\x",
+            "C:/x",
+            r"\\server\share",
+            r"\root",
+        ] {
+            for target in [&local, &remote] {
+                assert_eq!(resolve_caller_path(input, target), input);
+            }
+        }
+    }
 }

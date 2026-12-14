@@ -592,6 +592,7 @@ fn plugins_page(state: &State, t: &Theme) -> El {
                     .map(|plugin| {
                         plugin_row(
                             plugin,
+                            compatibility_error(state, plugin),
                             state.selected_plugin == plugin.id,
                             state.plugin_actions.get(&plugin.id),
                             state.live_mode,
@@ -652,10 +653,21 @@ fn plugin_tile(plugin: &PluginInstallation, size: f32, t: &Theme) -> El {
         )
 }
 
+fn compatibility_error<'a>(state: &'a State, plugin: &PluginInstallation) -> Option<&'a String> {
+    state
+        .plugin_runtime_snapshots
+        .iter()
+        .find(|runtime| runtime.plugin_id == plugin.id)?
+        .error
+        .as_ref()
+        .filter(|message| crate::plugin_panel::is_app_requirement_error(message))
+}
+
 /// Upstream `PluginRow`: tile, name with a 失敗 badge, the source (or the error) and the
 /// operation status, then the reload button and the enable switch.
 fn plugin_row(
     plugin: &PluginInstallation,
+    compatibility_error: Option<&String>,
     selected: bool,
     operation: Option<&PluginActionState>,
     live_mode: bool,
@@ -670,7 +682,8 @@ fn plugin_row(
     };
     let in_flight = operation.is_some_and(PluginActionState::in_flight);
     let controls_disabled = live_mode && (!connected || in_flight);
-    let failed = plugin.status == PluginStatus::Failed || plugin.error.is_some();
+    let error = compatibility_error.or(plugin.error.as_ref());
+    let failed = plugin.status == PluginStatus::Failed || error.is_some();
 
     let mut name_line = row().w_full().gap(8.0).center_y().child(
         text(display_title.clone())
@@ -681,13 +694,17 @@ fn plugin_row(
     );
     if failed {
         name_line.push_child(
-            text("失敗")
-                .key(format!("plugin-failed-{}", plugin.id))
-                .font(type_scale::SM_MEDIUM)
-                .color(t.status_danger)
-                .px(6.0)
-                .radius(4.0)
-                .fill(t.status_danger_tint),
+            text(if compatibility_error.is_some() {
+                "Failed"
+            } else {
+                "失敗"
+            })
+            .key(format!("plugin-failed-{}", plugin.id))
+            .font(type_scale::SM_MEDIUM)
+            .color(t.status_danger)
+            .px(6.0)
+            .radius(4.0)
+            .fill(t.status_danger_tint),
         );
     }
     let mut text_column = col()
@@ -696,7 +713,7 @@ fn plugin_row(
         .min_w(0.0)
         .gap(2.0)
         .child(name_line);
-    match &plugin.error {
+    match error {
         Some(error) => text_column.push_child(
             text(error.clone())
                 .key(format!("plugin-error-{}", plugin.id))
@@ -948,7 +965,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
         )),
         t,
     ));
-    if let Some(error) = &plugin.error {
+    if let Some(error) = compatibility_error(state, plugin).or(plugin.error.as_ref()) {
         // The row above shows two lines of it; the whole error is here.
         details.push(
             col()

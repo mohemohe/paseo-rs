@@ -142,7 +142,7 @@ Each script builds `paseo-desktop` and `paseo-rs`, assembles an ad-hoc signed `P
 
 - An app opened from Finder has no `PASEO_HOME`, so it uses `~/.paseo`, the same home as upstream Paseo, and connects to a daemon already running there. To keep it isolated, start it from a terminal instead: `PASEO_HOME=/tmp/paseo-rs-demo dist/macos/release/Paseo.rs.app/Contents/MacOS/Paseo.rs`.
 - Finder gives apps only `/usr/bin:/bin:/usr/sbin:/sbin` as `PATH`. Like upstream's desktop app, the bundle's launcher asks your login shell for its `PATH` before it starts `paseo-desktop`, so `claude` in `~/.local/bin`, Homebrew, or an npm global prefix is found. If that fails, set `agents.providers.claude.command` in `config.json` to the absolute path of `claude`.
-- Rune's headless flags (`--scene`, `--tree`, `--snap`, ...) exist only in the debug bundle.
+- Rune's headless flags (`--scene`, `--tree`, `--snap`, ...) are available only in the debug bundle. Desktop tests enable Rune’s tooling separately in both debug and release builds.
 
 See [`docs/development.md`](docs/development.md#macos-app-bundles) for details.
 

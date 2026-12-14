@@ -1,7 +1,5 @@
-use std::path::Path;
-
 use clap::{Arg, ArgAction, Command};
-use paseo_core::paths::resolve_path_string;
+use paseo_core::paths::{looks_like_definite_windows_path, resolve_path_string};
 use paseo_protocol::{
     NonEmptyString, PluginDirectoryInstallRequestPayload, PluginId, PluginIdRequestPayload,
     PluginListItem, PluginListRequestPayload, PluginListResponsePayload, PluginLogEntry,
@@ -149,14 +147,7 @@ async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
             "remote plugin sources are not supported; install a local directory",
         ));
     }
-    let expanded = expand_user_path(source);
-    let directory = resolve_path_string(&expanded);
-    if !Path::new(&directory).is_dir() {
-        return Err(CliError::new(
-            "PLUGIN_DIRECTORY_NOT_FOUND",
-            format!("Plugin directory does not exist: {directory}"),
-        ));
-    }
+    let directory = resolve_plugin_directory(source);
     let path =
         NonEmptyString::new(directory).map_err(|error| CliError::new("INVALID_OPTIONS", error))?;
     let id = matches
@@ -254,6 +245,15 @@ fn validated_plugin_id(value: &str) -> Result<PluginId, CliError> {
     PluginId::new(value).map_err(|error| CliError::new("INVALID_OPTIONS", error))
 }
 
+fn resolve_plugin_directory(source: &str) -> String {
+    let expanded = expand_user_path(source);
+    if expanded.starts_with(['/', '\\']) || looks_like_definite_windows_path(&expanded) {
+        expanded
+    } else {
+        resolve_path_string(&expanded)
+    }
+}
+
 fn looks_like_remote_source(source: &str) -> bool {
     !looks_like_directory_source(source.trim())
 }
@@ -337,5 +337,23 @@ fn plugin_status(status: PluginStatus) -> &'static str {
         PluginStatus::Running => "running",
         PluginStatus::Disabled => "disabled",
         PluginStatus::Failed => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_directories_preserve_absolute_paths_across_platforms() {
+        for input in ["/a/../foo", r"C:\x", "C:/x", r"\\server\share"] {
+            assert!(looks_like_directory_source(input));
+            assert_eq!(resolve_plugin_directory(input), input);
+        }
+        assert_eq!(
+            resolve_plugin_directory("./foo"),
+            resolve_path_string("./foo")
+        );
+        assert_eq!(resolve_plugin_directory("~/foo"), expand_user_path("~/foo"));
     }
 }

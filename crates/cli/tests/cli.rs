@@ -303,6 +303,14 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
         "status JSON should include server_info serverId: {status_json}"
     );
 
+    let missing = home.path().join("missing-plugin");
+    let args = ["plugin", "install", missing.to_str().unwrap()];
+    let output = run_cli_async(home.path(), &args).await;
+    let stderr = stderr_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("PLUGIN_DIRECTORY_NOT_FOUND"), "{stderr}");
+    assert!(stderr.contains("canonicalize plugin directory"), "{stderr}");
+
     let plugin_copy = home.path().join("copied-local-plugin");
     copy_directory(&local_plugin_fixture(), &plugin_copy);
     let plugin_path = plugin_copy.to_string_lossy().into_owned();

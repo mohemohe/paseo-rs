@@ -45,7 +45,7 @@ The live bridge is installed only in the non-headless startup path (`paseo_deskt
 
 Server runtimes run on `paseo-plugin-<id>` threads; client UI runtimes on `paseo-plugin-ui-<id>` threads. Boa contexts, modules, values, promises, and job queues are created, used, and dropped on the single thread that owns that runtime. **Boa values never cross threads.** Other threads exchange serialized JSON, owned neutral UI trees, or control messages with it.
 
-Server plugin shutdown in the daemon is bounded (5 seconds). Rust threads cannot be force-killed, so a worker still stuck after the deadline is detached and logged, not terminated.
+The daemon waits up to 5 seconds for server plugin shutdown. Rust cannot force-kill a worker thread, so the daemon logs a timeout and tracks the worker by plugin ID until it exits. Daemon shutdown shares one 5-second deadline across running and previously timed-out workers.
 
 An agent creation runs as a daemon task rather than on the connection that asked for it, so a client that disconnects never leaves it half done. Daemon shutdown refuses new creations, gives those under way 1 second to finish and aborts the rest before it releases the home, so none persists an agent or starts its prompt once another daemon may own that home.
 
@@ -90,7 +90,7 @@ Bulk archive checks worktree status, combines warnings and issues parallel per-w
 1. `plugin install` compiles a local directory in memory, checks `requirements.paseo` against daemon compatibility version `0.19.3`, and records the directory path in `config.json`.
 2. When `pluginsEnabled` is `true` and the plugin is not disabled, the daemon starts a `PluginRuntime` worker for the server module graph.
 3. `plugin.rpc.invoke.request` input is serialized to the worker and validated there before the handler runs; the handler result is serialized back. An omitted input is passed as `null`. An invocation that has no result after 30 seconds fails with `Plugin RPC timed out: <plugin>.<method>`, and a worker that disappears during an invocation marks the plugin failed with `Plugin process exited: <plugin>`. Both are also written to the plugin's log (`plugin logs`) as `[paseo]` stderr entries, with plugin and method names only, never RPC input or output.
-4. Cleanup runs during bounded shutdown. `plugin.rpc.subscribe.request` always returns an error.
+4. Cleanup runs during bounded shutdown. A start, reload, or reinstall for the same ID waits up to 5 seconds for a previously timed-out worker to exit. If it is still running, the start fails and the daemon records the error in the plugin log. A later attempt checks again. `plugin.rpc.subscribe.request` always returns an error.
 
 ### Plugin client
 
