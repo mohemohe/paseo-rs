@@ -638,6 +638,46 @@ async fn fetch_directory(
     }
 }
 
+fn supports_background(client: &DaemonClient) -> bool {
+    client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|f| f.get("backgroundWorkspaces"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+async fn fetch_all_agents(
+    client: &mut DaemonClient,
+    scope: Option<ActiveScope>,
+    filter: Option<AgentDirectoryFilter>,
+) -> Result<Vec<AgentSnapshot>, CliError> {
+    let mut agents = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = PageRequest {
+            limit: PageLimit::new(200).expect("valid page limit"),
+            cursor,
+        };
+        let payload = fetch_directory(client, scope, filter.clone(), Some(page)).await?;
+        agents.extend(payload.entries.into_iter().map(|entry| entry.agent));
+        cursor = payload
+            .page_info
+            .next_cursor
+            .as_option()
+            .and_then(|next| paseo_protocol::NonEmptyString::new(next.clone()).ok());
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(agents)
+}
+
+fn matches_thinking(requested: Option<&str>, effective: &OptionalNullable<String>) -> bool {
+    requested.is_none_or(|id| effective.as_value().is_some_and(|value| value == id))
+}
+
 async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let all = matches.get_flag("all");
     let inclusive = all || matches.get_flag("background");
@@ -666,60 +706,28 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
         });
     let scope = (!all && !matches.get_flag("global")).then_some(ActiveScope::Active);
     let mut client = connect(global).await?;
-    if inclusive
-        && client
-            .server_info()
-            .features
-            .as_ref()
-            .and_then(|f| f.get("backgroundWorkspaces"))
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-    {
+    if inclusive && !supports_background(&client) {
         client.close().await;
         return Err(CliError::new(
             "LIST_AGENTS_FAILED",
             "Failed to list agents: Update the host to use background workspaces.",
         ));
     }
-    let mut agents = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = PageRequest {
-            limit: PageLimit::new(200).expect("valid page limit"),
-            cursor,
-        };
-        let payload = match fetch_directory(&mut client, scope, filter.clone(), Some(page)).await {
-            Ok(payload) => payload,
-            Err(error) => {
-                client.close().await;
-                return Err(CliError::new(
-                    "LIST_AGENTS_FAILED",
-                    format!("Failed to list agents: {error}"),
-                ));
-            }
-        };
-        agents.extend(
-            payload
-                .entries
-                .into_iter()
-                .map(|entry| entry.agent)
-                .filter(|agent| {
-                    (all || agent.archived_at.as_value().is_none())
-                        && labels
-                            .iter()
-                            .all(|(key, value)| agent.labels.get(key) == Some(value))
-                }),
-        );
-        cursor = payload
-            .page_info
-            .next_cursor
-            .as_option()
-            .and_then(|next| paseo_protocol::NonEmptyString::new(next.clone()).ok());
-        if cursor.is_none() {
-            break;
-        }
-    }
+    let result = fetch_all_agents(&mut client, scope, filter).await;
     client.close().await;
+    let mut agents = result.map_err(|error| {
+        CliError::new(
+            "LIST_AGENTS_FAILED",
+            format!("Failed to list agents: {error}"),
+        )
+    })?;
+    agents.retain(|agent| {
+        (all || agent.archived_at.as_value().is_none())
+            && matches_thinking(thinking, &agent.effective_thinking_option_id)
+            && labels
+                .iter()
+                .all(|(key, value)| agent.labels.get(key) == Some(value))
+    });
 
     agents.sort_by(|left, right| {
         let order = |status: AgentStatus| match status {
@@ -1737,14 +1745,16 @@ async fn stop_targets(
     cwd: Option<&str>,
     id: &str,
 ) -> Result<Vec<AgentSnapshot>, CliError> {
-    let payload = fetch_directory(client, None, Some(directory_filter(true)), None).await?;
     if !all && cwd.is_none() {
         return resolve_agent(client, id).await.map(|agent| vec![agent]);
     }
-    Ok(payload
-        .entries
+    let filter = AgentDirectoryFilter {
+        include_background: supports_background(client).then_some(true),
+        ..directory_filter(true)
+    };
+    Ok(fetch_all_agents(client, None, Some(filter))
+        .await?
         .into_iter()
-        .map(|entry| entry.agent)
         .filter(|agent| {
             agent.archived_at.as_value().is_none()
                 && (all
@@ -1934,6 +1944,16 @@ fn permission_kind_name(request: &AgentPermissionRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_rechecks_effective_thinking_id() {
+        let high = OptionalNullable::Value("high".to_owned());
+        assert!(matches_thinking(Some("high"), &high));
+        assert!(!matches_thinking(Some("High"), &high));
+        assert!(!matches_thinking(Some("auto"), &OptionalNullable::Missing));
+        assert!(!matches_thinking(Some("low"), &OptionalNullable::Null));
+        assert!(matches_thinking(None, &OptionalNullable::Missing));
+    }
 
     #[test]
     fn list_labels_preserve_values_and_overwrite_duplicates() {

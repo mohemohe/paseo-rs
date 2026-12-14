@@ -76,17 +76,27 @@ fn timestamp(raw: &str) -> Option<i64> {
         let m = number(s.get(3..)?)?;
         (h < 24 && m < 60).then_some(h * 60 + m)
     };
-    let (date, rest) = raw.split_once(['T', 't'])?;
-    if date.len() != 10
-        || date.get(4..5)? != "-"
-        || date.get(7..8)? != "-"
-        || rest.get(5..6)? != ":"
+    let mut parts = raw.splitn(2, ['T', 't']);
+    let date = parts.next()?;
+    let rest = parts.next();
+    if !matches!(date.len(), 4 | 7 | 10)
+        || (rest.is_some() && date.len() != 10)
+        || (date.len() >= 7 && date.get(4..5)? != "-")
+        || (date.len() == 10 && date.get(7..8)? != "-")
     {
         return None;
     }
     let year = number(date.get(..4)?)?;
-    let month = number(date.get(5..7)?)?;
-    let day = number(date.get(8..)?)?;
+    let month = if date.len() >= 7 {
+        number(date.get(5..7)?)?
+    } else {
+        1
+    };
+    let day = if date.len() == 10 {
+        number(date.get(8..)?)?
+    } else {
+        1
+    };
     let days = days_from_civil(year, month, day);
     if !(1..=12).contains(&month)
         || day == 0
@@ -94,12 +104,22 @@ fn timestamp(raw: &str) -> Option<i64> {
     {
         return None;
     }
+    let Some(rest) = rest else {
+        return Some(days * 86_400_000);
+    };
     let minutes = time(rest.get(..5)?)?;
-    let seconds = number(rest.get(6..8)?)?;
+    let suffix = rest.get(5..)?;
+    let (seconds, mut zone) = if let Some(tail) = suffix.strip_prefix(':') {
+        (number(tail.get(..2)?)?, tail.get(2..)?)
+    } else {
+        if suffix.starts_with('.') {
+            return None;
+        }
+        (0, suffix)
+    };
     if seconds >= 60 {
         return None;
     }
-    let mut zone = rest.get(8..)?;
     let mut ms = 0;
     if let Some(frac) = zone.strip_prefix('.') {
         let len = frac.bytes().take_while(u8::is_ascii_digit).count();
@@ -112,12 +132,34 @@ fn timestamp(raw: &str) -> Option<i64> {
         zone = &frac[len..];
     }
     let offset = match zone {
+        "" => {
+            let local = format!("{date}T{}:{seconds:02}", rest.get(..5)?);
+            return Some(local_seconds(&local)? * 1000 + ms);
+        }
         "Z" | "z" => 0,
         _ if zone.starts_with('+') => time(&zone[1..])?,
         _ if zone.starts_with('-') => -time(&zone[1..])?,
         _ => return None,
     };
     Some(((days * 1440 + minutes - offset) * 60 + seconds) * 1000 + ms)
+}
+
+// Only zone-less date-times need the host's time zone and historical DST rules.
+fn local_seconds(local: &str) -> Option<i64> {
+    let mut command = std::process::Command::new("/bin/date");
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    command.args(["-j", "-f", "%Y-%m-%dT%H:%M:%S", local, "+%s"]);
+    #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
+    command.args(["-d", local, "+%s"]);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn parse_tail(raw: &str) -> Result<usize, CliError> {
@@ -773,6 +815,35 @@ async fn live(client: &mut DaemonClient, id: &str, opts: &Options) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn since_accepts_partial_dates_and_minute_precision() {
+        for date in [
+            "1970",
+            "1970-01",
+            "1970-01-01",
+            "1970-01-01T00:00Z",
+            "1970-01-01T09:00+09:00",
+            "1969-12-31T19:00-05:00",
+        ] {
+            assert_eq!(timestamp(date), Some(0), "{date}");
+        }
+        assert_eq!(timestamp("2026-12-15"), Some(1_797_292_800_000));
+        assert_eq!(timestamp("2026-12-15T09:00Z"), Some(1_797_325_200_000));
+        let local = timestamp("2026-12-15T09:00").unwrap();
+        assert_eq!(timestamp("2026-12-15T09:00:01"), Some(local + 1000));
+        assert_eq!(timestamp("2026-12-15T09:00:01.123"), Some(local + 1123));
+        for bad in [
+            "2026-13",
+            "2026-02-29",
+            "2026-12-15T",
+            "2026-12-15T09:60Z",
+            "2026-12-15T09:00.123Z",
+            "2026-12-15T09:00+09:60",
+        ] {
+            assert_eq!(timestamp(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn since_compares_instants_inclusively() {
