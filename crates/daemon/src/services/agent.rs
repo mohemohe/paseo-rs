@@ -4631,6 +4631,7 @@ fn snapshot_from_record_with_live(
         last_user_message_at: stored_required_string(&record.last_user_message_at),
         status: wire_status(record.last_status),
         background_work: None,
+        waiting_on: None,
         active_turn: OptionalNullable::Missing,
         capabilities: capabilities.unwrap_or_else(default_stored_capabilities),
         current_mode_id: RequiredNullable::from(

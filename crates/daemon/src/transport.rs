@@ -847,6 +847,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
             ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
             ("workspaceLabels".to_owned(), Value::Bool(true)),
+            ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
             ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
             ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
             ("agentMessageProvenance".to_owned(), Value::Bool(true)),
