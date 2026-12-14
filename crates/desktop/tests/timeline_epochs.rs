@@ -2006,6 +2006,9 @@ async fn a_same_epoch_rollback_replays_only_fresh_live_rows() {
         ))
     };
     send(4); // Reuses a cached position.
+    let mut metrics = live_timeline_row(&agent_id, 4, assistant_item(""));
+    metrics["payload"]["event"]["turnMetrics"] = json!([{ "label": "Model", "value": "test" }]);
+    harness.relay.inject_event(metrics);
     send(7); // Also serves as a barrier on the events connection.
     loop {
         let event = harness.wait_for("live row during rollback", |event| {
@@ -2046,6 +2049,11 @@ async fn a_same_epoch_rollback_replays_only_fresh_live_rows() {
             live_entry(event, &agent_id).is_some()
         });
         let row = live_entry(&event, &agent_id).unwrap().clone();
+        if delivered.is_empty() {
+            assert_eq!(row.body, "fresh 4");
+            assert_eq!(row.turn_metrics.len(), 1);
+            assert_eq!(row.turn_metrics[0].value, "test");
+        }
         delivered.push(row.body.clone());
         let done = row.body == "fresh 8";
         timeline::apply_live_row(&mut rows, row);

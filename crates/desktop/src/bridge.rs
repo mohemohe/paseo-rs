@@ -848,6 +848,17 @@ impl DirectoryState {
         let mut shared = None;
         for read in reads {
             if read.resume_epoch.as_deref() == Some(epoch) {
+                // Completion metrics reuse the final assistant position with an empty delta.
+                if entry.kind == TimelineKind::Assistant
+                    && entry.body.is_empty()
+                    && !entry.turn_metrics.is_empty()
+                    && let Some(chunk) = read.live.get_mut(&seq)
+                {
+                    Arc::make_mut(chunk)
+                        .turn_metrics
+                        .clone_from(&entry.turn_metrics);
+                    continue;
+                }
                 let row = shared.get_or_insert_with(|| Arc::new(entry.clone()));
                 read.live.insert(seq, Arc::clone(row));
                 if read.live.len() > MAX_REMEMBERED_STREAM_POSITIONS {
