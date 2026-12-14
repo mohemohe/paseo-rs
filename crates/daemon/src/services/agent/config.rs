@@ -105,8 +105,8 @@ fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
     }
 }
 
-/// Checks a Claude options object (or patch, where `null` removes a key): paseo-rs applies
-/// the composer's `fast_mode` and `ultracode` booleans and nothing else.
+/// Upstream ClaudeProviderOptionsSchema. Only the two composer flags support
+/// live changes (including a null reset). Launch options are fixed at creation.
 pub(super) fn validate_claude_options(
     options: &ProviderOptions,
     patch: bool,
@@ -120,12 +120,126 @@ pub(super) fn validate_claude_options(
                     ));
                 }
             }
-            "allowedTools" | "disallowedTools" | "additionalDirectories" | "extraArgs" => {
-                return Err(format!(
-                    "Claude provider option '{key}' is not supported by paseo-rs MVP"
-                ));
+            "allowedTools"
+            | "disallowedTools"
+            | "additionalDirectories"
+            | "extraArgs"
+            | "sandbox"
+            | "settings" => {
+                if patch {
+                    return Err(format!(
+                        "Claude provider option '{key}' can only be set at launch"
+                    ));
+                }
+                match key.as_str() {
+                    "allowedTools" | "disallowedTools" | "additionalDirectories" => {
+                        validate_string_list(key, value)?;
+                    }
+                    _ => validate_claude_object(key, value)?,
+                }
             }
             other => return Err(format!("Unknown Claude provider option '{other}'")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_string_list(path: &str, value: &Value) -> Result<(), String> {
+    if value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid Claude provider option '{path}': expected an array of strings"
+        ))
+    }
+}
+
+/// The sandbox inside settings supports a strict subset of the top-level sandbox.
+fn validate_claude_object(path: &str, value: &Value) -> Result<(), String> {
+    const NETWORK: &str = "sandbox.network";
+    const FILESYSTEM: &str = "sandbox.filesystem";
+    // Keep the distinct sandbox root, but share its nested schemas.
+    let schema = if path.starts_with("settings.sandbox.") {
+        path.trim_start_matches("settings.")
+    } else {
+        path
+    };
+    let fields = value
+        .as_object()
+        .ok_or_else(|| format!("Invalid Claude provider option '{path}': expected an object"))?;
+    if path == "sandbox.ripgrep" && !fields.contains_key("command") {
+        return Err(
+            "Invalid Claude provider option 'sandbox.ripgrep.command': expected a string".into(),
+        );
+    }
+    for (key, value) in fields {
+        let field = format!("{path}.{key}");
+        let invalid = |expected: &str| {
+            format!("Invalid Claude provider option '{field}': expected {expected}")
+        };
+        match (schema, key.as_str()) {
+            ("extraArgs", _) => {
+                ClaudeSessionOptions::validate_extra_arg(key)
+                    .map_err(|err| format!("Invalid Claude provider option '{field}': {err}"))?;
+                if !(value.is_string() || value.is_null()) {
+                    return Err(invalid("a string or null"));
+                }
+            }
+            ("settings", "permissions" | "sandbox")
+            | ("sandbox", "ripgrep" | "ignoreViolations")
+            | ("sandbox" | "settings.sandbox", "network" | "filesystem")
+            | (NETWORK, "tlsTerminate") => {
+                validate_claude_object(&field, value)?;
+            }
+            ("settings.permissions", "allow" | "ask" | "deny")
+            | ("sandbox.ignoreViolations", _)
+            | ("sandbox.ripgrep", "args")
+            | ("sandbox" | "settings.sandbox", "excludedCommands")
+            | (
+                NETWORK,
+                "allowedDomains" | "deniedDomains" | "allowUnixSockets" | "allowMachLookup",
+            )
+            | (FILESYSTEM, "allowWrite" | "denyWrite" | "denyRead" | "allowRead") => {
+                validate_string_list(&field, value)?;
+            }
+            ("sandbox", "enableWeakerNestedSandbox")
+            | (
+                "sandbox" | "settings.sandbox",
+                "enabled"
+                | "failIfUnavailable"
+                | "autoAllowBashIfSandboxed"
+                | "allowUnsandboxedCommands",
+            )
+            | (
+                NETWORK,
+                "strictAllowlist"
+                | "allowManagedDomainsOnly"
+                | "allowAllUnixSockets"
+                | "allowLocalBinding",
+            )
+            | (FILESYSTEM, "allowManagedReadPathsOnly" | "disabled") => {
+                if !value.is_boolean() {
+                    return Err(invalid("a boolean"));
+                }
+            }
+            (NETWORK, "httpProxyPort" | "socksProxyPort") => {
+                // z.number().int() uses JavaScript's safe integer range.
+                if !value.as_f64().is_some_and(|port| {
+                    port > 0.0 && port.fract() == 0.0 && port < 9_007_199_254_740_992.0
+                }) {
+                    return Err(invalid("a positive integer"));
+                }
+            }
+            ("sandbox.ripgrep", "command")
+            | ("sandbox.network.tlsTerminate", "caCertPath" | "caKeyPath") => {
+                if !value.is_string() {
+                    return Err(invalid("a string"));
+                }
+            }
+            _ => return Err(format!("Unknown Claude provider option '{field}'")),
         }
     }
     Ok(())
@@ -190,6 +304,46 @@ pub(super) fn effective_options(
     options
 }
 
+/// Shared by initial launch, persisted resume and in-process replacement.
+pub(super) fn launch_defaults(
+    provider: &paseo_core::config::ProviderOverride,
+    mut effective: ProviderOptions,
+    config: Option<&SerializableAgentConfig>,
+    internal: bool,
+) -> Result<ClaudeSessionOptions, String> {
+    validate_claude_options(&effective, false)?;
+    if let Some(runtime) = &provider.disallowed_tools {
+        let mut tools = effective
+            .remove("disallowedTools")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        for name in runtime {
+            if !tools.iter().any(|tool| tool == name) {
+                tools.push(Value::String(name.clone()));
+            }
+        }
+        effective.insert("disallowedTools".into(), Value::Array(tools));
+    }
+    Ok(ClaudeSessionOptions {
+        internal,
+        command_args: provider
+            .command
+            .iter()
+            .flat_map(|command| command.iter().skip(1))
+            .cloned()
+            .collect(),
+        system_prompt: config.and_then(|c| c.system_prompt.as_option()).cloned(),
+        preapproved_tools: config
+            .and_then(|c| c.tool_policy.as_option())
+            .into_iter()
+            .flat_map(|policy| &policy.preapproved)
+            .map(|tool| tool.claude_name())
+            .collect(),
+        provider_options: effective.into_iter().collect(),
+        ..ClaudeSessionOptions::default()
+    })
+}
+
 fn option_bool(options: &ProviderOptions, key: &str) -> Option<bool> {
     options.get(key).and_then(Value::as_bool)
 }
@@ -239,8 +393,6 @@ pub(super) fn record_model_settings(
     )
 }
 
-/// The `claude --version` of the executable this agent (or, without launch env, the daemon)
-/// launches, probed once per executable. `None` when it cannot be probed or prints no version.
 pub(super) async fn claude_cli_version(
     inner: &AgentServiceInner,
     launch: &ClaudeLaunch,
@@ -249,28 +401,43 @@ pub(super) async fn claude_cli_version(
         .claude_versions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&launch.executable)
+        .get(launch)
     {
         return version.clone();
     }
-    let probe = ClaudeCliLocator::with_executable(launch.executable.clone())
-        .probe_version()
-        .await
-        .ok()?;
-    remember_claude_version(inner, &launch.executable, probe.version.clone());
-    probe.version
+    probe_claude(inner, launch).await.ok()?.version
 }
 
-pub(super) fn remember_claude_version(
+/// Wrappers may support streaming sessions without accepting --version.
+pub(super) async fn session_cli(
     inner: &AgentServiceInner,
-    executable: &Path,
-    version: Option<String>,
-) {
+    launch: &ClaudeLaunch,
+) -> Result<(PathBuf, Option<String>), String> {
+    let executable = ClaudeCliLocator::with_executable(launch.executable.clone())
+        .locate()
+        .map_err(|error| error.to_string())?;
+    let version = probe_claude(inner, launch)
+        .await
+        .ok()
+        .and_then(|probe| probe.version);
+    Ok((executable, version))
+}
+
+pub(super) async fn probe_claude(
+    inner: &AgentServiceInner,
+    launch: &ClaudeLaunch,
+) -> Result<paseo_agent::ClaudeCliProbe, String> {
+    let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
+    let probe = locator
+        .probe_version_with(&launch.args, &launch.env)
+        .await
+        .map_err(|e| e.to_string())?;
     inner
         .claude_versions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(executable.to_path_buf(), version);
+        .insert(launch.clone(), probe.version.clone());
+    Ok(probe)
 }
 
 /// Protocol controls in the stored record's form.
@@ -497,20 +664,16 @@ pub(super) async fn claude_launch_for_record(
         .map_err(|error| (Reason::InvalidConfiguration, error))?;
     let launch = resolve_claude_launch(&inner, &provider, record.launch_env.as_ref())
         .map_err(|error| (Reason::InvalidConfiguration, error))?;
-    let probe = ClaudeCliLocator::with_executable(launch.executable.clone())
-        .probe_version()
-        .await
-        .map_err(|error| {
-            (
-                Reason::ClaudeCliUnavailable,
-                format!("Claude Code CLI is not available: {error}"),
-            )
-        })?;
-    remember_claude_version(&inner, &launch.executable, probe.version.clone());
+    let (executable, version) = session_cli(&inner, &launch).await.map_err(|error| {
+        (
+            Reason::ClaudeCliUnavailable,
+            format!("Claude Code CLI is not available: {error}"),
+        )
+    })?;
     let settings = record_model_settings(
         &provider,
         record,
-        supports_independent_claude_ultracode(probe.version.as_deref()),
+        supports_independent_claude_ultracode(version.as_deref()),
     );
     let mut options = ClaudeSessionOptions {
         cwd: PathBuf::from(&record.cwd),
@@ -518,12 +681,18 @@ pub(super) async fn claude_launch_for_record(
         include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
         session,
         env: launch.env,
-        ..ClaudeSessionOptions::default()
+        ..launch_defaults(
+            &provider,
+            effective_options(&provider, Some(&stored_provider_options(record))),
+            config,
+            record.internal == Some(true),
+        )
+        .map_err(|error| (Reason::InvalidConfiguration, error))?
     };
     settings
         .apply_to_launch(&mut options)
         .map_err(|error| (Reason::InvalidConfiguration, error.to_string()))?;
-    let spec = ClaudeCliLauncher::new(probe.executable)
+    let spec = ClaudeCliLauncher::new(executable)
         .build_spec(&options)
         .map_err(|error| {
             (
@@ -1205,6 +1374,7 @@ async fn set_options(
     validate_claude_options(&patch, true)?;
     let next = apply_options_patch(&working.options, &patch);
     let effective = effective_options(&working.provider, Some(&next));
+    validate_claude_options(&effective, false)?;
     // An inherited fast mode must not invalidate an unrelated patch on an
     // unsupported model. Still reject an explicit attempt to turn it on.
     let fast_mode = option_bool(&next, "fast_mode").or_else(|| {
@@ -1247,6 +1417,61 @@ async fn set_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_launch_options_check_nested_schema_and_reserve_live_patches_for_flags() {
+        use serde_json::json;
+        let validate = |options: Value, patch| {
+            validate_claude_options(&serde_json::from_value(options).unwrap(), patch)
+        };
+        let options = json!({
+            "extraArgs":{"debug":null, "max-turns":"2"},
+            "sandbox":{
+                "ignoreViolations":{"*":["/tmp/*"]},
+                "ripgrep":{"command":"rg", "args":["-L"]},
+                "enableWeakerNestedSandbox":false,
+                "network":{"httpProxyPort":8080, "allowUnixSockets":["/tmp/socket"]}
+            },
+            "settings":{
+                "permissions":{"allow":["Read"], "ask":[], "deny":["Write"]},
+                "sandbox":{
+                    "network":{"tlsTerminate":{"caCertPath":"cert"}, "strictAllowlist":true},
+                    "filesystem":{"allowWrite":["."], "disabled":false}
+                }
+            }
+        });
+        validate(options.clone(), false).unwrap();
+        assert!(validate(options, true).is_err());
+        validate(json!({"fast_mode":null, "ultracode":false}), true).unwrap();
+        for (options, key) in [
+            (json!({"sandbox":{"ripgrep":{}}}), "sandbox.ripgrep.command"),
+            (
+                json!({"sandbox":{"ignoreViolations":{"*":false}}}),
+                "sandbox.ignoreViolations.*",
+            ),
+            (
+                json!({"sandbox":{"network":{"httpProxyPort":0}}}),
+                "sandbox.network.httpProxyPort",
+            ),
+            (
+                json!({"settings":{"sandbox":{"network":{"socksProxyPort":1.5}}}}),
+                "settings.sandbox.network.socksProxyPort",
+            ),
+            (
+                json!({"settings":{"sandbox":{"ripgrep":{"command":"rg"}}}}),
+                "settings.sandbox.ripgrep",
+            ),
+            (
+                json!({"settings":{"permissions":{"allow":[null]}}}),
+                "settings.permissions.allow",
+            ),
+            (json!({"extraArgs":{"resume":null}}), "extraArgs.resume"),
+            (json!({"fast_mode":null}), "fast_mode"),
+        ] {
+            let error = validate(options, false).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
+    }
 
     #[test]
     fn configured_defaults_are_not_owned_and_resetting_an_override_restores_them() {

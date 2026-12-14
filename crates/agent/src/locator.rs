@@ -1,6 +1,7 @@
 use crate::error::ClaudeError;
 use crate::process::spawn_child_serialized;
 use crate::stderr::BoundedStderrTail;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -67,8 +68,16 @@ impl ClaudeCliLocator {
     }
 
     pub async fn probe_version(&self) -> Result<ClaudeCliProbe, ClaudeError> {
+        self.probe_version_with(&[], &BTreeMap::new()).await
+    }
+
+    pub async fn probe_version_with(
+        &self,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<ClaudeCliProbe, ClaudeError> {
         let executable = self.locate()?;
-        probe_executable_version(&executable, self.probe_timeout).await
+        probe_with_launch(&executable, self.probe_timeout, args, env).await
     }
 }
 
@@ -141,10 +150,21 @@ pub async fn probe_executable_version(
     executable: &Path,
     timeout: Duration,
 ) -> Result<ClaudeCliProbe, ClaudeError> {
+    probe_with_launch(executable, timeout, &[], &BTreeMap::new()).await
+}
+
+async fn probe_with_launch(
+    executable: &Path,
+    timeout: Duration,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<ClaudeCliProbe, ClaudeError> {
     let program = executable.display().to_string();
     let mut command = Command::new(executable);
     command
+        .args(args)
         .arg("--version")
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -204,7 +224,7 @@ pub async fn probe_executable_version(
             if stdout_read.is_some() && stderr_read.is_some() {
                 break;
             }
-            if probe_version_capture_complete(&stdout_capture, stdout_read.is_some())
+            if reported_version(&stdout_capture.bytes(), &stderr_capture.bytes()).is_some()
                 || matches!(&stdout_read, Some(Err(_)))
                 || matches!(&stderr_read, Some(Err(_)))
             {
@@ -241,7 +261,6 @@ pub async fn probe_executable_version(
         Ok(status) => status,
         Err(error) => return Err(ClaudeError::io("wait for Claude version probe", error)),
     };
-    let stdout_read_finished = stdout_read.is_some();
     if let Some(Err(error)) = stdout_read {
         return Err(ClaudeError::io("read Claude version probe output", error));
     }
@@ -258,37 +277,51 @@ pub async fn probe_executable_version(
             stderr_tail,
         });
     }
-    if expired && !probe_version_capture_complete(&stdout_capture, stdout_read_finished) {
+    let version = reported_version(&stdout_bytes, &stderr_bytes);
+    if expired && version.is_none() {
         return Err(ClaudeError::VersionProbeTimeout {
             program,
             timeout_ms: timeout.as_millis() as u64,
         });
     }
     let version_output = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-    if version_output.is_empty() {
-        return Err(ClaudeError::VersionProbeFailed {
-            program,
-            message: "`--version` produced no stdout".to_string(),
-            stderr_tail,
-        });
-    }
     Ok(ClaudeCliProbe {
         executable: executable.to_path_buf(),
-        version: version_output
-            .split_whitespace()
-            .next()
-            .map(ToOwned::to_owned),
+        version,
         version_output,
         stderr_tail,
     })
 }
 
-fn probe_version_capture_complete(capture: &ProbePipeCapture, stdout_finished: bool) -> bool {
-    let bytes = capture.bytes();
-    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return false;
+// Upstream parseReportedClaudeVersion guards the manifest parser's bare-version fallback.
+fn reported_version(stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+    let identified = output
+        .to_ascii_lowercase()
+        .match_indices("(claude code)")
+        .any(|(index, _)| {
+            let prefix = &output[..index];
+            let trimmed = prefix.trim_end();
+            if trimmed.len() == prefix.len() {
+                return false;
+            }
+            let mut parts = trimmed.rsplit('.');
+            let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            parts.next().is_some_and(digits)
+                && parts.next().is_some_and(digits)
+                && parts
+                    .next()
+                    .is_some_and(|part| part.ends_with(|c: char| c.is_ascii_digit()))
+        });
+    if !identified {
+        return None;
     }
-    stdout_finished || bytes.contains(&b'\n') || bytes.ends_with(b"\r")
+    let [major, minor, patch] = crate::parse_claude_code_version(&output)?;
+    Some(format!("{major}.{minor}.{patch}"))
 }
 
 async fn read_bounded_capture<R>(
@@ -306,5 +339,50 @@ where
             return Ok(());
         }
         capture.push_bytes(&buffer[..read], limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_identified_versions_count() {
+        assert_eq!(
+            reported_version(b"wrapper 9.8.7\n02.1.283 (Claude Code)", b"").as_deref(),
+            Some("2.1.283")
+        );
+        assert_eq!(
+            reported_version(b"9.8.7", b"2.1.284  (claude code)").as_deref(),
+            Some("2.1.284")
+        );
+        assert_eq!(
+            reported_version(b"wrapper 1.2.3", b"unknown (Claude Code)"),
+            None
+        );
+        assert_eq!(reported_version(b"", b""), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_probe_accepts_stderr_while_helper_holds_pipes() {
+        let args = [
+            "-c",
+            r#"[ "$1" = --version ] && [ "$PROBE" = ok ] || exit 1
+echo 'wrapper 1.0.0'
+sleep 3 &
+echo '2.1.326 (Claude Code)' >&2"#,
+            "wrapper",
+        ]
+        .map(String::from);
+        let probe = tokio::time::timeout(
+            Duration::from_secs(2),
+            ClaudeCliLocator::with_executable("/bin/sh")
+                .probe_version_with(&args, &BTreeMap::from([("PROBE".into(), "ok".into())])),
+        )
+        .await
+        .expect("probe waited for helper EOF")
+        .unwrap();
+        assert_eq!(probe.version.as_deref(), Some("2.1.326"));
     }
 }

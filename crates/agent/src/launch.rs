@@ -160,6 +160,14 @@ pub struct ClaudeSessionOptions {
     pub effort: Option<ClaudeEffortLevel>,
     /// SDK `settings` option, serialized as `--settings <json>` when non-empty.
     pub settings: ClaudeFlagSettings,
+    /// Effective, schema-validated Claude provider options.
+    pub provider_options: JsonMap,
+    /// Native or mcp__server__tool names granted by the tool policy.
+    pub preapproved_tools: Vec<String>,
+    pub internal: bool,
+    pub system_prompt: Option<String>,
+    /// Provider command arguments between the executable and the SDK flags.
+    pub command_args: Vec<String>,
     pub include_partial_messages: bool,
     pub session: ClaudeSessionSelection,
     /// Environment additions/overrides. The child otherwise inherits this process's environment.
@@ -175,9 +183,213 @@ impl Default for ClaudeSessionOptions {
             thinking: None,
             effort: None,
             settings: ClaudeFlagSettings::default(),
+            provider_options: JsonMap::new(),
+            preapproved_tools: Vec::new(),
+            internal: false,
+            system_prompt: None,
+            command_args: Vec::new(),
             include_partial_messages: false,
             session: ClaudeSessionSelection::New,
             env: BTreeMap::new(),
+        }
+    }
+}
+
+impl ClaudeSessionOptions {
+    /// Keep extra arguments from changing the daemon's transport and session contract.
+    pub fn validate_extra_arg(key: &str) -> Result<(), ClaudeError> {
+        let reason = if key.is_empty()
+            || key.starts_with('-')
+            || key.contains('=')
+            || key.contains(char::is_whitespace)
+        {
+            "expected a flag name without leading dashes, whitespace or '='"
+        } else if matches!(
+            key,
+            "input-format"
+                | "output-format"
+                | "verbose"
+                | "print"
+                | "sdk-url"
+                | "replay-user-messages"
+                | "permission-prompt-tool"
+                | "permission-mode"
+                | "permission-prompts"
+                | "dangerously-skip-permissions"
+                | "allow-dangerously-skip-permissions"
+                | "resume"
+                | "session-id"
+                | "continue"
+                | "fork-session"
+                | "resume-session-at"
+                | "no-session-persistence"
+                | "model"
+                | "thinking"
+                | "thinking-display"
+                | "effort"
+                | "include-partial-messages"
+                | "allowedTools"
+                | "disallowedTools"
+                | "allowed-tools"
+                | "disallowed-tools"
+                | "add-dir"
+                | "append-system-prompt"
+                | "system-prompt"
+        ) {
+            "flag is reserved by the Claude launcher"
+        } else {
+            return Ok(());
+        };
+        Err(ClaudeError::Unsupported {
+            feature: "extraArgs",
+            reason: format!("{key:?}: {reason}"),
+        })
+    }
+
+    fn strings(&self, key: &str) -> Vec<&str> {
+        self.provider_options
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+
+    fn read_cli_settings(&self, value: &str) -> Result<JsonMap, ClaudeError> {
+        let value = value.trim();
+        let file;
+        let contents = if value.starts_with('{') {
+            value
+        } else {
+            let path = value
+                .strip_prefix("~/")
+                .and_then(|relative| std::env::home_dir().map(|home| home.join(relative)))
+                .unwrap_or_else(|| self.cwd.join(value));
+            file = std::fs::read_to_string(&path).map_err(|err| ClaudeError::InvalidState {
+                expected: "readable Claude settings file",
+                actual: format!("{}: {err}", path.display()),
+            })?;
+            &file
+        };
+        serde_json::from_str(contents).map_err(|err| ClaudeError::InvalidState {
+            expected: "JSON object in Claude extraArgs.settings",
+            actual: err.to_string(),
+        })
+    }
+
+    fn push_extra_args(&self, args: &mut Vec<String>) -> Result<(), ClaudeError> {
+        let mut settings = JsonMap::new();
+        let mut explicit_settings = false;
+        if let Some(extra) = self
+            .provider_options
+            .get("extraArgs")
+            .and_then(Value::as_object)
+        {
+            for (key, value) in extra {
+                Self::validate_extra_arg(key)?;
+                if key == "settings" {
+                    if let Some(raw) = value.as_str() {
+                        settings.extend(self.read_cli_settings(raw)?);
+                        explicit_settings = true;
+                    }
+                } else if let Some(value) = value.as_str() {
+                    push_extra_arg(args, &format!("--{key}"), value);
+                } else {
+                    args.push(format!("--{key}"));
+                }
+            }
+        }
+        if let Some(provider) = self
+            .provider_options
+            .get("settings")
+            .and_then(Value::as_object)
+        {
+            settings.extend(provider.clone());
+            explicit_settings = true;
+        }
+        settings.extend(self.settings.to_json_map());
+        if self.internal {
+            settings.insert("disableAllHooks".into(), Value::Bool(true));
+        }
+        if let Some(overlay) = self
+            .provider_options
+            .get("sandbox")
+            .and_then(Value::as_object)
+        {
+            let sandbox = settings
+                .entry("sandbox")
+                .or_insert_with(|| Value::Object(JsonMap::new()));
+            merge_sandbox(sandbox, overlay, "");
+        }
+        if let Some(sandbox) = settings.get_mut("sandbox").and_then(Value::as_object_mut)
+            && sandbox.get("enabled") == Some(&Value::Bool(true))
+        {
+            sandbox
+                .entry("failIfUnavailable")
+                .or_insert(Value::Bool(true));
+        }
+        if explicit_settings || !settings.is_empty() {
+            if settings
+                .get("permissions")
+                .and_then(|p| p.get("defaultMode"))
+                .and_then(Value::as_str)
+                == Some("bypassPermissions")
+            {
+                ClaudePermissionMode::parse("bypassPermissions")?;
+            }
+            push_extra_arg(args, "--settings", &Value::Object(settings).to_string());
+        }
+        Ok(())
+    }
+}
+
+// SDK sandbox settings merge recursively. Deny lists accumulate, while
+// executable and certificate configurations replace their entire object.
+fn merge_sandbox(base: &mut Value, overlay: &JsonMap, section: &str) {
+    let Some(map) = base.as_object_mut() else {
+        *base = Value::Object(overlay.clone());
+        return;
+    };
+    if section == "filesystem"
+        && !overlay.contains_key("disabled")
+        && map.get("disabled") == Some(&Value::Bool(true))
+    {
+        map.remove("disabled");
+    }
+    if section == "network"
+        && (overlay.contains_key("allowedDomains")
+            || overlay
+                .get("deniedDomains")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || overlay.get("strictAllowlist") == Some(&Value::Bool(true)))
+    {
+        for port in ["httpProxyPort", "socksProxyPort"] {
+            if !overlay.contains_key(port) {
+                map.remove(port);
+            }
+        }
+    }
+    for (key, value) in overlay {
+        let current = map.entry(key.clone()).or_insert(Value::Null);
+        if let Some(nested) = value.as_object()
+            && !matches!(key.as_str(), "ripgrep" | "tlsTerminate")
+        {
+            merge_sandbox(current, nested, key);
+        } else if matches!(
+            (section, key.as_str()),
+            ("network", "deniedDomains") | ("filesystem", "denyRead" | "denyWrite")
+        ) && let (Some(existing), Some(items)) =
+            (current.as_array_mut(), value.as_array())
+        {
+            for item in items {
+                if !existing.contains(item) {
+                    existing.push(item.clone());
+                }
+            }
+        } else {
+            *current = value.clone();
         }
     }
 }
@@ -221,10 +433,15 @@ impl ClaudeCliLauncher {
             });
         }
 
-        let mut args = FIXED_STREAMING_ARGV_PREFIX
-            .iter()
-            .map(|value| (*value).to_string())
-            .collect::<Vec<_>>();
+        let mut args = options.command_args.clone();
+        args.extend(
+            FIXED_STREAMING_ARGV_PREFIX
+                .iter()
+                .map(|value| (*value).to_string()),
+        );
+        if let Some(prompt) = &options.system_prompt {
+            push_extra_arg(&mut args, "--append-system-prompt", prompt);
+        }
 
         match options.thinking {
             Some(ClaudeThinkingConfig::Adaptive { display }) => {
@@ -248,27 +465,40 @@ impl ClaudeCliLauncher {
         if let ClaudeSessionSelection::Resume(session_id) = &options.session {
             args.push(joined_flag("--resume", session_id));
         }
+        let mut allowed = options.strings("allowedTools");
+        allowed.extend(options.preapproved_tools.iter().map(String::as_str));
+        let mut seen = std::collections::HashSet::new();
+        allowed.retain(|tool| seen.insert(*tool));
+        if !allowed.is_empty() {
+            args.push(joined_flag("--allowedTools", &allowed.join(",")));
+        }
+        let disallowed = options.strings("disallowedTools");
+        if !disallowed.is_empty() {
+            args.push(joined_flag("--disallowedTools", &disallowed.join(",")));
+        }
         if let Some(mode) = options.permission_mode {
             args.push(joined_flag("--permission-mode", mode.as_str()));
         }
         if options.include_partial_messages {
             args.push("--include-partial-messages".to_string());
         }
+        for dir in options.strings("additionalDirectories") {
+            args.push(joined_flag("--add-dir", dir));
+        }
         if let ClaudeSessionSelection::FreshWithId(session_id) = &options.session {
             args.push(joined_flag("--session-id", session_id));
         }
-        if !options.settings.is_empty() {
-            let settings = serde_json::to_string(&Value::Object(options.settings.to_json_map()))
-                .map_err(|error| ClaudeError::InvalidState {
-                    expected: "serializable Claude flag settings",
-                    actual: error.to_string(),
-                })?;
-            push_extra_arg(&mut args, "--settings", &settings);
-        }
+        options.push_extra_args(&mut args)?;
 
         if args.iter().any(|arg| {
-            arg == "--dangerously-skip-permissions" || arg == "--allow-dangerously-skip-permissions"
-        }) {
+            matches!(
+                arg.split('=').next(),
+                Some("--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions")
+            ) || arg == "--permission-mode=bypassPermissions"
+        }) || args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "bypassPermissions"])
+        {
             return Err(ClaudeError::Unsupported {
                 feature: "bypassPermissions",
                 reason: "the provider never enables bypassPermissions implicitly".to_string(),
@@ -336,7 +566,7 @@ mod tests {
             },
             include_partial_messages: true,
             session: ClaudeSessionSelection::Resume("session-1".to_string()),
-            env: BTreeMap::new(),
+            ..Default::default()
         };
         assert_eq!(
             spec(&options),
@@ -395,6 +625,133 @@ mod tests {
         let mut args = Vec::new();
         push_extra_arg(&mut args, "--settings", "-");
         assert_eq!(args, vec!["--settings", "-"]);
+    }
+
+    fn provider_options(value: Value) -> ClaudeSessionOptions {
+        ClaudeSessionOptions {
+            provider_options: value.as_object().unwrap().clone(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn command_prefix_tools_policy_prompt_directories_and_extra_args() {
+        let mut options = provider_options(serde_json::json!({
+            "allowedTools":["Read","Edit","Read"],
+            "disallowedTools":["Write","Bash"],
+            "additionalDirectories":["a b","c"],
+            "extraArgs":{"debug":null,"foo":"-x","bar":"-","label":"two words"}
+        }));
+        options.command_args = vec!["wrapper.js".into(), "run".into()];
+        options.preapproved_tools = vec!["Read".into(), "mcp__test__list".into(), "Glob".into()];
+        options.system_prompt = Some("keep it short".into());
+        let args = spec(&options);
+        assert_eq!(&args[..3], ["wrapper.js", "run", "--output-format"]);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--append-system-prompt", "keep it short"])
+        );
+        assert!(args.contains(&"--allowedTools=Read,Edit,mcp__test__list,Glob".into()));
+        assert!(args.contains(&"--disallowedTools=Write,Bash".into()));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--add-dir=a b", "--add-dir=c"])
+        );
+        assert!(args.contains(&"--debug".into()));
+        assert!(args.contains(&"--foo=-x".into()));
+        assert!(args.windows(2).any(|pair| pair == ["--bar", "-"]));
+        assert!(args.windows(2).any(|pair| pair == ["--label", "two words"]));
+        assert_eq!(
+            spec(&provider_options(serde_json::json!({
+                "allowedTools":[],"disallowedTools":[],"additionalDirectories":[]
+            }))),
+            spec(&Default::default())
+        );
+    }
+
+    fn settings(options: &ClaudeSessionOptions) -> Value {
+        let args = spec(options);
+        assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
+        assert_eq!(args[args.len() - 2], "--settings");
+        serde_json::from_str(args.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn merges_settings_once_and_disables_internal_hooks() {
+        let mut options = provider_options(serde_json::json!({
+            "extraArgs":{"settings":r#"{"fastMode":false,"disableAllHooks":false,"permissions":{"ask":["Read"]}}"#},
+            "settings":{"ultracode":false,"disableAllHooks":false,"permissions":{"allow":["Glob"]},"sandbox":{
+                "network":{"allowedDomains":["a"],"deniedDomains":["b"],"httpProxyPort":123},
+                "enabled":false
+            }},
+            "sandbox":{"enabled":true,"network":{"deniedDomains":["b","c"]}}
+        }));
+        options.settings.fast_mode = Some(true);
+        options.settings.ultracode = Some(true);
+        options.internal = true;
+        assert_eq!(
+            settings(&options),
+            serde_json::json!({
+                "fastMode":true,"ultracode":true,"disableAllHooks":true,
+                "permissions":{"allow":["Glob"]},
+                "sandbox":{"enabled":true,"failIfUnavailable":true,"network":{
+                    "allowedDomains":["a"],"deniedDomains":["b","c"]
+                }}
+            })
+        );
+    }
+
+    #[test]
+    fn resolves_settings_relative_to_cwd_and_preserves_explicit_fail_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut options = provider_options(serde_json::json!({
+            "extraArgs":{"settings":"project.json"},
+            "sandbox":{"enabled":true}
+        }));
+        options.cwd = temp.path().to_owned();
+        let launcher = ClaudeCliLauncher::new("fake");
+        assert!(launcher.build_spec(&options).is_err());
+        let file = options.cwd.join("project.json");
+        std::fs::write(&file, "[]").unwrap();
+        assert!(launcher.build_spec(&options).is_err());
+        std::fs::write(file, r#"{"sandbox":{"failIfUnavailable":false}}"#).unwrap();
+        assert_eq!(
+            settings(&options),
+            serde_json::json!({"sandbox":{"enabled":true,"failIfUnavailable":false}})
+        );
+    }
+
+    #[test]
+    fn rejects_transport_flags_and_permission_bypass() {
+        let launcher = ClaudeCliLauncher::new("fake");
+        for flag in [
+            "input-format",
+            "print",
+            "sdk-url",
+            "output-format",
+            "permission-prompt-tool",
+            "permission-mode",
+            "resume",
+            "session-id",
+            "--resume",
+            "session-id=bad",
+            "dangerously-skip-permissions",
+            "allow-dangerously-skip-permissions",
+        ] {
+            let options = provider_options(serde_json::json!({"extraArgs":{(flag):null}}));
+            assert!(
+                launcher
+                    .build_spec(&options)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(flag)
+            );
+        }
+        let mut options = ClaudeSessionOptions::default();
+        options
+            .command_args
+            .push("--permission-mode=bypassPermissions".into());
+        assert!(launcher.build_spec(&options).is_err());
     }
 
     #[test]

@@ -754,6 +754,12 @@ fn pause_claude_launch(home: &Path) {
     fs::write(
         &wrapper,
         r#"#!/bin/sh
+# Model discovery is a non-persistent probe, not a workspace launch.
+for arg in "$@"; do
+    if [ "$arg" = "--no-session-persistence" ]; then
+        exec "$0.fake" "$@"
+    fi
+done
 if [ "$1" != "--version" ]; then
     echo started >> "$0.entered"
     i=0

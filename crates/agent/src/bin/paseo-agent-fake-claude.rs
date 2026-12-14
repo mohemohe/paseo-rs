@@ -150,7 +150,11 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    validate_streaming_args(&args)?;
+    // The command replacement test simulates a wrapper consuming this one argument.
+    match args.as_slice() {
+        [marker, rest @ ..] if marker == "--fake-wrapper" => validate_streaming_args(rest)?,
+        _ => validate_streaming_args(&args)?,
+    }
     let launch_settings = launch_flag_settings(&args)?;
     with_session_config(|config| {
         if let Some(model) = flag_value(&args, "--model") {
@@ -167,6 +171,14 @@ fn run() -> Result<(), String> {
     let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from);
     if let Some(directory) = &record_dir {
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        if args.iter().any(|arg| arg == "--no-session-persistence") {
+            let mut log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(directory.join("discoveries.log"))
+                .map_err(|e| e.to_string())?;
+            writeln!(log, "{}", std::process::id()).map_err(|e| e.to_string())?;
+        }
         write_json(
             &directory.join("argv.json"),
             &Value::Array(args.iter().map(|arg| Value::String(arg.clone())).collect()),
@@ -223,6 +235,13 @@ fn run() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(delay));
     }
     let mut initialize_response = initialize_response(initialize_id);
+    if env::var("PASEO_FAKE_CLAUDE_MYTHOS").as_deref() == Ok("1") {
+        initialize_response["response"]["response"]["models"] = json!([
+            {"value":"mythos","resolvedModel":"claude-mythos-5-2","displayName":"Mythos 5.2","description":"Requires verified access"},
+            {"value":"claude-sonnet-4-6","displayName":"Sonnet 4.6","description":"Sonnet"},
+            {"value":"unknown","displayName":"Unknown","description":"Unknown"}
+        ]);
+    }
     if script == "descendant-exit" {
         let executable = env::current_exe().map_err(|error| error.to_string())?;
         Command::new(executable)
@@ -268,18 +287,38 @@ fn run() -> Result<(), String> {
         if script == "stdin-eof-watch" {
             spawn_stdin_eof_helper()?;
         }
+        if script == "sdk-controls" {
+            initialize_response["response"]["pending_elicitation_requests"] = json!([
+                {"type":"control_request","request_id":"pending","request":{"subtype":"elicitation"}}
+            ]);
+            initialize_response["response"]["pending_user_dialog_requests"] = json!([
+                {"type":"control_request","request_id":"pending-dialog","request":{"subtype":"request_user_dialog"}}
+            ]);
+            initialize_response["response"]["pending_permission_requests"] = json!([
+                {"type":"control_request","request_id":"pending-hook","request":{"subtype":"hook_callback","callback_id":"old"}}
+            ]);
+        }
         emit(initialize_response, false)?;
     }
 
     match script.as_str() {
         "early-eof" => return Ok(()),
-        "malformed" => {
-            let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(b"{not-json\n")
-                .map_err(|error| error.to_string())?;
-            stdout.flush().map_err(|error| error.to_string())?;
-            return Ok(());
+        "sdk-controls" => {
+            for request in [
+                json!({"subtype":"request_user_dialog"}),
+                json!({"subtype":"hook_callback","callback_id":"foo"}),
+                json!({"subtype":"mcp_message","server_name":"test"}),
+                json!({"subtype":"elicitation"}),
+                json!({"subtype":"oauth_token_refresh"}),
+                json!({"subtype":"host_auth_token_refresh"}),
+                json!({"subtype":"remote_control_work_secret"}),
+                json!({"subtype":"future"}),
+            ] {
+                emit(
+                    json!({"type":"control_request","request_id":request["subtype"],"request":request}),
+                    false,
+                )?;
+            }
         }
         "nonzero-exit" => {
             eprintln!("fatal fake failure token=should-not-leak");
@@ -402,6 +441,33 @@ fn run() -> Result<(), String> {
                             emit_system_init(user_uuid, true)?;
                         }
                     }
+                    "interrupt-cancel-queued-dynamic" | "interrupt-late-active-result"
+                        if interrupted_once =>
+                    {
+                        emit_stream_reply(user_uuid, true, turn_sequence)?;
+                        emit_result(user_uuid, true, false)?;
+                    }
+                    "interrupt-stale-abort" if interrupted_once => {
+                        emit_system_init(user_uuid, true)?;
+                        // Claude may omit the user UUID from the interrupted request's result.
+                        emit(
+                            json!({
+                                "type":"result","subtype":"error_during_execution","is_error":true,
+                                "errors":["Request was aborted."],"duration_ms":1,"duration_api_ms":1,
+                                "num_turns":1,"total_cost_usd":0.0,"usage":{"input_tokens":1,"output_tokens":0},
+                                "uuid":"stale-abort","session_id":SESSION_ID
+                            }),
+                            false,
+                        )?;
+                        emit(
+                            json!({
+                                "type":"assistant","message":{"id":"msg-next","role":"assistant","content":[{"type":"text","text":"second response"}]},
+                                "parent_tool_use_id":null,"uuid":"assistant-next","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                            }),
+                            false,
+                        )?;
+                        emit_result(user_uuid, true, false)?;
+                    }
                     "interrupt-late-active-result"
                     | "interrupt-late-queue-started"
                     | "interrupt-cancel-queued-dynamic"
@@ -501,7 +567,10 @@ fn run() -> Result<(), String> {
                             false,
                         )?;
                     }
-                    "interrupt" | "interrupt-early-result" | "interrupt-error"
+                    "interrupt"
+                    | "interrupt-early-result"
+                    | "interrupt-error"
+                    | "interrupt-stale-abort"
                         if !interrupted_once =>
                     {
                         emit_system_init(user_uuid, true)?;
@@ -528,12 +597,17 @@ fn run() -> Result<(), String> {
                         )?;
                     }
                     "stream"
+                    | "malformed"
                     | "unknown-id"
                     | "resume"
                     | "close"
                     | "interrupt"
                     | "interrupt-early-result"
                     | "interrupt-error" => {
+                        if script == "malformed" {
+                            writeln!(io::stdout().lock(), "{{not-json")
+                                .map_err(|error| error.to_string())?;
+                        }
                         emit_stream_reply(user_uuid, true, turn_sequence)?;
                         emit_result(user_uuid, true, false)?;
                     }
@@ -740,7 +814,10 @@ fn run() -> Result<(), String> {
                                 json!({"type":"control_response","response":response}),
                                 false,
                             )?;
-                            if script != "interrupt-early-result" {
+                            if !matches!(
+                                script.as_str(),
+                                "interrupt-early-result" | "interrupt-stale-abort"
+                            ) {
                                 emit_interrupted_result(
                                     current_user_uuid.as_deref().unwrap_or("user-unknown"),
                                 )?;

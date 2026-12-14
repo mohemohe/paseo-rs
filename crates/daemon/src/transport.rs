@@ -286,6 +286,7 @@ pub async fn start_daemon_with_hello_timeout(
         None,
         None,
         DaemonIntegrations::default(),
+        std::env::home_dir(),
     )
     .await
 }
@@ -297,7 +298,15 @@ pub async fn start_daemon_with_integrations(
     config: DaemonConfig,
     integrations: DaemonIntegrations,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_options(config, HELLO_TIMEOUT, None, None, integrations).await
+    start_daemon_with_options(
+        config,
+        HELLO_TIMEOUT,
+        None,
+        None,
+        integrations,
+        std::env::home_dir(),
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -311,6 +320,7 @@ pub async fn start_daemon_with_pid_lock_heartbeat_interval(
         Some(pid_lock_heartbeat_interval),
         None,
         DaemonIntegrations::default(),
+        std::env::home_dir(),
     )
     .await
 }
@@ -326,8 +336,25 @@ pub async fn start_daemon_with_websocket_size_limit(
         None,
         Some(max_websocket_bytes),
         DaemonIntegrations::default(),
+        std::env::home_dir(),
     )
     .await
+}
+
+impl DaemonConfig {
+    /// Inject the user home separately from PASEO_HOME for isolated skill installations.
+    #[doc(hidden)]
+    pub async fn start_with_skills_home(self, home: PathBuf) -> Result<DaemonHandle, DaemonError> {
+        start_daemon_with_options(
+            self,
+            HELLO_TIMEOUT,
+            None,
+            None,
+            DaemonIntegrations::default(),
+            Some(home),
+        )
+        .await
+    }
 }
 
 async fn start_daemon_with_options(
@@ -336,6 +363,7 @@ async fn start_daemon_with_options(
     pid_lock_heartbeat_interval: Option<Duration>,
     max_websocket_bytes: Option<usize>,
     integrations: DaemonIntegrations,
+    skills_home: Option<PathBuf>,
 ) -> Result<DaemonHandle, DaemonError> {
     let bind_addr = parse_loopback_tcp_listen(&config.listen)?;
     let home = config.paseo_home.clone();
@@ -368,7 +396,7 @@ async fn start_daemon_with_options(
     // Recover the two label files before advertising readiness or accepting clients.
     let service_home = home.clone();
     let startup = tokio::task::spawn_blocking(move || {
-        let services = DaemonServices::new(service_home, integrations);
+        let services = DaemonServices::new(service_home, integrations, skills_home);
         services
             .workspace
             .check_labels()

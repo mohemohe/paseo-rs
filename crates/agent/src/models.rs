@@ -393,6 +393,84 @@ pub fn claude_manifest_models(
     definitions
 }
 
+impl ClaudeModelDefinition {
+    /// Resolve omitted thinking options for settings and provider profile models.
+    pub fn configured_thinking_options(id: &str) -> Option<Vec<AgentSelectOption>> {
+        if let Some(model) =
+            normalize_claude_manifest_model_id(Some(id)).and_then(|id| manifest_entry(&id))
+        {
+            return build_thinking_options(
+                model.effort_levels,
+                model.supports_thinking_disabled,
+                model.default_thinking(),
+                supports_independent_claude_ultracode(None),
+            );
+        }
+        build_thinking_options(
+            Some(STANDARD_EFFORTS),
+            false,
+            CLAUDE_DEFAULT_THINKING_OPTION_ID,
+            false,
+        )
+    }
+
+    /// Upstream getClaudeModelsWithSettings, with file I/O handled by the caller.
+    pub fn with_settings(
+        version: Option<&str>,
+        discovered: Option<&BTreeSet<String>>,
+        settings: &Value,
+    ) -> Vec<Self> {
+        let mut models = claude_manifest_models(version, discovered);
+        let mut manifest = None;
+        for key in [
+            "model",
+            "env.ANTHROPIC_MODEL",
+            "env.ANTHROPIC_SMALL_FAST_MODEL",
+            "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        ] {
+            let value = match key.strip_prefix("env.") {
+                Some(name) => &settings["env"][name],
+                None => &settings[key],
+            };
+            let Some(id) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let description = format!("From Claude settings.json {key}");
+            if let Some(existing) = models.iter_mut().find(|m| m.id == id) {
+                if !existing.is_selectable {
+                    existing.is_selectable = true;
+                    existing.label = id.into();
+                    existing.description = description;
+                }
+                continue;
+            }
+            let known = manifest
+                .get_or_insert_with(|| claude_manifest_models(version, None))
+                .iter()
+                .find(|m| m.id == id);
+            let mut model = known.cloned().unwrap_or_else(|| Self {
+                id: id.into(),
+                label: String::new(),
+                description: String::new(),
+                aliases: vec![],
+                is_default: false,
+                is_selectable: true,
+                legacy: false,
+                context_window_max_tokens: None,
+                thinking_options: Self::configured_thinking_options(id),
+                default_thinking_option_id: None,
+            });
+            model.label = id.into();
+            model.description = description;
+            models.push(model);
+        }
+        models
+    }
+}
+
 fn build_thinking_options(
     effort_levels: Option<&'static [ClaudeEffortLevel]>,
     supports_thinking_disabled: bool,
@@ -963,6 +1041,44 @@ impl ClaudeModelSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_models_preserve_order_metadata_and_first_source() {
+        let ids = BTreeSet::new();
+        let base = claude_manifest_models(None, Some(&ids));
+        assert_eq!(
+            ClaudeModelDefinition::with_settings(None, Some(&ids), &Value::Null),
+            base
+        );
+        let settings = serde_json::json!({"model":" local ", "env":{
+            "ANTHROPIC_MODEL":"local", "ANTHROPIC_SMALL_FAST_MODEL":false,
+            "ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5[1m]",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-opus-5-5",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-mythos-5-2",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL":"   "
+        }});
+        let models = ClaudeModelDefinition::with_settings(None, Some(&ids), &settings);
+        assert_eq!(models.len(), base.len() + 2);
+        assert_eq!(models[0], base[0]);
+        let alias = models
+            .iter()
+            .find(|m| m.id == "claude-fable-5[1m]")
+            .unwrap();
+        assert!(alias.is_selectable && alias.legacy);
+        assert_eq!(alias.label, alias.id);
+        assert_eq!(
+            alias.description,
+            "From Claude settings.json env.ANTHROPIC_DEFAULT_FABLE_MODEL"
+        );
+        let local = &models[base.len()];
+        assert_eq!(local.description, "From Claude settings.json model");
+        assert_eq!(local.id, "local");
+        assert_eq!(local.thinking_options.as_ref().unwrap().len(), 4);
+        let mythos = models.last().unwrap();
+        assert_eq!(mythos.id, "claude-mythos-5-2");
+        assert_eq!(mythos.default_thinking_option_id.as_deref(), Some("medium"));
+        assert_eq!(mythos.context_window_max_tokens, Some(1_000_000));
+    }
 
     #[test]
     fn manifest_default_is_opus_5_5_and_alias_rows_are_not_selectable() {

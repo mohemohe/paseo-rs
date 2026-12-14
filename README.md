@@ -11,7 +11,8 @@ The MVP vertical slice for macOS contains:
 - a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login (see [External tools and accounts](#external-tools-and-accounts));
 - the `paseo-rs` CLI for daemon, workspace, agent, and plugin operations;
 - a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and commit/pull/push, a timeline with Markdown replies, collapsible Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin workspace panels opened as workspace tabs;
-- a Claude Code CLI provider that spawns the native `claude` executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
+- daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
+- a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
 - an in-memory Oxc plugin compiler plus dedicated-thread Boa runtimes for the server and client parts of the pinned upstream `plugin-examples/local-plugin` fixture.
 
 Not implemented: arbitrary npm packages, Node/CommonJS semantics, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, SSH or TLS transport, and non-Claude providers.
@@ -81,7 +82,7 @@ target/debug/paseo-rs workspace create .
 target/debug/paseo-rs workspace ls
 ```
 
-Agent commands need a Claude Code CLI that you have installed and authenticated yourself: `claude` on `PATH`, or a single-element `agents.providers.claude.command` array in `config.json`.
+Agent commands need a Claude Code CLI that you have installed and authenticated yourself: `claude` on `PATH`, or an `agents.providers.claude.command` array in `config.json` with the executable first and any fixed arguments after it. The daemon uses the same command for version checks, prompt-free model discovery and agent sessions.
 
 ```sh
 target/debug/paseo-rs agent run "Summarize this repository" --cwd .
@@ -91,7 +92,7 @@ target/debug/paseo-rs agent wait <agent-id>
 target/debug/paseo-rs agent stop <agent-id>
 ```
 
-The daemon launches Claude with `--include-partial-messages`, so assistant text streams as it is generated. Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, effort, permission mode, and Fast/Ultracode settings, then delivers the message. On resume, the agent's saved environment overrides the current `agents.providers.claude.env` in `config.json`. New agents save only caller-supplied variables. Older records may also override changes to provider variables saved at creation. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id and closes the old Claude process so the next message starts a new session.
+The daemon launches Claude with `--include-partial-messages`, so assistant text streams as it is generated. Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, effort, permission mode, tool policy, appended system prompt and provider options (including Fast/Ultracode), then delivers the message. On resume, the agent's saved environment overrides the current `agents.providers.claude.env` in `config.json`. New agents save only caller-supplied variables. Older records may also override changes to provider variables saved at creation. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id and closes the old Claude process so the next message starts a new session.
 
 Use `paseo-rs agent reload <id>` to resume a stopped agent without sending a prompt. This requires a saved Claude session id. For a live agent, reload interrupts any running turn and restarts Claude on the same session, keeping the agent id and timeline. Queued prompts wait until the restart finishes.
 

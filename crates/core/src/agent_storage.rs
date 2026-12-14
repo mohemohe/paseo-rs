@@ -141,23 +141,44 @@ pub struct AgentRuntimeInfo {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PreapprovedToolKind {
-    #[serde(rename = "mcp")]
-    Mcp,
+#[serde(rename_all = "lowercase")]
+pub enum UnmatchedToolPolicy {
+    Ask,
+    Deny,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PreapprovedTool {
-    pub kind: PreapprovedToolKind,
-    pub server: String,
-    pub tool: String,
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum PreapprovedTool {
+    Mcp { server: String, tool: String },
+    Tool { name: String },
+}
+
+impl PreapprovedTool {
+    pub fn claude_name(&self) -> String {
+        match self {
+            Self::Mcp { server, tool } => format!("mcp__{server}__{tool}"),
+            Self::Tool { name } => name.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SerializableToolPolicy {
     pub preapproved: Vec<PreapprovedTool>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unmatched: Option<UnmatchedToolPolicy>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deny_message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

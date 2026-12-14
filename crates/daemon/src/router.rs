@@ -811,6 +811,15 @@ fn required_permission_for_inbound(
         SessionInboundMessage::AgentConfigApply(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
+        SessionInboundMessage::AgentSkillsGetStatus { .. } => {
+            InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
+        }
+        SessionInboundMessage::AgentSkillsReconcile { .. }
+        | SessionInboundMessage::AgentSkillsUninstall { .. }
+        | SessionInboundMessage::AgentSkillsSaveSelection { .. }
+        | SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
+            InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
+        }
         SessionInboundMessage::GetProvidersSnapshot(_)
         | SessionInboundMessage::ProviderControlsList(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_OR_HUB_EXECUTE)
@@ -884,6 +893,15 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SetAgentThinking(_) => "set_agent_thinking_request",
         SessionInboundMessage::SetAgentFeature(_) => "set_agent_feature_request",
         SessionInboundMessage::AgentConfigApply(_) => "agent.config.apply.request",
+        SessionInboundMessage::AgentSkillsGetStatus { .. } => "agent.skills.get_status.request",
+        SessionInboundMessage::AgentSkillsReconcile { .. } => "agent.skills.reconcile.request",
+        SessionInboundMessage::AgentSkillsUninstall { .. } => "agent.skills.uninstall.request",
+        SessionInboundMessage::AgentSkillsSaveSelection { .. } => {
+            "agent.skills.save_selection.request"
+        }
+        SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
+            "agent.skills.import_legacy_selection.request"
+        }
         SessionInboundMessage::GetProvidersSnapshot(_) => "get_providers_snapshot_request",
         SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
         SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
@@ -1134,6 +1152,7 @@ pub(crate) async fn dispatch(
                 .await;
         }
         SessionInboundMessage::PluginDirectoryInstall(payload) => {
+            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::DirectoryInstall(payload))
@@ -1146,6 +1165,7 @@ pub(crate) async fn dispatch(
                 .await;
         }
         SessionInboundMessage::PluginSourceInstall(payload) => {
+            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::SourceInstall(payload))
@@ -1164,24 +1184,28 @@ pub(crate) async fn dispatch(
                 .await;
         }
         SessionInboundMessage::PluginReload(payload) => {
+            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Reload(payload))
                 .await;
         }
         SessionInboundMessage::PluginEnable(payload) => {
+            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Enable(payload))
                 .await;
         }
         SessionInboundMessage::PluginDisable(payload) => {
+            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Disable(payload))
                 .await;
         }
         SessionInboundMessage::PluginRemove(payload) => {
+            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Remove(payload))
@@ -1400,6 +1424,23 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::ConfigApply(payload))
                 .await;
+        }
+        request @ (SessionInboundMessage::AgentSkillsGetStatus { .. }
+        | SessionInboundMessage::AgentSkillsReconcile { .. }
+        | SessionInboundMessage::AgentSkillsUninstall { .. }
+        | SessionInboundMessage::AgentSkillsSaveSelection { .. }
+        | SessionInboundMessage::AgentSkillsImportLegacySelection { .. }) => {
+            let kind = inbound_message_type(&request);
+            let id = paseo_protocol::request_id(&request).unwrap().to_owned();
+            match services.agent_skills.handle(request).await {
+                Ok(response) => {
+                    ctx.send_session(response).await;
+                }
+                Err(error) => {
+                    ctx.send_rpc_error(id, Some(kind.to_owned()), error, None)
+                        .await;
+                }
+            }
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => {
             services

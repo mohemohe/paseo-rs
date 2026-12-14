@@ -462,6 +462,67 @@ pub enum WSOutboundMessage {
     Session { message: SessionOutboundMessage },
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum AgentSkillSelection {
+    All,
+    Custom { skills: Vec<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentSkillsState {
+    NotInstalled,
+    UpToDate,
+    Drift,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentSkillOperationKind {
+    Add,
+    Update,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentSkillOperation {
+    pub kind: AgentSkillOperationKind,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillsStatusPayload {
+    pub request_id: String,
+    pub state: AgentSkillsState,
+    pub ops: Vec<AgentSkillOperation>,
+    pub available: Vec<String>,
+    pub installed: Vec<String>,
+    pub selection: AgentSkillSelection,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentSkillsConfirmation {
+    pub removals: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillsSavePayload {
+    #[serde(flatten)]
+    pub status: AgentSkillsStatusPayload,
+    pub confirmation_required: RequiredNullable<AgentSkillsConfirmation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillsImportPayload {
+    pub request_id: String,
+    pub imported: bool,
+    pub selection: AgentSkillSelection,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum SessionInboundMessage {
@@ -681,6 +742,28 @@ pub enum SessionInboundMessage {
     SetAgentFeature(Box<crate::provider::SetAgentFeatureRequestPayload>),
     #[serde(rename = "agent.config.apply.request")]
     AgentConfigApply(Box<crate::provider::AgentConfigApplyRequestPayload>),
+    #[serde(rename = "agent.skills.get_status.request")]
+    AgentSkillsGetStatus { request_id: String },
+    #[serde(rename = "agent.skills.reconcile.request")]
+    AgentSkillsReconcile { request_id: String },
+    #[serde(rename = "agent.skills.uninstall.request")]
+    AgentSkillsUninstall { request_id: String },
+    #[serde(rename = "agent.skills.save_selection.request")]
+    AgentSkillsSaveSelection {
+        request_id: String,
+        selection: AgentSkillSelection,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        confirmed_removals: Option<Vec<String>>,
+    },
+    #[serde(rename = "agent.skills.import_legacy_selection.request")]
+    AgentSkillsImportLegacySelection {
+        request_id: String,
+        selection: AgentSkillSelection,
+    },
     #[serde(rename = "get_providers_snapshot_request")]
     GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
     #[serde(rename = "provider.controls.list.request")]
@@ -944,6 +1027,26 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout_push_response")]
     CheckoutPushResponse {
         payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "agent.skills.get_status.response")]
+    AgentSkillsGetStatusResponse {
+        payload: Box<AgentSkillsStatusPayload>,
+    },
+    #[serde(rename = "agent.skills.reconcile.response")]
+    AgentSkillsReconcileResponse {
+        payload: Box<AgentSkillsStatusPayload>,
+    },
+    #[serde(rename = "agent.skills.uninstall.response")]
+    AgentSkillsUninstallResponse {
+        payload: Box<AgentSkillsStatusPayload>,
+    },
+    #[serde(rename = "agent.skills.save_selection.response")]
+    AgentSkillsSaveSelectionResponse {
+        payload: Box<AgentSkillsSavePayload>,
+    },
+    #[serde(rename = "agent.skills.import_legacy_selection.response")]
+    AgentSkillsImportLegacySelectionResponse {
+        payload: Box<AgentSkillsImportPayload>,
     },
     #[serde(rename = "get_providers_snapshot_response")]
     GetProvidersSnapshotResponse {
@@ -2129,7 +2232,7 @@ fn prune_agent_session_config(value: &mut Value, path: &WirePath, output: &mut V
             "kind",
             &tool_policy_path,
             output,
-            &["mcp"],
+            &["mcp", "tool"],
         );
     }
 }
@@ -3011,6 +3114,11 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "set_agent_thinking_request"
                         | "set_agent_feature_request"
                         | "agent.config.apply.request"
+                        | "agent.skills.get_status.request"
+                        | "agent.skills.reconcile.request"
+                        | "agent.skills.uninstall.request"
+                        | "agent.skills.save_selection.request"
+                        | "agent.skills.import_legacy_selection.request"
                         | "get_providers_snapshot_request"
                         | "provider.controls.list.request"
                         | "list_provider_models_request"
@@ -3108,6 +3216,11 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "checkout_commit_response"
                     | "checkout_pull_response"
                     | "checkout_push_response"
+                    | "agent.skills.get_status.response"
+                    | "agent.skills.reconcile.response"
+                    | "agent.skills.uninstall.response"
+                    | "agent.skills.save_selection.response"
+                    | "agent.skills.import_legacy_selection.response"
                     | "get_providers_snapshot_response"
                     | "providers_snapshot_update"
                     | "provider.controls.list.response"
@@ -3391,6 +3504,13 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::SetAgentThinking(payload) => Some(&payload.request_id),
         SessionInboundMessage::SetAgentFeature(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentConfigApply(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentSkillsGetStatus { request_id, .. } => Some(request_id),
+        SessionInboundMessage::AgentSkillsReconcile { request_id, .. } => Some(request_id),
+        SessionInboundMessage::AgentSkillsUninstall { request_id, .. } => Some(request_id),
+        SessionInboundMessage::AgentSkillsSaveSelection { request_id, .. } => Some(request_id),
+        SessionInboundMessage::AgentSkillsImportLegacySelection { request_id, .. } => {
+            Some(request_id)
+        }
         SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
         SessionInboundMessage::ListProviderModels(payload)

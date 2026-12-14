@@ -25,7 +25,7 @@ Tests must never read or write the developer's real `~/.paseo`.
 - Test daemons listen on port `0` (`listen: "0"`) so the OS picks a free loopback port. Desktop bridge tests run without a Rune window and use bounded waits.
 - Worktree tests (`crates/daemon/tests/worktree_sessions.rs`, `crates/cli/tests/worktree_cli.rs`) run `git init` in a temporary directory, so worktrees are created only under the temporary home.
 - Never write to `tests/fixtures/upstream/**`. Tests that install the plugin fixture copy `tests/fixtures/upstream/plugin-examples/local-plugin` into a temporary directory first.
-- Tests never use the real `claude` binary or a paid API, and never allow a permission request automatically; an allow sent by a test stands in for a user action.
+- Tests never use the real `claude` binary or a paid API. Tests exercise explicit permission answers and automatic decisions under a configured tool policy against the fake CLI.
 - Tests that start a daemon or a desktop bridge pass offline integrations, so they never reach the developer's `gh` login, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_integrations`) with a nonexistent or fake `gh` program and a `ClaudeUsageBackend` without a login, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/sidebar_git.rs` do. `start_daemon` and `BridgeOptions::default` (and `for_home`) use the real integrations. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
 
 When adding an integration test, create the temporary home explicitly; do not rely on ambient environment variables.
@@ -43,7 +43,7 @@ cargo build -p paseo-agent --bin paseo-agent-fake-claude --locked
 How tests find and use it:
 
 - `crates/agent` integration tests use Cargo's `CARGO_BIN_EXE_paseo-agent-fake-claude` path.
-- Daemon, CLI, and desktop integration tests look for `paseo-agent-fake-claude` in the target profile directory that contains the test executable (for example `target/debug/`). If it is missing (for example after `cargo test -p paseo-daemon` on a clean tree), those tests print a `skipping ...` message and return without failing.
+- For daemon, CLI, and desktop integration tests, use `fake_claude::find()` from `crates/desktop/tests/support/fake_claude.rs` to look for the binary in the enclosing `debug` or `release` directory (including nested mbx builds), then in the workspace’s `target/debug/`. Some older tests look only two directories above the test executable and can miss a nested build. If the binary is missing (for example after `cargo test -p paseo-daemon` on a clean tree), those tests print a `skipping ...` message and return without failing.
 - Tests point the daemon at the fake through the temporary home's `config.json`. The `command` array may contain only the executable path:
 
 ```json
@@ -60,7 +60,8 @@ How tests find and use it:
 ```
 
 - `PASEO_FAKE_CLAUDE_SCRIPT` selects a scripted scenario (for example `stream`, `metrics` (timings, token and cache counts, steps and cumulative cost), `permission-allow`, `interrupt`, `early-eof`, `malformed`, `nonzero-exit`, or `controls-unsupported` / `controls-silent`, which reject or never answer `set_model`, `set_permission_mode` and `apply_flag_settings`).
-- `PASEO_FAKE_CLAUDE_RECORD_DIR` makes the fake write what it received (`argv.json`, `cwd.txt`, `env.json`, `stdin.jsonl`, and `controls.jsonl` with each session-configuration request and the resulting model, permission mode and flag settings) for assertions.
+- `PASEO_FAKE_CLAUDE_RECORD_DIR` makes the fake write what it received (`argv.json`, `cwd.txt`, `env.json`, `stdin.jsonl`, and `controls.jsonl` with each session-configuration request and the resulting model, permission mode and flag settings) for assertions. Discovery processes also append their PIDs to `discoveries.log`.
+- The fake advertises an empty model list by default. Set `PASEO_FAKE_CLAUDE_MYTHOS=1` in the provider environment to advertise Mythos 5.2 during initialization.
 - `PASEO_FAKE_CLAUDE_REPLY` replaces the streamed reply's text ("Hello world" by default; an empty value keeps it). It is streamed as two `text_delta` chunks split after its first line, so a test can stream a Markdown reply.
 - `PASEO_FAKE_CLAUDE_CANCEL_SYNC_DIR`, `PASEO_FAKE_CLAUDE_CHUNK_MODE`, `PASEO_FAKE_CLAUDE_HOLD_MS`, `PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS`, `PASEO_FAKE_CLAUDE_INITIALIZE_ID`, and `PASEO_FAKE_CLAUDE_PARTIAL` control timing, output chunking, cancellation synchronization, and initialization edge cases. The fake's source is the authoritative reference.
 
@@ -174,7 +175,7 @@ PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-desktop --locked --lib li
 
 `live_desktop_drives_an_upstream_daemon` runs the desktop's live end-to-end scenario (see [Automated headless tests](#automated-headless-tests)) against that daemon. An explicit upstream home with a missing or non-fake provider fails the isolation check. To check everything it checks against our daemon, add these to the Claude provider's `env`: `"PASEO_FAKE_CLAUDE_SCRIPT": "interrupt"` (the first turn stays open until the desktop interrupts it), `"PASEO_FAKE_CLAUDE_RECORD_DIR": "$home/record"` (the recorded argv, controls and prompts) and `"PASEO_FAKE_CLAUDE_REPLY"` set to the test's `MARKDOWN_REPLY` text (the Markdown checks); without them those parts are skipped. Agents of the other two tests set their own script and reply through `agent.create`'s `env`. Upstream reports the Claude provider as `loading` for a few seconds after it starts; the desktop asks for the snapshot again until it is ready.
 
-`composer_interop` runs the composer flow (provider snapshot and model list, option controls, a file upload, an agent created with a model, mode, thinking option and an uploaded image, then `set_agent_mode`/`set_agent_model`/`set_agent_thinking` and `agent.config.apply`) against that daemon and the paseo-rs daemon, and checks the fake's recorded argv, content blocks and `controls.jsonl` are the same for both. Upstream's Claude model discovery fails against the fake, so it lists the same models as paseo-rs (no Mythos).
+`composer_interop` runs the composer flow (provider snapshot and model list, option controls, a file upload, an agent created with a model, mode, thinking option and an uploaded image, then `set_agent_mode`/`set_agent_model`/`set_agent_thinking` and `agent.config.apply`) against that daemon and the paseo-rs daemon, and checks the fake's recorded argv, content blocks and `controls.jsonl` are the same for both. With the configuration above, upstream’s discovery probe lacks the stdio permission flag the fake requires. The Rust probe succeeds with an empty model list. Neither adds Mythos to the manifest catalogue in this test.
 
 The bridge and composer tests set `PASEO_FAKE_CLAUDE_SCRIPT` per agent through `agent.create`'s `env`, which upstream layers over the provider `env`. Agents the CLI creates get the provider's script, so to see the CLI's permission path, restart the daemon with `"PASEO_FAKE_CLAUDE_SCRIPT": "permission-allow"`.
 
@@ -190,7 +191,7 @@ paseo-rs --host 127.0.0.1:<free port> agent wait --timeout 30 <id>
 paseo-rs --host 127.0.0.1:<free port> agent ls
 ```
 
-With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 1) and print the pending request, and `agent stop` interrupts the agent. Expected warnings in the upstream daemon log, all caused by the fake: `Claude model discovery failed` (model discovery starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
+With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 1) and print the pending request, and `agent stop` interrupts the agent. Expected warnings in the upstream 0.20.3 daemon log include `Claude model discovery failed` (upstream’s probe starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
 
 ## macOS app bundles
 
@@ -242,7 +243,7 @@ Apps started by Finder inherit launchd's `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`
 - On any failure the inherited `PATH` is kept and a `[paseo-rs launcher]` warning goes to stderr. The launcher then `exec`s `paseo-desktop` with all arguments unchanged.
 - The resolved `PATH` only reaches the in-process daemon the app starts itself. If the app connects to a daemon that was already running for the same home, that daemon keeps its own `PATH`.
 
-If `claude` is still not found, set `agents.providers.claude.command` in `$PASEO_HOME/config.json` to a single-element array with the absolute path of `claude` (see [Fake Claude CLI](#fake-claude-cli) for the format).
+If `claude` is still not found, set `agents.providers.claude.command` in `$PASEO_HOME/config.json` to an array starting with the absolute path of `claude`, followed by any fixed arguments (see [Fake Claude CLI](#fake-claude-cli) for the format).
 
 ### Headless flags
 
