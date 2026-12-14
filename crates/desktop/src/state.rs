@@ -23,6 +23,7 @@ use crate::timeline;
 
 mod fork;
 pub(crate) mod turn_overlay;
+mod workspace_layout;
 pub(crate) use fork::{FORK_FAILED, ForkTarget, PendingFork, fork_turn};
 use paseo_protocol::AgentMetric;
 
@@ -73,6 +74,7 @@ pub use crate::timeline::{
 /// A mock agent session in a workspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentSession {
+    pub provider_session_id: Option<String>,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -806,6 +808,13 @@ impl ComposerDraftKey {
 
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
+    /// Agent ID to workspace and pre-close tab index, independent of menu lifetime.
+    pub(crate) pending_archives: BTreeMap<String, (String, usize)>,
+    /// Ignore stale directory snapshots until the subscription observes removal.
+    archived_until_removed: BTreeSet<String>,
+    pub(crate) tab_actions: crate::tab_menu::TabActions,
+    pub(crate) switcher: Option<crate::workspace_switcher::Session>,
+    layout: workspace_layout::Layout,
     pub connection: ConnectionStatus,
     pub workspaces: Vec<Workspace>,
     pub selected_workspace: String,
@@ -835,6 +844,8 @@ pub struct State {
     pub sidebar_open: bool,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
+    /// Workspace, source and current drop target during a horizontal tab drag.
+    pub(crate) tab_drag: Option<(String, WorkspaceTabSlot, WorkspaceTabSlot)>,
     /// Agents, drafts and plugin panels in display order, keyed by workspace id.
     pub workspace_tabs: BTreeMap<String, Vec<WorkspaceTabSlot>>,
     /// The selected workspace's active tab.
@@ -1101,6 +1112,9 @@ impl Default for State {
             theme_preference: ThemePreference::System,
             sidebar_open: true,
             open_menu: None,
+            switcher: None,
+            layout: Default::default(),
+            tab_drag: None,
             workspace_tabs: BTreeMap::new(),
             active_tab: ActiveTab::Agent,
             next_draft_id: 1,
@@ -1120,6 +1134,9 @@ impl Default for State {
             ],
             expanded_groups: BTreeSet::new(),
             row_menu: None,
+            pending_archives: BTreeMap::new(),
+            archived_until_removed: BTreeSet::new(),
+            tab_actions: Default::default(),
             pending_editors: Vec::new(),
             row_actions: crate::sidebar_rows::RowActions::mock(),
             labels: Default::default(),
@@ -1149,6 +1166,7 @@ impl Default for State {
             next_timeline_seq: 6,
         };
         state.reconcile_workspace_tabs();
+        state.visit_workspace();
         state
     }
 }
@@ -1187,6 +1205,7 @@ impl State {
         self.plugin_events.clear();
         self.open_menu = None;
         self.workspace_tabs.clear();
+        self.layout = Default::default();
         self.active_tab = ActiveTab::Agent;
         self.next_timeline_seq = 1;
         self.projects.clear();
@@ -1431,10 +1450,59 @@ impl State {
         );
     }
 
+    pub(crate) fn finish_tab_archive(&mut self, id: &str, error: Option<String>) {
+        let Some((ws, index)) = self.pending_archives.remove(id) else {
+            return;
+        };
+        if let Some(message) = error {
+            crate::sidebar_archive::toast(self, message);
+            if let Some(tabs) = self.workspace_tabs.get_mut(&ws) {
+                tabs.insert(
+                    index.min(tabs.len()),
+                    WorkspaceTabSlot::Agent(id.to_owned()),
+                );
+                if self.selected_workspace == ws && self.selected_agent.is_empty() {
+                    self.selected_agent = id.to_owned();
+                    self.sync_composer_owner();
+                    self.notify_selected_agent();
+                }
+            }
+        } else {
+            for workspace in &mut self.workspaces {
+                workspace.agents.retain(|agent| agent.id != id);
+            }
+            if self.live_mode {
+                self.archived_until_removed.insert(id.to_owned());
+            }
+        }
+        self.layout.dirty = true;
+    }
+
+    pub(crate) fn fail_tab_archives(&mut self, reason: &str) {
+        let mut pending: Vec<_> = self
+            .pending_archives
+            .iter()
+            .map(|(id, (_, index))| (*index, id.clone()))
+            .collect();
+        pending.sort();
+        for (_, id) in pending {
+            self.finish_tab_archive(&id, Some(reason.to_owned()));
+        }
+    }
+
     /// Replaces the live directory projection while retaining already-received timeline rows for
     /// agents that survive the replacement. Returns whether the selected agent changed.
     pub(crate) fn replace_live_workspaces(&mut self, mut workspaces: Vec<Workspace>) -> bool {
+        self.archived_until_removed.retain(|id| {
+            workspaces
+                .iter()
+                .flat_map(|ws| &ws.agents)
+                .any(|a| a.id == *id)
+        });
         for workspace in &mut workspaces {
+            workspace
+                .agents
+                .retain(|a| !self.archived_until_removed.contains(&a.id));
             let Some(existing_workspace) = self
                 .workspaces
                 .iter()
@@ -1442,6 +1510,16 @@ impl State {
             else {
                 continue;
             };
+            // The subscription can observe removal before the RPC reply.
+            if !self.pending_archives.is_empty() {
+                for agent in &existing_workspace.agents {
+                    if self.pending_archives.contains_key(&agent.id)
+                        && !workspace.agents.iter().any(|a| a.id == agent.id)
+                    {
+                        workspace.agents.push(agent.clone());
+                    }
+                }
+            }
             for agent in &mut workspace.agents {
                 if let Some(existing_agent) = existing_workspace
                     .agents
@@ -1462,16 +1540,18 @@ impl State {
         self.workspaces = workspaces;
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
-        let selection_valid = self
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.id == self.selected_workspace)
-            .is_some_and(|workspace| {
-                workspace
-                    .agents
-                    .iter()
-                    .any(|agent| agent.id == self.selected_agent)
-            });
+        let restoring = self.restore_layout();
+        let selection_valid = !restoring
+            && self
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == self.selected_workspace)
+                .is_some_and(|workspace| {
+                    workspace
+                        .agents
+                        .iter()
+                        .any(|agent| agent.id == self.selected_agent)
+                });
         if !selection_valid {
             if let Some(workspace) = self
                 .workspaces
@@ -1486,12 +1566,18 @@ impl State {
                 self.selected_agent.clear();
             }
         }
-        if self.selected_workspace != previous_workspace || self.selected_workspace().is_none() {
+        if restoring
+            || self.selected_workspace != previous_workspace
+            || self.selected_workspace().is_none()
+        {
             // Another workspace's tab with the same identity must not become active, and a
             // menu of the workspace that went away must not reopen with the next one.
             self.active_tab = ActiveTab::Agent;
             self.compose.pending_selection = None;
             self.open_menu = None;
+            self.tab_actions = Default::default();
+            self.restore_workspace_tab();
+            self.visit_workspace();
         }
         self.normalize_active_tab();
         self.sync_composer_owner();
@@ -1693,6 +1779,8 @@ impl State {
             .iter()
             .map(|ws| &ws.id)
             .collect::<BTreeSet<_>>();
+        self.layout.dirty = true;
+        self.layout.visits.retain(|id| workspace_ids.contains(id));
         self.workspace_tabs
             .retain(|id, _| workspace_ids.contains(id));
         for workspace in &self.workspaces {
@@ -1700,6 +1788,7 @@ impl State {
             let mut missing = workspace
                 .agents
                 .iter()
+                .filter(|agent| !self.pending_archives.contains_key(&agent.id))
                 .map(|agent| agent.id.as_str())
                 .collect::<BTreeSet<_>>();
             tabs.retain_mut(|slot| match slot {
@@ -1728,6 +1817,11 @@ impl State {
                 }
             }
         }
+        self.layout.selections.retain(|id, tab| {
+            self.workspace_tabs
+                .get(id)
+                .is_some_and(|tabs| tabs.contains(tab))
+        });
     }
 
     fn first_workspace_agent(&self, workspace_id: &str) -> String {
@@ -2397,25 +2491,20 @@ fn entry(
 /// clearing the agent selection when the workspace has no agents. Selecting the workspace that
 /// is already selected keeps its agent and active tab.
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
-    if workspace_id == state.selected_workspace && state.selected_workspace().is_some() {
-        return;
-    }
-    let next = state
-        .workspaces
-        .iter()
-        .find(|workspace| workspace.id == workspace_id)
-        .map(|workspace| {
-            (
-                workspace.id.clone(),
-                state.first_workspace_agent(&workspace.id),
-            )
-        });
-    if let Some((workspace_id, agent_id)) = next {
-        // The user's choice wins over a created agent still waiting to be selected.
+    if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.layout.explicit = true;
+        if workspace_id == state.selected_workspace {
+            state.visit_workspace();
+            return;
+        }
+        state.tab_actions = Default::default();
+        state.remember_workspace_tab();
         state.compose.pending_selection = None;
-        state.selected_workspace = workspace_id;
-        state.selected_agent = agent_id;
+        state.selected_workspace = workspace_id.to_owned();
+        state.selected_agent = state.first_workspace_agent(workspace_id);
         state.active_tab = ActiveTab::Agent;
+        state.restore_workspace_tab();
+        state.visit_workspace();
         state.sync_composer_owner();
         state.retain_selected_workspace_plugin_panels();
         state.notify_selected_agent();
@@ -2430,7 +2519,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .iter()
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
-    if exists {
+    if exists && !state.pending_archives.contains_key(agent_id) {
         state.compose.pending_selection = None;
         // An explicit history selection can open a background agent.
         let tabs = state
@@ -2445,7 +2534,13 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             Some(pending) => *pending = WorkspaceTabSlot::Agent(agent_id.to_owned()),
             None => tabs.push(WorkspaceTabSlot::Agent(agent_id.to_owned())),
         }
+        if state.selected_workspace != workspace_id {
+            state.tab_actions = Default::default();
+        }
+        state.remember_workspace_tab();
+        state.layout.explicit = true;
         state.selected_workspace = workspace_id.to_owned();
+        state.visit_workspace();
         state.selected_agent = agent_id.to_owned();
         state.active_tab = ActiveTab::Agent;
         state.sync_composer_owner();
@@ -2836,7 +2931,9 @@ pub(crate) fn increment_plugin_counter(state: &mut State) {
 
 /// Shows or hides the left sidebar.
 pub(crate) fn toggle_sidebar(state: &mut State) {
-    state.sidebar_open = !state.sidebar_open;
+    if !state.focus_mode() {
+        state.sidebar_open = !state.sidebar_open;
+    }
 }
 
 /// Opens or closes one of the shell's dropdown menus.
@@ -2881,6 +2978,7 @@ fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
         tabs.push(slot);
     }
     state.compose.pending_selection = None;
+    state.layout.dirty = true;
     state.active_tab = ActiveTab::Other(tab);
     state.sync_composer_owner();
 }
@@ -2922,6 +3020,7 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
         .contains(&WorkspaceTabSlot::Other(tab.clone()))
     {
         state.compose.pending_selection = None;
+        state.layout.dirty = true;
         state.active_tab = ActiveTab::Other(tab.clone());
         state.sync_composer_owner();
     }
@@ -2939,6 +3038,7 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     else {
         return;
     };
+    state.layout.dirty = true;
     tabs.remove(index);
     if state.active_tab == ActiveTab::Other(tab.clone()) {
         state.active_tab = match tabs[..index].last() {

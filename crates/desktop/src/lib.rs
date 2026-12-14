@@ -19,15 +19,20 @@ mod live;
 mod plugin_panel;
 mod plugin_view;
 mod scenes;
+mod shortcuts;
+#[cfg(test)]
+mod shortcuts_tests;
 mod sidebar_actions;
 mod sidebar_archive;
 mod sidebar_labels;
 pub mod sidebar_model;
 mod sidebar_rows;
 pub mod state;
+mod tab_menu;
 pub mod theme;
 pub mod timeline;
 mod view;
+mod workspace_switcher;
 
 use std::time::Duration;
 
@@ -39,6 +44,9 @@ pub use state::State;
 /// sidebar first refusal before the focused composer can interrupt a running agent.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     view::view(state, cx).on_key_preview(|state: &mut State, event, tx| {
+        if shortcuts::on_key(state, event, tx) {
+            return true;
+        }
         if event.key != Key::Escape || !tx.focus_within(view::COMPOSER_INPUT_KEY) {
             return false;
         }
@@ -62,6 +70,7 @@ pub fn spec() -> AppSpec<State> {
     AppSpec::<State> {
         scenes: scenes::SCENES,
         on_key: Some(on_key),
+        poll: Some(workspace_switcher::poll),
         families: (SANS_FAMILIES, "ui-monospace"),
         ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
     }
@@ -73,7 +82,14 @@ pub fn spec() -> AppSpec<State> {
 /// which is Rune's `FontSmoothing::Off` on macOS; elsewhere Rune's default already draws without
 /// dilation, as Chromium does there.
 pub fn app(spec: AppSpec<State>) -> App<State> {
-    let app = App::new(spec).titlebar(titlebar());
+    let app = App::new(spec)
+        .titlebar(titlebar())
+        .on_modifiers(workspace_switcher::modifiers)
+        .on_focus(|state, focused, _| {
+            if !focused {
+                state.switcher = None;
+            }
+        });
     #[cfg(target_os = "macos")]
     let app = app.font_smoothing(rune::FontSmoothing::Off);
     app
@@ -94,7 +110,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == Key::Escape && (state.open_menu.is_some() || state.command_center.is_some()) {
         return false;
     }
-    if sidebar_rows::on_key(state, event, tx) {
+    if shortcuts::on_key(state, event, tx) || sidebar_rows::on_key(state, event, tx) {
         return true;
     }
     if event.is_command('l')
@@ -145,7 +161,10 @@ pub fn start() {
     let mut spec = spec();
     if !rune::is_headless() {
         spec.setup = Some(live::setup);
-        spec.poll = Some(live::poll);
+        spec.poll = Some(|state, seconds, tx| {
+            let changed = live::poll(state, seconds, tx);
+            workspace_switcher::poll(state, seconds, tx) || changed
+        });
     }
     app(spec)
         .on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)

@@ -85,11 +85,7 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
                 }),
         );
     if workspace.git_project
-        && let Some(branch) = workspace
-            .branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty() && *b != "HEAD")
+        && let Some(branch) = copyable_branch(workspace)
     {
         let branch = branch.to_owned();
         menu = menu.item(
@@ -97,8 +93,7 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
                 .icon(&icons::COPY)
                 .on_select_tx(move |s: &mut State, tx| {
                     close_row_menu(s);
-                    tx.copy(branch.clone());
-                    toast(s, "ブランチ名をコピーしました");
+                    copy_branch(s, tx, &branch);
                 }),
         );
     }
@@ -199,6 +194,23 @@ pub(crate) fn poll_finder(state: &mut State, tx: &mut Tx) -> bool {
         toast(state, "Couldn't open folder");
     }
     failed
+}
+
+pub(crate) fn copyable_branch(workspace: &Workspace) -> Option<&str> {
+    workspace
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != "HEAD")
+}
+
+pub(crate) fn copy_branch(state: &mut State, tx: &mut Tx, branch: &str) {
+    tx.copy(branch.to_owned());
+    handle(
+        state,
+        WorkspaceActionEvent::Toast("ブランチ名をコピーしました".into()),
+        tx,
+    );
 }
 
 fn begin_rename(state: &mut State, id: &str, tx: &mut Tx) {
@@ -392,6 +404,7 @@ pub(crate) fn disconnect(state: &mut State) {
 pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent, tx: &mut Tx) {
     use WorkspaceActionEvent::*;
     match event {
+        Toast(message) => toast(state, message),
         Features {
             labels,
             pinning,
@@ -467,6 +480,7 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || state.open_menu.is_some()
         || state.row_menu.is_some()
         || archive::confirming(state)
+        || crate::shortcuts::tab_confirming(tx)
         || tx.text_focused()
     {
         return false;

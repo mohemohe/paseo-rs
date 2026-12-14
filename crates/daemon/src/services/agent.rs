@@ -4918,7 +4918,7 @@ async fn handle_session_command(
 ) -> Option<oneshot::Sender<QueueFlushOutcome>> {
     match command {
         SessionCommand::Archive => {
-            let _ = session.close().await;
+            config::retire_provider(inner, agent_id, session).await;
             None
         }
         SessionCommand::SendPrompt {

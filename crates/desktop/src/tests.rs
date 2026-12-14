@@ -871,8 +871,7 @@ fn shell_sidebar_tabs_and_settings_navigation_stay_in_ui_state() {
     assert!(rt.find("tab-plugin-local-example-counter").is_none());
     rt.click("workspace-ws-paseo");
     assert!(rt.find("tab-plugin-local-example-counter").is_some());
-    assert_eq!(rt.state.active_tab, ActiveTab::Agent);
-    rt.click("tab-plugin-local-example-counter");
+    assert!(matches!(rt.state.active_tab, ActiveTab::Other(_)));
     assert!(rt.find("plugin-counter-panel").is_some());
 
     // Settings replaces the shell on its 一般 section; plugins live under ホスト → プラグイン, and
@@ -934,6 +933,125 @@ fn workspace_menu_toggles_and_copies_the_workspace_path() {
 }
 
 #[test]
+fn tab_drag_previews_then_moves_on_release_and_click_selects() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    let before = rt.state.selected_workspace_tabs().to_vec();
+    let ([x, y, w, h], _) = rt.presented("tab-agent-review").unwrap();
+    let ([left, _, width, _], _) = rt.presented("tab-agent-claude").unwrap();
+    let y = y + h / 2.0;
+    let end = left + width / 2.0;
+    rt.pointer_down(x + w / 2.0, y);
+    rt.pointer_move(end, y);
+    rt.frame(0.016);
+    assert!(rt.find("tab-drop-indicator").is_some());
+    assert_eq!(rt.state.selected_workspace_tabs(), before);
+    rt.pointer_up(end, y);
+    rt.frame(0.016);
+    assert!(rt.find("tab-drop-indicator").is_none());
+    assert_eq!(
+        rt.state.selected_workspace_tabs(),
+        [before[1].clone(), before[0].clone()]
+    );
+    assert_eq!(rt.state.selected_agent, "agent-claude");
+    rt.click("tab-agent-review");
+    assert_eq!(rt.state.selected_agent, "agent-review");
+}
+
+#[test]
+fn dragging_across_draft_and_plugin_tabs_can_be_cancelled() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click("new-tab-button");
+    rt.click("new-tab-agent");
+    open_counter_tab(&mut rt);
+    let mut expected = rt.state.selected_workspace_tabs().to_vec();
+    let ([x, y, w, h], _) = rt.presented("tab-agent-claude").unwrap();
+    let ([left, _, width, _], _) = rt.presented("tab-plugin-local-example-counter").unwrap();
+    let y = y + h / 2.0;
+    let end = left + width / 2.0;
+    for cancel in [true, false] {
+        rt.pointer_down(x + w / 2.0, y);
+        rt.pointer_move(end, y);
+        rt.frame(0.016);
+        assert!(rt.find("tab-drop-indicator").is_some());
+        if cancel {
+            rt.cancel_pointer();
+        } else {
+            rt.pointer_up(end, y);
+            expected.rotate_left(1);
+        }
+        rt.frame(0.016);
+        assert!(rt.find("tab-drop-indicator").is_none());
+        assert_eq!(rt.state.selected_workspace_tabs(), expected);
+    }
+}
+
+#[test]
+fn running_ring_holds_27_angles_per_turn() {
+    let turn = crate::view::RING_TURN[1];
+    assert_eq!(turn.at, 0.9);
+    for step in 0..27 {
+        for offset in [0.1, 0.9] {
+            let angle = turn.rotate * turn.easing.eval((step as f32 + offset) / 27.0);
+            assert!((angle.to_degrees() - step as f32 * 360.0 / 27.0).abs() < 0.0001);
+        }
+    }
+}
+
+#[test]
+fn closing_middle_draft_or_panel_selects_right_then_left_at_end() {
+    let mut s = State::default();
+    crate::state::open_new_agent_tab(&mut s);
+    crate::state::open_plugin_panel_tab(&mut s, "plugin", "panel");
+    let panel = s.active_tab.clone();
+    assert!(s.select_workspace_tab_at(2));
+    assert!(s.close_active_tab());
+    assert_eq!(s.active_tab, panel);
+    crate::state::open_new_agent_tab(&mut s);
+    let draft = s.active_tab.clone();
+    assert!(s.select_workspace_tab_at(2));
+    assert!(s.close_active_tab());
+    assert_eq!(s.active_tab, draft);
+    assert!(s.close_active_tab());
+    assert_eq!(s.selected_agent, "agent-review");
+}
+
+#[test]
+fn focus_menu_hides_header_and_exit_restores_it() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click("workspace-menu-button");
+    rt.click("workspace-menu-focus");
+    assert!(rt.state.focus_mode());
+    assert!(rt.find("navigation-pane").is_none());
+    assert!(rt.state.sidebar_open);
+    assert!(rt.find("workspace-header").is_none());
+    assert!(rt.find("workspace-tabs").is_some());
+    rt.click("focus-mode-exit");
+    assert!(!rt.state.focus_mode());
+    assert!(rt.find("workspace-header").is_some());
+    assert!(rt.find("focus-mode-exit").is_none());
+    assert!(rt.find("navigation-pane").is_some());
+
+    rt.click("sidebar-toggle");
+    rt.click("workspace-menu-button");
+    rt.click("workspace-menu-focus");
+    assert!(rt.find("navigation-pane").is_none());
+    rt.click("focus-mode-exit");
+    assert!(rt.find("navigation-pane").is_none());
+    assert!(!rt.state.sidebar_open);
+}
+
+#[test]
+fn claude_logo_in_tab_and_model_selector() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    assert!(rt.find("tab-agent-claude-claude").is_some());
+    assert!(rt.find("composer-model-claude").is_some());
+}
+
+#[test]
 fn agent_tabs_show_and_announce_the_agent_status() {
     let tab_label = |rt: &Runtime<State>, key: &str| {
         rt.elements()
@@ -964,6 +1082,11 @@ fn agent_tabs_show_and_announce_the_agent_status() {
         );
         assert!(rt.find("tab-agent-claude-status").is_some(), "{status}");
         assert!(rt.find("tab-agent-review-status").is_none(), "{status}");
+
+        assert_eq!(
+            rt.find("tab-agent-claude-running-arc").is_some(),
+            status == "実行中"
+        );
 
         // A background agent's state stays visible from another tab.
         rt.click("new-tab-button");
@@ -1007,8 +1130,7 @@ fn closable_tabs_reveal_their_close_control_without_taking_title_width() {
         .expect("draft tab title");
     assert!(!title.text_cut, "the draft tab's title fits its chip");
 
-    // Agent tabs cannot be closed from the desktop yet (upstream archives the agent).
-    assert!(rt.find("tab-agent-claude-close").is_none());
+    assert!(rt.find("tab-agent-claude-close").is_some());
 
     rt.click("tab-new-agent-1-close");
     assert_eq!(rt.state.active_tab, ActiveTab::Agent);
@@ -1099,24 +1221,26 @@ fn reselecting_the_selected_workspace_keeps_its_active_tab() {
 }
 
 #[test]
-fn directory_replacement_resets_the_tab_and_menu_of_a_replaced_workspace() {
+fn directory_replacement_restores_the_destination_tab_and_closes_the_menu() {
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
     let mut workspaces = state.workspaces.clone();
-    // Both workspaces have the same plugin panel open; ws-paseo's is active, with a menu open.
+    // Both workspaces have the same panel open, but ws-plugins last focused a draft.
     crate::state::select_workspace(&mut state, "ws-plugins");
     crate::state::open_plugin_panel_tab(&mut state, "local-example", "counter");
+    crate::state::open_new_agent_tab(&mut state);
+    let draft = state.active_tab.clone();
     crate::state::select_workspace(&mut state, "ws-paseo");
     crate::state::open_plugin_panel_tab(&mut state, "local-example", "counter");
     crate::state::set_open_menu(&mut state, Some(ShellMenu::NewTab));
     assert!(matches!(state.active_tab, ActiveTab::Other(_)));
 
-    // The daemon's directory drops ws-paseo: ws-plugins is selected on its agent tab, and the
+    // The daemon's directory drops ws-paseo: ws-plugins is selected on its draft, and the
     // menu of the workspace that went away does not reopen there.
     workspaces.retain(|workspace| workspace.id != "ws-paseo");
     state.replace_live_workspaces(workspaces);
     assert_eq!(state.selected_workspace, "ws-plugins");
-    assert_eq!(state.active_tab, ActiveTab::Agent);
+    assert_eq!(state.active_tab, draft);
     assert_eq!(state.open_menu, None);
 
     // And no workspace at all closes the menu too.
@@ -2887,4 +3011,198 @@ fn completion_before_history_survives_a_same_epoch_resume_reset_only() {
             .turn_metrics
             .is_empty()
     );
+}
+
+fn tab_menu_runtime(state: State, key: &str) -> Runtime<State> {
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let ([x, y, w, h], _) = rt.presented(key).unwrap();
+    rt.secondary_down(x + w / 2., y + h / 2.);
+    rt.secondary_up(x + w / 2., y + h / 2.);
+    rt.frame(0.2);
+    rt
+}
+
+#[test]
+fn tab_menu_agent_actions_and_boundaries() {
+    let mut rt = tab_menu_runtime(State::default(), "tab-agent-claude");
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.role == "menuitem")
+        .filter_map(|e| e.key)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            "tab-menu-resume",
+            "tab-menu-id",
+            "tab-menu-rename",
+            "tab-menu-left",
+            "tab-menu-right",
+            "tab-menu-others",
+            "tab-menu-close"
+        ]
+    );
+    rt.click("tab-menu-left");
+    assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+    rt.click("tab-menu-right");
+    assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
+    let mut rt = tab_menu_runtime(rt.state, "tab-agent-claude");
+    for key in ["tab-menu-left", "tab-menu-right", "tab-menu-others"] {
+        rt.click(key);
+        assert!(rt.find("tab-menu-close").is_some());
+    }
+}
+
+#[test]
+fn tab_menu_draft_and_plugin() {
+    for plugin in [false, true] {
+        let mut state = State::default();
+        let key = if plugin {
+            crate::state::open_plugin_panel_tab(&mut state, "local-example", "counter");
+            "tab-plugin-local-example-counter"
+        } else {
+            crate::state::open_new_agent_tab(&mut state);
+            "tab-new-agent-1"
+        };
+        let mut rt = tab_menu_runtime(state, key);
+        assert!(rt.find("tab-menu-id").is_none());
+        assert!(rt.find("tab-menu-rename").is_none());
+        assert!(rt.find("tab-menu-resume").is_none());
+        rt.click("tab-menu-right");
+        rt.click("tab-menu-others");
+        assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
+        assert!(rt.find(key).is_some());
+    }
+}
+
+#[test]
+fn tab_menu_copy_and_rename() {
+    let mut s = State::default();
+    s.workspaces[0].agents[0].provider_session_id = Some("provider-id".into());
+    for (key, value) in [
+        ("tab-menu-id", "agent-claude"),
+        ("tab-menu-resume", "claude --resume provider-id"),
+    ] {
+        let clipboard = rune::clipboard::memory();
+        let mut rt = tab_menu_runtime(s, "tab-agent-claude");
+        rt.use_clipboard(&clipboard);
+        rt.click(key);
+        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(value));
+        s = rt.state;
+    }
+    let mut rt = tab_menu_runtime(s, "tab-agent-claude");
+    rt.click("tab-menu-rename");
+    rt.frame(0.2);
+    assert!(rt.find("tab-name").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.focused && e.role == "textbox"),
+        "{:?}",
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.focused)
+            .map(|e| (e.role, e.key))
+            .collect::<Vec<_>>()
+    );
+    type_text(&mut rt, "  new name  ");
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected_agent().unwrap().title, "new name");
+}
+
+#[test]
+fn tab_menu_rename_cancel_and_live_request() {
+    let mut s = State::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.live_mode = true;
+    s.bridge_commands = Some(tx);
+    for key in [Key::Escape, Key::Enter] {
+        let mut rt = tab_menu_runtime(s, "tab-agent-review");
+        rt.click("tab-menu-rename");
+        rt.frame(0.2);
+        type_text(&mut rt, "  Review  ");
+        rt.key(KeyEvent::from(key));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("tab-name").is_none());
+        s = rt.state;
+    }
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [BridgeCommand::RenameAgent {
+            agent_id: "agent-review".into(),
+            name: "Review".into(),
+        }]
+    );
+}
+
+#[test]
+fn tab_menu_close_active_and_confirm_batch() {
+    let mut s = State::default();
+    s.live_mode = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.bridge_commands = Some(tx);
+    assert!(s.close_active_tab());
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
+    );
+    assert_eq!(s.selected_agent, "agent-review");
+    let mut s = State::default();
+    s.workspaces[0].agents[0].turn_open = true;
+    assert!(s.close_active_tab());
+    let mut rt = runtime(s);
+    rt.frame(0.);
+    rt.click("tab-cancel");
+    assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+    crate::state::open_new_agent_tab(&mut rt.state);
+    let mut rt = tab_menu_runtime(rt.state, "tab-new-agent-1");
+    rt.click("tab-menu-left");
+    assert_eq!(rt.state.selected_workspace_tabs().len(), 3);
+    rt.click("tab-archive");
+    assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
+}
+
+#[test]
+fn tab_menu_header_branch() {
+    for branch in [None, Some(" "), Some("HEAD"), Some(" main ")] {
+        let mut s = State::default();
+        s.workspaces[0].branch = branch.map(str::to_owned);
+        let mut rt = runtime(s);
+        rt.frame(0.);
+        rt.click("workspace-menu-button");
+        assert_eq!(
+            rt.find("workspace-menu-copy-branch").is_some(),
+            branch == Some(" main ")
+        );
+    }
+}
+
+#[test]
+fn renaming_another_tab_blocks_close_and_focus_shortcuts() {
+    let mut rt = tab_menu_runtime(State::default(), "tab-agent-review");
+    rt.click("tab-menu-rename");
+    rt.frame(0.2);
+    assert!(rt.find("tab-name").is_some());
+    let tabs = rt.state.selected_workspace_tabs().to_vec();
+    rt.on_key = Some(|s, event, tx| {
+        let handled = crate::on_key(s, event, tx);
+        assert_eq!(handled, event.is_command('w'));
+        handled
+    });
+    for (c, shift) in [('w', false), ('f', true)] {
+        rt.key(KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
+                cmd: true,
+                shift,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.);
+    }
+    assert_eq!(rt.state.selected_workspace_tabs(), tabs);
+    assert!(!rt.state.focus_mode());
 }

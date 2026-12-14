@@ -5,8 +5,7 @@
 //! `ICON_STROKE_WIDTH` of 1.5 on the 24-unit grid. Lucide is ISC licensed (parts derived from
 //! Feather are MIT): see `docs/third-party-notices.md` for the notice.
 //!
-//! The provider glyphs are Lucide too: `ASTERISK` stands for Claude Code and `BOT` for other
-//! agents, in place of upstream's provider logos.
+//! Claude uses the daemon’s monochrome provider artwork.
 
 use rune::Icon;
 
@@ -370,6 +369,13 @@ pub static PLUG: Icon = lucide(
 pub static BLOCKS: Icon = lucide(
     "lucide-blocks",
     r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2"/><rect x="14" y="2" width="8" height="8" rx="1"/></g>"#,
+);
+
+pub static CLAUDE: Icon = Icon::svg("claude", include_str!("../assets/claude-usage-icon.svg"));
+
+pub static RUNNING_ARC: Icon = Icon::svg(
+    "running-arc",
+    r#"<svg viewBox="0 0 12 12"><path d="M6 .75 A5.25 5.25 0 0 1 11.25 6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>"#,
 );
 
 /// Lucide `bot`.

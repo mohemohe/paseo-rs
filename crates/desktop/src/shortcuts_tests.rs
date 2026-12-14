@@ -1,0 +1,354 @@
+use crate::{
+    State,
+    shortcuts::sidebar_workspace_order,
+    sidebar_actions,
+    state::{ActiveTab, MockOutgoingAction, Page, ShellMenu, ThemePreference, Workspace},
+    workspace_switcher as switcher,
+};
+use rune::{Env, Key, KeyEvent, Mods, PhysicalKeyCode, Runtime};
+
+fn runtime(state: State) -> Runtime<State> {
+    let spec = crate::spec();
+    let mut rt = Runtime::new(state, spec.view, spec.size, Env::new(true, 1.0));
+    rt.on_key = spec.on_key;
+    rt.poll = spec.poll;
+    rt.frame(0.);
+    rt
+}
+fn press(rt: &mut Runtime<State>, event: KeyEvent) {
+    rt.key(event);
+    rt.frame(0.);
+}
+
+fn cmd(c: char) -> KeyEvent {
+    KeyEvent {
+        key: Key::Command(c.to_ascii_lowercase()),
+        mods: Mods {
+            cmd: true,
+            shift: c.is_ascii_uppercase() || matches!(c, '{' | '}'),
+            ..Default::default()
+        },
+    }
+}
+fn alt(c: char) -> KeyEvent {
+    let mut e = cmd(c);
+    e.mods.alt = true;
+    e
+}
+fn tab(shift: bool) -> KeyEvent {
+    KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            ctrl: true,
+            shift,
+            ..Default::default()
+        },
+    }
+}
+fn release(rt: &mut Runtime<State>) {
+    rt.update(|s, tx| switcher::modifiers(s, Mods::default(), tx));
+    rt.frame(0.);
+}
+
+#[test]
+fn visible_order_and_workspace_shortcuts() {
+    let mut s = State::default();
+    s.workspaces = (0..12)
+        .map(|n| Workspace {
+            id: n.to_string(),
+            project_id: "project".into(),
+            background: n == 11,
+            pinned_at: (n == 10).then(|| "2026-01-01T00:00:00Z".into()),
+            server_status: crate::sidebar_model::StatusBucket::Done,
+            ..Default::default()
+        })
+        .collect();
+    s.selected_workspace = "9".into();
+    let order = sidebar_workspace_order(&s);
+    assert_eq!(order.len(), 9);
+    assert_eq!(&order[..2], ["10", "9"]);
+    assert!(!order.contains(&"11".to_string()));
+    s.expanded_groups.insert("project".into());
+    assert_eq!(sidebar_workspace_order(&s).len(), 11);
+
+    let mut rt = runtime(State::default());
+    let ids = sidebar_workspace_order(&rt.state);
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    press(&mut rt, cmd('2'));
+    assert_eq!(rt.state.selected_workspace, ids[1]);
+    press(&mut rt, cmd('1'));
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+    press(&mut rt, cmd('['));
+    assert_eq!(rt.state.selected_workspace, *ids.last().unwrap());
+    press(&mut rt, cmd(']'));
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+    rt.state.selected_workspace.clear();
+    press(&mut rt, cmd('['));
+    assert_eq!(rt.state.selected_workspace, *ids.last().unwrap());
+    rt.state.selected_workspace.clear();
+    press(&mut rt, cmd(']'));
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+}
+
+#[test]
+fn shell_shortcuts_from_composer() {
+    let mut rt = runtime(State::default());
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    press(&mut rt, cmd('P'));
+    assert!(rt.state.selected_workspace().unwrap().pinned_at.is_some());
+    press(&mut rt, cmd('P'));
+    assert!(rt.state.selected_workspace().unwrap().pinned_at.is_none());
+    press(&mut rt, cmd('o'));
+    assert!(
+        rt.state
+            .outgoing_actions
+            .contains(&MockOutgoingAction::AddProjectRequested)
+    );
+    press(&mut rt, cmd('F'));
+    assert!(rt.state.focus_mode());
+    for expected in [
+        ThemePreference::Light,
+        ThemePreference::Dark,
+        ThemePreference::System,
+    ] {
+        press(&mut rt, alt('t'));
+        assert_eq!(rt.state.theme_preference, expected);
+    }
+    press(&mut rt, cmd(','));
+    assert_eq!(rt.state.page, Page::Settings);
+    rt.frame(0.);
+    press(&mut rt, cmd(','));
+    assert_eq!(rt.state.page, Page::Workspace);
+}
+
+#[test]
+fn tab_shortcuts_and_close_consumption() {
+    let mut rt = runtime(State::default());
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    press(&mut rt, cmd('t'));
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::NewTab));
+    rt.repeat_key(cmd('t'));
+    rt.frame(0.);
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::NewTab));
+    press(&mut rt, cmd('t'));
+    assert!(rt.state.open_menu.is_none());
+    press(&mut rt, cmd('A'));
+    let draft = rt.state.active_tab.clone();
+    assert!(matches!(draft, ActiveTab::Other(_)));
+    press(&mut rt, cmd('}'));
+    assert_eq!(rt.state.selected_agent, "agent-claude");
+    let mut prev = cmd('[');
+    prev.mods.shift = true;
+    press(&mut rt, prev);
+    assert_eq!(rt.state.active_tab, draft);
+    press(&mut rt, alt('9'));
+    assert_eq!(rt.state.active_tab, draft);
+    rt.key_with(alt('™'), PhysicalKeyCode::Digit2, Some('2'));
+    rt.frame(0.);
+    assert_eq!(rt.state.selected_agent, "agent-review");
+    press(&mut rt, alt('3'));
+    assert_eq!(rt.state.active_tab, draft);
+    press(&mut rt, cmd('w'));
+    assert_ne!(rt.state.active_tab, draft);
+    rt.update(|s, tx| {
+        s.selected_workspace.clear();
+        s.selected_agent.clear();
+        assert!(crate::on_key(s, &cmd('w'), tx));
+        s.page = Page::Settings;
+        assert!(!crate::on_key(s, &cmd('w'), tx));
+    });
+}
+
+#[test]
+fn exact_modifiers_and_command_center_guard() {
+    let mut rt = runtime(State::default());
+    rt.update(|s, tx| {
+        for e in [alt('w'), alt('P'), cmd('W'), cmd('O'), cmd('T')] {
+            assert!(!crate::on_key(s, &e, tx));
+        }
+        sidebar_actions::toggle_command_center(s);
+        let tabs = s.selected_workspace_tabs().to_vec();
+        assert!(crate::on_key(s, &cmd('w'), tx));
+        assert_eq!(s.selected_workspace_tabs(), tabs);
+        for e in "12[]Po,tA{}F"
+            .chars()
+            .map(cmd)
+            .chain([alt('t'), alt('1'), tab(false), tab(true)])
+        {
+            assert!(!crate::on_key(s, &e, tx));
+        }
+    });
+    rt.frame(0.);
+    press(&mut rt, cmd('F'));
+    assert!(!rt.state.focus_mode());
+}
+
+#[test]
+fn switcher_mru_recency_limit_and_filter() {
+    let mut s = State::default();
+    sidebar_actions::open_workspace(&mut s, "ws-plugins");
+    sidebar_actions::open_workspace(&mut s, "ws-paseo");
+    for n in 1..=6 {
+        s.workspaces.push(Workspace {
+            id: n.to_string(),
+            activity_at: Some(format!("2099-01-0{n}T00:00:00Z")),
+            background: n == 6,
+            archiving_at: (n == 5).then(String::new),
+            ..Default::default()
+        });
+    }
+    assert_eq!(
+        switcher::candidates(&s),
+        ["ws-paseo", "ws-plugins", "4", "3", "2"]
+    );
+}
+
+#[test]
+fn switcher_delay_release_reverse_wrap_and_escape() {
+    let mut rt = runtime(State::default());
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    let ids = switcher::candidates(&rt.state);
+    press(&mut rt, tab(false));
+    rt.frame(0.100);
+    assert!(rt.find("workspace-switcher").is_none());
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+    rt.frame(0.011);
+    assert!(rt.find("workspace-switcher").is_some());
+    rt.update(|s, tx| {
+        switcher::modifiers(
+            s,
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            tx,
+        )
+    });
+    assert!(rt.state.switcher.is_some());
+    release(&mut rt);
+    assert_eq!(rt.state.selected_workspace, ids[1]);
+    let ids = switcher::candidates(&rt.state);
+    press(&mut rt, tab(true));
+    release(&mut rt);
+    assert_eq!(rt.state.selected_workspace, *ids.last().unwrap());
+    let ids = switcher::candidates(&rt.state);
+    press(&mut rt, tab(true));
+    press(&mut rt, tab(false));
+    rt.frame(0.);
+    assert!(rt.find("workspace-switcher").is_some());
+    release(&mut rt);
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+    press(&mut rt, tab(false));
+    press(
+        &mut rt,
+        KeyEvent {
+            key: Key::Escape,
+            mods: tab(false).mods,
+        },
+    );
+    assert!(rt.state.switcher.is_none());
+    release(&mut rt);
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+}
+
+#[test]
+fn switcher_revalidates_frozen_target() {
+    let mut rt = runtime(State::default());
+    let ids = switcher::candidates(&rt.state);
+    press(&mut rt, tab(false));
+    rt.state.workspaces.retain(|w| w.id != ids[1]);
+    release(&mut rt);
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+    rt.state.workspaces.retain(|w| w.id == ids[0]);
+    press(&mut rt, tab(false));
+    assert!(rt.state.switcher.is_none());
+}
+
+#[test]
+fn tab_confirmation_blocks_shortcuts_and_workspace_archive() {
+    let mut rt = runtime(State::default());
+    rt.state.agent_by_id_mut("agent-claude").unwrap().turn_open = true;
+    press(&mut rt, cmd('w'));
+    rt.on_key = Some(|s, event, tx| {
+        assert!(crate::shortcuts::tab_confirming(tx));
+        let handled = crate::on_key(s, event, tx);
+        assert_eq!(handled, event.is_command('w'));
+        handled
+    });
+    let mut archive = cmd('A');
+    archive.key = Key::Backspace;
+    for event in [archive, cmd('F'), cmd('t'), tab(false), cmd('w')] {
+        press(&mut rt, event);
+    }
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+    assert!(!rt.state.focus_mode());
+    assert!(rt.state.open_menu.is_none());
+    assert!(rt.state.switcher.is_none());
+}
+
+#[test]
+fn new_tab_requires_a_mounted_rail() {
+    let mut rt = runtime(State::default());
+    rt.update(|s, tx| {
+        crate::composer::open_workspace_form(s);
+        assert!(matches!(
+            s.active_tab,
+            ActiveTab::Other(crate::state::WorkspaceTab::NewWorkspace { .. })
+        ));
+        assert!(!crate::on_key(s, &cmd('t'), tx));
+        assert!(s.open_menu.is_none());
+        s.selected_workspace.clear();
+        s.active_tab = ActiveTab::Agent;
+        assert!(!crate::on_key(s, &cmd('t'), tx));
+    });
+}
+
+#[test]
+fn held_close_and_toggle_shortcuts_do_not_repeat() {
+    let mut rt = runtime(State::default());
+    crate::state::open_new_agent_tab(&mut rt.state);
+    press(&mut rt, cmd('w'));
+    let tabs = rt.state.selected_workspace_tabs().to_vec();
+    assert_eq!(tabs.len(), 2);
+    let theme = rt.state.theme_preference;
+    for event in [cmd('w'), cmd('P'), cmd(','), cmd('F'), alt('t')] {
+        rt.repeat_key(event);
+        rt.frame(0.);
+    }
+    assert_eq!(rt.state.selected_workspace_tabs(), tabs);
+    assert!(rt.state.selected_workspace().unwrap().pinned_at.is_none());
+    assert_eq!(rt.state.page, Page::Workspace);
+    assert!(!rt.state.focus_mode());
+    assert_eq!(rt.state.theme_preference, theme);
+}
+
+#[test]
+fn workspace_archive_confirmation_blocks_tab_shortcuts() {
+    let mut s = State::default();
+    s.workspaces[0].kind = crate::state::WorkspaceKind::Worktree;
+    s.workspaces[0].git.as_mut().unwrap().is_dirty = true;
+    crate::sidebar_archive::shortcut(&mut s);
+    assert!(crate::sidebar_archive::confirming(&s));
+    let mut rt = runtime(s);
+    rt.update(|s, tx| {
+        let tabs = s.selected_workspace_tabs().to_vec();
+        assert!(crate::on_key(s, &cmd('w'), tx));
+        assert!(!crate::on_key(s, &cmd('F'), tx));
+        assert_eq!(s.selected_workspace_tabs(), tabs);
+    });
+}
+
+#[test]
+fn entering_focus_mode_dismisses_only_header_menus() {
+    let mut s = State::default();
+    for menu in [ShellMenu::Workspace, ShellMenu::Git, ShellMenu::Editor] {
+        s.open_menu = Some(menu);
+        s.toggle_focus_mode();
+        assert!(s.open_menu.is_none());
+        s.toggle_focus_mode();
+        assert!(s.open_menu.is_none());
+    }
+    s.open_menu = Some(ShellMenu::NewTab);
+    s.toggle_focus_mode();
+    assert_eq!(s.open_menu, Some(ShellMenu::NewTab));
+}

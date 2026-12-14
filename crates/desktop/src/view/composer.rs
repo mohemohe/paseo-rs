@@ -833,7 +833,15 @@ fn model_menu(
     let glyph = if view.model_loading {
         &icons::LOADER_CIRCLE
     } else {
-        &icons::ASTERISK
+        super::workspace::provider_icon(match &view.target {
+            ControlTarget::Agent { provider, .. } => provider,
+            ControlTarget::Draft(key) => state
+                .compose
+                .drafts
+                .get(key)
+                .and_then(|draft| draft.fork.as_ref())
+                .map_or(composer::PROVIDER_CLAUDE, |fork| fork.provider.as_str()),
+        })
     };
     let help = if density.folded() {
         "エージェント設定"
@@ -842,7 +850,9 @@ fn model_menu(
     };
     let trigger = control_pill(
         "composer-model",
-        icon(glyph, metrics::ICON_MD).color(t.foreground_muted),
+        icon(glyph, metrics::ICON_MD)
+            .key(format!("composer-model-{}", glyph.name))
+            .color(t.foreground_muted),
         view.model_label.clone(),
         help,
         open,

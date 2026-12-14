@@ -1,0 +1,177 @@
+//! Desktop shortcut dispatch, shared by root preview and the application fallback.
+use crate::{
+    State, sidebar_actions,
+    sidebar_model::{group_visibility, sidebar_groups},
+    state::{self, ActiveTab, Page, ShellMenu, WorkspaceTab},
+    workspace_switcher,
+};
+use rune::{Chord, Key, KeyEvent, Tx};
+use std::sync::LazyLock;
+
+pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
+    let groups = sidebar_groups(&state.workspaces, &state.projects);
+    let pinned = (sidebar_actions::PINNED_GROUP, true, &groups.pinned);
+    std::iter::once(pinned)
+        .chain(
+            groups
+                .projects
+                .iter()
+                .map(|g| (g.key.as_str(), false, &g.workspaces)),
+        )
+        .flat_map(|(key, pinned, rows)| {
+            let group = group_visibility(
+                rows,
+                pinned,
+                state.expanded_groups.contains(key),
+                &state.selected_workspace,
+            );
+            group.leading.into_iter().chain(group.visible)
+        })
+        .map(|w| w.id.clone())
+        .collect()
+}
+
+fn adjacent(state: &mut State, reverse: bool) {
+    let rows = sidebar_workspace_order(state);
+    let n = rows.len();
+    if n == 0 {
+        return;
+    }
+    let current = rows.iter().position(|id| *id == state.selected_workspace);
+    let index = if reverse {
+        (current.unwrap_or(0) + n - 1) % n
+    } else {
+        current.map_or(0, |i| (i + 1) % n)
+    };
+    sidebar_actions::open_workspace(state, &rows[index]);
+}
+
+enum Action {
+    Workspace(usize),
+    Adjacent(bool),
+    Switch(bool),
+    Pin,
+    Project,
+    Settings,
+    Theme,
+    NewTab,
+    Draft,
+    AdjacentTab(isize),
+    Tab(usize),
+    Close,
+    Focus,
+}
+
+use Action::*;
+static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
+    let mut bindings = [
+        ("ctrl+tab", Switch(false)),
+        ("ctrl+shift+tab", Switch(true)),
+        ("mod+[", Adjacent(true)),
+        ("mod+]", Adjacent(false)),
+        ("mod+shift+p", Pin),
+        ("mod+o", Project),
+        ("mod+,", Settings),
+        ("mod+alt+t", Theme),
+        ("mod+t", NewTab),
+        ("mod+shift+a", Draft),
+        ("mod+shift+[", AdjacentTab(-1)),
+        ("mod+shift+]", AdjacentTab(1)),
+        ("mod+w", Close),
+        ("mod+shift+f", Focus),
+    ]
+    .into_iter()
+    .map(|(spec, action)| (Chord::parse(spec).unwrap(), action))
+    .collect::<Vec<_>>();
+    for n in 1..=9 {
+        bindings.push((Chord::parse(&format!("mod+{n}")).unwrap(), Workspace(n - 1)));
+        bindings.push((Chord::parse(&format!("mod+alt+{n}")).unwrap(), Tab(n - 1)));
+    }
+    bindings
+});
+
+pub(crate) fn tab_confirming(tx: &Tx) -> bool {
+    // Rune traps focus in the mounted tab archive dialog.
+    tx.focus_within("tab-confirm-layer")
+}
+
+pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.command_center.is_some()
+        || tab_confirming(tx)
+        || tx.focus_within("tab-rename-dialog-layer")
+        || crate::sidebar_archive::confirming(state)
+    {
+        state.switcher = None;
+        // Declining ⌘W lets macOS close the window.
+        return state.page == Page::Workspace
+            && !event.mods.shift
+            && BINDINGS
+                .iter()
+                .any(|(chord, action)| matches!(action, Close) && chord.matches_tx(event, tx));
+    }
+    // Ctrl and possibly Shift are still down while cancelling a reverse step.
+    if event.key == Key::Escape && state.switcher.take().is_some() {
+        return true;
+    }
+    // Rune also accepts implicit Shift for punctuation. Keep [ and ⇧[ distinct.
+    let Some((_, action)) = BINDINGS.iter().find(|(chord, _)| {
+        chord.has(rune::ChordMod::Shift) == event.mods.shift && chord.matches_tx(event, tx)
+    }) else {
+        return false;
+    };
+    if tx.key_repeat() {
+        match action {
+            Close => return state.page == Page::Workspace,
+            Pin | Settings | Focus | Theme => return true,
+            _ => {}
+        }
+    }
+    match *action {
+        Switch(reverse) => workspace_switcher::step(state, reverse, tx),
+        Workspace(index) => {
+            if let Some(id) = sidebar_workspace_order(state).get(index) {
+                sidebar_actions::open_workspace(state, id);
+            }
+        }
+        Adjacent(reverse) => adjacent(state, reverse),
+        Pin => {
+            if let Some(ws) = state.selected_workspace() {
+                sidebar_actions::set_workspace_pinned(
+                    state,
+                    &ws.id.clone(),
+                    ws.pinned_at.is_none(),
+                );
+            }
+        }
+        Project => sidebar_actions::add_project(state),
+        Settings => state.toggle_settings(),
+        Theme => state.cycle_theme_preference(),
+        Focus => state.toggle_focus_mode(),
+        _ if state.page != Page::Workspace => return false,
+        NewTab
+            if state.selected_workspace().is_none()
+                || matches!(
+                    state.active_tab,
+                    ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+                ) =>
+        {
+            return false;
+        }
+        NewTab if tx.key_repeat() => return true,
+        NewTab => state::set_open_menu(
+            state,
+            (state.open_menu != Some(ShellMenu::NewTab)).then_some(ShellMenu::NewTab),
+        ),
+        Draft => state::open_new_agent_tab(state),
+        AdjacentTab(delta) => {
+            state.select_adjacent_workspace_tab(delta);
+        }
+        Tab(index) => {
+            state.select_workspace_tab_at(index);
+        }
+        Close => {
+            state.close_active_tab();
+        }
+    }
+    true
+}

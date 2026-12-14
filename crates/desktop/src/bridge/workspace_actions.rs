@@ -44,6 +44,7 @@ pub enum WorkspaceAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceActionEvent {
+    Toast(String),
     Features {
         labels: bool,
         pinning: bool,

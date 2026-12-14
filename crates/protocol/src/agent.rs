@@ -3665,6 +3665,14 @@ pub enum QueuedDeliveryStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentArchivedPayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub archived_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentActionAck {
     pub request_id: String,
     pub agent_id: String,

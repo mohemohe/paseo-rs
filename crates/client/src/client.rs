@@ -726,6 +726,39 @@ impl DaemonClient {
         }
     }
 
+    pub async fn archive_agent(
+        &mut self,
+        agent_id: &str,
+    ) -> Result<paseo_protocol::AgentArchivedPayload, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::ArchiveAgent {
+            request_id: request_id.clone(),
+            agent_id: agent_id.into(),
+        };
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentArchived { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol("expected agent_archived")),
+        }
+    }
+
+    pub async fn update_agent(
+        &mut self,
+        agent_id: &str,
+        name: &str,
+    ) -> Result<paseo_protocol::AgentActionAck, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::UpdateAgent {
+            request_id: request_id.clone(),
+            agent_id: agent_id.into(),
+            name: Some(name.into()),
+            labels: None,
+        };
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::UpdateAgentResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol("expected update_agent_response")),
+        }
+    }
+
     /// Receive the next session message from the daemon, skipping non-session
     /// frames (pongs, binary frames). No timeout is applied here; callers wrap
     /// the call in their own deadline. Unlike `request`, this returns
@@ -1899,6 +1932,38 @@ mod tests {
 
     fn session_frame(message: Value) -> String {
         serde_json::json!({ "type": "session", "message": message }).to_string()
+    }
+
+    #[tokio::test]
+    async fn agent_tab_actions_correlate_replies() {
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            assert!(!id.is_empty());
+            assert_eq!(request["message"]["agentId"], "a");
+            let reply = match kind {
+                "update_agent_request" => {
+                    assert_eq!(request["message"]["name"], "New");
+                    serde_json::json!({"type":"update_agent_response","payload":{
+                        "agentId":"a","requestId":id,"accepted":true,"error":null
+                    }})
+                }
+                "archive_agent_request" => serde_json::json!({"type":"agent_archived","payload":{
+                    "agentId":"a","requestId":id,"archivedAt":"2026-01-01T00:00:00.000Z"
+                }}),
+                _ => panic!("unexpected request {kind}"),
+            };
+            vec![pong("unrelated"), session_frame(reply)]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let ack = client.update_agent("a", "New").await.unwrap();
+        assert!(ack.accepted);
+        let archived = client.archive_agent("a").await.unwrap();
+        assert_eq!(archived.archived_at, "2026-01-01T00:00:00.000Z");
+        assert_ne!(ack.request_id, archived.request_id);
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

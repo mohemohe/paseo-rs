@@ -501,6 +501,28 @@ pub enum SessionInboundMessage {
     ResumeAgent(Box<ResumeAgentRequestPayload>),
     #[serde(rename = "refresh_agent_request")]
     RefreshAgent(Box<RefreshAgentRequestPayload>),
+    #[serde(rename = "archive_agent_request")]
+    ArchiveAgent {
+        request_id: String,
+        agent_id: String,
+    },
+    #[serde(rename = "update_agent_request")]
+    UpdateAgent {
+        request_id: String,
+        agent_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        name: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        labels: Option<BTreeMap<String, String>>,
+    },
     #[serde(rename = "cancel_agent_request")]
     CancelAgent {
         #[serde(
@@ -735,6 +757,8 @@ pub enum SessionOutboundMessage {
     AgentConfigApplyResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent.detach.response")]
     AgentDetachResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent_archived")]
+    AgentArchived { payload: Box<AgentArchivedPayload> },
     #[serde(rename = "update_agent_response")]
     UpdateAgentResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent_update")]
@@ -2946,6 +2970,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "send_agent_message_request"
                         | "resume_agent_request"
                         | "refresh_agent_request"
+                        | "archive_agent_request"
+                        | "update_agent_request"
                         | "cancel_agent_request"
                         | "agent_permission_response"
                         | "agent.timeline.set_subscription.request"
@@ -3033,6 +3059,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "set_agent_feature_response"
                     | "agent.config.apply.response"
                     | "agent.detach.response"
+                    | "agent_archived"
                     | "update_agent_response"
                     | "agent_update"
                     | "agent_stream"
@@ -3334,6 +3361,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
