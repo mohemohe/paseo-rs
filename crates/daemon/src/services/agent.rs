@@ -1494,10 +1494,16 @@ impl AgentService {
         };
         let agent_ids: BTreeSet<String> = request.agent_ids.into_iter().collect();
         register_delivery_connection(self.inner.clone(), ctx).await;
-        ctx.add_timeline_subscription(&ids, agent_ids.clone());
         let release = ctx.timeline_subscription_release(ids.id.clone());
         let subscription_id = ctx.owned_frame_tag(&ids.response_id);
-        for displaced in ctx.register_subscription(TIMELINES_SUBSCRIPTION_FAMILY, ids, release) {
+        for displaced in ctx.register_subscription_with_publish(
+            TIMELINES_SUBSCRIPTION_FAMILY,
+            ids.clone(),
+            release,
+            || {
+                ctx.add_timeline_subscription(&ids, agent_ids.clone());
+            },
+        ) {
             displaced().await;
         }
         ctx.send_session(
@@ -1536,10 +1542,16 @@ impl AgentService {
             }
         };
         register_delivery_connection(self.inner.clone(), ctx).await;
-        ctx.add_event_subscription(&ids, request.events.into_iter().collect());
         let release = ctx.event_subscription_release(ids.id.clone());
         let subscription_id = ctx.owned_frame_tag(&ids.response_id);
-        for displaced in ctx.register_subscription(EVENTS_SUBSCRIPTION_FAMILY, ids, release) {
+        for displaced in ctx.register_subscription_with_publish(
+            EVENTS_SUBSCRIPTION_FAMILY,
+            ids.clone(),
+            release,
+            || {
+                ctx.add_event_subscription(&ids, request.events.into_iter().collect());
+            },
+        ) {
             displaced().await;
         }
         ctx.send_session(

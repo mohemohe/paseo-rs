@@ -171,6 +171,7 @@ impl SubscriptionRegistry {
         release: SubscriptionReleaseHandle,
         legacy: bool,
         receipt: u64,
+        publish: impl FnOnce(),
     ) -> Vec<SubscriptionReleaseHandle> {
         let mut state = self
             .state
@@ -205,6 +206,8 @@ impl SubscriptionRegistry {
         ) {
             displaced.push(previous.release);
         }
+        // Publish only accepted owners, before a concurrent release can remove them.
+        publish();
         displaced
     }
 
@@ -556,12 +559,24 @@ impl SessionContext {
         ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
     ) -> Vec<SubscriptionReleaseHandle> {
+        self.register_subscription_with_publish(family, ids, release, || {})
+    }
+
+    /// Publication runs synchronously under the registry lock. Only touch the stream table.
+    pub(crate) fn register_subscription_with_publish(
+        &self,
+        family: &'static str,
+        ids: OwnedSubscriptionIds,
+        release: SubscriptionReleaseHandle,
+        publish: impl FnOnce(),
+    ) -> Vec<SubscriptionReleaseHandle> {
         self.subscriptions.register(
             family,
             ids,
             release,
             !self.owned_subscriptions(),
             self.receipt,
+            publish,
         )
     }
 
@@ -1497,7 +1512,11 @@ mod subscription_ownership_tests {
                     tx.send(()).unwrap();
                 })
             });
-            for release in earlier.register_subscription(family, old.clone(), cleanup) {
+            for release in
+                earlier.register_subscription_with_publish(family, old.clone(), cleanup, || {
+                    panic!("published stale subscription")
+                })
+            {
                 release().await;
             }
             rx.try_recv().expect("the stale owner was cleaned up");
@@ -1521,10 +1540,10 @@ mod subscription_ownership_tests {
         let ctx = SessionContext::new(2, outbound, disconnect);
         ctx.set_owned_subscriptions(true);
         let ids = ctx.begin_subscription("subscribe", None).unwrap();
-        ctx.add_timeline_subscription(&ids, BTreeSet::from(["agent".into()]));
         let release = ctx.timeline_subscription_release(ids.id.clone());
         assert!(
-            ctx.register_subscription("timelines", ids.clone(), release)
+            ctx.register_subscription_with_publish("timelines", ids.clone(), release, || ctx
+                .add_timeline_subscription(&ids, BTreeSet::from(["agent".into()])))
                 .is_empty()
         );
         let deliveries = ctx.timeline_subscriptions_for("agent");
