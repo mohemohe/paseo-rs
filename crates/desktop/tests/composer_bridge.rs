@@ -39,18 +39,11 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "support/fake_claude.rs"]
+mod fake_claude;
 
 fn png_bytes() -> Vec<u8> {
-    // Decoded by hand: the desktop has no base64 decoder, and the bytes are fixed.
+    // Decode the fixed fixture independently of the bridge.
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bits = 0u32;
     let mut count = 0;
@@ -95,7 +88,7 @@ impl Fixture {
 
     /// A fixture whose fake Claude runs `script` (`PASEO_FAKE_CLAUDE_SCRIPT`).
     async fn start_with_script(script: &str) -> Option<Self> {
-        let Some(fake_claude) = fake_claude_path() else {
+        let Ok(fake_claude) = fake_claude::find() else {
             eprintln!(
                 "skipping composer bridge test: paseo-agent-fake-claude is not present next to the test target directory"
             );
@@ -667,6 +660,45 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     assert!(has_text(&blocks, "what failed?"), "{blocks:?}");
     assert!(blocks.contains(&image_block()), "{blocks:?}");
     assert!(has_text(&blocks, &file.path), "{blocks:?}");
+
+    fixture.send(BridgeCommand::SelectAgent { agent_id });
+    let history = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::AgentTimelineHistory { entries, .. }
+            if entries.iter().any(|entry| !entry.images.is_empty()))
+    });
+    let BridgeEvent::AgentTimelineHistory { entries, .. } = history else {
+        unreachable!()
+    };
+    let path = entries
+        .iter()
+        .flat_map(|entry| &entry.images)
+        .next()
+        .expect("sent image")
+        .path
+        .clone();
+    let fetch = |path: &str| {
+        fixture.send(BridgeCommand::FetchMessageImage {
+            path: path.to_owned(),
+        });
+        wait_for_event(&fixture.bridge.events, |event| {
+            matches!(
+                event,
+                BridgeEvent::MessageImageLoaded { .. } | BridgeEvent::MessageImageFailed { .. }
+            )
+        })
+    };
+    assert_eq!(
+        fetch(&path),
+        BridgeEvent::MessageImageLoaded {
+            path,
+            bytes: png_bytes(),
+        }
+    );
+    // File explorer returns UTF-8 for the text attachment, not image bytes.
+    assert_eq!(
+        fetch(&file.path),
+        BridgeEvent::MessageImageFailed { path: file.path }
+    );
 
     fixture.shutdown().await;
 }

@@ -630,8 +630,16 @@ impl ConfigOverlay {
 
 /// A thumbnail's pixels, with the decode handle that fills them.
 pub(crate) struct Thumbnail {
-    _image: Option<Image>,
+    image: Option<Image>,
     pub(crate) pixels: Pixels,
+}
+
+impl Thumbnail {
+    pub(crate) fn failed(&self) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|image| image.error().is_some() || image.is_not_found())
+    }
 }
 
 /// A sent message's text and attachments: shown as a user row at the end of its agent's
@@ -779,6 +787,8 @@ pub struct ComposerStore {
     pub(crate) thumbnails: HashMap<u64, Thumbnail>,
     /// Thumbnails of the uploaded images timeline prompts list, by their path.
     pub(crate) message_thumbnails: HashMap<String, Thumbnail>,
+    fetching_images: HashSet<String>,
+    retry_images: HashSet<String>,
     pub(crate) image_cache: Rc<ImageCache>,
     picked_sender: Sender<PickedFiles>,
     picked: Receiver<PickedFiles>,
@@ -812,6 +822,8 @@ impl Default for ComposerStore {
             drop_hover: false,
             thumbnails: HashMap::new(),
             message_thumbnails: HashMap::new(),
+            fetching_images: HashSet::new(),
+            retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
             picked_sender,
             picked,
@@ -891,6 +903,8 @@ impl ComposerStore {
         self.drop_hover = false;
         self.thumbnails.clear();
         self.message_thumbnails.clear();
+        self.fetching_images.clear();
+        self.retry_images.clear();
     }
 
     /// Forgets everything a closed draft kept besides its text: its attachments, choices and
@@ -1847,6 +1861,7 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 
 /// The connection dropped: nothing in flight will be answered.
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
+    state.compose.retry_images.extend(state.compose.fetching_images.drain());
     let reverted = !state.compose.overlays.is_empty();
     state.compose.overlays.clear();
     state.compose.drop_hover = false;
@@ -2025,7 +2040,7 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
                 id,
                 Thumbnail {
                     pixels: image.pixels().clone(),
-                    _image: Some(image),
+                    image: Some(image),
                 },
             );
             push_attachment(
@@ -2129,7 +2144,7 @@ pub(crate) fn add_image_bytes(state: &mut State, png: Arc<[u8]>) {
         id,
         Thumbnail {
             pixels: image.pixels().clone(),
-            _image: Some(image),
+            image: Some(image),
         },
     );
     push_attachment(
@@ -2160,7 +2175,7 @@ pub(crate) fn add_image_with_pixels(
     state.compose.thumbnails.insert(
         id,
         Thumbnail {
-            _image: None,
+            image: None,
             pixels,
         },
     );
@@ -2960,9 +2975,52 @@ pub(crate) fn pending_rows<'a>(state: &'a State, agent_id: &str) -> Vec<PendingR
         .collect()
 }
 
-/// Starts decoding the thumbnails of the uploaded images that `entries`' prompts list. The
-/// daemon names where it stored each image; one on this machine is read from there, others keep
-/// their empty frame.
+fn request_message_image(state: &mut State, path: String) {
+    if state.live_mode {
+        if !state.compose.fetching_images.insert(path.clone()) {
+            return;
+        }
+        if state.bridge_commands.as_ref().is_some_and(|commands| {
+            commands.send(BridgeCommand::FetchMessageImage { path: path.clone() }).is_ok()
+        }) {
+            return;
+        }
+        state.compose.fetching_images.remove(&path);
+    }
+    cache_message_image(state, path, None);
+}
+
+pub(crate) fn retry_message_images(state: &mut State) {
+    for path in std::mem::take(&mut state.compose.retry_images) {
+        request_message_image(state, path);
+    }
+}
+
+pub(crate) fn finish_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
+    if state.compose.fetching_images.remove(&path) {
+        if bytes.is_none() {
+            // A composer socket can fail just before the event connection disconnects.
+            state.compose.retry_images.insert(path.clone());
+        }
+        cache_message_image(state, path, bytes);
+    }
+}
+
+fn cache_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
+    let cache = &state.compose.image_cache;
+    let image = match bytes {
+        Some(bytes) => cache.load_scaled(bytes, THUMBNAIL_POINTS, THUMBNAIL_SCALE),
+        None => cache.file_scaled(Path::new(&path), THUMBNAIL_POINTS, THUMBNAIL_SCALE),
+    };
+    state.compose.message_thumbnails.insert(
+        path,
+        Thumbnail {
+            pixels: image.pixels().clone(),
+            image: Some(image),
+        },
+    );
+}
+
 pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state::TimelineEntry]) {
     for image in entries
         .iter()
@@ -2972,18 +3030,7 @@ pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state
         if image.path.is_empty() || state.compose.message_thumbnails.contains_key(&image.path) {
             continue;
         }
-        let decoded = state.compose.image_cache.file_scaled(
-            Path::new(&image.path),
-            THUMBNAIL_POINTS,
-            THUMBNAIL_SCALE,
-        );
-        state.compose.message_thumbnails.insert(
-            image.path.clone(),
-            Thumbnail {
-                pixels: decoded.pixels().clone(),
-                _image: Some(decoded),
-            },
-        );
+        request_message_image(state, image.path.clone());
     }
     // Past a few dozen, the thumbnails no timeline shows any more (one reset, or an agent
     // gone) are dropped.
@@ -3001,6 +3048,7 @@ pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state
             .compose
             .message_thumbnails
             .retain(|path, _| shown.contains(path.as_str()));
+        state.compose.retry_images.retain(|path| shown.contains(path.as_str()));
     }
 }
 

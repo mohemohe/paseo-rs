@@ -463,8 +463,7 @@ pub struct TimelineEntry {
 pub struct MessageImage {
     pub id: String,
     pub file_name: String,
-    /// The daemon's path of the stored image, read for its thumbnail when it is on this
-    /// machine.
+    /// Daemon path used for the thumbnail download and as its session cache key.
     pub path: String,
 }
 

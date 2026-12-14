@@ -1701,6 +1701,55 @@ fn a_draft_sent_clears_its_composer_and_a_failure_puts_the_draft_back() {
 }
 
 #[test]
+fn thumbnail_glyph_only_appears_for_failed_decodes() {
+    let mut valid = tiny_png();
+    // Complete the fixture's PNG header with a one-pixel IDAT and IEND.
+    valid.extend_from_slice(&[
+        0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]);
+    for (bytes, failed) in [(valid, false), (b"garbage".to_vec(), true)] {
+        let (mut state, _) = live_state();
+        add_image_bytes(&mut state, Arc::from(bytes));
+        let thumbnail = state.compose.thumbnails.values().next().expect("thumbnail");
+        let image = thumbnail.image.as_ref().expect("decode handle");
+        assert_eq!(image.wait().is_err(), failed);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.elements().iter().any(|el| el.label.as_deref() == Some("画像を読み込めません")),
+            failed
+        );
+    }
+}
+
+#[test]
+fn message_images_deduplicate_and_retry_after_disconnect() {
+    let (mut state, received) = live_state();
+    let path = "/remote/shot.png".to_owned();
+    let entries = [crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "shot.png".into(),
+        }],
+        ..Default::default()
+    }];
+    load_message_thumbnails(&mut state, &entries);
+    load_message_thumbnails(&mut state, &entries);
+    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    fail_in_flight(&mut state, "offline");
+    finish_message_image(&mut state, path.clone(), None);
+    assert!(state.compose.message_thumbnails.is_empty());
+    retry_message_images(&mut state);
+    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    finish_message_image(&mut state, path.clone(), None);
+    let thumbnail = &state.compose.message_thumbnails[&path];
+    assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
+    assert!(thumbnail.failed());
+}
+
+#[test]
 fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
     let (mut state, _received) = live_state();
     let agent = state
@@ -1725,12 +1774,11 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
     });
     let entries = agent.timeline.clone();
     load_message_thumbnails(&mut state, &entries);
-    assert!(
-        state
-            .compose
-            .message_thumbnails
-            .contains_key("/nonexistent/uploads/upload_1/shot.png")
-    );
+    let path = "/nonexistent/uploads/upload_1/shot.png";
+    assert!(!state.compose.message_thumbnails.contains_key(path));
+    finish_message_image(&mut state, path.into(), None);
+    let thumbnail = &state.compose.message_thumbnails[path];
+    assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
     let mut rt = runtime(state);
     rt.frame(0.0);
     let inside = |row: &str| {
@@ -1755,6 +1803,9 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
             .any(|element| element.label.as_deref() == Some("shot.png")),
         "the image's thumbnail"
     );
+    assert!(inside("image-only")
+        .iter()
+        .any(|element| element.label.as_deref() == Some("画像を読み込めません")));
     assert!(
         inside("files-only")
             .iter()

@@ -281,11 +281,7 @@ fn user_message(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
         .iter()
         .map(|image| {
             super::composer::image_thumbnail(
-                state
-                    .compose
-                    .message_thumbnails
-                    .get(&image.path)
-                    .map(|thumbnail| &thumbnail.pixels),
+                state.compose.message_thumbnails.get(&image.path),
                 t,
             )
             .label(image.file_name.clone())

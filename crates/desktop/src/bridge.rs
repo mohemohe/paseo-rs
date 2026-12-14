@@ -185,6 +185,7 @@ pub enum BridgeCommand {
         seq: u64,
         change: ConfigChange,
     },
+    FetchMessageImage { path: String },
     /// Upload a file for a composer attachment (`file.upload.request` and binary frames).
     UploadFile {
         attachment_id: u64,
@@ -324,6 +325,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("seq", seq)
                 .field("change", change)
                 .finish_non_exhaustive(),
+            Self::FetchMessageImage { .. } => formatter.write_str("FetchMessageImage"),
             Self::UploadFile {
                 attachment_id,
                 mime_type,
@@ -507,6 +509,8 @@ pub enum BridgeEvent {
         error: Option<String>,
         notice: Option<ProviderNotice>,
     },
+    MessageImageLoaded { path: String, bytes: Vec<u8> },
+    MessageImageFailed { path: String },
     /// An attachment's upload finished.
     FileUploadFinished {
         attachment_id: u64,
@@ -1495,6 +1499,7 @@ pub(crate) enum ControlCommand {
 /// is unbounded: none may fail only because many were asked for at once (one upload per
 /// attached file).
 enum ComposerCommand {
+    FetchMessageImage { path: String },
     SendMessage(Box<OutgoingMessage>),
     CreateAgent(Box<NewAgentRequest>, Option<Box<ForkSetup>>),
     ForkContext {
@@ -1530,6 +1535,7 @@ enum ComposerLane {
         workspace_id: String,
         draft_id: String,
     },
+    Images,
     Uploads,
 }
 
@@ -1543,6 +1549,7 @@ impl ComposerCommand {
                 workspace_id: request.workspace_id.clone(),
                 draft_id: request.draft_id.clone(),
             },
+            Self::FetchMessageImage { .. } => ComposerLane::Images,
             Self::UploadFile { .. } => ComposerLane::Uploads,
         }
     }
@@ -1910,6 +1917,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
                 notice: None,
             }]
         }
+        BridgeCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
         BridgeCommand::UploadFile { attachment_id, .. } => vec![BridgeEvent::FileUploadFinished {
             attachment_id,
             result: Err(DISCONNECTED.to_owned()),
@@ -1946,6 +1954,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::CreateForkAgent(..)
                 | BridgeCommand::ForkContext { .. }
                 | BridgeCommand::SetAgentConfig { .. }
+                | BridgeCommand::FetchMessageImage { .. }
                 | BridgeCommand::UploadFile { .. }
                 | BridgeCommand::FetchProviders { .. }
                 | BridgeCommand::FetchDraftControls(_)),
@@ -2888,6 +2897,14 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::FetchMessageImage { path }) => {
+                            queue_composer_command(
+                                &composer_commands,
+                                ComposerCommand::FetchMessageImage { path },
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::UploadFile {
                             attachment_id,
                             path,
@@ -3197,6 +3214,7 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
                 notice: None,
             }]
         }
+        ComposerCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
         ComposerCommand::UploadFile { attachment_id, .. } => {
             vec![BridgeEvent::FileUploadFinished {
                 attachment_id,
@@ -3544,6 +3562,9 @@ async fn run_composer_command(
             change,
         } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::apply_config(&mut client, agent_id, provider, seq, change).await,
+        ))],
+        ComposerCommand::FetchMessageImage { path } => vec![ControlEvent::Emit(Box::new(
+            bridge_composer::fetch_message_image(&mut client, path).await,
         ))],
         ComposerCommand::UploadFile {
             attachment_id,

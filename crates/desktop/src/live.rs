@@ -88,6 +88,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.permission_responses.clear();
                 state.connection = status;
                 if connected {
+                    composer::retry_message_images(state);
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
@@ -280,6 +281,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 notice,
             } => {
                 composer::finish_config_change(state, &agent_id, seq, error, notice);
+            }
+            BridgeEvent::MessageImageLoaded { path, bytes } => {
+                composer::finish_message_image(state, path, Some(bytes));
+            }
+            BridgeEvent::MessageImageFailed { path } => {
+                composer::finish_message_image(state, path, None);
             }
             BridgeEvent::FileUploadFinished {
                 attachment_id,

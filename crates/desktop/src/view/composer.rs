@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use rune::{Color, El, Icon, Key, KeyEvent, Pixels, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
 use crate::composer::{
@@ -301,8 +301,7 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
             state
                 .compose
                 .thumbnails
-                .get(&id)
-                .map(|thumbnail| &thumbnail.pixels),
+                .get(&id),
             t,
         ),
         AttachmentKind::File { status, .. } => {
@@ -345,17 +344,22 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
 }
 
 /// Upstream `AttachmentThumbnail` in its `AttachmentFrame`: a 48 pt image, or the empty frame
-/// until (or unless) its pixels arrive.
-pub(crate) fn image_thumbnail(pixels: Option<&Pixels>, t: &Theme) -> El {
-    let mut frame = el()
+/// until its pixels arrive or decoding fails.
+pub(crate) fn image_thumbnail(thumbnail: Option<&composer::Thumbnail>, t: &Theme) -> El {
+    let frame = el()
         .size(composer::THUMBNAIL_POINTS, composer::THUMBNAIL_POINTS)
         .radius(6.0)
         .border(1.0, t.border_accent)
         .fill(t.surface2);
-    if let Some(pixels) = pixels {
-        frame = frame.pixels_fit(pixels, SurfaceFit::Fill);
+    match thumbnail {
+        Some(image) if image.failed() => frame.center().child(
+            icon(&icons::IMAGE, metrics::ICON_MD)
+                .color(t.foreground_muted)
+                .label("画像を読み込めません"),
+        ),
+        Some(image) => frame.pixels_fit(&image.pixels, SurfaceFit::Fill),
+        None => frame,
     }
-    frame
 }
 
 /// Upstream `AttachmentLabel` in its `AttachmentFrame`: a file's icon, name and subtitle.
@@ -401,8 +405,7 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
             state
                 .compose
                 .thumbnails
-                .get(&attachment.id)
-                .map(|thumbnail| &thumbnail.pixels),
+                .get(&attachment.id),
             t,
         ),
         AttachmentKind::File { .. } => file_label(

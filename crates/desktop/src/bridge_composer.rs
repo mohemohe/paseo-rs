@@ -609,6 +609,83 @@ pub(crate) async fn apply_config(
     }
 }
 
+pub(crate) async fn fetch_message_image(client: &mut DaemonClient, path: String) -> BridgeEvent {
+    match read_message_image(client, path.trim()).await {
+        Some(bytes) => BridgeEvent::MessageImageLoaded { path, bytes },
+        None => BridgeEvent::MessageImageFailed { path },
+    }
+}
+
+async fn read_message_image(client: &mut DaemonClient, path: &str) -> Option<Vec<u8>> {
+    // Resolve the daemon's filesystem root independently of the desktop's OS.
+    let cwd = if path.starts_with('/') {
+        "/".to_owned()
+    } else if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        "~".to_owned()
+    } else if let [drive, b':', b'/' | b'\\', ..] = path.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        format!("{}:/", char::from(*drive))
+    } else {
+        let mut parts = path.strip_prefix("\\\\")?.split('\\');
+        let host = parts.next().filter(|s| !s.is_empty())?;
+        let share = parts.next().filter(|s| !s.is_empty())?;
+        format!("\\\\{host}\\{share}")
+    };
+    let request_id = new_request_id();
+    let request = paseo_protocol::FileExplorerRequest {
+        cwd,
+        path: Some(path.to_owned()),
+        mode: "file".into(),
+        request_id: request_id.clone(),
+        accept_binary: None,
+        max_bytes: Some(50 * 1024 * 1024),
+    };
+    let SessionOutboundMessage::FileExplorerResponse { payload } = client
+        .request_with_timeout(
+            SessionInboundMessage::FileExplorer(Box::new(request)),
+            &request_id,
+            Duration::from_secs(30),
+        )
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let file = payload.file?;
+    if payload.error.is_some() || file.encoding != "base64" {
+        return None;
+    }
+    decode_image_content(&file.content?)
+}
+
+fn decode_image_content(content: &str) -> Option<Vec<u8>> {
+    let digits = content.trim_end_matches('=');
+    if !content.len().is_multiple_of(4) || content.len() - digits.len() > 2 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(content.len() / 4 * 3);
+    let mut bits = 0u16;
+    let mut count = 0;
+    for digit in digits.bytes() {
+        let value = match digit {
+            b'A'..=b'Z' => digit - b'A',
+            b'a'..=b'z' => digit - b'a' + 26,
+            b'0'..=b'9' => digit - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u16::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    (bits & ((1 << count) - 1) == 0).then_some(bytes)
+}
+
 /// `file.upload.request` plus the file's binary frames.
 pub(crate) async fn upload_file(
     client: &mut DaemonClient,
