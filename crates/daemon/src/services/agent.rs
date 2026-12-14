@@ -1790,7 +1790,7 @@ async fn send_queued_message(
 ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
     // Upstream resolves the prompt before admitting it anywhere: an unreadable uploaded image
     // rejects the send instead of failing its later dispatch.
-    send_request_prompt(&inner, request).await?;
+    send_request_prompt(&inner, request, false).await?;
     let agent_id = agent_id.to_owned();
     let request = request.clone();
     tokio::spawn(async move { admit_queued_message(inner, &agent_id, &request, delivery).await })
@@ -1873,7 +1873,7 @@ async fn send_direct_message(
             DirectSendAdmission::Queued(receipt) => Ok(Some(receipt)),
         };
     }
-    let prompt = send_request_prompt(&inner, request).await?;
+    let prompt = send_request_prompt(&inner, request, true).await?;
     let commands = ensure_agent_session(inner.clone(), agent_id)
         .await
         .map_err(SendAgentError::Resume)?;
@@ -1894,6 +1894,7 @@ async fn send_direct_message(
 async fn send_request_prompt(
     inner: &Arc<AgentServiceInner>,
     request: &SendAgentMessageRequestPayload,
+    store_inline: bool,
 ) -> Result<prompt::AgentPrompt, SendAgentError> {
     if let Some(mode) = request
         .session_mode
@@ -1914,6 +1915,23 @@ async fn send_request_prompt(
     )
     .await
     .map_err(SendAgentError::Rejected)?;
+    // Queue admission only validates here. queued_attachments stores its own originals.
+    if store_inline
+        && let Some(images) = request.images.as_ref().filter(|images| !images.is_empty())
+    {
+        let home = inner.paseo_home.clone();
+        let images = images.clone();
+        let mut originals = tokio::task::spawn_blocking(move || {
+            images
+                .iter()
+                .map(|image| super::upload::store_inline_image(&home, image))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        originals.append(&mut prompt.uploaded_images);
+        prompt.uploaded_images = originals;
+    }
     prompt.client_message_id = request.message_id.clone();
     Ok(prompt)
 }
@@ -2579,7 +2597,7 @@ async fn send_direct_with_receipt(
     let dispatch = tokio::spawn(async move {
         // The claimed message still has to be dispatched: only now are its images read back
         // and the agent loaded. A failure leaves no receipt, so a retry tries again.
-        let dispatch_result = match send_request_prompt(&dispatch_inner, &request).await {
+        let dispatch_result = match send_request_prompt(&dispatch_inner, &request, true).await {
             Err(error) => Err(error),
             Ok(prompt) => {
                 match ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await {
