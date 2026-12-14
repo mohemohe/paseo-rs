@@ -787,6 +787,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
             (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
+            ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
             ("workspaceLabels".to_owned(), Value::Bool(true)),
             ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
             ("workspaceMarkUnread".to_owned(), Value::Bool(true)),

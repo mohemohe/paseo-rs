@@ -587,6 +587,16 @@ pub enum WorkspaceCreateSource {
     },
 }
 
+fn workspace_creation_key<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let key = crate::validated::MaxUtf16String::<512>::deserialize(deserializer)?;
+    if key.as_str().is_empty() {
+        return Err(serde::de::Error::custom("idempotencyKey must not be empty"));
+    }
+    Ok(Some(key.into_string()))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceCreateRequestPayload {
@@ -611,7 +621,7 @@ pub struct WorkspaceCreateRequestPayload {
     pub request_id: String,
     #[serde(
         default,
-        deserialize_with = "opt",
+        deserialize_with = "workspace_creation_key",
         skip_serializing_if = "Option::is_none"
     )]
     pub idempotency_key: Option<String>,

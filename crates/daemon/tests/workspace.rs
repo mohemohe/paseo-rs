@@ -50,8 +50,13 @@ async fn connect_with_hello(handle: &DaemonHandle) -> ClientWebSocket {
     .await;
     match receive_outbound(&mut client).await {
         WSOutboundMessage::Session {
-            message: SessionOutboundMessage::Status { .. },
-        } => {}
+            message: SessionOutboundMessage::Status { payload },
+        } => {
+            let features = payload.features.expect("server_info features");
+            assert_eq!(features.get("workspaceRequestReceipts"), Some(&json!(true)));
+            assert!(!features.contains_key("creationLifecycle"));
+            assert!(!features.contains_key("agentRequestReceipts"));
+        }
         other => panic!("expected server_info status first, received {other:?}"),
     }
     client
@@ -124,7 +129,14 @@ async fn create_workspace_and_wait(
     request_id: &str,
     path: &str,
 ) -> Box<WorkspaceCreateResponsePayload> {
-    send_json(client, create_workspace_message(request_id, path)).await;
+    send_create_and_wait(client, create_workspace_message(request_id, path)).await
+}
+
+async fn send_create_and_wait(
+    client: &mut ClientWebSocket,
+    message: Value,
+) -> Box<WorkspaceCreateResponsePayload> {
+    send_json(client, message).await;
     loop {
         match receive_outbound(client).await {
             WSOutboundMessage::Session {
@@ -534,6 +546,55 @@ async fn released_subscription_stops_workspace_updates() {
         "no workspace_update may arrive after release"
     );
 
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_workspace_key_replays_across_request_ids_and_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+    let mut frame = create_workspace_message("invalid", &directory.path().to_string_lossy());
+    frame["message"]["idempotencyKey"] = json!("");
+    send_json(&mut client, frame.clone()).await;
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::RpcError { payload },
+        } => {
+            assert_eq!(payload.request_id, "invalid");
+            // v0.20.3 classifies session validation failures with requestId this way.
+            assert_eq!(payload.code.as_deref(), Some("unknown_schema"));
+        }
+        other => panic!("expected validation error, received {other:?}"),
+    }
+
+    frame["message"]["idempotencyKey"] = json!("shared-key");
+    frame["message"]["requestId"] = json!("first");
+    let first = send_create_and_wait(&mut client, frame.clone()).await;
+    assert!(first.workspace.as_option().is_some());
+    shutdown_cleanly(handle).await;
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+    frame["message"]["requestId"] = json!("retry");
+    let retry = send_create_and_wait(&mut client, frame.clone()).await;
+    assert_eq!(retry.request_id, "retry");
+    assert!(retry.error.is_null());
+    assert_eq!(retry.workspace, first.workspace);
+
+    frame["message"]["requestId"] = json!("different-intent");
+    frame["message"]["title"] = json!("Changed");
+    send_json(&mut client, frame).await;
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::RpcError { payload },
+        } => {
+            assert_eq!(payload.request_id, "different-intent");
+            assert_eq!(payload.code.as_deref(), Some("workspace_request_key_conflict"));
+        }
+        other => panic!("expected receipt conflict, received {other:?}"),
+    }
     shutdown_cleanly(handle).await;
 }
 
