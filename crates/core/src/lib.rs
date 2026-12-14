@@ -15,6 +15,7 @@
 pub mod agent_message_queue;
 pub mod agent_storage;
 pub mod atomic_file;
+pub mod bounded_command;
 pub mod config;
 pub mod database;
 pub mod home;
