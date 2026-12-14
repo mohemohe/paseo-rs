@@ -2133,6 +2133,96 @@ fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
 }
 
 #[test]
+fn folded_model_menu_keeps_agent_settings_reachable() {
+    for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0] {
+        let mut state = State::default();
+        stream_selected(&mut state);
+        let window = width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
+        let mut rt = Runtime::new(state, view, (window, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let rect = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let row = rect("composer-toolbar");
+        assert_eq!(rect("composer-box")[2], width, "{row:?}");
+        for key in [
+            "composer-attach",
+            "composer-model",
+            "composer-context",
+            "interrupt",
+        ] {
+            let [x, y, w, h] = rect(key);
+            assert!(
+                x >= row[0] && x + w <= row[0] + row[2],
+                "{key} {:?} {row:?}",
+                rect(key)
+            );
+            assert!(y >= row[1] && y + h <= row[1] + row[3]);
+        }
+        if width >= 310.0 {
+            for key in ["composer-thinking", "composer-mode", "composer-features"] {
+                let [x, _, w, _] = rect(key);
+                assert!(x >= row[0] && x + w <= row[0] + row[2], "{key}");
+            }
+            continue;
+        }
+        assert_eq!(rect("composer-model")[2] == 28.0, width < 214.0);
+        for key in [
+            "composer-thinking",
+            "composer-mode",
+            "composer-features",
+            "composer-toggle-fast_mode",
+        ] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+        let fast = |state: &State| {
+            view_of(state)
+                .toggles
+                .iter()
+                .find(|toggle| toggle.key == "fast_mode")
+                .unwrap()
+                .value
+        };
+        let before = fast(&rt.state);
+        for key in [
+            "composer-thinking-low",
+            "composer-mode-plan",
+            "composer-feature-fast_mode",
+        ] {
+            rt.click("composer-model");
+            assert!(rt.find("composer-model-claude-opus-5-5").is_some());
+            rt.click(key);
+            assert!(rt.state.open_menu.is_none(), "{key}");
+        }
+        let controls = view_of(&rt.state);
+        assert_eq!(controls.thinking_id.as_deref(), Some("low"));
+        assert_eq!(controls.mode_id.as_deref(), Some("plan"));
+        assert_ne!(fast(&rt.state), before);
+    }
+}
+
+#[test]
+fn folded_settings_without_a_model_catalogue_still_offer_mode_and_features() {
+    let mut state = State::default();
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    state.agent_mut(&workspace, &agent).unwrap().config.provider = "other".to_owned();
+    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.click("composer-model");
+    assert!(rt.find("composer-thinking-low").is_none());
+    assert!(rt.find("composer-feature-fast_mode").is_some());
+    rt.click("composer-mode-plan");
+    assert_eq!(view_of(&rt.state).mode_id.as_deref(), Some("plan"));
+}
+
+#[test]
 fn mode_labels_are_sentence_cased_like_upstream() {
     let mode = |id: &str, label: &str| ModeChoice {
         id: id.to_owned(),
