@@ -93,6 +93,9 @@ pub struct AgentSession {
     pub activity_at: String,
     /// A background agent, which does not drive its workspace's sidebar status.
     pub background: bool,
+    /// True for non-roots under upstream's workspace-root-policy. They do not drive
+    /// the workspace row's status. Defaults to false.
+    pub subagent: bool,
     /// The model, effort, permission mode and toggles the composer's controls show.
     pub config: AgentConfig,
 }

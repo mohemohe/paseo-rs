@@ -5172,13 +5172,12 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 grouped.remove(&workspace.id).unwrap_or_default(),
             );
             for agent in &mut agents {
-                if let Some(project) = directory
-                    .agents
-                    .get(&agent.id)
-                    .and_then(|record| record.project.as_ref())
-                {
-                    agent.config.project = Some(crate::composer::ForkProject::from(project));
-                }
+                let record = &directory.agents[&agent.id];
+                agent.subagent = is_workspace_subagent(directory, &record.snapshot);
+                agent.config.project = record
+                    .project
+                    .as_ref()
+                    .map(crate::composer::ForkProject::from);
             }
             let facts = descriptor_facts(workspace);
             Workspace {
@@ -5231,14 +5230,53 @@ pub(crate) fn workspace_agents(
         .collect()
 }
 
+fn is_workspace_subagent(directory: &DirectoryState, snapshot: &AgentSnapshot) -> bool {
+    fn workspace_id(snapshot: &AgentSnapshot) -> Option<&str> {
+        snapshot
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    let label = |key: &str| {
+        snapshot
+            .labels
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let Some(parent_id) = label("paseo.parent-agent-id") else {
+        return false;
+    };
+    // Missing/blank means local. An explicit server must match the connected
+    // server, so it cannot match while directory.server_id is still empty.
+    if label("paseo.parent-server-id").is_some_and(|id| id != directory.server_id) {
+        return false;
+    }
+    // Include archived parents. Only a known different workspace makes a local child a root.
+    directory
+        .agents
+        .get(parent_id)
+        .and_then(|parent| workspace_id(&parent.snapshot))
+        .zip(workspace_id(snapshot))
+        .is_none_or(|(parent, child)| parent == child)
+}
+
 fn agent_workspace_id(
     record: &BridgeAgentRecord,
     workspaces: &BTreeMap<String, WorkspaceDescriptor>,
 ) -> Option<String> {
-    if let Some(workspace_id) = record.snapshot.workspace_id.clone()
-        && workspaces.contains_key(&workspace_id)
+    // Archive undo can restore an agent before its workspace. Never redirect
+    // it to a sibling checkout while waiting for the directory update.
+    if let Some(id) = record
+        .snapshot
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
     {
-        return Some(workspace_id);
+        return workspaces.contains_key(id).then(|| id.to_owned());
     }
     if let Some(project) = record.project.as_ref()
         && let Some(workspace) = workspaces
@@ -5290,6 +5328,7 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
             .cloned()
             .unwrap_or_else(|| snapshot.updated_at.clone()),
         background: snapshot.background.unwrap_or(false),
+        subagent: false,
         config: bridge_composer::agent_config(snapshot),
     }
 }
@@ -7112,9 +7151,8 @@ mod sidebar_projection_tests {
         assert!(!workspace.background);
     }
 
-    #[test]
-    fn agent_sessions_carry_what_the_status_bucket_reads() {
-        let mut snapshot: AgentSnapshot = serde_json::from_value(json!({
+    fn projection_agent() -> AgentSnapshot {
+        serde_json::from_value(json!({
             "id": "agt_1", "provider": "claude", "cwd": "/repo", "model": null,
             "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-02T00:00:00.000Z",
             "lastUserMessageAt": null, "status": "idle",
@@ -7129,7 +7167,123 @@ mod sidebar_projection_tests {
             "attentionTimestamp": "2026-01-03T00:00:00.000Z",
             "backgroundWork": { "count": 2, "runningCount": 1 }
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn shared_checkout_directory() -> DirectoryState {
+        let mut directory = directory();
+        for id in ["wks_a", "wks_b"] {
+            let mut descriptor: WorkspaceDescriptor =
+                serde_json::from_value(git_runtime_descriptor()).unwrap();
+            descriptor.id = id.to_owned();
+            descriptor.workspace_directory = "/repo".to_owned();
+            directory.workspaces.insert(id.to_owned(), descriptor);
+        }
+        directory
+    }
+
+    #[test]
+    fn explicit_workspace_waits_for_directory_before_projection() {
+        let mut directory = shared_checkout_directory();
+        let mut agent = projection_agent();
+        assert!(agent.workspace_id.is_none());
+        upsert_agent(&mut directory, agent.clone(), None);
+        assert_eq!(directory_snapshot(&directory)[0].agents.len(), 1);
+        agent.workspace_id = Some("wks_restored".to_owned());
+        upsert_agent(&mut directory, agent, None);
+        assert!(
+            directory_snapshot(&directory)
+                .iter()
+                .all(|row| row.agents.is_empty())
+        );
+        assert!(plugin_agents(&directory)[0].workspace_id.is_none());
+
+        let mut restored = directory.workspaces["wks_b"].clone();
+        restored.id = "wks_restored".to_owned();
+        directory.workspaces.insert(restored.id.clone(), restored);
+        let rows = directory_snapshot(&directory);
+        assert!(rows[0].agents.is_empty() && rows[1].agents.is_empty());
+        assert_eq!(rows[2].agents[0].id, "agt_1");
+    }
+
+    #[test]
+    fn shared_checkout_placement_does_not_supply_a_missing_workspace_id() {
+        let mut directory = shared_checkout_directory();
+        let mut parent = projection_agent();
+        let mut child = projection_agent();
+        child.id = "child".into();
+        child
+            .labels
+            .insert("paseo.parent-agent-id".into(), parent.id.clone());
+        child.workspace_id = Some("wks_b".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        upsert_agent(&mut directory, child.clone(), None);
+        let rows = directory_snapshot(&directory);
+        assert_eq!(rows[0].agents[0].id, parent.id);
+        assert!(rows[1].agents[0].subagent);
+
+        parent.workspace_id = Some("wks_b".into());
+        child.workspace_id = Some("  ".into());
+        upsert_agent(&mut directory, parent, None);
+        upsert_agent(&mut directory, child, None);
+        assert!(directory_snapshot(&directory)[0].agents[0].subagent);
+    }
+
+    #[test]
+    fn projection_resolves_workspace_roots_across_host_agents() {
+        let mut directory = shared_checkout_directory();
+        directory.server_id = "local".to_owned();
+        let mut child = projection_agent();
+        child.id = "child".to_owned();
+        child.workspace_id = Some("wks_a".to_owned());
+        let projected = |directory: &DirectoryState| {
+            directory_snapshot(directory)[0]
+                .agents
+                .iter()
+                .find(|agent| agent.id == "child")
+                .unwrap()
+                .subagent
+        };
+        upsert_agent(&mut directory, child.clone(), None);
+        assert!(!projected(&directory));
+        child
+            .labels
+            .insert("paseo.parent-agent-id".into(), " agt_1 ".into());
+        upsert_agent(&mut directory, child.clone(), None);
+        assert!(projected(&directory));
+
+        let mut parent = projection_agent();
+        upsert_agent(&mut directory, parent.clone(), None);
+        let rows = directory_snapshot(&directory);
+        assert_eq!(rows[0].agents.len(), 2);
+        assert!(!rows[0].agents[0].subagent);
+        assert!(projected(&directory));
+        parent.archived_at = paseo_protocol::OptionalNullable::Value("2026-01-04T00:00:00Z".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        assert!(projected(&directory));
+        child
+            .labels
+            .insert("paseo.parent-server-id".into(), "remote".into());
+        upsert_agent(&mut directory, child.clone(), None);
+        assert!(!projected(&directory));
+        child
+            .labels
+            .insert("paseo.parent-server-id".into(), " local ".into());
+        upsert_agent(&mut directory, child, None);
+        parent.workspace_id = Some(" wks_a ".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        assert!(projected(&directory));
+        parent.workspace_id = Some("missing".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        assert!(!projected(&directory));
+        parent.workspace_id = Some("wks_b".into());
+        upsert_agent(&mut directory, parent, None);
+        assert!(!projected(&directory));
+    }
+
+    #[test]
+    fn agent_sessions_carry_what_the_status_bucket_reads() {
+        let mut snapshot = projection_agent();
         let session = agent_session(&snapshot);
         assert!(session.requires_attention);
         assert_eq!(session.attention_reason.as_deref(), Some("finished"));

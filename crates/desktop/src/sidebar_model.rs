@@ -214,13 +214,16 @@ pub fn agent_bucket(agent: &AgentSession) -> StatusBucket {
 }
 
 /// Upstream `deriveEffectiveWorkspaceStatus`: the daemon's status unless it is done, otherwise the
-/// bucket of the workspace's most recently active foreground agent.
+/// bucket of the workspace's most recently active foreground root agent.
 pub fn effective_status(workspace: &Workspace) -> StatusBucket {
     if workspace.server_status != StatusBucket::Done {
         return workspace.server_status;
     }
     let mut latest: Option<(i64, &AgentSession)> = None;
-    for agent in workspace.agents.iter().filter(|agent| !agent.background) {
+    for agent in &workspace.agents {
+        if agent.background || agent.subagent {
+            continue;
+        }
         let at = iso_millis(&agent.activity_at).unwrap_or(i64::MIN);
         if latest.is_none_or(|(latest_at, _)| at > latest_at) {
             latest = Some((at, agent));
@@ -872,6 +875,24 @@ mod tests {
         finished.attention_reason = Some("finished".to_owned());
         assert_eq!(agent_bucket(&finished), StatusBucket::Attention);
         assert_eq!(agent_bucket(&agent("g", "")), StatusBucket::Done);
+    }
+
+    #[test]
+    fn effective_status_only_counts_workspace_roots() {
+        let mut row = workspace("w", "p", "2026-01-01T00:00:00Z");
+        row.server_status = StatusBucket::Done;
+        let mut root = agent("root", "2026-01-01T00:00:00Z");
+        root.requires_attention = true;
+        root.attention_reason = Some("finished".to_owned());
+        let mut child = agent("child", "2026-01-02T00:00:00Z");
+        child.turn_open = true;
+        child.subagent = true;
+        row.agents = vec![root, child];
+        assert_eq!(effective_status(&row), StatusBucket::Attention);
+
+        // A child with a parent in another workspace is itself a workspace root.
+        row.agents[1].subagent = false;
+        assert_eq!(effective_status(&row), StatusBucket::Running);
     }
 
     #[test]
