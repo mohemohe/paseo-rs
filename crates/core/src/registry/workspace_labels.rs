@@ -70,6 +70,49 @@ pub struct LabelAssignment<L> {
     pub workspace_changed: bool,
 }
 
+/// Keep wire-specific normalization and palette types outside core.
+pub trait LabelRules<L> {
+    type Color;
+    fn normalize(name: &str) -> String;
+    fn name(label: &L) -> &str;
+    fn edit(label: &mut L, name: Option<String>, color: Option<Self::Color>);
+
+    fn key(name: &str) -> String {
+        Self::normalize(name).to_lowercase()
+    }
+
+    fn require_name(name: &str) -> Result<String, LabelError> {
+        let name = Self::normalize(name);
+        if name.is_empty() {
+            Err(LabelError::Empty)
+        } else {
+            Ok(name)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum LabelError {
+    Empty,
+    NotFound,
+    NameTaken,
+    Storage(io::Error),
+}
+
+impl From<io::Error> for LabelError {
+    fn from(error: io::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+#[derive(Debug)]
+pub struct LabelEdit<L> {
+    pub label: L,
+    pub changed: bool,
+    pub previous_name: Option<String>,
+    pub workspace_ids: Vec<String>,
+}
+
 impl<L: Clone + PartialEq + Serialize + DeserializeOwned> WorkspaceLabelCatalog<L> {
     pub fn open(workspaces: &WorkspaceRegistry) -> io::Result<Self> {
         let mut catalog = Self {
@@ -201,6 +244,129 @@ impl<L: Clone + PartialEq + Serialize + DeserializeOwned> WorkspaceLabelCatalog<
         }))
     }
 
+    pub fn update_label<R: LabelRules<L>>(
+        &mut self,
+        name: &str,
+        new_name: Option<&str>,
+        color: Option<R::Color>,
+        now: String,
+    ) -> Result<LabelEdit<L>, LabelError> {
+        let key = R::require_name(name)?.to_lowercase();
+        let new_name = new_name.map(R::require_name).transpose()?;
+        let mut labels = self.labels.clone();
+        let index = labels
+            .iter()
+            .position(|l| R::key(R::name(l)) == key)
+            .ok_or(LabelError::NotFound)?;
+        if let Some(name) = &new_name {
+            let to = name.to_lowercase();
+            if to != key && labels.iter().any(|l| R::key(R::name(l)) == to) {
+                return Err(LabelError::NameTaken);
+            }
+        }
+        let old = R::name(&labels[index]).to_owned();
+        R::edit(&mut labels[index], new_name, color);
+        let label = labels[index].clone();
+        let changed = label != self.labels[index];
+        let previous_name = (old != R::name(&label)).then_some(old);
+        let workspace_ids = if changed {
+            self.commit_edit::<R>(
+                labels,
+                previous_name.as_ref().and(Some(key.as_str())),
+                Some(R::name(&label)),
+                now,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(LabelEdit {
+            label,
+            changed,
+            previous_name,
+            workspace_ids,
+        })
+    }
+
+    pub fn delete_label<R: LabelRules<L>>(
+        &mut self,
+        name: &str,
+        now: String,
+    ) -> Result<(Option<String>, Vec<String>), LabelError> {
+        let key = R::require_name(name)?.to_lowercase();
+        let Some(index) = self.labels.iter().position(|l| R::key(R::name(l)) == key) else {
+            return Ok((None, Vec::new()));
+        };
+        let mut labels = self.labels.clone();
+        let removed = labels.remove(index);
+        let ids = self.commit_edit::<R>(labels, Some(&key), None, now)?;
+        Ok((Some(R::name(&removed).to_owned()), ids))
+    }
+
+    pub fn inspect_delete<R: LabelRules<L>>(&self, name: &str) -> Result<usize, LabelError> {
+        let key = R::require_name(name)?.to_lowercase();
+        self.workspaces.ensure()?;
+        Ok(self
+            .workspaces
+            .lock()
+            .records
+            .values()
+            .filter(|record| record.labels.iter().flatten().any(|n| R::key(n) == key))
+            .count())
+    }
+
+    fn commit_edit<R: LabelRules<L>>(
+        &mut self,
+        after_labels: Vec<L>,
+        from: Option<&str>,
+        to: Option<&str>,
+        now: String,
+    ) -> io::Result<Vec<String>> {
+        let registry = self.workspaces.clone();
+        registry.ensure()?;
+        let mut state = registry.lock();
+        if state.mutations_blocked {
+            return Err(io::Error::other(STORAGE_UNCERTAIN));
+        }
+        let mut tx = Transaction {
+            phase: Phase::Prepared,
+            before_labels: self.labels.clone(),
+            after_labels,
+            before_workspaces: Vec::new(),
+            after_workspaces: Vec::new(),
+        };
+        let mut ids = Vec::new();
+        if let Some(key) = from {
+            for id in &state.order {
+                let record = &state.records[id];
+                let Some(names) = &record.labels else {
+                    continue;
+                };
+                if !names.iter().any(|n| R::key(n) == key) {
+                    continue;
+                }
+                let next: Vec<_> = names
+                    .iter()
+                    .filter_map(|n| {
+                        if R::key(n) == key {
+                            to.map(str::to_owned)
+                        } else {
+                            Some(n.clone())
+                        }
+                    })
+                    .collect();
+                ids.push(id.clone());
+                tx.before_workspaces.push(WorkspaceImage::from(record));
+                tx.after_workspaces.push(WorkspaceImage {
+                    workspace_id: id.clone(),
+                    labels: (!next.is_empty()).then_some(next),
+                    updated_at: now.clone(),
+                });
+            }
+        }
+        self.persist(&mut state, tx)?;
+        Ok(ids)
+    }
+
     fn persist(
         &mut self,
         state: &mut Cache<WorkspaceRecord>,
@@ -257,11 +423,105 @@ mod tests {
         registry
     }
 
+    struct Rules;
+    impl LabelRules<Value> for Rules {
+        type Color = &'static str;
+        fn normalize(name: &str) -> String {
+            name.trim().into()
+        }
+        fn name(label: &Value) -> &str {
+            label["name"].as_str().unwrap()
+        }
+        fn edit(label: &mut Value, name: Option<String>, color: Option<Self::Color>) {
+            if let Some(name) = name {
+                label["name"] = json!(name);
+            }
+            if let Some(color) = color {
+                label["color"] = json!(color);
+            }
+        }
+    }
+
+    #[test]
+    fn edits_rewrite_all_assignments_only_when_needed() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = seed(home.path());
+        let mut second = registry.list_all().unwrap().remove(0);
+        second.workspace_id = "second".into();
+        second.labels = Some(vec!["Other".into(), "CURRENT".into()]);
+        registry.upsert(second).unwrap();
+        let mut store = WorkspaceLabelCatalog::<Value>::open(&registry).unwrap();
+        store.labels = vec![
+            json!({"name":"Current","color":"red"}),
+            json!({"name":"Other","color":"blue"}),
+        ];
+        let before = registry.list_all().unwrap();
+        assert_eq!(store.inspect_delete::<Rules>(" current ").unwrap(), 2);
+        assert!(matches!(
+            store.update_label::<Rules>("current", Some("OTHER"), Some("green"), "1".into()),
+            Err(LabelError::NameTaken)
+        ));
+        assert!(matches!(
+            store.update_label::<Rules>("absent", None, None, "1".into()),
+            Err(LabelError::NotFound)
+        ));
+        assert_eq!(store.labels[0]["color"], "red");
+        let edit = store
+            .update_label::<Rules>("current", None, Some("green"), "1".into())
+            .unwrap();
+        assert!(edit.workspace_ids.is_empty());
+        assert_eq!(edit.label["color"], "green");
+        assert_eq!(before, registry.list_all().unwrap());
+        for (old, new) in [("Current", "CURRENT"), ("CURRENT", "New")] {
+            let edit = store
+                .update_label::<Rules>(old, Some(new), None, "2".into())
+                .unwrap();
+            assert_eq!(edit.previous_name.as_deref(), Some(old));
+            assert_eq!(edit.workspace_ids.len(), 2);
+            assert!(
+                WorkspaceRegistry::new(registry.path())
+                    .list_all()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.labels.as_ref().unwrap().last().unwrap() == new)
+            );
+        }
+        assert_eq!(
+            store
+                .delete_label::<Rules>("NEW", "3".into())
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+        assert_eq!(
+            store.delete_label::<Rules>("New", "4".into()).unwrap(),
+            (None, vec![])
+        );
+        let records = WorkspaceRegistry::new(registry.path()).list_all().unwrap();
+        for r in records {
+            assert_eq!(
+                r.labels,
+                (r.workspace_id == "second").then(|| vec!["Other".into()])
+            );
+        }
+        assert_eq!(
+            WorkspaceLabelCatalog::<Value>::open(&registry)
+                .unwrap()
+                .labels()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn prepared_restores_only_label_fields_and_committed_is_cleanup_only() {
         for phase in ["prepared", "committed"] {
             let home = tempfile::tempdir().unwrap();
             let registry = seed(home.path());
+            let mut second = registry.list_all().unwrap().remove(0);
+            second.workspace_id = "second".into();
+            registry.upsert(second).unwrap();
             let journal = home.path().join("workspace-labels.transaction.json");
             let catalog = home.path().join("workspace-labels.json");
             let current = json!([{"name":"Current","color":"teal"}]);
@@ -272,6 +532,7 @@ mod tests {
                 "afterLabels": [{"name":"After","color":"red"}],
                 "beforeWorkspaces": [
                     {"workspaceId":"w","updatedAt":"before"},
+                    {"workspaceId":"second","labels":["Before"],"updatedAt":"before"},
                     {"workspaceId":"missing","labels":["Before"],"updatedAt":"before"}
                 ],
                 "afterWorkspaces": [{"workspaceId":"w","labels":["After"],"updatedAt":"after"}]
@@ -291,14 +552,27 @@ mod tests {
             );
             let records = WorkspaceRegistry::new(registry.path()).list_all().unwrap();
             assert_eq!(records, registry.list_all().unwrap());
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].title.as_deref(), Some("Independent edit"));
+            assert_eq!(records.len(), 2);
+            let second = records.iter().find(|r| r.workspace_id == "second").unwrap();
+            assert_eq!(
+                second.labels,
+                Some(vec![
+                    if phase == "prepared" {
+                        "Before"
+                    } else {
+                        "Current"
+                    }
+                    .to_owned()
+                ])
+            );
+            let first = records.iter().find(|r| r.workspace_id == "w").unwrap();
+            assert_eq!(first.title.as_deref(), Some("Independent edit"));
             if phase == "prepared" {
-                assert_eq!(records[0].updated_at, "before");
-                assert_eq!(records[0].labels, None);
+                assert_eq!(first.updated_at, "before");
+                assert_eq!(first.labels, None);
             } else {
-                assert_eq!(records[0].updated_at, "current");
-                assert_eq!(records[0].labels, Some(vec!["Current".into()]));
+                assert_eq!(first.updated_at, "current");
+                assert_eq!(first.labels, Some(vec!["Current".into()]));
             }
         }
     }

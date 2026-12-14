@@ -1,17 +1,102 @@
-//! Workspace title and read state. Read state belongs to individual agents,
+//! Workspace lookup, metadata, title and read state. Read state belongs to individual agents,
 //! including when several workspace records point at the same directory.
 
 use paseo_core::registry::WorkspaceRecord;
 use paseo_protocol::{
-    RequiredNullable, SessionOutboundMessage, WorkspaceClearAttentionResponsePayload,
-    WorkspaceClearAttentionResult, WorkspaceIds, WorkspaceMarkUnreadResponsePayload,
-    WorkspaceTitleSetResponsePayload,
+    FetchWorkspaceRequest, FetchWorkspaceResponsePayload, RequiredNullable, SessionOutboundMessage,
+    WorkspaceClearAttentionResponsePayload, WorkspaceClearAttentionResult, WorkspaceIds,
+    WorkspaceMarkUnreadResponsePayload, WorkspaceMetadataUpdateRequest,
+    WorkspaceMetadataUpdateResponsePayload, WorkspaceTitleSetResponsePayload,
 };
 
 use super::{SessionContext, WorkspaceService, iso8601_utc_now};
 use crate::services::agent::AgentService;
 
 impl WorkspaceService {
+    pub(crate) async fn handle_fetch_workspace(
+        &self,
+        ctx: &SessionContext,
+        request: FetchWorkspaceRequest,
+    ) {
+        let request_id = request.request_id;
+        let id = request.workspace_id.trim();
+        let (workspace, error) = if id.is_empty() {
+            (None, Some("workspaceId is required".to_owned()))
+        } else {
+            match self.update_publisher().describe(id).await {
+                Ok(mut workspace) => {
+                    if let Some(descriptor) = &mut workspace {
+                        super::runtime::warm_descriptor(&self.inner.git, descriptor).await;
+                    }
+                    (workspace, None)
+                }
+                Err(error) => {
+                    ctx.send_rpc_error(
+                        request_id,
+                        Some("fetch_workspace_request".into()),
+                        error.to_string(),
+                        Some("fetch_workspace_failed".into()),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+        ctx.send_session(SessionOutboundMessage::FetchWorkspaceResponse {
+            payload: Box::new(FetchWorkspaceResponsePayload {
+                request_id,
+                workspace: workspace.into(),
+                error: error.into(),
+            }),
+        })
+        .await;
+    }
+
+    pub(crate) async fn handle_metadata_update(
+        &self,
+        ctx: &SessionContext,
+        request: WorkspaceMetadataUpdateRequest,
+    ) {
+        let WorkspaceMetadataUpdateRequest {
+            request_id,
+            workspace_id,
+            patch,
+        } = request;
+        let registry = self.inner.workspaces.clone();
+        let id = workspace_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            registry.update_with(&id, |record| {
+                paseo_core::registry::apply_metadata_patch(
+                    &mut record.metadata,
+                    patch.into_iter().collect(),
+                );
+                record.updated_at = iso8601_utc_now();
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+        let (metadata, error) = match result {
+            Ok(Some(record)) => (Some(record.metadata.into_iter().collect()), None),
+            Ok(None) => (None, Some("Workspace not found".to_owned())),
+            Err(error) => (None, Some(error)),
+        };
+        let accepted = error.is_none();
+        ctx.send_session(SessionOutboundMessage::WorkspaceMetadataUpdateResponse {
+            payload: Box::new(WorkspaceMetadataUpdateResponsePayload {
+                request_id,
+                workspace_id: workspace_id.clone(),
+                accepted,
+                metadata: metadata.into(),
+                error: error.into(),
+            }),
+        })
+        .await;
+        if accepted {
+            self.update_publisher().publish_upsert(&workspace_id).await;
+        }
+    }
+
     pub(crate) async fn handle_title_set(
         &self,
         ctx: &SessionContext,

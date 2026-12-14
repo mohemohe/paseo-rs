@@ -1,0 +1,116 @@
+use std::{path::Path, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use paseo_daemon::{
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
+    DaemonIntegrations, start_daemon_with_integrations,
+};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+
+struct Offline;
+
+impl ClaudeUsageBackend for Offline {
+    fn read_credentials(&self) -> Option<ClaudeCredentials> {
+        None
+    }
+    fn fetch(&self, _: &str, _: &str) -> Result<ClaudeHttpResponse, String> {
+        panic!("unexpected Claude usage request")
+    }
+}
+
+pub async fn start(home: &Path) -> DaemonHandle {
+    start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.into(),
+            listen: "0".into(),
+        },
+        DaemonIntegrations {
+            gh_program: home.join("nonexistent-gh"),
+            git_poll_interval: Duration::from_secs(60),
+            claude_usage: Arc::new(Offline),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+pub struct Client {
+    socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    pub events: Vec<Value>,
+}
+
+impl Client {
+    pub async fn connect(daemon: &DaemonHandle, permissions: Option<Value>) -> Self {
+        let (socket, _) = connect_async(format!("ws://{}/ws", daemon.local_addr()))
+            .await
+            .unwrap();
+        let mut client = Self {
+            socket,
+            events: Vec::new(),
+        };
+        let mut hello = json!({"type":"hello","protocolVersion":1,"clientType":"cli","clientId":uuid::Uuid::new_v4().to_string(),
+            "capabilities":{"owned_subscriptions":true}});
+        if let Some(permissions) = permissions {
+            hello["sessionPermissions"] = permissions;
+        }
+        client
+            .socket
+            .send(Message::text(hello.to_string()))
+            .await
+            .unwrap();
+        let info = client.next().await;
+        assert_eq!(info["payload"]["status"], "server_info");
+        let features = &info["payload"]["features"];
+        assert!(features.get("creationLifecycle").is_none());
+        assert!(features.get("entityMetadata").is_none());
+        client
+    }
+
+    async fn next(&mut self) -> Value {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if let Message::Text(text) = self.socket.next().await.unwrap().unwrap() {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    return frame["message"].clone();
+                }
+            }
+        })
+        .await
+        .expect("session frame")
+    }
+
+    pub async fn request(&mut self, mut message: Value, response: &str) -> Value {
+        // Workspace creation receipts use the request ID across connections.
+        let id = message["requestId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        message["requestId"] = json!(id);
+        self.socket
+            .send(Message::text(
+                json!({"type":"session","message":message}).to_string(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let next = self.next().await;
+            if next["payload"]["requestId"] == id {
+                assert_eq!(next["type"], response, "{next}");
+                return next["payload"].clone();
+            }
+            self.events.push(next);
+        }
+    }
+
+    pub async fn event(&mut self, name: &str) -> Value {
+        loop {
+            if let Some(i) = self.events.iter().position(|event| event["type"] == name) {
+                return self.events.remove(i)["payload"].clone();
+            }
+            let next = self.next().await;
+            self.events.push(next);
+        }
+    }
+}

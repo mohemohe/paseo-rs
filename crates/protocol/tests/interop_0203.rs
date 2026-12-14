@@ -1292,3 +1292,96 @@ fn embedded_agent_snapshots_prune_unknown_list_variants() {
         ])]
     );
 }
+
+// Workspace and project schemas from v0.21.1 messages.ts.
+#[test]
+fn workspace_project_rpc_frames() {
+    for frame in [
+        json!({"type":"fetch_workspace_request","requestId":"r","workspaceId":"w"}),
+        json!({"type":"workspace.metadata.update.request","requestId":"r","workspaceId":"w","patch":{"issue":null}}),
+        json!({"type":"workspace.label.update.request","requestId":"r","name":"a","newName":"b","color":"sky"}),
+        json!({"type":"workspace.label.delete.request","requestId":"r","name":"a"}),
+        json!({"type":"workspace.label.delete.inspect.request","requestId":"r","name":"a"}),
+        json!({"type":"project.rename.request","requestId":"r","projectId":"p","customName":null}),
+        json!({"type":"project.remove.request","requestId":"r","projectId":"p"}),
+        json!({"type":"project.icon.set.request","requestId":"r","projectId":"p","source":{"type":"automatic"}}),
+        json!({"type":"project.icon.set.request","requestId":"r","projectId":"p","source":{"type":"upload","data":"YQ=="}}),
+        json!({"type":"project.icon.get.request","requestId":"r","projectId":"p"}),
+        json!({"type":"project_icon_request","requestId":"r","cwd":"/tmp"}),
+        json!({"type":"creation.subscribe.request","requestId":"r","kind":"agent","idempotencyKey":"k","subscribe":false}),
+    ] {
+        assert_eq!(request_id(&assert_inbound_roundtrip(frame)), Some("r"));
+    }
+    for (tag, payload) in [
+        (
+            "fetch_workspace_response",
+            json!({"requestId":"r","workspace":null,"error":"missing"}),
+        ),
+        (
+            "workspace.metadata.update.response",
+            json!({"requestId":"r","workspaceId":"w","accepted":true,"metadata":{},"error":null}),
+        ),
+        (
+            "workspace.label.update.response",
+            json!({"requestId":"r","label":{"name":"b","color":"sky"},"affectedWorkspaceCount":1}),
+        ),
+        (
+            "workspace.label.delete.response",
+            json!({"requestId":"r","affectedWorkspaceCount":1}),
+        ),
+        (
+            "workspace.label.delete.inspect.response",
+            json!({"requestId":"r","affectedWorkspaceCount":1}),
+        ),
+        (
+            "project.rename.response",
+            json!({"requestId":"r","projectId":"p","accepted":true,"customName":null,"error":null}),
+        ),
+        (
+            "project.remove.response",
+            json!({"requestId":"r","projectId":"p","accepted":true,"removedWorkspaceIds":["w"],"error":null}),
+        ),
+        (
+            "project.icon.set.response",
+            json!({"requestId":"r","projectId":"p","accepted":true,"error":null}),
+        ),
+        (
+            "project.icon.get.response",
+            json!({"requestId":"r","projectId":"p","icon":{"data":"YQ==","mimeType":"image/png"},"error":null}),
+        ),
+        (
+            "project_icon_response",
+            json!({"requestId":"r","cwd":"/tmp","icon":null,"error":null}),
+        ),
+        (
+            "creation.subscribe.response",
+            json!({"requestId":"r","subscriptionId":"s","snapshot":null,"error":null}),
+        ),
+    ] {
+        assert_outbound_roundtrip(json!({"type":tag,"payload":payload}));
+    }
+    for kind in ["agent", "workspace"] {
+        assert_outbound_roundtrip(json!({"type":format!("{kind}.create.update"),"payload":{
+            "subscriptionId":"s","kind":kind,"idempotencyKey":"k","revision":1,"phase":"failed",
+            "workspaceId":null,"agentId":null,"error":"failed","failedStage":"workspace","outcomeUnknown":false
+        }}));
+    }
+}
+
+#[test]
+fn workspace_directory_optional_counts_and_removals() {
+    let mut page = json!({"nextCursor":null,"prevCursor":null,"hasMore":false});
+    for count in [None, Some(0)] {
+        if let Some(n) = count {
+            page["totalCount"] = json!(n);
+        }
+        let info: PageInfo = serde_json::from_value(page.clone()).unwrap();
+        assert_eq!(info.total_count, count);
+        assert_eq!(serde_json::to_value(info).unwrap(), page);
+    }
+    let removal: ProjectRemoveResponsePayload = serde_json::from_value(json!({
+        "requestId":"r","projectId":"p","accepted":true,"error":null
+    }))
+    .unwrap();
+    assert!(removal.removed_workspace_ids.is_empty());
+}

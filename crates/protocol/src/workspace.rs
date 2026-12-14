@@ -590,11 +590,19 @@ pub enum WorkspaceCreateSource {
 fn workspace_creation_key<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    let key = crate::validated::MaxUtf16String::<512>::deserialize(deserializer)?;
+    required_creation_key(deserializer).map(Some)
+}
+
+fn required_creation_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    validate_creation_key(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
+pub fn validate_creation_key(key: String) -> Result<String, String> {
+    let key = crate::validated::MaxUtf16String::<512>::new(key)?;
     if key.as_str().is_empty() {
-        return Err(serde::de::Error::custom("idempotencyKey must not be empty"));
+        return Err("idempotencyKey must not be empty".into());
     }
-    Ok(Some(key.into_string()))
+    Ok(key.into_string())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1347,4 +1355,247 @@ pub enum ProjectUpdatePayload {
         )]
         seq: Option<u64>,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ProjectIconSource {
+    Automatic,
+    Upload { data: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIcon {
+    pub data: String,
+    pub mime_type: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreationUpdatePayload {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    #[serde(flatten)]
+    pub snapshot: CreationSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchWorkspaceRequest {
+    pub request_id: String,
+    pub workspace_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchWorkspaceResponsePayload {
+    pub request_id: String,
+    pub workspace: RequiredNullable<WorkspaceDescriptor>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMetadataUpdateRequest {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub patch: EntityMetadata,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMetadataUpdateResponsePayload {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub accepted: bool,
+    pub metadata: RequiredNullable<EntityMetadata>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelUpdateRequest {
+    pub request_id: String,
+    pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub new_name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color: Option<WorkspaceLabelColor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelUpdateResponsePayload {
+    pub request_id: String,
+    pub label: WorkspaceLabelDefinition,
+    pub affected_workspace_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelDeleteRequest {
+    pub request_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelDeleteResponsePayload {
+    pub request_id: String,
+    pub affected_workspace_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelDeleteInspectRequest {
+    pub request_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelDeleteInspectResponsePayload {
+    pub request_id: String,
+    pub affected_workspace_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRenameRequest {
+    pub request_id: String,
+    pub project_id: String,
+    pub custom_name: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRenameResponsePayload {
+    pub request_id: String,
+    pub project_id: String,
+    pub accepted: bool,
+    pub custom_name: RequiredNullable<String>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoveRequest {
+    pub request_id: String,
+    pub project_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoveResponsePayload {
+    pub request_id: String,
+    pub project_id: String,
+    pub accepted: bool,
+    #[serde(default)]
+    pub removed_workspace_ids: Vec<String>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconSetRequest {
+    pub request_id: String,
+    pub project_id: String,
+    pub source: ProjectIconSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconSetResponsePayload {
+    pub request_id: String,
+    pub project_id: String,
+    pub accepted: bool,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconGetRequest {
+    pub request_id: String,
+    pub project_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconGetResponsePayload {
+    pub request_id: String,
+    pub project_id: String,
+    pub icon: RequiredNullable<ProjectIcon>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconRequest {
+    pub request_id: String,
+    pub cwd: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconResponsePayload {
+    pub request_id: String,
+    pub cwd: String,
+    pub icon: RequiredNullable<ProjectIcon>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreationSubscribeRequest {
+    pub request_id: String,
+    pub kind: CreationKind,
+    #[serde(deserialize_with = "required_creation_key")]
+    pub idempotency_key: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscribe: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreationSubscribeResponsePayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub snapshot: RequiredNullable<CreationSnapshot>,
+    pub error: RequiredNullable<String>,
+}
+
+#[test]
+fn creation_subscription_requires_one_to_512_utf16_units() {
+    let parse = |key: &str| {
+        serde_json::from_value::<CreationSubscribeRequest>(serde_json::json!({
+            "requestId": "r", "kind": "workspace", "idempotencyKey": key
+        }))
+    };
+    assert!(parse("").is_err());
+    assert!(parse("x").is_ok());
+    let max = "😀".repeat(256);
+    assert_eq!(parse(&max).unwrap().idempotency_key, max);
+    assert!(parse(&format!("{max}x")).is_err());
 }
