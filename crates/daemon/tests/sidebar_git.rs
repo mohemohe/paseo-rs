@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use paseo_daemon::integrations::OfflineCommitMessageGenerator;
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
     DaemonIntegrations, start_daemon_with_integrations,
@@ -97,7 +98,10 @@ fn http(status: u16, body: Value) -> Result<ClaudeHttpResponse, String> {
 fn integrations(gh_program: PathBuf, claude: Arc<dyn ClaudeUsageBackend>) -> DaemonIntegrations {
     DaemonIntegrations {
         gh_program,
+        ssh_program: "/nonexistent/paseo-tests/ssh".into(),
+        glab_program: "/nonexistent/paseo-tests/glab".into(),
         git_poll_interval: Duration::from_millis(200),
+        commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
         claude_usage: claude,
     }
 }
@@ -848,6 +852,10 @@ async fn fork_pull_requests_are_looked_up_by_head_owner_in_the_parent() {
     assert_eq!(pr["status"]["projectPath"], "upstream/widgets");
 
     let calls = fs::read_to_string(&log).expect("gh log");
+    assert!(
+        calls.contains("repo view acme/widgets --json owner,name,parent,defaultBranchRef"),
+        "{calls}"
+    );
     assert!(
         calls.contains(
             "api repos/upstream/widgets/pulls?state=all&per_page=100&head=acme%3Afeature"

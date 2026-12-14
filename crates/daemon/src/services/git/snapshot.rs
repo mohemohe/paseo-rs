@@ -106,7 +106,7 @@ pub(crate) struct GitFacts {
     pub(crate) head_sha: Option<String>,
     /// The head branch a pull request lookup searches for (upstream
     /// `pullRequestLookupTarget.headRef`); `None` without a current branch.
-    pub(crate) pull_request_head_ref: Option<String>,
+    pub(crate) pull_request_target: Option<PullRequestTarget>,
     /// The checkout's git directory and the repository's common directory,
     /// for [`quick_fingerprint`].
     pub(crate) git_dirs: Option<(PathBuf, PathBuf)>,
@@ -237,8 +237,50 @@ fn rebase_head_branch(git: &GitCli) -> Option<String> {
     None
 }
 
-/// The stored base ref of a Paseo-owned worktree (`worktree.json`
-/// `baseRefName`), or `None`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PullRequestTarget {
+    pub head_ref: String,
+    pub owner: Option<String>,
+    pub number: Option<u64>,
+}
+
+fn worktree_hint(
+    dir: &Path,
+    branch: &str,
+    configured: &PullRequestTarget,
+) -> Option<PullRequestTarget> {
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("paseo/worktree.json")).ok()?).ok()?;
+    let hint = metadata.get("changeRequestLookupTarget")?;
+    let field = |key: &str| {
+        hint.get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if field("localBranchName")? != branch {
+        return None;
+    }
+    let head_ref = field("headRef")?.to_owned();
+    let number = hint
+        .get("changeRequestNumber")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n > 0);
+    let owner = field("headRepositoryOwner").map(str::to_owned).or_else(|| {
+        if number.is_none() && configured.head_ref == head_ref {
+            configured.owner.clone()
+        } else {
+            None
+        }
+    });
+    Some(PullRequestTarget {
+        head_ref,
+        owner,
+        number,
+    })
+}
+
+/// Prefer the exact ref so same-named local and remote branches stay distinct.
 fn stored_paseo_base_ref(git: &GitCli) -> Option<String> {
     let git_dir = git.stdout(&["rev-parse", "--absolute-git-dir"])?;
     let text = fs::read_to_string(
@@ -248,12 +290,14 @@ fn stored_paseo_base_ref(git: &GitCli) -> Option<String> {
     )
     .ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("baseRefName")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-        .map(str::to_owned)
+    ["baseRef", "baseRefName"].into_iter().find_map(|key| {
+        value
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 /// Collects the facts upstream's checkout status and workspace runtime need.
@@ -361,8 +405,8 @@ pub(crate) fn collect_git_facts(cwd: &Path, paseo_home: &Path) -> Option<GitFact
             .map(str::to_owned)
     });
     let pull_remote = branch_merge.as_ref().and(branch_remote.clone());
-    let pull_request_head_ref = match (&current_branch, &stored_branch) {
-        (Some(current), Some(stored)) => Some(pull_request_head_ref(
+    let pull_request_target = match (&current_branch, &stored_branch) {
+        (Some(current), Some(stored)) => Some(pull_request_target(
             &git,
             &BranchLookupConfig {
                 current_branch: current,
@@ -389,6 +433,12 @@ pub(crate) fn collect_git_facts(cwd: &Path, paseo_home: &Path) -> Option<GitFact
             };
             Some((git_dir, common_dir))
         });
+    let pull_request_target = pull_request_target.map(|target| {
+        git_dirs
+            .as_ref()
+            .and_then(|(dir, _)| worktree_hint(dir, current_branch.as_deref()?, &target))
+            .unwrap_or(target)
+    });
     let diff_stat = checkout_shortstat(
         &git,
         current_branch.as_deref(),
@@ -429,12 +479,12 @@ pub(crate) fn collect_git_facts(cwd: &Path, paseo_home: &Path) -> Option<GitFact
         push_remote,
         diff_stat,
         head_sha,
-        pull_request_head_ref,
+        pull_request_target,
         git_dirs,
     })
 }
 
-/// What [`pull_request_head_ref`] reads besides git config.
+/// What [`pull_request_target`] reads besides git config.
 struct BranchLookupConfig<'a> {
     current_branch: &'a str,
     stored_branch: &'a str,
@@ -444,12 +494,11 @@ struct BranchLookupConfig<'a> {
     resolved_base_ref: Option<&'a str>,
 }
 
-/// Upstream `resolveFactsPullRequestLookupTarget` (head branch only; a fork's
-/// owner comes from `gh repo view` in the forge lookup): the tracked branch,
+/// Upstream `resolveFactsPullRequestLookupTarget`: the tracked branch,
 /// unless it is the base branch a feature branch was started from (`git
 /// checkout -b feature origin/main` tracks `main`), then the push refspec of
 /// the branch's push remote, then the local branch.
-fn pull_request_head_ref(git: &GitCli, config: &BranchLookupConfig<'_>) -> String {
+fn pull_request_target(git: &GitCli, config: &BranchLookupConfig<'_>) -> PullRequestTarget {
     let current = config.current_branch;
     let normalized_base = config.resolved_base_ref.map(branch_name_from_ref);
     let origin_repo = config.origin_url.and_then(github_repository_identity);
@@ -472,7 +521,11 @@ fn pull_request_head_ref(git: &GitCli, config: &BranchLookupConfig<'_>) -> Strin
             });
         let tracks_base = normalized_base.as_deref() == Some(tracked.as_str()) && !identifies_head;
         if !tracks_base && (tracked != current || head_owner.is_some()) {
-            return tracked;
+            return PullRequestTarget {
+                head_ref: tracked,
+                owner: head_owner,
+                number: None,
+            };
         }
     }
     // Upstream `resolvePullRequestLookupTargetFromPushConfig`.
@@ -483,7 +536,11 @@ fn pull_request_head_ref(git: &GitCli, config: &BranchLookupConfig<'_>) -> Strin
         origin_repo.as_deref(),
         normalized_base.as_deref(),
     )
-    .unwrap_or_else(|| current.to_owned())
+    .unwrap_or_else(|| PullRequestTarget {
+        head_ref: current.to_owned(),
+        owner: None,
+        number: None,
+    })
 }
 
 /// Upstream `buildPullRequestLookupTargetFromPushConfig`.
@@ -493,19 +550,23 @@ fn push_config_head_ref(
     current_branch: &str,
     origin_repo: Option<&str>,
     normalized_base: Option<&str>,
-) -> Option<String> {
+) -> Option<PullRequestTarget> {
     let push_remote = git.config(&format!("branch.{stored_branch}.pushRemote"))?;
     let pushed = parse_head_push_refspec(&git.config(&format!("remote.{push_remote}.push"))?)?;
-    if pushed == current_branch {
-        return None;
-    }
+
     let remote_repo =
         resolve_git_remote_url(git, &push_remote).and_then(|url| github_repository_identity(&url));
     let head_owner = head_repository_owner(remote_repo.as_deref(), origin_repo);
-    if normalized_base == Some(pushed.as_str()) && head_owner.is_none() {
+    if (pushed == current_branch || normalized_base == Some(pushed.as_str()))
+        && head_owner.is_none()
+    {
         return None;
     }
-    Some(pushed)
+    Some(PullRequestTarget {
+        head_ref: pushed,
+        owner: head_owner,
+        number: None,
+    })
 }
 
 /// Upstream `resolveGitRemoteUrl`: a configured remote's URL, or the remote
@@ -573,6 +634,7 @@ pub(crate) fn quick_fingerprint(cwd: &Path, facts: &GitFacts) -> Option<String> 
     if let Some((git_dir, common_dir)) = &facts.git_dirs {
         for path in [
             git_dir.join("HEAD"),
+            git_dir.join("paseo/worktree.json"),
             git_dir.join("index"),
             common_dir.join("config"),
             common_dir.join("packed-refs"),
@@ -1032,6 +1094,25 @@ fn is_likely_binary(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hint_only_inherits_the_owner_for_the_same_unnumbered_head() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("paseo")).unwrap();
+        let configured = PullRequestTarget {
+            head_ref: "topic".into(),
+            owner: Some("fork".into()),
+            number: None,
+        };
+        for (number, owner) in [(None, Some("fork")), (Some(42), None)] {
+            let json = serde_json::json!({"changeRequestLookupTarget":{"localBranchName":"local","headRef":"topic","changeRequestNumber":number}});
+            fs::write(root.path().join("paseo/worktree.json"), json.to_string()).unwrap();
+            assert!(worktree_hint(root.path(), "other", &configured).is_none());
+            let target = worktree_hint(root.path(), "local", &configured).unwrap();
+            assert_eq!(target.owner.as_deref(), owner);
+            assert_eq!(target.number, number);
+        }
+    }
 
     #[test]
     fn shortstat_parsing_matches_upstream() {

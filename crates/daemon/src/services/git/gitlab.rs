@@ -1,0 +1,338 @@
+//! GitLab authentication and merge request status via the configured glab CLI.
+use super::forge::{ForgeAuthState, ForgeSnapshot};
+use crate::services::process::run_bounded;
+use std::{io, path::Path, time::Duration};
+
+use super::snapshot::GitFacts;
+use crate::services::workspace::remote::parse_git_remote_location;
+use paseo_protocol::{
+    PullRequestCheck, PullRequestCheckStatus as Check, PullRequestChecksStatus as Aggregate,
+    PullRequestMergeable as Mergeable, PullRequestState, WorkspacePullRequest,
+    json::{JsonObject, OptionalNullable},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fmt::Write};
+
+pub(super) fn auth_state(program: &Path, cwd: &Path, host: &str) -> ForgeAuthState {
+    match run_bounded(
+        program,
+        &["auth", "status", "--hostname", host],
+        cwd,
+        &[("GLAB_CHECK_UPDATE", "false")],
+        None,
+        Duration::from_secs(30),
+    ) {
+        Ok(output) if output.success => ForgeAuthState::Authenticated,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            ForgeAuthState::CliMissing
+        }
+        _ => ForgeAuthState::Unauthenticated,
+    }
+}
+
+struct Glab<'a> {
+    program: &'a Path,
+    cwd: &'a Path,
+    host: &'a str,
+}
+
+impl Glab<'_> {
+    fn api<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, String> {
+        let mut args = vec!["api", endpoint];
+        if self.host != "gitlab.com" {
+            args.extend(["--hostname", self.host]);
+        }
+        let output = run_bounded(
+            self.program,
+            &args,
+            self.cwd,
+            &[("GLAB_CHECK_UPDATE", "false")],
+            None,
+            Duration::from_secs(30),
+        )
+        .map_err(|e| format!("glab api failed: {e}"))?;
+        if !output.success {
+            return Err(format!("glab api {endpoint} failed"));
+        }
+        serde_json::from_str(&output.stdout)
+            .map_err(|e| format!("Invalid GitLab response for {endpoint}: {e}"))
+    }
+
+    fn checks(&self, project: &str, id: u64) -> Result<Vec<PullRequestCheck>, String> {
+        let mut jobs = BTreeMap::new();
+        for page in 1..=10 {
+            let batch: Vec<Job> = self.api(&format!(
+                "projects/{project}/pipelines/{id}/jobs?per_page=100&page={page}"
+            ))?;
+            let last = batch.len() < 100;
+            jobs.extend(batch.into_iter().map(|job| (job.id, job)));
+            if last {
+                break;
+            }
+        }
+        Ok(jobs.into_values().map(Job::check).collect())
+    }
+
+    fn current(
+        &self,
+        facts: &GitFacts,
+        path: &str,
+        project: &str,
+        default_branch: Option<&str>,
+    ) -> Result<Option<WorkspacePullRequest>, String> {
+        let (Some(local_branch), Some(target)) = (
+            facts.current_branch.as_deref(),
+            facts.pull_request_target.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let head = &target.head_ref;
+        let mut candidates: Vec<Candidate> = self.api(&format!(
+            "projects/{project}/merge_requests?source_branch={}&state=all&order_by=updated_at&sort=desc&per_page=100", encode(head)
+        ))?;
+        candidates.retain(|mr| mr.source_branch == *head);
+        let Some(selected) = candidates
+            .iter()
+            .find(|mr| mr.state == "opened")
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|mr| mr.sha.is_some() && mr.sha == facts.head_sha)
+            })
+            .or_else(|| candidates.first())
+        else {
+            return Ok(None);
+        };
+        let endpoint = format!("projects/{project}/merge_requests/{}", selected.iid);
+        let mr: MergeRequest = self.api(&endpoint)?;
+        if mr.iid != selected.iid || mr.source_branch != *head {
+            return Err("GitLab merge request changed during poll".into());
+        }
+        if mr.state != "opened" && default_branch == Some(local_branch) {
+            return Ok(None);
+        }
+        let approvals: Value = self
+            .api(&format!("{endpoint}/approvals"))
+            .unwrap_or_default();
+        let pipeline = &mr.head_pipeline;
+        let checks = pipeline["id"]
+            .as_u64()
+            .and_then(|id| {
+                let reference = pipeline["project_id"]
+                    .as_u64()
+                    .or(mr.target_project_id)
+                    .map(|n| n.to_string());
+                self.checks(reference.as_deref().unwrap_or(project), id)
+                    .ok()
+            })
+            .unwrap_or_default();
+        Ok(Some(mr.status(path, approvals, checks)))
+    }
+}
+
+fn encode(input: &str) -> String {
+    let mut result = String::new();
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            result.push(char::from(b));
+        } else {
+            write!(result, "%{b:02X}").unwrap();
+        }
+    }
+    result
+}
+
+#[derive(Deserialize)]
+struct Candidate {
+    iid: u64,
+    source_branch: String,
+    state: String,
+    sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Job {
+    id: u64,
+    name: String,
+    stage: Option<String>,
+    status: String,
+    web_url: Option<String>,
+    allow_failure: Option<bool>,
+}
+
+impl Job {
+    fn check(self) -> PullRequestCheck {
+        let optional = self.allow_failure.unwrap_or(false);
+        let (status, traits) = match self.status.to_ascii_lowercase().as_str() {
+            "success" | "passed" => (Check::Success, None),
+            "failed" if optional => (Check::Success, Some(vec!["warning".into()])),
+            "failed" => (Check::Failure, None),
+            "manual" if optional => (Check::Skipped, Some(vec!["manual".into()])),
+            "manual" => (
+                Check::Pending,
+                Some(vec!["manual".into(), "action_required".into()]),
+            ),
+            "skipped" => (Check::Skipped, None),
+            "cancelled" | "canceled" => (Check::Cancelled, None),
+            _ => (Check::Pending, None),
+        };
+        PullRequestCheck {
+            name: self.name,
+            status,
+            traits,
+            url: self.web_url.into(),
+            workflow: self.stage,
+            check_run_id: Some(self.id),
+            workflow_run_id: None,
+            duration: None,
+            extra: JsonObject::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MergeRequest {
+    iid: u64,
+    web_url: String,
+    title: String,
+    state: String,
+    source_branch: String,
+    target_branch: String,
+    sha: Option<String>,
+    merged_at: Option<String>,
+    draft: Option<bool>,
+    work_in_progress: Option<bool>,
+    has_conflicts: Option<bool>,
+    detailed_merge_status: Option<String>,
+    merge_status: Option<String>,
+    blocking_discussions_resolved: Option<bool>,
+    approvals_required: Option<u64>,
+    approvals_given: Option<u64>,
+    merge_when_pipeline_succeeds: Option<bool>,
+    target_project_id: Option<u64>,
+    #[serde(default)]
+    head_pipeline: Value,
+}
+
+impl MergeRequest {
+    fn status(
+        self,
+        path: &str,
+        approvals: Value,
+        checks: Vec<PullRequestCheck>,
+    ) -> WorkspacePullRequest {
+        let p = &self.head_pipeline;
+        let aggregate = match p["status"].as_str().unwrap_or_default() {
+            "passed" | "success" => Aggregate::Success,
+            "failed" => Aggregate::Failure,
+            "manual"
+            | "created"
+            | "waiting_for_resource"
+            | "preparing"
+            | "pending"
+            | "running"
+            | "canceling"
+            | "scheduled" => Aggregate::Pending,
+            _ => Aggregate::None,
+        };
+        let conflicts = self.has_conflicts.unwrap_or(false);
+        let mergeable = if conflicts {
+            Mergeable::Conflicting
+        } else if self
+            .detailed_merge_status
+            .as_deref()
+            .map_or(self.merge_status.as_deref() == Some("can_be_merged"), |s| {
+                s == "mergeable"
+            })
+        {
+            Mergeable::Mergeable
+        } else {
+            Mergeable::Unknown
+        };
+        let required = approvals["approvals_required"].as_u64();
+        let given = approvals["approved_by"]
+            .as_array()
+            .map(|a| a.len() as u64)
+            .or_else(|| Some(required?.saturating_sub(approvals["approvals_left"].as_u64()?)));
+        let mut extra = JsonObject::new();
+        extra.insert("projectPath".into(), json!(path));
+        if let Some(sha) = self.sha {
+            extra.insert("headSha".into(), Value::String(sha));
+        }
+        extra.insert(
+            "forgeSpecific".into(),
+            json!({
+                "forge":"gitlab", "detailedMergeStatus":self.detailed_merge_status,
+                "mergeStatus":self.merge_status,"hasConflicts":conflicts,
+                "blockingDiscussionsResolved":self.blocking_discussions_resolved.unwrap_or(true),
+                "approvalsRequired":required.or(self.approvals_required).unwrap_or_default(),
+                "approvalsGiven":given.or(self.approvals_given).unwrap_or_default(),
+                "pipelineStatus":p["status"],"pipelineId":p["id"],"pipelineUrl":p["web_url"],
+                "mergeWhenPipelineSucceeds":self.merge_when_pipeline_succeeds.unwrap_or(false),
+            }),
+        );
+        let repo = path.rsplit_once('/');
+        WorkspacePullRequest {
+            number: Some(self.iid),
+            url: self.web_url,
+            title: self.title,
+            state: match self.state.as_str() {
+                "opened" => PullRequestState::Open,
+                "merged" => PullRequestState::Merged,
+                _ => PullRequestState::Closed,
+            },
+            base_ref_name: self.target_branch,
+            head_ref_name: self.source_branch,
+            is_merged: self.state == "merged" || self.merged_at.is_some(),
+            is_draft: Some(self.draft.or(self.work_in_progress).unwrap_or(false)),
+            mergeable: Some(mergeable),
+            checks: Some(checks),
+            checks_status: Some(aggregate),
+            review_decision: OptionalNullable::Null,
+            repo_owner: repo.map(|(owner, _)| owner.into()),
+            repo_name: repo.map(|(_, name)| name.into()),
+            github: OptionalNullable::Missing,
+            extra,
+        }
+    }
+}
+
+pub(super) fn poll_gitlab_status(
+    program: &Path,
+    cwd: &Path,
+    host: &str,
+    facts: &GitFacts,
+) -> (ForgeSnapshot, Option<Option<String>>) {
+    let auth = auth_state(program, cwd, host);
+    let mut snapshot = ForgeSnapshot::new(auth, Some("gitlab".into()));
+    if !snapshot.features_enabled() {
+        return (snapshot, None);
+    }
+    let Some(location) = facts
+        .remote_url
+        .as_deref()
+        .and_then(parse_git_remote_location)
+    else {
+        return (snapshot, None);
+    };
+    let cli = Glab { program, cwd, host };
+    let project = encode(&location.path);
+    let metadata = cli.api::<Value>(&format!("projects/{project}")).ok();
+    let default_branch = metadata.as_ref().and_then(|v| v["default_branch"].as_str());
+    match cli.current(facts, &location.path, &project, default_branch) {
+        Ok(pr) => snapshot.pull_request = pr,
+        Err(error) => snapshot.error = Some(error),
+    }
+    let parent = metadata.map(|v| {
+        v["forked_from_project"]["path_with_namespace"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    (snapshot, parent)
+}

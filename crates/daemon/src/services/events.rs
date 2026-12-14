@@ -48,7 +48,7 @@ impl EventSources {
         });
     }
 
-    /// Every source with at least one subscription selecting `event`, with the
+    /// Every source implicitly or explicitly selecting `event`, with the
     /// `subscriptionId` each copy carries (`None` for legacy sources).
     pub(crate) fn recipients(
         &self,
@@ -101,5 +101,9 @@ fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool 
 }
 
 fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
-    event == SessionEventSubscription::ProjectUpdate && ctx.receives_implicit_project_updates()
+    match event {
+        SessionEventSubscription::ProjectUpdate => ctx.receives_implicit_project_updates(),
+        SessionEventSubscription::CheckoutStatusUpdate => ctx.receives_implicit_checkout_updates(),
+        _ => false,
+    }
 }

@@ -29,16 +29,62 @@ const CLAUDE_OAUTH_BETA: &str = "oauth-2025-04-20";
 const CLAUDE_OAUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_GIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+pub struct CommitMessageRequest {
+    pub cwd: PathBuf,
+    pub prompt: String,
+}
+
+#[derive(Debug)]
+pub struct CommitMessageError(pub String);
+
+impl fmt::Display for CommitMessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CommitMessageError {}
+
+pub trait CommitMessageGenerator: Send + Sync {
+    fn generate(&self, request: CommitMessageRequest) -> Result<String, CommitMessageError>;
+
+    /// The production CLI also honors per-daemon provider overrides.
+    fn generate_in_daemon(
+        &self,
+        request: CommitMessageRequest,
+        _home: &Path,
+    ) -> Result<String, CommitMessageError> {
+        self.generate(request)
+    }
+}
+
+pub struct ClaudeCliCommitMessageGenerator;
+pub struct OfflineCommitMessageGenerator;
+
+impl CommitMessageGenerator for OfflineCommitMessageGenerator {
+    fn generate(&self, _: CommitMessageRequest) -> Result<String, CommitMessageError> {
+        Err(CommitMessageError(
+            "Commit message generation disabled".into(),
+        ))
+    }
+}
+
 /// The daemon's external integrations.
 #[derive(Clone)]
 pub struct DaemonIntegrations {
     /// The GitHub CLI used for pull-request and CI status. A path that cannot be
     /// spawned reads as upstream's `cli_missing` auth state.
     pub gh_program: PathBuf,
+    /// OpenSSH client used to resolve SSH aliases with `-G`.
+    pub ssh_program: PathBuf,
+    /// GitLab CLI used to probe authentication.
+    pub glab_program: PathBuf,
     /// How often observed workspaces re-check their git state (branch, dirty,
     /// ahead/behind, diff stat) while a client subscribes to workspaces or to
     /// `checkout_status_update`.
     pub git_poll_interval: Duration,
+    /// Used only for omitted or blank checkout commit messages.
+    pub commit_message_generator: Arc<dyn CommitMessageGenerator>,
     /// Where Claude usage reports come from.
     pub claude_usage: Arc<dyn ClaudeUsageBackend>,
 }
@@ -47,7 +93,10 @@ impl Default for DaemonIntegrations {
     fn default() -> Self {
         Self {
             gh_program: PathBuf::from("gh"),
+            ssh_program: PathBuf::from("ssh"),
+            glab_program: PathBuf::from("glab"),
             git_poll_interval: DEFAULT_GIT_POLL_INTERVAL,
+            commit_message_generator: Arc::new(ClaudeCliCommitMessageGenerator),
             claude_usage: Arc::new(SystemClaudeUsageBackend),
         }
     }
@@ -58,6 +107,8 @@ impl fmt::Debug for DaemonIntegrations {
         formatter
             .debug_struct("DaemonIntegrations")
             .field("gh_program", &self.gh_program)
+            .field("ssh_program", &self.ssh_program)
+            .field("glab_program", &self.glab_program)
             .field("git_poll_interval", &self.git_poll_interval)
             .finish_non_exhaustive()
     }

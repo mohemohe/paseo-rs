@@ -1,18 +1,28 @@
 //! `checkout_*` request handlers (upstream v0.20.3
 //! `session/checkout/checkout-session.ts`).
 
+use paseo_core::registry::{RegistryPaths, WorkspaceKind, WorkspaceRegistry};
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
-    CheckoutCommitRequestPayload, CheckoutError, CheckoutErrorCode,
-    CheckoutMutationResponsePayload, RequiredNullable, SessionOutboundMessage,
+    CheckoutCommitRequestPayload, CheckoutDiffGetRequestPayload, CheckoutDiffGetResponsePayload,
+    CheckoutError, CheckoutMergeFromBaseRequestPayload, CheckoutMergeRequestPayload,
+    CheckoutMutationResponsePayload, CheckoutSwitchBranchRequestPayload,
+    CheckoutSwitchBranchResponsePayload, RequiredNullable, SessionOutboundMessage,
+    StashListRequestPayload, StashListResponsePayload, StashPopRequestPayload,
+    StashSaveRequestPayload,
 };
 
-use super::{GIT_SNAPSHOT_TTL, GitRuntimeService, mutation};
+use super::{ForgePollClaim, GIT_SNAPSHOT_TTL, GitRuntimeService, branch, diff, mutation};
 use crate::router::SessionContext;
+use crate::services::workspace::WorkspaceUpdatePublisher;
 
 /// Which mutation a `checkout_*_request` asked for.
 pub(crate) enum CheckoutMutation {
     Commit(Box<CheckoutCommitRequestPayload>),
+    StashSave(Box<StashSaveRequestPayload>),
+    StashPop(Box<StashPopRequestPayload>),
+    Merge(Box<CheckoutMergeRequestPayload>),
+    MergeFromBase(Box<CheckoutMergeFromBaseRequestPayload>),
     Pull { cwd: String, request_id: String },
     Push { cwd: String, request_id: String },
 }
@@ -71,61 +81,273 @@ impl GitRuntimeService {
         .await;
     }
 
-    /// Upstream `handleCheckoutCommitRequest`, `handleCheckoutPullRequest` and
-    /// `handleCheckoutPushRequest`: run the mutation, refresh the checkout
-    /// (pull and push also re-poll the forge), then answer.
-    pub(crate) async fn handle_mutation(&self, ctx: &SessionContext, mutation: CheckoutMutation) {
-        let paseo_home = self.paseo_home().to_path_buf();
-        let (cwd, request_id) = match &mutation {
-            CheckoutMutation::Commit(payload) => (payload.cwd.clone(), payload.request_id.clone()),
-            CheckoutMutation::Pull { cwd, request_id }
-            | CheckoutMutation::Push { cwd, request_id } => (cwd.clone(), request_id.clone()),
-        };
-        let invalidate_forge = !matches!(mutation, CheckoutMutation::Commit(_));
-        let respond: fn(Box<CheckoutMutationResponsePayload>) -> SessionOutboundMessage =
-            match &mutation {
-                CheckoutMutation::Commit(_) => {
-                    |payload| SessionOutboundMessage::CheckoutCommitResponse { payload }
-                }
-                CheckoutMutation::Pull { .. } => {
-                    |payload| SessionOutboundMessage::CheckoutPullResponse { payload }
-                }
-                CheckoutMutation::Push { .. } => {
-                    |payload| SessionOutboundMessage::CheckoutPushResponse { payload }
-                }
+    pub(crate) async fn handle_refresh(
+        &self,
+        ctx: &SessionContext,
+        cwd: String,
+        request_id: String,
+    ) {
+        let resolved = expand_tilde(&cwd);
+        self.invalidate_forge(&resolved);
+        let snapshot = self.refresh_git(&resolved, None).await;
+        let result = if snapshot.git.is_some() {
+            // Join the per-cwd poll queue even when a previous forge result is cached.
+            let claim = {
+                let mut states = self.states();
+                ForgePollClaim::new(self, &resolved, states.entry(resolved.clone()).or_default())
             };
-        let outcome = tokio::task::spawn_blocking(move || match mutation {
-            CheckoutMutation::Commit(payload) => mutation::commit_changes(
-                &payload.cwd,
-                payload.message.as_deref(),
-                payload.add_all.unwrap_or(true),
-            ),
-            CheckoutMutation::Pull { cwd, .. } => mutation::pull_current_branch(&cwd),
-            CheckoutMutation::Push { cwd, .. } => mutation::push_current_branch(&cwd, &paseo_home),
+            let service = self.clone();
+            tokio::spawn(async move { service.poll_forge(claim, false).await })
+                .await
+                .map_err(|error| mutation::unknown(error.to_string()))
+        } else {
+            Err(mutation::not_git_repo(&cwd))
+        };
+        ctx.send_session(SessionOutboundMessage::CheckoutRefreshResponse {
+            payload: response(cwd, request_id, result),
         })
-        .await
-        .unwrap_or_else(|error| {
-            Err(CheckoutError {
-                code: CheckoutErrorCode::Unknown,
-                message: error.to_string(),
-            })
-        });
-        if outcome.is_ok() {
-            // Upstream `notifyGitMutation`, on the cache key the status
-            // handler and the observer use.
-            let resolved = expand_tilde(&cwd);
-            if invalidate_forge {
-                self.invalidate_forge(&resolved);
-            }
-            self.refresh_git(&resolved, None).await;
-            self.spawn_forge_refresh_if_due(&resolved);
-        }
-        ctx.send_session(respond(Box::new(CheckoutMutationResponsePayload {
-            cwd,
-            success: outcome.is_ok(),
-            error: RequiredNullable::from(outcome.err()),
-            request_id,
-        })))
         .await;
     }
+
+    async fn after_mutation(&self, cwd: &str, invalidate: bool) {
+        if invalidate {
+            self.invalidate_forge(cwd);
+        }
+        self.refresh_git(cwd, None).await;
+        self.spawn_forge_refresh_if_due(cwd);
+    }
+
+    pub(crate) async fn handle_switch(
+        &self,
+        ctx: &SessionContext,
+        payload: CheckoutSwitchBranchRequestPayload,
+        publisher: WorkspaceUpdatePublisher,
+    ) {
+        let CheckoutSwitchBranchRequestPayload {
+            cwd,
+            branch,
+            request_id,
+        } = payload;
+        let resolved = expand_tilde(&cwd);
+        let name = branch.clone();
+        let outcome = in_repo(resolved.clone(), move |path| {
+            branch::switch_branch(path, &name)
+        })
+        .await;
+        if outcome.is_ok() {
+            self.after_mutation(&resolved, true).await;
+            // The normal change sink runs asynchronously. Also await an upsert
+            // here, including when the branch was already current. Only look up
+            // IDs on disk; the publisher re-reads from the shared live registry.
+            let file = RegistryPaths::new(self.paseo_home()).workspaces_file;
+            let ids = tokio::task::spawn_blocking(move || {
+                WorkspaceRegistry::new(file)
+                    .list_active()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|row| row.cwd == resolved && row.kind != WorkspaceKind::Directory)
+                    .map(|row| row.workspace_id)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for id in ids {
+                publisher.publish_agent_status(&id).await;
+            }
+        }
+        ctx.send_session(SessionOutboundMessage::CheckoutSwitchBranchResponse {
+            payload: Box::new(CheckoutSwitchBranchResponsePayload {
+                cwd,
+                request_id,
+                branch,
+                success: outcome.is_ok(),
+                source: outcome.as_ref().ok().copied(),
+                error: RequiredNullable::from(outcome.err()),
+            }),
+        })
+        .await;
+    }
+
+    pub(crate) async fn handle_stash_list(
+        &self,
+        ctx: &SessionContext,
+        payload: StashListRequestPayload,
+    ) {
+        let StashListRequestPayload {
+            cwd,
+            paseo_only,
+            request_id,
+        } = payload;
+        let outcome = in_repo(expand_tilde(&cwd), move |path| {
+            branch::stash_list(path, paseo_only.unwrap_or(true))
+        })
+        .await;
+        let (entries, error) = list_result(outcome);
+        ctx.send_session(SessionOutboundMessage::StashListResponse {
+            payload: Box::new(StashListResponsePayload {
+                cwd,
+                request_id,
+                entries,
+                error,
+            }),
+        })
+        .await;
+    }
+
+    pub(crate) async fn handle_diff(
+        &self,
+        ctx: &SessionContext,
+        payload: CheckoutDiffGetRequestPayload,
+    ) {
+        let cwd = payload.cwd.clone();
+        let request_id = payload.request_id.clone();
+        let resolved = expand_tilde(&cwd);
+        let snapshot = self.refresh_git(&resolved, None).await;
+        let outcome = blocking(move || {
+            let facts = snapshot
+                .git
+                .as_ref()
+                .ok_or_else(|| mutation::not_git_repo(&resolved))?;
+            diff::get(&resolved, &payload, facts.base_ref_exact.as_deref())
+                .map_err(mutation::unknown)
+        })
+        .await;
+        let (files, diff_too_large, error) = match outcome {
+            Ok((files, flag)) => (files, flag, RequiredNullable::null()),
+            Err(error) => (Vec::new(), None, RequiredNullable::from(Some(error))),
+        };
+        ctx.send_session(SessionOutboundMessage::CheckoutDiffGetResponse {
+            payload: Box::new(CheckoutDiffGetResponsePayload {
+                cwd,
+                request_id,
+                files,
+                error,
+                diff_too_large,
+            }),
+        })
+        .await;
+    }
+
+    pub(crate) async fn handle_mutation(&self, ctx: &SessionContext, mutation: CheckoutMutation) {
+        use CheckoutMutation::*;
+        type Respond = fn(Box<CheckoutMutationResponsePayload>) -> SessionOutboundMessage;
+        let (cwd, request_id, respond): (&String, &String, Respond) = match &mutation {
+            Commit(p) => (&p.cwd, &p.request_id, |payload| {
+                SessionOutboundMessage::CheckoutCommitResponse { payload }
+            }),
+            Pull { cwd, request_id } => (cwd, request_id, |payload| {
+                SessionOutboundMessage::CheckoutPullResponse { payload }
+            }),
+            Push { cwd, request_id } => (cwd, request_id, |payload| {
+                SessionOutboundMessage::CheckoutPushResponse { payload }
+            }),
+            StashSave(p) => (&p.cwd, &p.request_id, |payload| {
+                SessionOutboundMessage::StashSaveResponse { payload }
+            }),
+            StashPop(p) => (&p.cwd, &p.request_id, |payload| {
+                SessionOutboundMessage::StashPopResponse { payload }
+            }),
+            Merge(p) => (&p.cwd, &p.request_id, |payload| {
+                SessionOutboundMessage::CheckoutMergeResponse { payload }
+            }),
+            MergeFromBase(p) => (&p.cwd, &p.request_id, |payload| {
+                SessionOutboundMessage::CheckoutMergeFromBaseResponse { payload }
+            }),
+        };
+        let (cwd, request_id) = (cwd.clone(), request_id.clone());
+        let resolved = expand_tilde(&cwd);
+        let is_merge = matches!(mutation, Merge(_) | MergeFromBase(_));
+        let invalidate = is_merge || matches!(mutation, Pull { .. } | Push { .. });
+        let snapshot = if is_merge {
+            Some(self.refresh_git(&resolved, None).await)
+        } else {
+            None
+        };
+        let home = self.paseo_home().to_owned();
+        let generator = self.generator.clone();
+        let path = resolved.clone();
+        let outcome = blocking(move || {
+            let facts = || {
+                snapshot
+                    .as_ref()
+                    .and_then(|s| s.git.as_ref())
+                    .ok_or_else(|| mutation::not_git_repo(&path))
+            };
+            match mutation {
+                Commit(p) => mutation::commit_changes(
+                    &path,
+                    p.message.as_deref(),
+                    p.add_all.unwrap_or(true),
+                    p.paths.as_deref(),
+                    generator.as_ref(),
+                    &home,
+                )?,
+                Pull { .. } => mutation::pull_current_branch(&path)?,
+                Push { .. } => mutation::push_current_branch(&path, &home)?,
+                StashSave(p) => {
+                    mutation::require_git_repo(&path)?;
+                    branch::stash_save(&path, p.branch.as_deref())?;
+                }
+                StashPop(p) => {
+                    mutation::require_git_repo(&path)?;
+                    branch::stash_pop(&path, p.stash_index)?;
+                }
+                Merge(p) => return branch::merge(&path, &p, facts()?).map(Some),
+                MergeFromBase(p) => branch::merge_from_base(&path, &p, facts()?)?,
+            }
+            Ok(None)
+        })
+        .await;
+        if let Ok(Some(target)) = &outcome
+            && target != &resolved
+        {
+            self.after_mutation(target, true).await;
+        }
+        if outcome.is_ok() || is_merge {
+            self.after_mutation(&resolved, invalidate).await;
+        }
+        ctx.send_session(respond(response(cwd, request_id, outcome.map(|_| ()))))
+            .await;
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T, CheckoutError> + Send + 'static,
+) -> Result<T, CheckoutError> {
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|error| mutation::unknown(error.to_string()))?
+}
+
+async fn in_repo<T: Send + 'static>(
+    cwd: String,
+    op: impl FnOnce(&str) -> Result<T, CheckoutError> + Send + 'static,
+) -> Result<T, CheckoutError> {
+    blocking(move || {
+        mutation::require_git_repo(&cwd)?;
+        op(&cwd)
+    })
+    .await
+}
+
+fn list_result<T>(
+    result: Result<Vec<T>, CheckoutError>,
+) -> (Vec<T>, RequiredNullable<CheckoutError>) {
+    match result {
+        Ok(items) => (items, RequiredNullable::null()),
+        Err(error) => (Vec::new(), RequiredNullable::from(Some(error))),
+    }
+}
+
+fn response(
+    cwd: String,
+    request_id: String,
+    result: Result<(), CheckoutError>,
+) -> Box<CheckoutMutationResponsePayload> {
+    Box::new(CheckoutMutationResponsePayload {
+        cwd,
+        success: result.is_ok(),
+        error: RequiredNullable::from(result.err()),
+        request_id,
+    })
 }
