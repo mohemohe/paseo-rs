@@ -6,7 +6,7 @@ use crate::wire::{
     ClaudeInitializeRequest, ClaudeInterruptRequest, ClaudeOutboundFrame, ClaudeSetModelRequest,
     ClaudeSetPermissionModeRequest, ClaudeWireCodec, json_map_to_btree,
 };
-use paseo_protocol::AgentPermissionResponse;
+use paseo_protocol::{AgentPermissionResponse, PermissionRequestKind};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,6 +149,7 @@ pub(crate) struct CompletedHostControl {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPermission {
+    pub kind: PermissionRequestKind,
     pub control_request_id: String,
     pub public_id: String,
     pub tool_use_id: String,
@@ -178,10 +179,50 @@ struct PermissionReservation {
     operation: Option<PermissionResponseOperation>,
 }
 
+fn non_blank(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn question_input(
+    original: &BTreeMap<String, Value>,
+    updated: Option<&BTreeMap<String, Value>>,
+) -> Option<BTreeMap<String, Value>> {
+    let updated = updated?;
+    let answers = updated.get("answers")?.as_object()?;
+    let questions = updated
+        .get("questions")
+        .and_then(Value::as_array)
+        .or_else(|| original.get("questions")?.as_array())?;
+    let mut normalized = Map::new();
+    for item in questions {
+        let Some(text) = non_blank(&item["question"]) else {
+            continue;
+        };
+        let lookup = |key: &str| answers.get(key).and_then(non_blank);
+        if let Some(answer) = lookup(text).or_else(|| non_blank(&item["header"]).and_then(lookup)) {
+            normalized.insert(text.into(), Value::String(answer.into()));
+        }
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut merged = original.clone();
+    merged.extend(updated.clone());
+    if let Some(items) = merged.get_mut("questions").and_then(Value::as_array_mut) {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("allowOther");
+        }
+    }
+    merged.insert("answers".into(), Value::Object(normalized));
+    Some(merged)
+}
+
 pub(crate) enum PermissionResponseStart {
+    Invalid(ClaudeError),
     Unknown,
     Write {
         pending: PendingPermission,
+        target_mode: Option<&'static str>,
         completion: PermissionResponseCompletion,
         completion_sender: PermissionResponseCompletionSender,
     },
@@ -194,6 +235,8 @@ pub(crate) enum PermissionResponseStart {
 
 #[derive(Default)]
 pub(crate) struct ControlState {
+    pub(crate) current_mode: Option<String>,
+    pub(crate) plan_resume_mode: Option<&'static str>,
     next_ids: HashMap<&'static str, u64>,
     pending_host: HashMap<String, PendingHostControl>,
     permissions_by_control_id: HashMap<String, PermissionReservation>,
@@ -203,6 +246,22 @@ pub(crate) struct ControlState {
 }
 
 impl ControlState {
+    pub(crate) fn observe_mode(&mut self, mode: &str) {
+        self.current_mode = Some(mode.to_owned());
+        self.plan_resume_mode = match mode {
+            "plan" => return,
+            "auto" => Some("auto"),
+            "bypassPermissions" => Some("bypassPermissions"),
+            _ => None,
+        };
+    }
+
+    pub(crate) fn is_responding(&self, id: &str) -> bool {
+        self.permissions_by_control_id
+            .get(id)
+            .is_some_and(|entry| entry.state == PermissionReservationState::Responding)
+    }
+
     fn next_request_id(&mut self, kind: PendingControlKind) -> String {
         let prefix = kind.id_prefix();
         let next = self.next_ids.entry(prefix).or_insert(0);
@@ -313,6 +372,42 @@ impl ControlState {
         };
         match reservation.state {
             PermissionReservationState::Pending => {
+                let mut pending = reservation.permission.clone();
+                let mut target_mode = None;
+                if let AgentPermissionResponse::Allow {
+                    updated_input,
+                    selected_action_id,
+                    ..
+                } = response
+                {
+                    match pending.kind {
+                        PermissionRequestKind::Question => {
+                            let Some(input) =
+                                question_input(&pending.input, updated_input.as_ref())
+                            else {
+                                return PermissionResponseStart::Invalid(ClaudeError::Control(
+                                    ClaudeControlError::Remote {
+                                        request_id: public_id.to_owned(),
+                                        error_code: Some("question_answer_required".into()),
+                                        error: format!(
+                                            "Permission request '{public_id}' requires updatedInput.answers keyed by a question's full text or header, with a non-empty string value. The request is still pending; retry with that shape."
+                                        ),
+                                    },
+                                ));
+                            };
+                            pending.input = input;
+                        }
+                        PermissionRequestKind::Plan => {
+                            target_mode = Some(
+                                match (selected_action_id.as_deref(), self.plan_resume_mode) {
+                                    (Some("implement_resume"), Some(mode)) => mode,
+                                    _ => "acceptEdits",
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 reservation.state = PermissionReservationState::Responding;
                 let (completion_sender, completion) = watch::channel(None);
                 reservation.operation = Some(PermissionResponseOperation {
@@ -320,7 +415,8 @@ impl ControlState {
                     completion: completion.clone(),
                 });
                 PermissionResponseStart::Write {
-                    pending: reservation.permission.clone(),
+                    pending,
+                    target_mode,
                     completion,
                     completion_sender,
                 }
@@ -664,16 +760,25 @@ impl ClaudeControlClient {
         mode: ClaudePermissionMode,
         deadline: Duration,
     ) -> Result<(), ClaudeError> {
+        self.set_live_mode(mode.as_str(), deadline).await
+    }
+
+    pub(crate) async fn set_live_mode(
+        &self,
+        mode: &str,
+        deadline: Duration,
+    ) -> Result<(), ClaudeError> {
         self.send_request_with_timeout(
             PendingControlKind::SetPermissionMode,
             ClaudeControlRequestInner::SetPermissionMode(ClaudeSetPermissionModeRequest {
-                mode: mode.as_str().to_string(),
+                mode: mode.to_string(),
                 extra: Map::new(),
             }),
             deadline,
         )
-        .await
-        .map(|_| ())
+        .await?;
+        lock_control(&self.state).observe_mode(mode);
+        Ok(())
     }
 
     /// `Query.setModel(model)`. `None` (or a blank id, which upstream
@@ -917,4 +1022,79 @@ pub struct ClaudeInitializeResponse {
 pub struct ClaudeInterruptReceipt {
     pub still_queued: Option<Vec<String>>,
     pub cancelled: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plan_resume_requires_an_eligible_prior_mode_and_explicit_action() {
+        for (prior, action, expected) in [
+            (
+                "bypassPermissions",
+                Some("implement_resume"),
+                "bypassPermissions",
+            ),
+            ("auto", None, "acceptEdits"),
+            ("auto", Some("other"), "acceptEdits"),
+            ("default", Some("implement_resume"), "acceptEdits"),
+        ] {
+            let mut state = ControlState::default();
+            state.observe_mode(prior);
+            state.observe_mode("plan");
+            assert!(state.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Plan,
+                control_request_id: "control".into(),
+                public_id: "public".into(),
+                tool_use_id: "tool".into(),
+                input: BTreeMap::new(),
+            }));
+            let response = AgentPermissionResponse::Allow {
+                selected_action_id: action.map(str::to_owned),
+                updated_input: None,
+                updated_permissions: None,
+            };
+            let PermissionResponseStart::Write { target_mode, .. } =
+                state.begin_permission_response("public", &response)
+            else {
+                panic!("expected a reserved approval")
+            };
+            assert_eq!(target_mode, Some(expected));
+        }
+    }
+
+    #[test]
+    fn question_input_matches_only_deliverable_answers() {
+        let original = serde_json::from_value(json!({
+            "questions":[{"question":"Pick one", "header":"Pick","allowOther":true},{"question":"Optional"}],
+            "answers":{"Pick":"old"}, "keep":1
+        })).unwrap();
+        let normalize =
+            |updated| question_input(&original, Some(&serde_json::from_value(updated).unwrap()));
+        for invalid in [
+            json!({}),
+            json!({"answers":{"Pick":"  ","Optional":false,"extra":"ignored"}}),
+            json!({"questions":[],"answers":{"Pick":"a"}}),
+        ] {
+            assert_eq!(normalize(invalid), None);
+        }
+        let input =
+            normalize(json!({"answers":{"Pick":" a ","unknown":"b","Pick one":" "}})).unwrap();
+        assert_eq!(input["answers"], json!({"Pick one":" a "}));
+        assert_eq!(
+            input["questions"],
+            json!([{"question":"Pick one","header":"Pick"},{"question":"Optional"}])
+        );
+        assert_eq!(input["keep"], 1);
+        assert_eq!(
+            normalize(json!({"answers":{"Pick":"a","Pick one":"b"}})).unwrap()["answers"],
+            json!({"Pick one":"b"})
+        );
+        assert_eq!(
+            normalize(json!({"questions":[{"question":"New"}],"answers":{"New":"yes"}})).unwrap()["answers"],
+            json!({"New":"yes"})
+        );
+    }
 }

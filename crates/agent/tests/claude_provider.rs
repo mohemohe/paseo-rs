@@ -15,11 +15,11 @@ use tempfile::TempDir;
 
 const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
+
 fn fake_claude_path() -> PathBuf {
-    let path = option_env!("CARGO_BIN_EXE_paseo-agent-fake-claude")
-        .or(option_env!("CARGO_BIN_EXE_paseo_agent_fake_claude"))
-        .expect("the paseo-agent-fake-claude binary target should be built for integration tests");
-    PathBuf::from(path)
+    fake_claude::find().expect("fake Claude CLI")
 }
 
 fn fake_spec(script: &str) -> (TempDir, paseo_agent::ClaudeCommandSpec) {
@@ -2059,4 +2059,156 @@ async fn dropped_version_probe_releases_descendant_pipes() {
         outcome.starts_with("error:"),
         "the descendant must observe a closed pipe after probe cancellation: {outcome}"
     );
+}
+
+async fn request_permission(
+    session: &mut ClaudeAgentSession,
+) -> paseo_protocol::AgentPermissionRequest {
+    session.send_prompt("permission").await.expect("prompt");
+    collect_until(session, "permission_requested")
+        .await
+        .into_iter()
+        .find_map(|event| match event {
+            AgentStreamEvent::PermissionRequested { request, .. } => Some(*request),
+            _ => None,
+        })
+        .expect("permission")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permission_question_retries_and_filters_rules() {
+    use serde_json::json;
+    let (temp, mut session) = start_fake("permission-question").await;
+    let request = request_permission(&mut session).await;
+    let id = &request.id;
+    let error = session
+        .respond_permission(
+            id,
+            serde_json::from_value(json!({"behavior":"allow"})).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ClaudeError::Control(ClaudeControlError::Remote {
+            request_id: id.clone(),
+            error_code: Some("question_answer_required".into()),
+            error: format!(
+                "Permission request '{id}' requires updatedInput.answers keyed by a question's full text or header, with a non-empty string value. The request is still pending; retry with that shape."
+            ),
+        })
+    );
+    let add = json!({"type":"addRules","rules":[],"behavior":"allow","destination":"session"});
+    let remove = json!({"type":"removeRules","rules":[{}],"behavior":"deny","destination":"projectSettings"});
+    session.respond_permission(id,serde_json::from_value(json!({
+        "behavior":"allow","updatedInput":{"answers":{"Color":" Blue ","unknown":"ignored"},"new":1},
+        "updatedPermissions":[add,{"type":"addRules"},{"type":"setMode","rules":[],"behavior":"allow","destination":"session"},remove]
+    })).unwrap()).await.unwrap();
+    collect_until(&mut session, "turn_completed").await;
+    session.close().await.unwrap();
+    let responses: Vec<_> = read_stdin_lines(&temp)
+        .into_iter()
+        .filter(|f| f["response"]["request_id"] == "req-perm-0001")
+        .collect();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses[0]["response"]["response"],
+        json!({
+            "behavior":"allow","toolUseID":"toolu_fake000000000000000001",
+            "updatedInput":{"context":"original","new":1,"questions":[{"question":"Which color?","header":"Color"}],"answers":{"Which color?":" Blue "}},
+            "updatedPermissions":[add,remove]
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permission_plan_switches_before_approval_and_retries_failure() {
+    for (script, action, expected) in [
+        ("permission-plan", "implement", "acceptEdits"),
+        ("permission-plan-retry", "implement", "acceptEdits"),
+        ("permission-plan", "implement_resume", "auto"),
+    ] {
+        let (temp, mut session) = start_fake(script).await;
+        if action == "implement_resume" {
+            session
+                .set_permission_mode(ClaudePermissionMode::Auto)
+                .await
+                .unwrap();
+            session
+                .set_permission_mode(ClaudePermissionMode::Plan)
+                .await
+                .unwrap();
+        }
+        let request = request_permission(&mut session).await;
+        let actions = request.actions.unwrap();
+        assert_eq!(actions[0].id, "reject");
+        assert_eq!(actions[1].id, "implement");
+        if action == "implement_resume" {
+            assert_eq!(actions[2].label, "Implement with Auto mode");
+            assert_eq!(actions[2].id, action);
+        } else {
+            assert_eq!(actions.len(), 2);
+        }
+        let response = AgentPermissionResponse::Allow {
+            selected_action_id: Some(action.into()),
+            updated_input: None,
+            updated_permissions: None,
+        };
+        if script == "permission-plan-retry" {
+            assert!(matches!(
+                session
+                    .respond_permission(&request.id, response.clone())
+                    .await,
+                Err(ClaudeError::Control(ClaudeControlError::Remote { .. }))
+            ));
+        }
+        session
+            .respond_permission(&request.id, response)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.current_permission_mode_id().as_deref(),
+            Some(expected)
+        );
+        let events = collect_until(&mut session, "turn_completed").await;
+        assert_eq!(
+            timeline_texts(&events)
+                .iter()
+                .filter(|text| *text == "tool:Completed")
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|event| {
+            let AgentStreamEvent::Timeline { item, .. } = event else {
+                return false;
+            };
+            matches!(
+                &**item,
+                AgentTimelineItem::ToolCall {
+                    call_id,
+                    name,
+                    detail: ToolCallDetail::Plan { text },
+                    metadata: Some(metadata),
+                    status: ToolCallStatus::Completed,
+                    error: Value::Null,
+                    ..
+                } if call_id == "toolu_fake000000000000000001"
+                    && name == "plan_approval"
+                    && text == "Ship"
+                    && metadata.len() == 1 && metadata.get("approved") == Some(&Value::Bool(true))
+            )
+        }));
+        session.close().await.unwrap();
+        let frames = read_stdin_lines(&temp);
+        let index = frames
+            .iter()
+            .position(|f| f["response"]["request_id"] == "req-perm-0001")
+            .unwrap();
+        assert_eq!(
+            frames[index - 1]["request"]["subtype"],
+            "set_permission_mode"
+        );
+        assert_eq!(frames[index - 1]["request"]["mode"], expected);
+        assert_eq!(frames[index]["response"]["response"]["behavior"], "allow");
+    }
 }

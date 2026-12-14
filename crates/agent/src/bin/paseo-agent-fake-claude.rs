@@ -451,17 +451,32 @@ fn run() -> Result<(), String> {
                         }
                         std::thread::sleep(Duration::from_millis(500));
                     }
-                    "permission-allow" | "permission-deny" | "permission-cancel" => {
+                    "permission-allow"
+                    | "permission-deny"
+                    | "permission-cancel"
+                    | "permission-question"
+                    | "permission-plan"
+                    | "permission-plan-retry" => {
+                        let (tool, input) = match script.as_str() {
+                            "permission-question" => (
+                                "AskUserQuestion",
+                                json!({"questions":[{"question":"Which color?", "header":"Color", "allowOther":true}], "context":"original"}),
+                            ),
+                            "permission-plan" | "permission-plan-retry" => {
+                                ("ExitPlanMode", json!({"plan":"Ship"}))
+                            }
+                            _ => ("Bash", json!({"command":"true"})),
+                        };
                         emit_system_init(user_uuid, true)?;
                         emit(
                             json!({
-                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":{"command":"true"}}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":tool,"input":input}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
                             }),
                             false,
                         )?;
                         emit(
                             json!({
-                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"toolu_fake000000000000000001"}
+                                "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":tool,"input":input,"tool_use_id":"toolu_fake000000000000000001"}
                             }),
                             false,
                         )?;
@@ -870,7 +885,9 @@ fn handle_session_config_request(
     if script == "controls-silent" {
         return Ok(());
     }
-    if script == "controls-unsupported" {
+    if script == "controls-unsupported"
+        || (script == "permission-plan-retry" && request_id == "req-mode-0001")
+    {
         return emit(
             json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":format!("Unsupported control request subtype: {subtype}"),"error_code":"unsupported_subtype"}}),
             false,

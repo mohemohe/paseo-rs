@@ -3618,6 +3618,42 @@ impl ClaudeEventTranslator {
         ))
     }
 
+    pub(crate) fn approve_plan(
+        &mut self,
+        id: String,
+        input: BTreeMap<String, Value>,
+        action: String,
+    ) -> Option<AgentStreamEvent> {
+        if self.settled_tool_ids.contains(&id) {
+            return None;
+        }
+        let turn_id = if let Some(entry) = self.settle_tool(&id) {
+            entry.turn_id
+        } else {
+            self.note_settled_tool_id(id.clone());
+            None
+        };
+        // Older clients hide ExitPlanMode even after the permission card closes.
+        let has_plan = input.get("plan").is_some_and(Value::is_string);
+        let output = json!({"approved": true, "actionId": action});
+        Some(timeline(
+            AgentTimelineItem::ToolCall {
+                agent_message: None,
+                call_id: id,
+                name: if has_plan {
+                    "plan_approval".into()
+                } else {
+                    "ExitPlanMode".into()
+                },
+                detail: tool_detail("ExitPlanMode", &input, Some(output)),
+                metadata: has_plan.then(|| BTreeMap::from([("approved".into(), json!(true))])),
+                status: ToolCallStatus::Completed,
+                error: Value::Null,
+            },
+            turn_id,
+        ))
+    }
+
     fn finish_tool(
         &mut self,
         block: &Map<String, Value>,
@@ -4095,13 +4131,54 @@ pub(crate) fn strip_ansi(input: &str) -> String {
     output
 }
 
+fn plan_actions(resume: Option<&str>) -> Vec<paseo_protocol::AgentPermissionAction> {
+    use paseo_protocol::{
+        AgentPermissionAction, PermissionActionBehavior::*, PermissionActionIntent::*,
+        PermissionActionVariant::*,
+    };
+    let action = |id: &str, label: &str, behavior, variant, intent| AgentPermissionAction {
+        id: id.into(),
+        label: label.into(),
+        behavior,
+        variant: Some(variant),
+        intent: Some(intent),
+    };
+    let mut actions = vec![
+        action("reject", "Reject", Deny, Danger, Dismiss),
+        action("implement", "Implement", Allow, Primary, Implement),
+    ];
+    let label = match resume {
+        Some("auto") => "Implement with Auto mode",
+        Some("bypassPermissions") => "Implement with Bypass",
+        _ => return actions,
+    };
+    actions.push(action(
+        "implement_resume",
+        label,
+        Allow,
+        Secondary,
+        ImplementResume,
+    ));
+    actions
+}
+
 pub(crate) fn permission_request_from_wire(
     public_id: String,
     control_request_id: &str,
     tool_name: &str,
     input: BTreeMap<String, Value>,
     extra: &Map<String, Value>,
+    resume: Option<&str>,
 ) -> AgentPermissionRequest {
+    let kind = permission_kind(tool_name, &input);
+    let mut input = input;
+    if kind == PermissionRequestKind::Question
+        && let Some(items) = input.get_mut("questions").and_then(Value::as_array_mut)
+    {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.insert("allowOther".into(), Value::Bool(true));
+        }
+    }
     let mut metadata = BTreeMap::new();
     if let Some(tool_use_id) = extra.get("tool_use_id").and_then(Value::as_str) {
         metadata.insert(
@@ -4113,7 +4190,7 @@ pub(crate) fn permission_request_from_wire(
         "controlRequestId".to_string(),
         Value::String(control_request_id.to_string()),
     );
-    if permission_kind(tool_name, &input) == PermissionRequestKind::Plan
+    if kind == PermissionRequestKind::Plan
         && let Some(plan) = input.get("plan").and_then(Value::as_str)
     {
         metadata.insert("planText".to_string(), Value::String(plan.to_string()));
@@ -4129,7 +4206,7 @@ pub(crate) fn permission_request_from_wire(
         id: public_id,
         provider: PROVIDER.to_string(),
         name: tool_name.to_string(),
-        kind: permission_kind(tool_name, &input),
+        kind,
         title: extra
             .get("title")
             .and_then(Value::as_str)
@@ -4147,7 +4224,7 @@ pub(crate) fn permission_request_from_wire(
                     .map(json_map_to_btree)
                     .collect()
             }),
-        actions: None,
+        actions: (kind == PermissionRequestKind::Plan).then(|| plan_actions(resume)),
         metadata: Some(metadata),
     }
 }

@@ -18,7 +18,7 @@ use crate::wire::{
     ClaudeControlResponseSuccess, ClaudeInboundFrame, ClaudeOutboundFrame, ClaudeUserMessage,
     ClaudeWireCodec, btree_to_json_map,
 };
-use paseo_protocol::{AgentPermissionResponse, AgentStreamEvent};
+use paseo_protocol::{AgentPermissionResponse, AgentStreamEvent, PermissionRequestKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Stdio;
@@ -28,7 +28,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -261,6 +261,11 @@ impl SharedSession {
 enum ActorInput {
     Frame(ClaudeInboundFrame),
     LocalEvent(AgentStreamEvent),
+    PlanApproved {
+        id: String,
+        input: BTreeMap<String, Value>,
+        action: String,
+    },
     ModelConfigured(Option<String>),
     InterruptStarted(String),
     InterruptFailed(String),
@@ -386,6 +391,15 @@ impl ClaudeAgentSession {
         })?;
 
         let control_state = Arc::new(Mutex::new(ControlState::default()));
+        for (index, arg) in spec.args.iter().enumerate() {
+            if let Some(mode) = arg.strip_prefix("--permission-mode=") {
+                lock_control(&control_state).observe_mode(mode);
+            } else if arg == "--permission-mode"
+                && let Some(mode) = spec.args.get(index + 1)
+            {
+                lock_control(&control_state).observe_mode(mode);
+            }
+        }
         let stdin_writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin> = Box::new(stdin);
         let stdin: SharedStdin = Arc::new(StdinState::new(stdin_writer));
         let shared = Arc::new(SharedSession {
@@ -505,6 +519,11 @@ impl ClaudeAgentSession {
         self.control_request_timeout = deadline;
     }
 
+    /// Last launched, reported or acknowledged mode, including plan approvals.
+    pub fn current_permission_mode_id(&self) -> Option<String> {
+        lock_control(&self.shared.control).current_mode.clone()
+    }
+
     /// Switch the live permission mode (`set_permission_mode`).
     pub async fn set_permission_mode(
         &mut self,
@@ -597,6 +616,7 @@ impl ClaudeAgentSession {
             state.begin_permission_response(request_id, &response)
         };
         match start {
+            PermissionResponseStart::Invalid(error) => Err(error),
             PermissionResponseStart::Unknown => Err(ClaudeError::UnknownPermission {
                 id: request_id.to_string(),
             }),
@@ -617,6 +637,7 @@ impl ClaudeAgentSession {
             }
             PermissionResponseStart::Write {
                 pending,
+                target_mode,
                 completion,
                 completion_sender,
             } => {
@@ -626,13 +647,36 @@ impl ClaudeAgentSession {
                     control_request_id.clone(),
                     btree_to_json_map(&wire_response),
                 ));
-                let write_completion = match self.control.enqueue_frame(&frame) {
-                    Ok(write_completion) => write_completion,
-                    Err(error) => {
-                        lock_control(&self.shared.control)
-                            .restore_permission_response(&control_request_id);
-                        return Err(error);
+                // Keep mode switching and delivery alive across cancellation of the caller.
+                let control = self.control.clone();
+                let state = self.shared.control.clone();
+                let deadline = self.control_request_timeout;
+                let id = control_request_id.clone();
+                let plan_event = target_mode.map(|_| ActorInput::PlanApproved {
+                    id: pending.tool_use_id.clone(),
+                    input: pending.input.clone(),
+                    action: match &response {
+                        AgentPermissionResponse::Allow {
+                            selected_action_id: Some(action),
+                            ..
+                        } => action.clone(),
+                        _ => "implement".into(),
+                    },
+                });
+                let actor = self.actor_input.clone();
+                let write = async move {
+                    if let Some(mode) = target_mode {
+                        control.set_live_mode(mode, deadline).await?;
+                        if !lock_control(&state).is_responding(&id) {
+                            return Err(ClaudeError::Control(ClaudeControlError::Cancelled {
+                                request_id: id,
+                            }));
+                        }
                     }
+                    if let Some(event) = plan_event {
+                        let _ = actor.send(event);
+                    }
+                    control.write_frame(&frame).await
                 };
                 spawn_permission_response_write(
                     self.shared.control.clone(),
@@ -641,7 +685,7 @@ impl ClaudeAgentSession {
                     request_id.to_string(),
                     response,
                     completion_sender,
-                    write_completion,
+                    write,
                 );
                 wait_permission_response(completion, &control_request_id).await
             }
@@ -796,30 +840,29 @@ fn permission_response_wire(
             output.insert("behavior".to_string(), Value::String("allow".to_string()));
             output.insert(
                 "updatedInput".to_string(),
-                Value::Object(
-                    updated_input
-                        .clone()
-                        .unwrap_or_else(|| pending.input.clone())
-                        .into_iter()
-                        .collect(),
-                ),
+                Value::Object(btree_to_json_map(
+                    if pending.kind == PermissionRequestKind::Question {
+                        &pending.input
+                    } else {
+                        updated_input.as_ref().unwrap_or(&pending.input)
+                    },
+                )),
             );
-            if let Some(updated_permissions) = updated_permissions {
-                output.insert(
-                    "updatedPermissions".to_string(),
-                    Value::Array(
-                        updated_permissions
-                            .iter()
-                            .map(|item| {
-                                Value::Object(
-                                    item.iter()
-                                        .map(|(key, value)| (key.clone(), value.clone()))
-                                        .collect(),
-                                )
-                            })
-                            .collect(),
-                    ),
-                );
+            let updates: Vec<_> = updated_permissions
+                .iter()
+                .flatten()
+                .filter(|item| {
+                    matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("addRules" | "replaceRules" | "removeRules")
+                    ) && item.get("rules").is_some_and(Value::is_array)
+                        && item.get("behavior").is_some_and(Value::is_string)
+                        && item.get("destination").is_some_and(Value::is_string)
+                })
+                .map(|item| Value::Object(btree_to_json_map(item)))
+                .collect();
+            if !updates.is_empty() {
+                output.insert("updatedPermissions".into(), Value::Array(updates));
             }
         }
         AgentPermissionResponse::Deny {
@@ -853,14 +896,11 @@ fn spawn_permission_response_write(
     public_id: String,
     response: AgentPermissionResponse,
     completion_sender: PermissionResponseCompletionSender,
-    write_completion: oneshot::Receiver<Result<(), ClaudeError>>,
+    write: impl std::future::Future<Output = Result<(), ClaudeError>> + Send + 'static,
 ) {
     let _write_task = tokio::spawn(async move {
         let control_request_id = pending.control_request_id.clone();
-        let write_result = write_completion
-            .await
-            .map_err(|_| ClaudeError::Closed)
-            .and_then(|result| result);
+        let write_result = write.await;
         let should_resolve = if write_result.is_ok() {
             let mut state = lock_control(&control_state);
             state
@@ -1134,6 +1174,7 @@ async fn run_actor(
                         FrameControlEffect::None => {}
                     }
                     if let ClaudeInboundFrame::SystemInit(init) = &frame {
+                        lock_control(&shared.control).observe_mode(&init.permission_mode);
                         shared.set_session_id(&init.session_id);
                         *shared
                             .capabilities
@@ -1171,6 +1212,11 @@ async fn run_actor(
                         emit_translator_events(&shared, &events, translated);
                     }
                     translator.set_prompt_turn_ids(shared.user_turn_ids());
+                }
+            }
+            ActorInput::PlanApproved { id, input, action } => {
+                if let Some(event) = translator.approve_plan(id, input, action) {
+                    let _ = events.send(event);
                 }
             }
             ActorInput::LocalEvent(event) => {
@@ -1647,10 +1693,21 @@ fn handle_frame(
 ) -> FrameControlEffect {
     let mut control_effect = FrameControlEffect::None;
     match frame {
+        ClaudeInboundFrame::UnknownMessage(message)
+            if message["type"] == "system" && message["subtype"] == "status" =>
+        {
+            if let Some(mode) = message["permissionMode"].as_str() {
+                lock_control(&shared.control).observe_mode(mode);
+            }
+        }
         ClaudeInboundFrame::ControlRequest(request) => match &request.request {
             ClaudeControlRequestInner::CanUseTool(can_use_tool) => {
                 if translator.canceled_tool_evidence_contains(&can_use_tool.tool_use_id) {
                     let pending = PendingPermission {
+                        kind: crate::translator::permission_kind(
+                            &can_use_tool.tool_name,
+                            &can_use_tool.input,
+                        ),
                         control_request_id: request.request_id.clone(),
                         public_id: format!("perm-{}", Uuid::new_v4()),
                         tool_use_id: can_use_tool.tool_use_id.clone(),
@@ -1673,6 +1730,10 @@ fn handle_frame(
                 } else {
                     let public_id = format!("perm-{}", Uuid::new_v4());
                     let pending = PendingPermission {
+                        kind: crate::translator::permission_kind(
+                            &can_use_tool.tool_name,
+                            &can_use_tool.input,
+                        ),
                         control_request_id: request.request_id.clone(),
                         public_id: public_id.clone(),
                         tool_use_id: can_use_tool.tool_use_id.clone(),
@@ -1690,6 +1751,7 @@ fn handle_frame(
                             &can_use_tool.tool_name,
                             can_use_tool.input.clone(),
                             &extra,
+                            lock_control(&shared.control).plan_resume_mode,
                         );
                         let _ = events.send(AgentStreamEvent::PermissionRequested {
                             provider: PROVIDER.to_string(),
@@ -1828,6 +1890,7 @@ fn register_pending_permissions(
         };
         let public_id = format!("perm-{}", Uuid::new_v4());
         let pending = PendingPermission {
+            kind: crate::translator::permission_kind(&can_use_tool.tool_name, &can_use_tool.input),
             control_request_id: request_control_id.clone(),
             public_id: public_id.clone(),
             tool_use_id: can_use_tool.tool_use_id.clone(),
@@ -1845,6 +1908,7 @@ fn register_pending_permissions(
                 &can_use_tool.tool_name,
                 can_use_tool.input.clone(),
                 &extra,
+                lock_control(&shared.control).plan_resume_mode,
             );
             let _ = events.send(AgentStreamEvent::PermissionRequested {
                 provider: PROVIDER.to_string(),
@@ -2473,6 +2537,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-permission-b".to_string(),
                 public_id: "perm-boundary-b".to_string(),
                 tool_use_id: tool_id.to_string(),
@@ -2833,6 +2898,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-cancelled-queue-b".to_string(),
                 public_id: "perm-cancelled-queue-b".to_string(),
                 tool_use_id: tool_id.to_string(),
@@ -2916,12 +2982,14 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-permission-a".to_string(),
                 public_id: "perm-result-first-a".to_string(),
                 tool_use_id: tool_id.to_string(),
                 input: BTreeMap::new(),
             }));
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-permission-b".to_string(),
                 public_id: "perm-result-first-b".to_string(),
                 tool_use_id: "toolu-result-first-unowned-b".to_string(),
@@ -3010,6 +3078,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-permission-c".to_string(),
                 public_id: "perm-successor-c".to_string(),
                 tool_use_id: c_tool_id.to_string(),
@@ -3193,6 +3262,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-permission-merged-b".to_string(),
                 public_id: "perm-merged-active-b".to_string(),
                 tool_use_id: b_tool_id.to_string(),
@@ -3290,6 +3360,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-permission-successor-c".to_string(),
                 public_id: "perm-successor-c".to_string(),
                 tool_use_id: "toolu-successor-c".to_string(),
@@ -3524,6 +3595,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-permission-late-tool".to_string(),
                 public_id: "perm-late-tool".to_string(),
                 tool_use_id: late_tool_id.to_string(),
@@ -3671,6 +3743,7 @@ mod tests {
             let mut control = lock_control(&shared.control);
             for (tool_use_id, public_id) in [(tool_a, "perm-merged-a"), (tool_b, "perm-merged-b")] {
                 assert!(control.register_permission(PendingPermission {
+                    kind: PermissionRequestKind::Tool,
                     control_request_id: format!("control-{public_id}"),
                     public_id: public_id.to_string(),
                     tool_use_id: tool_use_id.to_string(),
@@ -3853,6 +3926,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-f82-conflict-c".to_string(),
                 public_id: "perm-f82-conflict-c".to_string(),
                 tool_use_id: c_tool_id.to_string(),
@@ -4110,6 +4184,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-f82-two-interrupt-b".to_string(),
                 public_id: "perm-f82-two-interrupt-b".to_string(),
                 tool_use_id: tool_id.to_string(),
@@ -4231,6 +4306,7 @@ mod tests {
         {
             let mut control = lock_control(&shared.control);
             assert!(control.register_permission(PendingPermission {
+                kind: PermissionRequestKind::Tool,
                 control_request_id: "control-f82-anonymous-late".to_string(),
                 public_id: "perm-f82-anonymous-late".to_string(),
                 tool_use_id: late_tool_id.to_string(),
@@ -4336,6 +4412,7 @@ mod tests {
             {
                 let mut control = lock_control(&shared.control);
                 assert!(control.register_permission(PendingPermission {
+                    kind: PermissionRequestKind::Tool,
                     control_request_id: format!("control-{public_id}"),
                     public_id: public_id.clone(),
                     tool_use_id: tool_id.clone(),
@@ -4559,6 +4636,7 @@ mod tests {
                 [(tool_a, "perm-f84-live-a"), (tool_b, "perm-f84-live-b")]
             {
                 assert!(control.register_permission(PendingPermission {
+                    kind: PermissionRequestKind::Tool,
                     control_request_id: format!("control-{public_id}"),
                     public_id: public_id.to_string(),
                     tool_use_id: tool_use_id.to_string(),
@@ -4642,5 +4720,44 @@ mod tests {
             1,
             "the exact receipt must emit cancellation exactly once: {emitted:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod permission_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn permission_updates_filter_shape_and_omit_empty() {
+        let pending = PendingPermission {
+            kind: PermissionRequestKind::Tool,
+            control_request_id: "control".into(),
+            public_id: "public".into(),
+            tool_use_id: "tool".into(),
+            input: BTreeMap::new(),
+        };
+        let wire = |updates| {
+            permission_response_wire(
+                &pending,
+                &AgentPermissionResponse::Allow {
+                    selected_action_id: None,
+                    updated_input: None,
+                    updated_permissions: Some(serde_json::from_value(updates).unwrap()),
+                },
+            )
+        };
+        let valid =
+            json!({"type":"replaceRules","rules":[42],"behavior":"custom","destination":"custom"});
+        let mut invalid = vec![];
+        for field in ["type", "rules", "behavior", "destination"] {
+            let mut item = valid.clone();
+            item[field] = Value::Null;
+            invalid.push(item);
+        }
+        assert!(!wire(json!(invalid)).contains_key("updatedPermissions"));
+        assert!(!wire(json!([])).contains_key("updatedPermissions"));
+        invalid.push(valid.clone());
+        assert_eq!(wire(json!(invalid))["updatedPermissions"], json!([valid]));
     }
 }
