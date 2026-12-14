@@ -5,45 +5,83 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 
 use crate::state::EditorTarget;
 
-/// One editor the registry knows: its id, label and macOS application name (`None` for the
-/// targets every Mac has).
 struct EditorSpec {
     id: &'static str,
     label: &'static str,
-    application: Option<&'static str>,
+    // macOS application names without the .app suffix, in preference order.
+    applications: &'static [&'static str],
 }
 
-/// Upstream's registry order, reduced to the targets this desktop offers.
-const EDITORS: [EditorSpec; 5] = [
+const fn editor(
+    id: &'static str,
+    label: &'static str,
+    applications: &'static [&'static str],
+) -> EditorSpec {
     EditorSpec {
-        id: "vscode",
-        label: "VS Code",
-        application: Some("Visual Studio Code"),
-    },
-    EditorSpec {
-        id: "cursor",
-        label: "Cursor",
-        application: Some("Cursor"),
-    },
-    EditorSpec {
-        id: "zed",
-        label: "Zed",
-        application: Some("Zed"),
-    },
-    EditorSpec {
-        id: "finder",
-        label: "Finder",
-        application: None,
-    },
-    EditorSpec {
-        id: "terminal",
-        label: "Terminal",
-        application: Some("Terminal"),
-    },
+        id,
+        label,
+        applications,
+    }
+}
+
+// The upstream macOS registry, followed by the desktop's Terminal action.
+const EDITORS: &[EditorSpec] = &[
+    editor("cursor", "Cursor", &["Cursor"]),
+    editor("trae", "Trae", &["Trae"]),
+    editor("kiro", "Kiro", &["Kiro"]),
+    editor("vscode", "VS Code", &["Visual Studio Code"]),
+    editor(
+        "vscode-insiders",
+        "VS Code Insiders",
+        &["Visual Studio Code - Insiders"],
+    ),
+    editor("vscodium", "VSCodium", &["VSCodium"]),
+    editor("zed", "Zed", &["Zed"]),
+    editor(
+        "antigravity",
+        "Antigravity",
+        &["Antigravity IDE", "Antigravity"],
+    ),
+    editor("android-studio", "Android Studio", &["Android Studio"]),
+    editor("xcode", "Xcode", &["Xcode"]),
+    editor(
+        "intellij-idea",
+        "IntelliJ IDEA",
+        &[
+            "IntelliJ IDEA",
+            "IntelliJ IDEA CE",
+            "IntelliJ IDEA Ultimate",
+            "IntelliJ IDEA Ultimate Edition",
+            "IntelliJ IDEA Community Edition",
+        ],
+    ),
+    editor("aqua", "Aqua", &["Aqua"]),
+    editor("clion", "CLion", &["CLion"]),
+    editor("datagrip", "DataGrip", &["DataGrip"]),
+    editor("dataspell", "DataSpell", &["DataSpell"]),
+    editor("goland", "GoLand", &["GoLand"]),
+    editor("phpstorm", "PhpStorm", &["PhpStorm"]),
+    editor(
+        "pycharm",
+        "PyCharm",
+        &[
+            "PyCharm",
+            "PyCharm CE",
+            "PyCharm Community Edition",
+            "PyCharm Professional Edition",
+        ],
+    ),
+    editor("rider", "Rider", &["Rider"]),
+    editor("rubymine", "RubyMine", &["RubyMine"]),
+    editor("rustrover", "RustRover", &["RustRover"]),
+    editor("webstorm", "WebStorm", &["WebStorm"]),
+    editor("finder", "Finder", &[]),
+    editor("terminal", "Terminal", &["Terminal"]),
 ];
 
 fn application_dirs() -> Vec<PathBuf> {
@@ -58,23 +96,123 @@ fn application_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// The editors installed on this Mac, in upstream's order. Finder is always offered; Terminal and
-/// the code editors only when their application bundle exists.
-pub(crate) fn detect_editors() -> Vec<EditorTarget> {
-    let dirs = application_dirs();
+struct InstalledEditor {
+    spec: &'static EditorSpec,
+    application: Option<&'static str>,
+    bundle: Option<PathBuf>,
+}
+
+// Keep the exact variant found during startup for workspace and file launches.
+static INSTALLED: OnceLock<Vec<InstalledEditor>> = OnceLock::new();
+
+fn installed_editors(dirs: &[PathBuf]) -> Vec<InstalledEditor> {
     EDITORS
         .iter()
-        .filter(|spec| {
-            spec.application.is_none_or(|application| {
-                dirs.iter()
-                    .any(|dir| dir.join(format!("{application}.app")).is_dir())
+        .filter_map(|spec| {
+            let (application, bundle) = match spec.id {
+                "finder" => (None, None),
+                "terminal" => (Some("Terminal"), None),
+                _ => {
+                    let (name, bundle) = spec.applications.iter().find_map(|&name| {
+                        dirs.iter()
+                            .map(|dir| dir.join(format!("{name}.app")))
+                            .find(|path| path.is_dir())
+                            .map(|path| (name, path))
+                    })?;
+                    (Some(name), Some(bundle))
+                }
+            };
+            Some(InstalledEditor {
+                spec,
+                application,
+                bundle,
             })
         })
-        .map(|spec| EditorTarget {
-            id: spec.id.to_owned(),
-            label: spec.label.to_owned(),
+        .collect()
+}
+
+fn application(spec: &EditorSpec) -> Option<&'static str> {
+    INSTALLED
+        .get()
+        .and_then(|editors| editors.iter().find(|editor| editor.spec.id == spec.id))
+        .and_then(|editor| editor.application)
+        .or_else(|| spec.applications.first().copied())
+}
+
+/// Run on a worker. Workspace eligibility for Xcode is checked separately on selection.
+pub(crate) fn detect_editors(home: &Path) -> Vec<EditorTarget> {
+    let cache = home.join("desktop/editor-icons");
+    INSTALLED
+        .get_or_init(|| installed_editors(&application_dirs()))
+        .iter()
+        .map(|editor| {
+            let spec = editor.spec;
+            EditorTarget {
+                id: spec.id.to_owned(),
+                label: spec.label.to_owned(),
+                icon_path: editor
+                    .bundle
+                    .as_ref()
+                    .and_then(|bundle| bundle_icon(bundle, &cache, spec.id)),
+            }
         })
         .collect()
+}
+
+fn bundle_icon(bundle: &Path, cache: &Path, id: &str) -> Option<PathBuf> {
+    let contents = bundle.join("Contents");
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleIconFile", "raw", "-o", "-"])
+        .arg(contents.join("Info.plist"))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if Path::new(name).file_name()? != name {
+        return None;
+    }
+    let file = format!("{}.icns", name.strip_suffix(".icns").unwrap_or(name));
+    let source = contents.join("Resources").join(file);
+    let modified = source.metadata().ok()?.modified().ok()?;
+    let png = cache.join(format!("{id}.png"));
+    if png
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0 && m.modified().is_ok_and(|t| t > modified))
+    {
+        return Some(png);
+    }
+    std::fs::create_dir_all(cache).ok()?;
+    let output = Command::new("/usr/bin/sips")
+        .args(["-s", "format", "png", "-z", "32", "32"])
+        .arg(source)
+        .arg("--out")
+        .arg(&png)
+        .output()
+        .ok()?;
+    (output.status.success() && png.is_file()).then_some(png)
+}
+
+/// Match upstream's tie-breakers within each document type: prefer a project named
+/// after the root, then choose alphabetically.
+pub(crate) fn xcode_project(root: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let kind = entry.file_type().ok()?;
+            let path = entry.path();
+            let rank = match path.extension()?.to_str()? {
+                "xcworkspace" if kind.is_dir() => 0,
+                "xcodeproj" if kind.is_dir() => 1,
+                "swift" if kind.is_file() && entry.file_name() == "Package.swift" => 2,
+                _ => return None,
+            };
+            Some((rank, path.file_stem() != root.file_name(), path))
+        })
+        .min()
+        .map(|(_, _, path)| path)
 }
 
 /// Opens `path` in the editor `editor_id` with macOS `open`. The child is reaped on its own
@@ -87,8 +225,22 @@ pub(crate) fn launch(editor_id: &str, path: &str) -> Result<Receiver<Result<(), 
     if !Path::new(path).is_dir() {
         return Err(format!("The workspace directory does not exist: {path}"));
     }
+    if editor_id == "xcode" {
+        let root = PathBuf::from(path);
+        return watch_launch(spec.label, move || {
+            let document = xcode_project(&root).ok_or_else(|| {
+                format!(
+                    "Xcode で開けるプロジェクトがありません（{}）",
+                    root.display()
+                )
+            })?;
+            workspace_command(application(spec), &document)
+                .output()
+                .map_err(|error| error.to_string())
+        });
+    }
     launch_command(
-        workspace_command(spec.application, Path::new(path)),
+        workspace_command(application(spec), Path::new(path)),
         spec.label,
     )
 }
@@ -101,26 +253,32 @@ fn launch_command(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not start {label}: {error}"))?;
+    watch_launch(label, move || {
+        child.wait_with_output().map_err(|error| error.to_string())
+    })
+}
+
+fn watch_launch(
+    label: &str,
+    run: impl FnOnce() -> Result<std::process::Output, String> + Send + 'static,
+) -> Result<Receiver<Result<(), String>>, String> {
     let (send, receive) = mpsc::channel();
     std::thread::Builder::new()
         .name("paseo-desktop-open-editor".to_owned())
         .spawn(move || {
-            let result = child
-                .wait_with_output()
-                .map_err(|error| error.to_string())
-                .and_then(|output| {
-                    if output.status.success() {
-                        return Ok(());
-                    }
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    Err(if !stderr.trim().is_empty() {
-                        stderr.trim().to_owned()
-                    } else if let Some(code) = output.status.code() {
-                        format!("open exited with status {code}")
-                    } else {
-                        "open was terminated by a signal".to_owned()
-                    })
-                });
+            let result = run().and_then(|output| {
+                if output.status.success() {
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                Err(if !stderr.trim().is_empty() {
+                    stderr.trim().to_owned()
+                } else if let Some(code) = output.status.code() {
+                    format!("open exited with status {code}")
+                } else {
+                    "open was terminated by a signal".to_owned()
+                })
+            });
             let _ = send.send(result);
         })
         .map_err(|error| format!("Could not watch {label}: {error}"))?;
@@ -176,13 +334,12 @@ pub(crate) fn resolve_file(workspace: Option<&str>, path: &str) -> Result<PathBu
 /// installer the reply names.
 fn file_open_args(editor_id: Option<&str>) -> Vec<&'static str> {
     let editor = editor_id.and_then(|id| EDITORS.iter().find(|spec| spec.id == id));
-    match editor {
-        Some(EditorSpec {
-            id,
-            application: Some(application),
-            ..
-        }) if *id != "terminal" => vec!["-a", application],
-        _ => vec!["-R"],
+    match editor
+        .filter(|spec| spec.id != "terminal")
+        .and_then(application)
+    {
+        Some(name) => vec!["-a", name],
+        None => vec!["-R"],
     }
 }
 
@@ -281,17 +438,85 @@ mod tests {
 
     #[test]
     fn finder_is_always_detected_and_unknown_editors_are_refused() {
-        let editors = detect_editors();
-        assert!(editors.iter().any(|editor| editor.id == "finder"));
-        let ids: Vec<&str> = editors.iter().map(|editor| editor.id.as_str()).collect();
-        let order: Vec<&str> = EDITORS
-            .iter()
-            .map(|spec| spec.id)
-            .filter(|id| ids.contains(id))
-            .collect();
-        assert_eq!(ids, order, "detected editors keep the registry order");
+        let root = tempfile::tempdir().unwrap();
+        for app in [
+            "PyCharm CE",
+            "Cursor",
+            "IntelliJ IDEA Ultimate",
+            "Antigravity",
+        ] {
+            std::fs::create_dir(root.path().join(format!("{app}.app"))).unwrap();
+        }
+        let editors = installed_editors(&[root.path().to_owned()]);
+        assert_eq!(
+            editors.iter().map(|e| e.spec.id).collect::<Vec<_>>(),
+            [
+                "cursor",
+                "antigravity",
+                "intellij-idea",
+                "pycharm",
+                "finder",
+                "terminal"
+            ]
+        );
+        assert_eq!(editors[3].application, Some("PyCharm CE"));
         assert!(launch("emacs", "/").is_err());
         assert!(launch("finder", "/definitely/not/a/paseo/workspace").is_err());
+    }
+
+    #[test]
+    fn registry_matches_upstream_macos_order_with_terminal() {
+        assert_eq!(
+            EDITORS.iter().map(|spec| spec.id).collect::<Vec<_>>(),
+            [
+                "cursor",
+                "trae",
+                "kiro",
+                "vscode",
+                "vscode-insiders",
+                "vscodium",
+                "zed",
+                "antigravity",
+                "android-studio",
+                "xcode",
+                "intellij-idea",
+                "aqua",
+                "clion",
+                "datagrip",
+                "dataspell",
+                "goland",
+                "phpstorm",
+                "pycharm",
+                "rider",
+                "rubymine",
+                "rustrover",
+                "webstorm",
+                "finder",
+                "terminal"
+            ]
+        );
+    }
+
+    #[test]
+    fn xcode_document_priority_and_ties() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Demo");
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(xcode_project(&root), None);
+        std::fs::write(root.join("Package.swift"), "").unwrap();
+        assert_eq!(xcode_project(&root), Some(root.join("Package.swift")));
+        for document in [
+            "B.xcodeproj",
+            "A.xcodeproj",
+            "Demo.xcodeproj",
+            "B.xcworkspace",
+            "A.xcworkspace",
+            "Demo.xcworkspace",
+        ] {
+            let path = root.join(document);
+            std::fs::create_dir(&path).unwrap();
+            assert_eq!(xcode_project(&root), Some(path));
+        }
     }
 
     #[test]

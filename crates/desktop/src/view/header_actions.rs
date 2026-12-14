@@ -2,7 +2,7 @@
 //! `GitActionsSplitButton`): 26 pt high, `borderAccent` border, radius 6, the primary half
 //! beside a chevron that opens the menu.
 
-use rune::{El, Icon, el, icon, row, text};
+use rune::{El, Icon, SurfaceFit, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem};
 
 use crate::icons;
@@ -10,7 +10,9 @@ use crate::sidebar_actions::{
     SECONDARY_GIT_ACTIONS, choose_editor, git_action_unavailable, open_in_editor, preferred_editor,
     primary_git_action, run_git_action,
 };
-use crate::state::{GitAction, GitActionStatus, ShellMenu, State, Workspace, set_open_menu};
+use crate::state::{
+    EditorTarget, GitAction, GitActionStatus, ShellMenu, State, Workspace, set_open_menu,
+};
 use crate::theme::{Theme, metrics, type_scale};
 
 fn toggle_menu(state: &mut State, menu: ShellMenu) {
@@ -21,7 +23,7 @@ fn toggle_menu(state: &mut State, menu: ShellMenu) {
 fn split_frame(key: &str, t: &Theme) -> El {
     row()
         .key(key)
-        .h(metrics::HEADER_BUTTON)
+        .h(metrics::HEADER_BUTTON.max(type_scale::base().line_height + 4.0))
         .radius(6.0)
         .border(1.0, t.border_accent)
         .clip_rounded(6.0)
@@ -61,15 +63,25 @@ fn split_caret(key: &str, label: &str, open: bool, t: &Theme) -> El {
         .child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_extra_muted))
 }
 
-/// Upstream `EditorTargetIcon`: Folder for Finder and SquareTerminal for Terminal. Editors get
-/// a neutral code glyph where upstream draws the application's own icon (see
-/// docs/known-limitations.md).
-fn editor_icon(editor_id: &str) -> &'static Icon {
-    match editor_id {
+/// Keep the code glyph while Rune decodes an application icon or if decoding fails.
+fn editor_icon(state: &State, editor: &EditorTarget, t: &Theme) -> El {
+    let glyph = match editor.id.as_str() {
         "finder" => &icons::FOLDER,
         "terminal" => &icons::SQUARE_TERMINAL,
-        _ => &icons::CODE_XML,
-    }
+        _ => {
+            if let Some(image) = state
+                .editor_icons
+                .get(&editor.id)
+                .filter(|image| image.size().is_some())
+            {
+                return el()
+                    .size(metrics::ICON_MD, metrics::ICON_MD)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill);
+            }
+            &icons::CODE_XML
+        }
+    };
+    icon(glyph, metrics::ICON_MD).color(t.foreground_muted)
 }
 
 /// The preferred editor's icon alone (upstream's header renders the button with `hideLabels`, a
@@ -91,11 +103,11 @@ pub(super) fn open_in_editor_button(
         .h_full()
         .center()
         .hover_fill(t.surface2)
-        .child(icon(editor_icon(&preferred.id), metrics::ICON_MD).color(t.foreground_muted))
+        .child(editor_icon(state, preferred, t))
         .help(label)
         .on_press(open_in_editor);
     let mut frame = split_frame("workspace-open-in-editor", t).child(primary);
-    if state.editors.len() > 1 {
+    if state.available_editors().nth(1).is_some() {
         let open = state.open_menu == Some(ShellMenu::Editor);
         let caret = split_caret("workspace-open-in-editor-caret", "エディタを選択", open, t)
             .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Editor));
@@ -104,12 +116,12 @@ pub(super) fn open_in_editor_button(
             .trigger(caret)
             .open(open)
             .min_width(148.0);
-        for editor in &state.editors {
+        for editor in state.available_editors() {
             let id = editor.id.clone();
             menu = menu.item(
                 MenuItem::new(editor.label.clone())
                     .key(format!("workspace-open-in-editor-item-{}", editor.id))
-                    .icon(editor_icon(&editor.id))
+                    .lead(editor_icon(state, editor, t))
                     .checked(editor.id == preferred.id)
                     .on_select(move |state: &mut State| choose_editor(state, &id)),
             );
@@ -167,7 +179,7 @@ pub(super) fn git_actions_button(
         glyph,
         text(caption(primary_action))
             .key("changes-primary-cta-label")
-            .font(type_scale::BASE)
+            .font(type_scale::base())
             .color(t.foreground),
         t,
     );
