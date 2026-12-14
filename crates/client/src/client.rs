@@ -11,13 +11,15 @@ use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
 use paseo_protocol::{
-    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AgentTimelineCursor,
-    AgentTimelineDirection, ClientType, DaemonUpdatePhase, DaemonUpdateResult, FileBeginMetadata,
-    FileTransferEncodeError, FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities,
-    HelloClientInfo, HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead,
-    ProviderUsageListResponse, RestartRequestedAck, RpcErrorPayload, ServerInfoStatusPayload,
-    SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage,
-    SessionOutboundMessage, SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest,
+    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AGENT_MESSAGE_QUEUE_FEATURE,
+    ActiveTurnBehavior, AgentQueuePromoteResponsePayload, AgentQueueSyncResponsePayload,
+    AgentQueueWithdrawResponsePayload, AgentTimelineCursor, AgentTimelineDirection, ClientType,
+    DaemonUpdatePhase, DaemonUpdateResult, FileBeginMetadata, FileTransferEncodeError,
+    FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities, HelloClientInfo,
+    HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead, ProviderUsageListResponse,
+    RestartRequestedAck, RpcErrorPayload, ServerInfoStatusPayload, SessionEventSubscription,
+    SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage, SessionOutboundMessage,
+    SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest, SyncCursor,
     UploadedFileAttachment, UsageListReportsRequestPayload, UsageReportEntry,
     WORKSPACE_ARCHIVE_UNDO_FEATURE, WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE,
     WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WorkspaceLabelListResponsePayload,
@@ -440,6 +442,20 @@ impl DaemonClient {
         server_feature(&self.server_info, AGENT_FORK_CONTEXT_CURSOR_FEATURE)
     }
 
+    pub fn supports_agent_message_queue(&self) -> bool {
+        server_feature(&self.server_info, AGENT_MESSAGE_QUEUE_FEATURE)
+    }
+
+    fn require_agent_message_queue(&self) -> Result<(), ClientError> {
+        if self.supports_agent_message_queue() {
+            Ok(())
+        } else {
+            Err(ClientError::protocol(
+                "Update the host to view or manage an agent's message queue.",
+            ))
+        }
+    }
+
     /// Whether the host pushes `status` / `usage_report_changed` to sources
     /// subscribed to `status.usage_report_changed` (feature `usageReportUpdates`).
     pub fn supports_usage_report_updates(&self) -> bool {
@@ -610,6 +626,72 @@ impl DaemonClient {
         };
         self.accept_subscription_id(payload.subscription_id.as_deref())?;
         Ok(*payload)
+    }
+
+    /// Read a queue snapshot or resume from a collection cursor. When subscribing,
+    /// match `AgentQueueUpdate` frames from [`Self::next_session_message`] by the
+    /// returned subscription ID. On a gap, resync without creating a second
+    /// subscription. Release the ID with [`Self::release_subscription`].
+    pub async fn agent_queue_sync(
+        &mut self,
+        agent_id: &str,
+        subscribe: bool,
+        sync: Option<SyncCursor>,
+    ) -> Result<AgentQueueSyncResponsePayload, ClientError> {
+        self.require_agent_message_queue()?;
+        let request_id = new_request_id();
+        let message = crate::agent_queue_sync_request(&request_id, agent_id, subscribe, sync);
+        let SessionOutboundMessage::AgentQueueSyncResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected agent.queue.sync.response from daemon",
+            ));
+        };
+        if subscribe && payload.error.is_null() {
+            accept_subscription_id_for(true, payload.subscription_id.as_deref())?;
+        }
+        Ok(*payload)
+    }
+
+    /// Withdraw a waiting message. The reply includes the removed item on success.
+    pub async fn agent_queue_withdraw(
+        &mut self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<AgentQueueWithdrawResponsePayload, ClientError> {
+        self.require_agent_message_queue()?;
+        let request_id = new_request_id();
+        let message = crate::agent_queue_withdraw_request(&request_id, agent_id, message_id);
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentQueueWithdrawResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.queue.withdraw.response from daemon",
+            )),
+        }
+    }
+
+    /// Request immediate delivery through the selected message.
+    pub async fn agent_queue_promote(
+        &mut self,
+        agent_id: &str,
+        message_id: &str,
+        active_turn_behavior: ActiveTurnBehavior,
+    ) -> Result<AgentQueuePromoteResponsePayload, ClientError> {
+        self.require_agent_message_queue()?;
+        let request_id = new_request_id();
+        let message = crate::agent_queue_promote_request(
+            &request_id,
+            agent_id,
+            message_id,
+            active_turn_behavior,
+        );
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentQueuePromoteResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.queue.promote.response from daemon",
+            )),
+        }
     }
 
     /// Subscribes this connection to the timelines of `agent_ids` and waits for
@@ -2330,6 +2412,82 @@ mod tests {
         assert!(matches!(next, SessionOutboundMessage::ActivityLog { .. }));
         client.close().await;
         server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn queue_rpcs_require_the_agent_message_queue_feature() {
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |_| Vec::new()).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(!client.supports_agent_message_queue());
+        assert!(client.agent_queue_sync("a", true, None).await.is_err());
+        assert!(client.agent_queue_withdraw("a", "m").await.is_err());
+        assert!(
+            client
+                .agent_queue_promote("a", "m", ActiveTurnBehavior::Steer)
+                .await
+                .is_err()
+        );
+        client.close().await;
+        assert!(server.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_sync_resumes_with_a_host_assigned_id_and_buffers_early_updates() {
+        const QUEUE_SERVER_INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"agentMessageQueue":true}}}}"#;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(QUEUE_SERVER_INFO, |request| {
+            let (_, id) = request_message(request);
+            assert!(!id.is_empty());
+            assert_eq!(
+                request["message"],
+                serde_json::json!({
+                    "type": "agent.queue.sync.request", "requestId": id,
+                    "args": {"agentId": "a"}, "subscribe": {},
+                    "sync": {"epoch": "epoch-1", "afterSeq": 2}
+                })
+            );
+            vec![
+                session_frame(serde_json::json!({
+                    "type": "agent.queue.update",
+                    "payload": {
+                        "subscriptionId": "sub-q", "epoch": "epoch-1", "prevSeq": 3, "seq": 4,
+                        "event": {"upserts": [], "removals": [{"id": "m", "seq": 4}]}
+                    }
+                })),
+                session_frame(serde_json::json!({
+                    "type": "agent.queue.sync.response",
+                    "payload": {
+                        "requestId": id, "subscriptionId": "sub-q", "error": null,
+                        "sync": {"mode": "changes", "epoch": "epoch-1", "headSeq": 3},
+                        "delta": {"upserts": [], "removals": [], "meta": {"held": false}}
+                    }
+                })),
+            ]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let cursor = SyncCursor {
+            epoch: "epoch-1".into(),
+            after_seq: 2,
+        };
+        let reply = client
+            .agent_queue_sync("a", true, Some(cursor))
+            .await
+            .unwrap();
+        assert_eq!(reply.subscription_id.as_deref(), Some("sub-q"));
+        let update = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let SessionOutboundMessage::AgentQueueUpdate { payload } = update else {
+            panic!("expected queued agent.queue.update");
+        };
+        assert_eq!(payload.subscription_id, reply.subscription_id);
+        assert_eq!(payload.prev_seq, reply.sync.unwrap().head_seq);
+        assert_eq!(payload.event.removals[0].id, "m");
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

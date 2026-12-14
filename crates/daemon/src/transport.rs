@@ -924,6 +924,11 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
             ("agentMessageProvenance".to_owned(), Value::Bool(true)),
             ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
+            ("nonAgentMessageQueue".to_owned(), Value::Bool(true)),
+            (
+                paseo_protocol::AGENT_MESSAGE_QUEUE_FEATURE.to_owned(),
+                Value::Bool(true),
+            ),
             ("agentForkContext".to_owned(), Value::Bool(true)),
             ("agentForkContextCursor".to_owned(), Value::Bool(true)),
             // Upstream's agent composer: the provider catalogue, per-agent config changes,
@@ -1556,6 +1561,8 @@ mod tests {
         let features = info.features.unwrap();
         assert_eq!(features["agentMessageProvenance"], Value::Bool(true));
         assert_eq!(features["agentActiveTurnBehaviors"], Value::Bool(true));
+        assert_eq!(features["nonAgentMessageQueue"], Value::Bool(true));
+        assert_eq!(features["agentMessageQueue"], Value::Bool(true));
         assert!(!features.contains_key("agentMessageBatching"));
 
         for (hello, expected) in [

@@ -748,6 +748,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
         | SessionInboundMessage::SendAgentMessage(_)
+        | SessionInboundMessage::AgentQueueWithdraw(_)
+        | SessionInboundMessage::AgentQueuePromote(_)
         | SessionInboundMessage::StopBackgroundWork { .. }
         | SessionInboundMessage::ArchiveAgent { .. }
         | SessionInboundMessage::CancelAgent { .. } => {
@@ -764,7 +766,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::SessionEventsSetSubscription(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::AgentForkContext { .. }
+        SessionInboundMessage::AgentQueueSync(_)
+        | SessionInboundMessage::AgentForkContext { .. }
         | SessionInboundMessage::ListProviderSubagents { .. }
         | SessionInboundMessage::FetchProviderSubagentTimeline { .. }
         | SessionInboundMessage::ListBackgroundWork { .. }
@@ -897,6 +900,9 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::CreationSubscribe(_) => "creation.subscribe.request",
         SessionInboundMessage::FetchWorkspaces(_) => "fetch_workspaces_request",
         SessionInboundMessage::FetchAgent { .. } => "fetch_agent_request",
+        SessionInboundMessage::AgentQueueSync(_) => "agent.queue.sync.request",
+        SessionInboundMessage::AgentQueueWithdraw(_) => "agent.queue.withdraw.request",
+        SessionInboundMessage::AgentQueuePromote(_) => "agent.queue.promote.request",
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
@@ -1009,6 +1015,9 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::FetchWorkspace(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::AgentQueueSync(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
@@ -1145,6 +1154,24 @@ pub(crate) async fn dispatch(
                         agent_id,
                     },
                 )
+                .await;
+        }
+        SessionInboundMessage::AgentQueueSync(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::QueueSync(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentQueueWithdraw(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::QueueWithdraw(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentQueuePromote(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::QueuePromote(payload))
                 .await;
         }
         SessionInboundMessage::SendAgentMessage(payload) => {

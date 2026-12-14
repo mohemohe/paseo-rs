@@ -12,7 +12,8 @@ pub use client::{
     new_request_id, subscription_release_request, timeline_subscription_request,
 };
 pub use requests::{
-    agent_config_apply_request, agent_fork_context_request, archive_workspace_request,
+    agent_config_apply_request, agent_fork_context_request, agent_queue_promote_request,
+    agent_queue_sync_request, agent_queue_withdraw_request, archive_workspace_request,
     checkout_commit_request, checkout_pr_status_request, checkout_pull_request,
     checkout_push_request, checkout_status_request, creation_subscribe_request,
     daemon_update_request, detach_agent_request, directory_suggestions_request,

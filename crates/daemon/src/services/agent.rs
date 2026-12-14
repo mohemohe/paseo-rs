@@ -8,6 +8,7 @@ mod history;
 mod prompt;
 mod provider_work;
 mod queue_recovery;
+mod queue_sync;
 mod resume;
 mod turn_metrics;
 mod workspace_actions;
@@ -106,6 +107,9 @@ pub(crate) enum AgentRequest {
         agent_id: String,
     },
     FetchList(Box<FetchAgentsRequestPayload>),
+    QueueSync(Box<paseo_protocol::AgentQueueSyncRequestPayload>),
+    QueueWithdraw(Box<paseo_protocol::AgentQueueWithdrawRequestPayload>),
+    QueuePromote(Box<paseo_protocol::AgentQueuePromoteRequestPayload>),
     Send(Box<SendAgentMessageRequestPayload>),
     Resume(Box<paseo_protocol::ResumeAgentRequestPayload>),
     Refresh(Box<paseo_protocol::RefreshAgentRequestPayload>),
@@ -183,6 +187,7 @@ struct AgentServiceInner {
     /// Admission, retry and startup recovery hold a [`QueueClaim`] until hand-off ends.
     /// A plain mutex lets the claim wake waiters even when its task is aborted.
     claimed_queues: std::sync::Mutex<HashMap<String, usize>>,
+    queue_sync: queue_sync::QueueCollections,
     claude_discovery: catalog::DiscoveryCache,
     claude_versions: std::sync::Mutex<HashMap<ClaudeLaunch, Option<String>>>,
     /// Creations and background queue resumes can outlive the requesting connection.
@@ -473,6 +478,7 @@ impl AgentService {
                 next_session_generation: AtomicU64::new(1),
                 agent_changes: watch::channel(0).0,
                 claimed_queues: std::sync::Mutex::default(),
+                queue_sync: Default::default(),
                 claude_discovery: Default::default(),
                 claude_versions: std::sync::Mutex::default(),
                 creations: std::sync::Mutex::default(),
@@ -538,6 +544,9 @@ impl AgentService {
                 agent_id,
             } => self.handle_fetch(ctx, request_id, agent_id).await,
             AgentRequest::FetchList(payload) => self.handle_fetch_list(ctx, *payload).await,
+            AgentRequest::QueueSync(payload) => self.handle_queue_sync(ctx, *payload).await,
+            AgentRequest::QueueWithdraw(payload) => self.handle_queue_withdraw(ctx, *payload).await,
+            AgentRequest::QueuePromote(payload) => self.handle_queue_promote(ctx, *payload).await,
             AgentRequest::Send(payload) => self.handle_send(ctx, *payload).await,
             AgentRequest::Resume(payload) => self.handle_resume(ctx, *payload).await,
             AgentRequest::Refresh(payload) => self.handle_refresh(ctx, *payload).await,
@@ -2145,14 +2154,28 @@ async fn withdraw_queued_message(
     agent_id: &str,
     message_id: &str,
 ) -> Result<WithdrawStoreResult, String> {
-    let recipient_id = agent_id.to_owned();
     let id = Utf16Text::from(message_id);
-    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
-        create_sqlite_agent_message_queue_store(database)
-            .withdraw(&recipient_id, id)
-            .map_err(|error| error.to_string())
+    let result = queue_sync::mutate(&inner, agent_id, move |store, recipient| {
+        // An edit relies on getting the complete prompt back. Verify the
+        // stored shape before deleting it, under the same queue write lock.
+        if let Some(row) = store
+            .list_by_recipient(recipient)?
+            .iter()
+            .find(|row| row.id == id && row.state == QueuedMessageState::Queued)
+        {
+            queue_sync::project(row).map_err(paseo_core::database::DatabaseError::InvalidInput)?;
+        }
+        store.withdraw(recipient, id)
     })
     .await;
+    if matches!(result, Ok(WithdrawStoreResult::Withdrawn { .. })) {
+        inner
+            .state
+            .lock()
+            .await
+            .queue_listeners
+            .remove(&direct_message_receipt_key(agent_id, message_id));
+    }
     note_agent_change(&inner);
     result
 }
@@ -3654,12 +3677,8 @@ async fn enqueue_agent_message(
     // Claimed before the row exists: the send that writes it hands the queue to a session,
     // holding the returned claim until that hand-off ends.
     let claim = claim_agent_queue(&inner, agent_id);
-    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
-        create_sqlite_agent_message_queue_store(database)
-            .enqueue(&input)
-            .map_err(|error| error.to_string())
-    })
-    .await?;
+    let result =
+        queue_sync::mutate(&inner, agent_id, move |store, _| store.enqueue(&input)).await?;
     Ok((result, claim))
 }
 
@@ -4302,6 +4321,23 @@ async fn load_agent_record(
     lookup_agent_record(inner, agent_id)
         .await?
         .ok_or_else(|| format!("Agent not found: {agent_id}"))
+}
+
+fn check_visible_agent(
+    agent_id: &str,
+    record: Option<&StoredAgentRecord>,
+    live: Option<&LiveAgentState>,
+) -> Result<(), String> {
+    if (record.is_none() && live.is_none())
+        || record.is_some_and(|r| r.internal == Some(true))
+        || live.is_some_and(|l| l.internal)
+    {
+        return Err(format!("Unknown agent '{agent_id}'"));
+    }
+    if record.is_some_and(|r| r.archived_at.as_option().is_some()) {
+        return Err(format!("Agent is archived: {agent_id}"));
+    }
+    Ok(())
 }
 
 async fn lookup_agent_record(
@@ -6077,18 +6113,15 @@ fn queue_release(
 }
 
 async fn defer_queue_urgency(
-    inner: &AgentServiceInner,
+    inner: &Arc<AgentServiceInner>,
     agent_id: &str,
     ids: Vec<Utf16Text>,
 ) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
-    let recipient_id = agent_id.to_owned();
-    with_agent_database(inner.paseo_home.clone(), move |database| {
-        create_sqlite_agent_message_queue_store(database)
-            .clear_urgency(&recipient_id, ids)
-            .map_err(|error| error.to_string())
+    queue_sync::mutate(inner, agent_id, move |store, recipient| {
+        store.clear_urgency(recipient, ids)
     })
     .await
 }
@@ -6157,7 +6190,9 @@ async fn flush_agent_queue(
         match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
             Ok(marked)
                 if marked.len() != ids.len()
-                    || marked.iter().any(|row| row.held)
+                    // An edit may withdraw and reuse the id while we read its
+                    // attachments. Never submit the old text for a new row.
+                    || marked.iter().zip(&items).any(|(row, selected)| row.held || row.seq != selected.seq)
                     || running
                         != matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) =>
             {
@@ -6290,12 +6325,15 @@ async fn finish_queue_rows(
             }
         }
     }
+    let partition = inner.queue_sync.partition(agent_id);
+    let mut collection = partition.lock().await;
     inner
         .state
         .lock()
         .await
         .settled_queue_rows
         .extend(ids.into_iter().map(|id| (agent_id.to_owned(), id)));
+    collection.changed(inner, agent_id).await;
     note_agent_change(inner);
 }
 
@@ -6488,6 +6526,8 @@ async fn mark_agent_queue_held(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
 ) -> Result<Vec<PersistedQueuedMessage>, String> {
+    let partition = inner.queue_sync.partition(agent_id);
+    let mut collection = partition.lock().await;
     let recipient_id = agent_id.to_owned();
     let result = with_agent_database(inner.paseo_home.clone(), move |database| {
         create_sqlite_agent_message_queue_store(database)
@@ -6503,6 +6543,7 @@ async fn mark_agent_queue_held(
             .unpersisted_holds
             .insert(agent_id.to_owned());
     }
+    collection.changed(&inner, agent_id).await;
     note_agent_change(&inner);
     result
 }
@@ -6511,6 +6552,8 @@ async fn clear_agent_queue_held(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
 ) -> Result<(), String> {
+    let partition = inner.queue_sync.partition(agent_id);
+    let mut collection = partition.lock().await;
     let recipient_id = agent_id.to_owned();
     with_agent_database(inner.paseo_home.clone(), move |database| {
         create_sqlite_agent_message_queue_store(database)
@@ -6519,6 +6562,7 @@ async fn clear_agent_queue_held(
     })
     .await?;
     inner.state.lock().await.unpersisted_holds.remove(agent_id);
+    collection.changed(&inner, agent_id).await;
     note_agent_change(&inner);
     Ok(())
 }
@@ -6528,12 +6572,8 @@ async fn mark_agent_queue_dispatching(
     agent_id: &str,
     ids: Vec<Utf16Text>,
 ) -> Result<Vec<PersistedQueuedMessage>, String> {
-    let recipient_id = agent_id.to_owned();
-    let attempted_at = iso8601_utc_now();
-    with_agent_database(inner.paseo_home.clone(), move |database| {
-        create_sqlite_agent_message_queue_store(database)
-            .mark_dispatching(&recipient_id, ids, &attempted_at)
-            .map_err(|error| error.to_string())
+    queue_sync::mutate(&inner, agent_id, move |store, recipient| {
+        store.mark_dispatching(recipient, ids, &iso8601_utc_now())
     })
     .await
 }
@@ -6543,11 +6583,8 @@ async fn remove_agent_queue_items(
     agent_id: &str,
     ids: Vec<Utf16Text>,
 ) -> Result<(), String> {
-    let recipient_id = agent_id.to_owned();
-    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
-        create_sqlite_agent_message_queue_store(database)
-            .remove(&recipient_id, ids)
-            .map_err(|error| error.to_string())
+    let result = queue_sync::mutate(&inner, agent_id, move |store, recipient| {
+        store.remove(recipient, ids)
     })
     .await;
     note_agent_change(&inner);
@@ -6559,11 +6596,8 @@ async fn revert_agent_queue_dispatching(
     agent_id: &str,
     ids: Vec<Utf16Text>,
 ) -> Result<(), String> {
-    let recipient_id = agent_id.to_owned();
-    with_agent_database(inner.paseo_home.clone(), move |database| {
-        create_sqlite_agent_message_queue_store(database)
-            .revert_dispatching(&recipient_id, ids)
-            .map_err(|error| error.to_string())
+    queue_sync::mutate(&inner, agent_id, move |store, recipient| {
+        store.revert_dispatching(recipient, ids)
     })
     .await
 }
@@ -6891,6 +6925,7 @@ mod tests {
             next_session_generation: AtomicU64::new(1),
             agent_changes: watch::channel(0).0,
             claimed_queues: std::sync::Mutex::default(),
+            queue_sync: Default::default(),
             claude_discovery: Default::default(),
             claude_versions: std::sync::Mutex::default(),
             creations: std::sync::Mutex::default(),

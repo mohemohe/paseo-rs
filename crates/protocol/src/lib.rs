@@ -13,6 +13,7 @@
 mod macros;
 
 pub mod agent;
+pub mod agent_queue;
 pub mod checkout;
 pub mod composer;
 pub mod events;
@@ -29,6 +30,7 @@ pub mod validated;
 pub mod workspace;
 
 pub use agent::*;
+pub use agent_queue::*;
 pub use checkout::*;
 pub use composer::*;
 pub use events::*;

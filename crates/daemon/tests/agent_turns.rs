@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use paseo_client::{ClientIdentity, DaemonClient};
 use paseo_core::Utf16Text;
 use paseo_core::agent_message_queue::{
     AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, QueuedMessageState,
@@ -13,6 +14,10 @@ use paseo_core::agent_message_queue::{
 use paseo_core::database::open_paseo_database;
 use paseo_core::timeline::TIMELINE_SCHEMA;
 use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
+use paseo_protocol::{
+    ActiveTurnBehavior, AgentQueueDelta, AgentQueueMissReason, ClientType, QueuedMessageSender,
+    QueuedMessageState as QueueState, SessionOutboundMessage, SyncCursor, SyncMode, SyncReason,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1197,6 +1202,9 @@ async fn wait_for_finish_includes_a_queue_restored_at_startup() {
     create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record_dir);
     create["env"]["PASEO_FAKE_CLAUDE_REPLY"] = json!("finished after restart");
     let agent_id = create_agent_with_message(&mut client, "create", create).await;
+    let previous = QueueWatch::connect(&handle, &workdir, &agent_id)
+        .await
+        .cursor;
     drop(client);
     shutdown_cleanly(handle).await;
 
@@ -1221,6 +1229,21 @@ async fn wait_for_finish_includes_a_queue_restored_at_startup() {
     assert_eq!(payload["status"], "idle", "{waited}");
     assert_eq!(payload["lastMessage"], "finished after restart", "{waited}");
     assert_eq!(recorded_user_prompts(&record_dir, prompt), 1);
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"agent.queue.sync.request", "requestId":"restored", "args":{"agentId":agent_id},
+            "sync":previous
+        }),
+    )
+    .await;
+    let restored = receive_session_type(&mut client, "agent.queue.sync.response").await;
+    assert_eq!(restored["payload"]["sync"]["reason"], "epoch_changed");
+    assert_eq!(
+        restored["payload"]["snapshot"],
+        json!({"items":[],"meta":{"held":false}})
+    );
 
     drop(client);
     shutdown_cleanly(handle).await;
@@ -1766,6 +1789,355 @@ async fn fast_queued_successor_keeps_lifecycle_running_until_own_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_restores_held_senders_and_provider_switch() {
+    let Some(_) = require_fake_claude("queue_restores_held_senders_and_provider_switch") else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let id = create_agent(
+        &mut client,
+        "new",
+        &workdir.path().to_string_lossy(),
+        "interrupt",
+    )
+    .await;
+    drop(client);
+    shutdown_cleanly(handle).await;
+
+    let switch = json!({"provider":"claude","model":null,"modeId":"plan","thinkingOptionId":null});
+    let sources = [
+        json!({"kind":"agent-message","agentId":"sender","serverId":"other","title":"Worker"}),
+        json!({"kind":"agent-notification","agentId":"worker","event":"permission-required"}),
+        json!({"kind":"change-request-update","url":"https://example.org/pull/7"}),
+    ];
+    {
+        let db = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+        let queue = create_sqlite_agent_message_queue_store(&db);
+        for (index, source) in sources.iter().enumerate() {
+            queue
+                .enqueue(&EnqueueStoreInput {
+                    id: Utf16Text::from(format!("m{index}")),
+                    recipient_id: id.clone(),
+                    enqueued_at: "2026-01-01T00:00:00.000Z".into(),
+                    text: Utf16Text::from("held"),
+                    attachments: vec![],
+                    source: Some(paseo_core::LosslessJson::from_value(source.clone())),
+                    session_mode: None,
+                    provider_switch: Some(paseo_core::LosslessJson::from_value(switch.clone())),
+                    unarchive: false,
+                    clear_pending_permissions: false,
+                    urgency: None,
+                    held: true,
+                    fingerprint: None,
+                    insert_before_id: None,
+                })
+                .unwrap();
+        }
+    }
+
+    let handle = start_test_daemon(&home).await;
+    let mut legacy = connect_with_hello(handle.local_addr()).await;
+    send_session_message(
+        &mut legacy,
+        json!({
+            "type":"agent.queue.sync.request","requestId":"list","args":{"agentId":id},
+            "subscribe":{"subscriptionId":"legacy"}
+        }),
+    )
+    .await;
+    let response = receive_session_type(&mut legacy, "agent.queue.sync.response").await;
+    let payload = &response["payload"];
+    assert_eq!(payload["subscriptionId"], "legacy");
+    assert_eq!(payload["sync"]["headSeq"], 4);
+    assert_eq!(payload["snapshot"]["meta"]["held"], true);
+    for (index, mut source) in sources.into_iter().enumerate() {
+        let value = &payload["snapshot"]["items"][index]["value"];
+        source["kind"] = json!(source["kind"].as_str().unwrap().replace('-', "_"));
+        assert_eq!(value["sender"], source);
+        assert_eq!(value["providerSwitch"], switch);
+        assert!(value.get("attachments").is_none());
+    }
+    send_session_message(
+        &mut legacy,
+        json!({
+            "type":"agent.queue.withdraw.request","requestId":"edit","agentId":id,"messageId":"m0"
+        }),
+    )
+    .await;
+    let update = receive_session_type(&mut legacy, "agent.queue.update").await;
+    assert!(update["payload"].get("subscriptionId").is_none());
+    let response = receive_session_type(&mut legacy, "agent.queue.withdraw.response").await;
+    assert_eq!(
+        response["payload"]["item"],
+        payload["snapshot"]["items"][0]["value"]
+    );
+    shutdown_cleanly(handle).await;
+}
+
+struct QueueWatch {
+    client: DaemonClient,
+    subscription_id: String,
+    cursor: SyncCursor,
+}
+
+impl QueueWatch {
+    async fn connect(handle: &DaemonHandle, workdir: &TempDir, agent_id: &str) -> Self {
+        let mut client = DaemonClient::connect(
+            &handle.local_addr().to_string(),
+            &workdir.path().join("observer"),
+            TEST_TIMEOUT,
+            &ClientIdentity::new(ClientType::Browser, "desktop", "0.20.3", "client-id"),
+        )
+        .await
+        .unwrap();
+        assert!(client.supports_agent_message_queue());
+        let response = client.agent_queue_sync(agent_id, true, None).await.unwrap();
+        assert!(response.error.is_null(), "{response:?}");
+        let sync = response.sync.unwrap();
+        assert_eq!(sync.mode, SyncMode::Snapshot);
+        assert_eq!(sync.reason, Some(SyncReason::NoCursor));
+        let snapshot = response.snapshot.unwrap();
+        assert!(snapshot.items.is_empty());
+        assert!(!snapshot.meta.held);
+        Self {
+            client,
+            subscription_id: response.subscription_id.unwrap(),
+            cursor: SyncCursor {
+                epoch: sync.epoch,
+                after_seq: sync.head_seq,
+            },
+        }
+    }
+
+    async fn next_delta(&mut self) -> AgentQueueDelta {
+        bounded(async {
+            loop {
+                if let SessionOutboundMessage::AgentQueueUpdate { payload } =
+                    self.client.next_session_message().await.unwrap()
+                {
+                    assert_eq!(
+                        payload.subscription_id.as_ref(),
+                        Some(&self.subscription_id)
+                    );
+                    assert_eq!(payload.epoch, self.cursor.epoch);
+                    assert_eq!(payload.prev_seq, self.cursor.after_seq);
+                    assert!(payload.seq > payload.prev_seq);
+                    self.cursor.after_seq = payload.seq;
+                    return payload.event;
+                }
+            }
+        })
+        .await
+    }
+}
+
+async fn start_queue_turn(
+    handle: &DaemonHandle,
+    workdir: &TempDir,
+    script: &str,
+) -> (ClientWebSocket, String, PathBuf) {
+    let mut hello = hello_message(None);
+    hello["capabilities"] = json!({"owned_subscriptions":true, "agent_active_turn_behaviors":true});
+    let mut client = connect_with_hello_message(handle.local_addr(), hello).await;
+    let record = workdir.path().join("queue-record");
+    let mut create =
+        create_agent_message("create", &workdir.path().to_string_lossy(), script, None);
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "create", create).await;
+    send_prompt(&mut client, "start", &id, "hold this turn").await;
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut client, &id, "running").await;
+    (client, id, record)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_sync_and_withdraw_across_connections() {
+    let Some(_) = require_fake_claude("queue_sync_and_withdraw_across_connections") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let (mut a, id, record) = start_queue_turn(&handle, &workdir, "interrupt").await;
+    let mut b = QueueWatch::connect(&handle, &workdir, &id).await;
+    let attachments =
+        json!([{"type":"text","mimeType":"text/plain","contextKind":"chat_history","text":"old"}]);
+    send_session_message(&mut a, json!({
+        "type":"send_agent_message_request", "requestId":"enqueue", "agentId":id,
+        "messageId":"edit", "text":"edit me", "attachments":attachments, "activeTurnBehavior":"queue"
+    })).await;
+    let ack = receive_send_response(&mut a, "enqueue").await;
+    assert_eq!(ack["payload"]["deliveryStatus"], "queued", "{ack}");
+    let added = b.next_delta().await;
+    assert_eq!(added.upserts.len(), 1);
+    let entry = &added.upserts[0];
+    assert_eq!(entry.seq, b.cursor.after_seq);
+    assert_eq!(entry.value.id, "edit");
+    assert_eq!(entry.value.text, "edit me");
+    assert_eq!(entry.value.sender, QueuedMessageSender::User);
+    assert_eq!(entry.value.state, QueueState::Queued);
+    assert_eq!(json!(entry.value.attachments), attachments);
+
+    // A subscribes after the send, so its snapshot must agree with B's push.
+    send_session_message(&mut a, json!({
+        "type":"agent.queue.sync.request", "requestId":"watch", "args":{"agentId":id}, "subscribe":{}
+    })).await;
+    let snapshot = receive_session_type(&mut a, "agent.queue.sync.response").await;
+    let watch = &snapshot["payload"];
+    assert_eq!(watch["snapshot"]["items"], json!([entry]));
+    assert_eq!(watch["sync"]["headSeq"], b.cursor.after_seq);
+    assert!(watch["subscriptionId"].is_string());
+    assert_ne!(watch["subscriptionId"], b.subscription_id);
+
+    // A modern source cannot replace the host-assigned owner with its own id.
+    send_session_message(
+        &mut a,
+        json!({
+            "type":"agent.queue.sync.request", "requestId":"invalid", "args":{"agentId":id},
+            "subscribe":{"subscriptionId":"chosen"}
+        }),
+    )
+    .await;
+    let rejected = receive_session_type(&mut a, "agent.queue.sync.response").await;
+    assert_eq!(
+        rejected["payload"]["error"],
+        "Subscription IDs are assigned by the host"
+    );
+    assert!(rejected["payload"].get("snapshot").is_none());
+
+    let cursor = b.cursor.clone();
+    let future = SyncCursor {
+        epoch: cursor.epoch.clone(),
+        after_seq: cursor.after_seq + 1,
+    };
+    let expired = b
+        .client
+        .agent_queue_sync(&id, false, Some(future))
+        .await
+        .unwrap();
+    assert_eq!(
+        expired.sync.unwrap().reason,
+        Some(SyncReason::CursorExpired)
+    );
+    assert_eq!(expired.snapshot.unwrap().items, added.upserts);
+
+    let withdrawn = b.client.agent_queue_withdraw(&id, "edit").await.unwrap();
+    assert!(
+        withdrawn.withdrawn && withdrawn.error.is_null(),
+        "{withdrawn:?}"
+    );
+    assert_eq!(withdrawn.item.as_value(), Some(&entry.value));
+    let removal = receive_session_type(&mut a, "agent.queue.update").await;
+    let push = &removal["payload"];
+    assert_eq!(push["subscriptionId"], watch["subscriptionId"]);
+    assert_eq!(push["prevSeq"], cursor.after_seq);
+    assert_eq!(push["epoch"], cursor.epoch);
+    let removed = b.next_delta().await;
+    assert_eq!(removed.removals[0].id, "edit");
+    assert_eq!(push["event"], json!(removed));
+    assert_eq!(push["seq"], b.cursor.after_seq);
+
+    let changes = b
+        .client
+        .agent_queue_sync(&id, false, Some(cursor))
+        .await
+        .unwrap();
+    assert_eq!(changes.sync.unwrap().mode, SyncMode::Changes);
+    assert_eq!(changes.delta.unwrap().removals, removed.removals);
+    let miss = b.client.agent_queue_withdraw(&id, "edit").await.unwrap();
+    assert!(!miss.withdrawn && miss.error.is_null());
+    assert_eq!(
+        miss.reason.as_value(),
+        Some(&AgentQueueMissReason::NotFound)
+    );
+    assert_eq!(recorded_user_frames(&record).len(), 1);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_promote_dispatches_and_removes_while_turn_is_running() {
+    let Some(_) = require_fake_claude("queue_promote_dispatches_and_removes_while_turn_is_running")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let (mut a, id, record) =
+        start_queue_turn(&handle, &workdir, "interrupt-delayed-receipt").await;
+    let mut b = QueueWatch::connect(&handle, &workdir, &id).await;
+    for (message, behavior) in [
+        ("steer now", ActiveTurnBehavior::Steer),
+        ("interrupt now", ActiveTurnBehavior::Interrupt),
+    ] {
+        b.client
+            .release_subscription(&b.subscription_id)
+            .await
+            .unwrap();
+        send_prompt_with_message_id_and_behavior(
+            &mut a,
+            message,
+            &id,
+            message,
+            Some(message),
+            Some("queue"),
+        )
+        .await;
+        let ack = receive_send_response(&mut a, message).await;
+        assert_eq!(ack["payload"]["deliveryStatus"], "queued", "{ack}");
+
+        // A leaked push from the released subscription would arrive before dispatch below.
+        let stale = SyncCursor {
+            epoch: "previous-daemon".into(),
+            after_seq: b.cursor.after_seq,
+        };
+        let resync = b
+            .client
+            .agent_queue_sync(&id, true, Some(stale))
+            .await
+            .unwrap();
+        let sync = resync.sync.unwrap();
+        assert_eq!(sync.mode, SyncMode::Snapshot);
+        assert_eq!(sync.reason, Some(SyncReason::EpochChanged));
+        assert_eq!(resync.snapshot.unwrap().items[0].value.id, message);
+        b.subscription_id = resync.subscription_id.unwrap();
+        b.cursor = SyncCursor {
+            epoch: sync.epoch,
+            after_seq: sync.head_seq,
+        };
+
+        let promoted = b
+            .client
+            .agent_queue_promote(&id, message, behavior)
+            .await
+            .unwrap();
+        assert!(
+            promoted.promoted && promoted.error.is_null(),
+            "{promoted:?}"
+        );
+        let dispatching = b.next_delta().await;
+        assert_eq!(dispatching.upserts[0].value.id, message);
+        assert_eq!(dispatching.upserts[0].value.state, QueueState::Dispatching);
+        if behavior == ActiveTurnBehavior::Interrupt {
+            wait_for_recorded_control_request(&record, "interrupt").await;
+            assert_eq!(recorded_user_prompts(&record, message), 0);
+            let miss = b.client.agent_queue_withdraw(&id, message).await.unwrap();
+            assert!(!miss.withdrawn && miss.error.is_null(), "{miss:?}");
+            assert_eq!(
+                miss.reason.as_value(),
+                Some(&AgentQueueMissReason::AlreadyDispatching)
+            );
+            std::fs::write(record.join("release-interrupt-receipt"), "release").unwrap();
+        }
+        let delivery = b.next_delta().await;
+        assert_eq!(delivery.removals[0].id, message);
+        wait_for_recorded_user_prompt(&record, message).await;
+        assert_eq!(recorded_user_prompts(&record, message), 1);
+        if behavior == ActiveTurnBehavior::Steer {
+            assert_eq!(recorded_user_frames(&record)[1]["priority"], "next");
+        }
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_holds_queued_follow_up_until_next_direct_prompt() {
     let Some(_) = require_fake_claude("cancel_holds_queued_follow_up_until_next_direct_prompt")
     else {
@@ -1822,6 +2194,7 @@ async fn cancel_holds_queued_follow_up_until_next_direct_prompt() {
     );
     wait_for_recorded_user_frames(&record_dir, 1).await;
 
+    let mut watcher = QueueWatch::connect(&handle, &workdir, &agent_id).await;
     send_prompt_with_message_id_and_behavior(
         &mut client,
         "send-held-follow-up",
@@ -1877,6 +2250,10 @@ async fn cancel_holds_queued_follow_up_until_next_direct_prompt() {
     assert!(saw_cancel_response, "missing cancel_agent_response");
     assert!(saw_turn_canceled, "missing turn_canceled stream event");
     assert!(saw_idle, "agent did not become idle after cancellation");
+    assert!(!watcher.next_delta().await.upserts[0].value.held);
+    let held = watcher.next_delta().await;
+    assert!(held.meta.unwrap().held);
+    assert!(held.upserts[0].value.held);
 
     assert_no_turn_started_for_agent(&mut client, &agent_id, Duration::from_millis(250)).await;
     assert_eq!(
@@ -1910,6 +2287,9 @@ async fn cancel_holds_queued_follow_up_until_next_direct_prompt() {
     assert_eq!(prompts[0].as_str(), "hold a turn open");
     assert_eq!(prompts[1].as_str(), "release with a direct prompt");
     assert_eq!(prompts[2].as_str(), "held follow-up");
+    let reopened = watcher.next_delta().await;
+    assert!(!reopened.meta.unwrap().held);
+    assert!(!reopened.upserts[0].value.held);
 
     let mut direct_accepted = false;
     let mut turn_started_count = 0usize;

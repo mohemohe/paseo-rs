@@ -1,6 +1,7 @@
 //! Session and WebSocket envelopes plus codec entry points.
 
 use crate::agent::*;
+use crate::agent_queue::*;
 use crate::checkout::*;
 use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
@@ -23,6 +24,7 @@ pub const WORKSPACE_MARK_UNREAD_FEATURE: &str = "workspaceMarkUnread";
 pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
 pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
 pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
+pub const AGENT_MESSAGE_QUEUE_FEATURE: &str = "agentMessageQueue";
 
 const MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -558,6 +560,12 @@ pub enum SessionInboundMessage {
     },
     #[serde(rename = "send_agent_message_request")]
     SendAgentMessage(Box<SendAgentMessageRequestPayload>),
+    #[serde(rename = "agent.queue.sync.request")]
+    AgentQueueSync(Box<AgentQueueSyncRequestPayload>),
+    #[serde(rename = "agent.queue.withdraw.request")]
+    AgentQueueWithdraw(Box<AgentQueueWithdrawRequestPayload>),
+    #[serde(rename = "agent.queue.promote.request")]
+    AgentQueuePromote(Box<AgentQueuePromoteRequestPayload>),
     #[serde(rename = "resume_agent_request")]
     ResumeAgent(Box<ResumeAgentRequestPayload>),
     #[serde(rename = "refresh_agent_request")]
@@ -929,6 +937,22 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "send_agent_message_response")]
     SendAgentMessageResponse {
         payload: Box<SendAgentMessageResponsePayload>,
+    },
+    #[serde(rename = "agent.queue.sync.response")]
+    AgentQueueSyncResponse {
+        payload: Box<AgentQueueSyncResponsePayload>,
+    },
+    #[serde(rename = "agent.queue.update")]
+    AgentQueueUpdate {
+        payload: Box<AgentQueueUpdatePayload>,
+    },
+    #[serde(rename = "agent.queue.withdraw.response")]
+    AgentQueueWithdrawResponse {
+        payload: Box<AgentQueueWithdrawResponsePayload>,
+    },
+    #[serde(rename = "agent.queue.promote.response")]
+    AgentQueuePromoteResponse {
+        payload: Box<AgentQueuePromoteResponsePayload>,
     },
     #[serde(rename = "cancel_agent_response")]
     CancelAgentResponse {
@@ -2023,7 +2047,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "agentMessageBatching"
             | "agentActiveTurnBehaviors"
             | "nonAgentMessageQueue"
-            | "agentMessageQueue"
+            | AGENT_MESSAGE_QUEUE_FEATURE
             | "agentTurnIdentity"
             | "stableProjectIdentity"
             | "workspaceScriptManagement"
@@ -3358,6 +3382,9 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "fetch_workspaces_request"
                         | "fetch_agent_request"
                         | "send_agent_message_request"
+                        | "agent.queue.sync.request"
+                        | "agent.queue.withdraw.request"
+                        | "agent.queue.promote.request"
                         | "resume_agent_request"
                         | "refresh_agent_request"
                         | "agent.provider_subagents.list.request"
@@ -3473,6 +3500,10 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "fetch_agents_response"
                     | "fetch_workspaces_response"
                     | "send_agent_message_response"
+                    | "agent.queue.sync.response"
+                    | "agent.queue.update"
+                    | "agent.queue.withdraw.response"
+                    | "agent.queue.promote.response"
                     | "cancel_agent_response"
                     | "set_agent_mode_response"
                     | "set_agent_model_response"
@@ -3846,6 +3877,9 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CreationSubscribe(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueueSync(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginList(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginLogsGet(payload) => Some(&payload.request_id),
