@@ -15,7 +15,7 @@ This document describes the Rust MVP workspace as implemented under `crates/`. I
 | `crates/plugin-runtime` (`paseo-plugin-runtime`) | Server-side Boa runtime (`PluginRuntime`). One dedicated worker thread per plugin instance runs the fixture's `@getpaseo/plugin` RPC definitions, the server context `handle` registration, the object/number/string `zod` subset for input validation, cleanup, and log capture. Also contains the `paseo-plugin-host` JSONL helper binary used by this crate's tests. | Not a general JavaScript package runtime; RPC subscription contracts are rejected. The daemon embeds `PluginRuntime` in-process and does not launch `paseo-plugin-host`. |
 | `crates/plugin-ui` (`paseo-plugin-ui`) | Client-side Boa runtime (`PluginUiRuntime`) for the fixture's host-UI subset: workspace panels, command-center items, composer pills, hooks, host components, accessibility metadata, inline SVG registration, event routing, agent observation, RPC calls with output validation, subscriptions, cleanup, and conversion to owned neutral UI trees. | No raw Boa value crosses its public API. Not a general React, React Native, npm, Node, or community-plugin runtime. |
 | `crates/desktop` (`paseo-desktop`) | Native Rune app. Owns UI state, views, and headless scenes; connects to or starts a daemon through a bridge thread; projects workspaces, agents, timeline, permissions, and plugins into Rune; renders plugin neutral trees and sends panel presses back to the plugin UI runtime. | Network, daemon, blocking, and Boa work stay off the Rune UI thread. Headless scenes never start live work. Several upstream desktop features are limited; see [`known-limitations.md`](known-limitations.md). |
-| `crates/cli` (`paseo-cli`) | `paseo-rs` executable with `daemon`, `workspace`, `agent` (including `agent reload`), and `plugin` commands and global `--home`, `--host`, and `--json` options. | Implements only that command subset. It is named `paseo-rs` and does not replace a `paseo` executable. |
+| `crates/cli` (`paseo-cli`) | `paseo-rs` executable with `daemon`, `workspace`, `agent`, `permit`, `provider`, and `plugin` commands and global `--home`, `--host`, and `--json` options. | Implements only that command subset. It is named `paseo-rs` and does not replace a `paseo` executable. |
 
 ## Process and thread model
 
@@ -24,7 +24,7 @@ This document describes the Rust MVP workspace as implemented under `crates/`. I
 Every `paseo-rs` invocation creates a Tokio multi-thread runtime in its own process.
 
 - `paseo-rs daemon run` starts `paseo-daemon` on that runtime and stays in the foreground until Ctrl-C or SIGTERM. This process owns the WebSocket listener and service tasks, and Claude sessions are its child processes (the native `claude` executable, spawned directly).
-- All other commands are short-lived clients: they connect to the selected daemon, send requests or subscriptions, print output, and exit.
+- Other commands normally connect to the selected daemon. `agent logs --follow` and `agent attach` keep subscriptions open. `agent open` launches a `paseo://` link and skips the daemon lookup when given `--server`.
 
 ### Desktop
 
