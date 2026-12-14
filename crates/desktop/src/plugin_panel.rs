@@ -9,15 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_runtime::RuntimeModuleGraph;
 use paseo_plugin_ui::{
     AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
     NeutralNode, PanelRenderInput, PluginAgent, PluginAgentUpdate, PluginClientHost, PluginUiEvent,
     PluginUiRuntime, RpcInvocation,
 };
-use paseo_protocol::{PluginCatalogCachedClientBundle, PluginCatalogEntry};
+use paseo_protocol::{PluginCatalogCachedClientBundle, PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -27,6 +28,54 @@ use crate::state::{
 };
 
 use crate::bridge::{BridgeEvent, BridgeWaker, ControlCommand, PluginRpcControlRequest, emit};
+
+/// Upstream app version implemented by the desktop plugin host.
+pub const PLUGIN_APP_COMPATIBILITY_VERSION: &str = "0.21.1";
+
+// Runtime snapshots carry only text. Keep other errors (e.g. pill actions) in the runtime section.
+pub(crate) fn is_app_requirement_error(message: &str) -> bool {
+    message.starts_with("Invalid requirements.")
+        || message.starts_with("Cannot check plugin \"")
+        || (message.starts_with("Plugin \"") && message.contains("\" requires Paseo "))
+}
+
+fn check_app_requirements(
+    plugin_id: &str,
+    requirements: Option<&PluginRequirements>,
+) -> Result<(), String> {
+    let parse = |key: &str, range: &str| {
+        SemverRequirement::parse_npm(range).map_err(|_| {
+            format!(
+                r#"Invalid requirements.{key}: {}. Use an npm semver range such as ">=0.8.0"."#,
+                Value::from(range)
+            )
+        })
+    };
+    let paseo = requirements.and_then(|r| r.paseo.as_deref());
+    let app = requirements.and_then(|r| r.app.as_deref());
+    let paseo_req = paseo.map(|range| parse("paseo", range)).transpose()?;
+    let app_req = app.map(|range| parse("app", range)).transpose()?;
+    let range = app.or(paseo).unwrap_or("<0.8.0");
+    let requirement = match app_req.or(paseo_req) {
+        Some(req) => req,
+        None => SemverRequirement::parse_npm(range)?,
+    };
+    let version = semver::Version::parse(PLUGIN_APP_COMPATIBILITY_VERSION).map_err(|_| format!(
+        r#"Cannot check plugin "{plugin_id}" requirements: Paseo app version is unknown. Update the app."#
+    ))?;
+    if requirement.matches_app_version(&version) {
+        return Ok(());
+    }
+    let subject = if app.is_some() { "Paseo app" } else { "Paseo" };
+    let action = if app.is_none() && paseo.is_none() {
+        "This plugin has no requirements.paseo and targets Paseo before 0.8. Ask its author to migrate it: https://paseo.sh/docs/plugins/migration"
+    } else {
+        "Use a compatible plugin version or update the app."
+    };
+    Err(format!(
+        r#"Plugin "{plugin_id}" requires {subject} {range}. Your app is {version}. {action}"#
+    ))
+}
 
 const EVENT_POLL: Duration = Duration::from_millis(20);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(650);
@@ -132,6 +181,7 @@ struct RuntimeEntry {
     last_shutdown_cleanup_invoked: bool,
     host: Option<Arc<DesktopPluginHost>>,
     runtime: Option<PluginUiRuntime>,
+    pending_start: Option<ClientPluginBundle>,
     panels: BTreeMap<String, PluginWorkspacePanelSnapshot>,
     active_panel_instances: BTreeMap<String, ActivePanelInstance>,
 }
@@ -144,6 +194,7 @@ impl RuntimeEntry {
             last_shutdown_cleanup_invoked: false,
             host: None,
             runtime: None,
+            pending_start: None,
             panels: BTreeMap::new(),
             active_panel_instances: BTreeMap::new(),
         }
@@ -156,6 +207,8 @@ struct SupervisorState {
     waker: BridgeWaker,
     plugins: BTreeMap<String, PluginInstallation>,
     entries: BTreeMap<String, RuntimeEntry>,
+    // A removed plugin can be reinstalled before its previous worker exits.
+    pending_shutdowns: BTreeMap<String, PendingShutdown>,
     catalog_cache: BTreeMap<String, CachedClientBundle>,
     restart_pending: BTreeSet<String>,
     catalog_in_flight: bool,
@@ -176,6 +229,7 @@ impl SupervisorState {
             waker,
             plugins: BTreeMap::new(),
             entries: BTreeMap::new(),
+            pending_shutdowns: BTreeMap::new(),
             catalog_cache: BTreeMap::new(),
             restart_pending: BTreeSet::new(),
             catalog_in_flight: false,
@@ -196,7 +250,10 @@ impl SupervisorState {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            self.drain_runtime_events();
+            if open {
+                self.poll_shutdowns();
+                self.drain_runtime_events();
+            }
         }
         self.shutdown_all_runtimes();
     }
@@ -209,10 +266,16 @@ impl SupervisorState {
                 action,
                 outcome,
             } => {
-                if action == PluginActionKind::Reload
-                    && matches!(outcome, PluginActionOutcome::Succeeded)
-                {
-                    self.restart_pending.insert(plugin_id);
+                if matches!(outcome, PluginActionOutcome::Succeeded) {
+                    // The following list/catalog refresh will supply the new bundle.
+                    if matches!(action, PluginActionKind::Reload | PluginActionKind::Disable)
+                        && let Some(entry) = self.entries.get_mut(&plugin_id)
+                    {
+                        entry.pending_start = None;
+                    }
+                    if action == PluginActionKind::Reload {
+                        self.restart_pending.insert(plugin_id);
+                    }
                 }
             }
             PluginPanelCommand::CatalogLoaded(entries) => self.catalog_loaded(entries),
@@ -283,9 +346,9 @@ impl SupervisorState {
             .cloned()
             .collect::<Vec<_>>();
         for plugin_id in removed {
-            if let Some(mut entry) = self.entries.remove(&plugin_id) {
-                stop_runtime_entry(&mut entry);
-            }
+            self.stop_runtime(&plugin_id);
+            self.entries.remove(&plugin_id);
+            self.restart_pending.remove(&plugin_id);
         }
         for plugin_id in &desired {
             self.entries
@@ -348,8 +411,7 @@ impl SupervisorState {
             .collect::<BTreeMap<_, _>>();
         for plugin_id in self.desired_plugin_ids() {
             let Some(catalog_entry) = catalog.get(&plugin_id) else {
-                if let Some(entry) = self.entries.get_mut(&plugin_id) {
-                    stop_runtime_entry(entry);
+                if let Some(entry) = self.stop_runtime(&plugin_id) {
                     entry.error =
                         Some("The running plugin is absent from the daemon catalog".to_owned());
                 }
@@ -363,6 +425,23 @@ impl SupervisorState {
     fn reconcile_catalog_entry(&mut self, plugin_id: &str, catalog_entry: &PluginCatalogEntry) {
         let hash = catalog_entry.client_bundle_hash.clone();
         let force_restart = self.restart_pending.remove(plugin_id);
+        // An omitted bundle can refer to a cached client. Only an explicit empty
+        // bundle means the plugin is server-only.
+        if catalog_entry.client_bundle.as_deref() == Some("") {
+            if let Some(entry) = self.stop_runtime(plugin_id) {
+                entry.bundle_hash = hash;
+                entry.error = None;
+            }
+            return;
+        }
+        if let Err(message) = check_app_requirements(plugin_id, catalog_entry.requirements.as_ref())
+        {
+            if let Some(entry) = self.stop_runtime(plugin_id) {
+                entry.bundle_hash = hash;
+                entry.error = Some(message);
+            }
+            return;
+        }
         let unchanged_running = self.entries.get(plugin_id).is_some_and(|entry| {
             entry.runtime.is_some() && hash.is_some() && entry.bundle_hash == hash && !force_restart
         });
@@ -371,18 +450,9 @@ impl SupervisorState {
         }
 
         let bundle = match self.resolve_client_bundle(plugin_id, catalog_entry) {
-            Ok(Some(bundle)) => bundle,
-            Ok(None) => {
-                if let Some(entry) = self.entries.get_mut(plugin_id) {
-                    stop_runtime_entry(entry);
-                    entry.bundle_hash = hash;
-                    entry.error = None;
-                }
-                return;
-            }
+            Ok(bundle) => bundle,
             Err(message) => {
-                if let Some(entry) = self.entries.get_mut(plugin_id) {
-                    stop_runtime_entry(entry);
+                if let Some(entry) = self.stop_runtime(plugin_id) {
                     entry.bundle_hash = hash;
                     entry.error = Some(message);
                 }
@@ -390,19 +460,21 @@ impl SupervisorState {
             }
         };
 
-        self.start_runtime(plugin_id, bundle, hash);
+        if let Some(entry) = self.stop_runtime(plugin_id) {
+            entry.bundle_hash = hash;
+            entry.error = None;
+            entry.pending_start = Some(bundle);
+            self.start_pending_runtime(plugin_id);
+        }
     }
 
     fn resolve_client_bundle(
         &mut self,
         plugin_id: &str,
         catalog_entry: &PluginCatalogEntry,
-    ) -> Result<Option<ClientPluginBundle>, String> {
+    ) -> Result<ClientPluginBundle, String> {
         let hash = catalog_entry.client_bundle_hash.clone();
         if let Some(raw) = catalog_entry.client_bundle.as_deref() {
-            if raw.is_empty() {
-                return Ok(None);
-            }
             let graph = decode_client_bundle(raw)?;
             let bundle = ClientPluginBundle {
                 plugin_id: plugin_id.to_owned(),
@@ -417,7 +489,7 @@ impl SupervisorState {
                     },
                 );
             }
-            return Ok(Some(bundle));
+            return Ok(bundle);
         }
 
         let Some(hash) = hash else {
@@ -436,15 +508,60 @@ impl SupervisorState {
                 cached.hash
             ));
         }
-        Ok(Some(cached.bundle.clone()))
+        Ok(cached.bundle.clone())
     }
 
-    fn start_runtime(&mut self, plugin_id: &str, bundle: ClientPluginBundle, hash: Option<String>) {
-        let shutdown = self
-            .entries
-            .get_mut(plugin_id)
-            .map(stop_runtime_entry)
-            .unwrap_or_default();
+    fn stop_runtime(&mut self, plugin_id: &str) -> Option<&mut RuntimeEntry> {
+        let entry = self.entries.get_mut(plugin_id)?;
+        entry.pending_start = None;
+        entry.host = None;
+        entry.panels.clear();
+        entry.active_panel_instances.clear();
+        if let Some(runtime) = entry.runtime.take() {
+            entry.last_shutdown_cleanup_invoked = false;
+            self.pending_shutdowns
+                .insert(plugin_id.to_owned(), PendingShutdown::spawn(runtime));
+        }
+        Some(entry)
+    }
+
+    fn poll_shutdowns(&mut self) {
+        let mut completed = Vec::new();
+        let mut changed = false;
+        self.pending_shutdowns.retain(|plugin_id, shutdown| {
+            let previous_issue = shutdown.issue;
+            if let Some(outcome) = shutdown.poll() {
+                completed.push((plugin_id.clone(), outcome));
+                return false;
+            }
+            changed |= previous_issue != shutdown.issue;
+            true
+        });
+        for (plugin_id, outcome) in completed {
+            if let Some(entry) = self.entries.get_mut(&plugin_id) {
+                entry.last_shutdown_cleanup_invoked = outcome.cleanup_invoked;
+                if entry.error.is_none() {
+                    entry.error = outcome.error.map(previous_cleanup_issue);
+                }
+                self.start_pending_runtime(&plugin_id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.emit_snapshot();
+        }
+    }
+
+    fn start_pending_runtime(&mut self, plugin_id: &str) {
+        if self.pending_shutdowns.contains_key(plugin_id) {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return;
+        };
+        let Some(bundle) = entry.pending_start.take() else {
+            return;
+        };
         let host = Arc::new(DesktopPluginHost::new(
             plugin_id.to_owned(),
             self.control_commands.clone(),
@@ -453,25 +570,12 @@ impl SupervisorState {
         let runtime = match PluginUiRuntime::start_bundle_with_host(bundle, host.clone()) {
             Ok(runtime) => runtime,
             Err(error) => {
-                if let Some(entry) = self.entries.get_mut(plugin_id) {
-                    entry.host = None;
-                    entry.runtime = None;
-                    entry.bundle_hash = hash;
-                    entry.last_shutdown_cleanup_invoked = shutdown.cleanup_invoked;
-                    entry.error = Some(format!("Plugin client runtime failed to start: {error}"));
-                }
+                entry.error = Some(format!("Plugin client runtime failed to start: {error}"));
                 return;
             }
         };
-        if let Some(entry) = self.entries.get_mut(plugin_id) {
-            entry.host = Some(host);
-            entry.runtime = Some(runtime);
-            entry.bundle_hash = hash;
-            entry.last_shutdown_cleanup_invoked = shutdown.cleanup_invoked;
-            entry.error = shutdown
-                .error
-                .map(|error| format!("Previous plugin client cleanup issue: {error}"));
-        }
+        entry.host = Some(host);
+        entry.runtime = Some(runtime);
         self.render_entry_panels(plugin_id);
     }
 
@@ -692,6 +796,7 @@ impl SupervisorState {
                 .entries
                 .entry(plugin_id)
                 .or_insert_with(RuntimeEntry::empty);
+            entry.pending_start = None;
             entry.error = Some(message.clone());
         }
     }
@@ -708,7 +813,12 @@ impl SupervisorState {
                     .unwrap_or_default();
                 PluginRuntimeSnapshot {
                     plugin_id: plugin_id.clone(),
-                    error: entry.error.clone(),
+                    error: entry.error.clone().or_else(|| {
+                        self.pending_shutdowns
+                            .get(plugin_id)?
+                            .issue
+                            .map(previous_cleanup_issue)
+                    }),
                     last_shutdown_cleanup_invoked: entry.last_shutdown_cleanup_invoked,
                     panels: entry.panels.values().cloned().collect(),
                     diagnostics,
@@ -725,8 +835,18 @@ impl SupervisorState {
     }
 
     fn shutdown_all_runtimes(&mut self) {
-        for entry in self.entries.values_mut() {
-            stop_runtime_entry(entry);
+        let deadline = Instant::now() + RUNTIME_SHUTDOWN_TIMEOUT;
+        for plugin_id in self.entries.keys().cloned().collect::<Vec<_>>() {
+            self.stop_runtime(&plugin_id);
+        }
+        // Share one bounded wait across all workers when the supervisor itself exits.
+        for shutdown in self.pending_shutdowns.values_mut() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if shutdown.done.recv_timeout(remaining).is_ok()
+                && let Some(helper) = shutdown.helper.take()
+            {
+                let _ = helper.join();
+            }
         }
     }
 }
@@ -765,52 +885,73 @@ fn decode_client_bundle(raw: &str) -> Result<RuntimeModuleGraph, String> {
         .map_err(|error| format!("Plugin client module graph is invalid: {error}"))
 }
 
-#[derive(Default)]
+fn previous_cleanup_issue(error: impl std::fmt::Display) -> String {
+    format!("Previous plugin client cleanup issue: {error}")
+}
+
 struct RuntimeShutdownOutcome {
     cleanup_invoked: bool,
     error: Option<String>,
 }
 
-fn stop_runtime_entry(entry: &mut RuntimeEntry) -> RuntimeShutdownOutcome {
-    entry.host = None;
-    entry.panels.clear();
-    entry.active_panel_instances.clear();
-    if let Some(runtime) = entry.runtime.take() {
-        shutdown_runtime_bounded(runtime, RUNTIME_SHUTDOWN_TIMEOUT)
-    } else {
-        RuntimeShutdownOutcome::default()
-    }
+struct PendingShutdown {
+    done: Receiver<RuntimeShutdownOutcome>,
+    helper: Option<JoinHandle<()>>,
+    started_at: Instant,
+    issue: Option<&'static str>,
 }
 
-fn shutdown_runtime_bounded(runtime: PluginUiRuntime, timeout: Duration) -> RuntimeShutdownOutcome {
-    let (done, done_receiver) = channel();
-    let spawned = thread::Builder::new()
-        .name("paseo-plugin-ui-shutdown".to_owned())
-        .spawn(move || {
-            let report = runtime.shutdown();
-            let _ = done.send(report);
-        });
-    if spawned.is_err() {
-        return RuntimeShutdownOutcome {
-            cleanup_invoked: false,
-            error: Some("plugin runtime shutdown thread could not start".to_owned()),
-        };
+impl PendingShutdown {
+    fn spawn(runtime: PluginUiRuntime) -> Self {
+        let started_at = Instant::now();
+        let (done, receiver) = channel();
+        let helper = thread::Builder::new()
+            .name("paseo-plugin-ui-shutdown".to_owned())
+            .spawn(move || {
+                let report = runtime.shutdown();
+                // An error can return before shutdown joins the worker. Drop joins it
+                // even in that case, so only a message sent after drop confirms exit.
+                drop(runtime);
+                let outcome = match report {
+                    Ok(report) => RuntimeShutdownOutcome {
+                        cleanup_invoked: report.cleanup_invoked,
+                        error: report
+                            .cleanup_error
+                            .map(|error| format!("plugin cleanup failed: {error}")),
+                    },
+                    Err(error) => RuntimeShutdownOutcome {
+                        cleanup_invoked: false,
+                        error: Some(format!("plugin runtime shutdown failed: {error}")),
+                    },
+                };
+                let _ = done.send(outcome);
+            });
+        Self {
+            done: receiver,
+            issue: helper
+                .is_err()
+                .then_some("plugin runtime shutdown thread could not start"),
+            helper: helper.ok(),
+            started_at,
+        }
     }
-    match done_receiver.recv_timeout(timeout) {
-        Ok(Ok(report)) => RuntimeShutdownOutcome {
-            cleanup_invoked: report.cleanup_invoked,
-            error: report
-                .cleanup_error
-                .map(|error| format!("plugin cleanup failed: {error}")),
-        },
-        Ok(Err(error)) => RuntimeShutdownOutcome {
-            cleanup_invoked: false,
-            error: Some(format!("plugin runtime shutdown failed: {error}")),
-        },
-        Err(_) => RuntimeShutdownOutcome {
-            cleanup_invoked: false,
-            error: Some("plugin runtime shutdown timed out".to_owned()),
-        },
+
+    fn poll(&mut self) -> Option<RuntimeShutdownOutcome> {
+        if !self.helper.as_ref()?.is_finished() {
+            if self.started_at.elapsed() >= RUNTIME_SHUTDOWN_TIMEOUT {
+                self.issue = Some("plugin runtime shutdown timed out");
+            }
+            return None;
+        }
+        let _ = self.helper.take()?.join();
+        match self.done.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(_) => {
+                // A disconnected sender alone is not confirmation. Keep the id blocked.
+                self.issue = Some("plugin runtime shutdown ended without confirmation");
+                None
+            }
+        }
     }
 }
 
@@ -949,4 +1090,174 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "slow-plugin";
+
+    fn plugin() -> PluginInstallation {
+        PluginInstallation {
+            id: ID.into(),
+            title: ID.into(),
+            version: "1".into(),
+            source: "local".into(),
+            enabled: true,
+            status: PluginStatus::Running,
+            directory: String::new(),
+            error: None,
+        }
+    }
+
+    fn catalog_entry(hash: &str) -> PluginCatalogEntry {
+        let source = r#"export default function contribute(client) {
+            void client.paseo.agents.list({ subscribe: true });
+            client.addCommandCenterItem({ id: "item", title: "HASH", onSelect() {} });
+            return function cleanup() { throw new Error("cleanup marker"); };
+        }"#
+        .replace("HASH", hash);
+        let bundle = serde_json::json!({
+            "format": CLIENT_BUNDLE_FORMAT,
+            "graph": {
+                "entry": "client.js",
+                "modules": { "client.js": { "source": source, "resolved_imports": {}, "hash": hash } }
+            }
+        });
+        PluginCatalogEntry {
+            id: paseo_protocol::PluginId::new(ID.to_owned()).unwrap(),
+            client_bundle: Some(bundle.to_string()),
+            client_bundle_hash: Some(hash.to_owned()),
+            requirements: Some(PluginRequirements {
+                app: Some(">=0.21.0".into()),
+                paseo: None,
+            }),
+        }
+    }
+
+    fn reload() -> PluginPanelCommand {
+        PluginPanelCommand::PluginActionFinished {
+            plugin_id: ID.into(),
+            action: PluginActionKind::Reload,
+            outcome: PluginActionOutcome::Succeeded,
+        }
+    }
+
+    #[test]
+    fn server_only_plugin_skips_incompatible_app_requirement() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.replace_plugins(vec![plugin()]);
+        let mut entry = catalog_entry("empty");
+        entry.client_bundle = Some(String::new());
+        entry.requirements = Some(PluginRequirements {
+            app: None,
+            paseo: Some("<0.20.0".into()),
+        });
+        state.catalog_loaded(vec![entry]);
+
+        let entry = &state.entries[ID];
+        assert!(entry.error.is_none());
+        assert!(entry.runtime.is_none());
+        assert!(entry.pending_start.is_none());
+    }
+
+    #[test]
+    fn slow_shutdown_blocks_reload_until_worker_exits_then_starts_only_latest_bundle() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.replace_plugins(vec![plugin()]);
+        state.catalog_loaded(vec![catalog_entry("old")]);
+        let host = state.entries[ID].host.clone().unwrap();
+        // The real worker must take this lock in cancel_agents_list before cleanup.
+        let subscriptions = lock(&host.subscribers);
+        assert_eq!(subscriptions.len(), 1);
+        while updates.try_recv().is_ok() {}
+
+        state.process_command(reload());
+        state.catalog_loaded(vec![catalog_entry("old")]);
+        assert!(state.entries[ID].runtime.is_none());
+        assert!(state.entries[ID].pending_start.is_some());
+        state.process_command(reload());
+        assert!(state.entries[ID].pending_start.is_none());
+        state.catalog_loaded(vec![catalog_entry("latest")]);
+        assert!(state.entries[ID].runtime.is_none());
+
+        let (commands, receiver) = channel();
+        let supervisor = thread::spawn(move || state.run(receiver));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let next_snapshot = || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let BridgeEvent::PluginPanelsUpdated { mut plugins } =
+                updates.recv_timeout(remaining).unwrap()
+            else {
+                panic!("expected plugin snapshot");
+            };
+            plugins.pop().unwrap()
+        };
+        loop {
+            let snapshot = next_snapshot();
+            assert!(snapshot.command_center_items.is_empty());
+            assert!(!snapshot.last_shutdown_cleanup_invoked);
+            if snapshot
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("shutdown timed out"))
+            {
+                break;
+            }
+        }
+        drop(subscriptions);
+        let restarted = next_snapshot();
+        assert!(lock(&host.subscribers).is_empty());
+        assert!(restarted.last_shutdown_cleanup_invoked);
+        assert_eq!(restarted.command_center_items[0].title, "latest");
+        assert!(restarted.error.unwrap().contains("cleanup marker"));
+        commands.send(PluginPanelCommand::Shutdown).unwrap();
+        supervisor.join().unwrap();
+    }
+
+    #[test]
+    fn removal_preserves_shutdown_and_catalog_stops_cancel_deferred_starts() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.replace_plugins(vec![plugin()]);
+        state.catalog_loaded(vec![catalog_entry("old")]);
+        let host = state.entries[ID].host.clone().unwrap();
+        let subscriptions = lock(&host.subscribers);
+        state.replace_plugins(vec![]);
+        assert!(!state.entries.contains_key(ID));
+        assert!(state.pending_shutdowns.contains_key(ID));
+        state.replace_plugins(vec![plugin()]);
+
+        let mut invalid = catalog_entry("invalid");
+        invalid.client_bundle = Some("invalid".into());
+        let mut empty = catalog_entry("empty");
+        empty.client_bundle = Some(String::new());
+        let mut incompatible = catalog_entry("incompatible");
+        incompatible.requirements = None;
+        for catalog in [vec![], vec![invalid], vec![empty], vec![incompatible]] {
+            state.catalog_loaded(vec![catalog_entry("reinstalled")]);
+            assert!(state.entries[ID].runtime.is_none());
+            assert!(state.entries[ID].pending_start.is_some());
+            state.catalog_loaded(catalog);
+            assert!(state.entries[ID].pending_start.is_none());
+            assert!(state.pending_shutdowns.contains_key(ID));
+        }
+        drop(subscriptions);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.pending_shutdowns.is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(EVENT_POLL);
+            state.poll_shutdowns();
+        }
+        assert!(state.entries[ID].runtime.is_none());
+        assert!(is_app_requirement_error(
+            state.entries[ID].error.as_deref().unwrap()
+        ));
+    }
 }

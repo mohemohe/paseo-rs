@@ -80,7 +80,8 @@ pub struct SemverRequirement {
 }
 
 impl SemverRequirement {
-    pub(crate) fn parse_npm(value: &str) -> Result<Self, String> {
+    /// Parse a nonempty npm semver range.
+    pub fn parse_npm(value: &str) -> Result<Self, String> {
         let source = value.trim();
         if source.is_empty() {
             return Err("requirement is empty".to_owned());
@@ -108,6 +109,14 @@ impl SemverRequirement {
             source: source.to_owned(),
             alternatives,
         })
+    }
+
+    /// Paseo also accepts prerelease builds whose stable core satisfies the range.
+    pub fn matches_app_version(&self, version: &semver::Version) -> bool {
+        let core = semver::Version::new(version.major, version.minor, version.patch);
+        self.alternatives
+            .iter()
+            .any(|range| range.matches(version) || range.matches(&core))
     }
 
     /// Original requirement text with leading and trailing whitespace removed.
@@ -931,6 +940,19 @@ mod tests {
             .alternatives()
             .iter()
             .any(|alternative| alternative.matches(&version))
+    }
+
+    #[test]
+    fn app_version_compatibility() {
+        let stable = Version::new(0, 21, 1);
+        let beta = Version::parse("0.21.1-beta.1").unwrap();
+        assert!(requirement(">=0.21.0").matches_app_version(&stable));
+        assert!(!requirement("^0.22.0").matches_app_version(&stable));
+        assert!(requirement("1.x || >=0.21").matches_app_version(&stable));
+        assert!(requirement(">=0.21.1").matches_app_version(&beta));
+        assert!(!requirement("<0.21.1").matches_app_version(&beta));
+        assert!(requirement(">=0.21.1-beta.0 <0.21.1").matches_app_version(&beta));
+        assert!(SemverRequirement::parse_npm("a,b").is_err());
     }
 
     #[test]
