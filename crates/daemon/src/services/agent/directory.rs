@@ -16,8 +16,30 @@ struct DirectoryData {
 struct DirectoryRow {
     record: StoredAgentRecord,
     priority: u8,
+    live: Option<Box<LiveAgentState>>,
     match_class: MatchClass,
     project: paseo_protocol::ProjectPlacement,
+}
+
+impl DirectoryRow {
+    fn into_entry(self) -> AgentDirectoryResponseEntry {
+        AgentDirectoryResponseEntry {
+            agent: snapshot_from_captured_live(&self.record, self.live.map(|live| *live)),
+            project: self.project,
+            search_score: None,
+            search_matches: None,
+            sync_seq: None,
+        }
+    }
+
+    fn capture_live(&mut self, live: Option<&LiveAgentState>) {
+        if let Some(live) = live {
+            if !live.pending_permissions.is_empty() {
+                self.priority = 0;
+            }
+            self.live = Some(Box::new(live.clone()));
+        }
+    }
 }
 
 async fn load_directory(inner: Arc<AgentServiceInner>) -> Result<DirectoryData, String> {
@@ -407,34 +429,14 @@ pub(super) async fn list(
         .await
         .map_err(ListingError::Failed)?;
     let mut rows = directory_rows(&directory, filter, request.scope.is_some());
-    if request
-        .sort
-        .iter()
-        .flatten()
-        .any(|spec| spec.key == AgentSortKey::StatusPriority)
     {
         let state = inner.state.lock().await;
         for row in &mut rows {
-            if state
-                .live
-                .get(&row.record.id)
-                .is_some_and(|live| !live.pending_permissions.is_empty())
-            {
-                row.priority = 0;
-            }
+            row.capture_live(state.live.get(&row.record.id));
         }
     }
     let (rows, info) = page(request, rows)?;
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
-        entries.push(AgentDirectoryResponseEntry {
-            agent: snapshot_from_record_live(inner.clone(), &row.record).await,
-            project: row.project,
-            search_score: None,
-            search_matches: None,
-            sync_seq: None,
-        });
-    }
+    let entries = rows.into_iter().map(DirectoryRow::into_entry).collect();
     Ok((entries, info))
 }
 
@@ -625,6 +627,7 @@ fn directory_rows(
             let match_class = filter.matches(&snapshot, &project, workspace.background)?;
             Some(DirectoryRow {
                 priority: status_priority(&snapshot),
+                live: None,
                 record: record.clone(),
                 project,
                 match_class,
@@ -770,6 +773,39 @@ mod tests {
                 "invalid_cursor"
             );
         }
+    }
+
+    #[test]
+    fn cursor_and_entry_keep_the_same_pending_permission() {
+        let mut data = fixture();
+        let mut running = data.records[0].clone();
+        running.id = "running".into();
+        running.last_status = paseo_core::agent_storage::AgentStatus::Running;
+        data.records.push(running);
+        let mut rows = directory_rows(&data, &filter(json!({})), false);
+        let mut live = LiveAgentState::default();
+        live.pending_permissions.insert(
+            "p".into(),
+            serde_json::from_value(json!({
+                "id":"p","provider":"claude","name":"Read","kind":"tool"
+            }))
+            .unwrap(),
+        );
+        rows[1].capture_live(Some(&live));
+        live.pending_permissions.clear();
+
+        let request = serde_json::from_value(json!({
+            "requestId":"r","page":{"limit":1},
+            "sort":[{"key":"status_priority","direction":"asc"}]
+        }))
+        .unwrap();
+        let (mut rows, info) = page(&request, rows).unwrap();
+        let token = info.next_cursor.as_option().unwrap();
+        let wire: Value = serde_json::from_slice(&base64url_decode(token).unwrap()).unwrap();
+        assert_eq!(wire["values"]["status_priority"], 0);
+        let agent = rows.pop().unwrap().into_entry().agent;
+        assert_eq!(agent.id, "running");
+        assert_eq!(agent.pending_permissions[0].id, "p");
     }
 
     #[test]

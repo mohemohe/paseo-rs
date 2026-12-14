@@ -3599,6 +3599,13 @@ async fn snapshot_from_record_live(
     record: &StoredAgentRecord,
 ) -> AgentSnapshot {
     let live = inner.state.lock().await.live.get(&record.id).cloned();
+    snapshot_from_captured_live(record, live)
+}
+
+fn snapshot_from_captured_live(
+    record: &StoredAgentRecord,
+    live: Option<LiveAgentState>,
+) -> AgentSnapshot {
     let mut snapshot = if live.is_some() {
         snapshot_from_record_with_live(record, Some(claude_live_capabilities()), None)
     } else {
