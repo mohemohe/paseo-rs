@@ -2171,6 +2171,23 @@ fn command_l_focuses_the_composer() {
 }
 
 #[test]
+fn escape_withdraws_follow_up_while_stop_is_pending() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("interrupt");
+    assert_eq!(interrupts(&received), 1);
+
+    let id = send_with_file(&mut rt, &received, "follow-up");
+    rt.update(|state, tx| assert!(crate::on_key(state, &Key::Escape.into(), tx)));
+    assert!(rt.state.compose.pending_sends[&id].dispatch.withdrawn());
+    rt.update(move |state, _| message_send_finished(state, id, false));
+    assert_eq!(rt.state.composer.text, "follow-up");
+    assert_eq!(interrupts(&received), 0);
+}
+
+#[test]
 fn stop_and_escape_share_pending_interrupts_per_agent() {
     use crate::bridge::BridgeEvent;
     use crate::state::interrupt_selected_agent;
@@ -3674,6 +3691,52 @@ fn codex_only_picker_sends_selected_provider_and_model_on_creation() {
     };
     assert_eq!(request.provider, "codex");
     assert_eq!(request.model.as_deref(), Some("gpt-b"));
+}
+
+fn fullscreen_runtime() -> Runtime<State> {
+    let mut state = State::default();
+    state.sidebar_open = false;
+    state.compose.fullscreen = true;
+    let mut rt = Runtime::new(state, view, (599., 720.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.click(view::COMPOSER_INPUT_KEY);
+    rt
+}
+
+#[test]
+fn fullscreen_ignores_model_shortcut_until_inline() {
+    let mut rt = fullscreen_runtime();
+    let shortcut = || KeyEvent {
+        key: Key::Command('/'),
+        mods: Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    };
+    rt.key(shortcut());
+    rt.frame(0.);
+    assert!(rt.state.open_menu.is_none());
+    rt.key(Key::Escape.into());
+    rt.frame(0.);
+    assert!(!rt.state.compose.fullscreen);
+    rt.key(shortcut());
+    rt.frame(0.);
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+}
+
+#[test]
+fn fullscreen_tokens_leave_escape_to_the_editor() {
+    for token in ["@file", "/compact"] {
+        let mut rt = fullscreen_runtime();
+        rt.paste(token);
+        rt.frame(0.);
+        assert!(crate::completion::popup(&rt.state).is_none());
+        assert!(rt.find("composer-autocomplete").is_none());
+        rt.key(Key::Escape.into());
+        rt.frame(0.);
+        assert!(!rt.state.compose.fullscreen);
+        assert_eq!(rt.state.composer.text, token);
+    }
 }
 
 #[test]

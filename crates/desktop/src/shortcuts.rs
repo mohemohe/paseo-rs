@@ -176,6 +176,8 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
             }
         }
+        // Fullscreen has no toolbar to host the model picker.
+        ModelMenu if state.compose.fullscreen => return false,
         ModelMenu | CycleThinking | CycleMode => {
             if !tx.focus_within(crate::view::COMPOSER_INPUT_KEY) || state.open_menu.is_some() {
                 return false;

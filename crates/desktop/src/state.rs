@@ -2957,11 +2957,8 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     let Some((workspace_id, agent_id, status)) = selected else {
         return;
     };
-    if state.compose.cancelling.contains(&agent_id) {
-        return;
-    }
     composer::withdraw_pending_sends(state, &agent_id);
-    if !status.can_interrupt() {
+    if state.compose.cancelling.contains(&agent_id) || !status.can_interrupt() {
         return;
     }
     if state.live_mode {

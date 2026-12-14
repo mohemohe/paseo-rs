@@ -24,6 +24,9 @@ struct Search {
 }
 
 fn search(state: &State) -> Option<Search> {
+    if state.compose.fullscreen {
+        return None;
+    }
     let edit = &state.composer;
     if state.recalled_prompt.is_some() || edit.anchor != edit.focus || edit.preedit().is_some() {
         return None;
