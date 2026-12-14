@@ -1365,6 +1365,66 @@ fn base64_matches_the_standard_alphabet() {
 }
 
 #[test]
+fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
+    let (mut state, received) = live_state();
+    open_new_agent_tab(&mut state);
+    let model = "claude-sonnet-5-5";
+    apply_change(&mut state, ConfigChange::Model(Some(model.to_owned())));
+    apply_change(&mut state, ConfigChange::Thinking(Some("high".to_owned())));
+    let key = state.selected_composer_key().unwrap();
+    assert_eq!(view_of(&state).model_label, "Sonnet 5.5");
+    drain(&received);
+
+    for menu in [ShellMenu::ComposerModel, ShellMenu::ComposerThinking] {
+        state.open_menu = Some(menu);
+        state.connection = ConnectionStatus::Disconnected {
+            reason: "closed".to_owned(),
+        };
+        fail_in_flight(&mut state, "closed");
+        assert!(state.open_menu.is_none());
+        assert!(state.compose.catalog.is_none());
+        catalog_loaded(&mut state, ProviderCatalog::mock_claude());
+        catalog_failed(&mut state);
+        assert!(state.compose.catalog.is_none());
+        assert!(view_of(&state).models.is_empty());
+
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "127.0.0.1:0".to_owned(),
+        };
+        ensure_draft_controls(&mut state);
+        assert!(matches!(
+            drain(&received).as_slice(),
+            [BridgeCommand::FetchProviders { .. }]
+        ));
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(view_of(&rt.state).models.is_empty());
+    assert!(rt.elements().iter().any(|element| {
+        element.key.as_deref() == Some("composer-model")
+            && element.label.as_deref() == Some("モデルを変更: claude-sonnet-5-5 · 読み込み中")
+    }));
+    for trigger in ["composer-model", "composer-thinking"] {
+        rt.click(trigger);
+        assert!(rt.state.open_menu.is_none());
+    }
+    let draft = &rt.state.compose.drafts[&key];
+    assert_eq!(draft.model.as_deref(), Some(model));
+    assert_eq!(draft.thinking_option_id.as_deref(), Some("high"));
+
+    let mut next = ProviderCatalog::mock_claude();
+    next.models[0].id = "new-model".to_owned();
+    next.models.truncate(1);
+    rt.update(move |state, _| catalog_loaded(state, next));
+    let view = view_of(&rt.state);
+    assert!(!view.model_loading);
+    assert_eq!(view.models.len(), 1);
+    assert_eq!(view.models[0].id, "new-model");
+    assert_eq!(view.model_id.as_deref(), Some(model));
+    assert_eq!(view.thinking_id.as_deref(), Some("high"));
+}
+
+#[test]
 fn a_loading_catalogue_is_asked_for_again_until_ready() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
@@ -1379,7 +1439,14 @@ fn a_loading_catalogue_is_asked_for_again_until_ready() {
         loading: true,
         ..ProviderCatalog::default()
     };
-    rt.update(move |state, _| catalog_loaded(state, loading));
+    rt.update(move |state, _| {
+        state.compose.catalog = None;
+        ensure_catalog(state);
+        catalog_loaded(state, loading);
+    });
+    let view = view_of(&rt.state);
+    assert!(view.model_loading);
+    assert!(view.model_label.contains("読み込み中"));
     drain(&received);
 
     rt.update(|state, tx| retry_failed_requests(state, 10.0, tx));

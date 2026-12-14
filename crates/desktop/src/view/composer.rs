@@ -804,9 +804,14 @@ fn model_menu(
     layer: &mut Vec<El>,
 ) -> El {
     let open = state.open_menu == Some(ShellMenu::ComposerModel);
+    let glyph = if view.model_loading {
+        &icons::LOADER_CIRCLE
+    } else {
+        &icons::ASTERISK
+    };
     let trigger = control_pill(
         "composer-model",
-        icon(&icons::ASTERISK, metrics::ICON_MD).color(t.foreground_muted),
+        icon(glyph, metrics::ICON_MD).color(t.foreground_muted),
         view.model_label.clone(),
         "モデルを変更",
         open,
@@ -815,13 +820,13 @@ fn model_menu(
             caret: density.carets(),
         },
         t,
-    )
-    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
+    );
     // Without a catalogue for the agent's provider (the desktop loads Claude's only) there is
     // nothing to choose from: the pill names the model and stays shut.
     if view.models.is_empty() {
         return trigger.disabled(true);
     }
+    let trigger = trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
     let mut menu = Menu::new("composer-model-menu")
         .label("モデルを変更")
         .trigger(trigger)
@@ -876,13 +881,13 @@ fn thinking_menu(
             caret: density.carets(),
         },
         t,
-    )
-    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
+    );
     // Without a catalogue for the agent's provider the model's efforts are unknown: the pill
     // names the current one and stays shut, as the model pill does.
     if view.models.is_empty() {
         return trigger.disabled(true);
     }
+    let trigger = trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
     let mut menu = Menu::new("composer-thinking-menu")
         .label("思考モード")
         .trigger(trigger)

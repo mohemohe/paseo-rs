@@ -21,7 +21,7 @@ use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
 use crate::bridge::BridgeCommand;
 use crate::state::{
-    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, State,
+    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, ShellMenu, State,
     TimelineKind, VisibleError, WorkspaceTab, WorkspaceTabSlot, select_agent,
 };
 
@@ -776,9 +776,6 @@ pub struct ComposerStore {
     pub pending_selection: Option<(String, String)>,
     /// A file drag is over the conversation column (its drop backdrop shows).
     pub drop_hover: bool,
-    /// The catalogue is from an earlier connection: it stays shown until the current daemon's
-    /// arrives.
-    catalog_stale: bool,
     pub(crate) thumbnails: HashMap<u64, Thumbnail>,
     /// Thumbnails of the uploaded images timeline prompts list, by their path.
     pub(crate) message_thumbnails: HashMap<String, Thumbnail>,
@@ -813,7 +810,6 @@ impl Default for ComposerStore {
             notices: BTreeMap::new(),
             pending_selection: None,
             drop_hover: false,
-            catalog_stale: false,
             thumbnails: HashMap::new(),
             message_thumbnails: HashMap::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
@@ -893,7 +889,6 @@ impl ComposerStore {
         self.notices.clear();
         self.pending_selection = None;
         self.drop_hover = false;
-        self.catalog_stale = false;
         self.thumbnails.clear();
         self.message_thumbnails.clear();
     }
@@ -1134,6 +1129,7 @@ pub(crate) struct ControlsView {
     pub models: Vec<ModelChoice>,
     pub model_id: Option<String>,
     pub model_label: String,
+    pub model_loading: bool,
     pub thinking: Vec<ThinkingChoice>,
     pub thinking_id: Option<String>,
     pub modes: Vec<ModeChoice>,
@@ -1235,7 +1231,11 @@ fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
         .unwrap_or_else(|| "Claude".to_owned())
 }
 
-fn model_label(model: Option<&ModelChoice>, id: Option<&str>) -> String {
+fn model_label(model: Option<&ModelChoice>, id: Option<&str>, loading: bool) -> String {
+    if loading {
+        // Upstream ja modelSelector.loadingShort.
+        return id.map_or_else(|| "読み込み中".to_owned(), |id| format!("{id} · 読み込み中"));
+    }
     match (model, id) {
         (Some(model), _) => model.label.clone(),
         (None, Some(id)) => id.to_owned(),
@@ -1247,6 +1247,12 @@ fn model_label(model: Option<&ModelChoice>, id: Option<&str>) -> String {
 pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let key = state.selected_composer_key()?;
     let store = &state.compose;
+    let loading = state.live_mode
+        && state.is_connected()
+        && store
+            .catalog
+            .as_ref()
+            .is_none_or(|catalog| catalog.loading && catalog.models.is_empty());
     if key.is_draft() {
         let default = DraftConfig::default();
         let draft = store.drafts.get(&key).unwrap_or(&default);
@@ -1302,6 +1308,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
                 ..control.clone()
             })
             .collect();
+        let model_loading = loading && provider == PROVIDER_CLAUDE;
         return Some(ControlsView {
             target: ControlTarget::Draft(key),
             provider_label: if provider == PROVIDER_CLAUDE {
@@ -1312,7 +1319,8 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
             models: catalog
                 .map(|catalog| catalog.models.clone())
                 .unwrap_or_default(),
-            model_label: model_label(model, model_id.as_deref()),
+            model_label: model_label(model, model_id.as_deref(), model_loading),
+            model_loading,
             model_id,
             thinking,
             thinking_id,
@@ -1327,6 +1335,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
         agent,
         store.catalog.as_ref(),
         store.overlays.get(&agent.id),
+        loading && agent.config.provider == PROVIDER_CLAUDE,
     ))
 }
 
@@ -1334,6 +1343,7 @@ fn agent_controls_view(
     agent: &AgentSession,
     catalog: Option<&ProviderCatalog>,
     overlay: Option<&ConfigOverlay>,
+    model_loading: bool,
 ) -> ControlsView {
     let config = &agent.config;
     let catalog = catalog.filter(|catalog| catalog.provider == config.provider);
@@ -1396,7 +1406,8 @@ fn agent_controls_view(
         models: catalog
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default(),
-        model_label: model_label(model, model_id.as_deref()),
+        model_label: model_label(model, model_id.as_deref(), model_loading),
+        model_loading,
         model_id,
         thinking,
         thinking_id,
@@ -1647,7 +1658,7 @@ pub(crate) fn toggle_option(state: &mut State, key: &str) {
 /// failed request only [`retry_failed_requests`] asks again, on its backoff.
 pub(crate) fn ensure_catalog(state: &mut State) {
     if !state.live_mode
-        || (state.compose.catalog.is_some() && !state.compose.catalog_stale)
+        || state.compose.catalog.is_some()
         || state.compose.catalog_requested
         || state.compose.catalog_failed
         || !state.is_connected()
@@ -1763,9 +1774,13 @@ pub(crate) fn draft_controls_failed(
 
 /// The catalogue arrived (or the connection came back): drafts ask for their controls again.
 pub(crate) fn catalog_loaded(state: &mut State, catalog: ProviderCatalog) {
+    // The bridge has a separate control event queue per connection. Ignore replies
+    // once disconnect has cancelled the outstanding request.
+    if !state.compose.catalog_requested {
+        return;
+    }
     state.compose.catalog_requested = false;
     state.compose.catalog_failed = false;
-    state.compose.catalog_stale = false;
     if !catalog.loading {
         state.compose.catalog_retry.reset();
     }
@@ -1779,6 +1794,9 @@ pub(crate) fn catalog_loaded(state: &mut State, catalog: ProviderCatalog) {
 /// The catalogue request failed (an error, a timeout, a snapshot without Claude, or a full
 /// command queue): it is asked again on a backoff instead of never.
 pub(crate) fn catalog_failed(state: &mut State) {
+    if !state.compose.catalog_requested {
+        return;
+    }
     state.compose.catalog_requested = false;
     state.compose.catalog_failed = true;
 }
@@ -1832,9 +1850,15 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     let reverted = !state.compose.overlays.is_empty();
     state.compose.overlays.clear();
     state.compose.drop_hover = false;
-    // The next connection may reach another daemon, or another Claude version: its catalogue
-    // is asked for again, the old one shown meanwhile.
-    state.compose.catalog_stale = state.compose.catalog.is_some();
+    if state.live_mode {
+        state.compose.catalog = None;
+        if matches!(
+            state.open_menu,
+            Some(ShellMenu::ComposerModel | ShellMenu::ComposerThinking)
+        ) {
+            state.open_menu = None;
+        }
+    }
     state.compose.catalog_requested = false;
     state.compose.catalog_failed = false;
     state.compose.catalog_retry.reset();
