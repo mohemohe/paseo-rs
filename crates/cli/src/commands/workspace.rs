@@ -128,6 +128,13 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("rename")
+                .about("Set a workspace title")
+                .arg(Arg::new("workspace-id").required(true))
+                .arg(Arg::new("title"))
+                .arg(Arg::new("reset").long("reset").help("Clear the title and use the derived name").action(ArgAction::SetTrue)),
+        )
+        .subcommand(
             Command::new("ls").about("List workspaces").arg(
                 Arg::new("background")
                     .long("background")
@@ -140,8 +147,58 @@ pub fn command() -> Command {
 pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     match matches.subcommand() {
         Some(("create", submatches)) => create(submatches, global).await,
+        Some(("rename", submatches)) => rename(submatches, global).await,
         Some(("ls", submatches)) => list(submatches, global).await,
         _ => Err(CliError::unknown("unknown workspace subcommand")),
+    }
+}
+
+async fn rename(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let workspace_id = matches
+        .get_one::<String>("workspace-id")
+        .expect("required workspace id");
+    let title = match (
+        matches.get_flag("reset"),
+        matches.get_one::<String>("title"),
+    ) {
+        (true, Some(_)) => {
+            return Err(CliError::new(
+                "INVALID_OPTIONS",
+                "--reset cannot be combined with a title",
+            ));
+        }
+        (true, None) => None,
+        (false, Some(title)) if !title.trim().is_empty() => Some(title.trim().to_owned()),
+        (false, _) => return Err(CliError::new("MISSING_TITLE", "Title cannot be empty")),
+    };
+    let request_id = new_request_id();
+    let message = paseo_client::workspace_title_set_request(&request_id, workspace_id, title);
+    let response = daemon_request(global, message, &request_id).await?;
+    let SessionOutboundMessage::WorkspaceTitleSetResponse { payload } = response else {
+        return Err(unexpected_response("workspace.title.set.response"));
+    };
+    if !payload.accepted {
+        return Err(CliError::new(
+            "WORKSPACE_RENAME_FAILED",
+            payload
+                .error
+                .as_option()
+                .cloned()
+                .unwrap_or_else(|| "Failed to rename workspace".to_owned()),
+        ));
+    }
+    let title = payload.title.as_option();
+    if global.json {
+        print_json(&serde_json::json!({"workspaceId": workspace_id, "title": title}))
+    } else {
+        print_table(
+            &[("WORKSPACE ID", 20), ("TITLE", 30)],
+            &[vec![
+                workspace_id.clone(),
+                title.cloned().unwrap_or_default(),
+            ]],
+        );
+        Ok(())
     }
 }
 

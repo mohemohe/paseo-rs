@@ -14,18 +14,11 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 
 fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
-    let path = fake_claude_path();
+    let path = fake_claude::find().ok();
     if path.is_none() {
         eprintln!(
             "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
