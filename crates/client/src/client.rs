@@ -838,6 +838,36 @@ impl DaemonClient {
         }
     }
 
+    pub async fn list_commands(
+        &mut self,
+        request: paseo_protocol::ListCommandsRequest,
+    ) -> Result<paseo_protocol::ListCommandsResponse, ClientError> {
+        let id = request.request_id.clone();
+        match self
+            .request(crate::list_commands_request(request), &id)
+            .await?
+        {
+            SessionOutboundMessage::ListCommandsResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol("expected list_commands_response")),
+        }
+    }
+
+    pub async fn directory_suggestions(
+        &mut self,
+        request: paseo_protocol::DirectorySuggestionsRequest,
+    ) -> Result<paseo_protocol::DirectorySuggestionsResponse, ClientError> {
+        let id = request.request_id.clone();
+        match self
+            .request(crate::directory_suggestions_request(request), &id)
+            .await?
+        {
+            SessionOutboundMessage::DirectorySuggestionsResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected directory_suggestions_response",
+            )),
+        }
+    }
+
     pub async fn list_provider_subagents(
         &mut self,
         parent_agent_id: &str,

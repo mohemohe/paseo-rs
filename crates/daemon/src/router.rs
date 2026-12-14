@@ -825,7 +825,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::UsageListReports(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::FileExplorer(_)
+        SessionInboundMessage::DirectorySuggestions(_)
+        | SessionInboundMessage::FileExplorer(_)
         | SessionInboundMessage::CreationSubscribe(_)
         | SessionInboundMessage::ProjectIconGet(_)
         | SessionInboundMessage::ProjectIcon(_)
@@ -865,6 +866,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProviderInstallationInspect(_)
         | SessionInboundMessage::ProviderInstallationCheckUpdates(_)
         | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_)
+        | SessionInboundMessage::ListCommands(_)
         | SessionInboundMessage::ListProviderModels(_)
         | SessionInboundMessage::ListProviderModes(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
@@ -985,6 +987,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         }
         SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
         SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
+        SessionInboundMessage::DirectorySuggestions(_) => "directory_suggestions_request",
+        SessionInboundMessage::ListCommands(_) => "list_commands_request",
         SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
         SessionInboundMessage::FileUpload(_) => "file.upload.request",
     }
@@ -1800,6 +1804,50 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::ListModes(payload))
                 .await;
+        }
+        SessionInboundMessage::DirectorySuggestions(request) => {
+            let home = services.paseo_home.clone();
+            let request_id = request.request_id.clone();
+            let search = tokio::task::spawn_blocking(move || {
+                crate::suggestions::suggestions(*request, &home)
+            });
+            // The worker checks its own deadline between entries. Also bound the
+            // response time if a filesystem call or Git itself stalls.
+            let payload =
+                match tokio::time::timeout(std::time::Duration::from_secs(5), search).await {
+                    Ok(Ok(response)) => response,
+                    failure => paseo_protocol::DirectorySuggestionsResponse {
+                        request_id,
+                        entries: vec![],
+                        directories: vec![],
+                        error: failure
+                            .ok()
+                            .and_then(Result::err)
+                            .map(|e| e.to_string())
+                            .into(),
+                    },
+                };
+            ctx.send_session(SessionOutboundMessage::DirectorySuggestionsResponse {
+                payload: Box::new(payload),
+            })
+            .await;
+        }
+        SessionInboundMessage::ListCommands(request) => {
+            let result = services.agent.list_commands(&request).await;
+            let (commands, error) = match result {
+                Ok(commands) => (commands, None),
+                Err(err) => (vec![], Some(err)),
+            };
+            let payload = paseo_protocol::ListCommandsResponse {
+                request_id: request.request_id,
+                agent_id: request.agent_id,
+                commands,
+                error: error.into(),
+            };
+            ctx.send_session(SessionOutboundMessage::ListCommandsResponse {
+                payload: Box::new(payload),
+            })
+            .await;
         }
         SessionInboundMessage::FileExplorer(request) => {
             let payload =

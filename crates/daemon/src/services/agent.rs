@@ -415,6 +415,7 @@ struct AgentEventConnection {
 
 #[derive(Clone, Default)]
 struct LiveAgentState {
+    slash_commands: Vec<paseo_protocol::AgentSlashCommand>,
     active_turn: Option<AgentActiveTurn>,
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
@@ -485,6 +486,40 @@ impl AgentService {
     /// `agentManager.getAgent(id) !== null`).
     pub(crate) async fn has_live_agent(&self, agent_id: &str) -> bool {
         self.inner.sessions.lock().await.contains_key(agent_id)
+    }
+
+    pub(crate) async fn list_commands(
+        &self,
+        request: &paseo_protocol::ListCommandsRequest,
+    ) -> Result<Vec<paseo_protocol::AgentSlashCommand>, String> {
+        let id = &request.agent_id;
+        let stored = lookup_agent_record(&self.inner, id).await?;
+        let cwd = if let Some(record) = stored.filter(|r| r.archived_at.as_option().is_none()) {
+            if let Some(live) = self.inner.state.lock().await.live.get(id) {
+                return Ok(live.slash_commands.clone());
+            }
+            if record.provider != "claude" {
+                return Err("Agent does not support listing commands".into());
+            }
+            // Inspect the project without resuming an inactive conversation.
+            PathBuf::from(record.cwd)
+        } else if let Some(draft) = &request.draft_config {
+            if draft.provider != "claude" {
+                return Ok(vec![]);
+            }
+            PathBuf::from(expand_tilde(&draft.cwd))
+        } else {
+            return Err(format!("Agent not found: {id}"));
+        };
+        let provider = claude_provider(&self.inner).await?;
+        if provider.enabled == Some(false) {
+            return Err("Provider 'claude' is disabled".into());
+        }
+        let launch = resolve_claude_launch(&self.inner, &provider, None)?;
+        let launcher = ClaudeCliLauncher::new(launch.executable);
+        paseo_agent::discover_claude_commands(&launcher, &launch.args, &launch.env, &cwd)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
@@ -4770,6 +4805,7 @@ async fn spawn_held_session_monitor(
         state.live.insert(
             agent_id.clone(),
             LiveAgentState {
+                slash_commands: session.list_commands(),
                 internal: record.internal == Some(true),
                 pending_turn_ids: initial_turn.into_iter().collect(),
                 session_generation: generation,

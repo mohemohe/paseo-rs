@@ -242,6 +242,11 @@ fn run() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(delay));
     }
     let mut initialize_response = initialize_response(initialize_id);
+    if script == "slash-commands" {
+        initialize_response["response"]["response"]["commands"] = json!([
+            {"name":"review","description":"Review changes","argumentHint":"[path]"}
+        ]);
+    }
     if env::var("PASEO_FAKE_CLAUDE_MYTHOS").as_deref() == Ok("1") {
         initialize_response["response"]["response"]["models"] = json!([
             {"value":"mythos","resolvedModel":"claude-mythos-5-2","displayName":"Mythos 5.2","description":"Requires verified access"},

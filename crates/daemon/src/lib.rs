@@ -14,6 +14,7 @@
 pub mod integrations;
 mod router;
 mod services;
+mod suggestions;
 mod transport;
 
 pub use integrations::{

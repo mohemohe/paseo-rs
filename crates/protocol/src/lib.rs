@@ -14,6 +14,7 @@ mod macros;
 
 pub mod agent;
 pub mod checkout;
+pub mod composer;
 pub mod events;
 pub mod file_explorer;
 pub mod file_transfer;
@@ -29,6 +30,7 @@ pub mod workspace;
 
 pub use agent::*;
 pub use checkout::*;
+pub use composer::*;
 pub use events::*;
 pub use file_explorer::*;
 pub use file_transfer::*;

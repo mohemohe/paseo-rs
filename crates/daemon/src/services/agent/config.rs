@@ -780,6 +780,7 @@ pub(super) async fn relaunch(
     apply_post_launch_settings(&mut relaunched, &settings).await?;
     *session = relaunched;
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.slash_commands = session.list_commands();
         live.restart_needed = false;
         // Queued successors dispatched to the retired process died with it: no terminal event
         // will ever name them, so they must not keep the agent running.

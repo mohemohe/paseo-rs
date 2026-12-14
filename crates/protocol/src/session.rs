@@ -870,6 +870,10 @@ pub enum SessionInboundMessage {
     ProviderInstallationUpdateSubscribe(
         Box<crate::provider::ProviderInstallationUpdateSubscribeRequestPayload>,
     ),
+    #[serde(rename = "list_commands_request")]
+    ListCommands(Box<crate::ListCommandsRequest>),
+    #[serde(rename = "directory_suggestions_request")]
+    DirectorySuggestions(Box<crate::DirectorySuggestionsRequest>),
     #[serde(rename = "list_provider_models_request")]
     ListProviderModels(Box<crate::provider::ListProviderCatalogRequestPayload>),
     #[serde(rename = "list_provider_modes_request")]
@@ -1272,6 +1276,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "provider.installation.update.cleared")]
     ProviderInstallationUpdateCleared {
         payload: Box<crate::provider::ProviderInstallationUpdateClearedPayload>,
+    },
+    #[serde(rename = "list_commands_response")]
+    ListCommandsResponse {
+        payload: Box<crate::ListCommandsResponse>,
+    },
+    #[serde(rename = "directory_suggestions_response")]
+    DirectorySuggestionsResponse {
+        payload: Box<crate::DirectorySuggestionsResponse>,
     },
     #[serde(rename = "list_provider_models_response")]
     ListProviderModelsResponse {
@@ -3420,6 +3432,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "provider.installation.check_updates.request"
                         | "provider.installation.update.request"
                         | "provider.installation.update.subscribe.request"
+                        | "list_commands_request"
+                        | "directory_suggestions_request"
                         | "list_provider_models_request"
                         | "list_provider_modes_request"
                         | "file_explorer_request"
@@ -3552,6 +3566,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "provider.installation.update.subscribe.response"
                     | "provider.installation.update.progress"
                     | "provider.installation.update.cleared"
+                    | "list_commands_response"
+                    | "directory_suggestions_response"
                     | "list_provider_models_response"
                     | "list_provider_modes_response"
                     | "file_explorer_response"
@@ -3869,6 +3885,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::ProviderInstallationUpdateSubscribe(payload) => {
             Some(&payload.request_id)
         }
+        SessionInboundMessage::ListCommands(payload) => Some(&payload.request_id),
+        SessionInboundMessage::DirectorySuggestions(payload) => Some(&payload.request_id),
         SessionInboundMessage::ListProviderModels(payload)
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),

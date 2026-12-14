@@ -580,6 +580,18 @@ pub fn provider_controls_list_request(
     }))
 }
 
+pub fn list_commands_request(
+    request: paseo_protocol::ListCommandsRequest,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ListCommands(Box::new(request))
+}
+
+pub fn directory_suggestions_request(
+    request: paseo_protocol::DirectorySuggestionsRequest,
+) -> SessionInboundMessage {
+    SessionInboundMessage::DirectorySuggestions(Box::new(request))
+}
+
 /// `list_provider_models_request` (upstream `listProviderModels`).
 pub fn list_provider_models_request(
     request_id: &str,

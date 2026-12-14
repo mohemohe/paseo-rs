@@ -72,6 +72,21 @@ fn resolve(base: &Path, input: &str) -> io::Result<PathBuf> {
     Ok(result)
 }
 
+pub(crate) fn is_daemon_state(home: &Path, target: &Path) -> bool {
+    // Only user content is readable inside daemon state, even with cwd="/".
+    target.strip_prefix(home).is_ok_and(|state| {
+        ![
+            "uploads",
+            "paseo-attachments",
+            "desktop-attachments",
+            "plans",
+            "worktrees",
+        ]
+        .iter()
+        .any(|dir| state.starts_with(dir))
+    })
+}
+
 fn read_file(home: &Path, cwd: &str, path: &str, limit: u64) -> io::Result<FileExplorerFile> {
     let root = resolve(&std::env::current_dir()?, cwd)?;
     let requested = resolve(&root, path)?;
@@ -82,18 +97,7 @@ fn read_file(home: &Path, cwd: &str, path: &str, limit: u64) -> io::Result<FileE
     if !target.starts_with(root.canonicalize()?) {
         return Err(io::Error::other(OUTSIDE));
     }
-    // Only user content is readable inside daemon state, even with cwd="/".
-    if let Ok(state) = target.strip_prefix(home.canonicalize()?)
-        && ![
-            "uploads",
-            "paseo-attachments",
-            "desktop-attachments",
-            "plans",
-            "worktrees",
-        ]
-        .iter()
-        .any(|dir| state.starts_with(dir))
-    {
+    if is_daemon_state(&home.canonicalize()?, &target) {
         return Err(io::Error::other(
             "Access to Paseo daemon state is not allowed",
         ));
