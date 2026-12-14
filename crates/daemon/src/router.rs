@@ -196,6 +196,7 @@ impl SubscriptionRegistry {
 /// source receives (upstream `CLIENT_CAPS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliveryCapabilities {
+    pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
     pub(crate) explicit_event_subscriptions: bool,
     pub(crate) timeline_rewind_operations: bool,
@@ -259,6 +260,10 @@ impl SessionContext {
     /// Records the hello capabilities that shape legacy agent-event delivery.
     pub(crate) fn set_delivery_capabilities(&self, capabilities: DeliveryCapabilities) {
         let _ = self.delivery_capabilities.set(capabilities);
+    }
+
+    pub(crate) fn supports_agent_active_turn_behaviors(&self) -> bool {
+        self.delivery_capabilities().agent_active_turn_behaviors
     }
 
     fn delivery_capabilities(&self) -> DeliveryCapabilities {

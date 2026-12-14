@@ -849,6 +849,35 @@ impl ConfigTarget {
     }
 }
 
+/// Claude already switched modes before delivering the approval. Only mirror its
+/// acknowledged mode here, while the session actor still serializes config changes.
+pub(super) async fn sync_plan_mode(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    mode: Option<String>,
+) -> Result<(), String> {
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    let record = load_agent_record(&inner, agent_id).await?;
+    let configured = record
+        .config
+        .as_option()
+        .and_then(|config| config.mode_id.as_option());
+    if configured == Some(&mode) && record.last_mode_id.as_option() == Some(&mode) {
+        return Ok(());
+    }
+    persist_record_change(
+        inner,
+        agent_id,
+        RecordChange {
+            mode: Some(mode),
+            ..RecordChange::default()
+        },
+    )
+    .await
+}
+
 async fn persist_record_change(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
