@@ -197,14 +197,6 @@ pub(crate) fn slash_commands(rows: &[Value]) -> Vec<AgentSlashCommand> {
             }),
         });
     }
-    commands
-        .entry("rewind")
-        .or_insert_with(|| AgentSlashCommand {
-            name: "rewind".into(),
-            description: "Rewind tracked files to a previous user message".into(),
-            argument_hint: "[user_message_uuid]".into(),
-            kind: None,
-        });
     commands.into_values().collect()
 }
 
@@ -226,13 +218,13 @@ mod tests {
                 .iter()
                 .map(|cmd| cmd.name.as_str())
                 .collect::<Vec<_>>(),
-            ["compact", "review", "rewind"]
+            ["compact", "review"]
         );
         assert_eq!(commands[0].kind, Some(SlashCommandKind::Command));
         assert_eq!(commands[1].kind, Some(SlashCommandKind::Skill));
         assert_eq!(commands[1].description, "Review changes");
         assert_eq!(commands[1].argument_hint, "[path]");
-        assert_eq!(commands[2].kind, None);
+
         let reported = slash_commands(&[json!({"name":"rewind","description":"provider"})]);
         assert_eq!(reported.len(), 1);
         assert_eq!(reported[0].description, "provider");

@@ -906,6 +906,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("forgeSearch".to_owned(), Value::Bool(true)),
             ("agentDetach".to_owned(), Value::Bool(true)),
             ("providerSubagents".to_owned(), Value::Bool(true)),
             ("providerSubagentNesting".to_owned(), Value::Bool(true)),

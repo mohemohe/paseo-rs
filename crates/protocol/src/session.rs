@@ -820,6 +820,10 @@ pub enum SessionInboundMessage {
     UsageListReports(Box<UsageListReportsRequestPayload>),
     #[serde(rename = "checkout_status_request")]
     CheckoutStatus { cwd: String, request_id: String },
+    #[serde(rename = "forge.search.request")]
+    ForgeSearch(Box<crate::forge::ForgeSearchRequest>),
+    #[serde(rename = "github_search_request")]
+    GithubSearch(Box<crate::forge::ForgeSearchRequest>),
     #[serde(rename = "checkout_pr_status_request")]
     CheckoutPrStatus { cwd: String, request_id: String },
     #[serde(rename = "checkout_commit_request")]
@@ -1223,6 +1227,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout_status_update")]
     CheckoutStatusUpdate {
         payload: Box<CheckoutStatusUpdatePayload>,
+    },
+    #[serde(rename = "forge.search.response")]
+    ForgeSearchResponse {
+        payload: Box<crate::forge::ForgeSearchResponse>,
+    },
+    #[serde(rename = "github_search_response")]
+    GithubSearchResponse {
+        payload: Box<crate::forge::GithubSearchResponse>,
     },
     #[serde(rename = "checkout_pr_status_response")]
     CheckoutPrStatusResponse {
@@ -3438,6 +3450,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "provider.usage.list.request"
                         | "usage.list_reports.request"
                         | "checkout_status_request"
+                        | "forge.search.request"
+                        | "github_search_request"
                         | "checkout_pr_status_request"
                         | "checkout_commit_request"
                         | "checkout_pull_request"
@@ -3578,6 +3592,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "usage.list_reports.response"
                     | "checkout_status_response"
                     | "checkout_status_update"
+                    | "forge.search.response"
+                    | "github_search_response"
                     | "checkout_pr_status_response"
                     | "checkout_commit_response"
                     | "checkout_pull_response"
@@ -3849,6 +3865,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::CheckoutPull { request_id, .. }
         | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id),
         SessionInboundMessage::UsageListReports(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ForgeSearch(payload)
+        | SessionInboundMessage::GithubSearch(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),

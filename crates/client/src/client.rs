@@ -402,6 +402,10 @@ impl DaemonClient {
         server_feature(&self.server_info, PROJECT_LIST_FEATURE)
     }
 
+    pub fn supports_forge_search(&self) -> bool {
+        server_feature(&self.server_info, "forgeSearch")
+    }
+
     pub fn supports_project_remove(&self) -> bool {
         server_feature(&self.server_info, PROJECT_REMOVE_FEATURE)
     }
@@ -527,6 +531,23 @@ impl DaemonClient {
         else {
             return Err(ClientError::protocol(
                 "expected daemon.update.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    /// Search the checkout's forge on hosts advertising `forgeSearch`.
+    pub async fn forge_search(
+        &mut self,
+        request: paseo_protocol::ForgeSearchRequest,
+    ) -> Result<paseo_protocol::ForgeSearchResponse, ClientError> {
+        let id = request.request_id.clone();
+        let message = SessionInboundMessage::ForgeSearch(Box::new(request));
+        let SessionOutboundMessage::ForgeSearchResponse { payload } =
+            self.request(message, &id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected forge.search.response from daemon",
             ));
         };
         Ok(*payload)
@@ -2770,6 +2791,39 @@ mod tests {
         client.close().await;
         let requests = server.await.expect("fake daemon task");
         assert_eq!(ack.request_id, request_message(&requests[3]).1);
+    }
+
+    #[tokio::test]
+    async fn forge_search_correlates_responses() {
+        let home = tempfile::tempdir().unwrap();
+        const INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"forgeSearch":true}}}}"#;
+        let (listen, server) = scripted_daemon(INFO, |request| {
+            let (kind, id) = request_message(request);
+            assert_eq!(kind, "forge.search.request");
+            assert_eq!(request["message"]["query"], "bug");
+            ["other", id].into_iter().map(|request_id| {
+                session_frame(serde_json::json!({
+                    "type": "forge.search.response",
+                    "payload": {"items": [], "authState": "cli_missing", "error": null, "requestId": request_id}
+                }))
+            }).collect()
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(client.supports_forge_search());
+        let reply = client
+            .forge_search(paseo_protocol::ForgeSearchRequest {
+                cwd: "/repo".into(),
+                query: "bug".into(),
+                kinds: None,
+                limit: None,
+                request_id: "search".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.request_id, "search");
+        assert_eq!(reply.auth_state.as_deref(), Some("cli_missing"));
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

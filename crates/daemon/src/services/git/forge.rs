@@ -1,4 +1,4 @@
-//! GitHub pull-request and CI status through the `gh` CLI.
+//! GitHub issue and PR search, pull-request and CI status through the `gh` CLI.
 //!
 //! Ported from upstream v0.20.3 `services/github-service.ts`
 //! (`isAuthenticated`, `loadCurrentPullRequestView`,
@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use paseo_protocol::json::{JsonObject, OptionalNullable, RequiredNullable};
 use paseo_protocol::{
-    PullRequestCheck, PullRequestCheckStatus, PullRequestChecksStatus, PullRequestMergeable,
+    ForgeSearchItem, ForgeSearchItemKind, ForgeSearchKind, ForgeSearchRequest, PullRequestCheck,
+    PullRequestCheckStatus, PullRequestChecksStatus, PullRequestMergeable,
     PullRequestReviewDecision, PullRequestState, WorkspacePullRequest,
 };
 use serde_json::Value;
@@ -171,6 +172,115 @@ impl GhCli<'_> {
             // Upstream maps every non-missing auth probe failure to a login problem.
             Err(GhError::Command { .. }) => ForgeAuthState::Unauthenticated,
         }
+    }
+}
+
+/// Upstream accepts a pasted GitHub issue or PR URL as a number search.
+/// Other queries (including whitespace and the empty string) pass through.
+fn search_query(query: &str) -> &str {
+    let Some((scheme, path)) = query.trim().split_once("://") else {
+        return query;
+    };
+    let mut parts = path.splitn(5, '/');
+    let (Some(host), Some(owner), Some(repo), Some(route), Some(rest)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return query;
+    };
+    let number = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && host.eq_ignore_ascii_case("github.com")
+        && [owner, repo]
+            .iter()
+            .all(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+        && (route.eq_ignore_ascii_case("pull") || route.eq_ignore_ascii_case("issues"))
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        number
+    } else {
+        query
+    }
+}
+
+impl GhCli<'_> {
+    pub(crate) fn search(&self, request: &ForgeSearchRequest) -> Vec<ForgeSearchItem> {
+        use ForgeSearchKind as K;
+        let kinds = request
+            .kinds
+            .as_deref()
+            .unwrap_or(&[K::Issue, K::ChangeRequest]);
+        let query = search_query(&request.query);
+        let limit = request.limit.unwrap_or(20).to_string();
+        let mut items = Vec::new();
+        for kind in [
+            ForgeSearchItemKind::Issue,
+            ForgeSearchItemKind::ChangeRequest,
+        ] {
+            let issue = kind == ForgeSearchItemKind::Issue;
+            if !kinds
+                .iter()
+                .any(|k| matches!(k, K::Issue | K::GithubIssue) == issue)
+            {
+                continue;
+            }
+            let (command, fields) = if issue {
+                ("issue", "number,title,url,state,body,labels,updatedAt")
+            } else {
+                (
+                    "pr",
+                    "number,title,url,state,body,labels,baseRefName,headRefName,updatedAt",
+                )
+            };
+            // Like Promise.allSettled upstream, retain the other list on failure.
+            let Ok(stdout) = self.run(&[
+                command, "list", "--search", query, "--json", fields, "--limit", &limit,
+            ]) else {
+                continue;
+            };
+            let Ok(rows) = serde_json::from_str::<Vec<Value>>(&stdout) else {
+                continue;
+            };
+            for row in rows {
+                let Some(number) = row["number"].as_u64() else {
+                    continue;
+                };
+                let field = |key| string_field(&row, key).unwrap_or_default();
+                let branch = |key| {
+                    if issue {
+                        OptionalNullable::Null
+                    } else {
+                        OptionalNullable::Value(field(key))
+                    }
+                };
+                items.push(ForgeSearchItem {
+                    kind,
+                    forge: Some("github".into()),
+                    number,
+                    title: field("title"),
+                    url: field("url"),
+                    state: field("state"),
+                    body: RequiredNullable::from(string_field(&row, "body")),
+                    labels: row["labels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|label| string_field(label, "name"))
+                        .filter(|name| !name.is_empty())
+                        .collect(),
+                    project_path: None,
+                    base_ref_name: branch("baseRefName"),
+                    head_ref_name: branch("headRefName"),
+                    updated_at: Some(field("updatedAt")),
+                });
+            }
+        }
+        items.sort_by_cached_key(|item| std::cmp::Reverse(parse_time(item.updated_at.as_deref())));
+        items
     }
 }
 

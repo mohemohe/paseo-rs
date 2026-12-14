@@ -423,7 +423,7 @@ async fn composer_commands_and_suggestions() {
     assert_eq!(missing["error"], "Agent not found: missing");
     let draft=client.request(json!({"type":"list_commands_request","agentId":"draft","draftConfig":{"provider":"claude","cwd":project.path()}}),"list_commands_response").await;
     assert_eq!(draft["error"], Value::Null, "{draft}");
-    assert_eq!(draft["commands"][0]["name"], "rewind");
+    assert_eq!(draft["commands"], json!([]));
     let id = client
         .create(home.path(), "slash-commands", json!({}))
         .await;
@@ -436,8 +436,8 @@ async fn composer_commands_and_suggestions() {
     assert_eq!(live["agentId"], id);
     assert_eq!(live["error"], Value::Null);
     assert_eq!(
-        live["commands"][0],
-        json!({"name":"review","description":"Review changes","argumentHint":"[path]","kind":"skill"})
+        live["commands"],
+        json!([{"name":"review","description":"Review changes","argumentHint":"[path]","kind":"skill"}])
     );
     daemon.shutdown().await.unwrap();
 }

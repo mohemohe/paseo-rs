@@ -1274,3 +1274,87 @@ async fn usage_reports_answer_without_logins_and_honour_usage_off() {
     assert_eq!(claude.fetches.load(Ordering::SeqCst), 0);
     shutdown(handle).await;
 }
+
+#[tokio::test]
+async fn forge_search_lists_both_kinds_and_normalizes_legacy_queries() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let repo = github_repo(root.path());
+    let (gh, log) = fake_gh(tools.path(), true);
+    fs::write(&gh, r#"#!/bin/sh
+echo "$@" >> "$0.log"
+case "$1 $2" in
+  "api --hostname") exit 0 ;;
+  "issue list") echo '[{"number":1,"title":"Bug","state":"OPEN","url":"u","labels":[{"name":"bug"},{"name":""}],"body":null,"updatedAt":"2026-01-01T00:00:00Z"}]' ;;
+  "pr list") echo '[{"number":2,"title":"Fix","state":"OPEN","url":"v","labels":[],"body":"fixed","baseRefName":"main","headRefName":"topic","updatedAt":"2026-01-02T00:00:00Z"}]' ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    let handle = start(&home, integrations(gh, no_claude())).await;
+    let (mut client, info) = connect_with_info(&handle).await;
+    assert_eq!(info["payload"]["features"]["forgeSearch"], true);
+    let (mut restricted, _) = connect_as(&handle, Some(json!(["daemon.read"]))).await;
+    for kind in ["forge.search.request", "github_search_request"] {
+        request(
+            &mut restricted,
+            json!({"type":kind,"cwd":repo,"query":"","requestId":kind}),
+        )
+        .await;
+        let denied = wait_for_response(&mut restricted, "rpc_error", kind).await;
+        assert_eq!(denied["code"], "access_denied");
+        assert_eq!(denied["requestType"], kind);
+    }
+    request(
+        &mut client,
+        json!({"type":"forge.search.request","cwd":repo,"query":"","requestId":"both"}),
+    )
+    .await;
+    let result = wait_for_response(&mut client, "forge.search.response", "both").await;
+    assert_eq!(result["authState"], "authenticated");
+    assert!(result["error"].is_null());
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["kind"], "change_request");
+    assert_eq!(items[0]["headRefName"], "topic");
+    assert_eq!(items[1]["kind"], "issue");
+    assert_eq!(items[1]["forge"], "github");
+    assert_eq!(items[1]["labels"], json!(["bug"]));
+    assert_eq!(items[1].get("baseRefName"), Some(&Value::Null));
+    request(&mut client,json!({"type":"github_search_request","cwd":repo,"query":" https://github.com/a/b/pull/2#x ","kinds":["pr","github-pr"],"limit":1,"requestId":"legacy"})).await;
+    let result = wait_for_response(&mut client, "github_search_response", "legacy").await;
+    assert_eq!(result["items"][0]["kind"], "pr");
+    assert_eq!(result["githubFeaturesEnabled"], true);
+    assert_eq!(result["featuresEnabled"], true);
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(calls.matches(" list ").count(), 3);
+    assert!(calls.contains(
+        "issue list --search  --json number,title,url,state,body,labels,updatedAt --limit 20"
+    ));
+    assert!(calls.contains("pr list --search 2 --json number,title,url,state,body,labels,baseRefName,headRefName,updatedAt --limit 1"));
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn forge_search_unavailable() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = github_repo(root.path());
+    let tools = tempfile::tempdir().unwrap();
+    for (gh, state) in [
+        (tools.path().join("missing-gh"), "cli_missing"),
+        (fake_gh(tools.path(), false).0, "unauthenticated"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let handle = start(&home, integrations(gh, no_claude())).await;
+        let mut client = connect(&handle).await;
+        for (cwd, expected) in [(repo.as_path(), state), (root.path(), "no_remote")] {
+            request(&mut client,json!({"type":"forge.search.request","cwd":cwd,"query":"test","requestId":expected})).await;
+            let result = wait_for_response(&mut client, "forge.search.response", expected).await;
+            assert_eq!(
+                result,
+                json!({"items":[],"error":null,"authState":expected,"requestId":expected})
+            );
+        }
+        shutdown(handle).await;
+    }
+}

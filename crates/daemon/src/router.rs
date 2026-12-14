@@ -835,6 +835,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProjectIcon(_)
         | SessionInboundMessage::WorkspaceLabelDeleteInspect(_)
         | SessionInboundMessage::CheckoutStatus { .. }
+        | SessionInboundMessage::ForgeSearch(_)
+        | SessionInboundMessage::GithubSearch(_)
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
@@ -959,6 +961,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::UsageListReports(_) => "usage.list_reports.request",
         SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
         SessionInboundMessage::CheckoutPrStatus { .. } => "checkout_pr_status_request",
+        SessionInboundMessage::ForgeSearch(_) => "forge.search.request",
+        SessionInboundMessage::GithubSearch(_) => "github_search_request",
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
         SessionInboundMessage::CheckoutPull { .. } => "checkout_pull_request",
         SessionInboundMessage::CheckoutPush { .. } => "checkout_push_request",
@@ -1643,6 +1647,20 @@ pub(crate) async fn dispatch(
                 .workspace
                 .git()
                 .handle_pr_status_request(&ctx, cwd, request_id)
+                .await;
+        }
+        SessionInboundMessage::ForgeSearch(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_forge_search(&ctx, *payload, false)
+                .await;
+        }
+        SessionInboundMessage::GithubSearch(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_forge_search(&ctx, *payload, true)
                 .await;
         }
         SessionInboundMessage::CheckoutCommit(payload) => {
