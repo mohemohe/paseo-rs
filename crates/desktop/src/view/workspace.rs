@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Menu, MenuItem};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
 
 use super::sidebar::sidebar_toggle;
 use super::{Chrome, error_banner, header_actions, icon_button, session};
@@ -411,6 +411,37 @@ fn workspace_menu(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    use crate::sidebar_actions::{archived_menu, open_history_entry};
+    use crate::state::HistoryState;
+    let workspace_id = workspace.id.clone();
+    let controls = &state.history_controls;
+    let expanded = controls.archived_workspace.as_ref() == Some(&workspace_id);
+    let disabled = |label: &str| {
+        vec![MenuEntry::item(
+            MenuItem::new(label.to_owned()).disabled(true),
+        )]
+    };
+    let items = match &controls.archived {
+        HistoryState::Loaded(rows) if rows.is_empty() => {
+            disabled("アーカイブ済みのエージェントはありません")
+        }
+        HistoryState::Loaded(rows) => rows
+            .iter()
+            .map(|entry| {
+                let id = entry.agent_id.clone();
+                MenuEntry::item(
+                    MenuItem::new(entry.title.clone())
+                        .key(format!("workspace-archived-{id}"))
+                        .on_select(move |s: &mut State| {
+                            set_open_menu(s, None);
+                            open_history_entry(s, &id, true);
+                        }),
+                )
+            })
+            .collect(),
+        HistoryState::Failed(message) => disabled(message),
+        _ => disabled("読み込み中..."),
+    };
     let open = state.open_menu == Some(ShellMenu::Workspace);
     let path = workspace.path.clone();
     let trigger = icon_button(
@@ -423,7 +454,10 @@ fn workspace_menu(
         t,
     )
     .expanded(open)
-    .on_press(move |state: &mut State| toggle_menu(state, ShellMenu::Workspace));
+    .on_press(move |state: &mut State| {
+        state.history_controls.archived_workspace = None;
+        toggle_menu(state, ShellMenu::Workspace);
+    });
     let mut menu = Menu::new("workspace-menu")
         .label("ワークスペースアクション")
         .trigger(trigger)
@@ -448,6 +482,21 @@ fn workspace_menu(
                     crate::sidebar_rows::copy_branch(s, tx, &branch);
                 }),
         );
+    }
+    if state.row_actions.archived_agents_filter {
+        let mut archived = MenuItem::new("アーカイブ済みのエージェント")
+            .key("workspace-menu-archived")
+            .icon(&icons::ARCHIVE)
+            .submenu(items, expanded);
+        // Rune handles hover and keyboard navigation via on_submenu. A direct click
+        // needs on_select, which would close the submenu if it was already open.
+        if !expanded {
+            let id = workspace_id.clone();
+            archived = archived.on_select(move |s: &mut State| archived_menu(s, &id, true));
+        }
+        menu = menu.item(archived.on_submenu(move |s: &mut State, open| {
+            archived_menu(s, &workspace_id, open);
+        }));
     }
     menu.item(
         MenuItem::new("フォーカスモードを切り替え")

@@ -152,6 +152,26 @@ pub enum ProjectAction {
     GetIcon,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct HistoryQuery {
+    pub request_id: String,
+    pub search: Option<String>,
+    pub cursor: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+impl HistoryQuery {
+    pub(crate) fn new(search: &str, cursor: Option<String>, workspace_id: Option<String>) -> Self {
+        let search = search.trim();
+        Self {
+            request_id: paseo_client::new_request_id(),
+            search: (!search.is_empty()).then(|| search.to_owned()),
+            cursor,
+            workspace_id,
+        }
+    }
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq, Eq)]
 pub enum BridgeCommand {
@@ -219,6 +239,12 @@ pub enum BridgeCommand {
     },
     /// Read the agent history, archived agents included.
     FetchHistory,
+    /// A correlated page or workspace archive read.
+    FetchHistoryPage(HistoryQuery),
+    RefreshHistoryAgent {
+        request_id: String,
+        agent_id: String,
+    },
     /// Read the usage reports now.
     RefreshUsage { force: bool },
     /// Run a git action on a workspace's checkout.
@@ -349,7 +375,8 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("CreateWorkspace")
                 .field("project_id", project_id)
                 .finish_non_exhaustive(),
-            Self::FetchHistory => formatter.write_str("FetchHistory"),
+            Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
+            Self::FetchHistory | Self::FetchHistoryPage(_) => formatter.write_str("FetchHistory"),
             Self::RefreshUsage { force } => formatter
                 .debug_struct("RefreshUsage")
                 .field("force", force)
@@ -424,6 +451,8 @@ pub enum BridgeEvent {
     ConnectionChanged(ConnectionStatus),
     /// Handshake identity, emitted before the first directory on every connection.
     ServerIdentity {
+        agent_history_search: bool,
+        archived_agents_filter: bool,
         server_id: String,
         endpoint: String,
     },
@@ -535,9 +564,15 @@ pub enum BridgeEvent {
     },
     /// The agent history, newest first.
     History {
+        request_id: String,
+        next: Option<String>,
         entries: Vec<HistoryEntry>,
     },
+    HistoryRefreshed {
+        request_id: String,
+    },
     HistoryFailed {
+        request_id: String,
         message: String,
     },
     /// Every usage report read on this connection so far.
@@ -2249,6 +2284,8 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
             | Ok(BridgeCommand::FetchHistory)
+            | Ok(BridgeCommand::FetchHistoryPage(_))
+            | Ok(BridgeCommand::RefreshHistoryAgent { .. })
             | Ok(BridgeCommand::RefreshUsage { .. })
             | Ok(BridgeCommand::GitAction { .. }) => {}
             Ok(BridgeCommand::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2571,11 +2608,24 @@ async fn run_connected(
             },
         );
     }
+    let supports = |key: &str| {
+        events_client
+            .server_info()
+            .features
+            .as_ref()
+            .and_then(|features| features.get(key))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    };
+    let agent_history_search = supports("agentHistorySearch");
+    let archived_agents_filter = supports("archivedAgentsFilter");
     directory.server_id = events_client.server_info().server_id.as_str().to_owned();
     let _ = emit(
         events,
         waker,
         BridgeEvent::ServerIdentity {
+            agent_history_search,
+            archived_agents_filter,
             server_id: directory.server_id.clone(),
             endpoint: endpoint.clone(),
         },
@@ -3473,8 +3523,26 @@ async fn run_connected(
                                 ));
                             }
                         }
-                        Ok(BridgeCommand::FetchHistory) => {
-                            let message = sidebar.history_request();
+                        Ok(BridgeCommand::RefreshHistoryAgent { request_id, agent_id }) => {
+                            let message = sidebar.refresh_request(request_id, agent_id);
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(command @ (BridgeCommand::FetchHistory | BridgeCommand::FetchHistoryPage(_))) => {
+                            let query = if let BridgeCommand::FetchHistoryPage(query) = command {
+                                query
+                            } else {
+                                HistoryQuery::new("", None, None)
+                            };
+                            if query.workspace_id.is_some() && !archived_agents_filter {
+                                let _ = emit(events, waker, BridgeEvent::HistoryFailed {
+                                    request_id: query.request_id,
+                                    message: "このホストはアーカイブ済みエージェントの絞り込みに対応していません".into(),
+                                });
+                                continue;
+                            }
+                            let message = sidebar.history_request(query, agent_history_search);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
                                     error,
@@ -8086,17 +8154,17 @@ mod sidebar_projection_tests {
     #[test]
     fn rpc_errors_for_sidebar_requests_become_their_failures() {
         let mut sidebar = SidebarRequests::default();
-        let request = sidebar.history_request();
+        let request = sidebar.history_request(HistoryQuery::new("", None, None), true);
         let request_id = paseo_protocol::request_id(&request).unwrap().to_owned();
         let rejected = paseo_client::ClientError::Rpc {
             request_id,
-            request_type: Some("fetch_agents_request".to_owned()),
+            request_type: Some("fetch_agent_history_request".to_owned()),
             code: Some("handler_error".to_owned()),
             message: "Request failed: boom".to_owned(),
         };
         assert!(matches!(
             sidebar_rejection(&mut sidebar, rejected),
-            Ok(BridgeEvent::HistoryFailed { message }) if message.contains("boom")
+            Ok(BridgeEvent::HistoryFailed { message,.. }) if message.contains("boom")
         ));
         let other = paseo_client::ClientError::Rpc {
             request_id: "directory".to_owned(),

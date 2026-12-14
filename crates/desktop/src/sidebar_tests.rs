@@ -334,14 +334,408 @@ fn history_lists_agents_including_archived_ones() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
     rt.click("sidebar-history");
-    assert!(matches!(
-        received.try_recv(),
-        Ok(BridgeCommand::FetchHistory)
-    ));
+    let Ok(BridgeCommand::FetchHistoryPage(payload)) = received.try_recv() else {
+        panic!("history request")
+    };
     assert_eq!(rt.state.history, HistoryState::Loading);
-    rt.update(|state, _| sidebar_actions::finish_history(state, Err("boom".to_owned())));
+    rt.update(|state, _| {
+        sidebar_actions::history_failed(state, &payload.request_id, "boom".into())
+    });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("history-error").is_some());
+}
+
+fn history_fixture(id: &str) -> crate::state::HistoryEntry {
+    crate::state::HistoryEntry {
+        has_workspace_placement: false,
+        agent_id: id.into(),
+        title: id.into(),
+        workspace_id: None,
+        provider: "Claude Code".into(),
+        status_label: "クローズ".into(),
+        archived: true,
+        cwd: "/repo".into(),
+        updated: "2026-12-01T00:00:00Z".into(),
+    }
+}
+
+#[test]
+fn history_search_input_schedules_one_debounced_read() {
+    let (mut state, received) = live_state();
+    state.history_controls.search_supported = true;
+    let mut rt = runtime(state);
+    rt.click("sidebar-history");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::FetchHistoryPage(_))
+    ));
+    rt.click("history-search");
+    type_text(&mut rt, "abc");
+    assert_eq!(rt.state.history_controls.query.text, "abc");
+    assert!(rt.state.history_controls.due.is_some());
+    assert!(received.try_recv().is_err());
+}
+
+#[test]
+fn history_search_drops_stale_and_appends_unique_rows() {
+    let (mut state, received) = live_state();
+    sidebar_actions::open_history(&mut state);
+    let Ok(BridgeCommand::FetchHistoryPage(first)) = received.try_recv() else {
+        panic!()
+    };
+    let mut tx = rune::Tx::default();
+    state.history_controls.query = rune::TextEdit::new("  review  ");
+    sidebar_actions::history_changed(&mut state, &mut tx);
+    assert!(!sidebar_actions::poll_history(&mut state, &mut tx));
+    sidebar_actions::finish_history(
+        &mut state,
+        &first.request_id,
+        vec![history_fixture("old")],
+        Some("old".into()),
+    );
+    assert_eq!(state.history, HistoryState::Loading);
+    state.history_controls.due = Some(std::time::Instant::now());
+    assert!(sidebar_actions::poll_history(&mut state, &mut tx));
+    let Ok(BridgeCommand::FetchHistoryPage(search)) = received.try_recv() else {
+        panic!()
+    };
+    assert_eq!(search.search.as_deref(), Some("review"));
+    assert!(search.cursor.is_none());
+    sidebar_actions::history_failed(&mut state, &first.request_id, "stale".into());
+    sidebar_actions::finish_history(
+        &mut state,
+        &search.request_id,
+        vec![history_fixture("a")],
+        Some("cursor".into()),
+    );
+    let mut rt = runtime(state);
+    rt.click("history-more");
+    let Ok(BridgeCommand::FetchHistoryPage(more)) = received.try_recv() else {
+        panic!()
+    };
+    assert_eq!(more.search, search.search);
+    assert_eq!(more.cursor.as_deref(), Some("cursor"));
+    rt.update(|s, _| {
+        sidebar_actions::finish_history(
+            s,
+            &more.request_id,
+            vec![history_fixture("a"), history_fixture("b")],
+            None,
+        )
+    });
+    rt.frame(0.01);
+    assert_eq!(
+        rt.state.history,
+        HistoryState::Loaded(vec![history_fixture("a"), history_fixture("b")])
+    );
+    assert!(rt.find("history-more").is_none());
+}
+
+#[test]
+fn history_workspace_submenu_hidden_without_filter_support() {
+    let (state, _) = live_state();
+    let mut rt = runtime(state);
+    rt.click("workspace-menu-button");
+    assert!(rt.find("workspace-menu-focus").is_some());
+    assert!(rt.find("workspace-menu-archived").is_none());
+}
+
+#[test]
+fn history_workspace_submenu_requests_and_reopens_archived_agent() {
+    let (mut state, received) = live_state();
+    state.row_actions.archived_agents_filter = true;
+    let mut rt = runtime(state);
+    rt.click("workspace-menu-button");
+    rt.click("workspace-menu-archived");
+    let Ok(BridgeCommand::FetchHistoryPage(query)) = received.try_recv() else {
+        panic!("workspace history request")
+    };
+    assert_eq!(query.workspace_id.as_deref(), Some("ws-paseo"));
+    rt.update(|state, _| {
+        sidebar_actions::finish_history(
+            state,
+            &query.request_id,
+            vec![history_fixture("old")],
+            None,
+        );
+    });
+    rt.frame(0.01);
+    rt.click("workspace-archived-old");
+    let Ok(BridgeCommand::RefreshHistoryAgent {
+        request_id,
+        agent_id,
+    }) = received.try_recv()
+    else {
+        panic!("refresh request")
+    };
+    assert_eq!(agent_id, "old");
+    rt.update(|state, _| sidebar_actions::history_failed(state, &request_id, "failed".into()));
+    assert_eq!(rt.state.visible_error.as_ref().unwrap().message, "failed");
+    assert!(rt.state.history_controls.reopening.is_none());
+}
+
+#[test]
+fn history_unlisted_active_agent_does_not_refresh() {
+    let (mut state, received) = live_state();
+    state.page = Page::History;
+    let mut entry = history_fixture("unlisted");
+    entry.archived = false;
+    state.history = HistoryState::Loaded(vec![entry]);
+    let mut rt = runtime(state);
+    rt.click("history-entry-unlisted");
+    assert!(received.try_recv().is_err());
+    assert!(rt.state.history_controls.reopening.is_none());
+    assert_eq!(rt.state.page, Page::History);
+    let notice = rt.state.visible_error.as_ref().unwrap();
+    assert!(notice.message.contains("サイドバー"));
+}
+
+#[test]
+fn history_restores_workspace_before_refresh_in_either_event_order() {
+    use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+    for ack_first in [true, false] {
+        let (mut state, received) = live_state();
+        state.page = Page::History;
+        let mut workspace = state.workspaces.remove(0);
+        let agent = workspace.agents.remove(0);
+        let mut entry = history_fixture(&agent.id);
+        entry.workspace_id = Some(workspace.id.clone());
+        entry.has_workspace_placement = true;
+        state.history = HistoryState::Loaded(vec![entry]);
+        sidebar_actions::open_history_entry(&mut state, &agent.id, true);
+        assert!(
+            matches!(received.try_recv(), Ok(BridgeCommand::WorkspaceAction(
+            WorkspaceAction::Undo {workspace_id}
+        )) if workspace_id == workspace.id)
+        );
+        let event = WorkspaceActionEvent::Undone {
+            workspace_id: workspace.id.clone(),
+            error: None,
+        };
+        if ack_first {
+            crate::sidebar_archive::handle(&mut state, event.clone());
+        }
+        assert!(received.try_recv().is_err());
+        state.workspaces.push(workspace);
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        if !ack_first {
+            assert!(received.try_recv().is_err());
+            crate::sidebar_archive::handle(&mut state, event);
+        }
+        let Ok(BridgeCommand::RefreshHistoryAgent {
+            request_id,
+            agent_id,
+        }) = received.try_recv()
+        else {
+            panic!("expected agent refresh after restore");
+        };
+        assert_eq!(agent.id, agent_id);
+        sidebar_actions::reconcile_history_open(&mut state, Some(&request_id));
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        assert!(state.history_controls.reopening.is_some());
+        state.workspaces.last_mut().unwrap().agents.push(agent);
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        assert_eq!(state.page, Page::Workspace);
+        assert_eq!(state.selected_agent, agent_id);
+        assert!(state.history_controls.reopening.is_none());
+    }
+}
+
+#[test]
+fn history_archived_workspace_without_undo_has_distinct_notice() {
+    let (mut state, received) = live_state();
+    state.page = Page::History;
+    state.row_actions.undo = false;
+    let mut entry = history_fixture("old");
+    entry.workspace_id = Some("archived".into());
+    entry.has_workspace_placement = true;
+    state.history = HistoryState::Loaded(vec![entry]);
+    sidebar_actions::open_history_entry(&mut state, "old", true);
+    assert!(received.try_recv().is_err());
+    assert!(
+        state
+            .visible_error
+            .unwrap()
+            .message
+            .contains("アーカイブされています")
+    );
+}
+
+#[test]
+fn history_navigation_cancels_late_selection() {
+    for navigate in [
+        crate::state::open_settings as fn(&mut State),
+        |s| sidebar_actions::open_workspace(s, "ws-plugins"),
+        |s| crate::state::select_agent(s, "ws-paseo", "agent-review"),
+        sidebar_actions::open_history,
+    ] {
+        let (mut state, received) = live_state();
+        state.page = Page::History;
+        let target = state.workspaces[0].agents[0].id.clone();
+        sidebar_actions::open_history_entry(&mut state, &target, true);
+        let Ok(BridgeCommand::RefreshHistoryAgent { request_id, .. }) = received.try_recv() else {
+            panic!("expected refresh");
+        };
+        navigate(&mut state);
+        let before = (
+            state.page,
+            state.selected_workspace.clone(),
+            state.selected_agent.clone(),
+        );
+        assert!(state.history_controls.reopening.is_none());
+        sidebar_actions::reconcile_history_open(&mut state, Some(&request_id));
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        assert_eq!(
+            before,
+            (state.page, state.selected_workspace, state.selected_agent)
+        );
+    }
+}
+
+#[test]
+fn history_detached_click_shows_notice_without_refresh() {
+    let (mut state, received) = live_state();
+    state.page = Page::History;
+    let mut entry = history_fixture("detached");
+    entry.workspace_id = Some("removed".into());
+    state.history = HistoryState::Loaded(vec![entry]);
+    let mut rt = runtime(state);
+    rt.click("history-entry-detached");
+    assert!(received.try_recv().is_err());
+    assert_history_workspace_missing(&rt.state);
+}
+
+fn assert_history_workspace_missing(state: &State) {
+    assert_eq!(state.page, Page::History);
+    assert!(state.history_controls.reopening.is_none());
+    assert_eq!(
+        state.visible_error.as_ref().unwrap().message,
+        "このエージェントのワークスペースが見つからないため開けません"
+    );
+}
+
+#[test]
+fn history_detached_refresh_ends_on_next_directory_or_timeout() {
+    for timeout in [false, true] {
+        let (mut state, _received) = live_state();
+        state.page = Page::History;
+        state.history = HistoryState::Loaded(vec![history_fixture("detached")]);
+        let mut rt = runtime(state);
+        rt.click("history-entry-detached");
+        rt.update(|state, tx| {
+            let id = state
+                .history_controls
+                .reopening
+                .as_ref()
+                .unwrap()
+                .request_id
+                .clone();
+            sidebar_actions::reconcile_history_open(state, None);
+            sidebar_actions::reconcile_history_open(state, Some(&id));
+            assert!(state.history_controls.reopening.is_some());
+            if timeout {
+                state.history_controls.reopening.as_mut().unwrap().deadline =
+                    std::time::Instant::now();
+                assert!(sidebar_actions::poll_history(state, tx));
+            } else {
+                sidebar_actions::reconcile_history_open(state, None);
+            }
+        });
+        assert_history_workspace_missing(&rt.state);
+    }
+}
+
+#[test]
+fn legacy_history_hides_search() {
+    let (state, _received) = live_state();
+    let mut rt = runtime(state);
+    rt.click("sidebar-history");
+    assert!(rt.find("history-search").is_none());
+}
+
+#[test]
+fn missing_history_upsert_preserves_refresh_error() {
+    for timeout in [false, true] {
+        let (mut state, _received) = live_state();
+        state.page = Page::History;
+        state.history = HistoryState::Loaded(vec![history_fixture("reopen")]);
+        sidebar_actions::open_history_entry(&mut state, "reopen", true);
+        let id = state
+            .history_controls
+            .reopening
+            .as_ref()
+            .unwrap()
+            .request_id
+            .clone();
+        sidebar_actions::history_failed(&mut state, &id, "lacks persistence".into());
+        assert!(state.visible_error.is_none());
+        if timeout {
+            state.history_controls.reopening.as_mut().unwrap().deadline = std::time::Instant::now();
+            assert!(sidebar_actions::poll_history(
+                &mut state,
+                &mut rune::Tx::default()
+            ));
+        } else {
+            sidebar_actions::reconcile_history_open(&mut state, None);
+        }
+        assert!(state.history_controls.reopening.is_none());
+        assert_eq!(state.visible_error.unwrap().message, "lacks persistence");
+    }
+}
+
+#[test]
+fn history_archived_click_waits_for_refresh_and_directory() {
+    use crate::bridge::BridgeEvent;
+    for (ack_first, lacks) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut state, received) = live_state();
+        let (sender, events) = std::sync::mpsc::channel();
+        state.bridge_events = Some(events);
+        state.page = Page::History;
+        state.history = HistoryState::Loaded(vec![history_fixture("reopen")]);
+        let mut workspaces = state.workspaces.clone();
+        let mut agent = workspaces
+            .iter()
+            .flat_map(|w| &w.agents)
+            .next()
+            .unwrap()
+            .clone();
+        agent.id = "reopen".into();
+        workspaces[0].agents.push(agent);
+        let mut rt = runtime(state);
+        rt.click("history-entry-reopen");
+        let Ok(BridgeCommand::RefreshHistoryAgent {
+            request_id,
+            agent_id,
+        }) = received.try_recv()
+        else {
+            panic!()
+        };
+        assert_eq!(agent_id, "reopen");
+        let mut replies = [
+            if lacks {
+                BridgeEvent::HistoryFailed {
+                    request_id,
+                    message: "Agent reopen cannot be refreshed because it lacks persistence".into(),
+                }
+            } else {
+                BridgeEvent::HistoryRefreshed { request_id }
+            },
+            BridgeEvent::Directory { workspaces },
+        ];
+        if !ack_first {
+            replies.reverse();
+        }
+        for reply in replies {
+            assert_eq!(rt.state.page, Page::History);
+            sender.send(reply).unwrap();
+            rt.update(|state, tx| {
+                crate::live::poll(state, 0.0, tx);
+            });
+        }
+        assert_eq!(rt.state.page, Page::Workspace);
+        assert_eq!(rt.state.selected_agent, "reopen");
+        assert!(rt.state.visible_error.is_none());
+    }
 }
 
 #[test]

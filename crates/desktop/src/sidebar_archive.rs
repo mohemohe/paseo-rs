@@ -577,6 +577,24 @@ fn archived(state: &mut State, id: &str, error: Option<String>) {
         .retain(|b| !b.pending.is_empty() || b.undoable);
 }
 
+pub(crate) fn restore_for_history(state: &mut State, id: &str) -> bool {
+    if !send_workspace_action(
+        state,
+        WorkspaceAction::Undo {
+            workspace_id: id.into(),
+        },
+    ) {
+        return false;
+    }
+    // Release only this row from an optimistic batch, leaving its siblings undoable.
+    state.archive.suppressed.remove(id);
+    for batch in &mut state.archive.batches {
+        batch.hidden.remove(id);
+        batch.undoable &= !batch.hidden.is_empty();
+    }
+    true
+}
+
 pub(crate) fn undo(state: &mut State) -> bool {
     let Some(batch) = state.archive.batches.last_mut().filter(|b| b.undoable) else {
         return false;
@@ -650,6 +668,11 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent) {
             workspace_id,
             error,
         } => {
+            crate::sidebar_actions::history_workspace_restored(
+                state,
+                &workspace_id,
+                error.as_deref(),
+            );
             let Some(undo) = state.archive.undoing.get_mut(&workspace_id) else {
                 return;
             };

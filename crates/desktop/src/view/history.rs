@@ -1,5 +1,4 @@
-//! 履歴: the agent history beside the sidebar (upstream's `/sessions` screen), from a
-//! `fetch_agents` read that includes archived agents.
+//! 履歴: the agent history beside the sidebar (upstream's `/sessions` screen), including archived agents.
 
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 
@@ -7,9 +6,43 @@ use super::Chrome;
 use super::sidebar::sidebar_toggle;
 use super::workspace::provider_icon;
 use crate::icons;
-use crate::sidebar_actions::open_history_entry;
+use crate::sidebar_actions::{self, open_history_entry};
 use crate::state::{HistoryEntry, HistoryState, State};
 use crate::theme::{Theme, metrics, type_scale};
+use rune_kit::TextInput;
+
+fn section(updated: &str, now_ms: i64, offset_minutes: i64) -> &'static str {
+    let Some(ms) = crate::sidebar_model::iso_millis(updated) else {
+        return "それ以前";
+    };
+    let day = |time: i64| (time + offset_minutes * 60_000).div_euclid(86_400_000);
+    match day(now_ms) - day(ms) {
+        ..=0 => "今日",
+        1 => "昨日",
+        2..=7 => "今週",
+        8..=30 => "今月",
+        _ => "それ以前",
+    }
+}
+
+#[test]
+fn history_local_date_sections() {
+    let now = crate::sidebar_model::iso_millis("2026-12-15T15:01:00Z").unwrap();
+    let at = "2026-12-15T14:59:00Z";
+    assert_eq!(section(at, now, 540), "昨日");
+    assert_eq!(section(at, now, 0), "今日");
+    for (date, label) in [
+        ("12-09", "今週"),
+        ("12-08", "今月"),
+        ("11-16", "今月"),
+        ("11-15", "それ以前"),
+    ] {
+        assert_eq!(
+            section(&format!("2026-{date}T00:00:00+09:00"), now, 540),
+            label
+        );
+    }
+}
 
 pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
     let leading = if state.sidebar_open {
@@ -40,6 +73,14 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
                 .color(t.foreground),
         )
         .child(spacer());
+    let search = TextInput::new(&state.history_controls.query)
+        .label("履歴を検索")
+        .placeholder("履歴を検索...")
+        .leading_icon(&icons::SEARCH)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.history_controls.query)
+        .on_change(sidebar_actions::history_changed)
+        .build(&crate::theme::kit(t.dark));
     let body = match &state.history {
         HistoryState::NotLoaded | HistoryState::Loading => {
             message("history-loading", "読み込み中...", t)
@@ -49,7 +90,9 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
             &format!("履歴を読み込めませんでした: {error}"),
             t,
         ),
-        HistoryState::Loaded(entries) if entries.is_empty() => {
+        HistoryState::Loaded(entries)
+            if entries.is_empty() && state.history_controls.next.is_none() =>
+        {
             message("history-empty", "セッションがまだありません", t)
         }
         HistoryState::Loaded(entries) => {
@@ -60,8 +103,52 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
                 .w_full()
                 .max_w(metrics::CONTENT_MAX_WIDTH)
                 .gap(2.0);
+            let now = state.history_controls.scene_now_ms.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64
+            });
+            let mut previous = None;
             for entry in entries {
-                list.push_child(history_row(state, entry, t));
+                let label = section(&entry.updated, now, state.history_controls.offset_minutes);
+                if previous != Some(label) {
+                    list.push_child(
+                        text(label)
+                            .role("heading")
+                            .font(type_scale::SM)
+                            .color(t.foreground_muted)
+                            .px(10.0)
+                            .py(8.0),
+                    );
+                    previous = Some(label);
+                }
+                list.push_child(history_row(entry, t));
+            }
+            if state.history_controls.next.is_some() {
+                let busy = state.history_controls.request.is_some();
+                list.push_child(
+                    el().key("history-more")
+                        .role("button")
+                        .label("さらに読み込む")
+                        .w_full()
+                        .py(10.0)
+                        .center()
+                        .radius(8.0)
+                        .hover_fill(t.surface_hover)
+                        .focusable(true)
+                        .disabled(busy)
+                        .on_press(sidebar_actions::load_more)
+                        .child(
+                            text(if busy {
+                                "読み込み中..."
+                            } else {
+                                "さらに読み込む"
+                            })
+                            .font(type_scale::BASE)
+                            .color(t.foreground),
+                        ),
+                );
             }
             col()
                 .key("history-scroll")
@@ -85,6 +172,21 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
         .h_full()
         .fill(t.surface0)
         .child(header)
+        .children(
+            state
+                .visible_error
+                .as_ref()
+                .map(|e| super::error_banner(e, t)),
+        )
+        .children(
+            (!state.live_mode || state.history_controls.search_supported).then(|| {
+                el().key("history-search")
+                    .w_full()
+                    .px(16.0)
+                    .py(8.0)
+                    .child(search)
+            }),
+        )
         .child(body)
 }
 
@@ -98,13 +200,8 @@ fn message(key: &str, value: &str, t: &Theme) -> El {
     )
 }
 
-fn history_row(state: &State, entry: &HistoryEntry, t: &Theme) -> El {
-    let listed = state.workspaces.iter().any(|workspace| {
-        workspace
-            .agents
-            .iter()
-            .any(|agent| agent.id == entry.agent_id)
-    });
+fn history_row(entry: &HistoryEntry, t: &Theme) -> El {
+    let archived = entry.archived;
     let mut detail = row()
         .w_full()
         .gap(6.0)
@@ -186,18 +283,14 @@ fn history_row(state: &State, entry: &HistoryEntry, t: &Theme) -> El {
                 .child(detail),
         )
         .child(
-            text(entry.updated.clone())
+            text(sidebar_actions::display_timestamp(&entry.updated))
                 .font(type_scale::SM)
                 .color(t.foreground_extra_muted),
         );
     if entry.archived {
         line = line.child(icon(&icons::ARCHIVE, metrics::ICON_SM).color(t.foreground_extra_muted));
     }
-    if listed {
-        line.focusable(true)
-            .hover_fill(t.surface_hover)
-            .on_press(move |state: &mut State| open_history_entry(state, &agent_id))
-    } else {
-        line
-    }
+    line.focusable(true)
+        .hover_fill(t.surface_hover)
+        .on_press(move |state: &mut State| open_history_entry(state, &agent_id, archived))
 }
