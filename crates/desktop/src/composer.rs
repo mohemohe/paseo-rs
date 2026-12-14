@@ -857,6 +857,7 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
 
 /// Everything the composer keeps besides its text.
 pub struct ComposerStore {
+    pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
     /// Optimistic control changes per agent id.
@@ -905,6 +906,7 @@ impl Default for ComposerStore {
     fn default() -> Self {
         let (picked_sender, picked) = std::sync::mpsc::channel();
         Self {
+            completion: Default::default(),
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
             overlays: BTreeMap::new(),
@@ -986,6 +988,7 @@ impl ComposerStore {
 
     /// Clears what live mode must not inherit from the mock state.
     pub(crate) fn reset_for_live(&mut self) {
+        self.completion = Default::default();
         self.attachments.clear();
         self.drafts.clear();
         self.overlays.clear();
@@ -1966,6 +1969,7 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 
 /// The connection dropped: nothing in flight will be answered.
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
+    state.compose.completion = Default::default();
     state.compose.retry_images.extend(state.compose.fetching_images.drain());
     let reverted = !state.compose.overlays.is_empty();
     state.compose.overlays.clear();

@@ -89,6 +89,16 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         Page::Settings => settings::settings_page(state, t, chrome, system_dark, &kit, &mut layer),
     };
+    if state.page == Page::Workspace
+        && state.open_menu.is_none()
+        && let Some(popup) = crate::completion::popup(state)
+        && let Some(width) = cx.layout_with("composer-box", |rect| rect[2].round())
+    {
+        let compact = cx
+            .layout_with("paseo-root", |rect| rect[2] < 600.0)
+            .unwrap_or(false);
+        layer.push(composer::autocomplete(popup, width, compact, t));
+    }
     if state.page != Page::Settings {
         command_center::command_center(state, t, &kit, &mut layer);
     }

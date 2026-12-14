@@ -356,6 +356,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 eprintln!("paseo-desktop: the provider catalogue could not be read: {message}");
                 composer::catalog_failed(state);
             }
+            BridgeEvent::DirectorySuggestions { request_id, entries } => {
+                crate::completion::files_loaded(state, &request_id, entries);
+            }
+            BridgeEvent::ListCommands { request_id, commands } => {
+                crate::completion::commands_loaded(state, &request_id, commands);
+            }
             BridgeEvent::DraftControlsFailed {
                 workspace_id,
                 draft_id,
@@ -440,6 +446,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    changed |= crate::completion::poll(state, tx);
     changed |= poll_editors(state, tx);
     if stick_timeline_to_bottom {
         tx.scroll_to_bottom("timeline-scroll");

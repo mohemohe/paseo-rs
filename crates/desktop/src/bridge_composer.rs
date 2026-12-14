@@ -730,6 +730,53 @@ pub(crate) async fn upload_file(
     }
 }
 
+pub(crate) async fn directory_suggestions(
+    client: &mut DaemonClient,
+    request: paseo_protocol::DirectorySuggestionsRequest,
+) -> BridgeEvent {
+    let request_id = request.request_id.clone();
+    let entries = match client.directory_suggestions(request).await {
+        Ok(response) if response.error.as_option().is_none() => {
+            // Older daemons may only return the directory paths.
+            if response.entries.is_empty() {
+                response
+                    .directories
+                    .into_iter()
+                    .map(|path| paseo_protocol::DirectorySuggestionEntry {
+                        path,
+                        kind: paseo_protocol::DirectorySuggestionKind::Directory,
+                    })
+                    .collect()
+            } else {
+                response.entries
+            }
+        }
+        _ => Vec::new(),
+    };
+    BridgeEvent::DirectorySuggestions {
+        request_id,
+        entries,
+    }
+}
+
+pub(crate) async fn list_commands(
+    client: &mut DaemonClient,
+    request: paseo_protocol::ListCommandsRequest,
+) -> BridgeEvent {
+    let request_id = request.request_id.clone();
+    let agent_id = request.agent_id.clone();
+    let commands = client
+        .list_commands(request)
+        .await
+        .ok()
+        .filter(|response| response.agent_id == agent_id && response.error.as_option().is_none())
+        .map(|response| response.commands);
+    BridgeEvent::ListCommands {
+        request_id,
+        commands,
+    }
+}
+
 /// Resolve both compact and full snapshots before the composer selects its provider.
 pub(crate) async fn fetch_provider_entries(
     client: &mut DaemonClient,

@@ -2248,6 +2248,7 @@ impl State {
     }
 
     pub(crate) fn composer_changed(&mut self, tx: &mut rune::Tx) {
+        crate::completion::refresh(self, tx);
         self.recalled_prompt = None;
         if self
             .composer_owner
@@ -2361,6 +2362,7 @@ impl State {
         self.turn_overlay.dismiss();
         self.flush_composer();
         self.recalled_prompt = None;
+        self.compose.completion.close();
         self.store_active_composer_draft();
         let restored = selected
             .as_ref()

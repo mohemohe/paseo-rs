@@ -38,6 +38,9 @@ use paseo_protocol::{
     SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, SubscribeRequest,
     TextAttachment, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
 };
+use paseo_protocol::{
+    AgentSlashCommand, DirectorySuggestionEntry, DirectorySuggestionsRequest, ListCommandsRequest,
+};
 use paseo_protocol::{CompactionStatus, CompactionTrigger, NotificationLevel};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -291,6 +294,8 @@ pub enum BridgeCommand {
         file_name: String,
         mime_type: String,
     },
+    DirectorySuggestions(DirectorySuggestionsRequest),
+    ListCommands(ListCommandsRequest),
     /// Read the provider catalogue (`get_providers_snapshot_request`).
     FetchProviders {
         cwd: Option<String>,
@@ -446,6 +451,8 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("attachment_id", attachment_id)
                 .field("mime_type", mime_type)
                 .finish_non_exhaustive(),
+            Self::DirectorySuggestions(_) => formatter.write_str("DirectorySuggestions"),
+            Self::ListCommands(_) => formatter.write_str("ListCommands"),
             Self::FetchProviders { .. } => formatter.write_str("FetchProviders"),
             Self::FetchDraftControls(query) => formatter
                 .debug_tuple("FetchDraftControls")
@@ -601,6 +608,15 @@ pub enum BridgeEvent {
         workspace_id: String,
         action: GitAction,
         error: Option<String>,
+    },
+    DirectorySuggestions {
+        request_id: String,
+        entries: Vec<DirectorySuggestionEntry>,
+    },
+    /// Distinguish failed lookups from successful empty catalogues for session caching.
+    ListCommands {
+        request_id: String,
+        commands: Option<Vec<AgentSlashCommand>>,
     },
     /// The Claude entry of the providers snapshot.
     ProvidersLoaded {
@@ -1803,6 +1819,8 @@ pub(crate) enum ControlCommand {
 /// is unbounded: none may fail only because many were asked for at once (one upload per
 /// attached file).
 enum ComposerCommand {
+    DirectorySuggestions(DirectorySuggestionsRequest),
+    ListCommands(ListCommandsRequest),
     FetchMessageImage {
         path: String,
     },
@@ -1841,6 +1859,9 @@ enum ComposerLane {
         workspace_id: String,
         draft_id: String,
     },
+    // Provider discovery may launch a process. File searches should not wait for it.
+    DirectorySuggestions,
+    ListCommands,
     Images,
     Uploads,
 }
@@ -1855,6 +1876,8 @@ impl ComposerCommand {
                 workspace_id: request.workspace_id.clone(),
                 draft_id: request.draft_id.clone(),
             },
+            Self::DirectorySuggestions(_) => ComposerLane::DirectorySuggestions,
+            Self::ListCommands(_) => ComposerLane::ListCommands,
             Self::FetchMessageImage { .. } => ComposerLane::Images,
             Self::UploadFile { .. } => ComposerLane::Uploads,
         }
@@ -2293,6 +2316,13 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
                 notice: None,
             }]
         }
+        BridgeCommand::DirectorySuggestions(request) => failed_composer_command_events(
+            ComposerCommand::DirectorySuggestions(request),
+            DISCONNECTED,
+        ),
+        BridgeCommand::ListCommands(request) => {
+            failed_composer_command_events(ComposerCommand::ListCommands(request), DISCONNECTED)
+        }
         BridgeCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
         BridgeCommand::UploadFile { attachment_id, .. } => vec![BridgeEvent::FileUploadFinished {
             attachment_id,
@@ -2330,6 +2360,8 @@ fn drain_disconnected_commands(
                 | BridgeCommand::CreateForkAgent(..)
                 | BridgeCommand::ForkContext { .. }
                 | BridgeCommand::SetAgentConfig { .. }
+                | BridgeCommand::DirectorySuggestions(_)
+                | BridgeCommand::ListCommands(_)
                 | BridgeCommand::FetchMessageImage { .. }
                 | BridgeCommand::UploadFile { .. }
                 | BridgeCommand::FetchProviders { .. }
@@ -3540,6 +3572,22 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::DirectorySuggestions(request)) => {
+                            queue_composer_command(
+                                &composer_commands,
+                                ComposerCommand::DirectorySuggestions(request),
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::ListCommands(request)) => {
+                            queue_composer_command(
+                                &composer_commands,
+                                ComposerCommand::ListCommands(request),
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::FetchMessageImage { path }) => {
                             queue_composer_command(
                                 &composer_commands,
@@ -3886,6 +3934,14 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
                 notice: None,
             }]
         }
+        ComposerCommand::DirectorySuggestions(request) => vec![BridgeEvent::DirectorySuggestions {
+            request_id: request.request_id,
+            entries: Vec::new(),
+        }],
+        ComposerCommand::ListCommands(request) => vec![BridgeEvent::ListCommands {
+            request_id: request.request_id,
+            commands: None,
+        }],
         ComposerCommand::FetchMessageImage { path } => {
             vec![BridgeEvent::MessageImageFailed { path }]
         }
@@ -4253,6 +4309,12 @@ async fn run_composer_command(
             change,
         } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::apply_config(&mut client, agent_id, provider, seq, change).await,
+        ))],
+        ComposerCommand::DirectorySuggestions(request) => vec![ControlEvent::Emit(Box::new(
+            bridge_composer::directory_suggestions(&mut client, request).await,
+        ))],
+        ComposerCommand::ListCommands(request) => vec![ControlEvent::Emit(Box::new(
+            bridge_composer::list_commands(&mut client, request).await,
         ))],
         ComposerCommand::FetchMessageImage { path } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::fetch_message_image(&mut client, path).await,

@@ -39,7 +39,7 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
-#[path = "support/fake_claude.rs"]
+#[path = "../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
 
 fn png_bytes() -> Vec<u8> {
@@ -386,6 +386,82 @@ fn has_text(blocks: &[Value], needle: &str) -> bool {
                 .as_str()
                 .is_some_and(|text| text.contains(needle))
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bridge_autocomplete_returns_workspace_entries_and_draft_commands() {
+    let Some(fixture) = Fixture::start().await else {
+        return;
+    };
+    // The fixture's default workspace is inside protected daemon state.
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path().to_string_lossy().into_owned();
+    std::fs::write(project.path().join("example.txt"), b"test").unwrap();
+    std::fs::create_dir(project.path().join("examples")).unwrap();
+    let id = new_request_id();
+    fixture.send(BridgeCommand::DirectorySuggestions(
+        paseo_protocol::DirectorySuggestionsRequest {
+            request_id: id.clone(),
+            cwd: Some(cwd.clone()),
+            query: "example".into(),
+            include_files: Some(true),
+            include_directories: Some(true),
+            match_mode: None,
+            limit: Some(50),
+        },
+    ));
+    let BridgeEvent::DirectorySuggestions {
+        entries,
+        request_id,
+    } = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::DirectorySuggestions { .. })
+    })
+    else {
+        unreachable!()
+    };
+    assert_eq!(request_id, id);
+    for (path, kind) in [
+        (
+            "examples",
+            paseo_protocol::DirectorySuggestionKind::Directory,
+        ),
+        ("example.txt", paseo_protocol::DirectorySuggestionKind::File),
+    ] {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == path && entry.kind == kind),
+            "{entries:?}"
+        );
+    }
+
+    let id = new_request_id();
+    fixture.send(BridgeCommand::ListCommands(
+        paseo_protocol::ListCommandsRequest {
+            request_id: id.clone(),
+            agent_id: "draft:test".into(),
+            draft_config: Some(paseo_protocol::ProviderDraftConfig {
+                provider: "claude".into(),
+                cwd,
+                mode_id: Some("default".into()),
+                model: None,
+                thinking_option_id: None,
+                feature_values: None,
+                provider_options: None,
+            }),
+        },
+    ));
+    let event = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::ListCommands { .. })
+    });
+    // The daemon supplies rewind even when fake Claude advertises no commands.
+    assert!(
+        matches!(&event, BridgeEvent::ListCommands { request_id, commands: Some(commands) }
+            if request_id == &id && commands.iter().any(|command|
+                command.name == "rewind" && command.argument_hint == "[user_message_uuid]")),
+        "{event:?}"
+    );
+    fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

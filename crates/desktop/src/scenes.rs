@@ -92,6 +92,12 @@ pub(crate) fn composer_attachments_scene(state: &mut State) {
     });
 }
 
+/// Workspace entries open above the input.
+pub(crate) fn composer_autocomplete_scene(state: &mut State) {
+    *state = State::default();
+    crate::completion::mock_files(state);
+}
+
 /// The composer's model selector open above it.
 pub(crate) fn model_menu_scene(state: &mut State) {
     *state = State::default();
@@ -439,6 +445,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("history", history_scene),
     ("command-center", command_center_scene),
     ("composer-attachments", composer_attachments_scene),
+    ("composer-autocomplete", composer_autocomplete_scene),
     ("model-menu", model_menu_scene),
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-label-create", sidebar_label_create),

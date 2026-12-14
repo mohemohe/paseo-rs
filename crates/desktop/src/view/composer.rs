@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use rune::{Color, El, Icon, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
+use crate::completion::{self, Popup, Row};
 use crate::composer::{
     self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView,
     UploadStatus,
@@ -112,6 +113,177 @@ pub(crate) fn composer(
     boxed.push_child(text_surface(state, t, creating, toolbar_width));
     boxed.push_child(toolbar(state, view.as_ref(), toolbar_width, t, &kit, layer));
     column.child(boxed)
+}
+
+/// Upstream AutocompletePopover. Keep the input focused while the list sits above
+/// the box, with the best match at the bottom, nearest the caret.
+pub(super) fn autocomplete(popup: &Popup, width: f32, compact: bool, t: &Theme) -> El {
+    let panel = col()
+        .key("composer-autocomplete")
+        .anchored_fit("composer-box", rune::Side::Top, rune::Align::Start, 12.0)
+        .w(width)
+        .max_h(220.0)
+        .radius(12.0)
+        .fill(t.surface1)
+        .border(1.0, t.border_accent)
+        .border_layout()
+        .shadow(4.0, 12.0, Color::BLACK.alpha(0.15))
+        .preserve_focus_on_press(true);
+    if popup.loading || popup.rows.is_empty() {
+        let message = match (popup.files, popup.loading) {
+            (true, true) => "ワークスペースを検索中...",
+            (true, false) => "ファイルまたはディレクトリが見つかりません",
+            (false, true) => "コマンドを読み込み中...",
+            (false, false) => "コマンドが見つかりません",
+        };
+        return panel.child(
+            row()
+                .role("status")
+                .min_h(44.0)
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .children(
+                    popup
+                        .loading
+                        .then(|| icon(&icons::LOADER_CIRCLE, 14.0).color(t.foreground_muted)),
+                )
+                .child(
+                    text(message)
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted),
+                ),
+        );
+    }
+
+    let rows = popup.rows.iter().enumerate().map(|(index, entry)| {
+        let item = autocomplete_row(entry, width, compact, t);
+        let item = if index == popup.selected {
+            item.fill(t.surface2)
+        } else {
+            item
+        };
+        item.key(format!("composer-autocomplete-{index}"))
+            .preserve_focus_on_press(true)
+            .focus_selected(popup.selected == index)
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| completion::accept(state, index, tx))
+    });
+    panel
+        .role("listbox")
+        .label(if popup.files {
+            "ファイル"
+        } else {
+            "コマンド"
+        })
+        .active_descendant(format!("composer-autocomplete-{}", popup.selected))
+        .child(
+            col()
+                .key("composer-autocomplete-list")
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec { stick_bottom: true })
+                .child(col().w_full().py(4.0).children(rows)),
+        )
+}
+
+static SQUARE_SLASH: Icon = Icon {
+    name: "composer-square-slash",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 15l6-6"/></g>"#,
+};
+
+fn autocomplete_row(entry: &Row, width: f32, compact: bool, t: &Theme) -> El {
+    use paseo_protocol::{DirectorySuggestionKind, SlashCommandKind};
+
+    // Drop provider decorations from the displayed text only.
+    let clean = |value: &str| value.replace(['⚡', '\u{fe0f}'], "").trim().to_owned();
+    let (glyph, label, hint, description, skill) = match entry {
+        Row::File(file) => {
+            let glyph = match file.kind {
+                DirectorySuggestionKind::Directory => &icons::FOLDER,
+                DirectorySuggestionKind::File => &icons::FILE,
+            };
+            (
+                glyph,
+                file.path.clone(),
+                String::new(),
+                String::new(),
+                false,
+            )
+        }
+        Row::Command(command) => {
+            let skill = command.kind == Some(SlashCommandKind::Skill);
+            (
+                if skill {
+                    &icons::SPARKLES
+                } else {
+                    &SQUARE_SLASH
+                },
+                format!("/{}", clean(&command.name)),
+                clean(&command.argument_hint),
+                clean(&command.description),
+                skill,
+            )
+        }
+    };
+    let mut item = row()
+        .role("option")
+        .label(if description.is_empty() {
+            label.clone()
+        } else {
+            format!("{label}, {description}")
+        })
+        .w_full()
+        .min_h(36.0)
+        .center_y()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .hover_fill(t.surface2)
+        .child(
+            el().size(16.0, 16.0)
+                .center()
+                .child(icon(glyph, 14.0).color(t.foreground_muted)),
+        )
+        .child(
+            text(label)
+                .font(type_scale::base())
+                .color(t.foreground)
+                .max_w(width * 0.6)
+                .truncate(),
+        );
+    if !compact && !hint.is_empty() {
+        item.push_child(
+            text(hint)
+                .font(type_scale::sm().mono())
+                .color(t.foreground_muted)
+                .max_w(width * 0.3)
+                .truncate(),
+        );
+    }
+    if !description.is_empty() || skill {
+        item.push_child(
+            text(description)
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+    }
+    if skill {
+        item.push_child(
+            text("スキル")
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .fill(t.surface3)
+                .radius(4.0)
+                .px(4.0),
+        );
+    }
+    item
 }
 
 /// Pills above the box (upstream `AgentTracks`).
@@ -483,7 +655,9 @@ fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) ->
 /// Mod+Enter sends like Enter (upstream's alternate send queues while a turn runs, which the
 /// desktop does not offer without a queued-messages track); Escape interrupts.
 fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    // Give autocomplete first refusal here, before history navigation.
+    if state.open_menu.is_none() && completion::key(state, event, tx) {
+        return true;
+    }
     if state.open_menu.is_none() && composer::recall_prompt(state, event, tx) {
         return true;
     }
@@ -1281,6 +1455,29 @@ mod tests {
     use super::{PLACEHOLDER, PLACEHOLDER_COMPACT, placeholder};
     use crate::state::State;
     use crate::theme::type_scale;
+
+    #[test]
+    fn autocomplete_is_above_the_box_and_click_inserts_the_file() {
+        let mut state = State::default();
+        crate::scenes::composer_autocomplete_scene(&mut state);
+        let popup = crate::completion::popup(&state).unwrap();
+        let index = popup.selected;
+        let crate::completion::Row::File(file) = &popup.rows[index] else {
+            panic!("expected a workspace entry");
+        };
+        let path = file.path.clone();
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let [x, y, w, h] = rt.presented("composer-autocomplete").unwrap().0;
+        let [left, top, width, _] = rt.presented("composer-box").unwrap().0;
+        assert!((46.0..=220.0).contains(&h));
+        assert!((x - left).abs() < 1.0 && (w - width).abs() < 1.0);
+        assert!((top - y - h - 12.0).abs() < 1.0);
+        rt.click(&format!("composer-autocomplete-{index}"));
+        assert_eq!(rt.state.composer.text, format!("\"{path}\""));
+        assert!(crate::completion::popup(&rt.state).is_none());
+    }
 
     #[test]
     fn full_toolbar_breakpoint_uses_measured_pill_labels_at_21_pt() {

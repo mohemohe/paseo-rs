@@ -3005,3 +3005,222 @@ fn malformed_drafts_are_never_replaced() {
         assert_eq!(prefs.get("paseo-drafts").unwrap(), raw);
     }
 }
+
+#[test]
+fn autocomplete_tokens_are_caret_scoped_and_respect_trigger_boundaries() {
+    use crate::autocomplete::{Kind, token};
+
+    for invalid in [
+        "mail@example",
+        "+@src",
+        "_@src",
+        "@src>",
+        "@src'",
+        "@src\"",
+        "@src dir",
+        "x/cmd",
+        "/tmp/file",
+        "/cmd arg",
+        "/cmd'",
+        "/cmd\"",
+    ] {
+        assert_eq!(token(invalid, invalid.len()), None, "{invalid}");
+    }
+    for (text, kind, query) in [
+        ("@", Kind::File, ""),
+        ("日本語@src/lib", Kind::File, "src/lib"),
+        ("(@org@version", Kind::File, "org@version"),
+        ("/@path", Kind::File, "path"),
+        ("/", Kind::Command, ""),
+        ("a\n/cmd", Kind::Command, "cmd"),
+        ("a\t/skill", Kind::Command, "skill"),
+    ] {
+        let active = token(&format!("{text}suffix"), text.len()).unwrap();
+        assert_eq!(active.kind, kind);
+        assert_eq!(active.query, query);
+        assert_eq!(&text[active.start + 1..active.end], query);
+    }
+}
+
+#[test]
+fn autocomplete_replaces_only_the_active_range_and_quotes_even_directories() {
+    use crate::autocomplete::{replace, token};
+
+    for (prefix, value, suffix, expected) in [
+        ("参照 @sr", "src", "", "参照 \"src\""),
+        ("@src", "a \"file\"", " here", "\"a \\\"file\\\"\""),
+        ("/hel", "help", "", "/help "),
+        ("use /he", "help", " now", "use /help"),
+    ] {
+        let text = format!("{prefix}{suffix}");
+        let active = token(&text, prefix.len()).unwrap();
+        assert_eq!(
+            replace(&text, &active, value),
+            (format!("{expected}{suffix}"), expected.len())
+        );
+    }
+}
+
+#[test]
+fn autocomplete_ranks_provider_commands_and_limits_inline_matches_to_skills() {
+    use crate::autocomplete::{ranked_commands, token};
+    use paseo_protocol::{AgentSlashCommand, SlashCommandKind};
+
+    let commands: Vec<_> = [
+        "xgo",
+        "galo",
+        "game over",
+        "z-go",
+        "go",
+        "g-o",
+        "going",
+        "z-going",
+        "gone",
+    ]
+    .into_iter()
+    .map(|name| AgentSlashCommand {
+        name: name.to_owned(),
+        description: "go".to_owned(),
+        argument_hint: String::new(),
+        kind: (name == "gone").then_some(SlashCommandKind::Skill),
+    })
+    .collect();
+    let names = |input: &str| {
+        ranked_commands(&commands, &token(input, input.len()).unwrap())
+            .into_iter()
+            .map(|cmd| cmd.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("/")[0], "xgo");
+    assert_eq!(
+        names("/GO"),
+        [
+            "go", "z-go", "going", "gone", "z-going", "xgo", "g-o", "galo"
+        ]
+    );
+    assert_eq!(names("use /go"), ["gone"]);
+}
+
+#[test]
+fn autocomplete_files_debounce_and_discard_stale_queries_and_cwds() {
+    use crate::completion::{files_loaded, popup, tick};
+    use std::time::{Duration, Instant};
+
+    let (mut state, received) = live_state();
+    let mut tx = Tx::default();
+    let mut request = |state: &mut State, text: &str| {
+        state.composer.replace_text(text);
+        state.composer_changed(&mut tx);
+        assert!(popup(state).unwrap().loading);
+        assert!(received.try_recv().is_err());
+        tick(state, &mut tx, Instant::now() + Duration::from_secs(1));
+        let BridgeCommand::DirectorySuggestions(q) = received.try_recv().unwrap() else {
+            panic!("expected directory suggestions");
+        };
+        assert_eq!(q.limit, Some(50));
+        assert_eq!(q.include_files, Some(true));
+        assert_eq!(q.include_directories, Some(true));
+        assert_eq!(q.query, &text[1..]);
+        q.request_id
+    };
+    let first = request(&mut state, "@s");
+    let second = request(&mut state, "@src");
+    files_loaded(&mut state, &first, vec![]);
+    assert!(popup(&state).unwrap().loading);
+    let id = state.selected_agent().unwrap().id.clone();
+    state.agent_by_id_mut(&id).unwrap().config.cwd = "/changed".into();
+    files_loaded(&mut state, &second, vec![]);
+    assert!(popup(&state).is_none());
+    let third = request(&mut state, "@src");
+    files_loaded(&mut state, &third, vec![]);
+    assert!(!popup(&state).unwrap().loading);
+}
+
+#[test]
+fn autocomplete_commands_filter_in_flight_and_cache_per_composer() {
+    use crate::completion::{commands_loaded, popup};
+
+    let (mut state, received) = live_state();
+    let mut tx = Tx::default();
+    state.composer.replace_text("/");
+    state.composer_changed(&mut tx);
+    let BridgeCommand::ListCommands(q) = received.try_recv().unwrap() else {
+        panic!("expected live command query");
+    };
+    assert_eq!(q.agent_id, state.selected_agent().unwrap().id);
+    assert!(q.draft_config.is_none());
+    state.composer.replace_text("/rew");
+    state.composer_changed(&mut tx);
+    let command = paseo_protocol::AgentSlashCommand {
+        name: "rewind".into(),
+        description: String::new(),
+        argument_hint: String::new(),
+        kind: None,
+    };
+    commands_loaded(&mut state, &q.request_id, Some(vec![command]));
+    assert_eq!(popup(&state).unwrap().rows.len(), 1);
+    state.composer.replace_text("/xyz");
+    state.composer_changed(&mut tx);
+    assert!(popup(&state).unwrap().rows.is_empty());
+    assert!(received.try_recv().is_err());
+    open_new_agent_tab(&mut state);
+    state.composer.replace_text("/");
+    state.composer_changed(&mut tx);
+    let draft = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::ListCommands(q) => q.draft_config,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(draft.cwd, state.selected_workspace().unwrap().path);
+    assert_eq!(draft.provider, PROVIDER_CLAUDE);
+    assert_eq!(draft.model, view_of(&state).model_id);
+    commands_loaded(&mut state, &q.request_id, Some(vec![]));
+    assert!(popup(&state).is_none());
+}
+
+#[test]
+fn autocomplete_keys_precede_recall_submit_and_interrupt() {
+    use crate::completion::{mock_files, popup};
+
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|state, tx| {
+        tx.focus(view::COMPOSER_INPUT_KEY, false);
+        state.live_mode = false;
+        mock_files(state);
+        state.live_mode = true;
+        state.recalled_prompt = Some(0);
+    });
+    rt.frame(0.01);
+    let selected = popup(&rt.state).unwrap().selected;
+    rt.key(Key::Up.into());
+    rt.frame(0.02);
+    assert_eq!(popup(&rt.state).unwrap().selected, selected - 1);
+    rt.key(Key::Down.into());
+    rt.frame(0.03);
+    assert_eq!(popup(&rt.state).unwrap().selected, selected);
+    rt.key(Key::Escape.into());
+    rt.frame(0.04);
+    assert!(popup(&rt.state).is_none());
+    assert_eq!(rt.state.composer.text, "@src");
+    assert_eq!(interrupts(&received), 0);
+    rt.key(Key::Escape.into());
+    rt.frame(0.04);
+    assert_eq!(interrupts(&received), 1);
+    for (key, time) in [(Key::Tab, 0.06), (Key::Enter, 0.08)] {
+        rt.update(|state, tx| {
+            state.live_mode = false;
+            state.composer.replace_text("/com");
+            state.composer_changed(tx);
+        });
+        rt.frame(time);
+        rt.key(key.into());
+        rt.frame(time + 0.01);
+        assert_eq!(rt.state.composer.text, "/compact ");
+        assert!(popup(&rt.state).is_none());
+    }
+}

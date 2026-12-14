@@ -8,6 +8,8 @@
 //! agent, daemon, Boa, and blocking work must never move onto the Rune UI thread.
 #![forbid(unsafe_code)]
 
+mod autocomplete;
+mod completion;
 pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
@@ -127,6 +129,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && state.selected_composer_key().is_some()
     {
         tx.focus(view::COMPOSER_INPUT_KEY, false);
+        return true;
+    }
+    if event.key == Key::Escape && completion::key(state, event, tx) {
         return true;
     }
     if matches!(event.key, Key::Escape)
