@@ -24,6 +24,7 @@ mod control;
 mod error;
 mod launch;
 mod locator;
+mod metrics;
 mod models;
 mod process;
 mod prompt;

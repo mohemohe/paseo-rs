@@ -491,6 +491,33 @@ async fn streaming_flow_translates_partial_text_reasoning_and_result() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn fake_metrics_include_turn_cost_only_after_the_first_result() {
+    let (_temp, mut session) = start_fake("metrics").await;
+    let mut expected = serde_json::json!([
+        {"label": "Model", "value": "claude-sonnet-4-5"},
+        {"label": "Elapsed", "value": "9.0s"},
+        {"label": "Model time", "value": "6.0s"},
+        {"label": "TTFT", "value": "0.8s"},
+        {"label": "Steps", "value": "3"},
+        {"label": "Tokens", "value": "1.0K ↑ · 600 ↓"},
+        {"label": "Cache", "value": "60%", "tone": "ok"}
+    ]);
+    for prompt in ["first", "second"] {
+        if prompt == "second" {
+            expected
+                .as_array_mut()
+                .expect("rows")
+                .push(serde_json::json!({"label": "Cost", "value": "$0.050"}));
+        }
+        session.send_prompt(prompt).await.expect("prompt");
+        let events = collect_until(&mut session, "turn_completed").await;
+        let completed = serde_json::to_value(events.last()).expect("completion");
+        assert_eq!(completed["metrics"], expected);
+    }
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn second_prompt_in_one_stream_session_retains_partial_output() {
     let (_temp, mut session) = start_fake("stream").await;
     session.send_prompt("first").await.expect("first prompt");

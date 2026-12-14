@@ -46,6 +46,10 @@ fn with_session_config<T>(apply: impl FnOnce(&mut SessionConfig) -> T) -> T {
     apply(config)
 }
 
+fn session_model() -> String {
+    with_session_config(|config| config.model.clone())
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("fake claude error: {error}");
@@ -389,7 +393,7 @@ fn run() -> Result<(), String> {
                         let permission_input = json!({"command":"true","padding":padding});
                         emit(
                             json!({
-                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":permission_input.clone()}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":permission_input.clone()}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
                             }),
                             false,
                         )?;
@@ -418,7 +422,7 @@ fn run() -> Result<(), String> {
                         let permission_input = json!({"command":"true","padding":padding});
                         emit(
                             json!({
-                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":permission_input.clone()}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":permission_input.clone()}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
                             }),
                             false,
                         )?;
@@ -441,7 +445,7 @@ fn run() -> Result<(), String> {
                         emit_system_init(user_uuid, true)?;
                         emit(
                             json!({
-                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":{"command":"true"}}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                                "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":{"command":"true"}}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
                             }),
                             false,
                         )?;
@@ -460,6 +464,24 @@ fn run() -> Result<(), String> {
                     "interrupt-second-error" if !interrupted_once => {
                         emit_system_init(user_uuid, true)?;
                     }
+                    "result-only" => emit_result(user_uuid, true, false)?,
+                    "metrics" => {
+                        emit_stream_reply(user_uuid, true, turn_sequence)?;
+                        emit(
+                            json!({
+                                "type": "result", "subtype": "success", "is_error": false,
+                                "result": "done", "duration_ms": 9000, "duration_api_ms": 6000,
+                                "ttft_ms": 800, "num_turns": 3, "total_cost_usd": turn_sequence as f64 * 0.05,
+                                "usage": {
+                                    "input_tokens": 1000, "output_tokens": 600,
+                                    "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 1000
+                                },
+                                "uuid": format!("result-{turn_sequence}"),
+                                "session_id": SESSION_ID, "user_message_uuid": user_uuid
+                            }),
+                            false,
+                        )?;
+                    }
                     "stream"
                     | "unknown-id"
                     | "resume"
@@ -467,10 +489,14 @@ fn run() -> Result<(), String> {
                     | "interrupt"
                     | "interrupt-early-result"
                     | "interrupt-error" => {
-                        emit_stream_turn(user_uuid, true, turn_sequence)?;
+                        emit_stream_reply(user_uuid, true, turn_sequence)?;
+                        emit_result(user_uuid, true, false)?;
                     }
                     "stream-tool" => emit_stream_tool_turn(user_uuid, turn_sequence)?,
-                    _ => emit_stream_turn(user_uuid, false, turn_sequence)?,
+                    _ => {
+                        emit_stream_reply(user_uuid, false, turn_sequence)?;
+                        emit_result(user_uuid, true, false)?;
+                    }
                 }
             }
             Some("control_response") => {
@@ -1005,12 +1031,12 @@ fn stream_reply() -> (String, String, String) {
     }
 }
 
-fn emit_stream_turn(user_uuid: &str, partial: bool, turn_sequence: u64) -> Result<(), String> {
+fn emit_stream_reply(user_uuid: &str, partial: bool, turn_sequence: u64) -> Result<(), String> {
     emit_system_init(user_uuid, true)?;
     let (reply, head, tail) = stream_reply();
     if partial && env::var("PASEO_FAKE_CLAUDE_PARTIAL").unwrap_or_else(|_| "1".to_string()) == "1" {
         let frames = vec![
-            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-stream","role":"assistant","model":session_model(),"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
             json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 1),"session_id":SESSION_ID}),
             json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":head}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 2),"session_id":SESSION_ID}),
             json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":tail}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 3),"session_id":SESSION_ID}),
@@ -1028,23 +1054,22 @@ fn emit_stream_turn(user_uuid: &str, partial: bool, turn_sequence: u64) -> Resul
     }
     emit(
         json!({
-            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[{"type":"text","text":reply}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-text","session_id":SESSION_ID,"user_message_uuid":user_uuid
+            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":session_model(),"content":[{"type":"text","text":reply}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-text","session_id":SESSION_ID,"user_message_uuid":user_uuid
         }),
         false,
     )?;
     emit(
         json!({
-            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[{"type":"thinking","thinking":"short reasoning"}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-thinking","session_id":SESSION_ID
+            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":session_model(),"content":[{"type":"thinking","thinking":"short reasoning","signature":"fake-signature"}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-thinking","session_id":SESSION_ID
         }),
         false,
-    )?;
-    emit_result(user_uuid, true, false)
+    )
 }
 
 fn emit_stream_tool_turn(user_uuid: &str, turn_sequence: u64) -> Result<(), String> {
     emit_system_init(user_uuid, true)?;
     let frames = [
-        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-tool","role":"assistant","model":MODEL,"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-tool","role":"assistant","model":session_model(),"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
         json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_fake000000000000000002","name":"Bash","input":{}}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 1),"session_id":SESSION_ID}),
         json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ec"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 2),"session_id":SESSION_ID}),
         json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ho hi\"}"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 3),"session_id":SESSION_ID}),
@@ -1053,7 +1078,7 @@ fn emit_stream_tool_turn(user_uuid: &str, turn_sequence: u64) -> Result<(), Stri
     emit_many_one_write(&frames)?;
     emit(
         json!({
-            "type":"assistant","message":{"id":"msg-tool","role":"assistant","model":MODEL,"content":[{"type":"tool_use","id":"toolu_fake000000000000000002","name":"Bash","input":{"command":"echo hi"}}],"stop_reason":"tool_use","stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-tool","session_id":SESSION_ID,"user_message_uuid":user_uuid
+            "type":"assistant","message":{"id":"msg-tool","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000002","name":"Bash","input":{"command":"echo hi"}}],"stop_reason":"tool_use","stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-tool","session_id":SESSION_ID,"user_message_uuid":user_uuid
         }),
         false,
     )?;
@@ -1109,7 +1134,7 @@ fn emit_result(user_uuid: &str, success: bool, failed: bool) -> Result<(), Strin
     if success && !failed {
         emit(
             json!({
-                "type":"result","subtype":"success","is_error":false,"result":"done","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2,"cache_read_input_tokens":1},"uuid":"result-success","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                "type":"result","subtype":"success","is_error":false,"result":"done","duration_ms":1,"duration_api_ms":1,"ttft_ms":1,"num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2,"cache_read_input_tokens":1,"cache_creation_input_tokens":0},"uuid":"result-success","session_id":SESSION_ID,"user_message_uuid":user_uuid
             }),
             false,
         )

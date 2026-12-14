@@ -68,16 +68,41 @@ fn recorded_control_requests(temp: &TempDir, subtypes: &[&str]) -> Vec<Value> {
         .collect()
 }
 
-async fn wait_for_turn_completed(session: &mut ClaudeAgentSession) {
+async fn wait_for_turn_completed(session: &mut ClaudeAgentSession) -> AgentStreamEvent {
     loop {
         let event = tokio::time::timeout(Duration::from_secs(5), session.next_event())
             .await
             .expect("timed out waiting for an agent event")
             .expect("event stream closed");
         if matches!(event, AgentStreamEvent::TurnCompleted { .. }) {
-            return;
+            return event;
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn result_only_metrics_use_the_launch_model_then_acknowledged_model_changes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut options = fake_options(&temp, "result-only");
+    options.model = Some("sonnet".into());
+    let mut session = start(&options).await;
+    for model in [Some("sonnet"), Some("opus"), None] {
+        if model != Some("sonnet") {
+            session.set_model(model).await.expect("set_model");
+        }
+        session.send_prompt("prompt").await.expect("prompt");
+        let completed = wait_for_turn_completed(&mut session).await;
+        let AgentStreamEvent::TurnCompleted {
+            metrics: Some(rows),
+            ..
+        } = completed
+        else {
+            panic!("missing metrics");
+        };
+        let row = rows.iter().find(|row| row.label == "Model");
+        assert_eq!(row.map(|row| row.value.as_str()), model);
+    }
+    session.close().await.expect("close");
 }
 
 #[test]

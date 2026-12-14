@@ -1,3 +1,4 @@
+use crate::metrics::ClaudeResultMeter;
 use crate::wire::{
     ClaudeAssistantMessage, ClaudeInboundFrame, ClaudeResultMessage, ClaudeResultSubtype,
     ClaudeStreamEvent, ClaudeSystemInit, ClaudeUserOutputMessage, json_map_to_btree,
@@ -38,6 +39,8 @@ fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEven
 /// and tool `turn_id` ownership is inherited from the active tagged boundary when Claude omits it.
 pub struct ClaudeEventTranslator {
     session_id: Option<String>,
+    configured_model: Option<String>,
+    result_meter: ClaudeResultMeter,
     turn_open: bool,
     active_turn_id: Option<String>,
     tagged_turn_awaiting_init: Option<String>,
@@ -453,6 +456,8 @@ impl ClaudeEventTranslator {
     pub fn new() -> Self {
         Self {
             session_id: None,
+            configured_model: None,
+            result_meter: ClaudeResultMeter::default(),
             turn_open: false,
             active_turn_id: None,
             tagged_turn_awaiting_init: None,
@@ -483,6 +488,11 @@ impl ClaudeEventTranslator {
         self.turn_open
     }
 
+    pub(crate) fn set_configured_model(&mut self, model: Option<String>) {
+        self.configured_model = model;
+        self.result_meter.runtime_model = None;
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
@@ -498,6 +508,7 @@ impl ClaudeEventTranslator {
                 });
             }
             Some(existing) if existing != session_id => {
+                self.result_meter = ClaudeResultMeter::default();
                 events.push(timeline(
                     AgentTimelineItem::Error {
                         message: format!(
@@ -813,6 +824,9 @@ impl ClaudeEventTranslator {
 
     fn translate_system_init(&mut self, init: &ClaudeSystemInit) -> Vec<AgentStreamEvent> {
         let mut events = self.ensure_thread(&init.session_id);
+        if !init.model.is_empty() {
+            self.result_meter.runtime_model = Some(init.model.clone());
+        }
         if self.tagged_turn_awaiting_init.is_some() {
             self.tagged_turn_awaiting_init = None;
             return events;
@@ -1268,6 +1282,11 @@ impl ClaudeEventTranslator {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let message_stop = event_type == "message_stop";
+        if event_type == "message_start"
+            && let Some(message) = stream.event.get("message")
+        {
+            self.observe_assistant_model(message);
+        }
         if !message_stop
             && let Some(successor_turn_id) = self.tagged_successor_turn_evidence(&explicit_turn_id)
         {
@@ -1293,6 +1312,14 @@ impl ClaudeEventTranslator {
         events
     }
 
+    fn observe_assistant_model(&mut self, message: &Value) {
+        if let Some(model) = message.get("model").and_then(Value::as_str)
+            && !model.is_empty()
+        {
+            self.result_meter.runtime_model = Some(model.to_owned());
+        }
+    }
+
     fn translate_assistant(&mut self, assistant: &ClaudeAssistantMessage) -> Vec<AgentStreamEvent> {
         let message_id = assistant
             .message
@@ -1310,6 +1337,7 @@ impl ClaudeEventTranslator {
             return Vec::new();
         }
         let mut events = self.ensure_thread(&assistant.session_id);
+        self.observe_assistant_model(&assistant.message);
         let explicit_turn_id = assistant.user_message_uuid.clone();
         if let Some(successor_turn_id) = self.tagged_successor_turn_evidence(&explicit_turn_id) {
             events.extend(self.open_tagged_successor_turn(successor_turn_id));
@@ -2234,6 +2262,9 @@ impl ClaudeEventTranslator {
         self.completed_result_turns += 1;
         let transition = self.classify_result(result);
         let mut events = self.ensure_thread(&result.session_id);
+        let metrics = self
+            .result_meter
+            .observe(result, self.configured_model.as_deref());
         let failed = !result.subtype.is_success() || result.is_error;
         let turn_id = transition.turn_id.clone();
         let owner_turns = transition.owner_turns.clone();
@@ -2512,7 +2543,7 @@ impl ClaudeEventTranslator {
             provider: PROVIDER.to_string(),
             turn_id,
             usage,
-            metrics: None,
+            metrics: Some(metrics),
         });
         events
     }
@@ -3661,9 +3692,32 @@ struct BlockState {
     reasoning_released: bool,
 }
 
+impl BlockState {
+    fn new(kind: FragmentKind, text: String) -> Self {
+        Self {
+            kind,
+            text,
+            snapshot_applied: false,
+            emitted: 0,
+            reasoning_released: false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct MessageState {
-    blocks: Vec<BlockState>,
+    // A tool or redacted block occupies a stream index but must never match
+    // a later text or thinking snapshot.
+    blocks: Vec<Option<BlockState>>,
+}
+
+impl MessageState {
+    fn slot(&mut self, index: usize) -> &mut Option<BlockState> {
+        if index >= self.blocks.len() {
+            self.blocks.resize_with(index + 1, || None);
+        }
+        &mut self.blocks[index]
+    }
 }
 
 #[derive(Default)]
@@ -3721,22 +3775,9 @@ impl TimelineAssembler {
                         }
                         .unwrap_or_default();
                         let state = self.messages.entry(message_id.clone()).or_default();
-                        while state.blocks.len() <= index {
-                            state.blocks.push(BlockState {
-                                kind,
-                                text: String::new(),
-                                snapshot_applied: false,
-                                emitted: 0,
-                                reasoning_released: false,
-                            });
-                        }
-                        state.blocks[index] = BlockState {
-                            kind,
-                            text: text.to_string(),
-                            snapshot_applied: false,
-                            emitted: 0,
-                            reasoning_released: false,
-                        };
+                        let block = state
+                            .slot(index)
+                            .insert(BlockState::new(kind, text.to_owned()));
                         if kind == FragmentKind::Assistant && !text.is_empty() {
                             output.push(timeline(
                                 AgentTimelineItem::AssistantMessage {
@@ -3745,7 +3786,7 @@ impl TimelineAssembler {
                                 },
                                 None,
                             ));
-                            state.blocks[index].emitted = text.len();
+                            block.emitted = text.len();
                         }
                     }
                 }
@@ -3773,19 +3814,10 @@ impl TimelineAssembler {
                 };
                 if let Some(text) = text {
                     let state = self.messages.entry(message_id.clone()).or_default();
-                    while state.blocks.len() <= index {
-                        state.blocks.push(BlockState {
-                            kind,
-                            text: String::new(),
-                            snapshot_applied: false,
-                            emitted: 0,
-                            reasoning_released: false,
-                        });
-                    }
-                    let block = &mut state.blocks[index];
-                    if block.kind != kind {
-                        block.kind = kind;
-                    }
+                    let block = state
+                        .slot(index)
+                        .get_or_insert_with(|| BlockState::new(kind, String::new()));
+                    block.kind = kind;
                     block.text.push_str(text);
                     if kind == FragmentKind::Assistant {
                         output.push(timeline(
@@ -3819,7 +3851,7 @@ impl TimelineAssembler {
                     .get("text")
                     .and_then(Value::as_str)
                     .map(|text| (FragmentKind::Assistant, text.to_string())),
-                "thinking" => block
+                "thinking" | "thinking_delta" => block
                     .get("thinking")
                     .and_then(Value::as_str)
                     .map(|text| (FragmentKind::Reasoning, text.to_string())),
@@ -3829,24 +3861,19 @@ impl TimelineAssembler {
         let state = self.messages.entry(message_id.to_string()).or_default();
         let mut output = Vec::new();
         for (kind, text) in fragments {
-            let existing_index = state
+            let index = state
                 .blocks
                 .iter()
-                .position(|block| block.kind == kind && !block.snapshot_applied);
-            let index = if let Some(index) = existing_index {
-                index
-            } else {
-                state.blocks.push(BlockState {
-                    kind,
-                    text: String::new(),
-                    snapshot_applied: false,
-                    emitted: 0,
-                    reasoning_released: false,
-                });
-                state.blocks.len() - 1
-            };
-            let block = &mut state.blocks[index];
-            if block.text != text {
+                .position(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|block| block.kind == kind && !block.snapshot_applied)
+                })
+                .unwrap_or(state.blocks.len());
+            let block = state
+                .slot(index)
+                .get_or_insert_with(|| BlockState::new(kind, String::new()));
+            // An empty signed block must not erase buffered thinking deltas.
+            if block.text != text && !(kind == FragmentKind::Reasoning && text.is_empty()) {
                 block.text = text;
                 block.emitted = 0;
                 block.reasoning_released = false;
@@ -3864,7 +3891,7 @@ impl TimelineAssembler {
                         None,
                     ));
                 }
-                FragmentKind::Reasoning if !block.reasoning_released => {
+                FragmentKind::Reasoning if !block.reasoning_released && !block.text.is_empty() => {
                     block.reasoning_released = true;
                     output.push(timeline(
                         AgentTimelineItem::Reasoning {
@@ -3884,7 +3911,7 @@ impl TimelineAssembler {
             return Vec::new();
         };
         let mut output = Vec::new();
-        for block in &mut state.blocks {
+        for block in state.blocks.iter_mut().flatten() {
             if block.kind == FragmentKind::Reasoning
                 && !block.reasoning_released
                 && !block.text.is_empty()
@@ -4291,6 +4318,175 @@ mod tests {
 
     fn success_result() -> ClaudeResultMessage {
         result_message(ClaudeResultSubtype::Success, false)
+    }
+
+    fn translate_json(
+        translator: &mut ClaudeEventTranslator,
+        frame: Value,
+    ) -> Vec<AgentStreamEvent> {
+        let frame = crate::ClaudeWireCodec::decode_line(&frame.to_string()).expect("stream-json");
+        translator.translate_frame(&frame)
+    }
+
+    #[test]
+    fn completed_metrics_follow_the_main_model_and_reset_on_session_change() {
+        let mut translator = ClaudeEventTranslator::new();
+        translator.set_configured_model(Some("configured".into()));
+        translator.translate_frame(&system_init_frame("init"));
+        let complete = |translator: &mut ClaudeEventTranslator, session: &str, total: f64| {
+            let events = translate_json(
+                translator,
+                json!({
+                    "type": "result", "subtype": "success", "session_id": session,
+                    "uuid": format!("result-{total}"), "total_cost_usd": total
+                }),
+            );
+            let Some(AgentStreamEvent::TurnCompleted {
+                metrics: Some(rows),
+                ..
+            }) = events.last()
+            else {
+                panic!("missing completion: {events:?}");
+            };
+            serde_json::to_value(rows).expect("serialized metrics")
+        };
+        assert_eq!(
+            complete(&mut translator, "session-test", 0.05),
+            json!([{"label":"Model","value":"model"}])
+        );
+        translator.translate_frame(&system_init_frame("init-2"));
+        for (model, parent) in [("runtime", None), ("subagent", Some("tool-1"))] {
+            translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant", "session_id":"session-test", "uuid":model,
+                    "parent_tool_use_id": parent,
+                    "message":{"id":model,"role":"assistant","model":model,"content":[]}
+                }),
+            );
+        }
+        assert_eq!(
+            complete(&mut translator, "session-test", 0.09),
+            json!([
+                {"label":"Model","value":"runtime"}, {"label":"Cost","value":"$0.040"}
+            ])
+        );
+        assert_eq!(
+            complete(&mut translator, "new-session", 0.12),
+            json!([{"label":"Model","value":"configured"}])
+        );
+    }
+
+    #[test]
+    fn signed_thinking_snapshots_and_streamed_summaries_emit_once_before_tools() {
+        for snapshot in ["Checking the file.", ""] {
+            let mut translator = ClaudeEventTranslator::new();
+            translator.translate_frame(&system_init_frame("init"));
+            let mut events = Vec::new();
+            for (i, event) in [
+                json!({"type":"message_start","message":{
+                    "id":"msg-1","role":"assistant","model":"claude-sonnet-4-6","content":[]
+                }}),
+                json!({"type":"content_block_start","index":0,
+                    "content_block":{"type":"redacted_thinking","data":"opaque"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,
+                    "content_block":{"type":"thinking","thinking":"","signature":""}}),
+                json!({"type":"content_block_delta","index":1,
+                    "delta":{"type":"thinking_delta","thinking":"Checking "}}),
+                json!({"type":"content_block_delta","index":1,
+                    "delta":{"type":"thinking_delta","thinking":"the file."}}),
+                json!({"type":"content_block_delta","index":1,
+                    "delta":{"type":"signature_delta","signature":"opaque-signature"}}),
+                json!({"type":"content_block_stop","index":1}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                events.extend(translate_json(
+                    &mut translator,
+                    json!({
+                        "type":"stream_event","event":event,"uuid":format!("chunk-{i}"),
+                        "session_id":"session-test","parent_tool_use_id":null
+                    }),
+                ));
+            }
+            assert!(reasoning_texts(&events).is_empty());
+            events.extend(translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"summary","session_id":"session-test",
+                    "parent_tool_use_id":null,"message":{"id":"msg-1","role":"assistant","content":[
+                        {"type":"thinking","thinking":snapshot,"signature":"opaque-signature"}
+                    ]}
+                }),
+            ));
+            events.extend(translate_json(&mut translator, json!({
+                "type":"assistant","uuid":"tool","session_id":"session-test",
+                "parent_tool_use_id":null,"message":{"id":"msg-1","role":"assistant","content":[
+                    {"type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"README.md"}}
+                ],"stop_reason":"tool_use"}
+            })));
+            events.extend(translate_json(
+                &mut translator,
+                json!({
+                    "type":"stream_event","uuid":"stop","session_id":"session-test",
+                    "parent_tool_use_id":null,"event":{"type":"message_stop"}
+                }),
+            ));
+            events.extend(translator.translate_result(&success_result()));
+            assert_eq!(
+                reasoning_texts(&events),
+                ["Checking the file."],
+                "{events:?}"
+            );
+            let items = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => Some(item.as_ref()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(
+                    items.as_slice(),
+                    [
+                        AgentTimelineItem::Reasoning { .. },
+                        AgentTimelineItem::ToolCall { .. }
+                    ]
+                ),
+                "{items:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_only_assistant_emits_the_summary_without_signatures_or_redactions() {
+        let mut translator = ClaudeEventTranslator::new();
+        translator.translate_frame(&system_init_frame("init"));
+        let mut events = translate_json(
+            &mut translator,
+            json!({
+                "type":"assistant","uuid":"summary","session_id":"session-test",
+                "parent_tool_use_id":null,"message":{"id":"msg-1","role":"assistant","content":[
+                    {"type":"thinking","thinking":"Summary.","signature":"opaque-signature"}
+                ]}
+            }),
+        );
+        assert_eq!(reasoning_texts(&events), ["Summary."]);
+        events.extend(translate_json(
+            &mut translator,
+            json!({
+                "type":"assistant","uuid":"hidden","session_id":"session-test",
+                "parent_tool_use_id":null,"message":{"id":"msg-1","role":"assistant","content":[
+                    {"type":"redacted_thinking","data":"opaque"},
+                    {"type":"thinking","thinking":"","signature":"opaque-signature"}
+                ]}
+            }),
+        ));
+        events.extend(translator.translate_result(&success_result()));
+        assert_eq!(reasoning_texts(&events), ["Summary."]);
+        assert!(assistant_texts(&events).is_empty());
     }
 
     fn assistant_tool_frame_for_optional_turn(

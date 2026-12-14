@@ -261,6 +261,7 @@ impl SharedSession {
 enum ActorInput {
     Frame(ClaudeInboundFrame),
     LocalEvent(AgentStreamEvent),
+    ModelConfigured(Option<String>),
     InterruptStarted(String),
     InterruptFailed(String),
     ProtocolError(ClaudeProtocolError),
@@ -277,6 +278,9 @@ fn control_lifecycle_listener(
     move |event| match event {
         ControlLifecycleEvent::UserSubmitted(turn_id) => {
             lifecycle_shared.begin_user_turn(turn_id);
+        }
+        ControlLifecycleEvent::ModelConfigured(model) => {
+            let _ = actor_input.send(ActorInput::ModelConfigured(model));
         }
         ControlLifecycleEvent::InterruptStarted(request_id) => {
             lifecycle_shared.record_interrupt_boundary(&request_id);
@@ -398,6 +402,14 @@ impl ClaudeAgentSession {
         });
 
         let (actor_input, actor_receiver) = unbounded_channel::<ActorInput>();
+        // Seed the fallback before the stdout reader can enqueue any frames.
+        if let Some(model) = spec
+            .args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--model="))
+        {
+            let _ = actor_input.send(ActorInput::ModelConfigured(Some(model.to_owned())));
+        }
         let (event_sender, event_receiver) = unbounded_channel::<AgentStreamEvent>();
         let (process_command, process_command_receiver) = unbounded_channel::<ProcessCommand>();
 
@@ -1164,6 +1176,7 @@ async fn run_actor(
             ActorInput::LocalEvent(event) => {
                 let _ = events.send(event);
             }
+            ActorInput::ModelConfigured(model) => translator.set_configured_model(model),
             ActorInput::InterruptStarted(request_id) => {
                 if let Some(boundary) = shared.interrupt_boundary(&request_id) {
                     translator.note_interrupt_started_with_boundary(request_id, boundary);

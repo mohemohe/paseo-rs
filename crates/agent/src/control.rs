@@ -488,6 +488,7 @@ pub(crate) fn lock_control(state: &Arc<Mutex<ControlState>>) -> MutexGuard<'_, C
 
 pub(crate) enum ControlLifecycleEvent {
     UserSubmitted(String),
+    ModelConfigured(Option<String>),
     InterruptStarted(String),
     InterruptFailed(String),
 }
@@ -689,13 +690,14 @@ impl ClaudeControlClient {
         self.send_request_with_timeout(
             PendingControlKind::SetModel,
             ClaudeControlRequestInner::SetModel(ClaudeSetModelRequest {
-                model,
+                model: model.clone(),
                 extra: Map::new(),
             }),
             deadline,
         )
-        .await
-        .map(|_| ())
+        .await?;
+        self.notify_lifecycle(ControlLifecycleEvent::ModelConfigured(model));
+        Ok(())
     }
 
     /// `Query.applyFlagSettings(settings)`: merge `effortLevel`, `fastMode`
