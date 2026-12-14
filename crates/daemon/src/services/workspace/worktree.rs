@@ -56,6 +56,7 @@ pub(crate) struct WorktreeRequest {
     pub title: Option<String>,
     pub metadata: Option<EntityMetadata>,
     pub background: bool,
+    pub parent_workspace_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -357,6 +358,7 @@ fn register_worktree_workspace(
         .filter(|title| !title.is_empty())
         .map(str::to_owned);
     record.background = request.background;
+    record.parent_workspace_id = request.parent_workspace_id.clone();
     if let Some(metadata) = &request.metadata {
         let patch: paseo_core::registry::JsonObject = metadata
             .iter()
@@ -758,6 +760,7 @@ mod tests {
             title: None,
             metadata: None,
             background: false,
+            parent_workspace_id: None,
         }
     }
 
@@ -1165,6 +1168,7 @@ mod tests {
             title: None,
             metadata: None,
             background: false,
+            parent_workspace_id: None,
         };
         let error =
             resolve_creation_intent(Path::new("/"), &request).expect_err("checkout needs a branch");

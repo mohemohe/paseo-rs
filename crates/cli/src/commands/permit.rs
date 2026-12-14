@@ -183,6 +183,8 @@ async fn list(client: &mut DaemonClient) -> Result<Vec<Value>, String> {
         project_keys: None,
         statuses: None,
         include_archived: Some(true),
+        archived_only: None,
+        exclude_subagents: None,
         requires_attention: None,
         thinking_option_id: OptionalNullable::Missing,
         include_internal: None,

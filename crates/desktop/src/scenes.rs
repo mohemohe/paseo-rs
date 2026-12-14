@@ -306,6 +306,18 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
 pub(crate) fn history_scene(state: &mut State) {
     *state = State::default();
     crate::sidebar_actions::open_history(state);
+    state.history_controls.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
+    state.history_controls.offset_minutes = 0;
+    state.history_controls.next = Some("more".into());
+    if let crate::state::HistoryState::Loaded(entries) = &mut state.history {
+        entries.sort_by_key(|entry| entry.archived);
+        let archived = entries.pop().expect("archived mock agent");
+        entries.truncate(3);
+        entries.push(archived);
+        for (entry, day) in entries.iter_mut().zip([15, 15, 14, 10]) {
+            entry.updated = format!("2026-12-{day}T09:00:00Z");
+        }
+    }
 }
 
 /// The 検索 overlay (⌘K) over the default shell.

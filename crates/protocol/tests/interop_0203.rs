@@ -1385,3 +1385,57 @@ fn workspace_directory_optional_counts_and_removals() {
     .unwrap();
     assert!(removal.removed_workspace_ids.is_empty());
 }
+
+#[test]
+fn agent_delete_metadata_and_history_frames() {
+    for frame in [
+        json!({"type":"delete_agent_request","requestId":"r","agentId":"a"}),
+        json!({"type":"agent.metadata.update.request","requestId":"r","agentId":"a",
+            "patch":{"issue":null,"details":{"tags":["bug"]}}}),
+        json!({"type":"fetch_agent_history_request","requestId":"r"}),
+        json!({"type":"fetch_agent_history_request","requestId":"r","filter":{"workspaceId":"w"},
+            "search":"bug","sort":[{"key":"updated_at","direction":"desc"}],
+            "page":{"limit":200,"cursor":"next"}}),
+    ] {
+        assert_eq!(request_id(&assert_inbound_roundtrip(frame)), Some("r"));
+    }
+    assert_outbound_roundtrip(json!({"type":"agent_deleted","payload":{"agentId":"a","requestId":"r"}}));
+    for payload in [
+        json!({"agentId":"a","requestId":"r","accepted":true,"metadata":{"issue":42},"error":null}),
+        json!({"agentId":"a","requestId":"r","accepted":false,"metadata":null,"error":"missing"}),
+    ] {
+        assert_outbound_roundtrip(json!({"type":"agent.metadata.update.response","payload":payload}));
+    }
+    let mut payload = json!({"requestId":"r","entries":[],
+        "pageInfo":{"nextCursor":null,"prevCursor":null,"hasMore":false}});
+    assert_outbound_roundtrip(json!({"type":"fetch_agent_history_response","payload":payload}));
+    payload["pageInfo"]["totalCount"] = json!(0);
+    payload["searchTruncated"] = json!(false);
+    assert_outbound_roundtrip(json!({"type":"fetch_agent_history_response","payload":payload}));
+}
+
+#[test]
+fn archived_directory_filters_and_sort_0211() {
+    for tag in ["fetch_agents_request", "fetch_agent_history_request"] {
+        assert_inbound_roundtrip(json!({"type":tag,"requestId":"r",
+            "filter":{"archivedOnly":true,"excludeSubagents":false},
+            "sort":[{"key":"archived_at","direction":"desc"}]}));
+    }
+}
+
+#[test]
+fn agent_history_rejects_invalid_pages_and_null_options() {
+    for fields in [
+        json!({"page":{"limit":0}}),
+        json!({"page":{"limit":201}}),
+        json!({"page":{"limit":1,"cursor":""}}),
+        json!({"search":null}),
+        json!({"filter":{"archivedOnly":null}}),
+        json!({"filter":{"excludeSubagents":null}}),
+    ] {
+        let mut frame = fields;
+        frame["type"] = json!("fetch_agent_history_request");
+        frame["requestId"] = json!("r");
+        assert!(decode_ws_inbound(&session(frame).to_string()).is_err());
+    }
+}

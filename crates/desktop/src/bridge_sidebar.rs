@@ -26,12 +26,12 @@ use paseo_protocol::workspace::{
 };
 use paseo_protocol::{
     AgentDirectoryFilter, AgentDirectoryResponseEntry, AgentSnapshot, AgentSort, AgentSortKey,
-    FetchAgentsRequestPayload, OptionalNullable, PageRequest, SessionInboundMessage,
+    FetchAgentHistoryRequestPayload, OptionalNullable, PageRequest, SessionInboundMessage,
     SessionOutboundMessage, SortDirection,
 };
 
-use crate::bridge::{BridgeEvent, LabelSubscription, WorkspaceAction};
-use crate::sidebar_actions::display_timestamp;
+use crate::bridge::{BridgeEvent, HistoryQuery, LabelSubscription, WorkspaceAction};
+
 use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
     UsageBalanceView, UsageDetailView, UsageGlyph, UsageReportView, UsageTone, UsageWindowView,
@@ -44,6 +44,49 @@ use crate::state::{
 /// Upstream's history page size (`AGENT_HISTORY_PAGE_LIMIT`).
 const HISTORY_PAGE_LIMIT: u32 = 200;
 
+fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> {
+    let HistoryQuery {
+        request_id,
+        search,
+        cursor,
+        workspace_id,
+    } = query;
+    let (limit, key) = if workspace_id.is_some() {
+        (5, AgentSortKey::ArchivedAt)
+    } else {
+        (HISTORY_PAGE_LIMIT, AgentSortKey::UpdatedAt)
+    };
+
+    Box::new(FetchAgentHistoryRequestPayload {
+        request_id,
+        search,
+        filter: workspace_id.map(|id| AgentDirectoryFilter {
+            query: None,
+            workspace_id: Some(id),
+            cwd: None,
+            labels: None,
+            project_keys: None,
+            statuses: None,
+            include_archived: None,
+            archived_only: Some(true),
+            exclude_subagents: Some(true),
+            requires_attention: None,
+            thinking_option_id: Default::default(),
+            include_internal: None,
+            include_background: None,
+        }),
+        sort: Some(vec![AgentSort {
+            key,
+            direction: SortDirection::Desc,
+        }]),
+        page: Some(PageRequest {
+            limit: paseo_protocol::validated::PageLimit::new(limit).expect("valid history limit"),
+            cursor: cursor
+                .and_then(|value| paseo_protocol::validated::NonEmptyString::new(value).ok()),
+        }),
+    })
+}
+
 /// What a request sent by [`SidebarRequests`] was for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pending {
@@ -53,6 +96,7 @@ enum Pending {
     },
     CreateWorkspace,
     History,
+    Refresh(String),
     Usage,
     Git {
         workspace_id: String,
@@ -381,14 +425,42 @@ impl SidebarRequests {
         message
     }
 
-    /// Upstream's history read: every agent, archived ones included, newest update first.
-    pub(crate) fn history_request(&mut self) -> SessionInboundMessage {
-        let request_id = new_request_id();
-        let message = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
-            request_id: request_id.clone(),
+    fn history_response(
+        &mut self,
+        id: &str,
+        entries: &[AgentDirectoryResponseEntry],
+        page: &paseo_protocol::AgentPageInfo,
+    ) -> Option<BridgeEvent> {
+        if self.pending.get(id) != Some(&Pending::History) {
+            return None;
+        }
+        self.pending.remove(id);
+        Some(BridgeEvent::History {
+            request_id: id.to_owned(),
+            entries: history_entries(entries),
+            next: page
+                .next_cursor
+                .as_option()
+                .filter(|s| page.has_more && !s.is_empty())
+                .cloned(),
+        })
+    }
+
+    pub(crate) fn history_request(
+        &mut self,
+        query: HistoryQuery,
+        search_supported: bool,
+    ) -> SessionInboundMessage {
+        let payload = history_payload(query);
+        self.track(payload.request_id.clone(), Pending::History);
+        if search_supported {
+            return SessionInboundMessage::FetchAgentHistory(payload);
+        }
+        SessionInboundMessage::FetchAgents(Box::new(paseo_protocol::FetchAgentsRequestPayload {
+            request_id: payload.request_id,
             scope: None,
             include_background: None,
-            filter: Some(AgentDirectoryFilter {
+            filter: Some(payload.filter.unwrap_or(AgentDirectoryFilter {
                 query: None,
                 workspace_id: None,
                 cwd: None,
@@ -396,27 +468,31 @@ impl SidebarRequests {
                 project_keys: None,
                 statuses: None,
                 include_archived: Some(true),
+                archived_only: None,
+                exclude_subagents: None,
                 requires_attention: None,
                 thinking_option_id: Default::default(),
                 include_internal: None,
                 include_background: None,
-            }),
+            })),
             order: None,
-            sort: Some(vec![AgentSort {
-                key: AgentSortKey::UpdatedAt,
-                direction: SortDirection::Desc,
-            }]),
-            page: paseo_protocol::validated::PageLimit::new(HISTORY_PAGE_LIMIT)
-                .ok()
-                .map(|limit| PageRequest {
-                    limit,
-                    cursor: None,
-                }),
+            sort: payload.sort,
+            page: payload.page,
             subscribe: None,
             sync: None,
-        }));
-        self.track(request_id, Pending::History);
-        message
+        }))
+    }
+
+    pub(crate) fn refresh_request(
+        &mut self,
+        request_id: String,
+        agent_id: String,
+    ) -> SessionInboundMessage {
+        self.track(request_id.clone(), Pending::Refresh(agent_id.clone()));
+        SessionInboundMessage::RefreshAgent(Box::new(paseo_protocol::RefreshAgentRequestPayload {
+            request_id,
+            agent_id,
+        }))
     }
 
     pub(crate) fn usage_request(&mut self, force_refresh: bool) -> SessionInboundMessage {
@@ -504,13 +580,18 @@ impl SidebarRequests {
                 }
             }
             SessionOutboundMessage::FetchAgentsResponse { payload } => {
-                if self.pending.get(&payload.request_id) != Some(&Pending::History) {
-                    return None;
-                }
-                self.pending.remove(&payload.request_id);
-                observed.events.push(BridgeEvent::History {
-                    entries: history_entries(&payload.entries),
-                });
+                observed.events.push(self.history_response(
+                    &payload.request_id,
+                    &payload.entries,
+                    &payload.page_info,
+                )?);
+            }
+            SessionOutboundMessage::FetchAgentHistoryResponse { payload } => {
+                observed.events.push(self.history_response(
+                    &payload.request_id,
+                    &payload.entries,
+                    &payload.page_info,
+                )?);
             }
             SessionOutboundMessage::ProviderUsageListResponse { payload } if self.legacy_usage => {
                 if self.pending.remove(&payload.request_id) != Some(Pending::Usage) {
@@ -547,6 +628,21 @@ impl SidebarRequests {
                         message: error.clone(),
                     },
                     None => self.settle_usage(listed),
+                });
+            }
+            SessionOutboundMessage::OtherStatus { payload }
+                if payload.status == "agent_refreshed" =>
+            {
+                let id = payload.str_field("requestId")?;
+                let Pending::Refresh(agent) = self.pending.get(id)? else {
+                    return None;
+                };
+                if payload.str_field("agentId")? != agent {
+                    return None;
+                }
+                self.pending.remove(id);
+                observed.events.push(BridgeEvent::HistoryRefreshed {
+                    request_id: id.to_owned(),
                 });
             }
             SessionOutboundMessage::OtherStatus { payload } => {
@@ -625,7 +721,10 @@ impl SidebarRequests {
                 error: Some(message),
             },
             Pending::CreateWorkspace => BridgeEvent::WorkspaceCreateFailed { message },
-            Pending::History => BridgeEvent::HistoryFailed { message },
+            Pending::History | Pending::Refresh(_) => BridgeEvent::HistoryFailed {
+                request_id: request_id.to_owned(),
+                message,
+            },
             Pending::Usage => {
                 self.usage_listed.remove(request_id);
                 BridgeEvent::UsageFailed { message }
@@ -1080,18 +1179,14 @@ fn agent_status_label(snapshot: &AgentSnapshot) -> &'static str {
     }
 }
 
-/// The 履歴 rows of a history read, newest update first.
+/// The 履歴 rows in the requested sort order.
 pub(crate) fn history_entries(entries: &[AgentDirectoryResponseEntry]) -> Vec<HistoryEntry> {
-    let mut entries: Vec<&AgentDirectoryResponseEntry> = entries.iter().collect();
-    entries.sort_by(|left, right| {
-        crate::sidebar_model::iso_millis(&right.agent.updated_at)
-            .cmp(&crate::sidebar_model::iso_millis(&left.agent.updated_at))
-    });
     entries
-        .into_iter()
+        .iter()
         .map(|entry| {
             let agent = &entry.agent;
             HistoryEntry {
+                has_workspace_placement: entry.project.workspace_name.as_value().is_some(),
                 agent_id: agent.id.clone(),
                 workspace_id: agent.workspace_id.clone(),
                 title: agent
@@ -1104,7 +1199,7 @@ pub(crate) fn history_entries(entries: &[AgentDirectoryResponseEntry]) -> Vec<Hi
                 status_label: agent_status_label(agent).to_owned(),
                 archived: agent.archived_at.as_value().is_some(),
                 cwd: agent.cwd.clone(),
-                updated: display_timestamp(&agent.updated_at),
+                updated: agent.updated_at.clone(),
             }
         })
         .collect()
@@ -1382,18 +1477,82 @@ mod tests {
     }
 
     #[test]
+    fn history_refresh_matches_status_and_rpc_errors() {
+        let mut sidebar = SidebarRequests::default();
+        let request = sidebar.refresh_request("r".into(), "a".into());
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"type":"refresh_agent_request","agentId":"a","requestId":"r"})
+        );
+        let reply = session(
+            json!({"type":"status","payload":{"status":"agent_refreshed","agentId":"a","requestId":"r"}}),
+        );
+        assert!(
+            matches!(sidebar.observe(&reply).unwrap().events.as_slice(),[BridgeEvent::HistoryRefreshed{request_id}] if request_id=="r")
+        );
+        assert!(sidebar.observe(&reply).is_none());
+        sidebar.refresh_request("f".into(), "a".into());
+        assert!(
+            matches!(sidebar.reject("f","failed".into()),Some(BridgeEvent::HistoryFailed{request_id,..}) if request_id=="f")
+        );
+    }
+
+    #[test]
+    fn legacy_history_pages_without_search() {
+        let mut sidebar = SidebarRequests::default();
+        let request = sidebar.history_request(
+            HistoryQuery::new("ignored", Some("next".into()), None),
+            false,
+        );
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["type"], "fetch_agents_request");
+        assert_eq!(wire["filter"], json!({"includeArchived":true}));
+        assert!(wire.get("search").is_none());
+        assert_eq!(
+            wire["sort"],
+            json!([{"key":"updated_at","direction":"desc"}])
+        );
+        assert_eq!(wire["page"], json!({"limit":200,"cursor":"next"}));
+        let response = session(json!({"type":"fetch_agents_response","payload":{
+            "requestId":request_id(&request),"entries":[],
+            "pageInfo":{"nextCursor":"more","prevCursor":null,"hasMore":true}
+        }}));
+        assert!(
+            matches!(sidebar.observe(&response).unwrap().events.as_slice(), [BridgeEvent::History {next:Some(cursor),..}] if cursor=="more")
+        );
+    }
+
+    #[test]
     fn history_reads_archived_agents_newest_first_with_upstream_labels() {
         let mut sidebar = SidebarRequests::default();
-        let request = sidebar.history_request();
+        let request =
+            sidebar.history_request(HistoryQuery::new("  foo ", Some("next".into()), None), true);
         let id = request_id(&request);
-        match &request {
-            SessionInboundMessage::FetchAgents(payload) => {
-                let filter = payload.filter.as_ref().expect("filter");
-                assert_eq!(filter.include_archived, Some(true));
-                assert!(payload.subscribe.is_none());
-            }
-            other => panic!("expected fetch_agents_request, got {other:?}"),
-        }
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["type"], "fetch_agent_history_request");
+        assert!(wire.get("filter").is_none());
+        assert_eq!(wire["search"], "foo");
+        assert_eq!(wire["page"], json!({"limit":200,"cursor":"next"}));
+        assert_eq!(
+            wire["sort"],
+            json!([{"key":"updated_at","direction":"desc"}])
+        );
+        let archived = serde_json::to_value(history_payload(HistoryQuery::new(
+            " ",
+            None,
+            Some("ws".into()),
+        )))
+        .unwrap();
+        assert_eq!(
+            archived["filter"],
+            json!({"workspaceId":"ws","archivedOnly":true,"excludeSubagents":true})
+        );
+        assert_eq!(archived["page"], json!({"limit":5}));
+        assert_eq!(
+            archived["sort"],
+            json!([{"key":"archived_at","direction":"desc"}])
+        );
+        assert!(archived.get("search").is_none());
         let agent = |id: &str, updated: &str, status: &str, archived: Option<&str>| {
             let mut agent: Value = serde_json::from_str(&fixture("agent_snapshot.json")).unwrap();
             agent["id"] = json!(id);
@@ -1407,6 +1566,7 @@ mod tests {
                 "agent": agent,
                 "project": {
                     "projectKey": "project",
+                    "workspaceName": archived.map(|_| "Workspace"),
                     "projectName": "Project",
                     "checkout": {
                         "cwd": "/repo", "isGit": false, "currentBranch": null, "remoteUrl": null,
@@ -1417,26 +1577,29 @@ mod tests {
         };
         let observed = sidebar
             .observe(&session(json!({
-                "type": "fetch_agents_response",
+                "type": "fetch_agent_history_response",
                 "payload": {
                     "requestId": id,
                     "entries": [
-                        agent("agt_old", "2026-12-01T00:00:00.000Z", "closed", Some("2026-12-02T00:00:00.000Z")),
                         agent("agt_new", "2026-12-12T05:07:57.000Z", "running", None),
+                        agent("agt_old", "2026-12-01T00:00:00.000Z", "closed", Some("2026-12-02T00:00:00.000Z")),
                     ],
-                    "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false }
+                    "pageInfo": { "nextCursor": "more", "prevCursor": null, "hasMore": true }
                 }
             })))
             .expect("history reply");
-        let [BridgeEvent::History { entries }] = observed.events.as_slice() else {
+        let [BridgeEvent::History { entries, next, .. }] = observed.events.as_slice() else {
             panic!("expected history, got {:?}", observed.events);
         };
+        assert_eq!(next.as_deref(), Some("more"));
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].agent_id, "agt_new");
         assert_eq!(entries[0].status_label, "実行中");
         assert_eq!(entries[0].title, "新しいセッション");
-        assert_eq!(entries[0].updated, "2026-12-12 05:07");
+        assert_eq!(entries[0].updated, "2026-12-12T05:07:57.000Z");
         assert!(!entries[0].archived);
+        assert!(!entries[0].has_workspace_placement);
+        assert!(entries[1].has_workspace_placement);
         assert_eq!(entries[1].agent_id, "agt_old");
         assert_eq!(entries[1].status_label, "クローズ");
         assert_eq!(entries[1].title, "Old work");

@@ -501,9 +501,10 @@ pub struct EditorTarget {
     pub label: String,
 }
 
-/// One row of the 履歴 list: an agent, archived or not (`fetch_agents` with archived).
+/// One row of the 履歴 list: an agent, archived or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
+    pub has_workspace_placement: bool,
     pub agent_id: String,
     pub workspace_id: Option<String>,
     pub title: String,
@@ -513,7 +514,7 @@ pub struct HistoryEntry {
     pub archived: bool,
     /// Where the agent ran.
     pub cwd: String,
-    /// When it last changed, for display.
+    /// Original updatedAt, including its time zone.
     pub updated: String,
 }
 
@@ -525,6 +526,40 @@ pub enum HistoryState {
     Loading,
     Loaded(Vec<HistoryEntry>),
     Failed(String),
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryControls {
+    pub search_supported: bool,
+    pub scene_now_ms: Option<i64>,
+    pub query: TextEdit,
+    pub due: Option<std::time::Instant>,
+    pub request: Option<String>,
+    pub next: Option<String>,
+    pub offset_minutes: i64,
+    pub archived_workspace: Option<String>,
+    pub archived_request: Option<String>,
+    pub archived: HistoryState,
+    pub reopening: Option<HistoryOpen>,
+}
+
+pub(crate) enum HistoryPhase {
+    Restoring {
+        workspace_id: String,
+        acknowledged: bool,
+    },
+    Refreshing,
+    AwaitingUpsert(String),
+    Refreshed,
+}
+
+pub(crate) struct HistoryOpen {
+    pub phase: HistoryPhase,
+    pub has_workspace_placement: bool,
+    pub request_id: String,
+    pub agent_id: String,
+
+    pub deadline: std::time::Instant,
 }
 
 /// The 検索 quick switcher (upstream command center) while it is open.
@@ -1082,6 +1117,7 @@ pub struct State {
     pub preferred_editor: Option<String>,
     /// The 履歴 page's list.
     pub history: HistoryState,
+    pub(crate) history_controls: HistoryControls,
     /// The 検索 overlay, while open.
     pub command_center: Option<CommandCenter>,
     /// Timeline tool rows and tool-call summaries the user expanded, by key.
@@ -1399,6 +1435,7 @@ impl Default for State {
             xcode_available: false,
             preferred_editor: Some("vscode".to_owned()),
             history: HistoryState::NotLoaded,
+            history_controls: Default::default(),
             command_center: None,
             timeline_expanded: BTreeSet::new(),
             turn_overlay: Default::default(),
@@ -1471,6 +1508,7 @@ impl State {
         self.usage_error = None;
         self.git_actions.clear();
         self.history = HistoryState::NotLoaded;
+        self.history_controls = Default::default();
         self.command_center = None;
         self.compose.reset_for_live();
     }
@@ -1483,6 +1521,16 @@ impl State {
             self.visible_error = Some(VisibleError {
                 title: "ワークスペースを作成できませんでした".to_owned(),
                 message: format!("The daemon connection was lost: {reason}"),
+            });
+        }
+        self.history_controls.request = None;
+        self.history_controls.due = None;
+        self.history_controls.archived_request = None;
+        self.history_controls.archived_workspace = None;
+        if self.history_controls.reopening.take().is_some() {
+            self.visible_error = Some(VisibleError {
+                title: "エージェントを開けませんでした".into(),
+                message: reason.to_owned(),
             });
         }
         if matches!(self.history, HistoryState::Loading) {
@@ -2754,6 +2802,7 @@ fn entry(
 /// clearing the agent selection when the workspace has no agents. Selecting the workspace that
 /// is already selected keeps its agent and active tab.
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
+    state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
         state.layout.explicit = true;
         if workspace_id == state.selected_workspace {
@@ -2777,6 +2826,7 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
 
 /// Selects an agent session after verifying that it belongs to its workspace.
 pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str) {
+    state.history_controls.reopening = None;
     let exists = state
         .workspaces
         .iter()
@@ -3374,6 +3424,7 @@ pub(crate) fn request_host_providers(state: &mut State) {
 /// `/settings` route redirects to `general` on desktop.
 pub(crate) fn open_settings(state: &mut State) {
     state.confirm_restart = false;
+    state.history_controls.reopening = None;
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
     state.page = Page::Settings;
@@ -3427,10 +3478,12 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
     state.confirm_restart = false;
+    state.history_controls.reopening = None;
     state.page = Page::Workspace;
 }
 
 fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
+    state.history_controls.reopening = None;
     state.open_menu = None;
     if state.selected_workspace().is_none() {
         return;
@@ -3481,6 +3534,7 @@ pub(crate) fn open_plugin_panel_tab(state: &mut State, plugin_id: &str, panel_id
 
 /// Activates one of the selected workspace's non-agent tabs.
 pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
+    state.history_controls.reopening = None;
     if state
         .selected_workspace_tabs()
         .contains(&WorkspaceTabSlot::Other(tab.clone()))

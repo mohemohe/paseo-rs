@@ -1,17 +1,20 @@
-//! Daemon-wide latest-state cursors for the workspace and project directories.
+//! Daemon-wide latest-state cursors for the agent, workspace and project directories.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use paseo_protocol::{
-    DirectorySyncMetadata, DirectorySyncMode, DirectorySyncReason, DirectorySyncRemoval,
-    DirectorySyncRequest, WorkspaceDescriptor, WorkspaceProjectDescriptor,
+    AgentDirectoryResponseEntry, DirectorySyncMetadata, DirectorySyncMode, DirectorySyncReason,
+    DirectorySyncRemoval, DirectorySyncRequest, WorkspaceDescriptor, WorkspaceProjectDescriptor,
 };
 
 const MAX_TOMBSTONES: usize = 5_000;
 
 pub(super) struct DirectorySync {
     generation: String,
+    // Serialize full storage reads with publications so an older snapshot
+    // cannot overwrite a mutation sequenced during the read.
+    pub agents: tokio::sync::Mutex<VersionedCollection<AgentDirectoryResponseEntry>>,
     pub workspaces: Mutex<VersionedCollection<WorkspaceDescriptor>>,
     pub projects: Mutex<VersionedCollection<WorkspaceProjectDescriptor>>,
 }
@@ -20,6 +23,7 @@ impl DirectorySync {
     pub fn new() -> Self {
         Self {
             generation: uuid::Uuid::new_v4().to_string(),
+            agents: tokio::sync::Mutex::new(VersionedCollection::new(|row| &row.agent.id)),
             workspaces: Mutex::new(VersionedCollection::new(|row| &row.id)),
             projects: Mutex::new(VersionedCollection::new(|row| &row.project_id)),
         }
@@ -101,6 +105,16 @@ impl<T: Clone + PartialEq> VersionedCollection<T> {
     // existing row after daemon startup. Its outbound frame still needs a seq.
     pub fn published_removal(&mut self, id: &str) -> u64 {
         self.remove(id).unwrap_or_else(|| self.record_removal(id))
+    }
+
+    pub fn republish(&mut self, id: &str) -> u64 {
+        if let Some(value) = self.values.get_mut(id) {
+            self.head += 1;
+            value.seq = self.head;
+            return self.head;
+        }
+        self.tombstones.retain(|entry| entry.id != id);
+        self.record_removal(id)
     }
 
     fn record_removal(&mut self, id: &str) -> u64 {
