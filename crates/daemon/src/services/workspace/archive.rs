@@ -377,12 +377,11 @@ impl WorkspaceService {
         let inner = Arc::clone(&self.inner);
         let key = project_id.to_owned();
         let records = tokio::task::spawn_blocking(move || {
-            if inner.projects.get(&key)?.is_none() {
-                return Err(std::io::Error::other(format!("Unknown project: {key}")));
-            }
+            // Registry removal is idempotent. Even with no project record,
+            // upstream still archives any active workspaces matching the ID.
             let mut records = inner.workspaces.list_active()?;
             records.retain(|record| record.project_id == key);
-            Ok(records)
+            Ok::<_, std::io::Error>(records)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -495,7 +494,7 @@ impl WorkspaceService {
             tokio::task::spawn_blocking(move || {
                 let project = inner.projects.get(&key).ok()??;
                 let active = inner.workspaces.list_active().ok()?;
-                empty_projects_from_records(&active, &[project], false)
+                empty_projects_from_records(&inner.paseo_home, &active, &[project], false)
                     .pop()
                     .map(Box::new)
             })

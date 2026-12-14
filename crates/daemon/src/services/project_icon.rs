@@ -1,13 +1,17 @@
 //! Custom icons are validated from their headers without decoding image pixels.
 
+use paseo_core::registry::ProjectRecord;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use paseo_protocol::ProjectIcon;
 use sha2::{Digest, Sha256};
 
 use crate::services::upload::base64_encode;
+
+#[path = "project_icon_search.rs"]
+mod search;
 
 const MAX_BYTES: usize = 512 * 1024;
 const SIZE_ERROR: &str = "Icon must be 512 KB or smaller";
@@ -34,8 +38,38 @@ pub(super) fn delete(home: &Path, id: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn read(home: &Path, id: &str) -> Option<ProjectIcon> {
-    let bytes = fs::read(path(home, id)).ok()?;
+pub(super) fn resolve(home: &Path, project: &ProjectRecord) -> Option<(&'static str, ProjectIcon)> {
+    if project.custom_icon_revision.is_some() {
+        return read(home, &project.project_id).map(|icon| ("custom", icon));
+    }
+    discover(home, Path::new(&project.root_path)).map(|icon| ("automatic", icon))
+}
+
+pub(super) fn revision(source: &str, icon: &ProjectIcon) -> String {
+    let hash = Sha256::new()
+        .chain_update(&icon.mime_type)
+        .chain_update([0])
+        .chain_update(&icon.data)
+        .finalize();
+    format!("{source}:{hash:x}")
+}
+
+fn bounded_read(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+fn read(home: &Path, id: &str) -> Option<ProjectIcon> {
+    let bytes = bounded_read(&path(home, id), MAX_BYTES)?;
     Some(ProjectIcon {
         mime_type: validate(&bytes).ok()?.to_owned(),
         data: base64_encode(&bytes),
@@ -74,20 +108,10 @@ fn validate(bytes: &[u8]) -> Result<&'static str, &'static str> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(SIZE_ERROR);
     }
-    let (mime, dimensions) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ("image/png", png_dimensions(bytes))
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        ("image/jpeg", jpeg_dimensions(&bytes[2..]))
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        ("image/gif", le_dimensions(&bytes[6..]))
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        ("image/webp", webp_dimensions(bytes))
-    } else if bytes.len() >= 22 && bytes.starts_with(&[0, 0, 1, 0]) && bytes[4..6] != [0, 0] {
-        // Like upstream, trust ICO containers with at least one directory entry.
-        return Ok("image/x-icon");
-    } else {
+    let (mime, dimensions) = detect(bytes);
+    if mime.is_empty() {
         return Err(FORMAT_ERROR);
-    };
+    }
     match dimensions {
         Some((width, height)) if width == height && (1..=1024).contains(&width) => Ok(mime),
         _ => Err(DIMENSION_ERROR),
@@ -139,4 +163,64 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         _ => None,
     }
+}
+
+fn detect(bytes: &[u8]) -> (&'static str, Option<(u32, u32)>) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("image/png", png_dimensions(bytes))
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        ("image/jpeg", jpeg_dimensions(&bytes[2..]))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("image/gif", le_dimensions(&bytes[6..]))
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        ("image/webp", webp_dimensions(bytes))
+    } else if bytes.len() >= 22 && bytes.starts_with(&[0, 0, 1, 0]) && bytes[4..6] != [0, 0] {
+        // Like upstream, trust ICO containers with at least one directory entry.
+        ("image/x-icon", Some((1, 1)))
+    } else {
+        ("", None)
+    }
+}
+
+pub(super) fn discover(home: &Path, root: &Path) -> Option<ProjectIcon> {
+    let path = search::find(home, root)?;
+    let bytes = bounded_read(&path, 32 * 1024)?;
+    let data = ico_png(&bytes).unwrap_or(&bytes);
+    let mime = match detect(data) {
+        ("", _) if path.extension()? == "svg" => "image/svg+xml",
+        ("", _) if path.extension()? == "ico" => "image/x-icon",
+        (mime, Some((w, h))) if w == h => mime,
+        _ => return None,
+    };
+    Some(ProjectIcon {
+        mime_type: mime.to_owned(),
+        data: base64_encode(data),
+    })
+}
+
+// Native clients can render PNG frames even when they cannot decode ICO.
+fn ico_png(bytes: &[u8]) -> Option<&[u8]> {
+    let [0, 0, 1, 0, lo, hi, entries @ ..] = bytes else {
+        return None;
+    };
+    entries
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take(u16::from_le_bytes([*lo, *hi]) as usize)
+        .filter_map(|entry| {
+            let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+            let frame = bytes.get(offset..offset.checked_add(size)?)?;
+            let width = if entry[0] == 0 {
+                256
+            } else {
+                u16::from(entry[0])
+            };
+            frame
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+                .then_some((width, frame))
+        })
+        .max_by_key(|(width, _)| *width)
+        .map(|(_, frame)| frame)
 }

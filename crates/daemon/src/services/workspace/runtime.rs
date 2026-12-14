@@ -108,17 +108,19 @@ impl WorkspaceService {
         sync: Option<DirectorySyncRequest>,
     ) {
         let inner = Arc::clone(&self.inner);
-        let projects = tokio::task::spawn_blocking(move || inner.projects.list_all())
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result.map_err(|error| error.to_string()));
+        let projects = tokio::task::spawn_blocking(move || {
+            inner.projects.list_active().map(|projects| {
+                projects
+                    .iter()
+                    .map(|project| project_descriptor(&inner.paseo_home, project))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result.map_err(|error| error.to_string()));
         match projects {
             Ok(projects) => {
-                let projects: Vec<_> = projects
-                    .iter()
-                    .filter(|project| project.archived_at.as_option().is_none())
-                    .map(project_descriptor)
-                    .collect();
                 let (projects, sync) = if let Some(cursor) = sync {
                     let directory = &self.inner.directory;
                     let (entries, metadata) = directory

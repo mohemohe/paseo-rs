@@ -154,3 +154,59 @@ async fn label_edit_errors_are_correlated_and_leave_the_catalog_unchanged() {
     assert_eq!(before["sync"], after["sync"]);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn catch_up_removes_cached_labels_recolored_before_delete_or_rename() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let created = client.request(
+        json!({"type":"workspace.create.request","source":{"kind":"directory","path":dir.path()}}),
+        "workspace.create.response",
+    ).await;
+    for name in ["Deleted", "Old"] {
+        client.request(
+            json!({"type":"workspace.label.assignment.set.request","workspaceId":created["workspace"]["id"],
+                "label":{"name":name,"color":"red"},"assigned":true}),
+            "workspace.label.assignment.set.response",
+        ).await;
+    }
+    let snapshot = client
+        .request(json!({"type":"workspace.label.list.request"}), LIST)
+        .await;
+    assert_eq!(snapshot["labels"].as_array().unwrap().len(), 2);
+    let cursor = &snapshot["sync"];
+    let seq = cursor["headSeq"].as_u64().unwrap();
+    for name in ["Deleted", "Old"] {
+        client
+            .request(
+                json!({"type":"workspace.label.update.request","name":name,"color":"blue"}),
+                UPDATE,
+            )
+            .await;
+    }
+    client
+        .request(
+            json!({"type":"workspace.label.delete.request","name":"Deleted"}),
+            DELETE,
+        )
+        .await;
+    client
+        .request(
+            json!({"type":"workspace.label.update.request","name":"Old","newName":"New"}),
+            UPDATE,
+        )
+        .await;
+    let changes = client.request(
+        json!({"type":"workspace.label.list.request","sync":{"generation":cursor["generation"],"afterSeq":seq}}),
+        LIST,
+    ).await;
+    assert_eq!(changes["labels"], json!([{"name":"New","color":"blue"}]));
+    assert_eq!(changes["sync"]["headSeq"], seq + 4);
+    assert_eq!(
+        changes["sync"]["removals"],
+        json!([{"name":"Deleted","seq":seq+3},{"name":"Old","seq":seq+4}])
+    );
+    daemon.shutdown().await.unwrap();
+}

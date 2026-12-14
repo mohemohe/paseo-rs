@@ -271,20 +271,32 @@ async fn custom_icon_round_trip_validation_and_automatic() {
     let project = &client.event("project.update").await["project"];
     let rev = &project["projectCustomIconRevision"];
     uuid::Uuid::parse_str(rev.as_str().unwrap()).unwrap();
-    assert_eq!(project["projectIconRevision"], *rev);
+    let hash = Sha256::digest(format!("image/png\0{PNG}"));
+    assert_eq!(project["projectIconRevision"], format!("custom:{hash:x}"));
+    let favicon = dir.path().join("favicon.png");
+    std::fs::copy(&file, &favicon).unwrap();
+    let automatic = format!("automatic:{hash:x}");
     assert_eq!(
         client.projects().await[0]["projectCustomIconRevision"],
         *rev
     );
     let expected = json!({"data":PNG,"mimeType":"image/png"});
     assert_eq!(client.icon(id).await, expected);
+    std::fs::create_dir(dir.path().join("public")).unwrap();
+    let svg = dir.path().join("public/favicon.svg");
+    std::fs::write(&svg, "<svg/>").unwrap();
     let legacy = client
         .request(
             json!({"type":"project_icon_request","cwd":ws["workspaceDirectory"]}),
             "project_icon_response",
         )
         .await;
-    assert_eq!(legacy["icon"], expected, "{legacy}");
+    assert_eq!(
+        legacy["icon"],
+        json!({"mimeType":"image/svg+xml","data":"PHN2Zy8+"}),
+        "{legacy}"
+    );
+    std::fs::remove_file(svg).unwrap();
     let oversized = format!("{}{}", &PNG[..PNG.len() - 4], "AAAA".repeat(175_000));
     for data in [RECTANGLE, "Z2FyYmFnZQ==", &oversized] {
         let reply = client.set_icon(id, upload(data)).await;
@@ -298,7 +310,11 @@ async fn custom_icon_round_trip_validation_and_automatic() {
     );
     let cleared = &client.event("project.update").await["project"];
     assert!(cleared["projectCustomIconRevision"].is_null());
-    assert!(cleared["projectIconRevision"].is_null());
+    assert_eq!(cleared["projectIconRevision"], automatic);
+    assert_eq!(client.projects().await[0]["projectIconRevision"], automatic);
+    assert_eq!(client.icon(id).await, expected);
+    std::fs::write(favicon, vec![0; 32 * 1024 + 1]).unwrap();
+    assert!(client.projects().await[0]["projectIconRevision"].is_null());
     assert!(client.icon(id).await.is_null());
     assert!(!file.exists());
     daemon.shutdown().await.unwrap();
@@ -314,8 +330,9 @@ async fn remove_archives_workspaces_and_preserves_files() {
     let mut client = Client::connect(&daemon, json!({"owned_subscriptions":true})).await;
     let ws = client.directory(dir.path()).await;
     let id = &ws["projectId"];
-    assert_eq!(client.set_icon(id, upload(PNG)).await["accepted"], true);
     client.subscribe().await;
+    assert_eq!(client.set_icon(id, upload(PNG)).await["accepted"], true);
+    assert_eq!(client.event("project.update").await["kind"], "upsert");
     client
         .request(
             json!({"type":"fetch_workspaces_request","subscribe":{}}),
@@ -347,8 +364,73 @@ async fn remove_archives_workspaces_and_preserves_files() {
     assert!(!icon_file(home.path(), id).exists());
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "keep");
     let missing = client.remove(id).await;
-    assert_eq!(missing["accepted"], false);
-    assert!(missing["error"].is_string());
+    assert_eq!(missing["accepted"], true, "{missing}");
+    assert_eq!(missing["removedWorkspaceIds"], json!([]));
+    assert_eq!(missing.get("error"), Some(&Value::Null));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_preserves_clean_daemon_owned_worktree_and_registration() {
+    fn git(path: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-b", "main"]);
+    std::fs::write(root.join("marker"), "keep").unwrap();
+    git(root, &["add", "marker"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "root",
+        ],
+    );
+
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let reply = client
+        .request(
+            json!({"type":"workspace.create.request","source":{
+                "kind":"worktree","cwd":root,"worktreeSlug":"preserved"
+            }}),
+            "workspace.create.response",
+        )
+        .await;
+    assert!(reply["error"].is_null(), "{reply}");
+    let ws = &reply["workspace"];
+    let path = Path::new(ws["workspaceDirectory"].as_str().unwrap());
+    assert!(paseo_core::workspace_provisioning::has_paseo_worktree_metadata(path));
+    assert!(git(path, &["status", "--porcelain"]).is_empty());
+    let registrations = || git(root, &["worktree", "list", "--porcelain"]);
+    let before = registrations();
+    let entry = format!("worktree {}", path.canonicalize().unwrap().display());
+    assert!(before.lines().any(|line| line == entry), "{before}");
+
+    let removed = client.remove(&ws["projectId"]).await;
+    assert_eq!(removed["accepted"], true, "{removed}");
+    assert_eq!(removed["removedWorkspaceIds"], json!([ws["id"]]));
+    assert_eq!(
+        std::fs::read_to_string(path.join("marker")).unwrap(),
+        "keep"
+    );
+    assert_eq!(registrations(), before);
     daemon.shutdown().await.unwrap();
 }
 

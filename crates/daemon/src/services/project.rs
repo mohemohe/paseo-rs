@@ -4,7 +4,7 @@ use paseo_protocol::{
     ProjectIcon, ProjectIconGetRequest, ProjectIconGetResponsePayload, ProjectIconRequest,
     ProjectIconResponsePayload, ProjectIconSetRequest, ProjectIconSetResponsePayload,
     ProjectIconSource, ProjectRemoveRequest, ProjectRemoveResponsePayload, ProjectRenameRequest,
-    ProjectRenameResponsePayload, SessionOutboundMessage,
+    ProjectRenameResponsePayload, SessionOutboundMessage, WorkspaceProjectDescriptor,
 };
 use std::path::Path;
 
@@ -14,6 +14,10 @@ use crate::services::DaemonServices;
 
 #[path = "project_icon.rs"]
 mod icon;
+
+pub(super) fn icon_revision(home: &Path, project: &ProjectRecord) -> Option<String> {
+    icon::resolve(home, project).map(|(source, icon)| icon::revision(source, &icon))
+}
 
 fn active_project(inner: &WorkspaceServiceInner, id: &str) -> Result<ProjectRecord, String> {
     inner
@@ -29,13 +33,13 @@ impl WorkspaceService {
         &self,
         id: &str,
         edit: impl FnOnce(&Path, &mut ProjectRecord) -> Result<(), String> + Send + 'static,
-    ) -> Result<ProjectRecord, String> {
+    ) -> Result<WorkspaceProjectDescriptor, String> {
         let inner = self.inner.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut project = active_project(&inner, &id)?;
             edit(&inner.paseo_home, &mut project)?;
-            inner
+            let updated = inner
                 .projects
                 .update_with(&id, |p| {
                     p.custom_name = project.custom_name;
@@ -43,15 +47,16 @@ impl WorkspaceService {
                     p.updated_at = iso8601_utc_now();
                 })
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Project not found".to_owned())
+                .ok_or_else(|| "Project not found".to_owned())?;
+            Ok(project_descriptor(&inner.paseo_home, &updated))
         })
         .await
         .map_err(|e| e.to_string())?
     }
 
-    async fn project_changed(&self, project: ProjectRecord) {
-        let id = project.project_id.clone();
-        publish_project(&self.inner, &id, Some(project_descriptor(&project))).await;
+    async fn project_changed(&self, descriptor: WorkspaceProjectDescriptor) {
+        let id = descriptor.project_id.clone();
+        publish_project(&self.inner, &id, Some(descriptor)).await;
         let registry = self.inner.workspaces.clone();
         let Ok(Ok(workspaces)) = tokio::task::spawn_blocking(move || registry.list_active()).await
         else {
@@ -89,7 +94,7 @@ impl WorkspaceService {
                 custom_name: result
                     .as_ref()
                     .ok()
-                    .and_then(|p| p.custom_name.clone())
+                    .and_then(|p| p.project_custom_name.as_value().cloned())
                     .into(),
                 error: result.as_ref().err().cloned().into(),
             }),
@@ -137,39 +142,13 @@ impl WorkspaceService {
 
     async fn read_icon(&self, lookup: IconLookup) -> Result<Option<ProjectIcon>, String> {
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            let project = match lookup {
-                IconLookup::Id(id) => active_project(&inner, &id)?,
-                IconLookup::Cwd(cwd) => {
-                    if cwd.is_empty() {
-                        return Err("cwd is required".to_owned());
-                    }
-                    let workspace = inner
-                        .workspaces
-                        .list_active()
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .find(|ws| ws.cwd == cwd);
-                    let Some(project) = inner
-                        .projects
-                        .list_active()
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .find(|p| {
-                            p.root_path == cwd
-                                || workspace
-                                    .as_ref()
-                                    .is_some_and(|ws| ws.project_id == p.project_id)
-                        })
-                    else {
-                        return Ok(None);
-                    };
-                    project
-                }
-            };
-            Ok(project
-                .custom_icon_revision
-                .and_then(|_| icon::read(&inner.paseo_home, &project.project_id)))
+        tokio::task::spawn_blocking(move || match lookup {
+            IconLookup::Id(id) => {
+                let project = active_project(&inner, &id)?;
+                Ok(icon::resolve(&inner.paseo_home, &project).map(|(_, icon)| icon))
+            }
+            IconLookup::Cwd(cwd) if cwd.is_empty() => Err("cwd is required".to_owned()),
+            IconLookup::Cwd(cwd) => Ok(icon::discover(&inner.paseo_home, Path::new(&cwd))),
         })
         .await
         .map_err(|e| e.to_string())?

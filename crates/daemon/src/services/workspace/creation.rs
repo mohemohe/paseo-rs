@@ -14,7 +14,7 @@ use paseo_core::atomic_file::write_json_file_atomic;
 use paseo_core::private_files::write_new_private_file_atomic;
 use paseo_protocol::{
     CreationFailedStage, CreationKind, CreationPhase, CreationSnapshot, CreationSubscribeRequest,
-    CreationSubscribeResponsePayload, CreationUpdatePayload, RequiredNullable,
+    CreationSubscribeResponsePayload, CreationUpdatePayload, DaemonPermission, RequiredNullable,
     SessionOutboundMessage,
 };
 use serde::{Deserialize, Serialize};
@@ -197,7 +197,7 @@ pub(super) async fn forward(
     outbound: OutboundSender,
     subscription_id: Option<String>,
     mut revision: Option<u64>,
-) {
+) -> Option<u64> {
     while let Some(snapshot) = updates.recv().await {
         if revision.is_some_and(|seen| snapshot.revision <= seen) {
             continue;
@@ -214,6 +214,7 @@ pub(super) async fn forward(
             break;
         }
     }
+    revision
 }
 
 impl WorkspaceService {
@@ -240,7 +241,11 @@ impl WorkspaceService {
                     return;
                 }
             };
-            Some((ids, self.inner.creations.observe(&identity)))
+            // Read-only clients still get a snapshot and a releasable ID.
+            let stream = ctx
+                .has_any_permission(&[DaemonPermission::WorkspaceManage])
+                .then(|| self.inner.creations.observe(&identity));
+            Some((ids, stream))
         };
         let inner = self.inner.clone();
         let slot = format!("creation:{identity}");
@@ -260,7 +265,7 @@ impl WorkspaceService {
             .filter(|_| error.is_none())
             .map(|(ids, _)| ids.response_id.clone());
         let mut resume = None;
-        if let Some((ids, (registration, updates))) = observation
+        if let Some((ids, stream)) = observation
             && error.is_none()
         {
             let outbound = ctx.subscription_outbound(&ids.id);
@@ -269,7 +274,9 @@ impl WorkspaceService {
             let (start, ready) = tokio::sync::oneshot::channel();
             resume = Some(start);
             let task = tokio::spawn(async move {
-                let _registration = registration;
+                let Some((_registration, updates)) = stream else {
+                    return;
+                };
                 if ready.await.is_ok() {
                     tokio::select! {
                         _ = disconnect.wait_for(|closed| *closed) => {},

@@ -44,7 +44,7 @@ use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::workspace::WorkspaceDescriptor;
 use paseo_protocol::{
     AgentSnapshot, CreationFailedStage, CreationKind, CreationPhase, CreationSnapshot,
-    DaemonPermission, DirectorySyncMetadata, FetchWorkspacesRequestPayload,
+    CreationUpdatePayload, DaemonPermission, DirectorySyncMetadata, FetchWorkspacesRequestPayload,
     FetchWorkspacesResponsePayload, PageInfo, ProjectUpdatePayload, RequiredNullable,
     SessionEventSubscription, SessionOutboundMessage, WorkspaceCreateRequestPayload,
     WorkspaceCreateResponsePayload, WorkspaceCreateSource, WorkspaceDirectoryFilter,
@@ -656,7 +656,17 @@ async fn run_create_request(
             if let Some((registration, task)) = progress {
                 // Close the queue and flush every milestone before the reply.
                 drop(registration);
-                let _ = task.await;
+                // A completed receipt replay performs no writes. Notify only
+                // the requesting operation, leaving other observers untouched.
+                if matches!(task.await, Ok(None)) && snapshot.phase == CreationPhase::Completed {
+                    ctx.send_session(SessionOutboundMessage::WorkspaceCreateUpdate {
+                        payload: Box::new(CreationUpdatePayload {
+                            subscription_id: None,
+                            snapshot: snapshot.clone(),
+                        }),
+                    })
+                    .await;
+                }
             }
             ctx.send_session(SessionOutboundMessage::WorkspaceCreateResponse {
                 payload: Box::new(WorkspaceCreateResponsePayload {
@@ -822,16 +832,20 @@ async fn announce_project(inner: &WorkspaceServiceInner, project_id: &str) {
         return;
     }
     let projects = inner.projects.clone();
+    let home = inner.paseo_home.clone();
     let id = project_id.to_owned();
-    let project = tokio::task::spawn_blocking(move || projects.get(&id))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
-    let Some(project) = project.filter(|project| project.archived_at.as_option().is_none()) else {
-        return;
-    };
-    publish_project(inner, project_id, Some(project_descriptor(&project))).await;
+    let descriptor = tokio::task::spawn_blocking(move || {
+        projects
+            .get(&id)
+            .ok()
+            .flatten()
+            .filter(|project| project.archived_at.as_option().is_none())
+            .map(|project| project_descriptor(&home, &project))
+    })
+    .await;
+    if let Ok(Some(project)) = descriptor {
+        publish_project(inner, project_id, Some(project)).await;
+    }
 }
 
 /// A missing descriptor denotes an explicit removal, including empty projects.
@@ -2082,14 +2096,19 @@ fn list_workspaces_blocking(
     {
         Vec::new()
     } else {
-        empty_projects_from_records(&workspaces, &projects, include_background)
-            .into_iter()
-            .filter(|project| {
-                project_id_filter
-                    .filter(|filter| !filter.is_empty())
-                    .is_none_or(|filter| project.project_id == filter)
-            })
-            .collect()
+        empty_projects_from_records(
+            &inner.paseo_home,
+            &workspaces,
+            &projects,
+            include_background,
+        )
+        .into_iter()
+        .filter(|project| {
+            project_id_filter
+                .filter(|filter| !filter.is_empty())
+                .is_none_or(|filter| project.project_id == filter)
+        })
+        .collect()
     };
 
     Ok(ListingPage {
@@ -2171,6 +2190,7 @@ pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
 }
 
 fn empty_projects_from_records(
+    home: &Path,
     workspaces: &[WorkspaceRecord],
     projects: &[ProjectRecord],
     include_background: bool,
@@ -2189,12 +2209,12 @@ fn empty_projects_from_records(
             project.archived_at.as_option().is_none()
                 && !project_ids_with_active.contains(project.project_id.as_str())
         })
-        .map(project_descriptor)
+        .map(|project| project_descriptor(home, project))
         .collect()
 }
 
-/// Upstream `buildProjectDescriptor` (custom project icons are not served).
-fn project_descriptor(project: &ProjectRecord) -> WorkspaceProjectDescriptor {
+/// Upstream `buildProjectDescriptor`.
+fn project_descriptor(home: &Path, project: &ProjectRecord) -> WorkspaceProjectDescriptor {
     WorkspaceProjectDescriptor {
         project_id: project.project_id.clone(),
         project_key: project.project_key.clone(),
@@ -2207,7 +2227,7 @@ fn project_descriptor(project: &ProjectRecord) -> WorkspaceProjectDescriptor {
             Some(value) => OptionalNullable::Value(value.clone()),
             None => OptionalNullable::Null,
         },
-        project_icon_revision: project.custom_icon_revision.clone(),
+        project_icon_revision: project::icon_revision(home, project),
         project_root_path: project.root_path.clone(),
         project_kind: match project.kind {
             paseo_core::registry::ProjectKind::Git => paseo_protocol::ProjectKind::Git,

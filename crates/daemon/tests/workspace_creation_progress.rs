@@ -79,11 +79,40 @@ async fn embedded_prompt_emits_each_persisted_revision_before_the_reply() {
 }
 
 #[tokio::test]
+async fn completed_replay_sends_the_stored_snapshot_only_to_the_retrying_operation() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut creator = Client::connect(&daemon, None).await;
+    let mut request = json!({
+        "type":"workspace.create.request","idempotencyKey":"replay",
+        "source":{"kind":"directory","path":dir.path()}
+    });
+    let result = creator.request(request.clone(), CREATE).await;
+    assert_eq!(result["creation"]["phase"], "completed");
+    let mut observer = Client::connect(&daemon, None).await;
+    let stored = observer.request(observe("replay"), SUBSCRIBE).await;
+    assert_eq!(stored["snapshot"], result["creation"]);
+    request["subscribe"] = json!(true);
+    let retry = creator.request(request, CREATE).await;
+    assert_eq!(retry["creation"], result["creation"]);
+    assert_eq!(progress(&creator), vec![&result["creation"]]);
+    observer.request(observe("replay"), SUBSCRIBE).await;
+    assert!(progress(&observer).is_empty());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn unknown_receipts_are_nullable_and_only_live_subscriptions_receive_updates() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;
-    let mut observer = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
+    let mut reader = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
+    let mut observer =
+        Client::connect(&daemon, Some(json!(["workspace.read", "workspace.manage"]))).await;
+    let lookup = reader.request(observe("future"), SUBSCRIBE).await;
+    assert!(lookup["subscriptionId"].is_string());
+    assert_eq!(lookup.get("snapshot"), Some(&Value::Null));
     let mut creator = Client::connect(&daemon, None).await;
     let mut once = observe("future");
     once["subscribe"] = json!(false);
@@ -114,7 +143,8 @@ async fn unknown_receipts_are_nullable_and_only_live_subscriptions_receive_updat
         assert_eq!(frame["revision"], revision);
         assert_eq!(frame["phase"], *phase);
     }
-    let stored = observer.request(once, SUBSCRIBE).await;
+    let stored = reader.request(once, SUBSCRIBE).await;
+    assert!(progress(&reader).is_empty());
     assert_eq!(stored["snapshot"], result["creation"]);
     assert!(stored.get("subscriptionId").is_none());
     assert!(progress(&observer).is_empty());

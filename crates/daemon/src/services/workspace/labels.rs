@@ -91,16 +91,16 @@ impl LabelState {
                     };
                     if let Some(name) = previous {
                         let key = workspace_label_key(name);
-                        if upserts.remove(&key).is_none() {
-                            let removal = WorkspaceLabelSyncRemoval {
-                                name: name.clone(),
-                                seq: base + index as u64 + 1,
-                            };
-                            let entry = removals
-                                .entry(key)
-                                .or_insert_with(|| (index, removal.clone()));
-                            entry.1 = removal;
-                        }
+                        // An earlier upsert may have edited a label already cached at the cursor.
+                        upserts.remove(&key);
+                        let removal = WorkspaceLabelSyncRemoval {
+                            name: name.clone(),
+                            seq: base + index as u64 + 1,
+                        };
+                        let entry = removals
+                            .entry(key)
+                            .or_insert_with(|| (index, removal.clone()));
+                        entry.1 = removal;
                     }
                     if let Change::Upsert(label, _) = change {
                         let key = workspace_label_key(&label.name);
@@ -647,10 +647,16 @@ mod tests {
         assert!(catch_up.is_empty());
         assert_eq!(
             metadata.removals,
-            vec![WorkspaceLabelSyncRemoval {
-                name: "Old".into(),
-                seq: 1
-            }]
+            vec![
+                WorkspaceLabelSyncRemoval {
+                    name: "Old".into(),
+                    seq: 1
+                },
+                WorkspaceLabelSyncRemoval {
+                    name: "NEW NAME".into(),
+                    seq: 4
+                }
+            ]
         );
         let (labels, meta) = state.synchronize(Some(WorkspaceLabelSyncCursor {
             generation: state.generation.clone(),
