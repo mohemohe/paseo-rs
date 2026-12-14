@@ -28,6 +28,9 @@ use crate::home::{
 };
 use crate::output::{CliError, QuietId, print_output, print_table};
 
+#[path = "agent_manage.rs"]
+pub mod agent_manage;
+
 const SEND_DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn command() -> Command {
@@ -37,10 +40,13 @@ pub fn command() -> Command {
         .arg_required_else_help(true)
         .subcommands(shortcut_commands())
         .subcommand(reload_command())
+        .subcommand(agent_manage::mode_command())
+        .subcommand(agent_manage::update_command())
 }
 
 pub fn shortcut_commands() -> Vec<Command> {
     vec![
+        agent_manage::inspect_command(),
         ls_command(),
         run_command(),
         send_command(),
@@ -477,7 +483,8 @@ pub async fn run_shortcut(
         "reload" => reload_agent(submatches, global).await,
         "stop" => stop_agent(submatches, global).await,
         "wait" => wait_agent(submatches, global).await,
-        "inspect" | "logs" | "attach" => Err(CliError::unknown("not implemented")),
+        "inspect" | "mode" | "update" => agent_manage::run(name, submatches, global).await,
+        "logs" | "attach" => Err(CliError::unknown("not implemented")),
         _ => Err(CliError::unknown("unknown agent subcommand")),
     }
 }
