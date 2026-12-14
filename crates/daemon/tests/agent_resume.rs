@@ -1,6 +1,9 @@
 //! Claude launch arguments and resuming stored agents through the daemon, driven by the fake
 //! Claude CLI. Every test uses a temporary PASEO_HOME and a port-0 listener.
 
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -29,18 +32,8 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
-
 fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
-    let path = fake_claude_path();
+    let path = fake_claude::find().ok();
     if path.is_none() {
         eprintln!(
             "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
@@ -534,6 +527,7 @@ async fn send_expecting_resume_failure(addr: SocketAddr, agent_id: &str) -> (Str
                 Some(false),
                 "a failed resume must reject the message: {message}"
             );
+            assert_eq!(message["payload"]["errorCode"], "agent_resume_failed");
             send_error = message
                 .pointer("/payload/error")
                 .and_then(Value::as_str)

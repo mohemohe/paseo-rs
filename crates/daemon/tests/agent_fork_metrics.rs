@@ -285,6 +285,31 @@ async fn projected_boundaries_and_fork_permissions() {
 }
 
 #[tokio::test]
+async fn explicit_resume_and_refresh_require_workspace_write() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut hub = Client::connect(&daemon, Some(json!(["hub.execute"]))).await;
+    let mut writer = Client::connect(&daemon, Some(json!(["workspace.write"]))).await;
+    // Invalid inputs distinguish reaching the handler from rejection by the router.
+    for (body, code) in [
+        (
+            json!({"type":"resume_agent_request","handle":null}),
+            "agent_resume_failed",
+        ),
+        (
+            json!({"type":"refresh_agent_request","agentId":"missing"}),
+            "agent_refresh_failed",
+        ),
+    ] {
+        let denied = hub.request(body.clone(), "rpc_error").await;
+        assert_eq!(denied["code"], "access_denied");
+        let handled = writer.request(body, "rpc_error").await;
+        assert_eq!(handled["code"], code);
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_fork_cursor_expires_on_retirement() {
     let home = tempfile::tempdir().unwrap();
     seed(

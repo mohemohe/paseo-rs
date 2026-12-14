@@ -555,13 +555,7 @@ pub(super) async fn relaunch(
     agent_id: &str,
     session: &mut ClaudeAgentSession,
 ) -> Result<(), String> {
-    let storage = inner.storage.clone();
-    let lookup_id = agent_id.to_owned();
-    let record = tokio::task::spawn_blocking(move || storage.get(&lookup_id))
-        .await
-        .map_err(|error| format!("agent storage task failed: {error}"))?
-        .map_err(io_error_message)?
-        .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+    let record = load_agent_record(&inner, agent_id).await?;
     let selection = match session
         .session_id()
         .or_else(|| stored_resume_session_id(&record))
@@ -572,11 +566,7 @@ pub(super) async fn relaunch(
     let (spec, settings) = claude_launch_for_record(inner.clone(), &record, selection)
         .await
         .map_err(|(_, error)| error)?;
-    let _ = session.close().await;
-    // Closing stops the process's output, so nothing arrives after this drain.
-    while let Some(event) = session.try_next_event() {
-        handle_session_event(inner.clone(), agent_id, event, false).await;
-    }
+    retire_provider(inner.clone(), agent_id, session).await;
     let mut relaunched = ClaudeAgentSession::start(spec)
         .await
         .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
@@ -587,9 +577,41 @@ pub(super) async fn relaunch(
         // Queued successors dispatched to the retired process died with it: no terminal event
         // will ever name them, so they must not keep the agent running.
         live.queued_successor_turns.clear();
+        live.pending_turn_ids.clear();
     }
-    eprintln!("agent config: relaunched Claude session with new settings: agent_id={agent_id}");
+    eprintln!("relaunched Claude session: agent_id={agent_id}");
     Ok(())
+}
+
+/// Drain the retiring process before starting its replacement, even when that launch
+/// will fail. No terminal event here may dispatch a queued successor on this process.
+pub(super) async fn retire_provider(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+) {
+    let mut unsettled = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    let _ = session.close().await;
+    while let Some(event) = session.try_next_event() {
+        if is_terminal_turn_event(&event) {
+            unsettled = false;
+        }
+        handle_session_event(inner.clone(), agent_id, event, false).await;
+    }
+    if unsettled {
+        // Upstream forceSettleTimedOutRun: the interrupted turn outlasted the deadline.
+        handle_session_event(
+            inner,
+            agent_id,
+            AgentStreamEvent::TurnCanceled {
+                provider: "claude".to_owned(),
+                turn_id: None,
+                reason: "interrupted".to_owned(),
+            },
+            false,
+        )
+        .await;
+    }
 }
 
 /// Which request a config change answers.

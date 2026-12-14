@@ -3,6 +3,7 @@ mod config;
 mod fork_context;
 mod history;
 mod prompt;
+mod resume;
 mod turn_metrics;
 mod workspace_actions;
 mod workspace_create;
@@ -100,6 +101,8 @@ pub(crate) enum AgentRequest {
     },
     FetchList(Box<FetchAgentsRequestPayload>),
     Send(Box<SendAgentMessageRequestPayload>),
+    Resume(Box<paseo_protocol::ResumeAgentRequestPayload>),
+    Refresh(Box<paseo_protocol::RefreshAgentRequestPayload>),
     Cancel {
         request_id: Option<String>,
         agent_id: String,
@@ -273,8 +276,12 @@ enum SessionCommand {
         respond: oneshot::Sender<Result<(), String>>,
     },
     /// Dispatch what the queue holds; the actor answers once it has taken the queue.
+    FlushPersistedQueue,
     FlushQueue {
         done: oneshot::Sender<QueueFlushOutcome>,
+    },
+    Refresh {
+        respond: oneshot::Sender<Result<(), String>>,
     },
     Interrupt {
         respond: oneshot::Sender<Result<(), String>>,
@@ -477,6 +484,8 @@ impl AgentService {
             } => self.handle_fetch(ctx, request_id, agent_id).await,
             AgentRequest::FetchList(payload) => self.handle_fetch_list(ctx, *payload).await,
             AgentRequest::Send(payload) => self.handle_send(ctx, *payload).await,
+            AgentRequest::Resume(payload) => self.handle_resume(ctx, *payload).await,
+            AgentRequest::Refresh(payload) => self.handle_refresh(ctx, *payload).await,
             AgentRequest::Cancel {
                 request_id,
                 agent_id,
@@ -672,7 +681,7 @@ impl AgentService {
                 }
                 AgentCreateReplyKind::Legacy => {
                     let agent_id = snapshot.id.clone();
-                    Self::send_legacy_create_status(
+                    Self::send_agent_status_reply(
                         ctx,
                         AgentCreatedStatusPayload {
                             status: AgentCreatedStatusLiteral,
@@ -731,7 +740,7 @@ impl AgentService {
         error_code: &str,
     ) {
         let error = error.into();
-        Self::send_legacy_create_status(
+        Self::send_agent_status_reply(
             ctx,
             AgentCreateFailedStatusPayload {
                 status: AgentCreateFailedStatusLiteral,
@@ -745,9 +754,8 @@ impl AgentService {
             .await;
     }
 
-    async fn send_legacy_create_status(ctx: &SessionContext, payload: impl Serialize + Send) {
-        let payload =
-            serde_json::to_value(payload).expect("legacy agent create status payloads serialize");
+    async fn send_agent_status_reply(ctx: &SessionContext, payload: impl Serialize + Send) {
+        let payload = serde_json::to_value(payload).expect("agent status payloads serialize");
         let frame = json!({
             "type": "session",
             "message": {
@@ -1292,9 +1300,7 @@ impl AgentService {
                 ctx,
                 &request_id,
                 &request.agent_id,
-                false,
-                None,
-                RequiredNullable::value(error),
+                Err(SendAgentError::Rejected(error)),
             )
             .await;
             return;
@@ -1308,9 +1314,7 @@ impl AgentService {
                     ctx,
                     &request_id,
                     &request.agent_id,
-                    false,
-                    None,
-                    RequiredNullable::value(error),
+                    Err(SendAgentError::Rejected(error)),
                 )
                 .await;
                 return;
@@ -1322,9 +1326,7 @@ impl AgentService {
                 ctx,
                 &request_id,
                 &request.agent_id,
-                false,
-                None,
-                RequiredNullable::value(resolution.error),
+                Err(SendAgentError::Rejected(resolution.error)),
             )
             .await;
             return;
@@ -1351,47 +1353,7 @@ impl AgentService {
                 .unwrap_or(AgentActiveTurnBehavior::Interrupt);
             send_direct_message(inner.clone(), &agent_id, &request, behavior).await
         };
-        match result {
-            Ok(queued) => {
-                send_agent_message_response(
-                    ctx,
-                    &request_id,
-                    &agent_id,
-                    true,
-                    queued,
-                    RequiredNullable::null(),
-                )
-                .await;
-            }
-            Err(SendAgentError::Resume(error)) => {
-                error.log(&agent_id);
-                let message = error.client_message();
-                // Upstream `handleAgentRunError` (session.ts:2062) reports the failed send in
-                // the activity log as well as in the send response.
-                ctx.send_activity_log_error(format!("Failed to send agent message: {message}"))
-                    .await;
-                send_agent_message_response(
-                    ctx,
-                    &request_id,
-                    &agent_id,
-                    false,
-                    None,
-                    RequiredNullable::value(message),
-                )
-                .await;
-            }
-            Err(SendAgentError::Rejected(error)) => {
-                send_agent_message_response(
-                    ctx,
-                    &request_id,
-                    &agent_id,
-                    false,
-                    None,
-                    RequiredNullable::value(error),
-                )
-                .await;
-            }
-        }
+        send_agent_message_response(ctx, &request_id, &agent_id, result).await;
     }
 
     async fn handle_cancel(
@@ -1446,24 +1408,18 @@ impl AgentService {
         let resolution = resolve_agent_identifier(&records, identifier);
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
-        let commands = session_command_sender(inner.clone(), &agent_id)
-            .await
-            .ok_or_else(|| format!("Agent {agent_id} is not running"))?;
-        let (respond, response) = oneshot::channel();
-        commands
-            .send(SessionCommand::Interrupt { respond })
-            .await
-            .map_err(|_| "Agent session is no longer running".to_owned())?;
-        response
-            .await
-            .map_err(|_| "Agent session stopped before the interrupt completed".to_owned())??;
+        if let Some(commands) = session_command_sender(inner.clone(), &agent_id).await {
+            let (respond, response) = oneshot::channel();
+            commands
+                .send(SessionCommand::Interrupt { respond })
+                .await
+                .map_err(|_| "Agent session is no longer running".to_owned())?;
+            response
+                .await
+                .map_err(|_| "Agent session stopped before the interrupt completed".to_owned())??;
+        }
 
-        let records = load_agent_records(inner.clone()).await?;
-        let record = records
-            .iter()
-            .find(|record| record.id == agent_id)
-            .cloned()
-            .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+        let record = load_agent_record(&inner, &agent_id).await?;
         Ok(snapshot_from_record_live(inner.clone(), &record).await)
     }
 
@@ -1604,7 +1560,12 @@ impl AgentService {
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
         let commands = session_command_sender(inner.clone(), &agent_id)
             .await
-            .ok_or_else(|| format!("Agent {agent_id} is not running"))?;
+            .ok_or_else(|| {
+                ClaudeError::UnknownPermission {
+                    id: request_id.to_owned(),
+                }
+                .to_string()
+            })?;
         let (respond, outcome) = oneshot::channel();
         commands
             .send(SessionCommand::Permission {
@@ -2147,20 +2108,34 @@ async fn send_agent_message_response(
     ctx: &SessionContext,
     request_id: &str,
     agent_id: &str,
-    accepted: bool,
-    queued: Option<QueuedSendReceipt>,
-    error: RequiredNullable<String>,
+    result: Result<Option<QueuedSendReceipt>, SendAgentError>,
 ) {
+    let (queued, error, error_code) = match result {
+        Ok(queued) => (queued, None, None),
+        Err(SendAgentError::Rejected(error)) => (None, Some(error), None),
+        Err(SendAgentError::Resume(error)) => {
+            error.log(agent_id);
+            let message = error.client_message();
+            ctx.send_activity_log_error(format!("Failed to send agent message: {message}"))
+                .await;
+            (
+                None,
+                Some(message),
+                Some(AGENT_RESUME_FAILED_CODE.to_owned()),
+            )
+        }
+    };
     ctx.send_session(SessionOutboundMessage::SendAgentMessageResponse {
         payload: Box::new(SendAgentMessageResponsePayload {
             request_id: request_id.to_owned(),
             agent_id: agent_id.to_owned(),
-            accepted,
+            accepted: error.is_none(),
+            error_code,
             delivery_status: queued.as_ref().map(|_| QueuedDeliveryStatus::Queued),
             message_id: queued.as_ref().map(|receipt| receipt.message_id.clone()),
             active_turn_behavior: queued.as_ref().map(|receipt| receipt.behavior),
             guidance: queued.as_ref().map(|receipt| receipt.guidance.clone()),
-            error,
+            error: RequiredNullable::from(error),
         }),
     })
     .await;
@@ -2998,6 +2973,7 @@ async fn session_command_sender(
         .lock()
         .await
         .get(agent_id)
+        .filter(|session| !session.commands.is_closed())
         .map(|session| session.commands.clone())
 }
 
@@ -3171,8 +3147,25 @@ async fn ensure_agent_session(
     agent_id: &str,
 ) -> Result<mpsc::Sender<SessionCommand>, AgentResumeError> {
     loop {
-        match live_session(&inner, agent_id).await {
-            LiveSession::Open(commands) => return Ok(commands),
+        let outcome = match live_session(&inner, agent_id).await {
+            LiveSession::Open(commands) => {
+                // A refresh retains the actor while it replaces Claude. Sends and resumes
+                // arriving meanwhile must see the outcome, including a failed restart.
+                let pending = inner
+                    .state
+                    .lock()
+                    .await
+                    .pending_loads
+                    .get(agent_id)
+                    .map(|load| load.subscribe());
+                let Some(pending) = pending else {
+                    if commands.is_closed() {
+                        continue;
+                    }
+                    return Ok(commands);
+                };
+                pending
+            }
             LiveSession::Closing {
                 generation,
                 torn_down,
@@ -3180,27 +3173,33 @@ async fn ensure_agent_session(
                 wait_for_session_teardown(&inner, agent_id, generation, torn_down).await;
                 continue;
             }
-            LiveSession::Absent => {}
-        }
-        let mut outcome = join_agent_load(inner.clone(), agent_id).await;
-        let settled = outcome
-            .wait_for(Option::is_some)
-            .await
-            .ok()
-            .and_then(|outcome| outcome.clone());
-        return settled.unwrap_or_else(|| {
+            LiveSession::Absent => join_agent_load(inner.clone(), agent_id, None).await,
+        };
+        return wait_for_agent_load(outcome).await;
+    }
+}
+
+async fn wait_for_agent_load(
+    mut outcome: watch::Receiver<Option<AgentLoadOutcome>>,
+) -> AgentLoadOutcome {
+    outcome
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|outcome| outcome.clone())
+        .unwrap_or_else(|| {
             Err(AgentResumeError::new(
                 AgentResumeFailureReason::ClaudeLaunchFailed,
                 "agent load stopped before it settled",
             ))
-        });
-    }
+        })
 }
 
 /// Subscribes to the agent's load in flight, or starts one.
 async fn join_agent_load(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
+    refresh: Option<mpsc::Sender<SessionCommand>>,
 ) -> watch::Receiver<Option<AgentLoadOutcome>> {
     let mut state = inner.state.lock().await;
     if let Some(pending) = state.pending_loads.get(agent_id) {
@@ -3214,7 +3213,7 @@ async fn join_agent_load(
     drop(state);
     // The load runs on its own task: a caller that goes away does not abandon the callers
     // that share its load.
-    tokio::spawn(run_agent_load(inner, agent_id.to_owned(), outcome));
+    tokio::spawn(run_agent_load(inner, agent_id.to_owned(), outcome, refresh));
     receiver
 }
 
@@ -3222,13 +3221,24 @@ async fn run_agent_load(
     inner: Arc<AgentServiceInner>,
     agent_id: String,
     outcome: Arc<watch::Sender<Option<AgentLoadOutcome>>>,
+    refresh: Option<mpsc::Sender<SessionCommand>>,
 ) {
     let lifecycle = agent_lifecycle_lock(inner.clone(), &agent_id).await;
     let guard = lifecycle.lock().await;
     let loaded = loop {
         // A create or an earlier load may have registered the session meanwhile.
         match live_session(&inner, &agent_id).await {
-            LiveSession::Open(commands) => break Ok(commands),
+            LiveSession::Open(commands) => {
+                // Only restart the actor the refresh found. A replacement already loaded
+                // while we waited for the lifecycle lock satisfies the request.
+                if refresh
+                    .as_ref()
+                    .is_some_and(|old| old.same_channel(&commands))
+                {
+                    break resume::refresh_live_session(&inner, &agent_id, commands).await;
+                }
+                break Ok(commands);
+            }
             LiveSession::Closing {
                 generation,
                 torn_down,
@@ -3349,19 +3359,6 @@ async fn resume_agent_session(
             AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
         })?;
 
-    // The resumed session is idle until a prompt arrives; record that before the monitor can
-    // report anything newer for it.
-    if let Some(record) = update_agent_status(
-        inner.clone(),
-        agent_id,
-        Some(paseo_core::agent_storage::AgentStatus::Idle),
-        None,
-        None,
-    )
-    .await
-    {
-        broadcast_agent_status(inner.clone(), agent_id, record).await;
-    }
     let commands = spawn_session_monitor(
         inner,
         agent_id.to_owned(),
@@ -4132,6 +4129,19 @@ async fn persist_agent_record(
         .map_err(|error| format!("agent storage task failed: {error}"))?
 }
 
+async fn load_agent_record(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+) -> Result<StoredAgentRecord, String> {
+    let storage = inner.storage.clone();
+    let lookup_id = agent_id.to_owned();
+    tokio::task::spawn_blocking(move || storage.get(&lookup_id))
+        .await
+        .map_err(|error| format!("agent storage task failed: {error}"))?
+        .map_err(io_error_message)?
+        .ok_or_else(|| format!("Agent not found: {agent_id}"))
+}
+
 async fn load_agent_records(
     inner: Arc<AgentServiceInner>,
 ) -> Result<Vec<StoredAgentRecord>, String> {
@@ -4749,7 +4759,9 @@ async fn spawn_session_monitor(
     internal: bool,
 ) -> mpsc::Sender<SessionCommand> {
     let (commands, monitor) =
-        spawn_held_session_monitor(inner, agent_id, session, internal, None).await;
+        spawn_held_session_monitor(inner.clone(), agent_id.clone(), session, internal, None).await;
+    // Publish a live snapshot before the monitor can report anything newer.
+    resume::publish_idle_session(inner, &agent_id).await;
     monitor.release();
     commands
 }
@@ -4815,6 +4827,15 @@ async fn spawn_held_session_monitor(
     (commands, SessionMonitorRelease(registered))
 }
 
+fn is_terminal_turn_event(event: &AgentStreamEvent) -> bool {
+    matches!(
+        event,
+        AgentStreamEvent::TurnCompleted { .. }
+            | AgentStreamEvent::TurnFailed { .. }
+            | AgentStreamEvent::TurnCanceled { .. }
+    )
+}
+
 enum SessionIo {
     Command(Option<SessionCommand>),
     Event(Option<AgentStreamEvent>),
@@ -4841,7 +4862,12 @@ async fn monitor_session(
                     return;
                 };
                 let archive = matches!(command, SessionCommand::Archive);
-                let flush = handle_session_command(inner, &agent_id, &mut session, command).await;
+                let flush =
+                    handle_session_command(inner, &agent_id, &mut session, command, &mut commands)
+                        .await;
+                if commands.is_closed() {
+                    break;
+                }
                 if archive {
                     // The caller owns the final archive status and timestamp.
                     return;
@@ -4850,12 +4876,7 @@ async fn monitor_session(
             }
             SessionIo::Command(None) => break,
             SessionIo::Event(Some(event)) => {
-                let terminal = matches!(
-                    event,
-                    AgentStreamEvent::TurnCompleted { .. }
-                        | AgentStreamEvent::TurnFailed { .. }
-                        | AgentStreamEvent::TurnCanceled { .. }
-                );
+                let terminal = is_terminal_turn_event(&event);
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
@@ -4935,6 +4956,7 @@ async fn handle_session_command(
     agent_id: &str,
     session: &mut ClaudeAgentSession,
     command: SessionCommand,
+    commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> Option<oneshot::Sender<QueueFlushOutcome>> {
     match command {
         SessionCommand::Archive => {
@@ -4981,7 +5003,26 @@ async fn handle_session_command(
             let _ = respond.send(result.map(drop));
             None
         }
+        SessionCommand::FlushPersistedQueue => {
+            // Already accepted before shutdown, so no waiting sender can settle a failure.
+            flush_agent_queue(inner, agent_id, session, &mut None).await;
+            None
+        }
         SessionCommand::FlushQueue { done } => Some(done),
+        SessionCommand::Refresh { respond } => {
+            // The actor processes no other commands or turn-end queue flushes while the
+            // old turn settles. Unlike cancel, refresh leaves durable hold flags intact.
+            let result = resume::refresh_provider(inner, agent_id, session).await;
+            let result = if provider_session_live(session) {
+                result
+            } else {
+                // Make the failed actor unavailable before publishing the failure.
+                commands.close();
+                result.and(Err("Claude session stopped during refresh".into()))
+            };
+            let _ = respond.send(result);
+            None
+        }
         SessionCommand::Interrupt { respond } => {
             if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
                 note_queue_stop(inner.clone(), agent_id).await;
@@ -5090,16 +5131,19 @@ async fn relaunch_after_interrupt(
     if !config::restart_needed(&inner, agent_id).await {
         return Ok(());
     }
+    settle_and_relaunch(inner, agent_id, session).await
+}
+
+async fn settle_and_relaunch(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + INTERRUPT_SETTLEMENT_TIMEOUT;
     while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         match tokio::time::timeout_at(deadline, session.next_event()).await {
             Ok(Some(event)) => {
-                let terminal = matches!(
-                    event,
-                    AgentStreamEvent::TurnCompleted { .. }
-                        | AgentStreamEvent::TurnFailed { .. }
-                        | AgentStreamEvent::TurnCanceled { .. }
-                );
+                let terminal = is_terminal_turn_event(&event);
                 let terminal_provider_in_turn = terminal
                     && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
                 handle_session_event(inner.clone(), agent_id, event, terminal_provider_in_turn)
@@ -5109,23 +5153,7 @@ async fn relaunch_after_interrupt(
             Ok(None) | Err(_) => break,
         }
     }
-    let unsettled = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-    config::relaunch(inner.clone(), agent_id, session).await?;
-    if unsettled {
-        // Upstream `forceSettleTimedOutRun`: the run that never ended is settled as canceled.
-        handle_session_event(
-            inner,
-            agent_id,
-            AgentStreamEvent::TurnCanceled {
-                provider: "claude".to_owned(),
-                turn_id: None,
-                reason: "interrupted".to_owned(),
-            },
-            false,
-        )
-        .await;
-    }
-    Ok(())
+    config::relaunch(inner, agent_id, session).await
 }
 
 async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> Result<(), String> {
@@ -6651,6 +6679,33 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn sends_and_refreshes_share_the_live_actors_pending_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let (commands, mut actor) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        let first = join_agent_load(inner.clone(), LIFECYCLE_AGENT, Some(commands.clone())).await;
+        let Some(SessionCommand::Refresh { respond }) = bounded(actor.commands.recv()).await else {
+            panic!("expected the live actor to receive refresh");
+        };
+        let send = spawn_ensure(&inner);
+        let second = join_agent_load(inner.clone(), LIFECYCLE_AGENT, Some(commands.clone())).await;
+        wait_for_load_waiters(&inner, 3).await;
+        respond.send(Ok(())).unwrap();
+        for outcome in [first, second] {
+            let loaded = bounded(wait_for_agent_load(outcome)).await.unwrap();
+            assert!(loaded.same_channel(&commands));
+        }
+        assert!(
+            bounded(send)
+                .await
+                .unwrap()
+                .unwrap()
+                .same_channel(&commands)
+        );
+        assert!(actor.commands.is_empty());
     }
 
     fn failed_launch() -> AgentLoadOutcome {

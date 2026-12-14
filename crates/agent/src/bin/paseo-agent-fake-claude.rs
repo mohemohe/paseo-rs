@@ -180,7 +180,17 @@ fn run() -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         write_json(&directory.join("env.json"), &recorded_env())?;
-        File::create(directory.join("stdin.jsonl")).map_err(|error| error.to_string())?;
+        let log = directory.join("stdin.jsonl");
+        if script == "interrupt" && log.exists() {
+            // Preserve earlier launches while keeping stdin.jsonl specific to this launch.
+            let mut launch = 1;
+            while directory.join(format!("stdin-{launch}.jsonl")).exists() {
+                launch += 1;
+            }
+            fs::rename(&log, directory.join(format!("stdin-{launch}.jsonl")))
+                .map_err(|error| error.to_string())?;
+        }
+        File::create(log).map_err(|error| error.to_string())?;
     }
 
     let stdin = io::stdin();

@@ -2282,6 +2282,29 @@ pub struct AgentPersistenceHandle {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct ResumeAgentRequestPayload {
+    /// Missing and null handles are reported by the daemon.
+    #[serde(default)]
+    pub handle: Option<AgentPersistenceHandle>,
+    /// Partial AgentSessionConfig.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub overrides: Option<serde_json::Map<String, Value>>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAgentRequestPayload {
+    pub agent_id: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentRuntimeInfo {
     pub provider: String,
     pub session_id: RequiredNullable<String>,
@@ -3599,6 +3622,8 @@ pub struct SendAgentMessageResponsePayload {
     )]
     pub guidance: Option<String>,
     pub error: RequiredNullable<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -6033,6 +6033,7 @@ mod protocol_error_tests {
                 request_id: "request-1".to_owned(),
                 agent_id: "agent-1".to_owned(),
                 accepted: false,
+                error_code: None,
                 delivery_status: None,
                 message_id: None,
                 active_turn_behavior: None,

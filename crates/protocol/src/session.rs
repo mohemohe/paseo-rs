@@ -497,6 +497,10 @@ pub enum SessionInboundMessage {
     },
     #[serde(rename = "send_agent_message_request")]
     SendAgentMessage(Box<SendAgentMessageRequestPayload>),
+    #[serde(rename = "resume_agent_request")]
+    ResumeAgent(Box<ResumeAgentRequestPayload>),
+    #[serde(rename = "refresh_agent_request")]
+    RefreshAgent(Box<RefreshAgentRequestPayload>),
     #[serde(rename = "cancel_agent_request")]
     CancelAgent {
         #[serde(
@@ -1356,6 +1360,89 @@ pub struct AgentCreatedStatusPayload {
     pub agent_id: String,
     pub request_id: String,
     pub agent: Box<AgentSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentResumedStatusLiteral;
+impl Serialize for AgentResumedStatusLiteral {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("agent_resumed")
+    }
+}
+impl<'de> Deserialize<'de> for AgentResumedStatusLiteral {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "agent_resumed" {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom("expected agent_resumed"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResumedStatusPayload {
+    pub status: AgentResumedStatusLiteral,
+    pub agent_id: String,
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeline_size: Option<u64>,
+    pub agent: Box<AgentSnapshot>,
+}
+
+impl AgentResumedStatusPayload {
+    pub fn from_status_value(value: &Value) -> Option<Self> {
+        Self::deserialize(value).ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentRefreshedStatusLiteral;
+impl Serialize for AgentRefreshedStatusLiteral {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("agent_refreshed")
+    }
+}
+impl<'de> Deserialize<'de> for AgentRefreshedStatusLiteral {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "agent_refreshed" {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom("expected agent_refreshed"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRefreshedStatusPayload {
+    pub status: AgentRefreshedStatusLiteral,
+    pub agent_id: String,
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeline_size: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub history_diverged: Option<bool>,
+}
+
+impl AgentRefreshedStatusPayload {
+    pub fn from_status_value(value: &Value) -> Option<Self> {
+        Self::deserialize(value).ok()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -2851,6 +2938,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "fetch_workspaces_request"
                         | "fetch_agent_request"
                         | "send_agent_message_request"
+                        | "resume_agent_request"
+                        | "refresh_agent_request"
                         | "cancel_agent_request"
                         | "agent_permission_response"
                         | "agent.timeline.set_subscription.request"
@@ -3235,6 +3324,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id),
         SessionInboundMessage::UsageListReports(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),

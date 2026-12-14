@@ -1,0 +1,292 @@
+//! Explicit Claude session resume and refresh (upstream session.ts).
+use super::*;
+use paseo_protocol::{
+    AgentPersistenceHandle, AgentRefreshedStatusLiteral, AgentRefreshedStatusPayload,
+    AgentResumedStatusLiteral, AgentResumedStatusPayload, RefreshAgentRequestPayload,
+    ResumeAgentRequestPayload,
+};
+
+impl AgentService {
+    pub(super) async fn handle_resume(
+        &self,
+        ctx: &SessionContext,
+        request: ResumeAgentRequestPayload,
+    ) {
+        let missing_handle = request.handle.is_none();
+        match self.resume_by_handle(ctx, &request).await {
+            Ok(status) => Self::send_agent_status_reply(ctx, status).await,
+            Err(error) => {
+                ctx.send_rpc_error(
+                    request.request_id,
+                    Some("resume_agent_request".into()),
+                    &error,
+                    Some(AGENT_RESUME_FAILED_CODE.into()),
+                )
+                .await;
+                ctx.send_activity_log_error(if missing_handle {
+                    error
+                } else {
+                    format!("{AGENT_RESUME_FAILED_PREFIX} {error}")
+                })
+                .await;
+            }
+        }
+    }
+
+    async fn resume_by_handle(
+        &self,
+        ctx: &SessionContext,
+        request: &ResumeAgentRequestPayload,
+    ) -> Result<AgentResumedStatusPayload, String> {
+        let handle = request
+            .handle
+            .clone()
+            .ok_or("Unable to resume agent: missing persistence handle")?;
+        if request
+            .overrides
+            .as_ref()
+            .is_some_and(|options| !options.is_empty())
+        {
+            return Err("Resume overrides are not supported".into());
+        }
+        let inner = self.inner.clone();
+        let storage = inner.storage.clone();
+        let agent_id = tokio::task::spawn_blocking(move || matching_agent(&storage, &handle))
+            .await
+            .map_err(|error| format!("agent storage task failed: {error}"))??;
+        register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
+        let already_live = matches!(live_session(&inner, &agent_id).await, LiveSession::Open(_));
+        let commands = ensure_agent_session(inner.clone(), &agent_id)
+            .await
+            .map_err(|error| error.message)?;
+        if !already_live {
+            let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
+        }
+        let record = load_agent_record(&inner, &agent_id).await?;
+        let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
+        // A newly loaded session publishes its idle state during registration.
+        if already_live {
+            broadcast_agent_upsert(inner.clone(), record, None).await;
+        }
+        Ok(AgentResumedStatusPayload {
+            status: AgentResumedStatusLiteral,
+            timeline_size: Some(timeline_size(&inner, &agent_id).await?),
+            agent_id,
+            request_id: request.request_id.clone(),
+            agent: Box::new(snapshot),
+        })
+    }
+
+    pub(super) async fn handle_refresh(
+        &self,
+        ctx: &SessionContext,
+        request: RefreshAgentRequestPayload,
+    ) {
+        match self.refresh_agent(ctx, &request.agent_id).await {
+            Ok((agent_id, size)) => {
+                Self::send_agent_status_reply(
+                    ctx,
+                    AgentRefreshedStatusPayload {
+                        status: AgentRefreshedStatusLiteral,
+                        agent_id,
+                        request_id: request.request_id,
+                        timeline_size: Some(size),
+                        history_diverged: None,
+                    },
+                )
+                .await
+            }
+            Err(error) => {
+                ctx.send_rpc_error(
+                    request.request_id,
+                    Some("refresh_agent_request".into()),
+                    &error,
+                    Some("agent_refresh_failed".into()),
+                )
+                .await;
+                ctx.send_activity_log_error(format!("Failed to refresh agent: {error}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn refresh_agent(
+        &self,
+        ctx: &SessionContext,
+        identifier: &str,
+    ) -> Result<(String, u64), String> {
+        let inner = self.inner.clone();
+        let records = load_agent_records(inner.clone()).await?;
+        let resolution = resolve_agent_identifier(&records, identifier);
+        let agent_id = resolution.resolved.ok_or(resolution.error)?;
+        register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
+        if let LiveSession::Open(commands) = live_session(&inner, &agent_id).await {
+            let outcome = join_agent_load(inner.clone(), &agent_id, Some(commands)).await;
+            wait_for_agent_load(outcome)
+                .await
+                .map_err(|error| error.message)?;
+        } else {
+            if records
+                .iter()
+                .find(|record| record.id == agent_id)
+                .and_then(stored_resume_session_id)
+                .is_none()
+            {
+                return Err(format!(
+                    "Agent {agent_id} cannot be refreshed because it lacks persistence"
+                ));
+            }
+            let commands = ensure_agent_session(inner.clone(), &agent_id)
+                .await
+                .map_err(|error| error.message)?;
+            let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
+        }
+        let size = timeline_size(&inner, &agent_id).await?;
+        Ok((agent_id, size))
+    }
+}
+
+fn matching_agent(
+    storage: &AgentStorage,
+    handle: &AgentPersistenceHandle,
+) -> Result<String, String> {
+    storage
+        .list_by_provider_session(&handle.provider, &handle.session_id)
+        .map_err(io_error_message)?
+        .into_iter()
+        .filter(|record| record.provider == handle.provider)
+        .max_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        })
+        .map(|record| record.id)
+        .ok_or_else(|| {
+            format!(
+                "No stored agent matches Claude session {}",
+                handle.session_id
+            )
+        })
+}
+
+async fn timeline_size(inner: &AgentServiceInner, agent_id: &str) -> Result<u64, String> {
+    let scope = TimelineScope::root(agent_id.to_owned());
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        let head = create_sqlite_timeline_backend(database)
+            .head(&scope)
+            .map_err(|error| error.to_string())?;
+        u64::try_from(head.map_or(0, |head| head.size)).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// Called by the shared load task under the lifecycle lock, never by the actor itself.
+pub(super) async fn refresh_live_session(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    commands: mpsc::Sender<SessionCommand>,
+) -> AgentLoadOutcome {
+    let (respond, response) = oneshot::channel();
+    let result = if commands
+        .send(SessionCommand::Refresh { respond })
+        .await
+        .is_ok()
+    {
+        response
+            .await
+            .unwrap_or_else(|_| Err("Agent session stopped before the refresh completed".into()))
+    } else {
+        Err("Agent session is no longer running".into())
+    };
+    if let Err(error) = result {
+        if let LiveSession::Closing {
+            generation,
+            torn_down,
+        } = live_session(inner, agent_id).await
+        {
+            wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+        }
+        return Err(AgentResumeError::new(
+            AgentResumeFailureReason::ClaudeLaunchFailed,
+            error,
+        ));
+    }
+    Ok(commands)
+}
+
+pub(super) async fn refresh_provider(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+) -> Result<(), String> {
+    interrupt_active_turn(session).await?;
+    if let Err(error) = settle_and_relaunch(inner.clone(), agent_id, session).await {
+        // Launch preparation can fail before relaunch closes the retiring process.
+        if provider_session_live(session) {
+            config::retire_provider(inner, agent_id, session).await;
+        }
+        return Err(error);
+    }
+    publish_idle_session(inner.clone(), agent_id).await;
+    flush_agent_queue(inner, agent_id, session, &mut None).await;
+    Ok(())
+}
+
+pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id: &str) {
+    if let Some(record) = update_agent_status(
+        inner.clone(),
+        agent_id,
+        Some(paseo_core::agent_storage::AgentStatus::Idle),
+        None,
+        None,
+    )
+    .await
+    {
+        broadcast_agent_status(inner, agent_id, record).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paseo_core::agent_storage::AgentPersistenceHandle as StoredHandle;
+
+    #[test]
+    fn matches_current_session_or_native_handle_by_update_then_creation_time() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = AgentStorage::new(home.path());
+        let handle = AgentPersistenceHandle {
+            provider: "claude".into(),
+            session_id: "wanted".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        for (id, created, updated) in [
+            ("older", "01", "04"),
+            ("latest", "02", "04"),
+            ("newer", "03", "03"),
+            ("previous", "05", "05"),
+            ("other", "06", "06"),
+        ] {
+            let date = |day: &str| format!("2026-01-{day}T00:00:00.000Z");
+            let mut record = StoredAgentRecord::minimal(id, "claude", "/tmp", date(created));
+            record.updated_at = date(updated);
+            let mut persistence = StoredHandle::new("claude", "wanted");
+            match id {
+                "latest" => {
+                    persistence.session_id = "saved".into();
+                    persistence.native_handle = StoredOptionalNullable::Value(json!("wanted"));
+                }
+                "previous" => {
+                    record.previous_sessions = Some(vec![persistence]);
+                    persistence = StoredHandle::new("claude", "current");
+                }
+                "other" => record.provider = "other".into(),
+                _ => {}
+            }
+            record.persistence = StoredOptionalNullable::Value(persistence);
+            storage.upsert(record).unwrap();
+        }
+        assert_eq!(matching_agent(&storage, &handle).unwrap(), "latest");
+    }
+}
