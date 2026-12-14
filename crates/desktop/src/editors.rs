@@ -4,7 +4,8 @@
 //! workspace directory with macOS `open`, off the UI thread.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 
 use crate::state::EditorTarget;
 
@@ -78,7 +79,7 @@ pub(crate) fn detect_editors() -> Vec<EditorTarget> {
 
 /// Opens `path` in the editor `editor_id` with macOS `open`. The child is reaped on its own
 /// thread so the UI never waits for it.
-pub(crate) fn launch(editor_id: &str, path: &str) -> Result<(), String> {
+pub(crate) fn launch(editor_id: &str, path: &str) -> Result<Receiver<Result<(), String>>, String> {
     let spec = EDITORS
         .iter()
         .find(|spec| spec.id == editor_id)
@@ -86,16 +87,44 @@ pub(crate) fn launch(editor_id: &str, path: &str) -> Result<(), String> {
     if !Path::new(path).is_dir() {
         return Err(format!("The workspace directory does not exist: {path}"));
     }
-    let mut child = workspace_command(spec.application, Path::new(path))
+    launch_command(
+        workspace_command(spec.application, Path::new(path)),
+        spec.label,
+    )
+}
+
+fn launch_command(
+    mut command: Command,
+    label: &str,
+) -> Result<Receiver<Result<(), String>>, String> {
+    let child = command
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Could not start {}: {error}", spec.label))?;
+        .map_err(|error| format!("Could not start {label}: {error}"))?;
+    let (send, receive) = mpsc::channel();
     std::thread::Builder::new()
         .name("paseo-desktop-open-editor".to_owned())
         .spawn(move || {
-            let _ = child.wait();
+            let result = child
+                .wait_with_output()
+                .map_err(|error| error.to_string())
+                .and_then(|output| {
+                    if output.status.success() {
+                        return Ok(());
+                    }
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    Err(if !stderr.trim().is_empty() {
+                        stderr.trim().to_owned()
+                    } else if let Some(code) = output.status.code() {
+                        format!("open exited with status {code}")
+                    } else {
+                        "open was terminated by a signal".to_owned()
+                    })
+                });
+            let _ = send.send(result);
         })
-        .map_err(|error| format!("Could not watch {}: {error}", spec.label))?;
-    Ok(())
+        .map_err(|error| format!("Could not watch {label}: {error}"))?;
+    Ok(receive)
 }
 
 /// Opens an `https` link in the default browser with macOS `open` (upstream
@@ -209,6 +238,35 @@ pub(crate) fn open_folder(path: String) -> std::io::Result<std::sync::mpsc::Rece
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_script(script: &str) -> Result<(), String> {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        launch_command(command, "test").unwrap().recv().unwrap()
+    }
+
+    #[test]
+    fn reports_trimmed_stderr() {
+        assert_eq!(run_script("echo boom >&2; exit 3").unwrap_err(), "boom");
+    }
+
+    #[test]
+    fn reports_status_without_stderr() {
+        assert_eq!(
+            run_script("exit 3").unwrap_err(),
+            "open exited with status 3"
+        );
+    }
+
+    #[test]
+    fn reports_success() {
+        assert_eq!(run_script("true"), Ok(()));
+    }
+
+    #[test]
+    fn reports_spawn_failure_immediately() {
+        assert!(launch_command(Command::new("/definitely/missing/editor"), "test").is_err());
+    }
 
     #[test]
     fn finder_opens_bundle_directories_explicitly() {

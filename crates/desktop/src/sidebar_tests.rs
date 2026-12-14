@@ -582,6 +582,23 @@ fn git_split_button_is_hidden_without_git_data() {
 }
 
 #[test]
+fn open_in_editor_shows_async_failure_while_another_launch_is_pending() {
+    let mut state = State::default();
+    let (first, pending) = std::sync::mpsc::channel();
+    let (second, failed) = std::sync::mpsc::channel();
+    state.pending_editors.extend([pending, failed]);
+    second.send(Err("boom".to_owned())).unwrap();
+    assert!(sidebar_actions::poll_editor_launches(&mut state));
+    assert_eq!(state.pending_editors.len(), 1);
+    first.send(Ok(())).unwrap();
+    assert!(!sidebar_actions::poll_editor_launches(&mut state));
+    assert!(state.pending_editors.is_empty());
+    let error = state.visible_error.unwrap();
+    assert_eq!(error.title, "ワークスペースを開けませんでした");
+    assert_eq!(error.message, "boom");
+}
+
+#[test]
 fn open_in_editor_uses_the_chosen_editor() {
     let mut rt = runtime(State::default());
     rt.click("workspace-open-in-editor-caret");

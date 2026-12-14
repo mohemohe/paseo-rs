@@ -809,6 +809,7 @@ pub struct State {
     pub expanded_groups: BTreeSet<String>,
     /// The open workspace row context menu.
     pub row_menu: Option<RowMenu>,
+    pub(crate) pending_editors: Vec<Receiver<Result<(), String>>>,
     pub(crate) row_actions: crate::sidebar_rows::RowActions,
     pub(crate) labels: crate::sidebar_labels::Labels,
     pub(crate) archive: crate::sidebar_archive::ArchiveState,
@@ -1080,6 +1081,7 @@ impl Default for State {
             ],
             expanded_groups: BTreeSet::new(),
             row_menu: None,
+            pending_editors: Vec::new(),
             row_actions: crate::sidebar_rows::RowActions::mock(),
             labels: Default::default(),
             archive: Default::default(),

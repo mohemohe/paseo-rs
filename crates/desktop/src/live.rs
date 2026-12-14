@@ -50,6 +50,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = composer::drain_picked_files(state);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
+    changed |= crate::sidebar_actions::poll_editor_launches(state);
+    if !state.pending_editors.is_empty() {
+        tx.wake_after(Duration::from_millis(50));
+    }
     let mut stick_timeline_to_bottom = false;
     loop {
         let next = state

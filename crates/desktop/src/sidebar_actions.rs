@@ -909,12 +909,39 @@ pub(crate) fn open_in_editor(state: &mut State) {
             .push(MockOutgoingAction::OpenInEditorRequested { editor_id, path });
         return;
     }
-    if let Err(message) = editors::launch(&editor_id, &path) {
-        state.visible_error = Some(VisibleError {
-            title: "ワークスペースを開けませんでした".to_owned(),
-            message,
-        });
+    match editors::launch(&editor_id, &path) {
+        Ok(result) => state.pending_editors.push(result),
+        Err(message) => show_editor_error(state, message),
     }
+}
+
+fn show_editor_error(state: &mut State, message: String) {
+    state.visible_error = Some(VisibleError {
+        title: "ワークスペースを開けませんでした".to_owned(),
+        message,
+    });
+}
+
+pub(crate) fn poll_editor_launches(state: &mut State) -> bool {
+    use std::sync::mpsc::TryRecvError;
+
+    let mut errors = Vec::new();
+    state.pending_editors.retain(|result| {
+        match result.try_recv() {
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => {
+                errors.push("Editor launch worker disconnected".to_owned())
+            }
+            Ok(Err(message)) => errors.push(message),
+            Ok(Ok(())) => {}
+        }
+        false
+    });
+    if errors.is_empty() {
+        return false;
+    }
+    show_editor_error(state, errors.join("\n"));
+    true
 }
 
 /// Upstream `sidebar-help-menu.tsx` `DISCORD_URL`.
