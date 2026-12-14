@@ -31,6 +31,9 @@ pub mod state;
 mod tab_menu;
 pub mod theme;
 pub mod timeline;
+mod tracks;
+#[cfg(test)]
+mod tracks_tests;
 mod view;
 mod workspace_switcher;
 

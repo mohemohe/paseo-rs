@@ -2338,6 +2338,22 @@ fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
 }
 
 #[test]
+fn missing_context_usage_frees_toolbar_space_for_agent_settings() {
+    let mut state = State::default();
+    stream_selected(&mut state);
+    let agent_id = state.selected_agent.clone();
+    state.agent_by_id_mut(&agent_id).unwrap().config.usage = None;
+    // At 300 pt these settings fold into the model menu when the ring is present.
+    let window = 300.0 + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
+    let mut rt = Runtime::new(state, view, (window, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-context").is_none());
+    assert!(rt.find("composer-thinking").is_some());
+    assert!(rt.find("composer-mode").is_some());
+}
+
+#[test]
 fn folded_model_menu_keeps_agent_settings_reachable() {
     for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0] {
         let mut state = State::default();
@@ -2659,7 +2675,7 @@ fn snapshot_with_usage(usage: serde_json::Value) -> paseo_protocol::AgentSnapsho
 }
 
 /// The context ring's label, help and colour for the selected agent with `snapshot`'s usage.
-fn context_ring(snapshot: &paseo_protocol::AgentSnapshot) -> (String, String, rune::Color) {
+fn context_ring(snapshot: &paseo_protocol::AgentSnapshot) -> Option<(String, String, rune::Color)> {
     let config = crate::bridge_composer::agent_config(snapshot);
     let mut state = State::default();
     let agent_id = state.selected_agent.clone();
@@ -2672,19 +2688,18 @@ fn context_ring(snapshot: &paseo_protocol::AgentSnapshot) -> (String, String, ru
     let elements = rt.elements();
     let ring = elements
         .iter()
-        .find(|element| element.key.as_deref() == Some("composer-context"))
-        .expect("context ring");
+        .find(|element| element.key.as_deref() == Some("composer-context"))?;
     let arc = elements
         .iter()
         .filter(|element| element.path.starts_with(&ring.path) && element.path != ring.path)
         .filter_map(|element| element.text_color)
         .next_back()
         .unwrap_or(rune::Color::TRANSPARENT);
-    (
+    Some((
         ring.label.clone().unwrap_or_default(),
         ring.help.clone().unwrap_or_default(),
         arc,
-    )
+    ))
 }
 
 #[test]
@@ -2694,17 +2709,20 @@ fn the_context_ring_reads_the_agents_last_usage() {
         "contextWindowMaxTokens": 1_000_000,
         "contextWindowUsedTokens": 750_000,
         "totalCostUsd": 1.234
-    })));
+    })))
+    .expect("usage should show the context ring");
     assert_eq!(label, "コンテキストウィンドウ75%使用");
     assert_eq!(
         help,
         "コンテキストウィンドウ · 75%使用 · 750k / 1mトークン · セッションコスト: $1.23"
     );
 
-    let (label, help, danger) = context_ring(&snapshot_with_usage(serde_json::json!({
+    let mut closed = snapshot_with_usage(serde_json::json!({
         "contextWindowMaxTokens": 200_000,
         "contextWindowUsedTokens": 190_000
-    })));
+    }));
+    closed.status = paseo_protocol::AgentStatus::Closed;
+    let (label, help, danger) = context_ring(&closed).expect("closed agent retains last usage");
     assert_eq!(label, "コンテキストウィンドウ95%使用");
     assert_eq!(
         help,
@@ -2714,17 +2732,11 @@ fn the_context_ring_reads_the_agents_last_usage() {
     assert_ne!(warning, danger, "from 70% the ring is amber");
     assert_ne!(warning, t.foreground_muted);
 
-    // No usage, or usage without a context window: the ring has no data.
     for usage in [
         serde_json::Value::Null,
         serde_json::json!({ "inputTokens": 10, "outputTokens": 2 }),
     ] {
-        let (label, help, _) = context_ring(&snapshot_with_usage(usage));
-        assert_eq!(
-            label,
-            "コンテキストウィンドウ：コンテキストデータがありません"
-        );
-        assert_eq!(help, label);
+        assert!(context_ring(&snapshot_with_usage(usage)).is_none());
     }
 }
 

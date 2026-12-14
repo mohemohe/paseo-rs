@@ -25,7 +25,9 @@ mod fork;
 pub(crate) mod turn_overlay;
 mod workspace_layout;
 pub(crate) use fork::{FORK_FAILED, ForkTarget, PendingFork, fork_turn};
-use paseo_protocol::AgentMetric;
+use paseo_protocol::{
+    AgentMetric, AgentPermissionAction, AgentPermissionResponse, PermissionRequestKind,
+};
 
 /// Daemon connectivity as the shell should present it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +82,7 @@ pub struct AgentSession {
     pub provider: String,
     pub status: AgentStatus,
     pub timeline: Vec<TimelineEntry>,
-    pub pending_permissions: Vec<PermissionRequest>,
+    pub pending_permissions: PendingPermissions,
     /// Upstream `requiresAttention`: an unread finish, error or permission notification.
     pub requires_attention: bool,
     /// Upstream `attentionReason` (`finished`, `error` or `permission`).
@@ -98,6 +100,8 @@ pub struct AgentSession {
     /// True for non-roots under upstream's workspace-root-policy. They do not drive
     /// the workspace row's status. Defaults to false.
     pub subagent: bool,
+    pub parent_agent_id: Option<String>,
+    pub background_count: usize,
     /// The model, effort, permission mode and toggles the composer's controls show.
     pub config: AgentConfig,
 }
@@ -343,6 +347,10 @@ pub enum ShellMenu {
     ComposerMode,
     /// The composer's folded provider toggles (機能), on a narrow toolbar.
     ComposerFeatures,
+    /// The active agent's child sessions.
+    Subagents,
+    /// The active agent's running background tasks.
+    BackgroundWork,
 }
 
 /// A git action the header's split button runs on the selected workspace's checkout.
@@ -491,7 +499,24 @@ pub(crate) const MOCK_COUNTER_PLUGIN_ID: &str = "local-example";
 pub(crate) const MOCK_COUNTER_PANEL_ID: &str = "counter";
 pub(crate) const MOCK_COUNTER_PANEL_TITLE: &str = "Plugin counter";
 
-/// Permission data needed by the approve/deny UI.
+pub(crate) type PermissionKey = (String, String);
+
+#[derive(Default)]
+pub(crate) struct PermissionDraft {
+    pub collapsed: bool,
+    pub page: usize,
+    pub answers: BTreeMap<usize, QuestionAnswer>,
+    pub submitted: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct QuestionAnswer {
+    pub selected: Vec<usize>,
+    pub other: TextEdit,
+}
+
+/// A summary-only request for callers without protocol data.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PermissionRequest {
     pub id: String,
@@ -502,10 +527,80 @@ pub struct PermissionRequest {
     pub detail: String,
 }
 
-impl std::fmt::Debug for PermissionRequest {
+impl From<PermissionRequest> for PendingPermission {
+    fn from(r: PermissionRequest) -> Self {
+        Self {
+            id: r.id,
+            workspace_id: r.workspace_id,
+            agent_id: r.agent_id,
+            tool_name: r.tool_name,
+            summary: r.summary,
+            detail: r.detail,
+            kind: PermissionRequestKind::Tool,
+            actions: vec![],
+            input: BTreeMap::new(),
+            plan: None,
+            preview: None,
+        }
+    }
+}
+
+/// Preserve daemon order and a single card per request across snapshots and live updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingPermissions(Vec<PendingPermission>);
+
+impl PendingPermissions {
+    pub fn push(&mut self, request: impl Into<PendingPermission>) {
+        let request = request.into();
+        if let Some(old) = self.0.iter_mut().find(|old| old.id == request.id) {
+            *old = request;
+        } else {
+            self.0.push(request);
+        }
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut PendingPermission> {
+        self.0.iter_mut()
+    }
+}
+impl std::ops::Deref for PendingPermissions {
+    type Target = [PendingPermission];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl FromIterator<PendingPermission> for PendingPermissions {
+    fn from_iter<I: IntoIterator<Item = PendingPermission>>(iter: I) -> Self {
+        let mut requests = Self::default();
+        for request in iter {
+            requests.push(request);
+        }
+        requests
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct PendingPermission {
+    pub kind: PermissionRequestKind,
+    pub actions: Vec<AgentPermissionAction>,
+    pub input: BTreeMap<String, serde_json::Value>,
+    pub plan: Option<String>,
+    pub preview: Option<ToolCallView>,
+    pub id: String,
+    pub workspace_id: String,
+    pub agent_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub detail: String,
+}
+
+// Protocol actions contain only strings and enums, all with total equality.
+impl Eq for PendingPermission {}
+
+impl std::fmt::Debug for PendingPermission {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PermissionRequest")
+            .debug_struct("PendingPermission")
             .field("id", &self.id)
             .field("workspace_id", &self.workspace_id)
             .field("agent_id", &self.agent_id)
@@ -516,7 +611,7 @@ impl std::fmt::Debug for PermissionRequest {
     }
 }
 
-impl PermissionRequest {
+impl PendingPermission {
     pub(crate) fn belongs_to(&self, workspace_id: &str, agent_id: &str) -> bool {
         self.workspace_id == workspace_id && self.agent_id == agent_id
     }
@@ -808,6 +903,7 @@ impl ComposerDraftKey {
 
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
+    pub(crate) tracks: crate::tracks::Tracks,
     /// Agent ID to workspace and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
@@ -822,8 +918,9 @@ pub struct State {
     pub composer: TextEdit,
     composer_drafts: BTreeMap<ComposerDraftKey, String>,
     composer_owner: Option<ComposerDraftKey>,
-    pub pending_permission: Option<PermissionRequest>,
-    pub(crate) permission_responses: BTreeSet<(String, String)>,
+    pub pending_permission: Option<PendingPermission>,
+    pub(crate) permission_responses: BTreeSet<PermissionKey>,
+    pub(crate) permission_drafts: BTreeMap<PermissionKey, PermissionDraft>,
     pub plugins: Vec<PluginInstallation>,
     pub selected_plugin: String,
     pub plugin_actions: BTreeMap<String, PluginActionState>,
@@ -935,7 +1032,7 @@ impl Default for State {
                             title: "Bookmarks author.acct filter".to_owned(),
                             provider: "Claude Code".to_owned(),
                             status: AgentStatus::Idle,
-                            pending_permissions: Vec::new(),
+                            pending_permissions: PendingPermissions::default(),
                             timeline: mock_claude_timeline(),
                             activity_at: "2026-12-11T09:42:00Z".to_owned(),
                             config: composer::mock_agent_config("high", false, false),
@@ -946,7 +1043,7 @@ impl Default for State {
                             title: "Bookmarks filter review".to_owned(),
                             provider: "Codex".to_owned(),
                             status: AgentStatus::Idle,
-                            pending_permissions: Vec::new(),
+                            pending_permissions: PendingPermissions::default(),
                             timeline: vec![entry(
                                 "entry-4",
                                 TimelineKind::Assistant,
@@ -978,7 +1075,7 @@ impl Default for State {
                         title: "Counter panel probe".to_owned(),
                         provider: "Claude Code".to_owned(),
                         status: AgentStatus::Idle,
-                        pending_permissions: Vec::new(),
+                        pending_permissions: PendingPermissions::default(),
                         timeline: vec![entry(
                             "entry-5",
                             TimelineKind::System,
@@ -1085,6 +1182,7 @@ impl Default for State {
             composer_owner: Some(ComposerDraftKey::new("ws-paseo", "agent-claude")),
             pending_permission: None,
             permission_responses: BTreeSet::new(),
+            permission_drafts: BTreeMap::new(),
             plugins: vec![PluginInstallation {
                 id: "local-example".to_owned(),
                 title: "Local example".to_owned(),
@@ -1159,6 +1257,7 @@ impl Default for State {
             elapsed_second: 0,
             mock_clock: 0,
             live_mode: false,
+            tracks: Default::default(),
             bridge_commands: None,
             bridge_events: None,
             bridge_done: None,
@@ -1190,6 +1289,7 @@ impl State {
         self.composer_owner = None;
         self.pending_permission = None;
         self.permission_responses.clear();
+        self.permission_drafts.clear();
         self.plugins.clear();
         self.selected_plugin.clear();
         self.plugin_actions.clear();
@@ -1255,7 +1355,7 @@ impl State {
     }
 
     /// Sends the current agent selection to the bridge when live mode is active.
-    pub(crate) fn notify_selected_agent(&self) {
+    pub(crate) fn notify_selected_agent(&mut self) {
         if !self.live_mode {
             return;
         }
@@ -1269,6 +1369,7 @@ impl State {
                 None => BridgeCommand::DeselectAgent,
             });
         }
+        self.refresh_tracks();
     }
 
     /// Sends the selected workspace identity used as plugin-panel render input. This carries
@@ -1531,12 +1632,17 @@ impl State {
             }
         }
 
-        self.permission_responses.retain(|(agent_id, request_id)| {
+        let pending = |(agent_id, request_id): &PermissionKey| {
             workspaces.iter().flat_map(|ws| &ws.agents).any(|agent| {
                 agent.id == *agent_id
-                    && agent.pending_permissions.iter().any(|p| p.id == *request_id)
+                    && agent
+                        .pending_permissions
+                        .iter()
+                        .any(|p| p.id == *request_id)
             })
-        });
+        };
+        self.permission_responses.retain(pending);
+        self.permission_drafts.retain(|key, _| pending(key));
         self.workspaces = workspaces;
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
@@ -1733,20 +1839,12 @@ impl State {
     pub(crate) fn upsert_live_permission(
         &mut self,
         agent_id: &str,
-        request: &PermissionRequest,
+        request: &PendingPermission,
     ) -> bool {
         let Some(agent) = self.agent_mut(&request.workspace_id, agent_id) else {
             return false;
         };
-        if let Some(existing) = agent
-            .pending_permissions
-            .iter_mut()
-            .find(|existing| existing.id == request.id)
-        {
-            *existing = request.clone();
-        } else {
-            agent.pending_permissions.push(request.clone());
-        }
+        agent.pending_permissions.push(request.clone());
         agent.status = AgentStatus::WaitingForPermission;
         self.selected_agent == agent_id
     }
@@ -1754,8 +1852,9 @@ impl State {
     /// Removes a resolved permission from the live projection. Returns true when the selected
     /// agent is affected.
     pub(crate) fn resolve_live_permission(&mut self, agent_id: &str, permission_id: &str) -> bool {
-        self.permission_responses
-            .remove(&(agent_id.to_owned(), permission_id.to_owned()));
+        let key = (agent_id.to_owned(), permission_id.to_owned());
+        self.permission_responses.remove(&key);
+        self.permission_drafts.remove(&key);
         let mut affected = false;
         'workspaces: for workspace in &mut self.workspaces {
             for agent in &mut workspace.agents {
@@ -1763,6 +1862,7 @@ impl State {
                     let before = agent.pending_permissions.len();
                     agent
                         .pending_permissions
+                        .0
                         .retain(|request| request.id != permission_id);
                     affected = before != agent.pending_permissions.len();
                     break 'workspaces;
@@ -2010,6 +2110,7 @@ impl State {
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;
         }
+        self.close_child();
         self.turn_overlay.dismiss();
         self.store_active_composer_draft();
         let restored = selected
@@ -2026,17 +2127,16 @@ impl State {
         &mut self.composer
     }
 
-    pub(crate) fn selected_permission_request(&self) -> Option<&PermissionRequest> {
-        let agent = self.selected_agent()?;
-        if self.live_mode {
-            return agent
-                .pending_permissions
-                .iter()
-                .find(|request| request.belongs_to(&self.selected_workspace, &agent.id));
-        }
-        self.pending_permission
-            .as_ref()
-            .filter(|request| request.belongs_to(&self.selected_workspace, &agent.id))
+    pub(crate) fn selected_permissions(&self) -> impl Iterator<Item = &PendingPermission> {
+        let agent = self.selected_agent();
+        let requests = if self.live_mode {
+            agent.map_or(&[][..], |a| &a.pending_permissions[..])
+        } else {
+            self.pending_permission.as_slice()
+        };
+        requests
+            .iter()
+            .filter(move |r| agent.is_some_and(|a| r.belongs_to(&self.selected_workspace, &a.id)))
     }
 
     pub(crate) fn agent_mut(
@@ -2166,7 +2266,7 @@ impl State {
         self.append_selected_entry(TimelineKind::Assistant, &provider, body.to_owned(), true);
     }
 
-    pub(crate) fn append_permission_tool_entry(&mut self, request: &PermissionRequest) {
+    pub(crate) fn append_permission_tool_entry(&mut self, request: &PendingPermission) {
         let id = self.next_entry_id();
         if let Some(agent) = self.agent_mut(&request.workspace_id, &request.agent_id) {
             agent.timeline.push(TimelineEntry {
@@ -2638,47 +2738,46 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
 
 /// Answers the visible permission request through the live bridge, or appends the answer to
 /// the mock outgoing-action log and deterministic timeline outside live mode.
-pub(crate) fn respond_to_permission(state: &mut State, approved: bool) {
-    let Some(request) = state.selected_permission_request().cloned() else {
+pub(crate) fn respond_to_permission(
+    state: &mut State,
+    key: &PermissionKey,
+    button: &str,
+    response: AgentPermissionResponse,
+) {
+    let Some(request) = state
+        .selected_permissions()
+        .find(|r| r.agent_id == key.0 && r.id == key.1)
+        .cloned()
+    else {
         return;
     };
-    let Some(selected_agent_id) = state.selected_agent().map(|agent| agent.id.clone()) else {
-        return;
-    };
-    if !request.belongs_to(&state.selected_workspace, &selected_agent_id) {
-        return;
-    }
     if state.live_mode {
-        if !state.is_connected() {
-            state.visible_error = Some(VisibleError {
-                title: "Permission response not sent".to_owned(),
-                message: "The desktop is not connected to the daemon".to_owned(),
-            });
+        if state.permission_responses.contains(key) {
             return;
         }
-        let key = (request.agent_id.clone(), request.id.clone());
-        if state.permission_responses.contains(&key) {
-            return;
-        }
-        let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        let connected = state.is_connected();
+        let draft = state.permission_drafts.entry(key.clone()).or_default();
+        if !connected {
+            draft.error = Some("The desktop is not connected to the daemon".into());
+        } else if state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::RespondPermission {
-                    agent_id: request.agent_id.clone(),
-                    permission_id: request.id.clone(),
-                    approved,
+                    agent_id: key.0.clone(),
+                    permission_id: key.1.clone(),
+                    response,
                 })
                 .is_ok()
-        });
-        if sent {
-            state.permission_responses.insert(key);
+        }) {
+            state.permission_responses.insert(key.clone());
+            draft.submitted = Some(button.to_owned());
+            draft.error = None;
         } else {
-            state.visible_error = Some(VisibleError {
-                title: "Permission response not sent".to_owned(),
-                message: "The daemon bridge is not available".to_owned(),
-            });
+            draft.error = Some("The daemon bridge is not available".into());
         }
         return;
     }
+    state.permission_drafts.remove(key);
+    let approved = matches!(response, AgentPermissionResponse::Allow { .. });
     let was_waiting_for_permission = matches!(
         state.agent_status(&request.workspace_id, &request.agent_id),
         Some(AgentStatus::WaitingForPermission)
@@ -3071,9 +3170,14 @@ pub(crate) fn dismiss_error(state: &mut State) {
 }
 
 /// The deterministic permission request used by the pending-permission scene and tests.
-pub(crate) fn sample_permission(state: &State) -> PermissionRequest {
-    PermissionRequest {
+pub(crate) fn sample_permission(state: &State) -> PendingPermission {
+    PendingPermission {
         id: "perm-001".to_owned(),
+        kind: PermissionRequestKind::Tool,
+        actions: vec![],
+        input: BTreeMap::new(),
+        plan: None,
+        preview: None,
         workspace_id: state.selected_workspace.clone(),
         agent_id: state.selected_agent.clone(),
         tool_name: "Bash".to_owned(),

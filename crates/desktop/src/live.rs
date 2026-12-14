@@ -75,6 +75,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
                 state.permission_responses.clear();
+                state.clear_tracks();
                 state.bridge_events = None;
                 composer::fail_in_flight(state, STOPPED);
                 state.fail_in_flight_plugin_requests(
@@ -87,6 +88,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         };
         changed = true;
         match event {
+            BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
                 server_id,
                 endpoint,
@@ -100,6 +102,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     _ => None,
                 };
                 state.permission_responses.clear();
+                state.clear_tracks();
                 state.connection = status;
                 if connected {
                     composer::retry_message_images(state);
@@ -126,6 +129,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if state.replace_live_workspaces(workspaces) {
                     state.notify_selected_agent();
                 }
+                state.reconcile_track_menu();
                 crate::sidebar_rows::reconcile(state);
                 crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
@@ -232,7 +236,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 permission_id,
             } => {
-                state.permission_responses.remove(&(agent_id, permission_id));
+                state
+                    .permission_responses
+                    .remove(&(agent_id, permission_id));
             }
             BridgeEvent::AgentPermissionResolved {
                 agent_id,
@@ -356,18 +362,24 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// While the selected agent's turn runs from a prompt whose time is known, redraws the working
-/// indicator's elapsed time each second, as upstream's `LiveElapsed` ticks.
-fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
-    let timed = state.selected_agent().is_some_and(|agent| {
-        agent.turn_running()
-            && agent
-                .timeline
-                .iter()
-                .rev()
-                .find(|row| row.kind == crate::state::TimelineKind::User)
-                .is_some_and(|row| row.timestamp.is_some())
-    });
+/// Redraw elapsed time for the visible timeline or background work popover.
+pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
+    let has_prompt_time = |rows: &[crate::state::TimelineEntry]| {
+        rows.iter()
+            .rev()
+            .find(|row| row.kind == crate::state::TimelineKind::User)
+            .is_some_and(|row| row.timestamp.is_some())
+    };
+    let timed = (state.open_menu == Some(crate::state::ShellMenu::BackgroundWork)
+        && state.work_count() > 0)
+        || match state.child_timeline() {
+            Some(child) => {
+                child.status.eq_ignore_ascii_case("running") && has_prompt_time(&child.entries)
+            }
+            None => state
+                .selected_agent()
+                .is_some_and(|agent| agent.turn_running() && has_prompt_time(&agent.timeline)),
+        };
     if !timed {
         return false;
     }

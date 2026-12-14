@@ -14,18 +14,20 @@ use std::sync::LazyLock;
 use rune::{Color, Cycle, El, Icon, LocalTime, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{CodeFrame, Highlight, Markdown};
 
-use super::action_button;
+#[path = "permission.rs"]
+mod permission;
 use crate::composer::{self, Creation, PendingRow};
 use crate::file_links;
 use crate::icons;
 use crate::sidebar_actions::open_timeline_link;
 use crate::sidebar_model::iso_millis;
 use crate::state::{
-    AgentSession, PermissionRequest, State, TimelineEntry, TimelineKind, respond_to_permission,
-    toggle_standalone_tool_row, toggle_timeline_row,
+    AgentSession, State, TimelineEntry, TimelineKind, toggle_standalone_tool_row,
+    toggle_timeline_row,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::timeline::{self, StreamItem, TimelineMarker, ToolKind, ToolStatus, TurnFooter};
+use crate::tracks::ChildTimeline;
 
 /// Upstream `ExpandableBadge`'s `marginHorizontal: -13`: a tool row reaches past the text
 /// column so its icon lines up with the reply text.
@@ -42,17 +44,115 @@ pub(super) fn session_content(
     chrome: super::Chrome,
     layer: &mut Vec<El>,
 ) -> El {
-    // A turn waiting on a permission is still open, as upstream's agent stays running then.
-    let items = timeline::present(&agent.timeline, agent.turn_running());
+    let child = state.child_timeline();
+    let (pane_key, pane_label, scroll_key, scroll_label) = match child {
+        Some(child) => (
+            "subagent-pane",
+            "Subagent session",
+            format!("subagent-timeline-scroll-{}", child.id),
+            "Subagent timeline",
+        ),
+        None => (
+            "session-pane",
+            "Agent session",
+            "timeline-scroll".to_owned(),
+            "Agent timeline",
+        ),
+    };
+    let mut pane = col()
+        .key(pane_key)
+        .role("region")
+        .label(pane_label)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .items_center()
+        .children(child.map(|child| child_header(child, t)))
+        .child(
+            col()
+                .key(scroll_key)
+                .role("log")
+                .label(scroll_label)
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .items_center()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(timeline_entries(state, agent, child, t, layer)),
+        );
+    if child.is_some() {
+        return pane.on_escape(|state: &mut State, _| state.close_child());
+    }
+    if let Some(cards) = permission::cards(state, t) {
+        pane.push_child(cards);
+    }
+    let pane = pane.child(super::composer::composer(
+        state,
+        t,
+        chrome.composer_toolbar,
+        layer,
+    ));
+    super::composer::file_drop_zone(pane, state, t)
+}
+
+/// Render the selected stream, with optimistic parent sends or provider pagination.
+fn timeline_entries(
+    state: &State,
+    agent: &AgentSession,
+    child: Option<&ChildTimeline>,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let (items, pending) = match child {
+        Some(child) => (
+            timeline::present(&child.entries, child.status.eq_ignore_ascii_case("running")),
+            Vec::new(),
+        ),
+        None => (
+            timeline::present(&agent.timeline, agent.turn_running()),
+            composer::pending_rows(state, &agent.id),
+        ),
+    };
     let mut entries = col()
         .key("timeline-entries")
         .w_full()
         .max_w(metrics::CONTENT_MAX_WIDTH)
         .px(8.0)
         .py(16.0);
+    if let Some(child) = child {
+        if child.has_older {
+            entries.push_child(row().w_full().center().mb(16.0).child(super::action_button(
+                "subagent-load-older",
+                if child.loading {
+                    "Loading…"
+                } else {
+                    "Load older"
+                },
+                "Load older",
+                !child.loading,
+                t.surface3,
+                t.foreground,
+                |state, _| state.load_older_child(),
+            )));
+        } else if items.is_empty() && child.error.is_none() {
+            entries.push_child(
+                text(if child.loading {
+                    "Loading…"
+                } else {
+                    "No timeline entries"
+                })
+                .font(type_scale::BASE)
+                .color(t.foreground_muted),
+            );
+        }
+    }
     // Sends the daemon has not recorded yet follow the timeline (above its working indicator),
     // as upstream's optimistic user rows do.
-    let pending = composer::pending_rows(state, &agent.id);
     let pending_at = match items.last() {
         Some(StreamItem::Running { .. }) => items.len() - 1,
         _ => items.len(),
@@ -81,44 +181,64 @@ pub(super) fn session_content(
     if pending_at == items.len() && !pending.is_empty() {
         push_pending_rows(&mut entries, state, &pending, above, t);
     }
-    let mut pane = col()
-        .key("session-pane")
-        .role("region")
-        .label("Agent session")
+    entries
+}
+
+fn child_header(child: &ChildTimeline, t: &Theme) -> El {
+    let mut header = col()
         .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .px(16.0)
-        .pb(16.0)
-        .gap(12.0)
-        .items_center()
+        .max_w(metrics::CONTENT_MAX_WIDTH)
+        .pt(12.0)
+        .gap(8.0)
         .child(
-            col()
-                .key("timeline-scroll")
-                .role("log")
-                .label("Agent timeline")
+            row()
                 .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .items_center()
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(entries),
+                .center_y()
+                .gap(8.0)
+                .child(
+                    super::icon_button(
+                        "subagent-back",
+                        &icons::ARROW_LEFT,
+                        "Back to parent agent",
+                        28.0,
+                        metrics::ICON_MD,
+                        t.foreground,
+                        t,
+                    )
+                    .on_press(State::close_child),
+                )
+                .child(
+                    col()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            text(child.title.clone())
+                                .key("subagent-title")
+                                .font(type_scale::BASE_MEDIUM)
+                                .color(t.foreground)
+                                .truncate()
+                                .help(child.title.clone()),
+                        )
+                        .child(
+                            text(child.status)
+                                .key("subagent-status")
+                                .font(type_scale::META)
+                                .color(t.foreground_muted),
+                        ),
+                ),
         );
-    if let Some(request) = state.selected_permission_request() {
-        let responding = state
-            .permission_responses
-            .contains(&(request.agent_id.clone(), request.id.clone()));
-        pane.push_child(permission_card(request, responding, t));
+    if let Some(error) = &child.error {
+        header.push_child(
+            text(error.clone())
+                .key("subagent-timeline-error")
+                .role("alert")
+                .w_full()
+                .wrap_anywhere()
+                .font(type_scale::SM)
+                .color(t.status_danger),
+        );
     }
-    let pane = pane.child(super::composer::composer(
-        state,
-        t,
-        chrome.composer_toolbar,
-        layer,
-    ));
-    super::composer::file_drop_zone(pane, state, t)
+    header
 }
 
 /// Messages sent to the agent that its timeline does not show yet, as user rows.
@@ -280,11 +400,8 @@ fn user_message(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
         .images
         .iter()
         .map(|image| {
-            super::composer::image_thumbnail(
-                state.compose.message_thumbnails.get(&image.path),
-                t,
-            )
-            .label(image.file_name.clone())
+            super::composer::image_thumbnail(state.compose.message_thumbnails.get(&image.path), t)
+                .label(image.file_name.clone())
         })
         .collect();
     let copy = entry.body.clone();
@@ -441,6 +558,14 @@ fn work_labels(entry: &TimelineEntry) -> (String, Option<String>) {
     }
 }
 
+/// Keep cancellation presentation-only so a late result can still settle the call.
+fn displayed_tool_status(child_status: Option<&str>, status: ToolStatus) -> ToolStatus {
+    match (child_status, status) {
+        (Some("completed" | "failed" | "canceled"), ToolStatus::Running) => ToolStatus::Canceled,
+        _ => status,
+    }
+}
+
 /// A run of tool calls and thoughts: one collapsed row, or a summary row over several that
 /// expands into them (upstream tool-call grouping, `OverviewToolCallGroupView`). `thinking`: the
 /// run ends in the thought the running turn is still writing.
@@ -451,12 +576,12 @@ fn work_run(state: &State, run: &[&TimelineEntry], thinking: bool, t: &Theme) ->
         let summary = timeline::work_summary(run);
         // Upstream `buildOverviewGroup`'s `isLoading`: a call still runs, or a thought is
         // still being written.
+        let child_status = state.child_timeline().map(|child| child.status);
         let running = thinking
             || run.iter().any(|entry| {
-                entry
-                    .tool
-                    .as_ref()
-                    .is_some_and(|tool| tool.status == ToolStatus::Running)
+                entry.tool.as_ref().is_some_and(|tool| {
+                    displayed_tool_status(child_status, tool.status) == ToolStatus::Running
+                })
             });
         let mut group = col()
             .key(key.clone())
@@ -709,11 +834,20 @@ fn tool_row(state: &State, entry: &TimelineEntry, place: WorkRow, t: &Theme) -> 
     let key = entry.id.clone();
     let expanded = state.timeline_expanded.contains(&key);
     let (label, secondary) = work_labels(entry);
-    let status = entry.tool.as_ref().map(|tool| tool.status);
+    let child_status = state.child_timeline().map(|child| child.status);
+    let original = entry.tool.as_ref().map(|tool| tool.status);
+    let status = original.map(|status| displayed_tool_status(child_status, status));
+    let canceled;
+    let body = if status != original {
+        canceled = timeline::tool_body(ToolStatus::Canceled);
+        &canceled
+    } else {
+        &entry.body
+    };
     let mut row_el = col()
         .key(format!("timeline-entry-{}", entry.id))
         .role("group")
-        .label(format!("{}: {}", entry.title, entry.body))
+        .label(format!("{}: {}", entry.title, body))
         .self_stretch()
         .mx(-WORK_ROW_BLEED)
         .child(work_header(
@@ -733,14 +867,14 @@ fn tool_row(state: &State, entry: &TimelineEntry, place: WorkRow, t: &Theme) -> 
             t,
         ));
     if expanded {
-        row_el.push_child(work_detail(entry, detail_max_height(standalone), t));
+        row_el.push_child(work_detail(entry, body, detail_max_height(standalone), t));
     }
     row_el
 }
 
 /// Upstream `ToolCallDetails`: a shell call's `$ command` and output, an edit's diff, a read or
 /// write's content (its path is already in the header), or another call's label and output.
-fn work_detail(entry: &TimelineEntry, max_height: f32, t: &Theme) -> El {
+fn work_detail(entry: &TimelineEntry, display_body: &str, max_height: f32, t: &Theme) -> El {
     let mut card = col()
         .key(format!("{}-detail", entry.id))
         .w_full()
@@ -832,7 +966,7 @@ fn work_detail(entry: &TimelineEntry, max_height: f32, t: &Theme) -> El {
     let summary_shown = tool.summary.is_some() && !path_in_header;
     if !summary_shown && tool.detail.is_none() && tool.error.is_none() {
         // Nothing else to show: the path the header names, or the call's status.
-        let fallback = tool.summary.clone().unwrap_or_else(|| entry.body.clone());
+        let fallback = tool.summary.as_deref().unwrap_or(display_body).to_owned();
         card.push_child(mono(fallback, t.foreground_muted));
     }
     card
@@ -928,7 +1062,10 @@ fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El
             .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone())),
         );
     }
-    if footer.boundary_cursor.is_some() || footer.boundary_message_id.is_some() {
+    // Fork targets the selected Paseo agent, never its read-only provider timeline.
+    if state.child_timeline().is_none()
+        && (footer.boundary_cursor.is_some() || footer.boundary_message_id.is_some())
+    {
         content.push_child(turn_actions::fork_menu(state, &footer.key, t, layer));
     }
     if !footer.metrics.is_empty() {
@@ -1032,8 +1169,10 @@ fn running_indicator(
         .h(24.0)
         .gap(12.0)
         .center_y()
-        .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0))
-        .child(turn_actions::fork_menu(state, key, t, layer));
+        .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0));
+    if state.child_timeline().is_none() {
+        content.push_child(turn_actions::fork_menu(state, key, t, layer));
+    }
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
     if let Some(started) = started_ms.filter(|_| state.live_mode) {
         let now = std::time::SystemTime::now()
@@ -1051,92 +1190,23 @@ fn running_indicator(
     col().w_full().pt(4.0).pb(32.0).child(content)
 }
 
-fn permission_card(request: &PermissionRequest, responding: bool, t: &Theme) -> El {
-    col()
-        .key("permission-card")
-        .role("group")
-        .label(format!(
-            "Pending permission request for {}",
-            request.tool_name
-        ))
-        .w_full()
-        .max_w(metrics::CONTENT_MAX_WIDTH)
-        .padding(12.0)
-        .gap(10.0)
-        .radius(12.0)
-        .fill(t.status_warning_tint)
-        .border(1.0, t.status_warning)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    text("Permission requested")
-                        .font(type_scale::BASE_MEDIUM)
-                        .color(t.foreground),
-                )
-                .child(
-                    text(request.tool_name.clone())
-                        .key("permission-tool")
-                        .font(type_scale::CODE)
-                        .color(t.status_warning),
-                ),
-        )
-        .child(
-            text(request.summary.clone())
-                .key("permission-summary")
-                .font(type_scale::BASE)
-                .color(t.foreground)
-                .w_full()
-                .wrap(),
-        )
-        .child(
-            col()
-                .key(format!("permission-scroll-{}-{}", request.agent_id, request.id))
-                .w_full()
-                .max_h(200.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    text(request.detail.clone())
-                        .key("permission-detail")
-                        .font(type_scale::CODE)
-                        .color(t.foreground_muted)
-                        .w_full()
-                        .wrap_anywhere()
-                        .selectable(true),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .child(action_button(
-                    "permission-deny",
-                    "Deny",
-                    "Deny permission request",
-                    !responding,
-                    t.destructive,
-                    Color::WHITE,
-                    |state, _| respond_to_permission(state, false),
-                ))
-                .child(action_button(
-                    "permission-approve",
-                    "Approve",
-                    "Approve permission request",
-                    !responding,
-                    t.accent,
-                    t.accent_foreground,
-                    |state, _| respond_to_permission(state, true),
-                )),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn terminal_children_cancel_only_unresolved_tool_rows() {
+        use ToolStatus::*;
+        for child in ["completed", "failed", "canceled"] {
+            assert_eq!(displayed_tool_status(Some(child), Running), Canceled);
+            for settled in [Completed, Failed, Canceled] {
+                assert_eq!(displayed_tool_status(Some(child), settled), settled);
+            }
+        }
+        assert_eq!(displayed_tool_status(Some("running"), Running), Running);
+        assert_eq!(displayed_tool_status(None, Running), Running);
+    }
 
     #[test]
     fn streaming_thought_stays_collapsed_with_an_active_header() {

@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
-#[path = "support/fake_claude.rs"]
+#[path = "../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
 #[path = "support/offline_daemon.rs"]
 mod offline_daemon;
@@ -1745,7 +1745,11 @@ async fn legacy_permission_responses_do_not_block_later_commands() {
     harness.command(BridgeCommand::RespondPermission {
         agent_id: "agent-without-session".to_owned(),
         permission_id: "perm-never-answered".to_owned(),
-        approved: true,
+        response: paseo_protocol::AgentPermissionResponse::Allow {
+            selected_action_id: None,
+            updated_input: None,
+            updated_permissions: None,
+        },
     });
     harness.command(BridgeCommand::SendPrompt {
         agent_id: "agent-without-session".to_owned(),

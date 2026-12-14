@@ -1,7 +1,7 @@
 {
   "events": [
     { "type": "mark", "name": "card-shown", "t": 0.05 },
-    { "type": "tap", "key": "permission-approve", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
+    { "type": "tap", "key": "permission-approve-12:agent-claude-perm-001", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
     { "type": "mark", "name": "answered", "t": 0.40 }
   ]
 }
