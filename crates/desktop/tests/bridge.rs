@@ -20,6 +20,8 @@ use paseo_protocol::{
 use tempfile::TempDir;
 use tokio::time::timeout;
 
+#[path = "support/fake_claude.rs"]
+mod fake_claude;
 #[path = "support/offline_daemon.rs"]
 mod offline_daemon;
 
@@ -107,13 +109,7 @@ fn write_zero_port_config(home: &TempDir) {
 }
 
 fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
+    fake_claude::find().ok()
 }
 
 fn write_fake_claude_config(home: &TempDir, fake_claude: &Path) {
