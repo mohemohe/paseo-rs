@@ -953,6 +953,7 @@ async fn run_connection(
     let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
+        receipt: 0,
         helloed: false,
         request_tasks: JoinSet::new(),
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
@@ -1138,6 +1139,7 @@ fn is_message_too_long(error: &WsError) -> bool {
 
 /// The per-connection state the reader loop owns.
 struct ConnectionState {
+    receipt: u64,
     helloed: bool,
     request_tasks: JoinSet<()>,
     uploads: ConnectionUploads,
@@ -1274,6 +1276,8 @@ async fn handle_text_message(
                 connection.uploads.begin(request).await;
                 return true;
             }
+            connection.receipt += 1;
+            let request_ctx = ctx.for_request(connection.receipt);
             // Claim the daemon-owned operation synchronously, so a following undo
             // always queues behind the archive, even on a multithreaded runtime.
             if matches!(
@@ -1281,13 +1285,13 @@ async fn handle_text_message(
                 SessionInboundMessage::ArchiveWorkspace { .. }
                     | SessionInboundMessage::WorkspaceArchiveUndo { .. }
             ) {
-                crate::router::dispatch(Arc::clone(services), ctx.clone(), message).await;
+                crate::router::dispatch(Arc::clone(services), request_ctx, message).await;
                 return true;
             }
             while connection.request_tasks.try_join_next().is_some() {}
             connection.request_tasks.spawn(crate::router::dispatch(
                 Arc::clone(services),
-                ctx.clone(),
+                request_ctx,
                 message,
             ));
             true

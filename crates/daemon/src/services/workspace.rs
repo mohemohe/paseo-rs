@@ -676,11 +676,17 @@ async fn fan_out_upsert(
         } else {
             continue;
         };
+        let frame = paseo_protocol::WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceUpdate {
+                payload: Box::new(payload),
+            },
+        };
         let sent = subscriber
             .ctx
-            .send_session(SessionOutboundMessage::WorkspaceUpdate {
-                payload: Box::new(payload),
-            })
+            .subscription_outbound(&subscriber.registration_id)
+            .send_text(
+                paseo_protocol::encode_ws_outbound(&frame).expect("workspace update serializes"),
+            )
             .await;
         if sent {
             visibility.push((subscriber.registration_id.clone(), matches));

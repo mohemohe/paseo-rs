@@ -348,6 +348,7 @@ struct AgentPermissionEventAccess {
 }
 
 struct AgentSubscriber {
+    updates: OutboundSender,
     connection_id: u64,
     /// Subscription id the client sees on every `agent_update`.
     response_id: String,
@@ -1597,6 +1598,7 @@ impl AgentService {
     ) {
         let subscription_id = ids.id.clone();
         let subscriber = AgentSubscriber {
+            updates: ctx.subscription_outbound(&ids.id),
             connection_id: ctx.connection_id(),
             response_id: ids.response_id.clone(),
             outbound: ctx.outbound(),
@@ -5417,8 +5419,8 @@ async fn deliver_agent_stream(
             if attention && !ctx.receives_attention_stream_events() {
                 continue;
             }
-            for response_id in subscriptions {
-                owned.push((ctx.outbound(), ctx.owned_frame_tag(&response_id)));
+            for (sender, response_id) in subscriptions {
+                owned.push((sender, ctx.owned_frame_tag(&response_id)));
             }
         }
         let implicit = implicit_agent_stream_recipients(&state, agent_id, &delivered);
@@ -5471,13 +5473,13 @@ async fn deliver_agent_permission_event(
             if !agent_permission_event_allowed(agent_permission_event_access(ctx), &message) {
                 continue;
             }
-            let subscriptions = ctx.event_subscriptions_for(category);
+            let subscriptions = ctx.event_deliveries(category);
             if subscriptions.is_empty() {
                 continue;
             }
             delivered.insert(*connection_id);
-            for response_id in subscriptions {
-                owned.push((ctx.outbound(), ctx.owned_frame_tag(&response_id)));
+            for (sender, response_id) in subscriptions {
+                owned.push((sender, ctx.owned_frame_tag(&response_id)));
             }
         }
         let implicit = agent_permission_event_recipients(&state, agent_id, &message, &delivered);
@@ -6063,7 +6065,7 @@ async fn broadcast_agent_upsert(
                     }
                 }
                 None if update.track(&mut subscriber.delivered) => {
-                    deliveries.push((subscriber.outbound.clone(), update.frame))
+                    deliveries.push((subscriber.updates.clone(), update.frame))
                 }
                 None => {}
             }
@@ -6110,7 +6112,7 @@ async fn flush_agent_subscriber_bootstrap(
                 subscriber.delivered = delivered;
                 return;
             }
-            (subscriber.outbound.clone(), std::mem::take(pending))
+            (subscriber.updates.clone(), std::mem::take(pending))
         };
         for update in pending {
             // Upstream compares `Date.parse` values; both sides are the agent record's own
