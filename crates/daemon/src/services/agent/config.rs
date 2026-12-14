@@ -1267,16 +1267,33 @@ async fn set_model(
 
 /// Upstream Claude `setMode`.
 async fn set_mode(target: &mut ConfigTarget, mode: String) -> Result<(), String> {
+    let (actions, change) = mode_change(mode)?;
+    target.apply(actions, change).await
+}
+
+fn mode_change(mode: String) -> Result<(Vec<LiveConfigAction>, RecordChange), String> {
     let permission_mode = validate_claude_mode(&mode)?;
-    target
-        .apply(
-            vec![LiveConfigAction::SetMode(permission_mode)],
-            RecordChange {
-                mode: Some(mode),
-                ..RecordChange::default()
-            },
-        )
-        .await
+    Ok((
+        vec![LiveConfigAction::SetMode(permission_mode)],
+        RecordChange {
+            mode: Some(mode),
+            ..RecordChange::default()
+        },
+    ))
+}
+
+/// Already on the session actor, so apply the same step without sending a command to ourselves.
+pub(super) async fn apply_message_mode(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    let Some(mode) = mode.filter(|mode| !mode.is_empty()) else {
+        return Ok(());
+    };
+    let (actions, change) = mode_change(mode.to_owned())?;
+    configure_live_session(inner.clone(), agent_id, session, actions, change).await
 }
 
 /// Upstream Claude `setThinkingOption` with the manager's stored thinking option (the runtime

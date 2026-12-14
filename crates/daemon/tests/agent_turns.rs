@@ -595,6 +595,75 @@ async fn assert_no_turn_started_for_agent(
     }
 }
 
+async fn current_mode(client: &mut ClientWebSocket, id: &str) -> Value {
+    send_session_message(
+        client,
+        json!({
+            "type":"fetch_agent_request","agentId":id,"requestId":"fetch-mode"
+        }),
+    )
+    .await;
+    let fetched = receive_session_type(client, "fetch_agent_response").await;
+    fetched["payload"]["agent"]["currentModeId"].clone()
+}
+
+#[tokio::test]
+async fn send_session_mode_precedes_turn_and_persists() {
+    let Some(_) = require_fake_claude("send_session_mode_precedes_turn_and_persists") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let record = workdir.path().join("mode-record");
+    let mut create =
+        create_agent_message("mode", &workdir.path().to_string_lossy(), "stream", None);
+    create["config"]["modeId"] = json!("default");
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "mode", create).await;
+    for (request, mode, count) in [("plan", "plan", 1), ("bad", "invalid", 1), ("empty", "", 2)] {
+        let mut message = json!({
+            "type":"send_agent_message_request","agentId":id,"requestId":request,
+            "text":request,"sessionMode":mode
+        });
+        if !mode.is_empty() {
+            message["messageId"] = json!(request);
+        }
+        send_session_message(&mut client, message).await;
+        let response = receive_send_response(&mut client, request).await;
+        assert_eq!(
+            response["payload"]["accepted"],
+            request != "bad",
+            "{response}"
+        );
+        if request == "bad" {
+            assert!(
+                response["payload"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Invalid mode"),
+                "{response}"
+            );
+        } else {
+            wait_for_recorded_user_frames(&record, count).await;
+        }
+        wait_for_agent_status(&mut client, &id, "idle").await;
+        assert_eq!(current_mode(&mut client, &id).await, "plan");
+        assert_eq!(recorded_user_frames(&record).len(), count);
+    }
+    let frames = recorded_frames(&record);
+    let first_user = frames
+        .iter()
+        .position(|frame| frame["type"] == "user")
+        .unwrap();
+    assert!(
+        frames[..first_user]
+            .iter()
+            .any(|frame| frame["request"]["subtype"] == "set_permission_mode"
+                && frame["request"]["mode"] == "plan")
+    );
+    shutdown_cleanly(handle).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_message_streams_frames_and_returns_to_idle() {
     let Some(_) = require_fake_claude("send_message_streams_frames_and_returns_to_idle") else {
@@ -1146,13 +1215,15 @@ async fn queued_follow_up_dispatches_before_terminal_idle_signal() {
     assert!(initial_accepted, "initial send should be accepted");
     let permission_request_id = permission_request_id.expect("missing permission request");
 
-    send_prompt_with_message_id_and_behavior(
+    let original_mode = current_mode(&mut client, &agent_id).await;
+    assert_ne!(original_mode, "plan");
+    send_session_message(
         &mut client,
-        "send-queued-follow-up",
-        &agent_id,
-        "finish the queued follow-up",
-        Some("plain-queued-follow-up"),
-        Some("queue"),
+        json!({
+            "type":"send_agent_message_request","agentId":agent_id,
+            "requestId":"send-queued-follow-up","messageId":"plain-queued-follow-up",
+            "text":"finish the queued follow-up","activeTurnBehavior":"queue","sessionMode":"plan"
+        }),
     )
     .await;
     let queued = receive_send_response(&mut client, "send-queued-follow-up").await;
@@ -1169,6 +1240,7 @@ async fn queued_follow_up_dispatches_before_terminal_idle_signal() {
         "follow-up should remain queued while the first turn runs: {queued}"
     );
 
+    assert_eq!(current_mode(&mut client, &agent_id).await, original_mode);
     send_session_message(
         &mut client,
         json!({
@@ -1242,6 +1314,7 @@ async fn queued_follow_up_dispatches_before_terminal_idle_signal() {
         "agent did not become idle after the queued follow-up completed"
     );
 
+    assert_eq!(current_mode(&mut client, &agent_id).await, "plan");
     shutdown_cleanly(handle).await;
 }
 

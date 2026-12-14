@@ -269,6 +269,7 @@ enum SessionCommand {
     SendPrompt {
         prompt: prompt::AgentPrompt,
         behavior: AgentActiveTurnBehavior,
+        session_mode: Option<String>,
         queue_stop_generation: u64,
         before_dispatch: Option<DispatchBoundary>,
         respond: oneshot::Sender<Result<(), String>>,
@@ -1315,17 +1316,6 @@ impl AgentService {
 
     async fn handle_send(&self, ctx: &SessionContext, request: SendAgentMessageRequestPayload) {
         let request_id = request.request_id.clone();
-        if let Err(error) = validate_send_request_supported(&request) {
-            send_agent_message_response(
-                ctx,
-                &request_id,
-                &request.agent_id,
-                Err(SendAgentError::Rejected(error)),
-            )
-            .await;
-            return;
-        }
-
         let inner = self.inner.clone();
         let records = match load_agent_records(inner.clone()).await {
             Ok(records) => records,
@@ -1830,7 +1820,14 @@ async fn send_direct_message(
         .await
         .map_err(SendAgentError::Resume)?;
     let queue_stop_generation = current_queue_stop_generation(inner, agent_id).await;
-    send_direct_prompt(&commands, prompt, behavior, queue_stop_generation).await?;
+    send_direct_prompt(
+        &commands,
+        prompt,
+        behavior,
+        request.session_mode.clone(),
+        queue_stop_generation,
+    )
+    .await?;
     Ok(None)
 }
 
@@ -2208,13 +2205,6 @@ async fn send_agent_message_response(
     .await;
 }
 
-fn validate_send_request_supported(request: &SendAgentMessageRequestPayload) -> Result<(), String> {
-    if request.session_mode.is_some() {
-        return Err("send agent session modes are not supported by paseo-rs MVP".into());
-    }
-    Ok(())
-}
-
 fn queued_guidance(behavior: AgentActiveTurnBehavior, running: bool) -> String {
     const DO_NOT_REPEAT: &str =
         "The follow-up carries this message ahead of it, so do not send this message again.";
@@ -2392,6 +2382,7 @@ async fn send_direct_prompt(
     commands: &mpsc::Sender<SessionCommand>,
     prompt: prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
+    session_mode: Option<String>,
     queue_stop_generation: u64,
 ) -> Result<(), String> {
     let (respond, response) = oneshot::channel();
@@ -2399,6 +2390,7 @@ async fn send_direct_prompt(
         .send(SessionCommand::SendPrompt {
             prompt,
             behavior,
+            session_mode,
             queue_stop_generation,
             before_dispatch: None,
             respond,
@@ -2510,6 +2502,7 @@ async fn send_direct_with_receipt(
                         DirectPrompt {
                             prompt,
                             behavior,
+                            session_mode: request.session_mode,
                             queue_stop_generation,
                         },
                         &commands,
@@ -2657,6 +2650,7 @@ async fn queued_direct_message(
 struct DirectPrompt {
     prompt: prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
+    session_mode: Option<String>,
     queue_stop_generation: u64,
 }
 
@@ -2671,6 +2665,7 @@ async fn dispatch_direct_with_receipt(
     let DirectPrompt {
         prompt,
         behavior,
+        session_mode,
         queue_stop_generation,
     } = prompt;
 
@@ -2681,6 +2676,7 @@ async fn dispatch_direct_with_receipt(
         .send(SessionCommand::SendPrompt {
             prompt,
             behavior,
+            session_mode,
             queue_stop_generation,
             before_dispatch: Some(DispatchBoundary {
                 ready: boundary_ready,
@@ -4970,6 +4966,7 @@ async fn handle_session_command(
         SessionCommand::SendPrompt {
             prompt,
             behavior,
+            session_mode,
             queue_stop_generation,
             before_dispatch,
             respond,
@@ -4987,6 +4984,7 @@ async fn handle_session_command(
                 session,
                 &prompt,
                 behavior,
+                session_mode.as_deref(),
                 before_dispatch,
             )
             .await;
@@ -5119,11 +5117,13 @@ async fn dispatch_direct_prompt(
     session: &mut ClaudeAgentSession,
     prompt: &prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
+    session_mode: Option<&str>,
     mut before_dispatch: Option<DispatchBoundary>,
 ) -> Result<(String, Option<String>), String> {
     if behavior == AgentActiveTurnBehavior::Queue {
         return Err("queue behavior must be admitted through the durable message queue".to_owned());
     }
+    config::apply_message_mode(&inner, agent_id, session, session_mode).await?;
     wait_for_dispatch_boundary(&mut before_dispatch).await?;
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let content = prompt.to_claude();
@@ -5926,17 +5926,28 @@ fn wire_status_name(status: AgentStatus) -> &'static str {
 fn queue_release(
     mut items: Vec<PersistedQueuedMessage>,
     running: bool,
-) -> (Vec<PersistedQueuedMessage>, Option<QueuedMessageUrgency>) {
+) -> (
+    Vec<PersistedQueuedMessage>,
+    Option<QueuedMessageUrgency>,
+    bool,
+) {
     items.retain(|item| item.state == QueuedMessageState::Queued && !item.held);
     if !running {
         items.truncate(1);
-        return (items, None);
+        return (items, None, false);
     }
     let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, false);
     };
     items.truncate(last + 1);
     items.retain(|item| item.source.is_some() || item.urgency.is_some());
+    // An unset mode inherits the group mode. An explicit switch starts the next group.
+    let split = items
+        .iter()
+        .position(|item| item.session_mode.is_some() && item.session_mode != items[0].session_mode);
+    if let Some(split) = split {
+        items.truncate(split);
+    }
     let urgency = if items
         .iter()
         .any(|item| item.urgency == Some(QueuedMessageUrgency::Interrupt))
@@ -5945,7 +5956,7 @@ fn queue_release(
     } else {
         QueuedMessageUrgency::Steer
     };
-    (items, Some(urgency))
+    (items, Some(urgency), split.is_some())
 }
 
 /// A background flush has no hand-off caller to settle a storage failure. If the
@@ -5983,14 +5994,14 @@ async fn flush_agent_queue(
     session: &mut ClaudeAgentSession,
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
-    let (items, ids, submitted, urgency) = 'prepare: loop {
+    'prepare: loop {
         let items = match list_agent_queue(inner.clone(), agent_id).await {
             Ok(items) => items,
             Err(error) if ack.is_some() => return QueueFlushOutcome::DispatchFailed(error),
             Err(error) => return queue_storage_failure(inner, agent_id, Vec::new(), error).await,
         };
         let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-        let (items, urgency) = queue_release(items, running);
+        let (items, urgency, more_groups) = queue_release(items, running);
         if items.is_empty() {
             return QueueFlushOutcome::Owned;
         }
@@ -6023,91 +6034,114 @@ async fn flush_agent_queue(
                 }
                 continue;
             }
-            Ok(_) => break (items, ids, submitted, urgency),
+            Ok(_) => {
+                let mode = items[0].session_mode.as_ref().map(Utf16Text::lossy);
+                if let Err(error) =
+                    config::apply_message_mode(&inner, agent_id, session, mode).await
+                {
+                    for item in &items {
+                        discard_queued_message(
+                            &inner,
+                            agent_id,
+                            item,
+                            vec![item.id.clone()],
+                            &error,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+            }
             Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
         }
-    };
-    let text = prompt::combine(&submitted);
-    let mut steered_turn = None;
-    let result = match urgency {
-        Some(QueuedMessageUrgency::Steer) => {
-            steered_turn = steering_turn(&inner, agent_id).await;
-            session.steer(text).await.map_err(|error| error.to_string())
-        }
-        Some(QueuedMessageUrgency::Interrupt) => {
-            // The dispatching row is this actor's now; the interrupt waits on the provider.
-            if let Some(done) = ack.take() {
-                let _ = done.send(QueueFlushOutcome::Owned);
+        let text = prompt::combine(&submitted);
+        let mut steered_turn = None;
+        let result = match urgency {
+            Some(QueuedMessageUrgency::Steer) => {
+                steered_turn = steering_turn(&inner, agent_id).await;
+                session.steer(text).await.map_err(|error| error.to_string())
             }
-            match session.interrupt(false).await {
-                Ok(_) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await {
-                    Ok(()) => submit_turn(&inner, agent_id, session, text).await,
-                    Err(error) => Err(error),
-                },
-                Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
-                    // Cancellation is a stop checkpoint, not a failed dispatch.
-                    if let Err(error) =
-                        revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await
-                    {
-                        eprintln!(
-                            "queued message hand-back failed: agent_id={agent_id} error={error}"
-                        );
-                    }
-                    hold_agent_queue(inner, agent_id).await;
-                    return QueueFlushOutcome::Owned;
+            Some(QueuedMessageUrgency::Interrupt) => {
+                // The dispatching row is this actor's now; the interrupt waits on the provider.
+                if let Some(done) = ack.take() {
+                    let _ = done.send(QueueFlushOutcome::Owned);
                 }
-                Err(error) => Err(error.to_string()),
+                match session.interrupt(false).await {
+                    Ok(_) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await
+                    {
+                        Ok(()) => submit_turn(&inner, agent_id, session, text).await,
+                        Err(error) => Err(error),
+                    },
+                    Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
+                        // Cancellation is a stop checkpoint, not a failed dispatch.
+                        if let Err(error) =
+                            revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await
+                        {
+                            eprintln!(
+                                "queued message hand-back failed: agent_id={agent_id} error={error}"
+                            );
+                        }
+                        hold_agent_queue(inner, agent_id).await;
+                        return QueueFlushOutcome::Owned;
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             }
-        }
-        None => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
-            Ok(()) => submit_turn(&inner, agent_id, session, text).await,
-            Err(error) => Err(error),
-        },
-    };
-    match result {
-        Ok(turn_id) => {
-            for prompt in &submitted {
-                prompt::record_submitted_prompt(
-                    inner.clone(),
-                    agent_id,
-                    prompt,
-                    &turn_id,
-                    steered_turn.as_deref(),
-                )
-                .await;
-            }
-            note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
-            let mut receipt_failed = false;
-            for item in &items {
-                note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
-                if let Some(fingerprint) = &item.fingerprint {
-                    receipt_failed |= complete_agent_message_receipt(
+            None => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
+                Ok(()) => submit_turn(&inner, agent_id, session, text).await,
+                Err(error) => Err(error),
+            },
+        };
+        return match result {
+            Ok(turn_id) => {
+                for prompt in &submitted {
+                    prompt::record_submitted_prompt(
                         inner.clone(),
                         agent_id,
-                        item.id.lossy(),
-                        fingerprint.lossy(),
+                        prompt,
+                        &turn_id,
+                        steered_turn.as_deref(),
                     )
-                    .await
-                    .is_err();
+                    .await;
                 }
+                note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
+                let mut receipt_failed = false;
+                for item in &items {
+                    note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
+                    if let Some(fingerprint) = &item.fingerprint {
+                        receipt_failed |= complete_agent_message_receipt(
+                            inner.clone(),
+                            agent_id,
+                            item.id.lossy(),
+                            fingerprint.lossy(),
+                        )
+                        .await
+                        .is_err();
+                    }
+                }
+                // Mark running before a wait can observe the dispatch as settled, even if
+                // receipt persistence or removal failed. Never revert a submitted row.
+                record_user_message(inner.clone(), agent_id).await;
+                finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
+                if more_groups {
+                    continue;
+                }
+                QueueFlushOutcome::Owned
             }
-            // Mark running before a wait can observe the dispatch as settled, even if
-            // receipt persistence or removal failed. Never revert a submitted row.
-            record_user_message(inner.clone(), agent_id).await;
-            finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
-            QueueFlushOutcome::Owned
-        }
-        Err(error) if ack.is_some() && !provider_session_live(session) => {
-            // The monitor drops the acknowledgement. The owner retries on a new session.
-            if let Err(reason) = revert_agent_queue_dispatching(inner, agent_id, ids).await {
-                eprintln!("queued message hand-back failed: agent_id={agent_id} error={reason}");
+            Err(error) if ack.is_some() && !provider_session_live(session) => {
+                // The monitor drops the acknowledgement. The owner retries on a new session.
+                if let Err(reason) = revert_agent_queue_dispatching(inner, agent_id, ids).await {
+                    eprintln!(
+                        "queued message hand-back failed: agent_id={agent_id} error={reason}"
+                    );
+                }
+                QueueFlushOutcome::DispatchFailed(error)
             }
-            QueueFlushOutcome::DispatchFailed(error)
-        }
-        Err(_) => {
-            settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
-            QueueFlushOutcome::Owned
-        }
+            Err(_) => {
+                settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+                QueueFlushOutcome::Owned
+            }
+        };
     }
 }
 
@@ -7098,10 +7132,19 @@ mod tests {
         assert!(queue_release(rows.clone(), true).0.is_empty());
         for urgency in [QueuedMessageUrgency::Steer, QueuedMessageUrgency::Interrupt] {
             rows[2].urgency = Some(urgency);
-            let (batch, selected) = queue_release(rows.clone(), true);
+            let (batch, selected, _) = queue_release(rows.clone(), true);
             assert_eq!(selected, Some(urgency));
             assert_eq!(batch, rows[1..=2]);
         }
+        rows[2].session_mode = Some(Utf16Text::from("plan"));
+        let (batch, urgency, more) = queue_release(rows.clone(), true);
+        assert_eq!(batch, rows[1..2]);
+        assert_eq!(urgency, Some(QueuedMessageUrgency::Steer));
+        assert!(more);
+        rows[1].session_mode = Some(Utf16Text::from("default"));
+        assert_eq!(queue_release(rows.clone(), true).0, rows[1..2]);
+        rows[2].session_mode = None;
+        assert_eq!(queue_release(rows.clone(), true).0, rows[1..=2]);
     }
 
     async fn queued_message_ids(inner: &Arc<AgentServiceInner>) -> Vec<String> {
@@ -7265,7 +7308,7 @@ mod tests {
             let rows = list_agent_queue(owner.clone(), LIFECYCLE_AGENT)
                 .await
                 .unwrap();
-            let (batch, _) = queue_release(rows, false);
+            let (batch, _, _) = queue_release(rows, false);
             assert_eq!(batch[0].id.lossy(), "survives");
             let ids = vec![batch[0].id.clone()];
             mark_agent_queue_dispatching(owner.clone(), LIFECYCLE_AGENT, ids.clone())
