@@ -68,8 +68,7 @@ pub(crate) fn escape(s: &mut State) -> bool {
 }
 
 fn can_open(local: bool, path: &str) -> bool {
-    let path = Path::new(path);
-    local && path.is_absolute() && path.is_dir()
+    local && Path::new(path).is_absolute()
 }
 
 pub(crate) fn button(
@@ -156,18 +155,21 @@ pub(crate) fn button(
                     }),
             );
             if project.headers.icons {
-                let key = id.clone();
-                menu = menu.item(
-                    MenuItem::new("Change icon…")
-                        .key(format!("project-menu-change-icon-{id}"))
-                        .disabled(busy)
-                        .on_select_tx(move |s: &mut State, tx| {
-                            close(s);
-                            s.row_actions.project.picker =
-                                Some((key.clone(), project_icons::pick()));
-                            tx.wake_after(WAIT);
-                        }),
-                );
+                #[cfg(target_os = "macos")]
+                {
+                    let key = id.clone();
+                    menu = menu.item(
+                        MenuItem::new("Change icon…")
+                            .key(format!("project-menu-change-icon-{id}"))
+                            .disabled(busy)
+                            .on_select_tx(move |s: &mut State, tx| {
+                                close(s);
+                                s.row_actions.project.picker =
+                                    Some((key.clone(), project_icons::pick()));
+                                tx.wake_after(WAIT);
+                            }),
+                    );
+                }
                 if project.headers.revisions.get(&id).is_some_and(|v| v.1) {
                     let key = id.clone();
                     menu = menu.item(
@@ -443,7 +445,10 @@ mod tests {
         state.bridge_commands = Some(commands);
         for w in &mut state.workspaces {
             if w.project_id == "proj-awayuki" {
-                w.project_root_path = "/".into();
+                w.project_root_path = std::env::temp_dir()
+                    .join("missing-paseo-directory-for-test")
+                    .to_string_lossy()
+                    .into_owned();
             }
         }
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
@@ -527,7 +532,10 @@ mod tests {
                 .revisions
                 .insert("proj-awayuki".into(), (None, custom));
             rt.click("project-proj-awayuki-menu-button");
-            assert!(rt.find("project-menu-change-icon-proj-awayuki").is_some());
+            assert_eq!(
+                rt.find("project-menu-change-icon-proj-awayuki").is_some(),
+                cfg!(target_os = "macos")
+            );
             assert_eq!(
                 rt.find("project-menu-reset-icon-proj-awayuki").is_some(),
                 custom
@@ -556,7 +564,6 @@ mod tests {
     #[test]
     fn unavailable_actions() {
         assert!(!can_open(true, "."));
-        assert!(!can_open(true, "/missing-paseo-directory-for-test"));
         let (mut rt, rx) = runtime();
         rt.update(|s, tx| {
             s.row_actions.local = false;

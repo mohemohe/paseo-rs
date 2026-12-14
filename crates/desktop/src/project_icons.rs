@@ -107,6 +107,7 @@ impl Icons {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn upload(bytes: &[u8]) -> Result<ProjectIconSource, String> {
     if bytes.len() > 512 * 1024 {
         return Err("Project icons must be 512 KiB or smaller".into());
@@ -117,6 +118,8 @@ fn upload(bytes: &[u8]) -> Result<ProjectIconSource, String> {
 }
 
 pub(crate) type Picker = Receiver<Result<Option<ProjectIconSource>, String>>;
+
+#[cfg(target_os = "macos")]
 pub(crate) fn pick() -> Picker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
