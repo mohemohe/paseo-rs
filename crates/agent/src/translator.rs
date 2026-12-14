@@ -5,8 +5,8 @@ use crate::wire::{
 };
 use paseo_protocol::OptionalNullable;
 use paseo_protocol::{
-    AgentPermissionRequest, AgentStreamEvent, AgentTimelineItem, AgentUsage, PermissionRequestKind,
-    ToolCallDetail, ToolCallStatus,
+    AgentPermissionRequest, AgentStreamEvent, AgentTimelineItem, AgentUsage, CompactionStatus,
+    CompactionTrigger, NotificationLevel, PermissionRequestKind, ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -34,13 +34,16 @@ fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEven
 /// MVP translator from verified Claude stream-json output to Paseo's provider-neutral event stream.
 ///
 /// Deliberate MVP boundaries: normal unknown output types are ignored for forward
-/// compatibility; top-level non-tool system callbacks are not translated; sidechain
+/// compatibility; sidechain
 /// (`parent_tool_use_id`) frames are ignored rather than guessed into the main transcript;
 /// and tool `turn_id` ownership is inherited from the active tagged boundary when Claude omits it.
 pub struct ClaudeEventTranslator {
     session_id: Option<String>,
     configured_model: Option<String>,
     result_meter: ClaudeResultMeter,
+    compaction_marker_open: bool,
+    awaiting_compaction_summary: bool,
+    compacted_context_tokens: Option<f64>,
     turn_open: bool,
     active_turn_id: Option<String>,
     tagged_turn_awaiting_init: Option<String>,
@@ -56,6 +59,8 @@ pub struct ClaudeEventTranslator {
     settled_tool_order: VecDeque<String>,
     result_cleanup_tool_ids: Vec<String>,
     stream_tool_indexes: HashMap<u64, String>,
+    logged_unknown_frames: HashSet<(Option<String>, Option<String>)>,
+    awaiting_previous_result: bool,
     seen_stream_event_ids: HashSet<String>,
     emitted_assistant_text: bool,
     turn_generation: u64,
@@ -425,6 +430,7 @@ impl TurnInterruption {
 
 #[derive(Debug)]
 struct ResultTransition {
+    replacement_abort: bool,
     identity_turns: Vec<String>,
     all_consumed_turns: Vec<String>,
     consumed_turns: Vec<String>,
@@ -458,6 +464,9 @@ impl ClaudeEventTranslator {
             session_id: None,
             configured_model: None,
             result_meter: ClaudeResultMeter::default(),
+            compaction_marker_open: false,
+            awaiting_compaction_summary: false,
+            compacted_context_tokens: None,
             turn_open: false,
             active_turn_id: None,
             tagged_turn_awaiting_init: None,
@@ -473,6 +482,8 @@ impl ClaudeEventTranslator {
             settled_tool_order: VecDeque::new(),
             result_cleanup_tool_ids: Vec::new(),
             stream_tool_indexes: HashMap::new(),
+            logged_unknown_frames: HashSet::new(),
+            awaiting_previous_result: false,
             seen_stream_event_ids: HashSet::new(),
             emitted_assistant_text: false,
             turn_generation: 0,
@@ -656,6 +667,9 @@ impl ClaudeEventTranslator {
     fn open_turn(&mut self, turn_id: Option<String>) -> Vec<AgentStreamEvent> {
         let mut events = Vec::new();
         self.note_turn_boundary_opened();
+        self.compaction_marker_open = false;
+        self.awaiting_compaction_summary = false;
+        self.compacted_context_tokens = None;
         let mut index = 0;
         while index < self.interruption_records.len() {
             if self.interruption_records[index].deferred_result.is_none() {
@@ -675,6 +689,13 @@ impl ClaudeEventTranslator {
                 );
             }
         }
+        self.awaiting_previous_result = self.interruption_records.iter().any(|record| {
+            record.accepted
+                && !record.turn_ended
+                && record
+                    .canceled_generations
+                    .contains(&(self.turn_generation - 1))
+        });
         self.interruption_records
             .retain(|interruption| !interruption.accepted);
         self.prune_ownership_consumed_turn_ids();
@@ -1377,6 +1398,8 @@ impl ClaudeEventTranslator {
         if let Some(session_id) = &user.session_id {
             events.extend(self.ensure_thread(session_id));
         }
+        // The first user entry after compaction is Claude's generated summary.
+        let summary = std::mem::take(&mut self.awaiting_compaction_summary);
         let content = user
             .message
             .get("content")
@@ -1385,7 +1408,7 @@ impl ClaudeEventTranslator {
             .unwrap_or_default();
         for block in content.iter().filter_map(Value::as_object) {
             match block.get("type").and_then(Value::as_str) {
-                Some("text") => {
+                Some("text") if !summary => {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                         events.push(timeline(
                             AgentTimelineItem::UserMessage {
@@ -2163,11 +2186,34 @@ impl ClaudeEventTranslator {
         }) {
             turn_id = consumed_turns.first().cloned();
         }
-        let owner_turns = self.result_owner_turns(
-            &consumed_turns,
-            &identity_turns,
-            !plural_result_list_present,
-        );
+        let replacement_abort = !result.subtype.is_success()
+            && identity_turns.is_empty()
+            && !explicit_empty_plural
+            && self.turn_open
+            && self.pending_interrupts.is_empty()
+            && self
+                .retired_canceled_turns
+                .iter()
+                .any(|turn| turn.generation.saturating_add(1) == self.turn_generation)
+            && result.errors.iter().any(|error| {
+                error
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word.eq_ignore_ascii_case("aborted"))
+            });
+        // Once the canceled result has arrived, the replacement owns its own
+        // untagged abort. Include it in normal terminal and tool cleanup.
+        let owner_turns = if replacement_abort
+            && !self.awaiting_previous_result
+            && let Some(active) = &self.active_turn_id
+        {
+            vec![active.clone()]
+        } else {
+            self.result_owner_turns(
+                &consumed_turns,
+                &identity_turns,
+                !plural_result_list_present,
+            )
+        };
         if turn_id.is_none() && owner_turns.len() == 1 {
             turn_id = owner_turns.first().cloned();
         }
@@ -2233,6 +2279,7 @@ impl ClaudeEventTranslator {
             self.matching_pending_interrupt_request_ids(&owner_turns, anonymous_result);
 
         ResultTransition {
+            replacement_abort,
             identity_turns,
             all_consumed_turns,
             consumed_turns,
@@ -2260,11 +2307,20 @@ impl ClaudeEventTranslator {
         // without usage: only the session's first result reports its own totals as the context.
         let first_result = self.completed_result_turns == 0;
         self.completed_result_turns += 1;
+        // Paseo's Rust protocol only carries usage on turn completion. As in
+        // buildResultUsage, postTokens is the fallback for the next result.
+        let compacted_context_tokens = self.compacted_context_tokens.take();
         let transition = self.classify_result(result);
         let mut events = self.ensure_thread(&result.session_id);
         let metrics = self
             .result_meter
             .observe(result, self.configured_model.as_deref());
+        // A replacement init retires the accepted interrupt record. Claude can still
+        // send the old request's untagged abort after that init. Do not attribute
+        // it to the new prompt or close its generation.
+        if std::mem::take(&mut self.awaiting_previous_result) && transition.replacement_abort {
+            return events;
+        }
         let failed = !result.subtype.is_success() || result.is_error;
         let turn_id = transition.turn_id.clone();
         let owner_turns = transition.owner_turns.clone();
@@ -2537,7 +2593,8 @@ impl ClaudeEventTranslator {
             output_tokens: usage.get("output_tokens").and_then(Value::as_f64),
             total_cost_usd: result.total_cost_usd,
             context_window_max_tokens: None,
-            context_window_used_tokens: result_context_window_used_tokens(usage, first_result),
+            context_window_used_tokens: result_context_window_used_tokens(usage, first_result)
+                .or(compacted_context_tokens),
         });
         events.push(AgentStreamEvent::TurnCompleted {
             provider: PROVIDER.to_string(),
@@ -2986,6 +3043,64 @@ impl ClaudeEventTranslator {
     pub fn translate_frame(&mut self, frame: &ClaudeInboundFrame) -> Vec<AgentStreamEvent> {
         match frame {
             ClaudeInboundFrame::SystemInit(init) => self.translate_system_init(init),
+            ClaudeInboundFrame::SystemStatus { compacting, .. } => {
+                if !compacting || self.compaction_marker_open {
+                    return Vec::new();
+                }
+                self.compaction_marker_open = true;
+                self.awaiting_compaction_summary = true;
+                vec![timeline(
+                    AgentTimelineItem::Compaction {
+                        status: CompactionStatus::Loading,
+                        trigger: None,
+                        pre_tokens: None,
+                    },
+                    None,
+                )]
+            }
+            ClaudeInboundFrame::CompactBoundary {
+                trigger,
+                pre_tokens,
+                post_tokens,
+            } => {
+                self.compaction_marker_open = false;
+                self.compacted_context_tokens = *post_tokens;
+                vec![timeline(
+                    AgentTimelineItem::Compaction {
+                        status: CompactionStatus::Completed,
+                        trigger: Some(if trigger.as_deref() == Some("manual") {
+                            CompactionTrigger::Manual
+                        } else {
+                            CompactionTrigger::Auto
+                        }),
+                        pre_tokens: *pre_tokens,
+                    },
+                    None,
+                )]
+            }
+            ClaudeInboundFrame::Notification {
+                key,
+                priority,
+                text,
+            } => {
+                let level = match priority.as_deref() {
+                    Some("high" | "immediate") => NotificationLevel::Warning,
+                    _ => NotificationLevel::Info,
+                };
+                let message = if key.as_deref() == Some("stop-hook-error") {
+                    text.strip_suffix(" · ctrl+o to see").unwrap_or(text)
+                } else {
+                    text
+                };
+                vec![timeline(
+                    AgentTimelineItem::Notification {
+                        level,
+                        message: message.to_owned(),
+                    },
+                    None,
+                )]
+            }
+
             ClaudeInboundFrame::StreamEvent(stream) if stream.parent_tool_use_id.is_none() => {
                 self.translate_stream_event(stream)
             }
@@ -2999,8 +3114,20 @@ impl ClaudeEventTranslator {
             | ClaudeInboundFrame::Assistant(_)
             | ClaudeInboundFrame::User(_) => Vec::new(),
             ClaudeInboundFrame::Result(result) => self.translate_result(result),
-            ClaudeInboundFrame::UnknownMessage(_)
-            | ClaudeInboundFrame::ControlRequest(_)
+            ClaudeInboundFrame::UnknownMessage(message) => {
+                if self.logged_unknown_frames.insert((
+                    message["type"].as_str().map(str::to_owned),
+                    message["subtype"].as_str().map(str::to_owned),
+                )) {
+                    eprintln!(
+                        "DEBUG ignoring Claude output type={:?} subtype={:?}",
+                        message["type"].as_str(),
+                        message["subtype"].as_str()
+                    );
+                }
+                Vec::new()
+            }
+            ClaudeInboundFrame::ControlRequest(_)
             | ClaudeInboundFrame::ControlResponse(_)
             | ClaudeInboundFrame::ControlCancelRequest { .. } => Vec::new(),
         }
@@ -4403,6 +4530,129 @@ mod tests {
     ) -> Vec<AgentStreamEvent> {
         let frame = crate::ClaudeWireCodec::decode_line(&frame.to_string()).expect("stream-json");
         translator.translate_frame(&frame)
+    }
+
+    #[test]
+    fn system_compaction_deduplicates_markers_and_carries_usage_to_completion() {
+        let mut translator = ClaudeEventTranslator::new();
+        translator.translate_frame(&system_init_frame("init"));
+        let status = json!({"type":"system","subtype":"status","status":"compacting"});
+        let loading = translate_json(&mut translator, status.clone());
+        assert_eq!(
+            loading,
+            vec![timeline(
+                AgentTimelineItem::Compaction {
+                    status: CompactionStatus::Loading,
+                    trigger: None,
+                    pre_tokens: None,
+                },
+                None
+            )]
+        );
+        assert!(translate_json(&mut translator, status.clone()).is_empty());
+        let boundary = translate_json(
+            &mut translator,
+            json!({
+                "type":"system", "subtype":"compact_boundary",
+                "compact_metadata":{"trigger":"manual","pre_tokens":128,"post_tokens":32}
+            }),
+        );
+        assert_eq!(
+            boundary,
+            vec![timeline(
+                AgentTimelineItem::Compaction {
+                    status: CompactionStatus::Completed,
+                    trigger: Some(CompactionTrigger::Manual),
+                    pre_tokens: Some(128.0),
+                },
+                None
+            )]
+        );
+        let user = json!({"type":"user","message":{"content":[{"type":"text","text":"summary"}]}});
+        assert!(translate_json(&mut translator, user.clone()).is_empty());
+        assert_eq!(translate_json(&mut translator, user).len(), 1);
+        let mut result = success_result();
+        result.usage = Some(BTreeMap::new());
+        assert_eq!(
+            completed_context_tokens(&translator.translate_result(&result)),
+            Some(32.0)
+        );
+        assert_eq!(translate_json(&mut translator, status), loading);
+        let auto = translate_json(
+            &mut translator,
+            json!({
+                "type":"system", "subtype":"compact_boundary", "compactionMetadata":{"preTokens":40}
+            }),
+        );
+        assert_eq!(
+            auto,
+            vec![timeline(
+                AgentTimelineItem::Compaction {
+                    status: CompactionStatus::Completed,
+                    trigger: Some(CompactionTrigger::Auto),
+                    pre_tokens: Some(40.0),
+                },
+                None
+            )]
+        );
+    }
+
+    #[test]
+    fn notifications_match_claude_priority_and_remove_only_stop_hook_transcript_hints() {
+        let mut translator = ClaudeEventTranslator::new();
+        for (key, priority, level, message) in [
+            (
+                "stop-hook-error",
+                "immediate",
+                NotificationLevel::Warning,
+                "failed",
+            ),
+            (
+                "other",
+                "high",
+                NotificationLevel::Warning,
+                "failed · ctrl+o to see",
+            ),
+            (
+                "other",
+                "low",
+                NotificationLevel::Info,
+                "failed · ctrl+o to see",
+            ),
+        ] {
+            let events = translate_json(
+                &mut translator,
+                json!({
+                    "type":"system","subtype":"notification","key":key,"priority":priority,"text":"failed · ctrl+o to see"
+                }),
+            );
+            assert_eq!(
+                events,
+                vec![timeline(
+                    AgentTimelineItem::Notification {
+                        level,
+                        message: message.into()
+                    },
+                    None
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_and_sidechain_output_does_not_change_parent_timeline() {
+        let mut translator = ClaudeEventTranslator::new();
+        for frame in [
+            json!({"type":"future","subtype":"future"}),
+            json!({"type":"system","subtype":"future"}),
+            json!({"type":"system","subtype":"notification","text":"child","parent_tool_use_id":"task"}),
+            json!({"type":"system","subtype":"status","status":"compacting","parent_tool_use_id":"task"}),
+            json!({"type":"result","subtype":"success","uuid":"child","session_id":"child","parent_tool_use_id":"task"}),
+        ] {
+            assert!(translate_json(&mut translator, frame).is_empty());
+        }
+        assert!(translator.session_id().is_none());
+        assert!(!translator.compaction_marker_open);
     }
 
     #[test]
@@ -7161,6 +7411,48 @@ mod tests {
             "successful result must pass through: {events:?}"
         );
         assert!(translator.note_interrupted("req-int-test", None).is_empty());
+    }
+
+    #[test]
+    fn replacement_abort_fails_after_interrupted_result_settles() {
+        for late in [false, true] {
+            let mut translator = ClaudeEventTranslator::new();
+            translator.open_turn(Some("turn-test".into()));
+            translator.note_interrupt_started("req".into());
+            translator.note_interrupted("req", Some("turn-test".into()));
+            let mut abort = error_result();
+            abort.errors = vec!["Request aborted".into()];
+            abort.user_message_uuid = None;
+            abort.user_message_uuids.clear();
+            if !late {
+                translator.translate_result(&error_result());
+            }
+            translator.open_turn(Some("replacement".into()));
+            if late {
+                translator.translate_result(&abort);
+                assert!(translator.turn_open);
+            }
+            let events = translator.translate_result(&abort);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. })),
+                "{events:?}"
+            );
+            assert!(!translator.turn_open);
+        }
+    }
+
+    #[test]
+    fn unknown_frames_are_logged_once_per_pair() {
+        let mut translator = ClaudeEventTranslator::new();
+        for subtype in ["a", "a", "b"] {
+            let frame = ClaudeInboundFrame::UnknownMessage(
+                serde_json::json!({"type":"future","subtype":subtype}),
+            );
+            assert!(translator.translate_frame(&frame).is_empty());
+        }
+        assert_eq!(translator.logged_unknown_frames.len(), 2);
     }
 
     #[test]

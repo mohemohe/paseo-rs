@@ -324,6 +324,20 @@ pub enum ClaudeInboundFrame {
         request_id: String,
     },
     SystemInit(ClaudeSystemInit),
+    SystemStatus {
+        permission_mode: Option<String>,
+        compacting: bool,
+    },
+    CompactBoundary {
+        trigger: Option<String>,
+        pre_tokens: Option<f64>,
+        post_tokens: Option<f64>,
+    },
+    Notification {
+        key: Option<String>,
+        priority: Option<String>,
+        text: String,
+    },
     StreamEvent(ClaudeStreamEvent),
     Assistant(ClaudeAssistantMessage),
     User(ClaudeUserOutputMessage),
@@ -351,6 +365,12 @@ fn required_string<'a>(
     value
         .as_str()
         .ok_or_else(|| ClaudeProtocolError::invalid_field(frame_type, field, "expected a string"))
+}
+
+fn is_sidechain(map: &JsonMap) -> bool {
+    map.get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
 }
 
 fn optional_string(map: &JsonMap, field: &str) -> Option<String> {
@@ -702,7 +722,7 @@ fn encode_user_message(message: &ClaudeUserMessage) -> Value {
 
 /// Stateful chunked JSONL codec. Bytes may be split at any boundary and many
 /// newline-delimited frames may arrive in one chunk. Empty lines are ignored;
-/// a non-empty malformed line is fatal.
+/// non-JSON lines are skipped. Invalid frame fields remain fatal.
 pub struct ClaudeWireCodec {
     buffer: Vec<u8>,
     max_line_bytes: usize,
@@ -770,6 +790,7 @@ impl ClaudeWireCodec {
                     required_string(map, "control_cancel_request", "request_id")?.to_string();
                 Ok(ClaudeInboundFrame::ControlCancelRequest { request_id })
             }
+            "system" if is_sidechain(map) => Ok(ClaudeInboundFrame::UnknownMessage(value)),
             "system" if map.get("subtype").and_then(Value::as_str) == Some("init") => {
                 for field in [
                     "apiKeySource",
@@ -812,6 +833,41 @@ impl ClaudeWireCodec {
                     raw: value,
                 }))
             }
+            "system" => match map.get("subtype").and_then(Value::as_str) {
+                Some("status") => Ok(ClaudeInboundFrame::SystemStatus {
+                    permission_mode: optional_string(map, "permissionMode"),
+                    compacting: map.get("status").and_then(Value::as_str) == Some("compacting"),
+                }),
+                Some("compact_boundary") => {
+                    let metadata = ["compact_metadata", "compactMetadata", "compactionMetadata"]
+                        .iter()
+                        .find_map(|key| map.get(*key).and_then(Value::as_object));
+                    let tokens = |camel: &str, snake: &str| {
+                        let fields = metadata?;
+                        fields
+                            .get(camel)
+                            .filter(|v| !v.is_null())
+                            .or_else(|| fields.get(snake))
+                            .and_then(Value::as_f64)
+                    };
+                    Ok(ClaudeInboundFrame::CompactBoundary {
+                        trigger: metadata.and_then(|fields| optional_string(fields, "trigger")),
+                        pre_tokens: tokens("preTokens", "pre_tokens"),
+                        post_tokens: tokens("postTokens", "post_tokens"),
+                    })
+                }
+                Some("notification") => {
+                    let Some(text) = optional_string(map, "text") else {
+                        return Ok(ClaudeInboundFrame::UnknownMessage(value));
+                    };
+                    Ok(ClaudeInboundFrame::Notification {
+                        key: optional_string(map, "key"),
+                        priority: optional_string(map, "priority"),
+                        text,
+                    })
+                }
+                _ => Ok(ClaudeInboundFrame::UnknownMessage(value)),
+            },
             "stream_event" => Ok(ClaudeInboundFrame::StreamEvent(ClaudeStreamEvent {
                 event: map
                     .get("event")
@@ -897,10 +953,15 @@ impl ClaudeWireCodec {
                         ));
                     }
                 };
+                let uuid = required_string(map, "result", "uuid")?.to_string();
+                let session_id = required_string(map, "result", "session_id")?.to_string();
+                if is_sidechain(map) {
+                    return Ok(ClaudeInboundFrame::UnknownMessage(value));
+                }
                 Ok(ClaudeInboundFrame::Result(ClaudeResultMessage {
                     subtype,
-                    uuid: required_string(map, "result", "uuid")?.to_string(),
-                    session_id: required_string(map, "result", "session_id")?.to_string(),
+                    uuid,
+                    session_id,
                     is_error: map
                         .get("is_error")
                         .and_then(Value::as_bool)
@@ -973,6 +1034,14 @@ impl ClaudeWireCodec {
             };
             match Self::decode_line(line) {
                 Ok(frame) => frames.push(frame),
+                Err(ClaudeProtocolError::InvalidJson {
+                    line_preview,
+                    message,
+                }) => {
+                    eprintln!(
+                        "WARN skipping non-JSON Claude stdout line {line_preview:?}: {message}"
+                    );
+                }
                 Err(error) => {
                     self.poisoned = true;
                     return (frames, Some(error));

@@ -1693,12 +1693,11 @@ fn handle_frame(
 ) -> FrameControlEffect {
     let mut control_effect = FrameControlEffect::None;
     match frame {
-        ClaudeInboundFrame::UnknownMessage(message)
-            if message["type"] == "system" && message["subtype"] == "status" =>
-        {
-            if let Some(mode) = message["permissionMode"].as_str() {
-                lock_control(&shared.control).observe_mode(mode);
-            }
+        ClaudeInboundFrame::SystemStatus {
+            permission_mode: Some(mode),
+            ..
+        } => {
+            lock_control(&shared.control).observe_mode(mode);
         }
         ClaudeInboundFrame::ControlRequest(request) => match &request.request {
             ClaudeControlRequestInner::CanUseTool(can_use_tool) => {
@@ -1760,19 +1759,7 @@ fn handle_frame(
                     }
                 }
             }
-            other => {
-                let message = format!(
-                    "unsupported incoming control request subtype `{}` in the MVP provider",
-                    other.subtype()
-                );
-                spawn_control_response_write(
-                    control,
-                    ClaudeOutboundFrame::ControlResponse(ClaudeControlResponse::error(
-                        request.request_id.clone(),
-                        message,
-                    )),
-                );
-            }
+            _ => respond_to_non_tool_request(control, request),
         },
         ClaudeInboundFrame::ControlCancelRequest { request_id } => {
             let (cancelled_host_kind, permission) = {
@@ -1802,37 +1789,16 @@ fn handle_frame(
                 state.complete_host(&response.response)
             };
             if let Some(mut completed) = completed {
-                if completed.kind == PendingControlKind::Initialize {
-                    let pending_permissions = completed
-                        .result
-                        .as_ref()
-                        .ok()
-                        .map(|success| success.pending_permission_requests.clone());
-                    if let Some(pending_permissions) = pending_permissions {
-                        if shared.commit_ready_if_starting() {
-                            let unsupported =
-                                register_pending_permissions(pending_permissions, shared, events);
-                            for request in unsupported {
-                                let message = format!(
-                                    "unsupported redelivered control request subtype `{}` in the MVP provider",
-                                    request.request.subtype()
-                                );
-                                spawn_control_response_write(
-                                    control,
-                                    ClaudeOutboundFrame::ControlResponse(
-                                        ClaudeControlResponse::error(
-                                            request.request_id.clone(),
-                                            message,
-                                        ),
-                                    ),
-                                );
-                            }
-                        } else {
-                            completed.result = Err(ClaudeControlError::ChannelClosed {
-                                request_id: completed.request_id.clone(),
-                                reason: late_initialize_reason(shared),
-                            });
-                        }
+                if completed.kind == PendingControlKind::Initialize
+                    && let Ok(success) = &completed.result
+                {
+                    if shared.commit_ready_if_starting() {
+                        redeliver_pending_requests(success, shared, control, events);
+                    } else {
+                        completed.result = Err(ClaudeControlError::ChannelClosed {
+                            request_id: completed.request_id.clone(),
+                            reason: late_initialize_reason(shared),
+                        });
                     }
                 }
                 if completed.kind == PendingControlKind::Interrupt {
@@ -1876,18 +1842,71 @@ fn late_initialize_reason(shared: &Arc<SharedSession>) -> String {
     }
 }
 
-fn register_pending_permissions(
-    requests: Vec<ClaudeControlRequest>,
+// Match SDK Query with no registered hooks, SDK MCP servers or UI callbacks.
+fn respond_to_non_tool_request(control: &ClaudeControlClient, request: &ClaudeControlRequest) {
+    let id = &request.request_id;
+    let field = |key: &str| match &request.request {
+        ClaudeControlRequestInner::Unknown { raw, .. } => {
+            raw.get(key).and_then(Value::as_str).unwrap_or("undefined")
+        }
+        _ => "undefined",
+    };
+    let response = match request.request.subtype() {
+        "request_user_dialog" => return,
+        "elicitation" => ClaudeControlResponse::success(
+            id,
+            [("action".into(), Value::from("decline"))]
+                .into_iter()
+                .collect(),
+        ),
+        "hook_callback" => ClaudeControlResponse::error(
+            id,
+            format!("No hook callback found for ID: {}", field("callback_id")),
+        ),
+        "mcp_message" => ClaudeControlResponse::error(
+            id,
+            format!("SDK MCP server not found: {}", field("server_name")),
+        ),
+        "oauth_token_refresh" => {
+            ClaudeControlResponse::error(id, "getOAuthToken callback is not provided.")
+        }
+        "host_auth_token_refresh" => {
+            ClaudeControlResponse::error(id, "getHostAuthToken callback is not provided.")
+        }
+        "remote_control_work_secret" => {
+            ClaudeControlResponse::error(id, "refreshWorkSecret callback is not provided.")
+        }
+        subtype => ClaudeControlResponse {
+            response: crate::wire::ClaudeControlResponsePayload::Error(
+                crate::wire::ClaudeControlResponseError {
+                    request_id: id.clone(),
+                    error: format!("Unsupported control request subtype: {subtype}"),
+                    error_code: Some("unsupported_request".into()),
+                    ..Default::default()
+                },
+            ),
+        },
+    };
+    spawn_control_response_write(control, ClaudeOutboundFrame::ControlResponse(response));
+}
+
+fn redeliver_pending_requests(
+    success: &ClaudeControlResponseSuccess,
     shared: &Arc<SharedSession>,
+    control: &ClaudeControlClient,
     events: &UnboundedSender<AgentStreamEvent>,
-) -> Vec<ClaudeControlRequest> {
-    let mut unsupported = Vec::new();
-    for request in requests {
-        let request_control_id = request.request_id.clone();
-        let ClaudeControlRequestInner::CanUseTool(can_use_tool) = request.request.clone() else {
-            unsupported.push(request);
+) {
+    for request in success
+        .pending_permission_requests
+        .iter()
+        .chain(&success.pending_user_dialog_requests)
+        .chain(&success.pending_elicitation_requests)
+    {
+        let ClaudeControlRequestInner::CanUseTool(can_use_tool) = &request.request else {
+            respond_to_non_tool_request(control, request);
             continue;
         };
+        let request_control_id = &request.request_id;
         let public_id = format!("perm-{}", Uuid::new_v4());
         let pending = PendingPermission {
             kind: crate::translator::permission_kind(&can_use_tool.tool_name, &can_use_tool.input),
@@ -1904,7 +1923,7 @@ fn register_pending_permissions(
             );
             let permission = permission_request_from_wire(
                 public_id,
-                &request_control_id,
+                request_control_id,
                 &can_use_tool.tool_name,
                 can_use_tool.input.clone(),
                 &extra,
@@ -1916,7 +1935,6 @@ fn register_pending_permissions(
             });
         }
     }
-    unsupported
 }
 
 async fn await_stderr_flush(shared: &Arc<SharedSession>) {

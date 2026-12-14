@@ -227,10 +227,15 @@ fn result_user_message_uuids_are_optional_and_plural() {
 #[test]
 fn codec_rejects_transport_corruption_explicitly() {
     let mut codec = ClaudeWireCodec::new();
-    let malformed = codec
-        .feed_chunk(b"{not-json\n")
-        .expect_err("malformed JSON");
-    assert!(matches!(malformed, ClaudeProtocolError::InvalidJson { .. }));
+    let recovered = codec
+        .feed_chunk(b"{\"type\":\"before\"}\n{not-json\n  \n{\"type\":\"after\"}\n")
+        .unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert!(
+        codec
+            .feed_chunk(b"{\"type\":\"control_response\"}\n")
+            .is_err()
+    );
     assert!(matches!(
         codec.feed_chunk(b"{}\n").expect_err("poisoned codec"),
         ClaudeProtocolError::CodecPoisoned
@@ -875,6 +880,73 @@ async fn permission_deny_writes_message_and_surfaces_failed_tool_and_turn() {
         permission_response["response"]["response"]["interrupt"],
         false
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupt_orderings_settle_once_and_preserve_the_replacement_turn() {
+    for script in [
+        "interrupt",
+        "interrupt-early-result",
+        "interrupt-stale-abort",
+        "interrupt-late-active-result",
+        "interrupt-cancel-queued-dynamic",
+    ] {
+        let (_temp, mut session) = start_fake(script).await;
+        let first = session.send_prompt("first").await.expect("prompt");
+        let mut events = collect_until(&mut session, "turn_started").await;
+        if script == "interrupt-cancel-queued-dynamic" {
+            let queued = session.steer("withdraw me").await.expect("queued steer");
+            let receipt = session.interrupt(true).await.expect("interrupt");
+            assert_eq!(receipt.cancelled, Some(vec![queued]));
+        } else {
+            session.interrupt(false).await.expect("interrupt");
+        }
+        let terminal = if script == "interrupt-late-active-result" {
+            ("turn_completed", Some(first.as_str()))
+        } else {
+            ("turn_canceled", None)
+        };
+        events.extend(collect_until(&mut session, terminal.0).await);
+        let next = session
+            .send_prompt("next")
+            .await
+            .expect("replacement prompt");
+        events.extend(collect_until(&mut session, "turn_completed").await);
+        let lifecycle: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentStreamEvent::TurnStarted { turn_id, .. }
+                | AgentStreamEvent::TurnCompleted { turn_id, .. }
+                | AgentStreamEvent::TurnFailed { turn_id, .. }
+                | AgentStreamEvent::TurnCanceled { turn_id, .. } => {
+                    Some((event_type(event), turn_id.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        // A withdrawn prompt never became a turn. It has no start or terminal of its own.
+        assert_eq!(
+            lifecycle,
+            [
+                ("turn_started", None),
+                terminal,
+                ("turn_started", None),
+                ("turn_completed", Some(next.as_str())),
+            ],
+            "{script}: {events:?}"
+        );
+        assert!(
+            timeline_texts(&events)
+                .iter()
+                .any(|text| text.starts_with("assistant:")),
+            "{script}: {events:?}"
+        );
+        assert!(
+            matches!(session.process_state(), ClaudeProcessState::Ready { .. }),
+            "{script}"
+        );
+        session.close().await.expect("close");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1713,33 +1785,57 @@ async fn unsupported_control_response_write_does_not_block_disconnect_failure() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn malformed_after_initialize_preserves_protocol_failed_state() {
-    let (_temp, spec) = fake_spec("malformed");
-    let mut session = ClaudeAgentSession::start(spec)
-        .await
-        .expect("valid initialize should succeed before malformed output");
-    let _ = collect_until(&mut session, "turn_failed").await;
+async fn malformed_stdout_recovers_and_completes_turn() {
+    let (_temp, mut session) = start_fake("malformed").await;
+    session.send_prompt("hello").await.unwrap();
+    let events = collect_until(&mut session, "turn_completed").await;
+    assert!(timeline_texts(&events).contains(&"assistant:Hello".to_owned()));
     assert!(
-        matches!(
-            session.process_state(),
-            ClaudeProcessState::ProtocolFailed { .. }
-        ),
-        "state was overwritten after protocol failure: {:?}",
-        session.process_state()
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentStreamEvent::TurnFailed { .. }))
     );
-    session.close().await.expect("close after failure");
+    session.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn malformed_stdout_is_structured_protocol_failure() {
-    let (_temp, spec) = fake_spec("malformed");
-    let text = assert_start_or_stream_failure(spec).await;
-    assert!(
-        text.contains("malformed JSONL")
-            || text.contains("protocol")
-            || text.contains("channel closed"),
-        "{text}"
-    );
+async fn sdk_controls_match_live_and_redelivered_envelopes() {
+    use serde_json::json;
+    let (temp, mut session) = start_fake("sdk-controls").await;
+    let expected = [
+        json!({"subtype":"success","request_id":"pending","response":{"action":"decline"}}),
+        json!({"subtype":"error","request_id":"pending-hook","error":"No hook callback found for ID: old"}),
+        json!({"subtype":"success","request_id":"elicitation","response":{"action":"decline"}}),
+        json!({"subtype":"error","request_id":"hook_callback","error":"No hook callback found for ID: foo"}),
+        json!({"subtype":"error","request_id":"mcp_message","error":"SDK MCP server not found: test"}),
+        json!({"subtype":"error","request_id":"oauth_token_refresh","error":"getOAuthToken callback is not provided."}),
+        json!({"subtype":"error","request_id":"host_auth_token_refresh","error":"getHostAuthToken callback is not provided."}),
+        json!({"subtype":"error","request_id":"remote_control_work_secret","error":"refreshWorkSecret callback is not provided."}),
+        json!({"subtype":"error","request_id":"future","error":"Unsupported control request subtype: future","error_code":"unsupported_request"}),
+    ];
+    for response in &expected {
+        let needle = format!(r#""request_id":{}"#, response["request_id"]);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_stdin_containing(&temp, &needle),
+        )
+        .await
+        .expect(&needle);
+    }
+    session.send_prompt("hello").await.unwrap();
+    collect_until(&mut session, "turn_completed").await;
+    let replies: Vec<_> = read_stdin_lines(&temp)
+        .into_iter()
+        .filter(|line| line["type"] == "control_response")
+        .collect();
+    assert_eq!(replies.len(), expected.len(), "{replies:?}");
+    for response in expected {
+        assert!(
+            replies.contains(&json!({"type":"control_response","response":response})),
+            "{replies:?}"
+        );
+    }
+    session.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
