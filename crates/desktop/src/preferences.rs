@@ -121,6 +121,36 @@ impl PreferenceStore {
             .unwrap_or(&Value::Null)
     }
 
+    pub(crate) fn favorite_models(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.create_agent_preferences()["favoriteModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some((entry["provider"].as_str()?, entry["modelId"].as_str()?)))
+    }
+
+    pub(crate) fn toggle_favorite_model(&mut self, provider: &str, model_id: &str) {
+        if self.corrupt {
+            return;
+        }
+        let mut value = self.create_agent_preferences().clone();
+        if !value.is_null() && !value.is_object() {
+            return;
+        }
+        if value["favoriteModels"].is_null() {
+            value["favoriteModels"] = json!([]);
+        }
+        let Some(entries) = value["favoriteModels"].as_array_mut() else {
+            return;
+        };
+        let before = entries.len();
+        entries.retain(|entry| entry["provider"] != provider || entry["modelId"] != model_id);
+        if entries.len() == before {
+            entries.push(json!({"provider":provider,"modelId":model_id}));
+        }
+        self.set(CREATE_AGENT_PREFERENCES_KEY, value);
+    }
+
     // Merge only explicit picks. The live effort picker also remembers the current
     // model, while the draft picker only updates that model's thinking entry.
     pub(crate) fn remember_agent_choices(

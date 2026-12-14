@@ -191,8 +191,9 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             match action {
-                ModelMenu if !view.models.is_empty() => {
-                    state::set_open_menu(state, Some(ShellMenu::ComposerModel))
+                ModelMenu if crate::model_browser::has_models(state, &view) => {
+                    state::set_open_menu(state, Some(ShellMenu::ComposerModel));
+                    tx.focus("composer-picker-search", false);
                 }
                 CycleThinking if !view.model_loading && !view.models.is_empty() => {
                     if let Some(id) = next_choice(

@@ -70,7 +70,7 @@ pub(crate) fn replace(text: &str, token: &Token, value: &str) -> (String, usize)
 
 // Provider commands have one searchable field and a slash token cannot contain spaces.
 // Compare by tier, then offset and span (in UTF-16 units like the upstream matcher).
-fn score(query: &str, name: &str) -> Option<(u8, usize, usize)> {
+pub(crate) fn score(query: &str, name: &str) -> Option<(u8, usize, usize)> {
     if query == name {
         return Some((0, 0, 0));
     }

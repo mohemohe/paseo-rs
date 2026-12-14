@@ -18,6 +18,7 @@ mod editors;
 mod file_links;
 pub mod icons;
 mod live;
+mod model_browser;
 mod notifications;
 mod plugin_panel;
 mod plugin_view;

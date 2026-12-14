@@ -1028,65 +1028,22 @@ fn model_menu(
         t,
     );
     // A missing catalogue disables model and effort selection only.
-    if view.models.is_empty()
+    if !crate::model_browser::has_models(state, view)
         && (!density.folded()
             || (!view.model_loading && view.modes.is_empty() && view.toggles.is_empty()))
     {
         return trigger.disabled(true);
     }
-    let trigger =
-        trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerModel));
-    let mut menu = Menu::new("composer-model-menu")
-        .label(help)
-        .trigger(trigger)
-        .open(open)
-        .placement(Placement::TopStart)
-        // Upstream's single-pane model browser is 360 wide.
-        .min_width(360.0);
-    if !view.models.is_empty() {
-        menu = menu.group_label(view.provider_label.clone());
+    let trigger = trigger.on_press_tx(|state: &mut State, tx: &mut Tx| {
+        picker::toggle(state, ShellMenu::ComposerModel, tx)
+    });
+    if !open {
+        return rune_kit::Popover::new("composer-model-menu")
+            .trigger(trigger)
+            .open(false)
+            .build(kit, layer);
     }
-    let item = |model: &composer::ModelChoice| {
-        let id = model.id.clone();
-        MenuItem::new(model.label.clone())
-            .key(format!("composer-model-{}", model.id))
-            .checked(view.model_id.as_deref() == Some(model.id.as_str()))
-            .on_select(move |state: &mut State| {
-                composer::apply_change(state, ConfigChange::Model(Some(id.clone())));
-            })
-    };
-    for model in view.models.iter().filter(|model| !model.legacy) {
-        menu = menu.item(item(model));
-    }
-    let legacy = view.models.iter().filter(|model| model.legacy).count();
-    if legacy > 0 {
-        // Upstream ja `modelSelector.olderModels`.
-        menu = menu
-            .separator()
-            .group_label(format!("以前のモデル ({legacy})"));
-        for model in view.models.iter().filter(|model| model.legacy) {
-            menu = menu.item(item(model));
-        }
-    }
-    if density.folded() {
-        if view.model_loading {
-            menu = menu.group_label("思考").item(
-                MenuItem::new("読み込み中")
-                    .key("composer-thinking-loading")
-                    .disabled(true),
-            );
-        } else if !view.models.is_empty() && !view.thinking.is_empty() {
-            menu = thinking_rows(menu.separator().group_label("思考"), view, t);
-        }
-        if !view.modes.is_empty() {
-            menu = mode_rows(menu, view, t);
-        }
-        if !view.toggles.is_empty() {
-            menu = feature_rows(menu, view, t);
-        }
-    }
-    menu.on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+    picker::models(state, view, density.folded(), trigger, t, kit, layer)
 }
 
 fn thinking_menu(
@@ -1181,35 +1138,19 @@ fn mode_menu(
         },
         t,
     )
-    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerMode));
-    let menu = Menu::new("composer-mode-menu")
-        .label("権限モードを変更")
-        .trigger(trigger)
-        .open(open)
-        .placement(Placement::TopStart)
-        .min_width(260.0);
-    mode_rows(menu, view, t)
-        .on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+    .on_press_tx(|state: &mut State, tx: &mut Tx| {
+        picker::toggle(state, ShellMenu::ComposerMode, tx)
+    });
+    if !open {
+        return rune_kit::Popover::new("composer-mode-menu")
+            .trigger(trigger)
+            .open(false)
+            .build(kit, layer);
+    }
+    picker::modes(state, view, trigger, t, kit, layer)
 }
 
-fn mode_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
-    menu = menu
-        // Upstream ja `agentControls.mode.title` (its search field is not implemented).
-        .group_label("モード");
-    // Upstream's mode rows show the icon and the sentence-cased label only.
-    for mode in &view.modes {
-        let id = mode.id.clone();
-        let item = MenuItem::new(composer::mode_label(mode))
-            .key(format!("composer-mode-{}", mode.id))
-            .lead(menu_glyph(mode_icon(&mode.id), t.foreground))
-            .checked(view.mode_id.as_deref() == Some(mode.id.as_str()));
-        menu = menu.item(item.on_select(move |state: &mut State| {
-            composer::apply_change(state, ConfigChange::Mode(id.clone()));
-        }));
-    }
-    menu
-}
+mod picker;
 
 /// The toggles folded into one Settings2 button (upstream's aggregated features, ja
 /// `agentControls.features`), each a checkable row.

@@ -3361,3 +3361,102 @@ fn draft_preferences_are_scoped_validated_and_preserve_favorites() {
         "high"
     );
 }
+
+#[test]
+fn model_picker_filters_legacy_and_restricts_provider_switching() {
+    let mut state = State::default();
+    state.compose.catalogs.push(codex_catalog());
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-model");
+    assert!(rt.find("composer-model-codex-gpt-b").is_none());
+    assert!(rt.find("composer-model-claude-opus-5").is_none());
+    rt.click("composer-legacy-claude");
+    assert!(rt.find("composer-model-claude-opus-5").is_some());
+    rt.click("composer-legacy-claude");
+    assert!(rt.find("composer-model-claude-opus-5").is_none());
+    rt.paste("OPUS 5");
+    rt.frame(0.);
+    assert!(
+        rt.find("composer-model-claude-opus-5").is_some(),
+        "{:?}",
+        focused_path(&rt)
+    );
+    assert!(rt.find("composer-model-claude-haiku-5-5").is_none());
+    rt.key(Key::Escape.into());
+    rt.frame(0.);
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+    assert!(rt.state.compose.picker.query.text.is_empty());
+    rt.key(Key::Escape.into());
+    rt.frame(0.);
+    assert!(rt.state.open_menu.is_none());
+    rt.update(|s, _| open_new_agent_tab(s));
+    rt.frame(0.);
+    rt.click("composer-model");
+    assert!(rt.find("composer-model-codex-gpt-b").is_some());
+    rt.paste("GPT-B");
+    rt.frame(0.);
+    rt.key(Key::Enter.into());
+    rt.frame(0.);
+    let picked = view_of(&rt.state);
+    assert_eq!(picked.provider, "codex");
+    assert_eq!(picked.model_id.as_deref(), Some("gpt-b"));
+}
+
+#[test]
+fn model_picker_star_merges_and_unpins_without_selecting() {
+    use crate::preferences::{CREATE_AGENT_PREFERENCES_KEY, PreferenceStore};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("storage.json");
+    let mut state = State::default();
+    state.prefs = PreferenceStore::load(path.clone());
+    state.prefs.set(CREATE_AGENT_PREFERENCES_KEY,serde_json::json!({"other":42,"favoriteModels":[{"provider":"other","modelId":"claude-haiku-5-5"}]}));
+    let before = view_of(&state);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-model");
+    rt.click("composer-model-claude-haiku-5-5-star");
+    assert_eq!(view_of(&rt.state), before);
+    let stored = PreferenceStore::load(path.clone());
+    assert_eq!(stored.create_agent_preferences()["other"], 42);
+    assert_eq!(
+        stored.favorite_models().collect::<Vec<_>>(),
+        [
+            ("other", "claude-haiku-5-5"),
+            ("claude", "claude-haiku-5-5")
+        ]
+    );
+    rt.click("composer-favorite-claude-claude-haiku-5-5-star");
+    assert_eq!(
+        PreferenceStore::load(path)
+            .favorite_models()
+            .collect::<Vec<_>>(),
+        [("other", "claude-haiku-5-5")]
+    );
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+}
+
+#[test]
+fn mode_picker_filters_labels_resets_and_navigates() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.);
+    rt.click("composer-mode");
+    rt.paste(" PLAn ");
+    rt.frame(0.);
+    assert!(rt.find("composer-mode-plan").is_some());
+    assert!(
+        rt.find("composer-mode-default").is_none(),
+        "{:?}",
+        focused_path(&rt)
+    );
+    rt.key(Key::Escape.into());
+    rt.frame(0.);
+    assert!(rt.state.open_menu.is_none());
+    rt.click("composer-mode");
+    assert!(rt.find("composer-mode-default").is_some());
+    for key in [Key::Down, Key::Up, Key::Down, Key::Enter] {
+        rt.key(key.into());
+        rt.frame(0.);
+    }
+    assert_eq!(view_of(&rt.state).mode_id.as_deref(), Some("default"));
+}

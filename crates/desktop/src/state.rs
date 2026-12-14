@@ -3296,6 +3296,9 @@ pub(crate) fn toggle_sidebar(state: &mut State) {
 
 /// Opens or closes one of the shell's dropdown menus.
 pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
+    if state.open_menu != menu {
+        state.compose.picker = Default::default();
+    }
     state.open_menu = menu;
 }
 

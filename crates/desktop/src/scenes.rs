@@ -104,6 +104,12 @@ pub(crate) fn model_menu_scene(state: &mut State) {
     state.open_menu = Some(ShellMenu::ComposerModel);
 }
 
+/// The permission mode selector with an empty search field.
+fn mode_menu_scene(state: &mut State) {
+    *state = State::default();
+    state.open_menu = Some(ShellMenu::ComposerMode);
+}
+
 pub(crate) fn pending_permission_scene(state: &mut State) {
     *state = State::default();
     let request = sample_permission(state);
@@ -447,6 +453,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-attachments", composer_attachments_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
     ("model-menu", model_menu_scene),
+    ("mode-menu", mode_menu_scene),
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),

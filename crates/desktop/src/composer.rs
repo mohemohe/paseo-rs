@@ -867,8 +867,17 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
     true
 }
 
+/// Transient selection and search shared by the mutually exclusive control pickers.
+#[derive(Default)]
+pub(crate) struct Picker {
+    pub query: rune::TextEdit,
+    pub active: usize,
+    pub folds: BTreeMap<String, bool>,
+}
+
 /// Everything the composer keeps besides its text.
 pub struct ComposerStore {
+    pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
@@ -918,6 +927,7 @@ impl Default for ComposerStore {
     fn default() -> Self {
         let (picked_sender, picked) = std::sync::mpsc::channel();
         Self {
+            picker: Default::default(),
             completion: Default::default(),
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
@@ -1376,7 +1386,7 @@ fn offered_modes(modes: Vec<ModeChoice>) -> Vec<ModeChoice> {
 }
 
 /// Upstream's Claude provider label when the catalogue names none.
-fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
+pub(crate) fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
     catalog
         .map(|catalog| {
             catalog
@@ -1708,7 +1718,7 @@ fn remember_choice(
 /// Changes one control of the selected composer: the draft's choice, or (optimistically) the
 /// agent's config through the daemon.
 pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
-    state.open_menu = None;
+    crate::state::set_open_menu(state, None);
     let Some(view) = controls_view(state) else {
         return;
     };

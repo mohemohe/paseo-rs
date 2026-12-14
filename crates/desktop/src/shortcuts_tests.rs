@@ -310,6 +310,9 @@ fn model_shortcut_toggles_the_menu_without_repeating() {
     rt.click(crate::view::COMPOSER_INPUT_KEY);
     press(&mut rt, cmd('/'));
     assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+    rt.paste("sonnet");
+    rt.frame(0.);
+    assert_eq!(rt.state.compose.picker.query.text, "sonnet");
     rt.repeat_key(cmd('/'));
     rt.frame(0.);
     assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
