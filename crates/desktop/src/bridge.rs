@@ -4546,8 +4546,11 @@ async fn respond_permission_control_events(
             Err(_) => return vec![failed],
         }
     }
-    let error = match time::timeout(WAIT, client.request(message, &permission_id)).await {
-        Ok(Ok(SessionOutboundMessage::AgentPermissionResolved { payload }))
+    let error = match client
+        .request_with_timeout(message, &permission_id, WAIT)
+        .await
+    {
+        Ok(SessionOutboundMessage::AgentPermissionResolved { payload })
             if payload.agent_id == agent_id && payload.request_id == permission_id =>
         {
             return vec![ControlEvent::Emit(Box::new(
@@ -4557,11 +4560,11 @@ async fn respond_permission_control_events(
                 },
             ))];
         }
-        Ok(Ok(_)) => ControlEvent::agent_failed(
+        Ok(_) => ControlEvent::agent_failed(
             agent_id,
             "unexpected daemon response to the permission response",
         ),
-        Ok(Err(paseo_client::ClientError::Rpc { code, message, .. })) => {
+        Err(paseo_client::ClientError::Rpc { code, message, .. }) => {
             ControlEvent::agent_failed(
                 agent_id,
                 format!(
@@ -4570,8 +4573,8 @@ async fn respond_permission_control_events(
                 ),
             )
         }
-        Ok(Err(paseo_client::ClientError::Timeout { .. })) | Err(_) => return vec![failed],
-        Ok(Err(error)) => ControlEvent::agent_client_failed(agent_id, error),
+        Err(paseo_client::ClientError::Timeout { .. }) => return vec![failed],
+        Err(error) => ControlEvent::agent_client_failed(agent_id, error),
     };
     vec![failed, error]
 }
