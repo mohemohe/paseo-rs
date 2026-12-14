@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::services::process::run_bounded;
 
@@ -247,7 +248,10 @@ fn claude_keychain_route(env: &dyn Fn(&str) -> Option<String>) -> KeychainRoute 
     }
     .filter(|value| !value.is_empty());
     let suffix = config_dir
-        .map(|dir| format!("-{}", &sha256_hex(dir.as_bytes())[..8]))
+        .map(|dir| {
+            let normalized = dir.nfc().collect::<String>();
+            format!("-{}", &sha256_hex(normalized.as_bytes())[..8])
+        })
         .unwrap_or_default();
     KeychainRoute {
         service: format!("{CLAUDE_KEYCHAIN_SERVICE}{suffix}"),
@@ -374,6 +378,17 @@ mod tests {
         assert_eq!(route.service.len(), "Claude Code-credentials-".len() + 8);
         let plain = claude_keychain_route(&|_: &str| None);
         assert_eq!(plain.service, "Claude Code-credentials");
+    }
+
+    #[test]
+    fn keychain_service_hashes_the_nfc_config_dir() {
+        for dir in ["caf\u{e9}", "cafe\u{301}"] {
+            let env = |key: &str| (key == "CLAUDE_CONFIG_DIR").then(|| dir.to_owned());
+            assert_eq!(
+                claude_keychain_route(&env).service,
+                "Claude Code-credentials-850f7dc4"
+            );
+        }
     }
 
     #[test]

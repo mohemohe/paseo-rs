@@ -30,6 +30,7 @@ oxc_transformer = "=0.161.0"
 oxc_span = "=0.161.0"
 oxc_codegen = "=0.161.0"
 clap = "4.5"
+unicode-normalization = "0.1"
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8" }
