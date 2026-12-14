@@ -16,17 +16,11 @@ use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let binary = executable.parent()?.parent()?.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 
 async fn start(home: &TempDir) -> DaemonHandle {
-    if let Some(fake) = fake_claude_path() {
+    if let Ok(fake) = fake_claude::find() {
         let config = json!({
             "agents": {"providers": {"claude": {"command": [fake.to_string_lossy()]}}}
         });
@@ -110,8 +104,8 @@ async fn upload_file_streams_chunks_and_returns_the_stored_file() {
 
 #[tokio::test]
 async fn provider_requests_return_the_claude_catalogue() {
-    if fake_claude_path().is_none() {
-        eprintln!("skipping provider catalogue test: paseo-agent-fake-claude is not built");
+    if let Err(error) = fake_claude::find() {
+        eprintln!("skipping provider catalogue test: {error}");
         return;
     }
     let home = tempfile::tempdir().expect("daemon home");
