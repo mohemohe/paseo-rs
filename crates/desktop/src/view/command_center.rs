@@ -41,7 +41,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
         list.push_child(
             text("一致なし")
                 .key("command-center-empty")
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground_muted)
                 .px(12.0)
                 .py(10.0),
@@ -58,7 +58,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
             last_section = section;
             list.push_child(
                 text(section)
-                    .font(type_scale::SM)
+                    .font(type_scale::sm())
                     .color(t.foreground_extra_muted)
                     .px(12.0)
                     .pt(8.0)
@@ -134,7 +134,7 @@ fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
         )
         .child(
             text(title)
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground)
                 .shrink()
                 .min_w(0.0)
@@ -143,7 +143,7 @@ fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
     if let Some(subtitle) = subtitle.filter(|subtitle| !subtitle.is_empty()) {
         line.push_child(
             text(subtitle)
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .shrink()
                 .min_w(0.0)

@@ -209,7 +209,7 @@ pub(crate) fn chips(state: &State, workspace: &Workspace, t: &Theme) -> Vec<El> 
                     "workspace-label-chip-{}-{}",
                     workspace.id, label.name
                 ))
-                .h(16.0)
+                .h(16.0_f32.max(type_scale::sm().line_height))
                 .px(6.0)
                 .radius(8.0)
                 .shrink()
@@ -217,7 +217,7 @@ pub(crate) fn chips(state: &State, workspace: &Workspace, t: &Theme) -> Vec<El> 
                 .fill(tint)
                 .child(
                     text(label.name.clone())
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(ink)
                         .min_w(0.0)
                         .shrink()
@@ -325,7 +325,7 @@ fn error_hint(message: &str, t: &Theme) -> MenuEntry {
         text(message.to_owned())
             .key("workspace-label-picker-error")
             .role("alert")
-            .font(type_scale::SM)
+            .font(type_scale::sm())
             .color(t.status_danger)
             .max_w(320.0)
             .padding(8.0)
@@ -401,7 +401,7 @@ fn create_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
         .label(label)
         .disabled(!can_submit)
         .focusable(can_submit)
-        .h(28.0)
+        .h(28.0_f32.max(type_scale::base().line_height))
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -413,7 +413,7 @@ fn create_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
                 .color(t.foreground_muted)
                 .build(kit)
         }))
-        .child(text(label).font(type_scale::BASE).color(if can_submit {
+        .child(text(label).font(type_scale::base()).color(if can_submit {
             t.foreground
         } else {
             t.foreground_muted

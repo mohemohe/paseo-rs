@@ -106,7 +106,7 @@ fn empty_state(key: &str, message: &str, t: &Theme) -> El {
         .child(
             text(message.to_owned())
                 .key(key)
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground_muted),
         )
 }
@@ -190,14 +190,7 @@ fn draft_pane(
                     }),
             );
         }
-        conversation.push_child(
-            row()
-                .w_full()
-                .max_w(metrics::CONTENT_MAX_WIDTH)
-                .px(12.0)
-                .pt(8.0)
-                .child(pill),
-        );
+        conversation.push_child(super::content_width(row()).px(12.0).pt(8.0).child(pill));
     }
     let pane = col()
         .key("session-pane")
@@ -228,20 +221,17 @@ fn workspace_source(
     t: &Theme,
 ) -> El {
     let project = &form.project;
-    let mut fields = col()
-        .key("fork-workspace-source")
-        .w_full()
-        .max_w(metrics::CONTENT_MAX_WIDTH)
+    let mut fields = super::content_width(col().key("fork-workspace-source"))
         .gap(8.0)
         .pb(16.0)
         .child(
             text(NEW_WORKSPACE)
-                .font(type_scale::PAGE_TITLE)
+                .font(type_scale::page_title())
                 .color(t.foreground),
         )
         .child(
             text("プロジェクト")
-                .font(type_scale::SM_MEDIUM)
+                .font(type_scale::sm_medium())
                 .color(t.foreground_muted),
         )
         .child(
@@ -252,14 +242,14 @@ fn workspace_source(
                 .child(icon(&icons::FOLDER, metrics::ICON_MD).color(t.foreground_muted))
                 .child(
                     text(project.name.clone())
-                        .font(type_scale::BASE_MEDIUM)
+                        .font(type_scale::base_medium())
                         .color(t.foreground)
                         .shrink()
                         .truncate(),
                 )
                 .child(
                     text(project.checkout.clone())
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.foreground_muted)
                         .shrink()
                         .truncate()
@@ -307,13 +297,13 @@ fn workspace_source(
                 })
                 .hover_fill(t.surface_hover)
                 .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted))
-                .child(text(label).font(type_scale::BASE).color(t.foreground))
+                .child(text(label).font(type_scale::base()).color(t.foreground))
                 .on_press(move |state: &mut State| choose_workspace_isolation(state, &key, choice)),
         );
     }
     fields.push_child(
         text("分離方法")
-            .font(type_scale::SM_MEDIUM)
+            .font(type_scale::sm_medium())
             .color(t.foreground_muted),
     );
     fields.push_child(choices);
@@ -322,7 +312,7 @@ fn workspace_source(
     {
         fields.push_child(
             text(format!("開始Ref  {branch}"))
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .truncate(),
         );
@@ -374,7 +364,7 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
         bar.push_child(
             text(workspace.display_title().to_owned())
                 .key("workspace-title")
-                .font(type_scale::BASE_LIGHT)
+                .font(type_scale::base_light())
                 .color(t.foreground)
                 .shrink()
                 .truncate(),
@@ -384,7 +374,7 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
             bar.push_child(
                 text(project.to_owned())
                     .key("workspace-project")
-                    .font(type_scale::BASE)
+                    .font(type_scale::base())
                     .color(t.foreground_muted)
                     .shrink()
                     .truncate(),
@@ -487,7 +477,11 @@ fn exit_focus(t: &Theme) -> El {
         .center()
         .radius(6.0)
         .hover_fill(t.interaction_highlight)
-        .child(text(label).font(type_scale::BASE).color(t.foreground_muted))
+        .child(
+            text(label)
+                .font(type_scale::base())
+                .color(t.foreground_muted),
+        )
         .on_press(State::toggle_focus_mode)
 }
 
@@ -765,7 +759,7 @@ fn tab_chip(key: String, label: String, parts: ChipParts, active: bool, t: &Them
         .label(accessible)
         .checked(active)
         .focusable(true)
-        .h(metrics::TAB_HEIGHT)
+        .h(metrics::TAB_HEIGHT.max(type_scale::base().line_height + 4.0))
         .min_w(metrics::TAB_MIN_WIDTH)
         .max_w(metrics::TAB_MAX_WIDTH)
         .px(8.0)
@@ -785,7 +779,7 @@ fn tab_chip(key: String, label: String, parts: ChipParts, active: bool, t: &Them
         .child(glyph)
         .child(
             text(label)
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(ink)
                 .shrink()
                 .truncate(),

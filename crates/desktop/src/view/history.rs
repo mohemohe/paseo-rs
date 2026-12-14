@@ -36,7 +36,7 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
         .child(
             text("履歴")
                 .key("history-title")
-                .font(type_scale::BASE_LIGHT)
+                .font(type_scale::base_light())
                 .color(t.foreground),
         )
         .child(spacer());
@@ -53,13 +53,8 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
             message("history-empty", "セッションがまだありません", t)
         }
         HistoryState::Loaded(entries) => {
-            let mut list = col()
-                .key("history-list")
-                .role("list")
-                .label("履歴")
-                .w_full()
-                .max_w(metrics::CONTENT_MAX_WIDTH)
-                .gap(2.0);
+            let mut list =
+                super::content_width(col().key("history-list").role("list").label("履歴")).gap(2.0);
             for entry in entries {
                 list.push_child(history_row(state, entry, t));
             }
@@ -91,7 +86,7 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
 fn message(key: &str, value: &str, t: &Theme) -> El {
     col().key(key).w_full().grow(1.0).center().child(
         text(value.to_owned())
-            .font(type_scale::BASE)
+            .font(type_scale::base())
             .color(t.foreground_muted)
             .max_w(480.0)
             .wrap(),
@@ -111,40 +106,40 @@ fn history_row(state: &State, entry: &HistoryEntry, t: &Theme) -> El {
         .center_y()
         .child(
             text(entry.provider.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted),
         )
         .child(
             text("·")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_extra_muted),
         )
         .child(
             text(entry.status_label.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted),
         );
     if entry.archived {
         detail.push_child(
             text("·")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_extra_muted),
         );
         detail.push_child(
             text("アーカイブ済み")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_extra_muted),
         );
     }
     let detail = detail
         .child(
             text("·")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_extra_muted),
         )
         .child(
             text(entry.cwd.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_extra_muted)
                 .shrink()
                 .min_w(0.0)
@@ -174,7 +169,7 @@ fn history_row(state: &State, entry: &HistoryEntry, t: &Theme) -> El {
                 .gap(2.0)
                 .child(
                     text(entry.title.clone())
-                        .font(type_scale::BASE)
+                        .font(type_scale::base())
                         .color(if entry.archived {
                             t.foreground_muted
                         } else {
@@ -187,7 +182,7 @@ fn history_row(state: &State, entry: &HistoryEntry, t: &Theme) -> El {
         )
         .child(
             text(entry.updated.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_extra_muted),
         );
     if entry.archived {

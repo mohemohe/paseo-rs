@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
+pub use paseo_protocol::AgentActiveTurnBehavior as SendBehavior;
 use paseo_protocol::{
     NonEmptyString, ProjectPlacement, ProviderOptions, TextAttachment, WorkspaceCreateSource,
     WorktreeAction,
@@ -313,16 +314,6 @@ impl ComposerAttachment {
             _ => None,
         }
     }
-}
-
-/// How a message sent while a turn runs is delivered (`activeTurnBehavior`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SendBehavior {
-    /// Upstream's default `steer`: the message joins the running turn.
-    Steer,
-    /// The daemon queues it until the turn ends. The composer does not offer it: without a
-    /// queued-messages track a queued message would vanish from view until it dispatches.
-    Queue,
 }
 
 /// Shared only by the pending row and its bridge command. Each attempt (even a resend
@@ -2458,8 +2449,7 @@ pub(crate) fn can_send(state: &State) -> bool {
             .is_some_and(|fork| fork.history.is_some())
 }
 
-/// Sends the selected composer: a message to its agent (steering a running turn, upstream's
-/// default), or a new agent from a draft.
+/// Sends a message to the selected agent or creates a new agent from a draft.
 pub(crate) fn submit(state: &mut State, tx: &mut Tx) {
     state.sync_composer_owner();
     if !can_send(state) {
@@ -2521,7 +2511,12 @@ fn send_message(
                     message_id: message_id.clone(),
                     agent_id: agent_id.clone(),
                     text: text.clone(),
-                    behavior: SendBehavior::Steer,
+                    behavior: match state.settings.send_behavior {
+                        crate::preferences::SendBehavior::Interrupt => SendBehavior::Interrupt,
+                        // Without a queue track, queued messages would disappear until dispatch.
+                        crate::preferences::SendBehavior::Steer
+                        | crate::preferences::SendBehavior::Queue => SendBehavior::Steer,
+                    },
                     images,
                     attachments,
                 })))

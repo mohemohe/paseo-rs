@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use paseo_protocol::{
-    DaemonPermission, IsoDateTimeString, RequiredNullable, RpcErrorPayload,
-    SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, SessionPongPayload,
-    SubscriptionReleaseResponsePayload, UsageListReportsRequestPayload,
+    DaemonPermission, DaemonUpdateResult, IsoDateTimeString, RequiredNullable, RestartRequestedAck,
+    RpcErrorPayload, SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage,
+    SessionPongPayload, SubscriptionReleaseResponsePayload, UsageListReportsRequestPayload,
     UsageListReportsResponsePayload, UsageListReportsUpdatePayload, UuidString, WSOutboundMessage,
     encode_ws_outbound,
 };
@@ -34,6 +34,7 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(crate) enum OutboundFrame {
     Text(String),
+    RestartAck(RestartRequestedAck),
     Close { code: u16, reason: &'static str },
 }
 
@@ -281,6 +282,7 @@ pub(crate) struct SessionContext {
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
     disconnect: watch::Receiver<bool>,
+    client_id: Arc<OnceLock<String>>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
     /// Set from the hello `owned_subscriptions` capability (upstream
     /// `SessionDelivery.attach(source, modern)`).
@@ -301,11 +303,16 @@ impl SessionContext {
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
             disconnect,
+            client_id: Arc::new(OnceLock::new()),
             effective_permissions: Arc::new(OnceLock::new()),
             owned_subscriptions: Arc::new(OnceLock::new()),
             delivery_capabilities: Arc::new(OnceLock::new()),
             owned_streams: Arc::new(Mutex::new(OwnedStreams::default())),
         }
+    }
+
+    pub(crate) fn set_client_id(&self, client_id: String) {
+        let _ = self.client_id.set(client_id);
     }
 
     pub(crate) fn for_request(&self, receipt: u64) -> Self {
@@ -772,7 +779,9 @@ fn required_permission_for_inbound(
         SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::PluginCatalogGet(_)
+        SessionInboundMessage::RestartServer { .. }
+        | SessionInboundMessage::DaemonUpdate { .. }
+        | SessionInboundMessage::PluginCatalogGet(_)
         | SessionInboundMessage::PluginList(_)
         | SessionInboundMessage::PluginLogsGet(_)
         | SessionInboundMessage::PluginDirectoryInstall(_)
@@ -807,7 +816,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::ProjectList { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::UsageListReports(_) => {
+        SessionInboundMessage::ProviderUsageList { .. }
+        | SessionInboundMessage::UsageListReports(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
         SessionInboundMessage::FileExplorer(_)
@@ -916,6 +926,9 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::ArchiveWorkspace { .. } => "archive_workspace_request",
         SessionInboundMessage::WorkspaceArchiveUndo { .. } => "workspace.archive.undo.request",
         SessionInboundMessage::ProjectList { .. } => "project.list.request",
+        SessionInboundMessage::RestartServer { .. } => "restart_server_request",
+        SessionInboundMessage::DaemonUpdate { .. } => "daemon.update.request",
+        SessionInboundMessage::ProviderUsageList { .. } => "provider.usage.list.request",
         SessionInboundMessage::UsageListReports(_) => "usage.list_reports.request",
         SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
         SessionInboundMessage::CheckoutPrStatus { .. } => "checkout_pr_status_request",
@@ -1504,6 +1517,40 @@ pub(crate) async fn dispatch(
                 .handle_project_list(&ctx, request_id, sync)
                 .await;
         }
+        SessionInboundMessage::RestartServer {
+            request_id, reason, ..
+        } => {
+            let Some(client_id) = ctx.client_id.get() else {
+                return;
+            };
+            ctx.outbound
+                .send_frame(
+                    OutboundFrame::RestartAck(RestartRequestedAck {
+                        status: Default::default(),
+                        client_id: client_id.clone(),
+                        reason,
+                        request_id,
+                    }),
+                    false,
+                )
+                .await;
+        }
+        SessionInboundMessage::DaemonUpdate { request_id } => {
+            ctx.send_session(SessionOutboundMessage::DaemonUpdateResponse {
+                payload: Box::new(DaemonUpdateResult {
+                    request_id,
+                    success: false,
+                    error: RequiredNullable(Some(
+                        "This daemon does not support self-update".to_owned(),
+                    )),
+                    previous_version: RequiredNullable(Some(env!("CARGO_PKG_VERSION").to_owned())),
+                    new_version: RequiredNullable(None),
+                }),
+            })
+            .await;
+        }
+        // Only usageSources is advertised by this daemon.
+        SessionInboundMessage::ProviderUsageList { .. } => {}
         SessionInboundMessage::UsageListReports(payload) => {
             handle_usage_list_reports(&services, &ctx, *payload).await;
         }

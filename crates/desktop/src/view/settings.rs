@@ -1,7 +1,19 @@
 //! The Settings page (upstream `screens/settings-screen.tsx`). As upstream's settings route does,
 //! it replaces the workspace shell: its own 320 pt sidebar starts with "← 戻る" and lists the
-//! sections in two groups, このデバイス (一般, 外観) and ホスト (デーモン, プラグイン). Plugin
+//! sections in two groups, このデバイス and ホスト. Plugin
 //! management lives only here, under ホスト → プラグイン.
+
+mod about;
+mod appearance;
+mod chat;
+mod daemon;
+mod general;
+mod host;
+mod notifications;
+mod projects;
+mod providers;
+pub(crate) mod shortcuts;
+mod usage;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 
@@ -11,19 +23,35 @@ use crate::plugin_view::contribution_lines;
 use crate::state::{
     ConnectionStatus, MOCK_COUNTER_PANEL_TITLE, MOCK_COUNTER_PLUGIN_ID, PluginActionKind,
     PluginActionState, PluginActionStatus, PluginInstallation, PluginLogRequestState,
-    PluginLogStream, PluginStatus, SettingsSection, State, ThemePreference, close_settings,
-    reload_plugin, select_plugin, select_settings_section, set_theme_preference, toggle_plugin,
+    PluginLogStream, PluginStatus, SettingsSection, State, close_settings, reload_plugin,
+    select_plugin, select_settings_section, toggle_plugin,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
 /// Upstream `PageLayout`'s maximum width for a settings detail page.
 const PAGE_MAX_WIDTH: f32 = 720.0;
 
-pub(super) fn settings_page(state: &State, t: &Theme, chrome: Chrome, system_dark: bool) -> El {
+pub(super) fn settings_page(
+    state: &State,
+    t: &Theme,
+    chrome: Chrome,
+    system_dark: bool,
+    kit: &rune_kit::Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let content = match state.settings_section {
-        SettingsSection::General => general_page(t),
-        SettingsSection::Appearance => appearance_page(state, t, system_dark),
-        SettingsSection::Daemon => daemon_page(state, t),
+        SettingsSection::General => general::general_page(t),
+        SettingsSection::Chat => chat::chat_page(state, t),
+        SettingsSection::Notifications => notifications::notifications_page(state, t),
+        SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
+        SettingsSection::About => about::about_page(t),
+        SettingsSection::Providers => providers::providers_page(state, t),
+        SettingsSection::Projects => projects::projects_page(state, t),
+        SettingsSection::Usage => usage::usage_page(state, t),
+        SettingsSection::Appearance => {
+            appearance::appearance_page(state, t, system_dark, kit, layer)
+        }
+        SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         SettingsSection::Plugins => plugins_page(state, t),
     };
     let mut detail = col()
@@ -97,7 +125,7 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
                         .label("戻る")
                         .focusable(true)
                         .w_full()
-                        .h(28.0)
+                        .h(28.0_f32.max(type_scale::base().line_height))
                         .px(8.0)
                         .gap(8.0)
                         .center_y()
@@ -106,7 +134,7 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
                         .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
                         .child(
                             text("戻る")
-                                .font(type_scale::BASE)
+                                .font(type_scale::base())
                                 .color(t.foreground_muted),
                         )
                         .on_press(close_settings),
@@ -125,19 +153,22 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
                 .child(nav_group(
                     "settings-group-app",
                     "このデバイス",
+                    None,
                     &[
+                        (SettingsSection::General, "一般", &icons::SETTINGS),
+                        (SettingsSection::Appearance, "外観", &icons::PALETTE),
                         (
-                            SettingsSection::General,
-                            "general",
-                            "一般",
-                            &icons::SETTINGS,
+                            SettingsSection::Chat,
+                            "チャットとペイン",
+                            &icons::MESSAGE_CIRCLE,
                         ),
                         (
-                            SettingsSection::Appearance,
-                            "appearance",
-                            "外観",
-                            &icons::PALETTE,
+                            SettingsSection::Shortcuts,
+                            "ショートカット",
+                            &icons::SQUARE_TERMINAL,
                         ),
+                        (SettingsSection::Notifications, "通知", &icons::CIRCLE_ALERT),
+                        (SettingsSection::About, "アプリ情報", &icons::INFO),
                     ],
                     state.settings_section,
                     t,
@@ -145,19 +176,17 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
                 .child(nav_group(
                     "settings-group-host",
                     "ホスト",
+                    Some(host::header(state, t)),
                     &[
+                        (SettingsSection::Providers, "プロバイダー", &icons::BOT),
                         (
-                            SettingsSection::Daemon,
-                            "daemon",
-                            "デーモン",
-                            &icons::SERVER,
+                            SettingsSection::Projects,
+                            "プロジェクト",
+                            &icons::FOLDER_OPEN,
                         ),
-                        (
-                            SettingsSection::Plugins,
-                            "plugins",
-                            "プラグイン",
-                            &icons::BLOCKS,
-                        ),
+                        (SettingsSection::Usage, "使用状況", &icons::CIRCLE_GAUGE),
+                        (SettingsSection::Plugins, "プラグイン", &icons::BLOCKS),
+                        (SettingsSection::Daemon, "デーモン", &icons::SERVER),
                     ],
                     state.settings_section,
                     t,
@@ -165,20 +194,35 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
         )
 }
 
-type NavItem = (SettingsSection, &'static str, &'static str, &'static Icon);
+type NavItem = (SettingsSection, &'static str, &'static Icon);
 
 /// One settings sidebar group: a muted label, then a row per section (upstream: group margin 8,
 /// padding 8, gap 2; rows 28 pt with a 16 pt icon, radius 8).
-fn nav_group(key: &str, label: &str, items: &[NavItem], current: SettingsSection, t: &Theme) -> El {
-    let mut group = col().key(key).w_full().my(8.0).px(8.0).gap(2.0).child(
-        text(label.to_owned())
-            .key(format!("{key}-label"))
-            .font(type_scale::BASE)
-            .color(t.foreground_extra_muted)
-            .px(8.0)
-            .py(4.0),
-    );
-    for &(section, slug, title, glyph) in items {
+fn nav_group(
+    key: &str,
+    label: &str,
+    header: Option<El>,
+    items: &[NavItem],
+    current: SettingsSection,
+    t: &Theme,
+) -> El {
+    let mut group = col()
+        .key(key)
+        .w_full()
+        .my(8.0)
+        .px(8.0)
+        .gap(2.0)
+        .child(
+            text(label.to_owned())
+                .key(format!("{key}-label"))
+                .font(type_scale::base())
+                .color(t.foreground_extra_muted)
+                .px(8.0)
+                .py(4.0),
+        )
+        .children(header);
+    for &(section, title, glyph) in items {
+        let slug = section.slug();
         let selected = section == current;
         let ink = if selected {
             t.foreground
@@ -210,8 +254,13 @@ fn nav_group(key: &str, label: &str, items: &[NavItem], current: SettingsSection
                     t.surface_sidebar_hover
                 })
                 .child(icon(glyph, metrics::ICON_MD).color(ink))
-                .child(text(title).font(type_scale::BASE).color(ink))
-                .on_press(move |state: &mut State| select_settings_section(state, section)),
+                .child(text(title).font(type_scale::base()).color(ink))
+                .on_press(move |state: &mut State| {
+                    if section == SettingsSection::Providers && state.settings_section != section {
+                        crate::state::request_host_providers(state);
+                    }
+                    select_settings_section(state, section);
+                }),
         );
     }
     group
@@ -236,13 +285,13 @@ fn page(key: &str, title: &str, description: Option<&str>, t: &Theme) -> El {
                 .child(
                     text(title.to_owned())
                         .key("settings-title")
-                        .font(type_scale::PAGE_TITLE)
+                        .font(type_scale::page_title())
                         .color(t.foreground),
                 )
                 .children(description.map(|description| {
                     text(description.to_owned())
                         .key("settings-description")
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.foreground_muted)
                         .w_full()
                         .wrap()
@@ -254,7 +303,7 @@ fn page(key: &str, title: &str, description: Option<&str>, t: &Theme) -> El {
 fn section(key: impl Into<String>, title: impl Into<String>, t: &Theme) -> El {
     col().key(key).w_full().mb(24.0).child(
         text(title.into())
-            .font(type_scale::SM)
+            .font(type_scale::sm())
             .color(t.foreground_muted)
             .mb(12.0),
     )
@@ -293,14 +342,14 @@ fn setting_row(title: &str, hint: Option<String>, control: Option<El>, t: &Theme
                 .gap(4.0)
                 .child(
                     text(title.to_owned())
-                        .font(type_scale::BASE)
+                        .font(type_scale::base())
                         .color(t.foreground)
                         .w_full()
                         .wrap(),
                 )
                 .children(hint.map(|hint| {
                     text(hint)
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.foreground_muted)
                         .w_full()
                         .wrap()
@@ -313,223 +362,10 @@ fn setting_row(title: &str, hint: Option<String>, control: Option<El>, t: &Theme
 fn value_text(key: impl Into<String>, value: impl Into<String>, t: &Theme) -> El {
     text(value.into())
         .key(key)
-        .font(type_scale::BASE)
+        .font(type_scale::base())
         .color(t.foreground_muted)
         .shrink()
         .wrap()
-}
-
-fn general_page(t: &Theme) -> El {
-    page("settings-general", "一般", None, t)
-        .child(section("settings-general-section", "一般", t).child(card(
-            "settings-general-card",
-            vec![setting_row(
-                "言語",
-                Some("アプリの言語。このビルドの表示は日本語のみです".to_owned()),
-                Some(value_text("settings-language", "日本語", t)),
-                t,
-            )],
-            t,
-        )))
-        .child(
-            section("settings-about-section", "アプリ情報", t).child(card(
-                "settings-about-card",
-                vec![setting_row(
-                    "アプリバージョン",
-                    Some("paseo-rs デスクトップ".to_owned()),
-                    Some(value_text(
-                        "settings-app-version",
-                        env!("CARGO_PKG_VERSION"),
-                        t,
-                    )),
-                    t,
-                )],
-                t,
-            )),
-        )
-}
-
-fn appearance_page(state: &State, t: &Theme, system_dark: bool) -> El {
-    let effective = if state.theme_preference.is_dark(system_dark) {
-        "ダーク"
-    } else {
-        "ライト"
-    };
-    let hint = match state.theme_preference {
-        ThemePreference::System => format!("システムの外観に従います（現在: {effective}）"),
-        ThemePreference::Light | ThemePreference::Dark => {
-            format!("{effective}テーマで表示します。この設定はアプリを終了するまで保持されます")
-        }
-    };
-    page("settings-appearance", "外観", None, t)
-        .child(section("settings-theme-section", "テーマ", t).child(card(
-            "settings-theme-card",
-            vec![setting_row(
-                "テーマ",
-                Some(hint),
-                Some(theme_picker(state.theme_preference, t)),
-                t,
-            )],
-            t,
-        )))
-        .child(
-            section("settings-layout-section", "レイアウト", t).child(card(
-                "settings-layout-card",
-                vec![setting_row(
-                    "コンテンツ幅",
-                    Some("チャット、入力欄、Markdown プレビューの幅".to_owned()),
-                    Some(value_text(
-                        "settings-content-width",
-                        format!("標準 · {} px", metrics::CONTENT_MAX_WIDTH),
-                        t,
-                    )),
-                    t,
-                )],
-                t,
-            )),
-        )
-}
-
-/// A segmented control of the three theme choices (upstream's `ThemePicker` offers more
-/// palettes; this port has upstream's light and default dark ones).
-fn theme_picker(current: ThemePreference, t: &Theme) -> El {
-    let options = [
-        (ThemePreference::System, "system", "システム"),
-        (ThemePreference::Light, "light", "ライト"),
-        (ThemePreference::Dark, "dark", "ダーク"),
-    ];
-    row()
-        .key("settings-theme")
-        .role("radiogroup")
-        .label("テーマ")
-        .padding(2.0)
-        .gap(2.0)
-        .radius(8.0)
-        .fill(t.surface2)
-        .children(options.into_iter().map(|(preference, slug, title)| {
-            let selected = preference == current;
-            el().key(format!("settings-theme-{slug}"))
-                .role("radio")
-                .label(format!("テーマ: {title}"))
-                .checked(selected)
-                .focusable(true)
-                .h(28.0)
-                .px(12.0)
-                .center()
-                .radius(6.0)
-                .fill(if selected {
-                    t.surface3
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if selected {
-                    t.surface3
-                } else {
-                    t.surface_hover
-                })
-                .child(text(title).font(type_scale::SM_MEDIUM).color(if selected {
-                    t.foreground
-                } else {
-                    t.foreground_muted
-                }))
-                .on_press(move |state: &mut State| set_theme_preference(state, preference))
-        }))
-}
-
-fn daemon_page(state: &State, t: &Theme) -> El {
-    let (status, endpoint_title, endpoint, dot) = match &state.connection {
-        ConnectionStatus::Connected { endpoint } => {
-            ("接続済み", "エンドポイント", endpoint, t.status_success)
-        }
-        ConnectionStatus::Connecting { endpoint } => {
-            ("接続中", "エンドポイント", endpoint, t.status_warning)
-        }
-        ConnectionStatus::Disconnected { reason } => ("切断", "理由", reason, t.status_danger),
-    };
-    let source = if state.live_mode {
-        "デーモン"
-    } else {
-        "モックデータ"
-    };
-    let agents: usize = state
-        .workspaces
-        .iter()
-        .map(|workspace| workspace.agents.len())
-        .sum();
-    page("settings-daemon", "デーモン", None, t)
-        .child(
-            section("settings-connection-section", "接続", t).child(card(
-                "settings-connection-card",
-                vec![
-                    setting_row(
-                        "ステータス",
-                        None,
-                        Some(
-                            row()
-                                .key("settings-connection-status")
-                                .role("status")
-                                .label(state.connection.label())
-                                .gap(6.0)
-                                .center_y()
-                                .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
-                                .child(
-                                    text(status)
-                                        .font(type_scale::BASE)
-                                        .color(t.foreground_muted),
-                                ),
-                        ),
-                        t,
-                    ),
-                    setting_row(
-                        endpoint_title,
-                        None,
-                        Some(value_text("settings-connection-endpoint", endpoint, t)),
-                        t,
-                    ),
-                    setting_row(
-                        "データの取得元",
-                        None,
-                        Some(value_text("settings-data-source", source, t)),
-                        t,
-                    ),
-                ],
-                t,
-            )),
-        )
-        .child(
-            section("settings-host-content-section", "このホスト", t).child(card(
-                "settings-host-content-card",
-                vec![
-                    setting_row(
-                        "ワークスペース",
-                        None,
-                        Some(value_text(
-                            "settings-workspace-count",
-                            state.workspaces.len().to_string(),
-                            t,
-                        )),
-                        t,
-                    ),
-                    setting_row(
-                        "エージェント",
-                        None,
-                        Some(value_text("settings-agent-count", agents.to_string(), t)),
-                        t,
-                    ),
-                    setting_row(
-                        "プラグイン",
-                        None,
-                        Some(value_text(
-                            "settings-plugin-count",
-                            state.plugins.len().to_string(),
-                            t,
-                        )),
-                        t,
-                    ),
-                ],
-                t,
-            )),
-        )
 }
 
 fn plugins_page(state: &State, t: &Theme) -> El {
@@ -555,12 +391,12 @@ fn plugins_page(state: &State, t: &Theme) -> El {
                 .fill(t.status_warning_tint)
                 .child(
                     text("プラグインホストはオフラインです")
-                        .font(type_scale::BASE_MEDIUM)
+                        .font(type_scale::base_medium())
                         .color(t.foreground),
                 )
                 .child(
                     text("プラグインを管理するにはホストに再接続してください。")
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.foreground_muted)
                         .w_full()
                         .wrap(),
@@ -577,7 +413,7 @@ fn plugins_page(state: &State, t: &Theme) -> El {
         installed.push_child(
             text("設定済みプラグインはありません")
                 .key("plugin-list-empty")
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground_muted)
                 .w_full()
                 .wrap(),
@@ -645,9 +481,9 @@ fn plugin_tile(plugin: &PluginInstallation, size: f32, t: &Theme) -> El {
         .child(
             text(initial)
                 .font(if size > 40.0 {
-                    type_scale::XL
+                    type_scale::xl()
                 } else {
-                    type_scale::BASE
+                    type_scale::base()
                 })
                 .color(t.foreground_muted),
         )
@@ -687,7 +523,7 @@ fn plugin_row(
 
     let mut name_line = row().w_full().gap(8.0).center_y().child(
         text(display_title.clone())
-            .font(type_scale::BASE)
+            .font(type_scale::base())
             .color(t.foreground)
             .shrink()
             .truncate(),
@@ -700,7 +536,7 @@ fn plugin_row(
                 "失敗"
             })
             .key(format!("plugin-failed-{}", plugin.id))
-            .font(type_scale::SM_MEDIUM)
+            .font(type_scale::sm_medium())
             .color(t.status_danger)
             .px(6.0)
             .radius(4.0)
@@ -719,14 +555,14 @@ fn plugin_row(
                 .key(format!("plugin-error-{}", plugin.id))
                 .role("alert")
                 .label(format!("Last error: {error}"))
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.status_danger)
                 .w_full()
                 .max_lines(2),
         ),
         None => text_column.push_child(
             text(plugin.source.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_extra_muted)
                 .w_full()
                 .truncate(),
@@ -739,7 +575,7 @@ fn plugin_row(
                 .key(format!("plugin-operation-{}", plugin.id))
                 .role("status")
                 .label(format!("Plugin operation status: {status_text}"))
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(status_color)
                 .w_full()
                 .wrap(),
@@ -855,34 +691,52 @@ fn reload_button(plugin: &PluginInstallation, live_mode: bool, disabled: bool, t
 /// The enable switch (upstream's `Switch`), which toggles without opening the plugin.
 fn plugin_switch(plugin: &PluginInstallation, disabled: bool, t: &Theme) -> El {
     let toggle_id = plugin.id.clone();
-    let toggle = row()
-        .key(format!("plugin-toggle-{}", plugin.id))
-        .role("switch")
-        .label(format!(
+    switch(
+        format!("plugin-toggle-{}", plugin.id),
+        format!(
             "{} {}",
             if plugin.enabled { "Disable" } else { "Enable" },
             plugin.title
-        ))
-        .checked(plugin.enabled)
+        ),
+        plugin.enabled,
+        disabled,
+        t,
+        move |state| toggle_plugin(state, &toggle_id),
+    )
+}
+
+fn switch(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    enabled: bool,
+    disabled: bool,
+    t: &Theme,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    let toggle = row()
+        .key(key.into())
+        .role("switch")
+        .label(label.into())
+        .checked(enabled)
         .disabled(disabled)
         .focusable(!disabled)
         .w(36.0)
         .h(20.0)
         .padding(2.0)
         .radius(10.0)
-        .fill(if plugin.enabled { t.accent } else { t.surface3 })
+        .fill(if enabled { t.accent } else { t.surface3 })
         .opacity(if disabled { 0.5 } else { 1.0 })
         .justify_start()
         .child(
             el().size(16.0, 16.0)
                 .radius(8.0)
                 .fill(Color::WHITE)
-                .ml(if plugin.enabled { 16.0 } else { 0.0 }),
+                .ml(if enabled { 16.0 } else { 0.0 }),
         );
     if disabled {
         toggle
     } else {
-        toggle.on_press(move |state: &mut State| toggle_plugin(state, &toggle_id))
+        toggle.on_press(press)
     }
 }
 
@@ -903,14 +757,14 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
                 .child(
                     text(plugin.title.clone())
                         .key(format!("plugin-detail-title-{}", plugin.id))
-                        .font(type_scale::XL)
+                        .font(type_scale::xl())
                         .color(t.foreground)
                         .w_full()
                         .truncate(),
                 )
                 .child(
                     text(plugin.id.clone())
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.foreground_extra_muted)
                         .w_full()
                         .truncate(),
@@ -972,13 +826,13 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
                 .w_full()
                 .padding(16.0)
                 .gap(4.0)
-                .child(text("エラー").font(type_scale::BASE).color(t.foreground))
+                .child(text("エラー").font(type_scale::base()).color(t.foreground))
                 .child(
                     text(error.clone())
                         .key(format!("plugin-detail-error-{}", plugin.id))
                         .role("alert")
                         .label(format!("Last error: {error}"))
-                        .font(type_scale::CODE)
+                        .font(type_scale::code())
                         .color(t.status_danger)
                         .w_full()
                         .wrap(),
@@ -992,13 +846,13 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             .gap(4.0)
             .child(
                 text("インストール先")
-                    .font(type_scale::BASE)
+                    .font(type_scale::base())
                     .color(t.foreground),
             )
             .child(
                 text(plugin.directory.clone())
                     .key(format!("plugin-directory-{}", plugin.id))
-                    .font(type_scale::CODE)
+                    .font(type_scale::code())
                     .color(t.foreground_muted)
                     .w_full()
                     .wrap(),
@@ -1130,7 +984,7 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
 fn message_row(key: String, message: String, color: Color, alert: bool) -> El {
     let line = text(message.clone())
         .key(key)
-        .font(type_scale::SM)
+        .font(type_scale::sm())
         .color(color)
         .w_full()
         .wrap();
@@ -1164,7 +1018,7 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
                     text("ログを読み込み中…")
                         .key(format!("plugin-logs-loading-{}", plugin.id))
                         .role("status")
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.status_warning)
                         .w_full()
                         .wrap(),
@@ -1180,7 +1034,7 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
                     text(message)
                         .key(format!("plugin-logs-error-{}", plugin.id))
                         .role("alert")
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.status_danger)
                         .w_full()
                         .wrap(),
@@ -1194,7 +1048,7 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
             panel.push_child(
                 text("最近のログはありません")
                     .key(format!("plugin-logs-empty-{}", plugin.id))
-                    .font(type_scale::SM)
+                    .font(type_scale::sm())
                     .color(t.foreground_muted)
                     .w_full()
                     .wrap(),
@@ -1214,7 +1068,7 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
                 ))
                 .key(format!("plugin-log-{}-{}", plugin.id, entry.sequence))
                 .role("log")
-                .font(type_scale::CODE)
+                .font(type_scale::code())
                 .color(stream_color)
                 .w_full()
                 .wrap(),
@@ -1235,7 +1089,7 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
         panel.push_child(
             text(message)
                 .key(key)
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .w_full()
                 .wrap(),

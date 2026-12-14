@@ -16,8 +16,11 @@ mod editors;
 mod file_links;
 pub mod icons;
 mod live;
+mod notifications;
 mod plugin_panel;
 mod plugin_view;
+mod preferences;
+mod project_icons;
 mod scenes;
 mod shortcuts;
 #[cfg(test)]
@@ -26,7 +29,6 @@ mod sidebar_actions;
 mod sidebar_archive;
 mod sidebar_labels;
 pub mod sidebar_model;
-mod project_icons;
 mod sidebar_project_menu;
 mod sidebar_rows;
 pub mod state;
@@ -175,6 +177,9 @@ pub fn start() {
 
 #[cfg(test)]
 mod live_e2e_tests;
+#[cfg(test)]
+#[path = "../tests/support/offline_daemon.rs"]
+mod offline_daemon;
 #[cfg(test)]
 mod sidebar_tests;
 #[cfg(test)]

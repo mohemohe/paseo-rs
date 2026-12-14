@@ -9,10 +9,22 @@ use std::time::Duration;
 use rune::{QuitCleanup, Tx, Waker};
 
 use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
-use crate::state::{ConnectionStatus, State, TimelineKind, VisibleError};
+use crate::preferences::PreferenceStore;
+use crate::state::{ConnectionStatus, DaemonAction, State, TimelineKind, VisibleError};
 use crate::{composer, editors, sidebar_actions};
 
 const QUIT_WAIT: Duration = Duration::from_secs(3);
+
+// PreferenceStore::load returns an empty map on errors. Distinguish a missing
+// file (normal first launch) from an unreadable store before deciding to open.
+pub(crate) fn onboarding_store_readable(path: &std::path::Path) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).is_ok()
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
 
 /// `AppSpec::setup` hook for the real desktop app. Headless/scene tooling never installs this
 /// hook; the `is_headless` guard is retained as a second line of defense.
@@ -22,9 +34,17 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     }
     state.enter_live_mode();
     state.compose.set_waker(waker.clone());
-    state.editors = editors::detect_editors();
-    state.preferred_editor = state.editors.first().map(|editor| editor.id.clone());
+    state.editors.clear();
+    state.preferred_editor = None;
     let options = BridgeOptions::default();
+    let home = options.home.clone();
+    state.editor_detection = Some(background(move || editors::detect_editors(&home)));
+    let path = PreferenceStore::default_path(&options.home);
+    if !onboarding_store_readable(&path) {
+        state.onboarding = crate::state::Onboarding::Hidden;
+    }
+    let prefs = PreferenceStore::load(path);
+    crate::state::apply_preference_store(state, prefs);
     state.set_layout_store_path(options.home.join("desktop-layout.json"));
     match bridge::spawn(options, waker) {
         Ok(handle) => {
@@ -71,6 +91,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.connection = ConnectionStatus::Disconnected {
                     reason: STOPPED.to_owned(),
                 };
+                state.confirm_restart = false;
+                if state.daemon_action.busy() {
+                    state.daemon_action = DaemonAction::Error("ホストが利用できません".to_owned());
+                    state.restart_deadline = None;
+                }
                 state.fail_pending_fork();
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
@@ -86,6 +111,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
         };
         changed = true;
+        let before = match &event {
+            BridgeEvent::Directory { .. } | BridgeEvent::AgentPermissionRequested { .. } => {
+                crate::notifications::snapshot(state)
+            }
+            _ => None,
+        };
         match event {
             BridgeEvent::ServerIdentity {
                 server_id,
@@ -93,6 +124,42 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 state.connect_layout(&server_id, &endpoint);
             }
+            BridgeEvent::ServerInfo(info) => crate::state::apply_server_info(state, info),
+            BridgeEvent::DaemonRestart(result) => {
+                // An acknowledgement alone does not prove that the daemon came back.
+                if matches!(state.daemon_action, DaemonAction::Restarting(_)) {
+                    match result {
+                        Ok(()) => {
+                            state.restart_deadline =
+                                Some(std::time::Instant::now() + Duration::from_secs(60))
+                        }
+                        Err(error) => {
+                            state.daemon_action = DaemonAction::Error(error);
+                            state.restart_deadline = None;
+                        }
+                    }
+                }
+            }
+            BridgeEvent::DaemonUpdateProgress(phase) => {
+                if let DaemonAction::Updating(current) = &mut state.daemon_action {
+                    *current = phase;
+                }
+            }
+            BridgeEvent::DaemonUpdate(result) => {
+                if matches!(state.daemon_action, DaemonAction::Updating(_)) {
+                    state.daemon_action = match result {
+                        Ok(version) => {
+                            state.restart_deadline =
+                                Some(std::time::Instant::now() + Duration::from_secs(600));
+                            DaemonAction::AwaitingUpdateRestart(version)
+                        }
+                        Err(error) => {
+                            DaemonAction::Error(format!("デーモンの更新に失敗しました: {error}"))
+                        }
+                    };
+                }
+            }
+            BridgeEvent::HostProviders(result) => state.host_providers = Some(result),
             BridgeEvent::ConnectionChanged(status) => {
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 let disconnected_reason = match &status {
@@ -101,7 +168,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 };
                 state.permission_responses.clear();
                 state.connection = status;
+                if !connected {
+                    state.confirm_restart = false;
+                }
                 if connected {
+                    state.onboarding = state.onboarding_decision();
                     composer::retry_message_images(state);
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
@@ -135,6 +206,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::Projects { projects } => {
                 state.projects = projects;
+                // The bridge emits Projects only after the initial workspace listing.
+                state.projects_loaded = true;
+                state.onboarding = state.onboarding_decision();
             }
             BridgeEvent::WorkspacePinFinished {
                 workspace_id,
@@ -232,7 +306,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 permission_id,
             } => {
-                state.permission_responses.remove(&(agent_id, permission_id));
+                state
+                    .permission_responses
+                    .remove(&(agent_id, permission_id));
             }
             BridgeEvent::AgentPermissionResolved {
                 agent_id,
@@ -334,7 +410,31 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 );
             }
         }
+        if let Some(before) = before {
+            before.notify(state);
+        }
     }
+    if let Some(deadline) = state.restart_deadline {
+        if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            tx.wake_after(remaining);
+        } else {
+            state.restart_deadline = None;
+            let host = crate::state::host_display_label(state);
+            state.daemon_action = DaemonAction::Error(
+                if matches!(state.daemon_action, DaemonAction::AwaitingUpdateRestart(_)) {
+                    format!(
+                        "{host}が更新後にオンラインに戻りませんでした。デーモンが再起動されたことを確認してください。"
+                    )
+                } else {
+                    format!(
+                        "{host}がオンラインに戻りませんでした。再起動されたことを確認してください。"
+                    )
+                },
+            );
+            changed = true;
+        }
+    }
+    changed |= poll_editors(state, tx);
     if stick_timeline_to_bottom {
         tx.scroll_to_bottom("timeline-scroll");
     }
@@ -353,6 +453,72 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::sidebar_archive::tick(state, tx);
     state.flush_layout();
+    changed
+}
+
+fn background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(work());
+    });
+    receive
+}
+
+fn completed<T>(pending: &mut Option<std::sync::mpsc::Receiver<T>>) -> Option<T> {
+    let result = pending.as_ref()?.try_recv();
+    if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+        return None;
+    }
+    *pending = None;
+    result.ok()
+}
+
+fn poll_editors(state: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some(targets) = completed(&mut state.editor_detection) {
+        state.editor_icons = targets
+            .iter()
+            .filter_map(|editor| {
+                let path = editor.icon_path.as_ref()?;
+                Some((
+                    editor.id.clone(),
+                    state.compose.image_cache.file_scaled(path, 16.0, 2.0),
+                ))
+            })
+            .collect();
+        state.editors = targets;
+        changed = true;
+    }
+    let loaded = state
+        .editor_icons
+        .values()
+        .filter(|image| image.size().is_some())
+        .count();
+    if loaded != state.loaded_editor_icons {
+        state.loaded_editor_icons = loaded;
+        changed = true;
+    }
+    if state.editors.iter().any(|editor| editor.id == "xcode") {
+        let root = state.selected_workspace().map(|w| w.path.as_str());
+        if root != state.xcode_root.as_deref() {
+            // Drop the old receiver so a slow check cannot affect another checkout.
+            state.xcode_root = root.map(str::to_owned);
+            state.xcode_available = false;
+            state.xcode_probe = state.xcode_root.clone().map(|path| {
+                background(move || editors::xcode_project(std::path::Path::new(&path)).is_some())
+            });
+            changed = true;
+        }
+        if let Some(available) = completed(&mut state.xcode_probe) {
+            state.xcode_available = available;
+            changed = true;
+        }
+    }
+    if state.editor_detection.is_some() || state.xcode_probe.is_some() {
+        tx.wake_after(Duration::from_millis(50));
+    }
     changed
 }
 
@@ -401,5 +567,134 @@ pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, _tx: &mut Tx
         });
     } else {
         cleanup.finish();
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use crate::state::{ServerInfoView, request_daemon_restart, request_host_providers};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn daemon_update_waits_for_same_host_and_installed_version() {
+        use paseo_protocol::DaemonUpdatePhase;
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, _requests) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let deliver = |rt: &mut Runtime<State>, event| {
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                poll(state, 0.0, tx);
+            });
+        };
+        let handshake = |id: &str, version: &str| {
+            BridgeEvent::ServerInfo(ServerInfoView {
+                server_id: id.into(),
+                version: Some(version.into()),
+                features: ["daemonSelfUpdate".into()].into(),
+                ..Default::default()
+            })
+        };
+        for (host, version) in [
+            ("server", "2"),
+            ("server", "1"),
+            ("other", "2"),
+            ("server", "timeout"),
+        ] {
+            deliver(&mut rt, handshake("server", "1"));
+            rt.update(|state, _| crate::state::request_daemon_update(state));
+            deliver(
+                &mut rt,
+                BridgeEvent::DaemonUpdateProgress(DaemonUpdatePhase::Installing),
+            );
+            deliver(&mut rt, handshake("server", "1"));
+            assert_eq!(
+                rt.state.daemon_action,
+                DaemonAction::Updating(DaemonUpdatePhase::Installing)
+            );
+            deliver(&mut rt, BridgeEvent::DaemonUpdate(Ok("2".into())));
+            assert_eq!(
+                rt.state.daemon_action,
+                DaemonAction::AwaitingUpdateRestart("2".into())
+            );
+            assert!(rt.state.daemon_action.busy());
+            assert!(
+                rt.state
+                    .restart_deadline
+                    .unwrap()
+                    .saturating_duration_since(std::time::Instant::now())
+                    > Duration::from_secs(590)
+            );
+            if version == "timeout" {
+                rt.update(|state, tx| {
+                    state.restart_deadline =
+                        Some(std::time::Instant::now() - Duration::from_secs(1));
+                    poll(state, 0.0, tx);
+                });
+            } else {
+                deliver(&mut rt, handshake(host, version));
+            }
+            if host == "server" && version == "2" {
+                assert_eq!(rt.state.daemon_action, DaemonAction::Updated("2".into()));
+            } else {
+                assert!(matches!(rt.state.daemon_action, DaemonAction::Error(_)));
+            }
+            assert!(rt.state.restart_deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn host_providers_event_and_daemon_restart_require_fresh_handshake() {
+        let mut state = State::default();
+        request_host_providers(&mut state);
+        let snapshot = state.host_providers.take().unwrap();
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, _requests) = std::sync::mpsc::channel();
+        state.live_mode = true;
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let deliver = |rt: &mut Runtime<State>, event| {
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                poll(state, 0.0, tx);
+            });
+        };
+        let info = ServerInfoView {
+            server_id: "server".to_owned(),
+            ..Default::default()
+        };
+        deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
+        deliver(&mut rt, BridgeEvent::HostProviders(snapshot.clone()));
+        assert_eq!(rt.state.host_providers, Some(snapshot));
+        rt.update(|state, _| request_daemon_restart(state));
+        deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
+        assert!(matches!(
+            rt.state.daemon_action,
+            DaemonAction::Restarting(_)
+        ));
+        deliver(&mut rt, BridgeEvent::DaemonRestart(Ok(())));
+        assert!(matches!(
+            rt.state.daemon_action,
+            DaemonAction::Restarting(_)
+        ));
+        deliver(&mut rt, BridgeEvent::ServerInfo(info));
+        assert_eq!(rt.state.daemon_action, DaemonAction::Restarted);
+
+        rt.update(|state, _| request_daemon_restart(state));
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(ServerInfoView {
+                server_id: "other".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(matches!(rt.state.daemon_action, DaemonAction::Error(_)));
+        assert!(rt.state.host_providers.is_none());
     }
 }

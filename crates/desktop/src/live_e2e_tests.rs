@@ -26,8 +26,7 @@ use crate::state::{AgentStatus, ConnectionStatus, State};
 use crate::timeline::TimelineKind;
 use crate::view;
 
-#[path = "../tests/support/offline_daemon.rs"]
-mod offline_daemon;
+use crate::offline_daemon;
 
 const WAIT: Duration = Duration::from_secs(20);
 #[path = "../tests/support/interop.rs"]

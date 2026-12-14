@@ -1,0 +1,601 @@
+//! Desktop preferences share the upstream AsyncStorage keys and JSON value shapes.
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
+pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
+pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
+pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
+
+pub fn preferred_editor_key(server_id: &str, project_id: &str) -> String {
+    let pair = serde_json::to_string(&[server_id, project_id]).expect("strings serialize to JSON");
+    format!("{PREFERRED_EDITOR_LEGACY_KEY}:{pair}")
+}
+
+#[derive(Debug, Default)]
+pub struct PreferenceStore {
+    path: Option<PathBuf>,
+    values: Map<String, Value>,
+    corrupt: bool,
+}
+
+impl PreferenceStore {
+    pub fn default_path(home: &Path) -> PathBuf {
+        home.join("desktop/storage.json")
+    }
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+    pub fn load(path: PathBuf) -> Self {
+        let result = fs::read(&path).and_then(|bytes| {
+            serde_json::from_slice::<Map<String, Value>>(&bytes).map_err(io::Error::from)
+        });
+        let mut store = Self::in_memory();
+        match result {
+            Ok(values) => store.values = values,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("paseo-desktop: cannot read {}: {e}", path.display());
+                store.corrupt = true;
+            }
+        }
+        store.path = Some(path);
+        store
+    }
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.values.get(key)
+    }
+    pub fn set(&mut self, key: &str, value: Value) {
+        self.values.insert(key.to_owned(), value);
+        self.persist_edit();
+    }
+    pub fn remove(&mut self, key: &str) {
+        self.values.remove(key);
+        self.persist_edit();
+    }
+    // Only explicit mutations may replace an unreadable file, even for a no-op removal.
+    fn persist_edit(&mut self) {
+        let Some(path) = &self.path else { return };
+        match paseo_core::write_json_file_atomic(path, &self.values) {
+            Ok(()) => self.corrupt = false,
+            Err(e) => eprintln!("paseo-desktop: cannot write {}: {e}", path.display()),
+        }
+    }
+    pub fn app_settings(&self) -> AppSettings {
+        AppSettings::parse(self.get(APP_SETTINGS_KEY).unwrap_or(&Value::Null))
+    }
+    pub fn set_app_settings(&mut self, settings: &AppSettings) {
+        let mut value = self.get(APP_SETTINGS_KEY).cloned().unwrap_or_default();
+        merge(&mut value, settings.to_json());
+        self.set(APP_SETTINGS_KEY, value);
+    }
+}
+
+// Preserve unmodeled fields in nested objects too. Visibility is a user-editable map,
+// so removed card IDs must not be merged back in.
+fn merge(target: &mut Value, source: Value) {
+    match (target, source) {
+        (Value::Object(old), Value::Object(new)) => {
+            for (key, value) in new {
+                if key == "cardVisibility" {
+                    old.insert(key, value);
+                } else {
+                    merge(old.entry(key).or_insert(Value::Null), value);
+                }
+            }
+        }
+        (slot, value) => *slot = value,
+    }
+}
+
+macro_rules! setting_enum {
+    ($name:ident, $default:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+
+        impl Default for $name {
+            fn default() -> Self { Self::$default }
+        }
+
+        impl $name {
+            fn parse(value: &Value) -> Self {
+                match value.as_str() {
+                    $(Some($wire) => Self::$variant,)+
+                    _ => Self::default(),
+                }
+            }
+
+            fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $wire),+ }
+            }
+        }
+    }
+}
+
+setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dark");
+setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
+setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
+setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
+setting_enum!(UsageDisplay, Used, Used => "used", Remaining => "remaining");
+setting_enum!(SyntaxThemeId, One,
+    Github => "github", Catppuccin => "catppuccin",
+    Dracula => "dracula", TokyoNight => "tokyo-night", One => "one",
+    Nord => "nord", Gruvbox => "gruvbox", Solarized => "solarized");
+
+impl ContentWidth {
+    pub fn max_width(self) -> Option<f32> {
+        match self {
+            Self::Default => Some(820.),
+            Self::Wide => Some(1200.),
+            Self::Full => None,
+        }
+    }
+}
+
+impl SyntaxThemeId {
+    pub const ALL: [Self; 8] = [
+        Self::Github,
+        Self::Catppuccin,
+        Self::Dracula,
+        Self::TokyoNight,
+        Self::One,
+        Self::Nord,
+        Self::Gruvbox,
+        Self::Solarized,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::Catppuccin => "Catppuccin",
+            Self::Dracula => "Dracula",
+            Self::TokyoNight => "Tokyo Night",
+            Self::One => "One",
+            Self::Nord => "Nord",
+            Self::Gruvbox => "Gruvbox",
+            Self::Solarized => "Solarized",
+        }
+    }
+}
+
+pub fn sanitize_font_family(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 200
+        || input.contains(char::is_control)
+        || trimmed.contains([';', '{', '}', '<', '>'])
+    {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsagePin {
+    pub source_id: String,
+    pub window_id: Option<String>,
+    pub balance_id: Option<String>,
+}
+
+impl UsagePin {
+    fn parse(v: &Value) -> Option<Self> {
+        let source_id = v["sourceId"].as_str()?.to_owned();
+        let window_id = v["windowId"].as_str().map(str::to_owned);
+        let balance_id = v["balanceId"].as_str().map(str::to_owned);
+        (window_id.is_some() != balance_id.is_some()).then_some(Self {
+            source_id,
+            window_id,
+            balance_id,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut value = json!({"sourceId": self.source_id});
+        if let Some(id) = &self.window_id {
+            value["windowId"] = json!(id);
+        } else if let Some(id) = &self.balance_id {
+            value["balanceId"] = json!(id);
+        }
+        value
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidebarFooterItem {
+    pub key: String,
+    pub visible: bool,
+}
+
+impl SidebarFooterItem {
+    fn parse(v: &Value) -> Option<Self> {
+        Some(Self {
+            key: v["key"].as_str()?.to_owned(),
+            visible: v["visible"].as_bool()?,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"key":self.key,"visible":self.visible})
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationEvents {
+    pub agent_permission: bool,
+    pub agent_error: bool,
+    pub agent_finished: bool,
+    pub terminal_needs_input: bool,
+    pub terminal_finished: bool,
+}
+
+impl Default for NotificationEvents {
+    fn default() -> Self {
+        Self::parse(&Value::Null)
+    }
+}
+
+impl NotificationEvents {
+    fn parse(v: &Value) -> Self {
+        Self {
+            agent_permission: v["agentPermission"].as_bool().unwrap_or(true),
+            agent_error: v["agentError"].as_bool().unwrap_or(true),
+            agent_finished: v["agentFinished"].as_bool().unwrap_or(false),
+            terminal_needs_input: v["terminalNeedsInput"].as_bool().unwrap_or(true),
+            terminal_finished: v["terminalFinished"].as_bool().unwrap_or(false),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "agentPermission": self.agent_permission,
+            "agentError": self.agent_error,
+            "agentFinished": self.agent_finished,
+            "terminalNeedsInput": self.terminal_needs_input,
+            "terminalFinished": self.terminal_finished,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginNotificationPrefs {
+    pub enabled: bool,
+    pub muted: Vec<String>,
+}
+
+impl Default for PluginNotificationPrefs {
+    fn default() -> Self {
+        Self::parse(&Value::Null)
+    }
+}
+
+impl PluginNotificationPrefs {
+    fn parse(v: &Value) -> Self {
+        Self {
+            enabled: v["enabled"].as_bool().unwrap_or(true),
+            muted: serde_json::from_value(v["muted"].clone()).unwrap_or_default(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "muted": self.muted,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationPrefs {
+    pub enabled: bool,
+    pub events: NotificationEvents,
+    pub plugins: PluginNotificationPrefs,
+}
+
+impl Default for NotificationPrefs {
+    fn default() -> Self {
+        Self::parse(&Value::Null)
+    }
+}
+
+impl NotificationPrefs {
+    fn parse(v: &Value) -> Self {
+        Self {
+            enabled: v["enabled"].as_bool().unwrap_or(true),
+            events: NotificationEvents::parse(&v["events"]),
+            plugins: PluginNotificationPrefs::parse(&v["plugins"]),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "events": self.events.to_json(),
+            "plugins": self.plugins.to_json(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsagePrefs {
+    pub display_as: UsageDisplay,
+    pub pins: Option<Vec<UsagePin>>,
+    pub server_id: Option<String>,
+    pub card_order: Vec<String>,
+    pub card_visibility: BTreeMap<String, bool>,
+}
+
+impl Default for UsagePrefs {
+    fn default() -> Self {
+        Self::parse(&Value::Null)
+    }
+}
+
+impl UsagePrefs {
+    fn parse(v: &Value) -> Self {
+        Self {
+            display_as: UsageDisplay::parse(&v["displayAs"]),
+            pins: v["pins"]
+                .as_array()
+                .and_then(|a| a.iter().map(UsagePin::parse).collect()),
+            server_id: v["serverId"].as_str().map(str::to_owned),
+            card_order: serde_json::from_value(v["cardOrder"].clone()).unwrap_or_default(),
+            card_visibility: serde_json::from_value(v["cardVisibility"].clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "displayAs": self.display_as.as_str(),
+            "pins": self.pins.as_ref().map(|a| a.iter().map(UsagePin::to_json).collect::<Vec<_>>()),
+            "serverId": self.server_id,
+            "cardOrder": self.card_order,
+            "cardVisibility": self.card_visibility,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppSettings {
+    pub theme: ThemeSetting,
+    pub ui_base_font_size: f32,
+    pub content_font_size: f32,
+    pub code_font_size: f32,
+    pub mono_font_family: String,
+    pub content_width: ContentWidth,
+    pub syntax_theme: SyntaxThemeId,
+    pub send_shortcut: SendShortcut,
+    pub send_behavior: SendBehavior,
+    pub auto_expand_reasoning: bool,
+    pub notifications: NotificationPrefs,
+    pub usage: UsagePrefs,
+    pub sidebar_footer_items: Vec<SidebarFooterItem>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self::parse(&Value::Null)
+    }
+}
+
+impl AppSettings {
+    fn parse(v: &Value) -> Self {
+        let mut settings = Self {
+            theme: ThemeSetting::parse(&v["theme"]),
+            ui_base_font_size: v["uiBaseFontSize"].as_f64().unwrap_or(14.) as f32,
+            content_font_size: v["contentFontSize"].as_f64().unwrap_or(15.) as f32,
+            code_font_size: v["codeFontSize"].as_f64().unwrap_or(12.) as f32,
+            mono_font_family: v["monoFontFamily"].as_str().unwrap_or_default().to_owned(),
+            content_width: ContentWidth::parse(&v["contentWidth"]),
+            syntax_theme: SyntaxThemeId::parse(&v["syntaxTheme"]),
+            send_shortcut: SendShortcut::parse(&v["sendShortcut"]),
+            send_behavior: SendBehavior::parse(&v["sendBehavior"]),
+            auto_expand_reasoning: v["autoExpandReasoning"].as_bool().unwrap_or(false),
+            notifications: NotificationPrefs::parse(&v["notifications"]),
+            usage: UsagePrefs::parse(&v["usage"]),
+            sidebar_footer_items: v["sidebarFooterItems"]
+                .as_array()
+                .and_then(|a| a.iter().map(SidebarFooterItem::parse).collect())
+                .unwrap_or_default(),
+        };
+        settings.sanitize();
+        settings
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "theme": self.theme.as_str(),
+            "uiBaseFontSize": self.ui_base_font_size as u32,
+            "contentFontSize": self.content_font_size as u32,
+            "codeFontSize": self.code_font_size as u32,
+            "monoFontFamily": self.mono_font_family,
+            "contentWidth": self.content_width.as_str(),
+            "syntaxTheme": self.syntax_theme.as_str(),
+            "sendShortcut": self.send_shortcut.as_str(),
+            "sendBehavior": self.send_behavior.as_str(),
+            "autoExpandReasoning": self.auto_expand_reasoning,
+            "notifications": self.notifications.to_json(),
+            "usage": self.usage.to_json(),
+            "sidebarFooterItems": self.sidebar_footer_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
+        })
+    }
+
+    pub(crate) fn sanitize(&mut self) {
+        fn size(n: f32, default: f32, min: f32, max: f32) -> f32 {
+            if n.is_nan() {
+                default
+            } else {
+                n.round().clamp(min, max)
+            }
+        }
+        self.ui_base_font_size = size(self.ui_base_font_size, 14., 10., 21.);
+        self.content_font_size = size(self.content_font_size, 15., 10., 21.);
+        self.code_font_size = size(self.code_font_size, 12., 9., 22.);
+        self.mono_font_family = sanitize_font_family(&self.mono_font_family).unwrap_or_default();
+    }
+    pub fn usage_in_sidebar(&self) -> bool {
+        !self
+            .sidebar_footer_items
+            .iter()
+            .any(|i| i.key == "usage" && !i.visible)
+    }
+    pub fn set_usage_in_sidebar(&mut self, visible: bool) {
+        let mut found = false;
+        for item in &mut self.sidebar_footer_items {
+            if item.key == "usage" {
+                item.visible = visible;
+                found = true;
+            }
+        }
+        if !found {
+            self.sidebar_footer_items.push(SidebarFooterItem {
+                key: "usage".into(),
+                visible,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{
+        State, ThemePreference, apply_preference_store, set_theme_preference, update_settings,
+    };
+
+    #[test]
+    fn defaults_on_empty_store() {
+        let s = PreferenceStore::in_memory().app_settings();
+        assert_eq!(s, AppSettings::default());
+        assert_eq!(s.theme, ThemeSetting::Auto);
+        assert_eq!(
+            (s.ui_base_font_size, s.content_font_size, s.code_font_size),
+            (14., 15., 12.)
+        );
+        assert!(s.usage_in_sidebar());
+        assert_eq!(s.usage.pins, None);
+        assert!(s.notifications.events.agent_permission);
+        assert!(!s.notifications.events.agent_finished);
+        assert_eq!(s.syntax_theme, SyntaxThemeId::One);
+    }
+    #[test]
+    fn lenient_fields() {
+        let mut p = PreferenceStore::in_memory();
+        p.set(
+            APP_SETTINGS_KEY,
+            json!({
+                "theme":"dark","sendBehavior":"bad","uiBaseFontSize":5,"contentFontSize":16.5,
+                "codeFontSize":50,"monoFontFamily":"bad;","syntaxTheme":"tokyo-night",
+                "notifications":{"events":{"agentError":"bad","terminalFinished":true}},
+                "usage":{"displayAs":"remaining","pins":[{}]}
+            }),
+        );
+        let s = p.app_settings();
+        assert_eq!(s.theme, ThemeSetting::Dark);
+        assert_eq!(s.send_behavior, SendBehavior::Steer);
+        assert_eq!(s.syntax_theme, SyntaxThemeId::TokyoNight);
+        assert_eq!(
+            (s.ui_base_font_size, s.content_font_size, s.code_font_size),
+            (10., 17., 22.)
+        );
+        assert_eq!(s.mono_font_family, "");
+        assert!(s.notifications.events.agent_error && s.notifications.events.terminal_finished);
+        assert_eq!(s.usage.display_as, UsageDisplay::Remaining);
+        assert_eq!(s.usage.pins, None);
+    }
+    #[test]
+    fn preserves_unknown_fields() {
+        let mut p = PreferenceStore::in_memory();
+        p.set(
+            APP_SETTINGS_KEY,
+            json!({"language":"ja","usage":{"future":42,"cardVisibility":{"x":false}}}),
+        );
+        p.set_app_settings(&AppSettings::default());
+        let v = p.get(APP_SETTINGS_KEY).unwrap();
+        assert_eq!(v["language"], "ja");
+        assert_eq!(v["usage"]["future"], 42);
+        assert_eq!(v["usage"]["cardVisibility"], json!({}));
+        assert_eq!(v["usage"].get("pins"), Some(&Value::Null));
+    }
+    #[test]
+    fn theme_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PreferenceStore::default_path(dir.path());
+        let mut p = PreferenceStore::load(path.clone());
+        assert!(!path.exists());
+        let pins = json!([{"sourceId":"s","windowId":"w"},{"sourceId":"t","balanceId":"b"}]);
+        p.set(APP_SETTINGS_KEY, json!({"usage":{"pins":pins}}));
+        let mut state = State::default();
+        apply_preference_store(&mut state, p);
+        update_settings(&mut state, |s| {
+            s.theme = ThemeSetting::Dark;
+            s.mono_font_family = " Mono ".into();
+            s.code_font_size = 30.;
+            s.set_usage_in_sidebar(false);
+        });
+        assert_eq!(state.settings.code_font_size, 22.);
+        assert_eq!(state.settings.mono_font_family, "Mono");
+        let mut restored = State::default();
+        apply_preference_store(&mut restored, PreferenceStore::load(path.clone()));
+        assert_eq!(restored.settings, state.settings);
+        assert_eq!(restored.theme_preference, ThemePreference::Dark);
+        assert!(!restored.settings.usage_in_sidebar());
+        assert_eq!(
+            restored.prefs.get(APP_SETTINGS_KEY).unwrap()["usage"]["pins"],
+            pins
+        );
+        restored.prefs.remove(APP_SETTINGS_KEY);
+        assert!(PreferenceStore::load(path).get(APP_SETTINGS_KEY).is_none());
+    }
+    #[test]
+    fn selecting_current_theme_preserves_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.json");
+        fs::write(&path, "{").unwrap();
+        let mut state = State::default();
+        apply_preference_store(&mut state, PreferenceStore::load(path.clone()));
+
+        set_theme_preference(&mut state, ThemePreference::System);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+
+        set_theme_preference(&mut state, ThemePreference::Dark);
+        assert_eq!(
+            PreferenceStore::load(path).app_settings().theme,
+            ThemeSetting::Dark
+        );
+    }
+    #[test]
+    fn corrupt_file_waits_for_explicit_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.json");
+        for raw in ["{", "[]", "null"] {
+            fs::write(&path, raw).unwrap();
+            let mut p = PreferenceStore::load(path.clone());
+            assert!(p.corrupt);
+            assert_eq!(p.app_settings(), AppSettings::default());
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            p.set("x", json!(1));
+            assert_eq!(
+                PreferenceStore::load(path.clone()).get("x"),
+                Some(&json!(1))
+            );
+        }
+    }
+    #[test]
+    fn editor_key() {
+        assert_eq!(
+            preferred_editor_key("srv", "proj"),
+            r#"@paseo:preferred-editor:["srv","proj"]"#
+        );
+    }
+    #[test]
+    fn theme_updates_memory() {
+        let mut state = State::default();
+        set_theme_preference(&mut state, ThemePreference::Light);
+        assert_eq!(state.settings.theme, ThemeSetting::Light);
+        assert_eq!(state.prefs.get(APP_SETTINGS_KEY).unwrap()["theme"], "light");
+    }
+}

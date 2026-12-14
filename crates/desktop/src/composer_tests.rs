@@ -2181,6 +2181,69 @@ fn escape_interrupts_a_running_agent_unless_a_menu_or_search_is_open() {
 }
 
 #[test]
+fn mod_enter_inserts_a_newline_and_command_enter_sends_after_ime_commit() {
+    let (mut state, received) = live_state();
+    state.settings.send_shortcut = crate::preferences::SendShortcut::ModEnter;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click(view::COMPOSER_INPUT_KEY);
+    rt.key(KeyEvent::from(Key::Text("a".into())));
+    rt.frame(0.0);
+    drain(&received);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "a\n");
+    let send = KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    };
+    rt.ime(rune::Ime::Preedit("ni".into(), Some((0, 2)), Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.composer.preedit().is_some());
+    rt.key(send.clone());
+    rt.frame(0.0);
+    assert!(drain(&received).is_empty());
+    rt.ime(rune::Ime::Commit("に".into()));
+    rt.frame(0.0);
+    rt.key(send);
+    rt.frame(0.0);
+    match drain(&received).as_slice() {
+        [BridgeCommand::SendMessage(message)] => assert_eq!(message.text, "a\nに"),
+        other => panic!("expected one SendMessage, got {other:?}"),
+    }
+}
+
+#[test]
+fn running_turn_uses_the_selected_wire_behavior_with_queue_falling_back_to_steer() {
+    use crate::preferences::SendBehavior as Preference;
+    for (setting, expected) in [
+        (Preference::Interrupt, "interrupt"),
+        (Preference::Queue, "steer"),
+    ] {
+        let (mut state, received) = live_state();
+        stream_selected(&mut state);
+        state.settings.send_behavior = setting;
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.click(view::COMPOSER_INPUT_KEY);
+        rt.key(KeyEvent::from(Key::Text("x".into())));
+        rt.frame(0.0);
+        drain(&received);
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.0);
+        match drain(&received).as_slice() {
+            [BridgeCommand::SendMessage(message)] => {
+                assert_eq!(serde_json::to_value(message.behavior).unwrap(), expected);
+            }
+            other => panic!("expected one SendMessage, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn command_enter_in_the_composer_sends() {
     let (state, received) = live_state();
     let mut rt = runtime(state);

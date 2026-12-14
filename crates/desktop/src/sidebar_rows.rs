@@ -329,7 +329,7 @@ pub(crate) fn rename_field(state: &State, row: &Workspace, t: &Theme, kit: &Kit)
             .placeholder(row.name.clone())
             .width(None)
             .height(20.0)
-            .text_style(type_scale::BASE)
+            .text_style(type_scale::base())
             .read_only(saving)
             .on_edit(move |s: &mut State| {
                 &mut s.row_actions.renames.entry(id.clone()).or_default().input

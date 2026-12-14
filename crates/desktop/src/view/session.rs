@@ -43,11 +43,12 @@ pub(super) fn session_content(
     layer: &mut Vec<El>,
 ) -> El {
     // A turn waiting on a permission is still open, as upstream's agent stays running then.
-    let items = timeline::present(&agent.timeline, agent.turn_running());
-    let mut entries = col()
-        .key("timeline-entries")
-        .w_full()
-        .max_w(metrics::CONTENT_MAX_WIDTH)
+    let items = timeline::present_with_reasoning(
+        &agent.timeline,
+        agent.turn_running(),
+        state.settings.auto_expand_reasoning,
+    );
+    let mut entries = super::content_width(col().key("timeline-entries"))
         .px(8.0)
         .py(16.0);
     // Sends the daemon has not recorded yet follow the timeline (above its working indicator),
@@ -167,7 +168,7 @@ fn user_bubble(body: &str, media: Vec<El>, t: &Theme) -> El {
     if media.is_empty() && !has_text {
         bubble.push_child(
             text(SENT_ATTACHMENT)
-                .font(type_scale::CONTENT)
+                .font(type_scale::content())
                 .color(t.foreground_muted),
         );
     }
@@ -183,7 +184,7 @@ fn user_bubble(body: &str, media: Vec<El>, t: &Theme) -> El {
     if has_text {
         bubble.push_child(
             text(body.to_owned())
-                .font(type_scale::CONTENT)
+                .font(type_scale::content())
                 .color(t.foreground)
                 .wrap()
                 .selectable(true),
@@ -200,15 +201,15 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
         .iter()
         .map(|attachment| super::composer::sent_attachment(state, attachment, t))
         .collect();
-    col()
-        .key("draft-pending-prompt")
-        .role("article")
-        .label(format!("You: {}", creation.prompt))
-        .w_full()
-        .max_w(metrics::CONTENT_MAX_WIDTH)
-        .px(8.0)
-        .py(16.0)
-        .child(user_bubble(&creation.prompt, attachments, t))
+    super::content_width(
+        col()
+            .key("draft-pending-prompt")
+            .role("article")
+            .label(format!("You: {}", creation.prompt)),
+    )
+    .px(8.0)
+    .py(16.0)
+    .child(user_bubble(&creation.prompt, attachments, t))
 }
 
 /// A stable name for a stream item, from the row it starts with.
@@ -233,7 +234,7 @@ fn stream_item(state: &State, item: &StreamItem<'_>, t: &Theme, layer: &mut Vec<
             entry,
             streaming,
             footer_below,
-        } => assistant_message(entry, *streaming, *footer_below, t),
+        } => assistant_message(state, entry, *streaming, *footer_below, t),
         StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
         StreamItem::Marker(entry) => marker_row(entry, t),
@@ -267,24 +268,25 @@ fn user_message(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
     let mut trailing = row()
         .key(format!("timeline-entry-{}-trailing", entry.id))
         .w_full()
-        .h(24.0)
+        .h(24.0_f32.max(type_scale::meta().line_height))
         .mt(8.0)
         .gap(8.0)
         .center_y()
         .justify_end()
         .group_opacity(0.0, 1.0);
     if let Some(time) = message_time(entry, live_mode) {
-        trailing.push_child(text(time).font(type_scale::META).color(t.foreground_muted));
+        trailing.push_child(
+            text(time)
+                .font(type_scale::meta())
+                .color(t.foreground_muted),
+        );
     }
     let images: Vec<El> = entry
         .images
         .iter()
         .map(|image| {
-            super::composer::image_thumbnail(
-                state.compose.message_thumbnails.get(&image.path),
-                t,
-            )
-            .label(image.file_name.clone())
+            super::composer::image_thumbnail(state.compose.message_thumbnails.get(&image.path), t)
+                .label(image.file_name.clone())
         })
         .collect();
     let copy = entry.body.clone();
@@ -321,12 +323,25 @@ fn body_digest(body: &str) -> u64 {
 
 /// Upstream `AssistantMessage`: the reply's Markdown, unboxed, 12 above and below (none below
 /// when a turn footer follows). Built once per version of the text.
-fn assistant_message(entry: &TimelineEntry, streaming: bool, footer_below: bool, t: &Theme) -> El {
-    let version = (body_digest(&entry.body), streaming, footer_below, t.dark);
+fn assistant_message(
+    state: &State,
+    entry: &TimelineEntry,
+    streaming: bool,
+    footer_below: bool,
+    t: &Theme,
+) -> El {
+    let workspace = state.selected_workspace().map(|w| w.path.clone());
+    let version = (
+        workspace.clone(),
+        body_digest(&entry.body),
+        streaming,
+        footer_below,
+        t.dark,
+        theme::appearance_revision(),
+    );
     // The memo keys what it returns with its id: the row's key.
     memo(format!("timeline-entry-{}", entry.id), version, || {
         let kit = theme::kit(t.dark);
-        let style = theme::markdown_style(t, &kit);
         let (ink, hover) = (t.foreground_muted, t.interaction_highlight);
         let reply = entry.id.clone();
         // A linked inline-code path keeps the chip every inline code has upstream: rune-kit
@@ -353,11 +368,12 @@ fn assistant_message(entry: &TimelineEntry, streaming: bool, footer_below: bool,
             .on_link_tx(|state: &mut State, url: &str, _: &mut Tx| {
                 open_timeline_link(state, url);
             })
+            .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
             .code_link(t.accent_bright, file_links::inline_code_target)
             .text_links(0_u8, file_links::prose_links)
             .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover))
-            .code_frame_key((t.dark, &entry.id))
-            .render(&style);
+            .code_frame_key((t.dark, theme::appearance_revision(), &entry.id));
+        let markdown = render_reply(markdown, t, &kit);
         col()
             .role("article")
             .label(format!("{} message", entry.title))
@@ -366,6 +382,71 @@ fn assistant_message(entry: &TimelineEntry, streaming: bool, footer_below: bool,
             .pb(if footer_below { 0.0 } else { 12.0 })
             .child(markdown)
     })
+}
+
+fn render_reply(markdown: Markdown, t: &Theme, kit: &rune_kit::Kit) -> El {
+    let style = theme::markdown_style(t, kit);
+    let (bg, fg) = theme::code_colors(t, t.surface2);
+    if t.dark || bg == t.surface2 {
+        return markdown.render(&style);
+    }
+
+    // Rune bakes prose ink into context rows before calling diff_frame. Render just
+    // this fence with a local text colour, keeping Rune's row styling and selection.
+    let diff_style = style.clone().text(fg).code_margin(0.0, 0.0);
+    markdown
+        .diff_frame(move |_, frame| {
+            // A delimiter longer than any embedded run keeps patch contents literal.
+            let longest = frame
+                .source
+                .split(|c| c != '~')
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            let fence = "~".repeat(3.max(longest + 1));
+            Markdown::new(format!("{fence}diff\n{}\n{fence}", frame.source))
+                .selectable(true)
+                .render(&diff_style)
+                .key("card")
+        })
+        .render(&style)
+}
+
+#[test]
+fn dracula_light_diff_context_keeps_prose_separate() {
+    use crate::preferences::SyntaxThemeId;
+    use rune::{Env, Runtime};
+
+    let original = theme::appearance();
+    theme::install_appearance(theme::Appearance {
+        syntax_theme: SyntaxThemeId::Dracula,
+        ..original
+    });
+    for lang in ["diff", "patch"] {
+        let mut rt = Runtime::new(
+            lang,
+            |lang, _| {
+                let md = Markdown::new(format!("Prose\n\n```{lang}\n context\n```"));
+                render_reply(md, theme::theme(false), &theme::kit(false))
+            },
+            (480.0, 200.0),
+            Env::new(false, 1.0),
+        );
+        rt.set_srgb_blend(false);
+        rt.frame(0.0);
+        for ink in [
+            theme::theme(false).foreground,
+            rune::color::hex("#f8f8f2").unwrap(),
+        ] {
+            assert!(
+                rt.instances
+                    .iter()
+                    .any(|i| i.fill == [ink.r, ink.g, ink.b, ink.a]),
+                "{lang} missing {ink:?}"
+            );
+        }
+    }
+    theme::install_appearance(original);
 }
 
 /// A fenced code block with upstream's `BlockCopyButton`: a copy icon at its top right that
@@ -471,6 +552,7 @@ fn work_run(state: &State, run: &[&TimelineEntry], thinking: bool, t: &Theme) ->
                 None,
                 WorkState {
                     expanded,
+                    reasoning: false,
                     failed: false,
                     running,
                     // Upstream passes `borderlessWhenExpanded` for a group's header.
@@ -525,6 +607,7 @@ fn work_run(state: &State, run: &[&TimelineEntry], thinking: bool, t: &Theme) ->
 #[derive(Clone, Copy)]
 struct WorkState {
     expanded: bool,
+    reasoning: bool,
     failed: bool,
     running: bool,
     /// The expanded header stands alone as a pill over a borderless detail (upstream
@@ -543,7 +626,7 @@ fn thinking_label(base: El) -> El {
     for (index, letter) in run.as_str().char_indices() {
         highlight.push_child(
             text(letter.to_string())
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(Color::WHITE)
                 .advance_in(&run, index)
                 .cycle(Cycle {
@@ -607,7 +690,7 @@ fn work_header(
     let hold = header_key.clone();
     let thinking = work.running && label == THINKING;
     let label = text(label)
-        .font(type_scale::BASE)
+        .font(type_scale::base())
         .color(label_ink)
         .group_color(t.foreground)
         .opacity(if work.running { 0.72 } else { 1.0 });
@@ -626,6 +709,20 @@ fn work_header(
         .hover_group()
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             tx.keep_on_screen(hold.clone());
+            if work.reasoning {
+                // Remember an explicit collapse independently of the preference. An
+                // explicit expansion already uses the ordinary row key.
+                let collapsed = format!("collapsed-thought-{toggle}");
+                if work.expanded {
+                    state.timeline_expanded.remove(&toggle);
+                    state.timeline_expanded.insert(collapsed);
+                    if let Some(group) = &group {
+                        state.timeline_expanded.remove(group);
+                    }
+                    return;
+                }
+                state.timeline_expanded.remove(&collapsed);
+            }
             match &group {
                 Some(group) => toggle_standalone_tool_row(state, &toggle, group),
                 None => toggle_timeline_row(state, &toggle),
@@ -661,7 +758,7 @@ fn work_header(
     if let Some(secondary) = secondary {
         header.push_child(
             text(secondary)
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(ink)
                 .group_color(t.foreground)
                 .ml(8.0)
@@ -707,31 +804,58 @@ fn tool_row(state: &State, entry: &TimelineEntry, place: WorkRow, t: &Theme) -> 
         standalone,
     } = place;
     let key = entry.id.clone();
-    let expanded = state.timeline_expanded.contains(&key);
+    let reasoning = entry.kind == TimelineKind::Reasoning;
+    let expanded = state.timeline_expanded.contains(&key)
+        || (reasoning
+            && state.settings.auto_expand_reasoning
+            && !state
+                .timeline_expanded
+                .contains(&format!("collapsed-thought-{key}")));
     let (label, secondary) = work_labels(entry);
     let status = entry.tool.as_ref().map(|tool| tool.status);
+    let mut header = work_header(
+        &key,
+        // A group takes its first call's id (`work-{id}`, as `work_run` keys it).
+        standalone.then(|| format!("work-{key}")),
+        tool_icon(entry),
+        label,
+        secondary,
+        WorkState {
+            expanded,
+            reasoning,
+            failed: status == Some(ToolStatus::Failed),
+            running: status == Some(ToolStatus::Running)
+                || (thinking && entry.kind == TimelineKind::Reasoning),
+            borderless: false,
+        },
+        t,
+    );
+    if let Some(path) = entry.tool.as_ref().and_then(|tool| tool.file_path.clone()) {
+        header.push_child(el().grow(1.0));
+        header.push_child(
+            el().key(format!("{key}-open-file"))
+                .role("button")
+                .label("ファイルを開く")
+                .help("ファイルを開く")
+                .focusable(true)
+                .size(22.0, 22.0)
+                .center()
+                .radius(5.0)
+                .hover_fill(t.interaction_highlight)
+                .group_opacity(0.0, 1.0)
+                .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                    crate::sidebar_actions::open_timeline_file(state, path.clone());
+                })
+                .child(icon(&icons::FILE, metrics::ICON_XS).color(t.foreground_muted)),
+        );
+    }
     let mut row_el = col()
         .key(format!("timeline-entry-{}", entry.id))
         .role("group")
         .label(format!("{}: {}", entry.title, entry.body))
         .self_stretch()
         .mx(-WORK_ROW_BLEED)
-        .child(work_header(
-            &key,
-            // A group takes its first call's id (`work-{id}`, as `work_run` keys it).
-            standalone.then(|| format!("work-{key}")),
-            tool_icon(entry),
-            label,
-            secondary,
-            WorkState {
-                expanded,
-                failed: status == Some(ToolStatus::Failed),
-                running: status == Some(ToolStatus::Running)
-                    || (thinking && entry.kind == TimelineKind::Reasoning),
-                borderless: false,
-            },
-            t,
-        ));
+        .child(header);
     if expanded {
         row_el.push_child(work_detail(entry, detail_max_height(standalone), t));
     }
@@ -759,7 +883,10 @@ fn work_detail(entry: &TimelineEntry, max_height: f32, t: &Theme) -> El {
                 .padding(12.0)
                 .child(
                     text(entry.body.trim_end().to_owned())
-                        .font(type_scale::BASE.lh(22.0))
+                        .font(
+                            type_scale::base()
+                                .lh((22.0 * theme::appearance().ui_base_font_size / 14.0).round()),
+                        )
                         .color(t.foreground)
                         .w_full()
                         .wrap()
@@ -770,7 +897,7 @@ fn work_detail(entry: &TimelineEntry, max_height: f32, t: &Theme) -> El {
     card = card.padding(12.0).gap(6.0);
     let mono = |value: String, color: Color| {
         text(value)
-            .font(type_scale::CODE)
+            .font(type_scale::code())
             .color(color)
             .w_full()
             .wrap()
@@ -779,7 +906,7 @@ fn work_detail(entry: &TimelineEntry, max_height: f32, t: &Theme) -> El {
     let Some(tool) = entry.tool.as_ref() else {
         return card.child(
             text(entry.body.clone())
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground_muted)
                 .w_full()
                 .wrap()
@@ -865,7 +992,7 @@ fn notice_row(entry: &TimelineEntry, t: &Theme) -> El {
         .child(icon(glyph, metrics::ICON_MD).color(ink).mt(2.0))
         .child(
             text(entry.body.clone())
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground)
                 .grow(1.0)
                 .shrink()
@@ -896,7 +1023,7 @@ fn marker_row(entry: &TimelineEntry, t: &Theme) -> El {
         .child(icon(glyph, metrics::ICON_XS).color(t.foreground_muted))
         .child(
             text(entry.body.clone())
-                .font(type_scale::META)
+                .font(type_scale::meta())
                 .color(t.foreground_muted),
         )
         .child(rule())
@@ -908,7 +1035,7 @@ fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El
         .key(footer.key.clone())
         .role("group")
         .label("Turn footer")
-        .h(24.0)
+        .h(24.0_f32.max(type_scale::meta().line_height))
         .gap(8.0)
         .center_y();
     if let Some(copy) = &footer.copy_text {
@@ -938,7 +1065,7 @@ fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El
         content.push_child(
             text(format!("作業時間 {duration}"))
                 .key(format!("{}-duration", footer.key))
-                .font(type_scale::META)
+                .font(type_scale::meta())
                 .color(t.foreground_muted),
         );
     }
@@ -1029,7 +1156,7 @@ fn running_indicator(
         .key(key.to_owned())
         .role("status")
         .label(label)
-        .h(24.0)
+        .h(24.0_f32.max(type_scale::meta().line_height))
         .gap(12.0)
         .center_y()
         .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0))
@@ -1044,7 +1171,7 @@ fn running_indicator(
         content.push_child(
             text(timeline::format_duration(now - started))
                 .key(format!("{key}-elapsed"))
-                .font(type_scale::META.features("'tnum' 1"))
+                .font(type_scale::meta().features("'tnum' 1"))
                 .color(t.foreground_muted),
         );
     }
@@ -1052,85 +1179,83 @@ fn running_indicator(
 }
 
 fn permission_card(request: &PermissionRequest, responding: bool, t: &Theme) -> El {
-    col()
-        .key("permission-card")
-        .role("group")
-        .label(format!(
-            "Pending permission request for {}",
-            request.tool_name
-        ))
-        .w_full()
-        .max_w(metrics::CONTENT_MAX_WIDTH)
-        .padding(12.0)
-        .gap(10.0)
-        .radius(12.0)
-        .fill(t.status_warning_tint)
-        .border(1.0, t.status_warning)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    text("Permission requested")
-                        .font(type_scale::BASE_MEDIUM)
-                        .color(t.foreground),
-                )
-                .child(
-                    text(request.tool_name.clone())
-                        .key("permission-tool")
-                        .font(type_scale::CODE)
-                        .color(t.status_warning),
-                ),
-        )
-        .child(
-            text(request.summary.clone())
-                .key("permission-summary")
-                .font(type_scale::BASE)
-                .color(t.foreground)
-                .w_full()
-                .wrap(),
-        )
-        .child(
-            col()
-                .key(format!("permission-scroll-{}-{}", request.agent_id, request.id))
-                .w_full()
-                .max_h(200.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    text(request.detail.clone())
-                        .key("permission-detail")
-                        .font(type_scale::CODE)
-                        .color(t.foreground_muted)
-                        .w_full()
-                        .wrap_anywhere()
-                        .selectable(true),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .child(action_button(
-                    "permission-deny",
-                    "Deny",
-                    "Deny permission request",
-                    !responding,
-                    t.destructive,
-                    Color::WHITE,
-                    |state, _| respond_to_permission(state, false),
-                ))
-                .child(action_button(
-                    "permission-approve",
-                    "Approve",
-                    "Approve permission request",
-                    !responding,
-                    t.accent,
-                    t.accent_foreground,
-                    |state, _| respond_to_permission(state, true),
-                )),
-        )
+    super::content_width(col().key("permission-card").role("group").label(format!(
+        "Pending permission request for {}",
+        request.tool_name
+    )))
+    .padding(12.0)
+    .gap(10.0)
+    .radius(12.0)
+    .fill(t.status_warning_tint)
+    .border(1.0, t.status_warning)
+    .child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(
+                text("Permission requested")
+                    .font(type_scale::base_medium())
+                    .color(t.foreground),
+            )
+            .child(
+                text(request.tool_name.clone())
+                    .key("permission-tool")
+                    .font(type_scale::code())
+                    .color(t.status_warning),
+            ),
+    )
+    .child(
+        text(request.summary.clone())
+            .key("permission-summary")
+            .font(type_scale::base())
+            .color(t.foreground)
+            .w_full()
+            .wrap(),
+    )
+    .child(
+        col()
+            .key(format!(
+                "permission-scroll-{}-{}",
+                request.agent_id, request.id
+            ))
+            .w_full()
+            .max_h(200.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                text(request.detail.clone())
+                    .key("permission-detail")
+                    .font(type_scale::code())
+                    .color(t.foreground_muted)
+                    .w_full()
+                    .wrap_anywhere()
+                    .selectable(true),
+            ),
+    )
+    .child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(action_button(
+                "permission-deny",
+                "Deny",
+                "Deny permission request",
+                !responding,
+                t.destructive,
+                Color::WHITE,
+                |state, _| respond_to_permission(state, false),
+            ))
+            .child(action_button(
+                "permission-approve",
+                "Approve",
+                "Approve permission request",
+                !responding,
+                t.accent,
+                t.accent_foreground,
+                |state, _| respond_to_permission(state, true),
+            )),
+    )
 }
 
 #[cfg(test)]
@@ -1161,6 +1286,32 @@ mod tests {
         assert_eq!(header.expanded, Some(false));
         assert!(header.busy);
         assert!(rt.find("streaming-thought-detail").is_none());
+    }
+
+    #[test]
+    fn auto_expand_reasoning_respects_manual_toggles() {
+        let mut state = State::default();
+        state.settings.auto_expand_reasoning = true;
+        let agent = state.agent_mut("ws-paseo", "agent-claude").expect("agent");
+        agent.timeline = vec![TimelineEntry {
+            id: "thought".to_owned(),
+            kind: TimelineKind::Reasoning,
+            body: "A thought".to_owned(),
+            ..TimelineEntry::default()
+        }];
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("thought-detail").is_some());
+        rt.click("thought-toggle");
+        rt.settle_all();
+        assert!(rt.find("thought-detail").is_none());
+        rt.click("thought-toggle");
+        rt.update(|state, tx| {
+            state.settings.auto_expand_reasoning = false;
+            tx.instant();
+        });
+        rt.settle_all();
+        assert!(rt.find("thought-detail").is_some());
     }
 
     #[test]
@@ -1197,5 +1348,31 @@ mod tests {
             let (bounds, _) = rt.presented(key).expect(key);
             assert!((bounds[3] - height).abs() < 1.0, "{key}: {bounds:?}");
         }
+    }
+
+    #[test]
+    fn tool_file_link_opens_without_toggling() {
+        use crate::state::MockOutgoingAction;
+        let mut state = State::default();
+        state
+            .agent_mut("ws-paseo", "agent-claude")
+            .expect("agent")
+            .timeline
+            .retain(|row| row.id == "entry-1-edit-a");
+        let expanded = state.timeline_expanded.clone();
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let ([x, y, _, h], _) = rt.presented("entry-1-edit-a-toggle").expect("tool header");
+        rt.pointer_move(x + 12.0, y + h / 2.0);
+        rt.frame(0.0);
+        rt.click("entry-1-edit-a-open-file");
+        assert_eq!(rt.state.timeline_expanded, expanded);
+        assert_eq!(
+            rt.state.outgoing_actions,
+            [MockOutgoingAction::OpenFileRequested {
+                editor_id: Some("vscode".to_owned()),
+                path: "src/query/bookmarks.rs".to_owned(),
+            }]
+        );
     }
 }

@@ -1288,3 +1288,87 @@ fn archive_preflight_escape_cancels_single_and_bulk_before_interrupt() {
         assert!(rx.try_recv().is_err());
     }
 }
+
+#[test]
+fn usage_popover_pin_snapshots_defaults_and_changes_display() {
+    let mut rt = runtime(State::default());
+    assert!(rt.state.settings.usage.pins.is_none());
+    rt.click("sidebar-usage");
+    rt.click("usage-pin-claude:mock-weekly");
+    let pins = rt.state.settings.usage.pins.as_ref().unwrap();
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins[0].window_id.as_deref(), Some("five_hour"));
+    assert_eq!(pins[1].source_id, "codex");
+    rt.click("usage-pin-claude:mock-weekly_model_fable");
+    assert_eq!(rt.state.settings.usage.pins.as_ref().unwrap().len(), 3);
+    rt.click("usage-remaining");
+    let sources =
+        crate::sidebar_model::pinned_usage(&rt.state.usage_reports, &rt.state.settings.usage);
+    assert_eq!(sources[0].values[0].value_text, "69%");
+}
+
+#[test]
+fn sidebar_usage_gauge_can_restore_hidden_summary() {
+    let mut rt = runtime(State::default());
+    assert!(rt.find("sidebar-usage-row").is_some());
+    rt.click("sidebar-usage");
+    rt.click("usage-show-sidebar");
+    assert!(!rt.state.settings.usage_in_sidebar());
+    assert!(rt.find("sidebar-usage-row").is_none());
+
+    let mut state = State::default();
+    state.settings = rt.state.settings.clone();
+    let mut rt = runtime(state);
+    assert!(rt.find("usage-details").is_none());
+    rt.click("sidebar-usage");
+    assert!(rt.find("usage-details").is_some());
+    assert!(rt.find("usage-used").is_some());
+    assert!(rt.find("usage-remaining").is_some());
+    rt.click("usage-show-sidebar");
+    assert!(rt.state.settings.usage_in_sidebar());
+    assert!(rt.find("sidebar-usage-row").is_some());
+}
+
+#[test]
+fn usage_pin_edit_preserves_hidden_report_defaults() {
+    let mut state = State::default();
+    state
+        .settings
+        .usage
+        .card_visibility
+        .insert("codex:mock".into(), false);
+    let mut rt = runtime(state);
+    rt.click("sidebar-usage");
+    assert!(rt.find("usage-pin-codex:mock-weekly").is_none());
+    rt.click("usage-pin-claude:mock-weekly");
+    rt.state.settings.usage.card_visibility.remove("codex:mock");
+    let sources =
+        crate::sidebar_model::pinned_usage(&rt.state.usage_reports, &rt.state.settings.usage);
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[1].values[0].key, "codex:mock/weekly");
+}
+
+#[test]
+fn usage_long_report_list_scrolls_below_options() {
+    let mut state = State::default();
+    let template = state.usage_reports[0].clone();
+    for i in 0..12 {
+        let mut report = template.clone();
+        report.id = format!("extra-{i}");
+        state.usage_reports.push(report);
+    }
+    let mut rt = runtime(state);
+    assert!(rt.find("usage-details").is_none());
+    rt.click("sidebar-usage");
+    // Finish the popover entrance before comparing screen positions.
+    rt.settle_all();
+    rt.frame(0.0);
+    let options = rt.find("usage-remaining").unwrap();
+    let (x, y) = rt.find("usage-report-scroll").unwrap();
+    assert!(y > options.1);
+    assert_eq!(rt.scroll_at_bottom("usage-report-scroll"), Some(false));
+    rt.wheel(x, y, -10000.);
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_at_bottom("usage-report-scroll"), Some(true));
+    assert_eq!(rt.find("usage-remaining"), Some(options));
+}

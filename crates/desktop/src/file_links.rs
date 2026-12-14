@@ -4,6 +4,7 @@
 //! in the browser.
 
 use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
 
 use rune_kit::TextLink;
 
@@ -330,9 +331,13 @@ fn percent_decode(value: &str) -> String {
 /// (CommonMark writes a space as `%20`); a path found in prose or inline code stays as written.
 /// `None` for other schemes (`mailto:`) and empty targets.
 pub(crate) fn file_link_path(target: &str) -> Option<String> {
+    file_location(target).map(|(path, _)| path)
+}
+
+fn file_location(target: &str) -> Option<(String, &str)> {
     if let Some(raw) = target.strip_prefix(RAW_PATH_SCHEME) {
-        let (path, _) = split_line_suffix(raw.trim());
-        return (!path.is_empty()).then(|| path.to_owned());
+        let (path, suffix) = split_line_suffix(raw.trim());
+        return (!path.is_empty()).then(|| (path.to_owned(), suffix));
     }
     let target = target.trim();
     let target = match target.strip_prefix("file://") {
@@ -344,20 +349,112 @@ pub(crate) fn file_link_path(target: &str) -> Option<String> {
             .filter(|path| path.starts_with('/'))?,
         None => target.strip_prefix("file:").unwrap_or(target),
     };
-    let target = target.split_once('#').map_or(target, |(path, _)| path);
+    let (target, fragment) = target.split_once('#').unwrap_or((target, ""));
     let scheme = target.split_once(':').is_some_and(|(scheme, _)| {
         scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphabetic())
     });
     if target.is_empty() || (scheme && !target.contains("/")) || target.contains("://") {
         return None;
     }
-    let (path, _) = split_line_suffix(target);
-    (!path.is_empty()).then(|| percent_decode(path))
+    let (path, suffix) = split_line_suffix(target);
+    (!path.is_empty()).then(|| {
+        (
+            percent_decode(path),
+            if suffix.is_empty() { fragment } else { suffix },
+        )
+    })
+}
+
+/// Expand without stat or canonicalization. Leave symlink traversal to the editor.
+pub(crate) fn expand_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
+    let resolved = if let Some(rest) = path.strip_prefix("~/") {
+        PathBuf::from(std::env::var_os("HOME")?).join(rest)
+    } else if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        Path::new(workspace?).join(path)
+    };
+    resolved.is_absolute().then_some(resolved)
+}
+
+fn line_range(suffix: &str) -> Option<(u64, u64)> {
+    let range = suffix.strip_prefix([':', 'L', 'l'])?;
+    let line = |part: &str| {
+        let mut numbers = part.split([':', 'C', 'c']);
+        let value = numbers.next()?.parse::<u64>().ok()?;
+        if let Some(column) = numbers.next() {
+            column.parse::<u64>().ok()?;
+        }
+        numbers.next().is_none().then_some(value)
+    };
+    let (start, end) = match range.split_once('-') {
+        Some((first, last)) => (
+            line(first)?,
+            line(last.strip_prefix(['L', 'l']).unwrap_or(last))?,
+        ),
+        None => {
+            let single = line(range)?;
+            (single, single)
+        }
+    };
+    (start > 0 && end >= start).then_some((start, end))
+}
+
+pub(crate) fn file_link_help(workspace: Option<&str>, target: &str) -> Option<String> {
+    let (path, suffix) = file_location(target)?;
+    let expanded = expand_path(workspace, &path).unwrap_or_else(|| PathBuf::from(path));
+    // Collapse parent components only for display.
+    let mut display = PathBuf::new();
+    for component in expanded.components() {
+        if component == Component::ParentDir && expanded.is_absolute() {
+            display.pop();
+        } else {
+            display.push(component);
+        }
+    }
+    let relative = workspace
+        .and_then(|root| display.strip_prefix(root).ok())
+        .unwrap_or(&display);
+    let mut help = if relative.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        relative.display().to_string()
+    };
+    if let Some((start, end)) = line_range(suffix) {
+        help.push_str(&format!(":{start}"));
+        if end != start {
+            help.push_str(&format!("-{end}"));
+        }
+    }
+    Some(help)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_link_tooltips() {
+        let help = |target| file_link_help(Some("/repo"), target);
+        for (target, expected) in [
+            ("src/a.rs", "src/a.rs"),
+            ("file:///repo", "."),
+            ("/repo/src/a.rs:12:3", "src/a.rs:12"),
+            ("../other/a.rs", "/other/a.rs"),
+            ("/repo2/a.rs", "/repo2/a.rs"),
+            ("docs/a%20b.md#L3C2-L8C4", "docs/a b.md:3-8"),
+            ("paseo-path:src/a.rs:2:1-5:3", "src/a.rs:2-5"),
+            ("a.rs:4-4", "a.rs:4"),
+        ] {
+            assert_eq!(help(target).as_deref(), Some(expected), "{target}");
+        }
+        assert_eq!(help("https://example.com"), None);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(
+            file_link_help(None, "~/a.rs").unwrap(),
+            home.join("a.rs").display().to_string()
+        );
+    }
 
     fn linked(run: &str) -> Vec<&str> {
         prose_path_ranges(run)

@@ -638,6 +638,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "live-plugin-panel",
             "disconnected",
             "visible-error",
+            "onboarding",
             "settings",
             "settings-plugins",
             "history",
@@ -665,7 +666,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("workspace-tabs").is_none());
             if name == "settings" {
                 assert!(rt.find("settings-general").is_some(), "{name} opens 一般");
-                assert!(rt.find("settings-app-version").is_some());
+                assert!(rt.find("settings-app-version").is_none());
                 assert!(rt.find("plugin-panel").is_none());
             } else {
                 assert!(
@@ -1392,11 +1393,12 @@ fn settings_sections_show_device_and_host_pages_and_the_theme_choice_applies() {
     };
 
     rt.click("sidebar-settings");
+    assert_eq!(text_of(&rt, "settings-language").as_deref(), Some("日本語"));
+    rt.click("settings-nav-about");
     assert_eq!(
         text_of(&rt, "settings-app-version").as_deref(),
         Some(env!("CARGO_PKG_VERSION"))
     );
-    assert_eq!(text_of(&rt, "settings-language").as_deref(), Some("日本語"));
 
     // 外観: the theme picker follows the system until a palette is pinned.
     rt.click("settings-nav-appearance");

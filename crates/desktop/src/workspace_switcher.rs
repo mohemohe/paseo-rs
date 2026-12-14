@@ -115,13 +115,13 @@ pub(crate) fn hud(state: &State, t: &Theme) -> Option<El> {
                 })
                 .child(
                     text(w.display_title().to_owned())
-                        .font(type_scale::BASE_MEDIUM)
+                        .font(type_scale::base_medium())
                         .color(t.foreground)
                         .truncate(),
                 )
                 .child(
                     text(w.project_name.clone())
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.foreground_muted)
                         .truncate(),
                 ),

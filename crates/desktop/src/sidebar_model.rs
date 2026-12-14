@@ -9,6 +9,7 @@
 
 use std::cmp::Ordering;
 
+use crate::preferences::{UsageDisplay, UsagePin, UsagePrefs};
 use crate::state::{AgentSession, AgentStatus, Workspace};
 
 /// Rows a project group shows before "さらに表示" (upstream `selectSidebarGroupVisibility`).
@@ -618,6 +619,8 @@ pub enum UsageGlyph {
 /// One limit window of a usage report, as the UI keeps it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageWindowView {
+    pub source_id: String,
+    pub remaining_pct: Option<f64>,
     pub id: String,
     pub label: String,
     pub short_label: Option<String>,
@@ -630,6 +633,16 @@ pub struct UsageWindowView {
 }
 
 impl UsageWindowView {
+    pub fn display_percent(&self, display: UsageDisplay) -> Option<f64> {
+        let (direct, opposite) = match display {
+            UsageDisplay::Used => (self.used_pct, self.remaining_pct),
+            UsageDisplay::Remaining => (self.remaining_pct, self.used_pct),
+        };
+        direct
+            .or_else(|| opposite.map(|p| 100. - p))
+            .map(|p| p.clamp(0., 100.))
+    }
+
     /// Upstream `windowTone`.
     pub fn effective_tone(&self) -> UsageTone {
         if let Some(tone) = self.tone {
@@ -713,9 +726,116 @@ pub fn usage_reset_label(resets_at: &str, now_ms: i64) -> Option<String> {
     Some(format!("{duration}後にリセット"))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageBalanceView {
+    pub id: String,
+    pub label: String,
+    pub short_label: Option<String>,
+    pub used: Option<f64>,
+    pub remaining: Option<f64>,
+    pub limit: Option<f64>,
+    pub unit: paseo_protocol::usage::UsageBalanceUnit,
+    pub resets_at: Option<String>,
+    pub tone: Option<UsageTone>,
+}
+
+impl UsageBalanceView {
+    pub fn display_label(&self) -> String {
+        usage_window_label(&self.id, &self.label)
+    }
+    fn limited(&self) -> Option<(Option<f64>, f64)> {
+        let limit = self.limit.filter(|l| *l > 0.)?;
+        Some((
+            self.used.or_else(|| self.remaining.map(|r| limit - r)),
+            limit,
+        ))
+    }
+    pub fn used_pct(&self) -> Option<f64> {
+        let (used, limit) = self.limited()?;
+        Some((used? / limit * 100.).clamp(0., 100.))
+    }
+    pub fn amount(&self, short: bool) -> Option<String> {
+        use paseo_protocol::usage::UsageBalanceUnit::*;
+        let format = |n: f64| {
+            if self.unit == Usd {
+                if short && n.fract() == 0. {
+                    return format!("${n:.0}");
+                }
+                if !short && n.abs() < 1. {
+                    let mut value = format!("${n:.4}");
+                    while value.ends_with('0') && value.len() - value.find('.').unwrap_or(0) > 3 {
+                        value.pop();
+                    }
+                    return value;
+                }
+                return format!("${n:.2}");
+            }
+            let unit = match &self.unit {
+                Credits => "クレジット",
+                Requests => "リクエスト",
+                Tokens => "トークン",
+                Other(name) => name,
+                Usd => unreachable!(),
+            };
+            let (scale, suffix) = if short || self.unit == Tokens {
+                if n.abs() >= 1e8 {
+                    (1e8, "億")
+                } else if n.abs() >= 1e4 {
+                    (1e4, "万")
+                } else {
+                    (1., "")
+                }
+            } else {
+                (1., "")
+            };
+            let digits = if scale > 1. { 1 } else { 2 };
+            let number = format!("{:.*}", digits, n / scale);
+            let value = format!(
+                "{}{suffix}",
+                number.trim_end_matches('0').trim_end_matches('.')
+            );
+            if short {
+                value
+            } else {
+                format!("{value} {unit}")
+            }
+        };
+        if let Some((used, limit)) = self.limited() {
+            let used = used.map(format);
+            return if short {
+                Some(format!("{}/{}", used?, format(limit)))
+            } else {
+                Some(format!(
+                    "{} / {}",
+                    used.unwrap_or_else(|| "—".into()),
+                    format(limit)
+                ))
+            };
+        }
+        if let Some(left) = self.remaining {
+            let value = format(left);
+            return Some(if short {
+                value
+            } else {
+                format!("残り {value}")
+            });
+        }
+        self.used.map(format)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageDetailView {
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    pub tone: Option<UsageTone>,
+}
+
 /// One usage report (an account of a source), as the UI keeps it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageReportView {
+    pub default_enabled: Option<bool>,
     pub id: String,
     pub source_id: String,
     pub source_label: String,
@@ -724,6 +844,8 @@ pub struct UsageReportView {
     pub glyph: UsageGlyph,
     /// The windows of the latest available report, or of the last successful one.
     pub windows: Vec<UsageWindowView>,
+    pub balances: Vec<UsageBalanceView>,
+    pub details: Vec<UsageDetailView>,
     /// Why the latest refresh failed or the source is unavailable.
     pub problem: Option<String>,
     /// The latest refresh failed (the windows, if any, are retained from before it).
@@ -736,7 +858,7 @@ pub struct PinnedUsageValue {
     pub key: String,
     pub value_text: String,
     pub short_label: String,
-    pub percent: f64,
+    pub percent: Option<f64>,
     pub tone: UsageTone,
 }
 
@@ -754,41 +876,140 @@ pub fn format_pct(value: f64) -> String {
     format!("{}%", value.clamp(0.0, 100.0).round())
 }
 
-/// Upstream `resolvePinnedUsage` with the default pins (`effectiveUsagePins`): per report the
-/// windows marked `summary`, else its first window with a percent.
-pub fn pinned_usage(reports: &[UsageReportView]) -> Vec<PinnedUsageSource> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageLayout {
+    Meters,
+    Labels,
+    Compact,
+    Values,
+    Wrapped,
+}
+
+pub fn usage_layout(
+    available: f32,
+    labels: f32,
+    compact: f32,
+    values: f32,
+    meters: usize,
+) -> UsageLayout {
+    if meters > 0 && labels + 20.0 * meters as f32 <= available {
+        UsageLayout::Meters
+    } else if labels <= available {
+        UsageLayout::Labels
+    } else if values < compact && compact <= available {
+        UsageLayout::Compact
+    } else if values <= available {
+        UsageLayout::Values
+    } else {
+        UsageLayout::Wrapped
+    }
+}
+
+pub fn compact_period(label: &str) -> String {
+    fn token(word: &str) -> Option<String> {
+        let lower = word.to_ascii_lowercase();
+        match lower.as_str() {
+            "wk" | "weekly" => Some("wk".into()),
+            "mo" | "monthly" => Some("mo".into()),
+            _ if lower
+                .strip_suffix(['s', 'm', 'h', 'd'])
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                Some(lower)
+            }
+            _ => None,
+        }
+    }
+    let mut words = label.split_whitespace();
+    words
+        .next()
+        .and_then(token)
+        .or_else(|| words.next_back().and_then(token))
+        .unwrap_or_default()
+}
+
+pub fn effective_pins(reports: &[UsageReportView], prefs: &UsagePrefs) -> Vec<UsagePin> {
+    if let Some(pins) = &prefs.pins {
+        return pins.clone();
+    }
+    let mut pins = Vec::new();
+    // Snapshot defaults across all reports, including temporarily hidden ones.
+    for report in reports {
+        let available = report
+            .windows
+            .iter()
+            .filter(|w| w.display_percent(UsageDisplay::Used).is_some());
+        let summary = available.clone().any(|w| w.summary);
+        for window in available.filter(|w| !summary || w.summary) {
+            let pin = report.window_pin(&window.id);
+            if !pins.contains(&pin) {
+                pins.push(pin);
+            }
+            if !summary {
+                break;
+            }
+        }
+    }
+    pins
+}
+
+impl UsageReportView {
+    pub fn is_visible(&self, prefs: &UsagePrefs) -> bool {
+        prefs
+            .card_visibility
+            .get(&self.id)
+            .copied()
+            .or(self.default_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn window_pin(&self, id: &str) -> UsagePin {
+        UsagePin {
+            source_id: self.source_id.clone(),
+            window_id: Some(id.into()),
+            balance_id: None,
+        }
+    }
+    pub fn balance_pin(&self, id: &str) -> UsagePin {
+        UsagePin {
+            source_id: self.source_id.clone(),
+            window_id: None,
+            balance_id: Some(id.into()),
+        }
+    }
+}
+
+pub fn pinned_usage(reports: &[UsageReportView], prefs: &UsagePrefs) -> Vec<PinnedUsageSource> {
+    let pins = effective_pins(reports, prefs);
     reports
         .iter()
+        .filter(|report| report.is_visible(prefs))
         .filter_map(|report| {
-            let with_percent: Vec<&UsageWindowView> = report
-                .windows
+            let values: Vec<_> = pins
                 .iter()
-                .filter(|window| window.used_pct.is_some())
-                .collect();
-            let marked: Vec<&UsageWindowView> = with_percent
-                .iter()
-                .copied()
-                .filter(|window| window.summary)
-                .collect();
-            let pinned = if marked.is_empty() {
-                with_percent.into_iter().take(1).collect()
-            } else {
-                marked
-            };
-            let values: Vec<PinnedUsageValue> = pinned
-                .into_iter()
-                .filter_map(|window| {
-                    let percent = window.used_pct?;
-                    Some(PinnedUsageValue {
-                        key: format!("{}/{}", report.id, window.id),
-                        value_text: format_pct(percent),
-                        short_label: window
-                            .short_label
-                            .clone()
-                            .unwrap_or_else(|| window.label.clone()),
-                        percent: percent.clamp(0.0, 100.0),
-                        tone: window.effective_tone(),
-                    })
+                .filter(|pin| pin.source_id == report.source_id)
+                .filter_map(|pin| {
+                    if let Some(id) = &pin.window_id {
+                        let w = report.windows.iter().find(|w| w.id == *id)?;
+                        let percent = w.display_percent(prefs.display_as)?;
+                        Some(PinnedUsageValue {
+                            key: format!("{}/{}", report.id, id),
+                            value_text: format_pct(percent),
+                            short_label: w.short_label.clone().unwrap_or_else(|| w.display_label()),
+                            percent: Some(percent),
+                            tone: w.effective_tone(),
+                        })
+                    } else {
+                        let id = pin.balance_id.as_ref()?;
+                        let b = report.balances.iter().find(|b| b.id == *id)?;
+                        Some(PinnedUsageValue {
+                            key: format!("{}/balance/{}", report.id, id),
+                            value_text: b.amount(true)?,
+                            short_label: b.short_label.clone().unwrap_or_else(|| b.display_label()),
+                            percent: None,
+                            tone: b.tone.unwrap_or_default(),
+                        })
+                    }
                 })
                 .collect();
             (!values.is_empty()).then(|| PinnedUsageSource {
@@ -1100,6 +1321,65 @@ mod tests {
     }
 
     #[test]
+    fn usage_pins_apply_in_order_to_all_accounts_of_one_source() {
+        let account = |id: &str, source: &str| UsageReportView {
+            id: id.into(),
+            source_id: source.into(),
+            windows: ["first", "second"]
+                .map(|name| UsageWindowView {
+                    id: name.into(),
+                    source_id: source.into(),
+                    summary: name == "first",
+                    used_pct: Some(33.),
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let reports = [
+            account("a", "one"),
+            account("b", "one"),
+            account("c", "two"),
+        ];
+        let mut prefs = UsagePrefs::default();
+        assert_eq!(effective_pins(&reports, &prefs).len(), 2);
+        prefs.pins = Some(vec![
+            reports[0].window_pin("second"),
+            reports[0].window_pin("first"),
+        ]);
+        prefs.display_as = UsageDisplay::Remaining;
+        let sources = pinned_usage(&reports, &prefs);
+        assert_eq!(sources.len(), 2);
+        for source in sources {
+            assert_eq!(source.values[0].key, format!("{}/second", source.key));
+            assert_eq!(source.values[0].percent, Some(67.));
+            assert_eq!(source.values[1].key, format!("{}/first", source.key));
+        }
+        prefs.pins = Some(vec![]);
+        assert!(pinned_usage(&reports, &prefs).is_empty());
+    }
+
+    #[test]
+    fn usage_layout_thresholds() {
+        use UsageLayout::*;
+        for (a, expected) in [
+            (140., Meters),
+            (139., Labels),
+            (100., Labels),
+            (80., Compact),
+            (79., Values),
+            (60., Values),
+            (59., Wrapped),
+        ] {
+            assert_eq!(usage_layout(a, 100., 80., 60., 2), expected);
+        }
+        assert_eq!(usage_layout(100., 100., 80., 60., 0), Labels);
+        assert_eq!(usage_layout(80., 100., 60., 60., 1), Values);
+        assert_eq!(compact_period("Model 7D"), "7d");
+        assert_eq!(compact_period("Weekly model"), "wk");
+    }
+
+    #[test]
     fn pinned_usage_uses_summary_windows_else_the_first_with_a_percent() {
         let window = |id: &str, used: Option<f64>, summary: bool| UsageWindowView {
             id: id.to_owned(),
@@ -1131,7 +1411,7 @@ mod tests {
                 ..UsageReportView::default()
             },
         ];
-        let pinned = pinned_usage(&reports);
+        let pinned = pinned_usage(&reports, &UsagePrefs::default());
         assert_eq!(pinned.len(), 2);
         let first: Vec<(&str, &str, UsageTone)> = pinned[0]
             .values

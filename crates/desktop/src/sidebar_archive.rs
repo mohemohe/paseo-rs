@@ -777,7 +777,7 @@ fn button(key: &str, label: &str, t: &Theme, enabled: bool) -> El {
         .opacity(if enabled { 1.0 } else { 0.5 })
         .child(
             text(label.to_owned())
-                .font(type_scale::SM_MEDIUM)
+                .font(type_scale::sm_medium())
                 .color(t.foreground),
         )
 }
@@ -806,7 +806,7 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
         .child(
             text(format!("{count}件選択中"))
                 .key("workspace-selection-count")
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground)
                 .shrink()
                 .min_w(0.0)
@@ -840,7 +840,7 @@ fn notification(t: &Theme, notice: &Toast, archive: bool, undoable: bool) -> El 
         .label(notice.message.clone())
         .child(
             text(notice.message.clone())
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground)
                 .shrink()
                 .min_w(0.0)
@@ -956,14 +956,14 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                     text(title)
                         .w_full()
                         .wrap()
-                        .font(type_scale::XL)
+                        .font(type_scale::xl())
                         .color(t.foreground),
                 )
                 .child(
                     text(message)
                         .w_full()
                         .wrap()
-                        .font(type_scale::BASE)
+                        .font(type_scale::base())
                         .color(t.foreground_muted),
                 ),
         )

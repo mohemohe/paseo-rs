@@ -234,7 +234,7 @@ pub(crate) fn editor(s: &State, id: &str, kit: &Kit) -> Option<El> {
             .label("Rename project")
             .width(None)
             .height(20.)
-            .text_style(type_scale::BASE)
+            .text_style(type_scale::base())
             .on_edit(|s: &mut State| &mut s.row_actions.project.input)
             .on_key(|s: &mut State, event, _| {
                 if event.key == Key::Escape {
@@ -281,14 +281,14 @@ pub(crate) fn dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
                     text(title)
                         .w_full()
                         .wrap()
-                        .font(type_scale::XL)
+                        .font(type_scale::xl())
                         .color(t.foreground),
                 )
                 .child(
                     text(message)
                         .w_full()
                         .wrap()
-                        .font(type_scale::BASE)
+                        .font(type_scale::base())
                         .color(t.foreground_muted),
                 ),
         )

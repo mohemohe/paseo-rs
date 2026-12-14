@@ -58,25 +58,42 @@ async fn run_foreground(
             "This is a local operation; use --home. --host is not supported.",
         ));
     };
-    let listen = resolve_run_listen(
+    let mut listen = resolve_run_listen(
         &home,
         matches.get_one::<String>("listen").map(String::as_str),
         env_var_raw,
     )?;
-    let handle = start_daemon(RuntimeDaemonConfig {
-        paseo_home: home,
-        listen,
-    })
-    .await
-    .map_err(map_daemon_start_error)?;
-    println!("listening on {}", handle.local_addr());
-    wait_for_shutdown_signal().await?;
-    handle
-        .shutdown()
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        let handle = start_daemon(RuntimeDaemonConfig {
+            paseo_home: home.clone(),
+            listen,
+        })
         .await
-        .map_err(|error| CliError::unknown(format!("failed to stop daemon cleanly: {error}")))?;
-    println!("daemon stopped");
-    Ok(())
+        .map_err(map_daemon_start_error)?;
+        // Keep the bound port even if the initial listen target requested port zero.
+        listen = handle.local_addr().to_string();
+        println!("listening on {listen}");
+        let restart = tokio::select! {
+            biased;
+            result = &mut shutdown => {
+                result?;
+                false
+            }
+            request = handle.wait_restart_request() => {
+                println!("daemon restart requested (reason: {:?})", request.reason);
+                true
+            }
+        };
+        handle.shutdown().await.map_err(|error| {
+            CliError::unknown(format!("failed to stop daemon cleanly: {error}"))
+        })?;
+        println!("daemon stopped");
+        if !restart {
+            return Ok(());
+        }
+    }
 }
 
 /// Resolve the `daemon run` listen string with upstream precedence
