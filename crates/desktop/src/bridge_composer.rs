@@ -28,7 +28,8 @@ use crate::bridge::BridgeEvent;
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE,
-    ProviderCatalog, ProviderNotice, SendBehavior, ThinkingChoice, ToggleControl, UploadedFile,
+    ProviderCatalog, ProviderNotice, SendBehavior, SendDispatch, ThinkingChoice, ToggleControl,
+    UploadedFile,
 };
 use crate::timeline::NoticeLevel;
 
@@ -95,15 +96,19 @@ impl PreparedSends {
 }
 
 /// Reads (off the runtime's worker threads) the images of a message and uploads or encodes
-/// them.
+/// them. A withdrawn send can leave a prefix of completed uploads for an unchanged retry.
 async fn prepare_images(
     client: &mut DaemonClient,
     images: Vec<ComposerImage>,
-) -> Result<PreparedImages, String> {
+    prepared: &mut PreparedImages,
+    dispatch: Option<&SendDispatch>,
+) -> Result<(), String> {
     let upload = client.supports_uploaded_image_attachments();
-    let mut prepared = PreparedImages::default();
     let mut inline_bytes = 0_usize;
-    for image in images {
+    for image in images.into_iter().skip(prepared.uploaded.len()) {
+        if dispatch.is_some_and(SendDispatch::withdrawn) {
+            break;
+        }
         let (file_name, bytes) = match image.source {
             ImageSource::Bytes(bytes) => (image_file_name(&image.mime_type), bytes.to_vec()),
             ImageSource::Path(path) => {
@@ -114,6 +119,9 @@ async fn prepare_images(
                 (name, read_file(path).await?)
             }
         };
+        if dispatch.is_some_and(SendDispatch::withdrawn) {
+            break;
+        }
         if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES {
             return Err(format!("{file_name} is larger than 50 MB"));
         }
@@ -130,6 +138,13 @@ async fn prepare_images(
                 path: file.path,
                 role: Some(UploadedFileRole::Image),
             });
+            #[cfg(debug_assertions)]
+            if prepared.uploaded.len() == 1
+                && let Some(gate) = dispatch.and_then(|send| send.pause_after_upload.as_ref())
+            {
+                gate.wait().await;
+                gate.wait().await;
+            }
         } else {
             let data = composer::base64_encode(&bytes);
             inline_bytes = inline_bytes.saturating_add(data.len());
@@ -144,7 +159,7 @@ async fn prepare_images(
             });
         }
     }
-    Ok(prepared)
+    Ok(())
 }
 
 /// Upstream `resolveUploadedImageFileName` for an image without a file name: `image.<subtype>`.
@@ -212,16 +227,16 @@ pub(crate) async fn send_message_request(
     prepared: &Mutex<PreparedSends>,
 ) -> Result<SessionInboundMessage, String> {
     let lock = || prepared.lock().unwrap_or_else(PoisonError::into_inner);
-    let earlier = take_prepared(&mut lock().by_message, &message.message_id);
-    let images = match earlier {
-        Some(images) => images,
-        None => prepare_images(client, message.images).await?,
-    };
-    keep_prepared(
-        &mut lock().by_message,
-        message.message_id.clone(),
-        images.clone(),
-    );
+    let mut images = take_prepared(&mut lock().by_message, &message.message_id).unwrap_or_default();
+    let result = prepare_images(client, message.images, &mut images, Some(&message.dispatch)).await;
+    if !images.uploaded.is_empty() {
+        keep_prepared(
+            &mut lock().by_message,
+            message.message_id.clone(),
+            images.clone(),
+        );
+    }
+    result?;
     let PreparedImages {
         inline: images,
         uploaded,
@@ -296,10 +311,14 @@ pub(crate) async fn create_agent(
     let earlier = take_prepared(&mut lock().by_creation, &requested_id);
     let images = match earlier {
         Some(images) => images,
-        None => match prepare_images(client, std::mem::take(&mut request.images)).await {
-            Ok(prepared) => prepared,
-            Err(message) => return failed(message),
-        },
+        None => {
+            let mut images = PreparedImages::default();
+            let sources = std::mem::take(&mut request.images);
+            if let Err(message) = prepare_images(client, sources, &mut images, None).await {
+                return failed(message);
+            }
+            images
+        }
     };
     keep_prepared(
         &mut lock().by_creation,

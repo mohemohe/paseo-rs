@@ -262,6 +262,22 @@ impl Fixture {
         }
     }
 
+    fn empty_agent(&self, draft_id: &str) -> String {
+        self.create_agent(NewAgentRequest {
+            workspace_id: self.workspace_id.clone(),
+            draft_id: draft_id.to_owned(),
+            agent_id: new_request_id(),
+            cwd: self.cwd(),
+            model: Some("claude-opus-5-5".to_owned()),
+            mode_id: Some("default".to_owned()),
+            thinking_option_id: None,
+            options: BTreeMap::new(),
+            prompt: String::new(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+        })
+    }
+
     fn change(&self, agent_id: &str, seq: u64, change: ConfigChange) -> Option<String> {
         self.send(BridgeCommand::SetAgentConfig {
             agent_id: agent_id.to_owned(),
@@ -645,6 +661,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     let file = fixture.upload(9, "trace.txt", b"stack trace\n");
     fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
         send_id: None,
+        dispatch: Default::default(),
         message_id: format!("msg_{}", new_request_id()),
         agent_id: agent_id.clone(),
         text: "what failed?".to_owned(),
@@ -745,6 +762,188 @@ async fn bridge_uploads_many_attachments_picked_at_once() {
     fixture.shutdown().await;
 }
 
+/// Stop while the first send is between uploads and the second is waiting in the same lane.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stop_withdraws_preparing_and_queued_messages() {
+    stop_between_uploads(true).await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn unchanged_retry_after_stop_reuses_uploaded_images() {
+    stop_between_uploads(false).await;
+}
+
+#[cfg(debug_assertions)]
+async fn stop_between_uploads(queue_second: bool) {
+    use paseo_desktop::state::{AgentStatus, State, TimelineKind};
+    use rune::{Env, Key, KeyEvent, Runtime};
+    use std::sync::mpsc::channel;
+
+    let Some(fixture) = Fixture::start_with_script("interrupt").await else {
+        return;
+    };
+    let agent_id = fixture.empty_agent("draft:1");
+    fixture.send(BridgeCommand::SendPrompt {
+        agent_id: agent_id.clone(),
+        text: "running".to_owned(),
+    });
+    let directory = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::Directory { workspaces } if workspaces.iter()
+            .flat_map(|ws| &ws.agents)
+            .any(|agent| agent.id == agent_id && agent.status == AgentStatus::Streaming))
+    });
+    wait_until(|| (fixture.user_frames().len() == 1).then_some(()));
+
+    // Capture the real UI commands so we can hold the upload and check both client ids.
+    let (commands, outgoing) = channel();
+    let (incoming, events) = channel();
+    let mut state = State::default();
+    let poll = bridge::composer_test_channels(&mut state, commands, events);
+    state.connection = ConnectionStatus::Connected {
+        endpoint: fixture.daemon.as_ref().unwrap().local_addr().to_string(),
+    };
+    incoming.send(directory).unwrap();
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.update(poll);
+    rt.frame(0.0);
+    assert_eq!(rt.state.selected_agent, agent_id);
+    let paths = ["one.png", "two.png"].map(|name| {
+        let path = fixture.home.path().join(name);
+        std::fs::write(&path, png_bytes()).unwrap();
+        path
+    });
+    rt.drop_files(paths.to_vec(), rt.find("composer-box"));
+    rt.frame(0.016);
+    let submit = |rt: &mut Runtime<State>, text: &str| {
+        rt.click("composer");
+        if !text.is_empty() {
+            rt.key(KeyEvent::from(Key::Text(text.to_owned())));
+        }
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.016);
+        outgoing
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::SendMessage(message) => Some(message),
+                _ => None,
+            })
+            .expect("composer sent a message")
+    };
+    let mut preparing = submit(&mut rt, "preparing");
+    assert_eq!(preparing.images.len(), 2);
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    preparing.dispatch.pause_after_upload = Some(gate.clone());
+    let mut ids = vec![preparing.message_id.clone()];
+    fixture.send(BridgeCommand::SendMessage(preparing));
+    bounded(gate.wait()).await;
+    if queue_second {
+        let queued = submit(&mut rt, "queued");
+        ids.push(queued.message_id.clone());
+        fixture.send(BridgeCommand::SendMessage(queued));
+    }
+    fixture.send(BridgeCommand::SetAgentConfig {
+        agent_id: agent_id.clone(),
+        provider: "claude".to_owned(),
+        seq: 12,
+        change: ConfigChange::Mode("plan".to_owned()),
+    });
+    assert!(rt.state.composer.text.is_empty());
+    rt.click("interrupt");
+    let interrupt = outgoing.try_recv().expect("Stop sent the interrupt");
+    assert!(
+        matches!(&interrupt, BridgeCommand::InterruptAgent { agent_id: id } if id == &agent_id)
+    );
+    fixture.send(interrupt);
+    wait_until(|| {
+        read_json_lines(&fixture.record_dir.join("stdin.jsonl"))
+            .iter()
+            .any(|frame| frame["request"]["subtype"] == "interrupt")
+            .then_some(())
+    });
+    bounded(gate.wait()).await;
+
+    // The config change must finish after every withdrawn send in this lane.
+    let next = || {
+        wait_for_event(&fixture.bridge.events, |event| {
+            matches!(
+                event,
+                BridgeEvent::MessageSendFinished { .. }
+                    | BridgeEvent::Error { .. }
+                    | BridgeEvent::AgentConfigFinished { .. }
+            )
+        })
+    };
+    for _ in &ids {
+        let event = next();
+        let BridgeEvent::MessageSendFinished { accepted, .. } = event else {
+            panic!("unexpected outcome: {event:?}");
+        };
+        assert!(!accepted);
+        incoming.send(event).unwrap();
+    }
+    rt.update(poll);
+    rt.frame(0.016);
+    let expected = if queue_second {
+        "preparing\n\nqueued"
+    } else {
+        "preparing"
+    };
+    assert_eq!(rt.state.composer.text, expected);
+    assert!(rt.find("composer-attachments").is_some());
+    assert!(rt.state.visible_error.is_none());
+    let change = next();
+    let BridgeEvent::AgentConfigFinished { seq: 12, error, .. } = change else {
+        panic!("unexpected outcome: {change:?}");
+    };
+    assert_eq!(error, None);
+    let uploads = || {
+        std::fs::read_dir(fixture.home.path().join("uploads"))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(uploads(), 1);
+
+    fixture.send(BridgeCommand::SelectAgent { agent_id });
+    let history = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::AgentTimelineHistory { .. })
+    });
+    let BridgeEvent::AgentTimelineHistory { entries, .. } = history else {
+        unreachable!()
+    };
+    let users: Vec<_> = entries
+        .iter()
+        .filter(|row| row.kind == TimelineKind::User)
+        .collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].body, "running");
+    for id in &ids {
+        assert_ne!(users[0].client_message_id.as_ref(), Some(id));
+        assert!(rt.find(&format!("pending-message-{id}")).is_none());
+    }
+    assert_eq!(fixture.user_frames().len(), 1);
+    if !queue_second {
+        // Only a message restored on its own can be retried under its original id.
+        let retry = submit(&mut rt, "");
+        assert_eq!(retry.message_id, ids[0]);
+        assert_eq!(retry.images.len(), 2);
+        fixture.send(BridgeCommand::SendMessage(retry));
+        let reply = next();
+        let BridgeEvent::MessageSendFinished { accepted, .. } = reply else {
+            panic!("unexpected retry outcome: {reply:?}");
+        };
+        assert!(accepted);
+        assert_eq!(uploads(), 2, "only the missing image was uploaded");
+    }
+    fixture.shutdown().await;
+}
+
 /// Composer requests for different agents run at the same time: a send to one agent does not
 /// wait behind a control change Claude is slow to answer for another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -753,23 +952,8 @@ async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
     let Some(fixture) = Fixture::start_with_script("controls-slow-model").await else {
         return;
     };
-    let new_agent = |draft_id: &str| {
-        fixture.create_agent(NewAgentRequest {
-            workspace_id: fixture.workspace_id.clone(),
-            draft_id: draft_id.to_owned(),
-            agent_id: new_request_id(),
-            cwd: fixture.cwd(),
-            model: Some("claude-opus-5-5".to_owned()),
-            mode_id: Some("default".to_owned()),
-            thinking_option_id: None,
-            options: BTreeMap::new(),
-            prompt: String::new(),
-            images: Vec::new(),
-            attachments: Vec::new(),
-        })
-    };
-    let slow = new_agent("draft:1");
-    let other = new_agent("draft:2");
+    let slow = fixture.empty_agent("draft:1");
+    let other = fixture.empty_agent("draft:2");
 
     fixture.send(BridgeCommand::SetAgentConfig {
         agent_id: slow,
@@ -779,6 +963,7 @@ async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
     });
     fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
         send_id: Some(1),
+        dispatch: Default::default(),
         message_id: new_request_id(),
         agent_id: other,
         text: "hello".to_owned(),

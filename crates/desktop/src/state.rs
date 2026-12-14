@@ -2478,7 +2478,9 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
                 })
                 .is_ok()
         });
-        if !sent {
+        if sent {
+            composer::withdraw_pending_sends(state, &agent_id);
+        } else {
             state.visible_error = Some(VisibleError {
                 title: "Interrupt not sent".to_owned(),
                 message: "The daemon bridge is not available".to_owned(),

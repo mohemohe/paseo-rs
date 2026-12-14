@@ -496,8 +496,8 @@ pub enum BridgeEvent {
         draft_id: String,
         model: Option<String>,
     },
-    /// The daemon accepted composer send `send_id`, or it failed (its error is reported
-    /// separately).
+    /// The daemon accepted composer send `send_id`, or it failed or was withdrawn.
+    /// Only failures have a separate error event.
     MessageSendFinished {
         send_id: u64,
         accepted: bool,
@@ -590,6 +590,22 @@ impl BridgeHandle {
     pub fn shutdown(&self, timeout: Duration) -> bool {
         let _ = self.commands.send(BridgeCommand::Shutdown);
         self.done.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// Let integration tests drive Rune with controlled channels and the real event handler.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn composer_test_channels(
+    state: &mut crate::state::State,
+    commands: Sender<BridgeCommand>,
+    events: Receiver<BridgeEvent>,
+) -> fn(&mut crate::state::State, &mut rune::Tx) {
+    state.enter_live_mode();
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(events);
+    |state, tx| {
+        crate::live::poll(state, 0.0, tx);
     }
 }
 
@@ -1885,17 +1901,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
     const DISCONNECTED: &str = "The desktop is not connected to the daemon";
     match command {
         BridgeCommand::SendMessage(message) => {
-            let mut events = vec![BridgeEvent::Error {
-                title: crate::composer::FAILED_TO_SEND.to_owned(),
-                message: DISCONNECTED.to_owned(),
-            }];
-            if let Some(send_id) = message.send_id {
-                events.push(BridgeEvent::MessageSendFinished {
-                    send_id,
-                    accepted: false,
-                });
-            }
-            events
+            failed_composer_command_events(ComposerCommand::SendMessage(message), DISCONNECTED)
         }
         BridgeCommand::ForkContext { request_id, .. } => vec![BridgeEvent::ForkContextFinished {
             request_id,
@@ -2836,6 +2842,7 @@ async fn run_connected(
                                 &composer_commands,
                                 ComposerCommand::SendMessage(Box::new(OutgoingMessage {
                                     send_id: None,
+                                    dispatch: Default::default(),
                                     message_id: crate::composer::client_message_id(),
                                     agent_id,
                                     text,
@@ -3184,10 +3191,13 @@ fn queue_composer_command(
 fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Vec<BridgeEvent> {
     match command {
         ComposerCommand::SendMessage(message_to_send) => {
-            let mut events = vec![BridgeEvent::Error {
-                title: crate::composer::FAILED_TO_SEND.to_owned(),
-                message: message.to_owned(),
-            }];
+            let mut events = Vec::new();
+            if message_to_send.dispatch.fail() {
+                events.push(BridgeEvent::Error {
+                    title: crate::composer::FAILED_TO_SEND.to_owned(),
+                    message: message.to_owned(),
+                });
+            }
             if let Some(send_id) = message_to_send.send_id {
                 events.push(BridgeEvent::MessageSendFinished {
                     send_id,
@@ -3435,7 +3445,10 @@ async fn composer_loop(
         while running.len() < MAX_COMPOSER_CONNECTIONS
             && let Some(lane) = ready.pop_front()
         {
-            let Some(command) = queued.get_mut(&lane).and_then(VecDeque::pop_front) else {
+            let Some(queue) = queued.get_mut(&lane) else {
+                continue;
+            };
+            let Some(command) = next_composer_command(queue, &events).await else {
                 queued.remove(&lane);
                 continue;
             };
@@ -3494,6 +3507,26 @@ async fn composer_loop(
             else => return,
         }
     }
+}
+
+/// Skip withdrawn sends without opening a connection. Report them in lane order so
+/// several restored messages join oldest first, even behind a slow upload.
+async fn next_composer_command(
+    queue: &mut VecDeque<ComposerCommand>,
+    events: &tokio_mpsc::Sender<ControlEvent>,
+) -> Option<ComposerCommand> {
+    while let Some(command) = queue.pop_front() {
+        if let ComposerCommand::SendMessage(message) = &command
+            && message.dispatch.withdrawn()
+        {
+            for event in withdrawn_send_events(message.send_id) {
+                events.send(event).await.ok()?;
+            }
+        } else {
+            return Some(command);
+        }
+    }
+    None
 }
 
 /// A composer request's outcome: its events, and the connection it ran on (`None` when none
@@ -4334,6 +4367,18 @@ fn timeline_page_history(
     }
 }
 
+fn withdrawn_send_events(send_id: Option<u64>) -> Vec<ControlEvent> {
+    send_id
+        .into_iter()
+        .map(|send_id| {
+            ControlEvent::Emit(Box::new(BridgeEvent::MessageSendFinished {
+                send_id,
+                accepted: false,
+            }))
+        })
+        .collect()
+}
+
 /// Sends a composer message; a failure is reported, and a composer send is answered with
 /// `MessageSendFinished` either way so its draft is forgotten or put back.
 async fn send_message_control_events(
@@ -4343,11 +4388,12 @@ async fn send_message_control_events(
 ) -> Vec<ControlEvent> {
     let agent_id = message.agent_id.clone();
     let send_id = message.send_id;
+    let dispatch = message.dispatch.clone();
     let message_id = message.message_id.clone();
     let request_id = new_request_id();
     let failure =
         match bridge_composer::send_message_request(client, message, &request_id, prepared).await {
-            Ok(request) => {
+            Ok(request) if dispatch.try_dispatch() => {
                 // The daemon answers once the message is dispatched, which can first relaunch
                 // Claude for a config change: the connection's short default would give up on a
                 // send that still goes through.
@@ -4367,10 +4413,11 @@ async fn send_message_control_events(
                 }
                 failure
             }
-            Err(error) => Some(ControlEvent::agent_failed(
+            Err(error) if dispatch.fail() => Some(ControlEvent::agent_failed(
                 agent_id,
                 format!("the message's attachments could not be sent: {error}"),
             )),
+            _ => return withdrawn_send_events(send_id),
         };
     let accepted = failure.is_none();
     let mut events: Vec<ControlEvent> = failure.into_iter().collect();
@@ -7143,6 +7190,77 @@ mod sidebar_projection_tests {
 }
 
 #[cfg(test)]
+mod composer_withdrawal_tests {
+    use super::*;
+    use crate::composer::SendDispatch;
+
+    #[test]
+    fn withdrawal_and_dispatch_are_mutually_exclusive() {
+        let send = SendDispatch::default();
+        assert!(send.try_dispatch());
+        assert!(!send.withdraw());
+        assert!(!send.try_dispatch());
+
+        let send = SendDispatch::default();
+        assert!(send.withdraw());
+        assert!(!send.try_dispatch());
+        assert!(!send.fail());
+
+        let send = SendDispatch::default();
+        let other = send.clone();
+        let stop = thread::spawn(move || other.withdraw());
+        let dispatched = send.try_dispatch();
+        assert_ne!(dispatched, stop.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn withdrawn_sends_leave_the_config_change_in_the_lane() {
+        let send = |id| {
+            ComposerCommand::SendMessage(Box::new(OutgoingMessage {
+                send_id: Some(id),
+                dispatch: Default::default(),
+                message_id: format!("msg_{id}"),
+                agent_id: "a".to_owned(),
+                text: "hello".to_owned(),
+                behavior: SendBehavior::Steer,
+                images: Vec::new(),
+                attachments: Vec::new(),
+            }))
+        };
+        let change = ComposerCommand::SetAgentConfig {
+            agent_id: "a".to_owned(),
+            provider: "claude".to_owned(),
+            seq: 9,
+            change: ConfigChange::Mode("plan".to_owned()),
+        };
+        let mut queue = VecDeque::from([send(1), change, send(2)]);
+        for command in &queue {
+            assert_eq!(command.lane(), ComposerLane::Agent("a".to_owned()));
+            if let ComposerCommand::SendMessage(message) = command {
+                assert!(message.dispatch.withdraw());
+            }
+        }
+        let (events, mut received) = tokio_mpsc::channel(4);
+        assert!(matches!(
+            next_composer_command(&mut queue, &events).await,
+            Some(ComposerCommand::SetAgentConfig { seq: 9, .. })
+        ));
+        assert_eq!(received.len(), 1);
+        assert!(next_composer_command(&mut queue, &events).await.is_none());
+        for id in [1, 2] {
+            assert!(matches!(
+                received.try_recv(),
+                Ok(ControlEvent::Emit(event)) if *event == BridgeEvent::MessageSendFinished {
+                    send_id: id,
+                    accepted: false,
+                }
+            ));
+        }
+        assert!(received.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod disconnected_command_tests {
     use std::sync::mpsc::channel;
 
@@ -7165,6 +7283,7 @@ mod disconnected_command_tests {
             },
             BridgeCommand::SendMessage(Box::new(OutgoingMessage {
                 send_id: Some(3),
+                dispatch: Default::default(),
                 message_id: "msg_test".to_owned(),
                 agent_id: "agent-1".to_owned(),
                 text: "hello".to_owned(),

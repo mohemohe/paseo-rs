@@ -37,6 +37,8 @@ The Rune UI thread only renders and drains in-memory channels in its `poll` hook
 
 The UI thread and bridge exchange owned messages over standard channels, with a Rune waker to schedule redraws. Plugin trees reach the UI as owned values; presses go back as handler IDs plus a tree revision, and stale revisions are rejected. When the desktop starts its own in-process daemon, that daemon's service tasks and any Claude child processes belong to the desktop process, and the daemon is shut down when the desktop quits.
 
+Each composer send shares an atomic state with its pending row. Stop can withdraw it until the bridge claims dispatch immediately before issuing the message request. The bridge finishes an upload already in progress, retains completed image references for an unchanged retry, and reports withdrawals in lane order. The interrupt travels independently on the control connection.
+
 The live bridge is installed only in the non-headless startup path (`paseo_desktop::start`). The headless scene spec has no setup hook, so scene snapshots and tree dumps do no network, daemon, agent, or plugin work.
 
 ### Plugin threads

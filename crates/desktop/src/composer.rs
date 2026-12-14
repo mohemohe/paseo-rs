@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use paseo_protocol::{
@@ -324,12 +325,62 @@ pub enum SendBehavior {
     Queue,
 }
 
+/// Shared only by the pending row and its bridge command. Each attempt (even a resend
+/// with the same message id) starts pending and can leave that state just once.
+#[derive(Clone, Default)]
+pub struct SendDispatch {
+    state: Arc<AtomicU8>,
+    /// Integration tests can hold one lane between uploads without slowing other sends.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_after_upload: Option<Arc<tokio::sync::Barrier>>,
+}
+
+impl SendDispatch {
+    const PENDING: u8 = 0;
+    const WITHDRAWN: u8 = 1;
+    const DISPATCHED: u8 = 2;
+    const FAILED: u8 = 3;
+
+    fn claim(&self, outcome: u8) -> bool {
+        self.state
+            .compare_exchange(Self::PENDING, outcome, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(crate) fn withdraw(&self) -> bool {
+        self.claim(Self::WITHDRAWN)
+    }
+
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == Self::WITHDRAWN
+    }
+
+    pub(crate) fn try_dispatch(&self) -> bool {
+        self.claim(Self::DISPATCHED)
+    }
+
+    /// A preparation error racing Stop is reported only if it won.
+    pub(crate) fn fail(&self) -> bool {
+        self.claim(Self::FAILED)
+    }
+}
+
+impl PartialEq for SendDispatch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl Eq for SendDispatch {}
+
 /// A message for an existing agent (`send_agent_message_request`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct OutgoingMessage {
     /// The composer send this message comes from, answered with
     /// `BridgeEvent::MessageSendFinished`; `None` for sends nothing waits on.
     pub send_id: Option<u64>,
+    pub dispatch: SendDispatch,
     /// The client message id (`messageId`): a resend of a failed message reuses it, so the
     /// daemon answers from its receipt when the first send was delivered after all.
     pub message_id: String,
@@ -649,13 +700,13 @@ impl Thumbnail {
 struct PendingSend {
     key: ComposerDraftKey,
     agent_id: String,
+    dispatch: SendDispatch,
     /// The message id it was sent under, which the daemon's `user_message` row carries.
     sent_id: String,
     text: String,
     attachments: Vec<ComposerAttachment>,
-    /// The message id a resend of this message may reuse; `None` when this send already was
-    /// such a resend, so a message the daemon keeps refusing under its id gets a fresh one.
-    message_id: Option<String>,
+    /// A refused retry needs a fresh id so a remembered refusal cannot repeat forever.
+    reused_id: bool,
     /// The daemon accepted it: only its pending row is left, until the timeline shows it.
     accepted: bool,
 }
@@ -2440,11 +2491,14 @@ fn send_message(
             .remove(&key)
             .filter(|resend| resend.text == text && resend.attachment_ids == attachment_ids)
             .map(|resend| resend.message_id);
-        let message_id = reused.clone().unwrap_or_else(client_message_id);
+        let reused_id = reused.is_some();
+        let message_id = reused.unwrap_or_else(client_message_id);
+        let dispatch = SendDispatch::default();
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
                     send_id: Some(send_id),
+                    dispatch: dispatch.clone(),
                     message_id: message_id.clone(),
                     agent_id: agent_id.clone(),
                     text: text.clone(),
@@ -2466,10 +2520,11 @@ fn send_message(
                 PendingSend {
                     key,
                     agent_id,
-                    sent_id: message_id.clone(),
+                    dispatch,
+                    sent_id: message_id,
                     text,
                     attachments,
-                    message_id: reused.is_none().then_some(message_id),
+                    reused_id,
                     accepted: false,
                 },
             );
@@ -2910,7 +2965,16 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
     }
 }
 
-/// The daemon answered (or could not be asked for) composer send `send_id`. An accepted
+/// Let the bridge finish any current upload and report withdrawals in lane order.
+pub(crate) fn withdraw_pending_sends(state: &State, agent_id: &str) {
+    for pending in state.compose.pending_sends.values() {
+        if pending.agent_id == agent_id && !pending.accepted {
+            pending.dispatch.withdraw();
+        }
+    }
+}
+
+/// The bridge finished composer send `send_id` (including a withdrawal). An accepted
 /// message keeps only its pending row, until the timeline shows the message; a failed one,
 /// whose error the bridge reports on its own, goes back into its composer.
 pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: bool) {
@@ -3075,16 +3139,14 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
         pending.text.clone(),
         pending.attachments,
     );
-    // Only a message put back on its own is sent again unchanged under its id.
-    if put == PutBack::Alone
-        && let Some(message_id) = pending.message_id
-    {
+    // A withdrawal never consumed the retry, even if this was already a resend.
+    if put == PutBack::Alone && (!pending.reused_id || pending.dispatch.withdrawn()) {
         state.compose.resends.insert(
             pending.key,
             Resend {
                 text: pending.text,
                 attachment_ids,
-                message_id,
+                message_id: pending.sent_id,
             },
         );
     }

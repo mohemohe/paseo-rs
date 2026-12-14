@@ -1938,6 +1938,73 @@ fn stream_selected(state: &mut State) {
     state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Streaming);
 }
 
+#[test]
+fn escape_restores_only_undispatched_sends_in_order_once() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    let key = rt.state.selected_composer_key().unwrap();
+    let active = send_with_file(&mut rt, &received, "already dispatched");
+    let dispatched = rt.state.compose.pending_sends[&active].dispatch.clone();
+    assert!(dispatched.try_dispatch());
+    let first = send_with_file(&mut rt, &received, "first");
+    let second = send_with_file(&mut rt, &received, "second");
+
+    rt.update(|state, tx| assert!(crate::on_key(state, &KeyEvent::from(Key::Escape), tx)));
+    assert_eq!(interrupts(&received), 1);
+    assert!(!dispatched.withdrawn());
+    for id in [first, second] {
+        let pending = &rt.state.compose.pending_sends[&id];
+        assert!(pending.dispatch.withdrawn());
+        assert!(!pending.dispatch.try_dispatch());
+    }
+    rt.update(move |state, _| {
+        message_send_finished(state, active, true);
+        message_send_finished(state, first, false);
+        message_send_finished(state, second, false);
+        // Late completions cannot put either message back again.
+        message_send_finished(state, first, false);
+        message_send_finished(state, second, true);
+    });
+    assert_eq!(rt.state.composer.text, "first\n\nsecond");
+    assert_eq!(rt.state.compose.attachments[&key].len(), 2);
+    let rows = pending_rows(&rt.state, &key.agent_id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "already dispatched");
+    assert!(rt.state.visible_error.is_none());
+}
+
+#[test]
+fn interrupt_leaves_other_agents_and_newer_input_alone() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    let first = send_with_file(&mut rt, &received, "other agent");
+    rt.update(|state, _| {
+        select_agent(state, "ws-paseo", "agent-review");
+        stream_selected(state);
+    });
+    drain(&received);
+    let second = send_with_file(&mut rt, &received, "withdraw me");
+    rt.update(|state, _| {
+        state
+            .selected_composer_mut()
+            .replace_text("newer".to_owned());
+        crate::state::interrupt_selected_agent(state);
+    });
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::InterruptAgent { agent_id }] if agent_id == "agent-review"
+    ));
+    let other = &rt.state.compose.pending_sends[&first];
+    assert!(other.dispatch.try_dispatch());
+    assert!(rt.state.compose.pending_sends[&second].dispatch.withdrawn());
+    rt.update(move |state, _| message_send_finished(state, second, false));
+    assert_eq!(rt.state.composer.text, "newer");
+    assert!(pending_rows(&rt.state, "agent-review").is_empty());
+    assert_eq!(pending_rows(&rt.state, "agent-claude").len(), 1);
+}
+
 /// The focused element's path (a text area focuses its inner input, under the composer's key).
 fn focused_path(rt: &Runtime<State>) -> Option<String> {
     rt.elements()
