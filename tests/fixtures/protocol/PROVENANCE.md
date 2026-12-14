@@ -148,3 +148,9 @@ keeps unknown spellings of open value enums (`state`, check `status`,
 follows upstream's `.catch("UNKNOWN")`. `f64` fields re-serialize integral
 values as floats, so `crates/protocol/tests/sidebar_git.rs` compares numbers by
 value.
+
+The workspace title, attention, unread, label, archive, archive undo and fork
+frames, plus `workspace_create_with_agent.json`, are derived from Paseo 0.20.3
+(`8fab148489763598fcc7fbf32ec7c0b035861592`), `packages/protocol/src/messages.ts`
+and `workspace-labels.ts`. IDs, names, error strings and chat history content are
+illustrative. Both branches of `WorkspaceLabelUpdateSchema` are included.

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.clear_attention.response","payload":{"requestId":"read-1","workspaceId":["w1","w2"],"clearedAgentIds":["a1"],"results":[{"workspaceId":"w1","clearedAgentIds":["a1"],"success":true,"error":null},{"workspaceId":"w2","clearedAgentIds":[],"success":false,"error":"Workspace not found"}],"success":false,"error":"Workspace not found"}}}

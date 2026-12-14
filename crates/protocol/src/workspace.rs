@@ -2,8 +2,8 @@
 
 use crate::agent::{
     AgentCreateFields, AgentSnapshot, ChangeRequestCheckoutSource, DirectorySyncMetadata,
-    DirectorySyncRequest, EntityMetadata, PageInfo, SortDirection, SubscribeRequest,
-    WorktreeAction,
+    DirectorySyncMode, DirectorySyncRequest, EntityMetadata, PageInfo, SortDirection,
+    SubscribeRequest, WorktreeAction,
 };
 use crate::forge::WorkspaceGitHubRuntime;
 use crate::json::{OptionalNullable, RequiredNullable};
@@ -983,6 +983,278 @@ pub enum WorkspaceUpdateKind {
         )]
         seq: Option<u64>,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTitleSetResponsePayload {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub accepted: bool,
+    pub title: RequiredNullable<String>,
+    pub error: RequiredNullable<String>,
+}
+
+/// Preserve the caller's scalar or array form even for a single workspace.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum WorkspaceIds {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl From<&str> for WorkspaceIds {
+    fn from(id: &str) -> Self {
+        Self::One(id.to_owned())
+    }
+}
+
+impl From<String> for WorkspaceIds {
+    fn from(id: String) -> Self {
+        Self::One(id)
+    }
+}
+
+impl From<Vec<String>> for WorkspaceIds {
+    fn from(ids: Vec<String>) -> Self {
+        Self::Many(ids)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceClearAttentionResult {
+    pub workspace_id: String,
+    pub cleared_agent_ids: Vec<String>,
+    pub success: bool,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceClearAttentionResponsePayload {
+    pub request_id: String,
+    pub workspace_id: WorkspaceIds,
+    pub cleared_agent_ids: Vec<String>,
+    pub results: Vec<WorkspaceClearAttentionResult>,
+    pub success: bool,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMarkUnreadResponsePayload {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub marked_agent_id: RequiredNullable<String>,
+    pub success: bool,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceLabelColor {
+    Violet,
+    Sky,
+    Emerald,
+    Orange,
+    Pink,
+    Indigo,
+    Teal,
+    Red,
+    Amber,
+    Blue,
+}
+
+/// Palette order from upstream `workspace-labels.ts`.
+pub const WORKSPACE_LABEL_COLORS: [WorkspaceLabelColor; 10] = [
+    WorkspaceLabelColor::Violet,
+    WorkspaceLabelColor::Sky,
+    WorkspaceLabelColor::Emerald,
+    WorkspaceLabelColor::Orange,
+    WorkspaceLabelColor::Pink,
+    WorkspaceLabelColor::Indigo,
+    WorkspaceLabelColor::Teal,
+    WorkspaceLabelColor::Red,
+    WorkspaceLabelColor::Amber,
+    WorkspaceLabelColor::Blue,
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceLabelDefinition {
+    pub name: String,
+    pub color: WorkspaceLabelColor,
+}
+
+/// Equivalent to JavaScript's `name.replace(/\s+/g, " ").trim()`.
+pub fn normalize_workspace_label_name(name: &str) -> String {
+    name.split(crate::validated::is_javascript_trim_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn workspace_label_key(name: &str) -> String {
+    normalize_workspace_label_name(name).to_lowercase()
+}
+
+/// Both fields are mandatory for a label cursor, unlike directory sync.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelSyncCursor {
+    pub generation: String,
+    #[serde(
+        deserialize_with = "crate::json::deserialize_nonnegative_js_safe_u64",
+        serialize_with = "crate::json::serialize_nonnegative_js_safe_u64"
+    )]
+    pub after_seq: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceLabelSyncRemoval {
+    pub name: String,
+    #[serde(with = "label_sequence")]
+    pub seq: u64,
+}
+
+// Journal entries start at one. Only a cursor or a head can be zero.
+mod label_sequence {
+    use serde::{Deserializer, Serializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let seq = crate::json::deserialize_nonnegative_js_safe_u64(deserializer)?;
+        if seq == 0 {
+            return Err(serde::de::Error::custom(
+                "expected a positive label sequence",
+            ));
+        }
+        Ok(seq)
+    }
+
+    pub fn serialize<S: Serializer>(seq: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        if *seq == 0 {
+            return Err(serde::ser::Error::custom(
+                "expected a positive label sequence",
+            ));
+        }
+        crate::json::serialize_nonnegative_js_safe_u64(seq, serializer)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelSyncMetadata {
+    pub mode: DirectorySyncMode,
+    pub generation: String,
+    #[serde(
+        deserialize_with = "crate::json::deserialize_nonnegative_js_safe_u64",
+        serialize_with = "crate::json::serialize_nonnegative_js_safe_u64"
+    )]
+    pub head_seq: u64,
+    pub removals: Vec<WorkspaceLabelSyncRemoval>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelListResponsePayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub labels: Vec<WorkspaceLabelDefinition>,
+    pub sync: WorkspaceLabelSyncMetadata,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum WorkspaceLabelUpdateKind {
+    Upsert {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        label: WorkspaceLabelDefinition,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        previous_name: Option<String>,
+        generation: String,
+        #[serde(with = "label_sequence")]
+        seq: u64,
+    },
+    Remove {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        name: String,
+        generation: String,
+        #[serde(with = "label_sequence")]
+        seq: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabelAssignmentSetResponsePayload {
+    pub request_id: String,
+    pub label: WorkspaceLabelDefinition,
+    pub workspace_labels: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveWorkspaceDirectoryLeftBehind {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveWorkspaceResponsePayload {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub archived_at: RequiredNullable<String>,
+    pub error: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub removed_directory: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub directory_left_behind: Option<ArchiveWorkspaceDirectoryLeftBehind>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub canceled: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceArchiveUndoResponsePayload {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub accepted: bool,
+    pub error: RequiredNullable<String>,
 }
 
 /// `workspace.pin.set.response` payload. A pinned workspace's `pinnedAt` is

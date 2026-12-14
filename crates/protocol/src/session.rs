@@ -18,6 +18,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub const WS_PROTOCOL_VERSION: i64 = 1;
+pub const WORKSPACE_LABELS_FEATURE: &str = "workspaceLabels";
+pub const WORKSPACE_MARK_UNREAD_FEATURE: &str = "workspaceMarkUnread";
+pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
+pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
+pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
 
 const MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -514,6 +519,23 @@ pub enum SessionInboundMessage {
     SessionEventsSetSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     #[serde(rename = "fetch_agent_timeline_request")]
     FetchAgentTimeline(Box<FetchAgentTimelineRequestPayload>),
+    #[serde(rename = "agent.fork_context.request")]
+    AgentForkContext {
+        agent_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        boundary_cursor: Option<AgentTimelineCursor>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        boundary_message_id: Option<String>,
+        request_id: String,
+    },
     #[serde(rename = "wait_for_finish_request")]
     WaitForFinish(Box<WaitForFinishRequestPayload>),
     #[serde(rename = "plugin.catalog.get.request")]
@@ -540,6 +562,61 @@ pub enum SessionInboundMessage {
     PluginDisable(Box<PluginIdRequestPayload>),
     #[serde(rename = "plugin.remove.request")]
     PluginRemove(Box<PluginIdRequestPayload>),
+    #[serde(rename = "workspace.title.set.request")]
+    WorkspaceTitleSet {
+        workspace_id: String,
+        title: RequiredNullable<String>,
+        request_id: String,
+    },
+    #[serde(rename = "workspace.clear_attention.request")]
+    WorkspaceClearAttention {
+        workspace_id: WorkspaceIds,
+        request_id: String,
+    },
+    #[serde(rename = "workspace.mark_unread.request")]
+    WorkspaceMarkUnread {
+        workspace_id: String,
+        request_id: String,
+    },
+    #[serde(rename = "workspace.label.list.request")]
+    WorkspaceLabelList {
+        request_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscribe: Option<SubscribeRequest>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        sync: Option<WorkspaceLabelSyncCursor>,
+    },
+    #[serde(rename = "workspace.label.assignment.set.request")]
+    WorkspaceLabelAssignmentSet {
+        request_id: String,
+        workspace_id: String,
+        label: WorkspaceLabelDefinition,
+        assigned: bool,
+    },
+    #[serde(rename = "archive_workspace_request")]
+    ArchiveWorkspace {
+        workspace_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        force: Option<bool>,
+        request_id: String,
+    },
+    #[serde(rename = "workspace.archive.undo.request")]
+    WorkspaceArchiveUndo {
+        workspace_id: String,
+        request_id: String,
+    },
     #[serde(rename = "workspace.pin.set.request")]
     WorkspacePinSet {
         workspace_id: String,
@@ -758,6 +835,42 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "plugin.remove.response")]
     PluginRemoveResponse {
         payload: Box<PluginRemoveResponsePayload>,
+    },
+    #[serde(rename = "agent.fork_context.response")]
+    AgentForkContextResponse {
+        payload: Box<AgentForkContextResponsePayload>,
+    },
+    #[serde(rename = "workspace.title.set.response")]
+    WorkspaceTitleSetResponse {
+        payload: Box<WorkspaceTitleSetResponsePayload>,
+    },
+    #[serde(rename = "workspace.clear_attention.response")]
+    WorkspaceClearAttentionResponse {
+        payload: Box<WorkspaceClearAttentionResponsePayload>,
+    },
+    #[serde(rename = "workspace.mark_unread.response")]
+    WorkspaceMarkUnreadResponse {
+        payload: Box<WorkspaceMarkUnreadResponsePayload>,
+    },
+    #[serde(rename = "workspace.label.list.response")]
+    WorkspaceLabelListResponse {
+        payload: Box<WorkspaceLabelListResponsePayload>,
+    },
+    #[serde(rename = "workspace.label.update")]
+    WorkspaceLabelUpdate {
+        payload: Box<WorkspaceLabelUpdateKind>,
+    },
+    #[serde(rename = "workspace.label.assignment.set.response")]
+    WorkspaceLabelAssignmentSetResponse {
+        payload: Box<WorkspaceLabelAssignmentSetResponsePayload>,
+    },
+    #[serde(rename = "archive_workspace_response")]
+    ArchiveWorkspaceResponse {
+        payload: Box<ArchiveWorkspaceResponsePayload>,
+    },
+    #[serde(rename = "workspace.archive.undo.response")]
+    WorkspaceArchiveUndoResponse {
+        payload: Box<WorkspaceArchiveUndoResponsePayload>,
     },
     #[serde(rename = "workspace.pin.set.response")]
     WorkspacePinSetResponse {
@@ -1358,7 +1471,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "providerInstallation"
             | "providersSnapshotCwd"
             | "directorySync"
-            | "workspaceLabels"
+            | WORKSPACE_LABELS_FEATURE
             | "terminalCollection"
             | "workspaceBaseBranch"
             | "checkoutWorktreeList"
@@ -1415,7 +1528,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "projectAdd"
             | "worktreeRestore"
             | "workspaceRecovery"
-            | "workspaceArchiveUndo"
+            | WORKSPACE_ARCHIVE_UNDO_FEATURE
             | "workspaceFileEditing"
             | "fileByteWrites"
             | "providerUsageList"
@@ -1424,8 +1537,8 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "daemonDiagnostics"
             | "daemonSelfUpdate"
             | "terminalsSurviveRestart"
-            | "agentForkContext"
-            | "agentForkContextCursor"
+            | AGENT_FORK_CONTEXT_FEATURE
+            | AGENT_FORK_CONTEXT_CURSOR_FEATURE
             | "providerSubagents"
             | "agentBackgroundWork"
             | "agentBackgroundWorkStop"
@@ -1433,7 +1546,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "wholeTurnTimeline"
             | "providerSubagentNesting"
             | "workspacePinning"
-            | "workspaceMarkUnread"
+            | WORKSPACE_MARK_UNREAD_FEATURE
             | "hubRelationship"
             | "relayProtectedSecurity"
             | "projectGithubClone"
@@ -2757,6 +2870,14 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "plugin.disable.request"
                         | "plugin.remove.request"
                         | "workspace.pin.set.request"
+                        | "workspace.title.set.request"
+                        | "workspace.clear_attention.request"
+                        | "workspace.mark_unread.request"
+                        | "workspace.label.list.request"
+                        | "workspace.label.assignment.set.request"
+                        | "archive_workspace_request"
+                        | "workspace.archive.undo.request"
+                        | "agent.fork_context.request"
                         | "project.list.request"
                         | "usage.list_reports.request"
                         | "checkout_status_request"
@@ -2845,6 +2966,15 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "plugin.disable.response"
                     | "plugin.remove.response"
                     | "workspace.pin.set.response"
+                    | "workspace.title.set.response"
+                    | "workspace.clear_attention.response"
+                    | "workspace.mark_unread.response"
+                    | "workspace.label.list.response"
+                    | "workspace.label.update"
+                    | "workspace.label.assignment.set.response"
+                    | "archive_workspace_response"
+                    | "workspace.archive.undo.response"
+                    | "agent.fork_context.response"
                     | "project.list.response"
                     | "project.update"
                     | "usage.list_reports.update"
@@ -3090,6 +3220,14 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::FetchAgent { request_id, .. }
         | SessionInboundMessage::AgentPermissionResponse { request_id, .. }
         | SessionInboundMessage::WorkspacePinSet { request_id, .. }
+        | SessionInboundMessage::WorkspaceTitleSet { request_id, .. }
+        | SessionInboundMessage::WorkspaceClearAttention { request_id, .. }
+        | SessionInboundMessage::WorkspaceMarkUnread { request_id, .. }
+        | SessionInboundMessage::WorkspaceLabelList { request_id, .. }
+        | SessionInboundMessage::WorkspaceLabelAssignmentSet { request_id, .. }
+        | SessionInboundMessage::ArchiveWorkspace { request_id, .. }
+        | SessionInboundMessage::WorkspaceArchiveUndo { request_id, .. }
+        | SessionInboundMessage::AgentForkContext { request_id, .. }
         | SessionInboundMessage::ProjectList { request_id, .. }
         | SessionInboundMessage::CheckoutStatus { request_id, .. }
         | SessionInboundMessage::CheckoutPrStatus { request_id, .. }

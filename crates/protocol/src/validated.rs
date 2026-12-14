@@ -233,7 +233,7 @@ impl<'de, const MAX: usize> Deserialize<'de> for MaxUtf16String<MAX> {
     }
 }
 
-fn is_javascript_trim_whitespace(c: char) -> bool {
+pub(crate) fn is_javascript_trim_whitespace(c: char) -> bool {
     matches!(
         c,
         '\u{0009}'..='\u{000d}'

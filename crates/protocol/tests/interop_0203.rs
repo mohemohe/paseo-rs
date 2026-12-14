@@ -57,6 +57,197 @@ fn assert_outbound_roundtrip(message: Value) -> SessionOutboundMessage {
     }
 }
 
+fn action_fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/../../tests/fixtures/protocol/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect(name)).expect(name)
+}
+
+#[test]
+fn workspace_and_fork_requests_roundtrip_and_correlate() {
+    for action in [
+        "workspace_title_set",
+        "workspace_clear_attention",
+        "workspace_mark_unread",
+        "workspace_label_list",
+        "workspace_label_assignment_set",
+        "archive_workspace",
+        "workspace_archive_undo",
+        "agent_fork_context",
+    ] {
+        let request = action_fixture(&format!("{action}_request"));
+        let response = action_fixture(&format!("{action}_response"));
+        let inbound = assert_inbound_roundtrip(request["message"].clone());
+        let outbound = assert_outbound_roundtrip(response["message"].clone());
+        let identity = correlated_response_identity(&response).expect(action);
+        assert_eq!(
+            request_id(&inbound),
+            Some(identity.request_id.as_str()),
+            "{action}"
+        );
+        assert_eq!(identity.response_type, response["message"]["type"]);
+
+        let mut extended = request;
+        extended["message"]["futureField"] = json!(true);
+        assert_eq!(
+            decode_ws_inbound(&extended.to_string()).unwrap(),
+            WSInboundMessage::Session { message: inbound }
+        );
+        let mut extended = response;
+        extended["message"]["payload"]["futureField"] = json!(true);
+        assert_eq!(
+            decode_ws_outbound(&extended.to_string()).unwrap(),
+            WSOutboundMessage::Session { message: outbound }
+        );
+    }
+}
+
+#[test]
+fn workspace_label_updates_are_uncorrelated_and_sequences_are_positive() {
+    for kind in ["upsert", "remove"] {
+        let mut event = action_fixture(&format!("workspace_label_update_{kind}"));
+        assert!(correlated_response_identity(&event).is_none());
+        assert!(matches!(
+            assert_outbound_roundtrip(event["message"].clone()),
+            SessionOutboundMessage::WorkspaceLabelUpdate { .. }
+        ));
+        for invalid in [json!(0), json!(-1), json!(1.5), json!(9007199254740992_u64)] {
+            event["message"]["payload"]["seq"] = invalid;
+            assert!(decode_ws_outbound(&event.to_string()).is_err());
+        }
+    }
+    let mut list = action_fixture("workspace_label_list_response");
+    list["message"]["payload"]["sync"]["removals"][0]["seq"] = json!(0);
+    assert!(decode_ws_outbound(&list.to_string()).is_err());
+    assert_outbound_roundtrip(json!({
+        "type":"workspace.label.list.response", "payload":{
+            "requestId":"labels", "labels":[],
+            "sync":{"mode":"snapshot","generation":"g","headSeq":0,"removals":[]}
+        }
+    }));
+}
+
+#[test]
+fn label_keys_and_colors_match_workspace_labels_ts() {
+    let name = "\u{feff}  RÉVIEW\u{3000}\t Now\n";
+    assert_eq!(normalize_workspace_label_name(name), "RÉVIEW Now");
+    assert_eq!(workspace_label_key(name), "réview now");
+    assert_eq!(workspace_label_key(" \t "), "");
+    assert_eq!(workspace_label_key("A\u{85}B"), "a\u{85}b");
+    let colors = json!([
+        "violet", "sky", "emerald", "orange", "pink", "indigo", "teal", "red", "amber", "blue"
+    ]);
+    assert_eq!(
+        serde_json::to_value(WORKSPACE_LABEL_COLORS).unwrap(),
+        colors
+    );
+    assert_eq!(
+        serde_json::from_value::<[WorkspaceLabelColor; 10]>(colors).unwrap(),
+        WORKSPACE_LABEL_COLORS
+    );
+    assert!(serde_json::from_value::<WorkspaceLabelColor>(json!("purple")).is_err());
+}
+
+#[test]
+fn workspace_actions_distinguish_omitted_nullable_and_scalar_fields() {
+    assert_inbound_roundtrip(
+        json!({"type":"workspace.title.set.request","workspaceId":"w","title":null,"requestId":"r"}),
+    );
+    assert_inbound_roundtrip(
+        json!({"type":"workspace.clear_attention.request","workspaceId":"w","requestId":"r"}),
+    );
+    assert_outbound_roundtrip(
+        json!({"type":"workspace.clear_attention.response","payload":{
+            "requestId":"r","workspaceId":"w","results":[],"clearedAgentIds":[],"success":true,"error":null
+        }}),
+    );
+    assert_inbound_roundtrip(json!({"type":"workspace.label.list.request","requestId":"r"}));
+    assert_inbound_roundtrip(
+        json!({"type":"workspace.label.list.request","requestId":"r","subscribe":{"subscriptionId":"legacy:1"}}),
+    );
+    assert_inbound_roundtrip(
+        json!({"type":"archive_workspace_request","workspaceId":"w","requestId":"r"}),
+    );
+    assert_outbound_roundtrip(json!({"type":"archive_workspace_response","payload":{
+        "requestId":"r","workspaceId":"w","archivedAt":null,"error":"Canceled","canceled":true
+    }}));
+    for message in [
+        json!({"type":"workspace.title.set.request","workspaceId":"w","requestId":"r"}),
+        json!({"type":"workspace.clear_attention.request","workspaceId":["w",null],"requestId":"r"}),
+        json!({"type":"workspace.label.list.request","requestId":"r","sync":{"afterSeq":0}}),
+        json!({"type":"workspace.label.list.request","requestId":"r","sync":{"generation":"g"}}),
+        json!({"type":"workspace.label.list.request","requestId":"r","subscribe":null}),
+        json!({"type":"archive_workspace_request","workspaceId":"w","requestId":"r","force":null}),
+        json!({"type":"agent.fork_context.request","agentId":"a","requestId":"r","boundaryCursor":null}),
+    ] {
+        let error = decode_ws_inbound(&session(message).to_string()).unwrap_err();
+        assert!(!error.unknown_variant);
+    }
+}
+
+#[test]
+fn fork_context_text_can_seed_workspace_agent_and_first_agent_context() {
+    let response = action_fixture("agent_fork_context_response");
+    let SessionOutboundMessage::AgentForkContextResponse { payload } =
+        assert_outbound_roundtrip(response["message"].clone())
+    else {
+        panic!("expected fork context")
+    };
+    let attachment = payload.attachment.into_option().unwrap();
+    assert_eq!(attachment.context_kind, Some(ChatHistoryContextKind));
+    let create = action_fixture("workspace_create_with_agent");
+    let SessionInboundMessage::WorkspaceCreate(request) =
+        assert_inbound_roundtrip(create["message"].clone())
+    else {
+        panic!("expected workspace create")
+    };
+    let attachments = request.agent.unwrap().attachments.unwrap();
+    assert_eq!(attachments, [AgentAttachment::from(attachment)]);
+    assert_eq!(
+        serde_json::to_value(request.first_agent_context.unwrap().attachments.unwrap()).unwrap(),
+        serde_json::to_value(attachments).unwrap()
+    );
+}
+
+#[test]
+fn fork_context_restricts_attachment_and_preserves_nullable_cursor() {
+    assert_inbound_roundtrip(
+        json!({"type":"agent.fork_context.request","agentId":"a","requestId":"r"}),
+    );
+    let mut response = json!({"type":"agent.fork_context.response","payload":{
+        "requestId":"r","agentId":"a","attachment":null,"itemCount":0,"boundaryMessageId":null,"error":"Empty"
+    }});
+    assert_outbound_roundtrip(response.clone());
+    response["payload"]["boundaryCursor"] = Value::Null;
+    assert_outbound_roundtrip(response.clone());
+    for field in ["attachment", "boundaryMessageId", "error"] {
+        let mut missing = response.clone();
+        missing["payload"].as_object_mut().unwrap().remove(field);
+        assert!(decode_ws_outbound(&session(missing).to_string()).is_err());
+    }
+    response["payload"]["attachment"] = json!({
+        "type":"github_issue","mimeType":"application/github-issue","number":1,"title":"Issue","url":"https://example.org"
+    });
+    assert!(decode_ws_outbound(&session(response).to_string()).is_err());
+}
+
+#[test]
+fn live_completion_and_timeline_use_distinct_metric_keys() {
+    let metrics =
+        json!([{"label":"Elapsed","value":"2s"},{"label":"Cache","value":"80%","tone":"ok"}]);
+    for event in [
+        json!({"type":"turn_completed","provider":"claude","turnId":"t1","metrics":metrics}),
+        json!({"type":"timeline","provider":"claude","turnId":"t1","turnMetrics":metrics,
+            "item":{"type":"assistant_message","text":"Done"}}),
+    ] {
+        assert_outbound_roundtrip(json!({"type":"agent_stream","payload":{
+            "agentId":"a1","timestamp":"2026-11-22T00:00:00.000Z","event":event
+        }}));
+    }
+}
+
 fn path(segments: &[Value]) -> WirePath {
     segments
         .iter()

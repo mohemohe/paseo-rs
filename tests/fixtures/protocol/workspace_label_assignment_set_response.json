@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.label.assignment.set.response","payload":{"requestId":"assign-1","label":{"name":"Review","color":"violet"},"workspaceLabels":["Review"]}}}

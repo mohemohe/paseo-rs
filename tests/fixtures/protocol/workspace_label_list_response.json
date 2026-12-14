@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.label.list.response","payload":{"requestId":"labels-1","subscriptionId":"labels-sub","labels":[{"name":"Review","color":"violet"}],"sync":{"mode":"changes","generation":"g1","headSeq":3,"removals":[{"name":"Done","seq":2}]}}}}

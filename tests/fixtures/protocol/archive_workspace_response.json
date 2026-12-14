@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"archive_workspace_response","payload":{"requestId":"archive-1","workspaceId":"w1","archivedAt":"2026-11-22T00:00:00.000Z","error":null,"removedDirectory":false,"directoryLeftBehind":{"path":"/repo","reason":"Directory still in use"},"canceled":false}}}

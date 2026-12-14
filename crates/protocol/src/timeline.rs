@@ -6,8 +6,8 @@
 //! `FetchAgentTimelineRequestMessageSchema`, `FetchAgentTimelineResponseMessageSchema`,
 //! `AgentTimelineReplacementMessageSchema` and `AgentTimelineRewindMessageSchema`.
 
-use crate::agent::{AgentMetric, AgentSnapshot, AgentTimelineItem};
-use crate::json::RequiredNullable;
+use crate::agent::{AgentMetric, AgentSnapshot, AgentTimelineItem, TextAttachment};
+use crate::json::{OptionalNullable, RequiredNullable};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -21,6 +21,23 @@ pub struct AgentTimelineCursor {
         serialize_with = "crate::json::serialize_nonnegative_js_safe_u64"
     )]
     pub seq: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentForkContextResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub attachment: RequiredNullable<TextAttachment>,
+    #[serde(
+        deserialize_with = "crate::json::deserialize_nonnegative_js_safe_u64",
+        serialize_with = "crate::json::serialize_nonnegative_js_safe_u64"
+    )]
+    pub item_count: u64,
+    pub boundary_message_id: RequiredNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub boundary_cursor: OptionalNullable<AgentTimelineCursor>,
+    pub error: RequiredNullable<String>,
 }
 
 /// Upstream `TimelineFreshnessSchema`. `current` means the daemon has the agent

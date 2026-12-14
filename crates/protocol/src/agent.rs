@@ -2691,6 +2691,61 @@ pub enum AgentAttachment {
     },
 }
 
+/// The text-only subset returned by `agent.fork_context.response`. Decode
+/// through the normal attachment parser to share its contextKind transform.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    try_from = "AgentAttachment",
+    tag = "type",
+    rename = "text",
+    rename_all = "camelCase"
+)]
+pub struct TextAttachment {
+    pub mime_type: TextMime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_kind: Option<ChatHistoryContextKind>,
+    #[serde(skip_serializing_if = "OptionalNullable::is_missing")]
+    pub title: OptionalNullable<String>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_resource: Option<ExternalResourceAttachmentMetadata>,
+}
+
+impl TryFrom<AgentAttachment> for TextAttachment {
+    type Error = &'static str;
+
+    fn try_from(attachment: AgentAttachment) -> Result<Self, Self::Error> {
+        match attachment {
+            AgentAttachment::Text {
+                mime_type,
+                context_kind,
+                title,
+                text,
+                external_resource,
+            } => Ok(Self {
+                mime_type,
+                context_kind,
+                title,
+                text,
+                external_resource,
+            }),
+            _ => Err("expected a text attachment"),
+        }
+    }
+}
+
+impl From<TextAttachment> for AgentAttachment {
+    fn from(attachment: TextAttachment) -> Self {
+        Self::Text {
+            mime_type: attachment.mime_type,
+            context_kind: attachment.context_kind,
+            title: attachment.title,
+            text: attachment.text,
+            external_resource: attachment.external_resource,
+        }
+    }
+}
+
 fn default_forge() -> String {
     "github".to_owned()
 }

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"agent.fork_context.request","agentId":"a1","boundaryCursor":{"epoch":"e1","seq":42},"boundaryMessageId":"m1","requestId":"fork-1"}}

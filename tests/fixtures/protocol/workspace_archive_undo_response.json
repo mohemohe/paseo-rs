@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.archive.undo.response","payload":{"requestId":"undo-1","workspaceId":"w1","accepted":true,"error":null}}}
