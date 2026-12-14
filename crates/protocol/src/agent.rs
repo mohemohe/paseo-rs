@@ -2829,7 +2829,9 @@ pub fn deserialize_normalized_attachments<'de, D: Deserializer<'de>>(
     Ok(Some(NormalizedAttachments::from_wire_value(value)))
 }
 
+/// An inline image (`{data, mimeType}`; `data` is base64 without a data-URL prefix).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ImageAttachment {
     pub data: String,
     pub mime_type: String,

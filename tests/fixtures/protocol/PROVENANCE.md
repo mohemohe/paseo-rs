@@ -120,3 +120,31 @@ repository-local example of the optional `subscriptionId` and `metadata`
 (`z.record(z.string(), z.unknown())`) fields. Upstream coerces `timestamp` with
 `z.coerce.date()`; the Rust codec keeps the ISO UTC string that `new Date()`
 serializes to and rejects other timestamp forms.
+
+Sidebar, git, GitHub and usage fixtures (`workspace_update_git_runtime.json`,
+`fetch_workspaces_response_runtime_no_pr.json`, `workspace_pin_set_*`,
+`project_list_*`, `project_update_*`, `usage_list_reports_*`,
+`status_usage_report_changed.json`, `checkout_status_*`, `checkout_pr_status_*`,
+`checkout_commit_*`, `checkout_pull_*`, `checkout_push_*`) are repository-local
+examples written against upstream v0.20.3 `packages/protocol/src/messages.ts`:
+`WorkspaceDescriptorPayloadSchema` / `WorkspaceGitHubRuntimePayloadSchema`,
+`WorkspacePinSetRequestSchema` / `WorkspacePinSetResponseSchema`,
+`ProjectListRequestMessageSchema` / `ProjectListResponseMessageSchema` /
+`ProjectUpdateMessageSchema`, the `UsageListReports*` schemas with
+`UsageReportEntrySchema` and `UsageReportChangedStatusPayloadSchema`,
+`CheckoutStatusRequestSchema` / `CheckoutStatusResponseSchema` (all three union
+branches) / `CheckoutStatusUpdateSchema`, `CheckoutPrStatus*Schema`, and the
+checkout commit/pull/push request and response schemas.
+`fetch_workspaces_response_runtime_no_pr.json` is the "older workspace parsers
+ignore additive runtime fields" example from upstream
+`messages.workspaces.test.ts` after upstream's parse defaults
+(`workspaceDirectory`, `archivingAt`, `statusEnteredAt`, `scripts`,
+`emptyProjects`). The PR object in `workspace_update_git_runtime.json` carries
+keys the upstream server writes beyond the schema (`headSha`, `forgeSpecific`,
+`checks[].checkRunId/workflowRunId`, see `buildWorkspaceGitHubRuntimePayload`);
+the Rust reader keeps them. Unlike upstream's zod schema, the Rust reader also
+keeps unknown spellings of open value enums (`state`, check `status`,
+`checksStatus`, `reviewDecision`) instead of failing the descriptor; `mergeable`
+follows upstream's `.catch("UNKNOWN")`. `f64` fields re-serialize integral
+values as floats, so `crates/protocol/tests/sidebar_git.rs` compares numbers by
+value.

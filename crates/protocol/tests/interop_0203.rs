@@ -1,0 +1,1103 @@
+//! Wire frames needed to interoperate with upstream Paseo v0.20.3: owned timeline
+//! and session-event subscriptions, timeline history, daemon-side waits,
+//! passthrough statuses, and the lenient reader that mirrors upstream's client.
+//!
+//! JSON shapes are copied from upstream `packages/protocol/src/messages.test.ts`,
+//! `messages.wire-compat.test.ts`, `tests/validation/ws-outbound.test.ts` and
+//! `tests/validation/evolvability.test.ts` (v0.20.3) unless noted.
+
+use paseo_protocol::*;
+use serde_json::{Value, json};
+
+/// The shared agent snapshot fixture in its canonical (re-encoded) form, so
+/// frames embedding it round-trip byte-for-byte.
+fn snapshot_fixture() -> Value {
+    let path = format!(
+        "{}/../../tests/fixtures/protocol/agent_snapshot.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+    let snapshot: AgentSnapshot = serde_json::from_str(&text).expect("agent snapshot fixture");
+    serde_json::to_value(snapshot).expect("agent snapshot encodes")
+}
+
+fn session(message: Value) -> Value {
+    json!({ "type": "session", "message": message })
+}
+
+fn outbound_session(message: Value) -> SessionOutboundMessage {
+    match decode_ws_outbound(&session(message).to_string()).expect("outbound frame decodes") {
+        WSOutboundMessage::Session { message } => message,
+        other => panic!("expected a session frame, got {other:?}"),
+    }
+}
+
+fn assert_inbound_roundtrip(message: Value) -> SessionInboundMessage {
+    let frame = session(message);
+    let decoded = decode_ws_inbound(&frame.to_string()).expect("inbound frame decodes");
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), frame);
+    let encoded = encode_ws_inbound(&decoded).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), frame);
+    match decoded {
+        WSInboundMessage::Session { message } => message,
+        other => panic!("expected a session frame, got {other:?}"),
+    }
+}
+
+fn assert_outbound_roundtrip(message: Value) -> SessionOutboundMessage {
+    let frame = session(message);
+    let decoded = decode_ws_outbound(&frame.to_string()).expect("outbound frame decodes");
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), frame);
+    let encoded = encode_ws_outbound(&decoded).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), frame);
+    match decoded {
+        WSOutboundMessage::Session { message } => message,
+        other => panic!("expected a session frame, got {other:?}"),
+    }
+}
+
+fn path(segments: &[Value]) -> WirePath {
+    segments
+        .iter()
+        .map(|segment| match segment {
+            Value::String(key) => WirePathSegment::Key(key.clone()),
+            Value::Number(index) => {
+                WirePathSegment::Index(usize::try_from(index.as_u64().unwrap()).unwrap())
+            }
+            other => panic!("unsupported path segment {other}"),
+        })
+        .collect()
+}
+
+fn timeline_entry(seq: u64, item: Value) -> Value {
+    json!({
+        "provider": "claude",
+        "item": item,
+        "timestamp": "2026-11-29T00:00:00.000Z",
+        "seqStart": seq,
+        "seqEnd": seq,
+        "sourceSeqRanges": [{ "startSeq": seq, "endSeq": seq }],
+        "collapsed": [],
+    })
+}
+
+fn timeline_page(entries: Value) -> Value {
+    json!({
+        "type": "fetch_agent_timeline_response",
+        "payload": {
+            "requestId": "request-1",
+            "agentId": "agent-1",
+            "agent": null,
+            "direction": "tail",
+            "projection": "projected",
+            "epoch": "epoch-1",
+            "reset": false,
+            "staleCursor": false,
+            "gap": false,
+            "window": { "minSeq": 1, "maxSeq": 3, "nextSeq": 4 },
+            "startCursor": null,
+            "endCursor": null,
+            "hasOlder": false,
+            "hasNewer": false,
+            "entries": entries,
+            "error": null,
+        },
+    })
+}
+
+fn timeline_entries(message: SessionOutboundMessage) -> Vec<AgentTimelineEntry> {
+    let SessionOutboundMessage::FetchAgentTimelineResponse { payload } = message else {
+        panic!("expected fetch_agent_timeline_response, got {message:?}");
+    };
+    payload.entries
+}
+
+// ---------------------------------------------------------------------------
+// agent.timeline.set_subscription
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timeline_subscription_request_carries_agent_ids_and_optional_cursors() {
+    // messages.test.ts "parses a complete viewed-agent set and its acknowledgement".
+    let message = assert_inbound_roundtrip(json!({
+        "type": "agent.timeline.set_subscription.request",
+        "agentIds": ["agent-a", "agent-b"],
+        "requestId": "timeline-subscription-1",
+    }));
+    let SessionInboundMessage::AgentTimelineSetSubscription(payload) = &message else {
+        panic!("expected a timeline subscription request, got {message:?}");
+    };
+    assert_eq!(payload.agent_ids, ["agent-a", "agent-b"]);
+    assert_eq!(payload.cursors, None);
+    assert_eq!(request_id(&message), Some("timeline-subscription-1"));
+
+    // messages.test.ts "carries a cursor per chat and a freshness answer per chat".
+    let message = assert_inbound_roundtrip(json!({
+        "type": "agent.timeline.set_subscription.request",
+        "agentIds": ["agent-a"],
+        "requestId": "timeline-subscription-2",
+        "cursors": { "agent-a": { "epoch": "epoch-1", "seq": 42 } },
+    }));
+    let SessionInboundMessage::AgentTimelineSetSubscription(payload) = message else {
+        panic!("expected a timeline subscription request");
+    };
+    let cursor = &payload.cursors.as_ref().unwrap()["agent-a"];
+    assert_eq!(cursor.epoch, "epoch-1");
+    assert_eq!(cursor.seq, 42);
+
+    // The viewed-timeline owner shrinks membership with an empty set.
+    let message = assert_inbound_roundtrip(json!({
+        "type": "agent.timeline.set_subscription.request",
+        "agentIds": [],
+        "requestId": "timeline-subscription-3",
+    }));
+    assert!(matches!(
+        message,
+        SessionInboundMessage::AgentTimelineSetSubscription(payload) if payload.agent_ids.is_empty()
+    ));
+}
+
+#[test]
+fn timeline_subscription_request_rejects_malformed_fields() {
+    for (label, message) in [
+        (
+            "missing requestId",
+            json!({ "type": "agent.timeline.set_subscription.request", "agentIds": ["a"] }),
+        ),
+        (
+            "missing agentIds",
+            json!({ "type": "agent.timeline.set_subscription.request", "requestId": "r" }),
+        ),
+        (
+            "null cursors",
+            json!({
+                "type": "agent.timeline.set_subscription.request",
+                "requestId": "r",
+                "agentIds": ["a"],
+                "cursors": null,
+            }),
+        ),
+        (
+            "negative cursor seq",
+            json!({
+                "type": "agent.timeline.set_subscription.request",
+                "requestId": "r",
+                "agentIds": ["a"],
+                "cursors": { "a": { "epoch": "e", "seq": -1 } },
+            }),
+        ),
+        (
+            "fractional cursor seq",
+            json!({
+                "type": "agent.timeline.set_subscription.request",
+                "requestId": "r",
+                "agentIds": ["a"],
+                "cursors": { "a": { "epoch": "e", "seq": 1.5 } },
+            }),
+        ),
+    ] {
+        let error = decode_ws_inbound(&session(message).to_string()).unwrap_err();
+        assert!(!error.unknown_variant, "{label}");
+    }
+}
+
+#[test]
+fn timeline_subscription_response_roundtrips_with_and_without_host_fields() {
+    // messages.test.ts: no subscriptionId (legacy socket), freshness per chat.
+    let message = assert_outbound_roundtrip(json!({
+        "type": "agent.timeline.set_subscription.response",
+        "payload": {
+            "agentIds": ["agent-a"],
+            "requestId": "timeline-subscription-2",
+            "timelines": { "agent-a": "current", "agent-b": "behind" },
+        },
+    }));
+    let SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { payload } = message else {
+        panic!("expected a timeline subscription response");
+    };
+    assert_eq!(payload.subscription_id, None);
+    let timelines = payload.timelines.unwrap();
+    assert_eq!(timelines["agent-a"], TimelineFreshness::Current);
+    assert_eq!(timelines["agent-b"], TimelineFreshness::Behind);
+
+    // Modern socket: host id plus the agent row for each chat answered "current".
+    let snapshot = snapshot_fixture();
+    let message = assert_outbound_roundtrip(json!({
+        "type": "agent.timeline.set_subscription.response",
+        "payload": {
+            "subscriptionId": "3f0c1d1e-8a5b-4b8e-9d1c-2f7e6a5b4c3d",
+            "agentIds": ["agt_1"],
+            "requestId": "timeline-subscription-4",
+            "timelines": { "agt_1": "current" },
+            "agents": { "agt_1": snapshot },
+        },
+    }));
+    let SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { payload } = message else {
+        panic!("expected a timeline subscription response");
+    };
+    assert_eq!(
+        payload.subscription_id.as_deref(),
+        Some("3f0c1d1e-8a5b-4b8e-9d1c-2f7e6a5b4c3d")
+    );
+    assert_eq!(payload.agents.unwrap()["agt_1"].id, "agt_1");
+}
+
+#[test]
+fn timeline_subscription_response_rejects_unknown_freshness_outside_a_list() {
+    let error = decode_ws_outbound(
+        &session(json!({
+            "type": "agent.timeline.set_subscription.response",
+            "payload": {
+                "agentIds": ["a"],
+                "requestId": "r",
+                "timelines": { "a": "stale" },
+            },
+        }))
+        .to_string(),
+    )
+    .unwrap_err();
+    assert!(error.message.contains("unknown variant"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// session.events.set_subscription
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_event_subscription_values_match_upstream_enum() {
+    assert_eq!(SessionEventSubscription::ALL.len(), 20);
+    assert_eq!(
+        SessionEventSubscription::ALL.map(SessionEventSubscription::as_str),
+        SESSION_EVENT_SUBSCRIPTION_VALUES
+    );
+    for event in SessionEventSubscription::ALL {
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            Value::String(event.as_str().to_owned())
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionEventSubscription>(json!(event.as_str())).unwrap(),
+            event
+        );
+    }
+}
+
+#[test]
+fn session_events_request_accepts_every_upstream_event_and_notifications() {
+    let message = assert_inbound_roundtrip(json!({
+        "type": "session.events.set_subscription.request",
+        "requestId": "events-all",
+        "events": SESSION_EVENT_SUBSCRIPTION_VALUES,
+    }));
+    let SessionInboundMessage::SessionEventsSetSubscription(payload) = &message else {
+        panic!("expected a session events request, got {message:?}");
+    };
+    assert_eq!(payload.events, SessionEventSubscription::ALL);
+    assert_eq!(payload.notifications, None);
+    assert_eq!(request_id(&message), Some("events-all"));
+
+    // The app's attention/permission set (session-context.tsx).
+    let message = assert_inbound_roundtrip(json!({
+        "type": "session.events.set_subscription.request",
+        "requestId": "events-attention",
+        "events": [
+            "agent_attention_required",
+            "terminal_attention_required",
+            "agent_permission_request",
+            "agent_permission_resolved",
+            "agent.provider_subagents.update",
+            "checkout_status_update",
+            "status.server_info",
+        ],
+        "notifications": true,
+    }));
+    let SessionInboundMessage::SessionEventsSetSubscription(payload) = message else {
+        panic!("expected a session events request");
+    };
+    assert_eq!(payload.notifications, Some(true));
+    assert_eq!(payload.events.len(), 7);
+}
+
+#[test]
+fn session_events_request_skips_unknown_event_names_as_list_elements() {
+    let text = session(json!({
+        "type": "session.events.set_subscription.request",
+        "requestId": "events-future",
+        "events": ["agent_permission_request", "future.event", "agent_permission_resolved"],
+    }))
+    .to_string();
+    let read = read_ws_inbound(&text).expect("unknown list element is skipped");
+    assert_eq!(
+        read.skipped,
+        vec![path(&[json!("message"), json!("events"), json!(1)])]
+    );
+    let WSInboundMessage::Session {
+        message: SessionInboundMessage::SessionEventsSetSubscription(payload),
+    } = read.data
+    else {
+        panic!("expected a session events request");
+    };
+    assert_eq!(
+        payload.events,
+        [
+            SessionEventSubscription::AgentPermissionRequest,
+            SessionEventSubscription::AgentPermissionResolved,
+        ]
+    );
+}
+
+#[test]
+fn session_events_request_keeps_malformed_fields_strict() {
+    for (label, message) in [
+        (
+            "missing requestId",
+            json!({ "type": "session.events.set_subscription.request", "events": [] }),
+        ),
+        (
+            "non-string event",
+            json!({
+                "type": "session.events.set_subscription.request",
+                "requestId": "r",
+                "events": [7],
+            }),
+        ),
+        (
+            "null notifications",
+            json!({
+                "type": "session.events.set_subscription.request",
+                "requestId": "r",
+                "events": [],
+                "notifications": null,
+            }),
+        ),
+    ] {
+        assert!(
+            decode_ws_inbound(&session(message).to_string()).is_err(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn session_events_response_roundtrips_with_optional_subscription_id() {
+    let message = assert_outbound_roundtrip(json!({
+        "type": "session.events.set_subscription.response",
+        "payload": { "requestId": "events-1", "subscriptionId": "sub-1" },
+    }));
+    let SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload } = message else {
+        panic!("expected a session events response");
+    };
+    assert_eq!(payload.subscription_id.as_deref(), Some("sub-1"));
+
+    let message = assert_outbound_roundtrip(json!({
+        "type": "session.events.set_subscription.response",
+        "payload": { "requestId": "events-legacy" },
+    }));
+    assert!(matches!(
+        message,
+        SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload }
+            if payload.subscription_id.is_none()
+    ));
+}
+
+#[test]
+fn agent_attention_required_roundtrips_with_notification() {
+    // ws-outbound.test.ts "dedicated attention message".
+    let message = assert_outbound_roundtrip(json!({
+        "type": "agent_attention_required",
+        "payload": {
+            "agentId": "agent-1",
+            "reason": "finished",
+            "timestamp": "2026-07-22T18:00:00.000Z",
+            "shouldNotify": true,
+            "notification": {
+                "title": "Agent finished",
+                "body": "Done",
+                "data": {
+                    "serverId": "server-1",
+                    "workspaceId": "workspace-1",
+                    "agentId": "agent-1",
+                    "reason": "finished",
+                },
+            },
+        },
+    }));
+    let SessionOutboundMessage::AgentAttentionRequired { payload } = message else {
+        panic!("expected agent_attention_required");
+    };
+    assert_eq!(payload.reason, AttentionReason::Finished);
+    assert_eq!(
+        payload.notification.unwrap().data.workspace_id.as_deref(),
+        Some("workspace-1")
+    );
+
+    let message = assert_outbound_roundtrip(json!({
+        "type": "agent_attention_required",
+        "payload": {
+            "subscriptionId": "sub-events",
+            "agentId": "agent-1",
+            "reason": "permission",
+            "timestamp": "2026-07-22T18:00:00.000Z",
+            "shouldNotify": false,
+        },
+    }));
+    assert!(matches!(
+        message,
+        SessionOutboundMessage::AgentAttentionRequired { payload }
+            if payload.subscription_id.as_deref() == Some("sub-events")
+    ));
+
+    let error = decode_ws_outbound(
+        &session(json!({
+            "type": "agent_attention_required",
+            "payload": {
+                "agentId": "agent-1",
+                "reason": "bored",
+                "timestamp": "2026-07-22T18:00:00.000Z",
+                "shouldNotify": false,
+            },
+        }))
+        .to_string(),
+    )
+    .unwrap_err();
+    assert!(error.message.contains("unknown variant"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// fetch_agent_timeline
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fetch_agent_timeline_request_roundtrips_minimal_and_full() {
+    let message = assert_inbound_roundtrip(json!({
+        "type": "fetch_agent_timeline_request",
+        "agentId": "agent-1",
+        "requestId": "timeline-1",
+    }));
+    let SessionInboundMessage::FetchAgentTimeline(payload) = &message else {
+        panic!("expected fetch_agent_timeline_request, got {message:?}");
+    };
+    assert_eq!(payload.direction, None);
+    assert_eq!(request_id(&message), Some("timeline-1"));
+
+    // The upstream CLI `logs` page: tail, projected, bounded limit.
+    let message = assert_inbound_roundtrip(json!({
+        "type": "fetch_agent_timeline_request",
+        "agentId": "agent-1",
+        "requestId": "timeline-2",
+        "direction": "before",
+        "cursor": { "epoch": "epoch-1", "seq": 10 },
+        "limit": 0,
+        "projection": "projected",
+        "mergeWindow": true,
+        "wholeTurns": true,
+    }));
+    let SessionInboundMessage::FetchAgentTimeline(payload) = message else {
+        panic!("expected fetch_agent_timeline_request");
+    };
+    assert_eq!(payload.direction, Some(AgentTimelineDirection::Before));
+    assert_eq!(payload.limit, Some(0));
+    assert_eq!(payload.projection, Some(AgentTimelineProjection::Projected));
+    assert_eq!(payload.cursor.unwrap().seq, 10);
+}
+
+#[test]
+fn fetch_agent_timeline_request_rejects_unknown_direction() {
+    let error = decode_ws_inbound(
+        &session(json!({
+            "type": "fetch_agent_timeline_request",
+            "agentId": "agent-1",
+            "requestId": "timeline-1",
+            "direction": "sideways",
+        }))
+        .to_string(),
+    )
+    .unwrap_err();
+    assert!(error.message.contains("unknown variant"), "{error}");
+}
+
+#[test]
+fn fetch_agent_timeline_response_roundtrips_upstream_pages() {
+    // ws-outbound.test.ts "preserves turn metrics ... on its timeline row".
+    let message = assert_outbound_roundtrip(json!({
+        "type": "fetch_agent_timeline_response",
+        "payload": {
+            "requestId": "timeline",
+            "agentId": "agent-1",
+            "agent": null,
+            "direction": "tail",
+            "projection": "projected",
+            "epoch": "epoch-1",
+            "reset": false,
+            "staleCursor": false,
+            "gap": false,
+            "window": { "minSeq": 1, "maxSeq": 1, "nextSeq": 2 },
+            "startCursor": null,
+            "endCursor": null,
+            "hasOlder": false,
+            "hasNewer": false,
+            "entries": [
+                {
+                    "provider": "codex",
+                    "item": { "type": "assistant_message", "text": "Done" },
+                    "timestamp": "2026-11-22T00:00:00.000Z",
+                    "seqStart": 1,
+                    "seqEnd": 1,
+                    "sourceSeqRanges": [{ "startSeq": 1, "endSeq": 1 }],
+                    "collapsed": [],
+                    "turnMetrics": [
+                        { "label": "Model", "value": "gpt-5.5" },
+                        { "label": "Cache", "value": "82%", "tone": "ok" },
+                    ],
+                },
+            ],
+            "error": null,
+        },
+    }));
+    let entries = timeline_entries(message);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].turn_metrics.as_ref().unwrap().len(), 2);
+
+    // messages.wire-compat.test.ts "rewind operations are opt-in and older fetch responses still parse".
+    let page = json!({
+        "requestId": "fetch-1",
+        "agentId": "agent-1",
+        "agent": null,
+        "direction": "after",
+        "projection": "projected",
+        "epoch": "epoch-1",
+        "reset": false,
+        "staleCursor": false,
+        "gap": false,
+        "window": { "minSeq": 1, "maxSeq": 14, "nextSeq": 15 },
+        "startCursor": { "epoch": "epoch-1", "seq": 13 },
+        "endCursor": { "epoch": "epoch-1", "seq": 14 },
+        "hasOlder": true,
+        "hasNewer": false,
+        "entries": [],
+        "error": null,
+    });
+    let mut with_retirements = page.clone();
+    with_retirements["retirements"] = json!([{ "seq": 12, "retireFromSeq": 7 }]);
+    with_retirements["activeSegmentStartSeq"] = json!(0);
+    with_retirements["mergeWindow"] = json!(false);
+    let message = assert_outbound_roundtrip(json!({
+        "type": "fetch_agent_timeline_response",
+        "payload": with_retirements,
+    }));
+    let SessionOutboundMessage::FetchAgentTimelineResponse { payload } = message else {
+        panic!("expected fetch_agent_timeline_response");
+    };
+    assert_eq!(
+        payload.retirements,
+        Some(vec![AgentTimelineRetirement {
+            seq: 12,
+            retire_from_seq: 7
+        }])
+    );
+    assert_eq!(payload.start_cursor.as_option().unwrap().seq, 13);
+
+    let message = assert_outbound_roundtrip(json!({
+        "type": "fetch_agent_timeline_response",
+        "payload": page,
+    }));
+    let SessionOutboundMessage::FetchAgentTimelineResponse { payload } = message else {
+        panic!("expected fetch_agent_timeline_response");
+    };
+    assert_eq!(payload.retirements, None);
+
+    // An unknown agent answers with agent: null and an error.
+    let mut missing = timeline_page(json!([]));
+    missing["payload"]["error"] = json!("Agent not found");
+    let message = assert_outbound_roundtrip(missing);
+    assert!(matches!(
+        message,
+        SessionOutboundMessage::FetchAgentTimelineResponse { payload }
+            if payload.agent.is_null() && payload.error.as_option().map(String::as_str) == Some("Agent not found")
+    ));
+
+    let mut with_agent = timeline_page(json!([]));
+    with_agent["payload"]["agent"] = snapshot_fixture();
+    assert_outbound_roundtrip(with_agent);
+}
+
+#[test]
+fn fetch_agent_timeline_response_skips_entries_with_unknown_variants() {
+    let assistant = timeline_entry(1, json!({ "type": "assistant_message", "text": "Before" }));
+    let future = timeline_entry(2, json!({ "type": "hologram", "frames": 3 }));
+    let later = timeline_entry(3, json!({ "type": "assistant_message", "text": "After" }));
+
+    // evolvability.test.ts "keeps a timeline page when one entry has an unknown item type".
+    let text = session(timeline_page(json!([assistant, future, later]))).to_string();
+    let read = read_ws_outbound(&text).expect("unknown entry is skipped");
+    assert_eq!(
+        read.skipped,
+        vec![path(&[
+            json!("message"),
+            json!("payload"),
+            json!("entries"),
+            json!(1)
+        ])]
+    );
+    let WSOutboundMessage::Session { message } = read.data else {
+        panic!("expected a session frame");
+    };
+    let entries = timeline_entries(message);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| serde_json::to_value(entry).unwrap())
+            .collect::<Vec<_>>(),
+        [assistant.clone(), later.clone()]
+    );
+
+    // "keeps a timeline page when a tool call carries an unknown detail type".
+    let tool_call = timeline_entry(
+        2,
+        json!({
+            "type": "tool_call",
+            "callId": "call-1",
+            "name": "teleport",
+            "status": "running",
+            "error": null,
+            "detail": { "type": "teleport", "destination": "mars" },
+        }),
+    );
+    let entries = timeline_entries(outbound_session(timeline_page(json!([
+        assistant, tool_call, later
+    ]))));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].seq_start, 3);
+
+    // "skips an unknown enum value inside a list".
+    let mut merged = assistant.clone();
+    merged["collapsed"] = json!(["assistant_merge", "hologram_merge"]);
+    let text = session(timeline_page(json!([merged]))).to_string();
+    let read = read_ws_outbound(&text).expect("unknown collapse value is skipped");
+    assert_eq!(
+        read.skipped,
+        vec![path(&[
+            json!("message"),
+            json!("payload"),
+            json!("entries"),
+            json!(0),
+            json!("collapsed"),
+            json!(1)
+        ])]
+    );
+    let WSOutboundMessage::Session { message } = read.data else {
+        panic!("expected a session frame");
+    };
+    let entries = timeline_entries(message);
+    assert_eq!(
+        entries[0].collapsed,
+        [AgentTimelineCollapse::AssistantMerge]
+    );
+
+    // An unknown metric tone drops only that metric.
+    let mut toned = assistant.clone();
+    toned["turnMetrics"] = json!([
+        { "label": "Model", "value": "m" },
+        { "label": "Cache", "value": "1%", "tone": "ultraviolet" },
+    ]);
+    let entries = timeline_entries(outbound_session(timeline_page(json!([toned]))));
+    assert_eq!(entries[0].turn_metrics.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn fetch_agent_timeline_response_keeps_malformed_entries_strict() {
+    let mut missing_seq = timeline_entry(1, json!({ "type": "assistant_message", "text": "x" }));
+    missing_seq.as_object_mut().unwrap().remove("seqStart");
+    let error =
+        decode_ws_outbound(&session(timeline_page(json!([missing_seq]))).to_string()).unwrap_err();
+    assert!(!error.unknown_variant);
+
+    let missing_type = timeline_entry(1, json!({ "text": "x" }));
+    assert!(
+        decode_ws_outbound(&session(timeline_page(json!([missing_type]))).to_string()).is_err()
+    );
+
+    let mut bad_direction = timeline_page(json!([]));
+    bad_direction["payload"]["direction"] = json!("sideways");
+    assert!(decode_ws_outbound(&session(bad_direction).to_string()).is_err());
+}
+
+#[test]
+fn timeline_replacement_and_rewind_roundtrip() {
+    let message = assert_outbound_roundtrip(json!({
+        "type": "agent.timeline.replacement",
+        "payload": { "agentId": "agent-1", "epoch": "epoch-2" },
+    }));
+    assert!(matches!(
+        message,
+        SessionOutboundMessage::AgentTimelineReplacement { payload }
+            if payload.subscription_id.is_none() && payload.epoch == "epoch-2"
+    ));
+
+    let message = assert_outbound_roundtrip(json!({
+        "type": "agent.timeline.rewind",
+        "payload": {
+            "subscriptionId": "sub-1",
+            "agentId": "agent-1",
+            "epoch": "epoch-1",
+            "seq": 12,
+            "retireFromSeq": 7,
+        },
+    }));
+    let SessionOutboundMessage::AgentTimelineRewind { payload } = message else {
+        panic!("expected agent.timeline.rewind");
+    };
+    assert_eq!(payload.subscription_id.as_deref(), Some("sub-1"));
+    assert_eq!((payload.seq, payload.retire_from_seq), (12, 7));
+}
+
+// ---------------------------------------------------------------------------
+// wait_for_finish
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wait_for_finish_request_roundtrips_and_requires_positive_timeout() {
+    let message = assert_inbound_roundtrip(json!({
+        "type": "wait_for_finish_request",
+        "requestId": "wait-1",
+        "agentId": "agent-1",
+        "timeoutMs": 60000,
+    }));
+    let SessionInboundMessage::WaitForFinish(payload) = &message else {
+        panic!("expected wait_for_finish_request, got {message:?}");
+    };
+    assert_eq!(payload.timeout_ms, Some(60_000));
+    assert_eq!(request_id(&message), Some("wait-1"));
+
+    let message = assert_inbound_roundtrip(json!({
+        "type": "wait_for_finish_request",
+        "requestId": "wait-2",
+        "agentId": "agent-1",
+    }));
+    assert!(matches!(
+        message,
+        SessionInboundMessage::WaitForFinish(payload) if payload.timeout_ms.is_none()
+    ));
+
+    for timeout in [json!(0), json!(-5), json!(1.5)] {
+        let frame = session(json!({
+            "type": "wait_for_finish_request",
+            "requestId": "wait-3",
+            "agentId": "agent-1",
+            "timeoutMs": timeout,
+        }));
+        assert!(decode_ws_inbound(&frame.to_string()).is_err(), "{timeout}");
+    }
+}
+
+#[test]
+fn wait_for_finish_response_roundtrips() {
+    let message = assert_outbound_roundtrip(json!({
+        "type": "wait_for_finish_response",
+        "payload": {
+            "requestId": "wait-1",
+            "status": "timeout",
+            "final": null,
+            "error": null,
+            "lastMessage": null,
+        },
+    }));
+    assert!(matches!(
+        message,
+        SessionOutboundMessage::WaitForFinishResponse { payload }
+            if payload.status == WaitForFinishStatus::Timeout && payload.final_agent.is_null()
+    ));
+
+    let message = assert_outbound_roundtrip(json!({
+        "type": "wait_for_finish_response",
+        "payload": {
+            "requestId": "wait-2",
+            "status": "idle",
+            "final": snapshot_fixture(),
+            "error": null,
+            "lastMessage": "All done",
+        },
+    }));
+    let SessionOutboundMessage::WaitForFinishResponse { payload } = message else {
+        panic!("expected wait_for_finish_response");
+    };
+    assert_eq!(payload.final_agent.as_option().unwrap().id, "agt_1");
+    assert_eq!(
+        payload.last_message.as_option().map(String::as_str),
+        Some("All done")
+    );
+
+    let missing_final = session(json!({
+        "type": "wait_for_finish_response",
+        "payload": { "requestId": "wait-3", "status": "idle", "error": null, "lastMessage": null },
+    }));
+    assert!(decode_ws_outbound(&missing_final.to_string()).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// status payloads
+// ---------------------------------------------------------------------------
+
+#[test]
+fn non_server_info_statuses_decode_as_passthrough_payloads() {
+    // Upstream's daemon answers an invalid request without a requestId with this frame.
+    let message = assert_outbound_roundtrip(json!({
+        "type": "status",
+        "payload": { "status": "error", "message": "Invalid message: bad frame" },
+    }));
+    let SessionOutboundMessage::OtherStatus { payload } = message else {
+        panic!("expected a passthrough status, got {message:?}");
+    };
+    assert_eq!(payload.status, "error");
+    assert_eq!(
+        payload.str_field("message"),
+        Some("Invalid message: bad frame")
+    );
+
+    // A legacy create acknowledgement keeps every field and can be read as its typed view.
+    let created = json!({
+        "status": "agent_created",
+        "agentId": "agt_1",
+        "requestId": "legacy-a1",
+        "agent": snapshot_fixture(),
+    });
+    let message = assert_outbound_roundtrip(json!({ "type": "status", "payload": created }));
+    let SessionOutboundMessage::OtherStatus { payload } = message else {
+        panic!("expected a passthrough status");
+    };
+    assert_eq!(payload.to_value(), created);
+    let typed: AgentCreatedStatusPayload = serde_json::from_value(payload.to_value()).unwrap();
+    assert_eq!(typed.agent.id, "agt_1");
+
+    // A status this protocol has never heard of is still representable.
+    let message = outbound_session(json!({
+        "type": "status",
+        "payload": { "status": "future_status", "nested": { "value": [1, 2] } },
+    }));
+    assert!(matches!(
+        message,
+        SessionOutboundMessage::OtherStatus { payload } if payload.status == "future_status"
+    ));
+}
+
+#[test]
+fn status_payloads_keep_server_info_strict() {
+    let message = outbound_session(json!({
+        "type": "status",
+        "payload": { "status": "server_info", "serverId": "server-1" },
+    }));
+    assert!(matches!(message, SessionOutboundMessage::Status { .. }));
+
+    for (label, payload) in [
+        (
+            "server_info without serverId",
+            json!({ "status": "server_info" }),
+        ),
+        ("missing status", json!({ "message": "x" })),
+        ("non-string status", json!({ "status": 7 })),
+    ] {
+        let frame = session(json!({ "type": "status", "payload": payload }));
+        assert!(decode_ws_outbound(&frame.to_string()).is_err(), "{label}");
+    }
+    let frame = session(json!({ "type": "status", "payload": [] }));
+    assert!(decode_ws_outbound(&frame.to_string()).is_err());
+
+    assert!(
+        serde_json::from_value::<OtherStatusPayload>(json!({ "status": "server_info" })).is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// lenient reader (upstream client `handleJsonPayload`)
+// ---------------------------------------------------------------------------
+
+fn unrecognized(text: &str) -> UnrecognizedOutboundFrame {
+    match read_ws_outbound_lenient(text) {
+        OutboundRead::Unrecognized(frame) => frame,
+        OutboundRead::Decoded(read) => panic!("expected an unrecognized frame, got {read:?}"),
+    }
+}
+
+#[test]
+fn lenient_reader_decodes_known_frames_and_reports_skipped_elements() {
+    let text = session(json!({
+        "type": "agent_permission_resolved",
+        "payload": {
+            "subscriptionId": "sub-events",
+            "agentId": "agent-1",
+            "requestId": "perm-1",
+            "resolution": { "behavior": "allow" },
+        },
+    }))
+    .to_string();
+    let OutboundRead::Decoded(read) = read_ws_outbound_lenient(&text) else {
+        panic!("expected a decoded frame");
+    };
+    assert!(read.skipped.is_empty());
+    assert!(matches!(
+        read.data,
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::AgentPermissionResolved { .. }
+        }
+    ));
+
+    let assistant = timeline_entry(1, json!({ "type": "assistant_message", "text": "x" }));
+    let future = timeline_entry(2, json!({ "type": "hologram" }));
+    let text = session(timeline_page(json!([assistant, future]))).to_string();
+    let OutboundRead::Decoded(read) = read_ws_outbound_lenient(&text) else {
+        panic!("expected a decoded frame");
+    };
+    assert_eq!(read.skipped.len(), 1);
+}
+
+#[test]
+fn lenient_reader_returns_unknown_types_and_variants_as_skippable_frames() {
+    let frame = unrecognized(
+        &session(json!({ "type": "future.event", "payload": { "agentId": "a" } })).to_string(),
+    );
+    assert_eq!(frame.envelope_type.as_deref(), Some("session"));
+    assert_eq!(frame.message_type.as_deref(), Some("future.event"));
+    assert_eq!(frame.correlation, None);
+    assert!(frame.error.unknown_variant);
+    assert_eq!(frame.log_type(), "future.event");
+
+    // A newer agent_stream event (top-level tag outside a list).
+    let frame = unrecognized(
+        &session(json!({
+            "type": "agent_stream",
+            "payload": {
+                "agentId": "agent-1",
+                "timestamp": "2026-07-22T18:00:00.000Z",
+                "event": { "type": "turn_paused", "provider": "claude" },
+            },
+        }))
+        .to_string(),
+    );
+    assert_eq!(frame.message_type.as_deref(), Some("agent_stream"));
+    assert!(frame.error.unknown_variant);
+    assert!(!frame.answers_request("anything"));
+
+    // A newer top-level enum value on a known event.
+    let mut snapshot = snapshot_fixture();
+    snapshot["status"] = json!("hibernating");
+    let frame = unrecognized(
+        &session(json!({
+            "type": "agent_update",
+            "payload": { "kind": "upsert", "agent": snapshot, "project": null },
+        }))
+        .to_string(),
+    );
+    assert_eq!(frame.message_type.as_deref(), Some("agent_update"));
+    assert_eq!(frame.correlation, None);
+
+    let frame = unrecognized(&json!({ "type": "future.envelope" }).to_string());
+    assert_eq!(frame.envelope_type.as_deref(), Some("future.envelope"));
+    assert_eq!(frame.message_type, None);
+
+    let frame = unrecognized("not json");
+    assert_eq!(frame.envelope_type, None);
+    assert_eq!(frame.log_type(), "unknown");
+}
+
+#[test]
+fn lenient_reader_correlates_invalid_responses_with_their_request() {
+    // A known response with a missing field still answers (and fails) its request.
+    let frame = unrecognized(
+        &session(json!({
+            "type": "agent.timeline.set_subscription.response",
+            "payload": { "requestId": "req-1" },
+        }))
+        .to_string(),
+    );
+    assert_eq!(
+        frame.correlation,
+        Some(CorrelatedResponseIdentity {
+            request_id: "req-1".to_owned(),
+            response_type: "agent.timeline.set_subscription.response".to_owned(),
+        })
+    );
+    assert!(frame.answers_request("req-1"));
+    assert!(!frame.answers_request("req-2"));
+    assert_eq!(frame.log_type(), "agent.timeline.set_subscription.response");
+
+    // An unknown response type from a newer daemon is response-shaped too.
+    for message_type in [
+        "future_thing_response",
+        "future.thing.response",
+        "chat/response",
+    ] {
+        let frame = unrecognized(
+            &session(json!({ "type": message_type, "payload": { "requestId": "req-3" } }))
+                .to_string(),
+        );
+        assert!(frame.answers_request("req-3"), "{message_type}");
+    }
+
+    // rpc_error with a non-string requestId, and non-response types, correlate nothing.
+    let frame = unrecognized(
+        &session(json!({ "type": "rpc_error", "payload": { "requestId": 7, "error": "x" } }))
+            .to_string(),
+    );
+    assert_eq!(frame.correlation, None);
+    let frame = unrecognized(
+        &session(json!({ "type": "future.event", "payload": { "requestId": "req-4" } }))
+            .to_string(),
+    );
+    assert_eq!(frame.correlation, None);
+
+    assert!(is_response_message_type("rpc_error"));
+    assert!(!is_response_message_type("agent_stream"));
+}
+
+#[test]
+fn embedded_agent_snapshots_prune_unknown_list_variants() {
+    let mut snapshot = snapshot_fixture();
+    snapshot["features"] = json!([{ "type": "hologram", "id": "h" }]);
+    let text = session(json!({
+        "type": "agent.timeline.set_subscription.response",
+        "payload": {
+            "subscriptionId": "sub-1",
+            "agentIds": ["agt_1"],
+            "requestId": "timeline-5",
+            "timelines": { "agt_1": "current" },
+            "agents": { "agt_1": snapshot.clone() },
+        },
+    }))
+    .to_string();
+    let read = read_ws_outbound(&text).expect("unknown feature is skipped");
+    assert_eq!(
+        read.skipped,
+        vec![path(&[
+            json!("message"),
+            json!("payload"),
+            json!("agents"),
+            json!("agt_1"),
+            json!("features"),
+            json!(0)
+        ])]
+    );
+
+    let text = session(json!({
+        "type": "wait_for_finish_response",
+        "payload": {
+            "requestId": "wait-4",
+            "status": "permission",
+            "final": snapshot,
+            "error": null,
+            "lastMessage": null,
+        },
+    }))
+    .to_string();
+    let read = read_ws_outbound(&text).expect("unknown feature is skipped");
+    assert_eq!(
+        read.skipped,
+        vec![path(&[
+            json!("message"),
+            json!("payload"),
+            json!("final"),
+            json!("features"),
+            json!(0)
+        ])]
+    );
+}

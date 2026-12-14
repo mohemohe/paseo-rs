@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// JSON object values used for opaque protocol metadata and passthrough keys.
@@ -186,6 +187,112 @@ pub(crate) fn positive_js_safe_u64(number: &serde_json::Number) -> Option<u64> {
     nonnegative_js_safe_u64(number).filter(|value| *value > 0)
 }
 
+/// Deserialize a required `z.number().int().nonnegative()` wire field.
+pub(crate) fn deserialize_nonnegative_js_safe_u64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let number = serde_json::Number::deserialize(deserializer)?;
+    nonnegative_js_safe_u64(&number)
+        .ok_or_else(|| serde::de::Error::custom("expected a nonnegative JavaScript-safe integer"))
+}
+
+/// Serialize a required nonnegative integer, refusing values JavaScript cannot represent.
+pub(crate) fn serialize_nonnegative_js_safe_u64<S: Serializer>(
+    value: &u64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if *value <= MAX_JS_SAFE_INTEGER_U64 {
+        serializer.serialize_u64(*value)
+    } else {
+        Err(<S::Error as serde::ser::Error>::custom(
+            "expected a nonnegative JavaScript-safe integer",
+        ))
+    }
+}
+
+fn json_hex_escape_unit(bytes: &[u8], start: usize) -> Option<u16> {
+    let digits = bytes.get(start..start + 4)?;
+    let mut unit = 0_u16;
+    for &digit in digits {
+        let value = match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            b'A'..=b'F' => digit - b'A' + 10,
+            _ => return None,
+        };
+        unit = (unit << 4) | u16::from(value);
+    }
+    Some(unit)
+}
+
+/// Replaces each `\uXXXX` escape of an unmatched UTF-16 surrogate inside a JSON
+/// string with `�`, leaving valid surrogate pairs and every other byte as is.
+///
+/// Upstream truncates long strings by UTF-16 units and deliberately keeps an
+/// unmatched half of a surrogate pair (`retainTextPrefix` in
+/// `packages/server/src/server/agent/agent-timeline-content.ts`); `JSON.stringify`
+/// then emits it as a lone `\ud83d` escape. `serde_json` rejects such escapes, so
+/// daemon frames are normalized here before parsing. Text without one is borrowed.
+pub fn replace_lone_surrogate_escapes(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut output: Option<String> = None;
+    let mut copied = 0;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                in_string = !in_string;
+                index += 1;
+            }
+            b'\\' if in_string => {
+                if bytes.get(index + 1) != Some(&b'u') {
+                    // A two-byte escape such as `\\` or `\"`: its second byte is never
+                    // the start of another escape.
+                    index += 2;
+                    continue;
+                }
+                let Some(unit) = json_hex_escape_unit(bytes, index + 2) else {
+                    index += 2;
+                    continue;
+                };
+                let is_high = (0xd800..=0xdbff).contains(&unit);
+                let is_low = (0xdc00..=0xdfff).contains(&unit);
+                let paired = is_high
+                    && bytes.get(index + 6) == Some(&b'\\')
+                    && bytes.get(index + 7) == Some(&b'u')
+                    && json_hex_escape_unit(bytes, index + 8)
+                        .is_some_and(|low| (0xdc00..=0xdfff).contains(&low));
+                if paired {
+                    index += 12;
+                } else if is_high || is_low {
+                    let output = output.get_or_insert_with(|| String::with_capacity(text.len()));
+                    output.push_str(&text[copied..index]);
+                    output.push_str("\\ufffd");
+                    index += 6;
+                    copied = index;
+                } else {
+                    index += 6;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    match output {
+        Some(mut output) => {
+            output.push_str(&text[copied..]);
+            Cow::Owned(output)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// Parses one daemon WebSocket text frame as JSON after
+/// [`replace_lone_surrogate_escapes`]. Every outbound wire reader goes through it.
+pub fn parse_wire_json(text: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(&replace_lone_surrogate_escapes(text))
+}
+
 pub(crate) fn has_unknown_variant_discriminator(
     value: &Value,
     discriminator: &str,
@@ -246,9 +353,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{OptionalNullable, RequiredNullable};
+    use super::{
+        OptionalNullable, RequiredNullable, parse_wire_json, replace_lone_surrogate_escapes,
+    };
     use serde::Deserialize;
     use serde_json::{Value, json};
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
 
     #[derive(Deserialize)]
@@ -387,5 +497,107 @@ mod tests {
         let expected = json!({"nested": 1});
         let decoded = optional_enum_value(json!({"kind": "variant", "value": expected.clone()}));
         assert_eq!(decoded.as_value(), Some(&expected));
+    }
+
+    fn normalized(text: &str) -> String {
+        replace_lone_surrogate_escapes(text).into_owned()
+    }
+
+    #[test]
+    fn lone_high_surrogate_escapes_become_replacement_characters() {
+        assert_eq!(normalized(r#"{"t":"a\ud83db"}"#), r#"{"t":"a\ufffdb"}"#);
+        // A high escape followed by a non-surrogate escape is still unmatched.
+        assert_eq!(
+            normalized(r#"{"t":"\ud83d\u0041"}"#),
+            r#"{"t":"\ufffd\u0041"}"#
+        );
+        // Two highs in a row: only the second one is completed by the low.
+        assert_eq!(
+            normalized(r#"{"t":"\ud83d\ud83d\ude00"}"#),
+            r#"{"t":"\ufffd\ud83d\ude00"}"#
+        );
+    }
+
+    #[test]
+    fn lone_low_surrogate_escapes_become_replacement_characters() {
+        assert_eq!(normalized(r#"{"t":"a\ude00b"}"#), r#"{"t":"a\ufffdb"}"#);
+    }
+
+    #[test]
+    fn valid_surrogate_pairs_are_kept_and_text_is_borrowed() {
+        for text in [
+            r#"{"t":"\ud83d\ude00"}"#,
+            r#"{"t":"\uD83D\uDE00"}"#,
+            r#"{"t":"😀 \u00e9 \n \" plain"}"#,
+            "",
+        ] {
+            assert!(
+                matches!(replace_lone_surrogate_escapes(text), Cow::Borrowed(_)),
+                "{text:?} needs no copy"
+            );
+        }
+    }
+
+    #[test]
+    fn reversed_surrogate_pairs_are_both_replaced() {
+        assert_eq!(
+            normalized(r#"{"t":"\ude00\ud83d"}"#),
+            r#"{"t":"\ufffd\ufffd"}"#
+        );
+    }
+
+    #[test]
+    fn escaped_backslashes_are_not_surrogate_escapes() {
+        // The JSON text `"\\ud83d"` is a backslash followed by the letters `ud83d`.
+        let literal = r#"{"t":"\\ud83d","u":"\\\\ude00"}"#;
+        assert!(matches!(
+            replace_lone_surrogate_escapes(literal),
+            Cow::Borrowed(_)
+        ));
+        // A high escape followed by an escaped backslash and `udc00` is unmatched.
+        assert_eq!(
+            normalized(r#"{"t":"\ud83d\\udc00"}"#),
+            r#"{"t":"\ufffd\\udc00"}"#
+        );
+        // An escaped backslash before a real escape does not hide it.
+        assert_eq!(normalized(r#"{"t":"\\\ud83d"}"#), r#"{"t":"\\\ufffd"}"#);
+    }
+
+    #[test]
+    fn uppercase_hex_lone_surrogates_are_replaced() {
+        assert_eq!(normalized(r#"{"t":"\uD83D!"}"#), r#"{"t":"\ufffd!"}"#);
+        assert_eq!(normalized(r#"{"t":"\uDE00"}"#), r#"{"t":"\ufffd"}"#);
+        assert_eq!(
+            normalized(r#"{"t":"\uDBFF\uDC00"}"#),
+            r#"{"t":"\uDBFF\uDC00"}"#
+        );
+    }
+
+    #[test]
+    fn lone_surrogates_at_the_end_of_input_are_replaced() {
+        assert_eq!(normalized(r#""\ud83d""#), r#""\ufffd""#);
+        // Truncated input: no closing quote, or an incomplete second escape.
+        assert_eq!(normalized(r#""\ud83d"#), r#""\ufffd"#);
+        assert_eq!(normalized(r#""\ud83d\ude"#), r#""\ufffd\ude"#);
+        assert_eq!(normalized(r#""\ud8"#), r#""\ud8"#);
+        assert_eq!(normalized("\"\\"), "\"\\");
+    }
+
+    #[test]
+    fn surrogate_escapes_outside_strings_are_left_alone() {
+        assert!(matches!(
+            replace_lone_surrogate_escapes(r#"{"a":1} \ud83d"#),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn wire_json_with_a_lone_surrogate_parses_with_a_replacement_character() {
+        let text = r#"{"text":"long output \ud83d","pair":"\ud83d\ude00","path":"C:\\ud83d"}"#;
+        assert!(serde_json::from_str::<Value>(text).is_err());
+        let value = parse_wire_json(text).expect("normalized frame parses");
+        assert_eq!(value["text"], "long output \u{fffd}");
+        assert_eq!(value["pair"], "😀");
+        assert_eq!(value["path"], "C:\\ud83d");
     }
 }

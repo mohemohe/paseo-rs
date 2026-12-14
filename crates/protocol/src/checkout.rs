@@ -1,0 +1,284 @@
+//! Checkout (git working copy) status and mutation wire types.
+//!
+//! Upstream: `packages/protocol/src/messages.ts` (v0.20.3)
+//! `CheckoutStatusRequestSchema`, `CheckoutStatusResponseSchema` (the
+//! NotGit / GitNonPaseo / GitPaseo union), `CheckoutStatusUpdateSchema`,
+//! `CheckoutPrStatusRequestSchema`, `CheckoutCommitRequestSchema`,
+//! `CheckoutPullRequestSchema`, `CheckoutPushRequestSchema` and their
+//! `{cwd, success, error, requestId}` responses.
+//!
+//! The workspace header's split button ("プッシュ" / "コミット" / "プルしてプッシュ")
+//! sends `checkout_commit_request {addAll: true}`, `checkout_pull_request` and
+//! `checkout_push_request` (pull-and-push is a pull followed by a push). The
+//! header's "open in editor" button is not a wire request: upstream's desktop
+//! app opens editors through its Electron main process
+//! (`packages/desktop/src/features/editor-targets`); the daemon's legacy
+//! `open_in_editor_request` is deprecated (COMPAT(desktopEditorBridge)).
+
+use crate::forge::{CheckoutError, CheckoutPrStatusPayload};
+use crate::json::{OptionalNullable, RequiredNullable};
+use crate::workspace::{AheadBehind, ForgeWeb};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+fn opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    crate::json::deserialize_optional_nonnull(deserializer)
+}
+
+open_string_enum! {
+    /// How `currentBranch` relates to its upstream.
+    pub enum CheckoutUpstreamState {
+        Tracked => "tracked",
+        None => "none",
+        Gone => "gone",
+        Unknown => "unknown",
+    }
+}
+
+/// `baseRefBranch`: the branch `baseRefExact` stands for.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutBaseRefBranch {
+    pub branch: String,
+    pub remote: RequiredNullable<String>,
+    pub is_current: bool,
+}
+
+/// One checkout status, normalized from upstream's three-way union
+/// (`isGit:false`, `isGit:true,isPaseoOwnedWorktree:false`,
+/// `isGit:true,isPaseoOwnedWorktree:true`). Deserialization enforces each
+/// branch's null/non-null invariants and applies upstream's parse transforms:
+/// a non-git status drops `mainRepoRoot`, and a non-Paseo git status defaults a
+/// missing `mainRepoRoot` to null.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutStatusPayload {
+    pub cwd: String,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub base_ref_exact: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub comparison_base_ref: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub default_base_ref: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub base_ref_branch: OptionalNullable<CheckoutBaseRefBranch>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub upstream_ref: OptionalNullable<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_state: Option<CheckoutUpstreamState>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub pull_remote: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub push_remote: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub first_push_remote: OptionalNullable<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forge_web: Option<ForgeWeb>,
+    pub is_git: bool,
+    pub is_paseo_owned_worktree: bool,
+    pub repo_root: RequiredNullable<String>,
+    /// Missing for non-git statuses; null or a path for git statuses.
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub main_repo_root: OptionalNullable<String>,
+    pub current_branch: RequiredNullable<String>,
+    pub is_dirty: RequiredNullable<bool>,
+    pub base_ref: RequiredNullable<String>,
+    pub ahead_behind: RequiredNullable<AheadBehind>,
+    pub ahead_of_origin: RequiredNullable<f64>,
+    pub behind_of_origin: RequiredNullable<f64>,
+    pub has_remote: bool,
+    pub remote_url: RequiredNullable<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckoutStatusWire {
+    cwd: String,
+    error: RequiredNullable<CheckoutError>,
+    request_id: String,
+    #[serde(default)]
+    base_ref_exact: OptionalNullable<String>,
+    #[serde(default)]
+    comparison_base_ref: OptionalNullable<String>,
+    #[serde(default)]
+    default_base_ref: OptionalNullable<String>,
+    #[serde(default)]
+    base_ref_branch: OptionalNullable<CheckoutBaseRefBranch>,
+    #[serde(default)]
+    upstream_ref: OptionalNullable<String>,
+    #[serde(default, deserialize_with = "opt")]
+    upstream_state: Option<CheckoutUpstreamState>,
+    #[serde(default)]
+    pull_remote: OptionalNullable<String>,
+    #[serde(default)]
+    push_remote: OptionalNullable<String>,
+    #[serde(default)]
+    first_push_remote: OptionalNullable<String>,
+    #[serde(default, deserialize_with = "opt")]
+    forge_web: Option<ForgeWeb>,
+    is_git: bool,
+    is_paseo_owned_worktree: bool,
+    repo_root: RequiredNullable<String>,
+    #[serde(default)]
+    main_repo_root: OptionalNullable<String>,
+    current_branch: RequiredNullable<String>,
+    is_dirty: RequiredNullable<bool>,
+    base_ref: RequiredNullable<String>,
+    ahead_behind: RequiredNullable<AheadBehind>,
+    ahead_of_origin: RequiredNullable<f64>,
+    behind_of_origin: RequiredNullable<f64>,
+    has_remote: bool,
+    remote_url: RequiredNullable<String>,
+}
+
+impl CheckoutStatusPayload {
+    fn from_wire(wire: CheckoutStatusWire) -> Result<Self, &'static str> {
+        let main_repo_root = if !wire.is_git {
+            if wire.is_paseo_owned_worktree
+                || !wire.repo_root.is_null()
+                || !wire.current_branch.is_null()
+                || !wire.is_dirty.is_null()
+                || !wire.base_ref.is_null()
+                || !wire.ahead_behind.is_null()
+                || !wire.ahead_of_origin.is_null()
+                || !wire.behind_of_origin.is_null()
+                || !wire.remote_url.is_null()
+            {
+                return Err("invalid non-git checkout status");
+            }
+            OptionalNullable::Missing
+        } else {
+            if wire.repo_root.is_null() || wire.is_dirty.is_null() {
+                return Err("git checkout statuses require repoRoot and isDirty");
+            }
+            if wire.is_paseo_owned_worktree {
+                if !matches!(wire.main_repo_root, OptionalNullable::Value(_))
+                    || wire.base_ref.is_null()
+                {
+                    return Err("Paseo-owned worktree statuses require mainRepoRoot and baseRef");
+                }
+                wire.main_repo_root
+            } else {
+                match wire.main_repo_root {
+                    OptionalNullable::Value(root) => OptionalNullable::Value(root),
+                    OptionalNullable::Missing | OptionalNullable::Null => OptionalNullable::Null,
+                }
+            }
+        };
+        Ok(Self {
+            cwd: wire.cwd,
+            error: wire.error,
+            request_id: wire.request_id,
+            base_ref_exact: wire.base_ref_exact,
+            comparison_base_ref: wire.comparison_base_ref,
+            default_base_ref: wire.default_base_ref,
+            base_ref_branch: wire.base_ref_branch,
+            upstream_ref: wire.upstream_ref,
+            upstream_state: wire.upstream_state,
+            pull_remote: wire.pull_remote,
+            push_remote: wire.push_remote,
+            first_push_remote: wire.first_push_remote,
+            forge_web: wire.forge_web,
+            is_git: wire.is_git,
+            is_paseo_owned_worktree: wire.is_paseo_owned_worktree,
+            repo_root: wire.repo_root,
+            main_repo_root,
+            current_branch: wire.current_branch,
+            is_dirty: wire.is_dirty,
+            base_ref: wire.base_ref,
+            ahead_behind: wire.ahead_behind,
+            ahead_of_origin: wire.ahead_of_origin,
+            behind_of_origin: wire.behind_of_origin,
+            has_remote: wire.has_remote,
+            remote_url: wire.remote_url,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for CheckoutStatusPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire: CheckoutStatusWire = crate::json::deserialize_object(deserializer)?;
+        Self::from_wire(wire).map_err(serde::de::Error::custom)
+    }
+}
+
+/// `checkout_status_update`: a checkout status plus `{subscriptionId?, prStatus?}`.
+/// Upstream builds it with `requestId: "subscription:<cwd>"`.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutStatusUpdatePayload {
+    #[serde(flatten)]
+    pub status: CheckoutStatusPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_status: Option<CheckoutPrStatusPayload>,
+}
+
+impl<'de> Deserialize<'de> for CheckoutStatusUpdatePayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut object) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom(
+                "expected a checkout status update object",
+            ));
+        };
+        let subscription_id = match object.remove("subscriptionId") {
+            None => None,
+            Some(Value::String(id)) => Some(id),
+            Some(_) => {
+                return Err(serde::de::Error::custom("expected a string subscriptionId"));
+            }
+        };
+        let pr_status = match object.remove("prStatus") {
+            None => None,
+            Some(value) => Some(
+                CheckoutPrStatusPayload::deserialize(value).map_err(serde::de::Error::custom)?,
+            ),
+        };
+        let status = CheckoutStatusPayload::deserialize(Value::Object(object))
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            status,
+            subscription_id,
+            pr_status,
+        })
+    }
+}
+
+/// `checkout_commit_request`. The header's commit action sends `addAll: true`
+/// without a message (the daemon generates one).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCommitRequestPayload {
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub add_all: Option<bool>,
+    pub request_id: String,
+}
+
+/// `checkout_commit_response`, `checkout_pull_response` and
+/// `checkout_push_response` payloads.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutMutationResponsePayload {
+    pub cwd: String,
+    pub success: bool,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"project.update","payload":{"kind":"remove","projectId":"proj_old"}}}

@@ -1,8 +1,13 @@
 //! Session and WebSocket envelopes plus codec entry points.
 
 use crate::agent::*;
-use crate::json::{OptionalNullable, RequiredNullable};
+use crate::checkout::*;
+use crate::events::*;
+use crate::forge::CheckoutPrStatusPayload;
+use crate::json::{OptionalNullable, RequiredNullable, parse_wire_json};
 use crate::plugin::*;
+use crate::timeline::*;
+use crate::usage::*;
 use crate::validated::{MaxUtf16String, NonEmptyString, TrimmedNonEmptyString};
 use crate::workspace::*;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -58,7 +63,7 @@ fn deserialize_optional_safe_integer<'de, D: Deserializer<'de>>(
     }
 }
 
-fn deserialize_optional_nonnegative_js_safe_u64<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_optional_nonnegative_js_safe_u64<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
     match Option::<serde_json::Number>::deserialize(deserializer)? {
@@ -71,7 +76,7 @@ fn deserialize_optional_nonnegative_js_safe_u64<'de, D: Deserializer<'de>>(
     }
 }
 
-fn serialize_optional_nonnegative_js_safe_u64<S: serde::Serializer>(
+pub(crate) fn serialize_optional_nonnegative_js_safe_u64<S: serde::Serializer>(
     value: &Option<u64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -86,7 +91,7 @@ fn serialize_optional_nonnegative_js_safe_u64<S: serde::Serializer>(
     }
 }
 
-fn deserialize_optional_positive_js_safe_u64<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_optional_positive_js_safe_u64<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
     match Option::<serde_json::Number>::deserialize(deserializer)? {
@@ -97,7 +102,7 @@ fn deserialize_optional_positive_js_safe_u64<'de, D: Deserializer<'de>>(
     }
 }
 
-fn serialize_optional_positive_js_safe_u64<S: serde::Serializer>(
+pub(crate) fn serialize_optional_positive_js_safe_u64<S: serde::Serializer>(
     value: &Option<u64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -503,6 +508,14 @@ pub enum SessionInboundMessage {
         request_id: String,
         response: AgentPermissionResponse,
     },
+    #[serde(rename = "agent.timeline.set_subscription.request")]
+    AgentTimelineSetSubscription(Box<SetAgentTimelineSubscriptionRequestPayload>),
+    #[serde(rename = "session.events.set_subscription.request")]
+    SessionEventsSetSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
+    #[serde(rename = "fetch_agent_timeline_request")]
+    FetchAgentTimeline(Box<FetchAgentTimelineRequestPayload>),
+    #[serde(rename = "wait_for_finish_request")]
+    WaitForFinish(Box<WaitForFinishRequestPayload>),
     #[serde(rename = "plugin.catalog.get.request")]
     PluginCatalogGet(Box<PluginCatalogGetRequestPayload>),
     #[serde(rename = "plugin.list.request")]
@@ -527,6 +540,54 @@ pub enum SessionInboundMessage {
     PluginDisable(Box<PluginIdRequestPayload>),
     #[serde(rename = "plugin.remove.request")]
     PluginRemove(Box<PluginIdRequestPayload>),
+    #[serde(rename = "workspace.pin.set.request")]
+    WorkspacePinSet {
+        workspace_id: String,
+        pinned: bool,
+        request_id: String,
+    },
+    #[serde(rename = "project.list.request")]
+    ProjectList {
+        request_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        sync: Option<DirectorySyncRequest>,
+    },
+    #[serde(rename = "usage.list_reports.request")]
+    UsageListReports(Box<UsageListReportsRequestPayload>),
+    #[serde(rename = "checkout_status_request")]
+    CheckoutStatus { cwd: String, request_id: String },
+    #[serde(rename = "checkout_pr_status_request")]
+    CheckoutPrStatus { cwd: String, request_id: String },
+    #[serde(rename = "checkout_commit_request")]
+    CheckoutCommit(Box<CheckoutCommitRequestPayload>),
+    #[serde(rename = "checkout_pull_request")]
+    CheckoutPull { cwd: String, request_id: String },
+    #[serde(rename = "checkout_push_request")]
+    CheckoutPush { cwd: String, request_id: String },
+    #[serde(rename = "set_agent_mode_request")]
+    SetAgentMode(Box<crate::provider::SetAgentModeRequestPayload>),
+    #[serde(rename = "set_agent_model_request")]
+    SetAgentModel(Box<crate::provider::SetAgentModelRequestPayload>),
+    #[serde(rename = "set_agent_thinking_request")]
+    SetAgentThinking(Box<crate::provider::SetAgentThinkingRequestPayload>),
+    #[serde(rename = "set_agent_feature_request")]
+    SetAgentFeature(Box<crate::provider::SetAgentFeatureRequestPayload>),
+    #[serde(rename = "agent.config.apply.request")]
+    AgentConfigApply(Box<crate::provider::AgentConfigApplyRequestPayload>),
+    #[serde(rename = "get_providers_snapshot_request")]
+    GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
+    #[serde(rename = "provider.controls.list.request")]
+    ProviderControlsList(Box<crate::provider::ProviderControlsListRequestPayload>),
+    #[serde(rename = "list_provider_models_request")]
+    ListProviderModels(Box<crate::provider::ListProviderCatalogRequestPayload>),
+    #[serde(rename = "list_provider_modes_request")]
+    ListProviderModes(Box<crate::provider::ListProviderCatalogRequestPayload>),
+    #[serde(rename = "file.upload.request")]
+    FileUpload(Box<crate::provider::FileUploadRequestPayload>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -534,8 +595,15 @@ pub enum SessionInboundMessage {
 pub enum SessionOutboundMessage {
     #[serde(rename = "pong")]
     Pong { payload: Box<SessionPongPayload> },
+    /// A `server_info` status (the first frame after hello, and later updates).
     #[serde(rename = "status")]
     Status { payload: Box<StatusPayload> },
+    /// Any non-`server_info` status. Upstream's wire schema accepts every status
+    /// string with passthrough fields (`StatusMessageSchema`), so these frames are
+    /// representable instead of decode failures. [`decode_ws_outbound`] produces
+    /// this variant; serde's derived reader never does.
+    #[serde(rename = "status", skip_deserializing)]
+    OtherStatus { payload: Box<OtherStatusPayload> },
     #[serde(rename = "rpc_error")]
     RpcError { payload: Box<RpcErrorPayload> },
     #[serde(rename = "activity_log")]
@@ -602,6 +670,41 @@ pub enum SessionOutboundMessage {
     AgentStatus { payload: Box<AgentStatusPayload> },
     #[serde(rename = "workspace_update")]
     WorkspaceUpdate { payload: Box<WorkspaceUpdateKind> },
+    #[serde(rename = "agent.timeline.set_subscription.response")]
+    AgentTimelineSetSubscriptionResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<SetAgentTimelineSubscriptionResponsePayload>,
+    },
+    #[serde(rename = "session.events.set_subscription.response")]
+    SessionEventsSetSubscriptionResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<SessionEventsSetSubscriptionResponsePayload>,
+    },
+    #[serde(rename = "fetch_agent_timeline_response")]
+    FetchAgentTimelineResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<FetchAgentTimelineResponsePayload>,
+    },
+    #[serde(rename = "agent.timeline.replacement")]
+    AgentTimelineReplacement {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineReplacementPayload>,
+    },
+    #[serde(rename = "agent.timeline.rewind")]
+    AgentTimelineRewind {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineRewindPayload>,
+    },
+    #[serde(rename = "agent_attention_required")]
+    AgentAttentionRequired {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentAttentionRequiredPayload>,
+    },
+    #[serde(rename = "wait_for_finish_response")]
+    WaitForFinishResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<WaitForFinishResponsePayload>,
+    },
     #[serde(rename = "plugin.catalog.get.response")]
     PluginCatalogGetResponse {
         payload: Box<PluginCatalogGetResponsePayload>,
@@ -655,6 +758,74 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "plugin.remove.response")]
     PluginRemoveResponse {
         payload: Box<PluginRemoveResponsePayload>,
+    },
+    #[serde(rename = "workspace.pin.set.response")]
+    WorkspacePinSetResponse {
+        payload: Box<WorkspacePinSetResponsePayload>,
+    },
+    #[serde(rename = "project.list.response")]
+    ProjectListResponse {
+        payload: Box<ProjectListResponsePayload>,
+    },
+    /// Session event `project.update`.
+    #[serde(rename = "project.update")]
+    ProjectUpdate { payload: Box<ProjectUpdatePayload> },
+    /// One report of a pending `usage.list_reports.request`.
+    #[serde(rename = "usage.list_reports.update")]
+    UsageListReportsUpdate {
+        payload: Box<UsageListReportsUpdatePayload>,
+    },
+    #[serde(rename = "usage.list_reports.response")]
+    UsageListReportsResponse {
+        payload: Box<UsageListReportsResponsePayload>,
+    },
+    #[serde(rename = "checkout_status_response")]
+    CheckoutStatusResponse { payload: Box<CheckoutStatusPayload> },
+    /// Session event `checkout_status_update`.
+    #[serde(rename = "checkout_status_update")]
+    CheckoutStatusUpdate {
+        payload: Box<CheckoutStatusUpdatePayload>,
+    },
+    #[serde(rename = "checkout_pr_status_response")]
+    CheckoutPrStatusResponse {
+        payload: Box<CheckoutPrStatusPayload>,
+    },
+    #[serde(rename = "checkout_commit_response")]
+    CheckoutCommitResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout_pull_response")]
+    CheckoutPullResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout_push_response")]
+    CheckoutPushResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "get_providers_snapshot_response")]
+    GetProvidersSnapshotResponse {
+        payload: Box<crate::provider::GetProvidersSnapshotResponsePayload>,
+    },
+    /// Session event `providers_snapshot_update`.
+    #[serde(rename = "providers_snapshot_update")]
+    ProvidersSnapshotUpdate {
+        payload: Box<crate::provider::ProvidersSnapshotUpdatePayload>,
+    },
+    #[serde(rename = "provider.controls.list.response")]
+    ProviderControlsListResponse {
+        payload: Box<crate::provider::ProviderControlsListResponsePayload>,
+    },
+    #[serde(rename = "list_provider_models_response")]
+    ListProviderModelsResponse {
+        payload: Box<crate::provider::ListProviderModelsResponsePayload>,
+    },
+    #[serde(rename = "list_provider_modes_response")]
+    ListProviderModesResponse {
+        payload: Box<crate::provider::ListProviderModesResponsePayload>,
+    },
+    #[serde(rename = "file.upload.response")]
+    FileUploadResponse {
+        payload: Box<crate::provider::FileUploadResponsePayload>,
     },
 }
 
@@ -1452,8 +1623,83 @@ impl<'de> Deserialize<'de> for ServerInfoStatusPayload {
     }
 }
 
-/// Only the `server_info` status payload is in the MVP subset.
+/// The typed status payload: `server_info`. Every other status decodes as
+/// [`SessionOutboundMessage::OtherStatus`] with an [`OtherStatusPayload`].
 pub type StatusPayload = ServerInfoStatusPayload;
+
+/// A non-`server_info` status payload, kept verbatim.
+///
+/// Upstream `StatusMessageSchema` is `{ status: string }.passthrough()`: every
+/// status string is valid on the wire (`error`, `agent_created`,
+/// `agent_create_failed`, `daemon_config_changed`, `plugin_catalog_changed`,
+/// future values, ...). Typed views such as [`AgentCreatedStatusPayload`] can be
+/// parsed from [`OtherStatusPayload::to_value`] when a caller needs one.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct OtherStatusPayload {
+    pub status: String,
+    #[serde(flatten)]
+    pub fields: BTreeMap<String, Value>,
+}
+
+impl OtherStatusPayload {
+    /// The payload as one JSON object, `status` included.
+    pub fn to_value(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("status".to_owned(), Value::String(self.status.clone()));
+        for (key, value) in &self.fields {
+            object.insert(key.clone(), value.clone());
+        }
+        Value::Object(object)
+    }
+
+    /// A string field such as `message` on `status/error`.
+    pub fn str_field(&self, key: &str) -> Option<&str> {
+        self.fields.get(key).and_then(Value::as_str)
+    }
+
+    /// The `usage_report_changed` status for `report` (upstream
+    /// `UsageReportChangedStatusPayloadSchema`).
+    pub fn usage_report_changed(report: &UsageReportEntry) -> Result<Self, serde_json::Error> {
+        let mut fields = BTreeMap::new();
+        fields.insert("report".to_owned(), serde_json::to_value(report)?);
+        Ok(Self {
+            status: USAGE_REPORT_CHANGED_STATUS.to_owned(),
+            fields,
+        })
+    }
+
+    /// The report of a `usage_report_changed` status: `None` for other
+    /// statuses, an error when the report does not match the upstream schema.
+    pub fn usage_report(&self) -> Option<Result<UsageReportEntry, serde_json::Error>> {
+        if self.status != USAGE_REPORT_CHANGED_STATUS {
+            return None;
+        }
+        let report = self.fields.get("report").cloned().unwrap_or(Value::Null);
+        Some(serde_json::from_value(report))
+    }
+}
+
+impl<'de> Deserialize<'de> for OtherStatusPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut object) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("expected a status payload object"));
+        };
+        let Some(Value::String(status)) = object.remove("status") else {
+            return Err(serde::de::Error::custom(
+                "expected a string status in the status payload",
+            ));
+        };
+        if status == "server_info" {
+            return Err(serde::de::Error::custom(
+                "server_info statuses decode as ServerInfoStatusPayload",
+            ));
+        }
+        Ok(Self {
+            status,
+            fields: object.into_iter().collect(),
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WireDecodeError {
@@ -1966,9 +2212,36 @@ fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 );
             }
         }
+        Some("session.events.set_subscription.request") => {
+            if let Some(message) = value.get_mut("message") {
+                prune_unknown_string_array_field(
+                    message,
+                    "events",
+                    &base,
+                    &mut output,
+                    SESSION_EVENT_SUBSCRIPTION_VALUES,
+                );
+            }
+        }
         _ => {}
     }
     output
+}
+
+/// Drops string elements outside `known_values`. Non-string elements are
+/// malformed (a Zod `invalid_type` issue, not an unknown variant) and are kept so
+/// the decode fails.
+fn prune_unknown_string_array_field(
+    value: &mut Value,
+    key: &str,
+    path: &WirePath,
+    output: &mut Vec<WirePath>,
+    known_values: &'static [&'static str],
+) {
+    prune_array_field(value, key, path, output, |item| {
+        item.as_str()
+            .is_some_and(|item| !known_values.contains(&item))
+    });
 }
 
 fn prune_stream_todo_items(message: &mut Value, base: &WirePath, output: &mut Vec<WirePath>) {
@@ -2274,7 +2547,11 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
             }
         }
         Some("status") => {
-            if let Some(payload) = message.get_mut("payload") {
+            // Only server_info is typed; other statuses are passthrough and kept verbatim.
+            if let Some(payload) = message
+                .get_mut("payload")
+                .filter(|payload| type_status(payload) == Some("server_info"))
+            {
                 prune_enum_array_field(
                     payload,
                     "permissions",
@@ -2294,9 +2571,137 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 );
             }
         }
+        Some("agent.timeline.set_subscription.response") => {
+            let agents_path = wire_child(&wire_child(&base, "payload"), "agents");
+            if let Some(agents) = message
+                .get_mut("payload")
+                .and_then(|payload| payload.get_mut("agents"))
+                .and_then(Value::as_object_mut)
+            {
+                for (agent_id, snapshot) in agents.iter_mut() {
+                    if snapshot.is_object() {
+                        prune_agent_snapshot(
+                            snapshot,
+                            &wire_child(&agents_path, agent_id),
+                            &mut output,
+                        );
+                    }
+                }
+            }
+        }
+        Some("fetch_agent_timeline_response") => {
+            if let Some(payload) = message.get_mut("payload") {
+                let payload_path = wire_child(&base, "payload");
+                prune_agent_snapshot_field(payload, "agent", &payload_path, &mut output);
+                prune_timeline_entries(payload, &payload_path, &mut output);
+            }
+        }
+        Some("wait_for_finish_response") => {
+            if let Some(payload) = message.get_mut("payload") {
+                prune_agent_snapshot_field(
+                    payload,
+                    "final",
+                    &wire_child(&base, "payload"),
+                    &mut output,
+                );
+            }
+        }
         _ => {}
     }
     outermost_wire_paths(output)
+}
+
+fn type_status(payload: &Value) -> Option<&str> {
+    payload.get("status").and_then(Value::as_str)
+}
+
+/// Prunes `fetch_agent_timeline_response.payload.entries` the way upstream's
+/// `safeParseSkippingUnknownVariants` does: unknown values inside nested lists
+/// (`collapsed`, `turnMetrics[].tone`, todo items, worktree setup commands) drop
+/// only that nested element; an unknown tag or enum value elsewhere in an entry
+/// (item type, tool call detail type or status, ...) drops the whole entry.
+/// Malformed known entries are kept so the decode fails.
+fn prune_timeline_entries(
+    payload: &mut Value,
+    payload_path: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    let entries_path = wire_child(payload_path, "entries");
+    let Some(entries) = payload.get_mut("entries").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut skipped_indexes = Vec::new();
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if !entry.is_object() {
+            continue;
+        }
+        let mut entry_path = entries_path.clone();
+        entry_path.push(WirePathSegment::Index(index));
+        prune_unknown_string_array_field(
+            entry,
+            "collapsed",
+            &entry_path,
+            output,
+            crate::timeline::AGENT_TIMELINE_COLLAPSE_VALUES,
+        );
+        prune_array_field(
+            entry,
+            "turnMetrics",
+            &entry_path,
+            output,
+            metric_has_prunable_unknown_tone,
+        );
+        let item_path = wire_child(&entry_path, "item");
+        if let Some(item) = entry.get_mut("item") {
+            prune_timeline_item_nested_arrays(item, &item_path, output);
+        }
+        if timeline_entry_is_unknown_variant(entry) {
+            skipped_indexes.push(index);
+            output.push(entry_path);
+        }
+    }
+    for index in skipped_indexes.iter().rev() {
+        entries.remove(*index);
+    }
+}
+
+fn prune_timeline_item_nested_arrays(
+    item: &mut Value,
+    item_path: &WirePath,
+    output: &mut Vec<WirePath>,
+) {
+    match type_tag(item) {
+        Some("todo") => {
+            prune_array_field(item, "items", item_path, output, |todo| {
+                crate::agent::has_unknown_todo_status(todo)
+            });
+        }
+        Some("tool_call") => {
+            let detail_path = wire_child(item_path, "detail");
+            if let Some(detail) = item
+                .get_mut("detail")
+                .filter(|detail| type_tag(detail) == Some("worktree_setup"))
+            {
+                prune_array_field(
+                    detail,
+                    "commands",
+                    &detail_path,
+                    output,
+                    worktree_setup_command_has_prunable_unknown_status,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An entry whose decode fails only because of a tag or enum value this reader
+/// does not know. Serde reports both through `Error::unknown_variant`.
+fn timeline_entry_is_unknown_variant(entry: &Value) -> bool {
+    match AgentTimelineEntry::deserialize(entry) {
+        Ok(_) => false,
+        Err(error) => error.to_string().contains("unknown variant"),
+    }
 }
 
 pub fn encode_ws_inbound(message: &WSInboundMessage) -> Result<String, serde_json::Error> {
@@ -2335,6 +2740,10 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "send_agent_message_request"
                         | "cancel_agent_request"
                         | "agent_permission_response"
+                        | "agent.timeline.set_subscription.request"
+                        | "session.events.set_subscription.request"
+                        | "fetch_agent_timeline_request"
+                        | "wait_for_finish_request"
                         | "plugin.catalog.get.request"
                         | "plugin.list.request"
                         | "plugin.logs.get.request"
@@ -2346,7 +2755,25 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "plugin.reload.request"
                         | "plugin.enable.request"
                         | "plugin.disable.request"
-                        | "plugin.remove.request",
+                        | "plugin.remove.request"
+                        | "workspace.pin.set.request"
+                        | "project.list.request"
+                        | "usage.list_reports.request"
+                        | "checkout_status_request"
+                        | "checkout_pr_status_request"
+                        | "checkout_commit_request"
+                        | "checkout_pull_request"
+                        | "checkout_push_request"
+                        | "set_agent_mode_request"
+                        | "set_agent_model_request"
+                        | "set_agent_thinking_request"
+                        | "set_agent_feature_request"
+                        | "agent.config.apply.request"
+                        | "get_providers_snapshot_request"
+                        | "provider.controls.list.request"
+                        | "list_provider_models_request"
+                        | "list_provider_modes_request"
+                        | "file.upload.request",
                     ) => {}
                     Some(other) => return Err(WireDecodeError::unknown(other)),
                     None => return Err(WireDecodeError::malformed("missing session message type")),
@@ -2362,7 +2789,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
 }
 
 pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
-    let value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
+    let value = parse_wire_json(text).map_err(WireDecodeError::malformed)?;
     match type_tag(&value) {
         Some("pong" | "hello.rejected") => decode_json_value(value),
         Some("session") => {
@@ -2396,6 +2823,13 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "agent_permission_resolved"
                     | "agent_status"
                     | "workspace_update"
+                    | "agent.timeline.set_subscription.response"
+                    | "session.events.set_subscription.response"
+                    | "fetch_agent_timeline_response"
+                    | "agent.timeline.replacement"
+                    | "agent.timeline.rewind"
+                    | "agent_attention_required"
+                    | "wait_for_finish_response"
                     | "plugin.catalog.get.response"
                     | "plugin.list.response"
                     | "plugin.logs.get.response"
@@ -2409,10 +2843,32 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "plugin.reload.response"
                     | "plugin.enable.response"
                     | "plugin.disable.response"
-                    | "plugin.remove.response",
+                    | "plugin.remove.response"
+                    | "workspace.pin.set.response"
+                    | "project.list.response"
+                    | "project.update"
+                    | "usage.list_reports.update"
+                    | "usage.list_reports.response"
+                    | "checkout_status_response"
+                    | "checkout_status_update"
+                    | "checkout_pr_status_response"
+                    | "checkout_commit_response"
+                    | "checkout_pull_response"
+                    | "checkout_push_response"
+                    | "get_providers_snapshot_response"
+                    | "providers_snapshot_update"
+                    | "provider.controls.list.response"
+                    | "list_provider_models_response"
+                    | "list_provider_modes_response"
+                    | "file.upload.response",
                 ) => {}
                 Some(other) => return Err(WireDecodeError::unknown(other)),
                 None => return Err(WireDecodeError::malformed("missing session message type")),
+            }
+            if let Some(other_status) = decode_other_status(message)? {
+                return Ok(WSOutboundMessage::Session {
+                    message: other_status,
+                });
             }
             // An unknown stream event is a variant error outside a list. Known-but-malformed
             // events remain malformed rather than being misclassified.
@@ -2463,6 +2919,34 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
     }
 }
 
+/// Decodes a `status` session message whose `payload.status` is not
+/// `server_info` into [`SessionOutboundMessage::OtherStatus`]. Returns `None` for
+/// every other message, including `server_info` statuses, which keep the strict
+/// typed path.
+fn decode_other_status(message: &Value) -> WireDecodeResult<Option<SessionOutboundMessage>> {
+    if type_tag(message) != Some("status") {
+        return Ok(None);
+    }
+    let Some(payload) = message.get("payload").filter(|payload| payload.is_object()) else {
+        return Err(WireDecodeError::malformed(
+            "expected an object status payload",
+        ));
+    };
+    match type_status(payload) {
+        Some("server_info") => Ok(None),
+        Some(_) => {
+            let payload =
+                OtherStatusPayload::deserialize(payload).map_err(WireDecodeError::malformed)?;
+            Ok(Some(SessionOutboundMessage::OtherStatus {
+                payload: Box::new(payload),
+            }))
+        }
+        None => Err(WireDecodeError::malformed(
+            "missing or non-string status in the status payload",
+        )),
+    }
+}
+
 /// Decode inbound JSON and report unknown array variants skipped by the wire readers.
 pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage>> {
     let data = decode_ws_inbound(text)?;
@@ -2474,9 +2958,122 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
 /// Decode outbound JSON and report unknown array variants skipped by the wire readers.
 pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessage>> {
     let data = decode_ws_outbound(text)?;
-    let mut value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
+    let mut value = parse_wire_json(text).map_err(WireDecodeError::malformed)?;
     let skipped = prune_outbound_unknown_variants(&mut value);
     Ok(WireRead { data, skipped })
+}
+
+/// The message-type test inside upstream `extractCorrelatedResponseIdentity`:
+/// `rpc_error` and `*_response` / `*.response` / `*/response` session messages
+/// answer requests.
+pub fn is_response_message_type(message_type: &str) -> bool {
+    message_type == "rpc_error"
+        || message_type.ends_with("_response")
+        || message_type.ends_with(".response")
+        || message_type.ends_with("/response")
+}
+
+/// The request a response-shaped daemon frame answers (upstream
+/// `extractCorrelatedResponseIdentity` in `packages/client/src/daemon-client-core.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorrelatedResponseIdentity {
+    pub request_id: String,
+    pub response_type: String,
+}
+
+/// Returns the correlation identity of a `session` envelope whose message type is
+/// response-shaped and whose payload carries a string `requestId`.
+pub fn correlated_response_identity(frame: &Value) -> Option<CorrelatedResponseIdentity> {
+    if type_tag(frame) != Some("session") {
+        return None;
+    }
+    let message = frame.get("message").filter(|message| message.is_object())?;
+    let response_type = type_tag(message).filter(|kind| is_response_message_type(kind))?;
+    let request_id = message
+        .get("payload")
+        .filter(|payload| payload.is_object())?
+        .get("requestId")?
+        .as_str()?;
+    Some(CorrelatedResponseIdentity {
+        request_id: request_id.to_owned(),
+        response_type: response_type.to_owned(),
+    })
+}
+
+/// One daemon text frame read the way upstream's client reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutboundRead {
+    /// The frame decoded; `skipped` lists list elements dropped as unknown variants.
+    Decoded(WireRead<WSOutboundMessage>),
+    /// The frame does not decode with this protocol version: invalid JSON, an
+    /// unknown envelope or session message type, an unknown top-level tag or enum
+    /// value (for example a newer agent stream event), or a known message with
+    /// missing or mistyped fields.
+    Unrecognized(UnrecognizedOutboundFrame),
+}
+
+/// A daemon frame this reader could not decode.
+///
+/// Upstream (`handleJsonPayload` in `daemon-client-core.ts`) logs such a frame and
+/// drops it without closing the connection; when it is response-shaped
+/// ([`UnrecognizedOutboundFrame::correlation`]) it rejects that pending request
+/// with a protocol error instead. Decoding stays strict: nothing here is
+/// accepted as a typed message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnrecognizedOutboundFrame {
+    /// Top-level `type`, when the frame is a JSON object with a string `type`.
+    pub envelope_type: Option<String>,
+    /// `message.type` of a `session` envelope, when it is a string.
+    pub message_type: Option<String>,
+    /// Set when the frame is response-shaped and names the request it answers.
+    pub correlation: Option<CorrelatedResponseIdentity>,
+    pub error: WireDecodeError,
+}
+
+impl UnrecognizedOutboundFrame {
+    /// Whether this frame answers the pending request `request_id`.
+    pub fn answers_request(&self, request_id: &str) -> bool {
+        self.correlation
+            .as_ref()
+            .is_some_and(|correlation| correlation.request_id == request_id)
+    }
+
+    /// The type to log: the response type when correlated, else the session
+    /// message type, else the envelope type (upstream `msgType`).
+    pub fn log_type(&self) -> &str {
+        self.correlation
+            .as_ref()
+            .map(|correlation| correlation.response_type.as_str())
+            .or(self.message_type.as_deref())
+            .or(self.envelope_type.as_deref())
+            .unwrap_or("unknown")
+    }
+}
+
+/// Reads one daemon text frame without ever failing: frames that do not decode
+/// are returned as [`OutboundRead::Unrecognized`] so callers can log and skip
+/// them, or fail only the pending request they answer, as upstream does.
+pub fn read_ws_outbound_lenient(text: &str) -> OutboundRead {
+    match read_ws_outbound(text) {
+        Ok(read) => OutboundRead::Decoded(read),
+        Err(error) => {
+            let value = parse_wire_json(text).ok();
+            let envelope_type = value.as_ref().and_then(type_tag).map(str::to_owned);
+            let message_type = value
+                .as_ref()
+                .filter(|value| type_tag(value) == Some("session"))
+                .and_then(|value| value.get("message"))
+                .and_then(type_tag)
+                .map(str::to_owned);
+            let correlation = value.as_ref().and_then(correlated_response_identity);
+            OutboundRead::Unrecognized(UnrecognizedOutboundFrame {
+                envelope_type,
+                message_type,
+                correlation,
+                error,
+            })
+        }
+    }
 }
 
 /// Returns the request-correlation id carried by an inbound session message.
@@ -2491,7 +3088,15 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::Ping { request_id, .. }
         | SessionInboundMessage::SubscriptionRelease { request_id, .. }
         | SessionInboundMessage::FetchAgent { request_id, .. }
-        | SessionInboundMessage::AgentPermissionResponse { request_id, .. } => Some(request_id),
+        | SessionInboundMessage::AgentPermissionResponse { request_id, .. }
+        | SessionInboundMessage::WorkspacePinSet { request_id, .. }
+        | SessionInboundMessage::ProjectList { request_id, .. }
+        | SessionInboundMessage::CheckoutStatus { request_id, .. }
+        | SessionInboundMessage::CheckoutPrStatus { request_id, .. }
+        | SessionInboundMessage::CheckoutPull { request_id, .. }
+        | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id),
+        SessionInboundMessage::UsageListReports(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
@@ -2511,5 +3116,19 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::PluginEnable(payload)
         | SessionInboundMessage::PluginDisable(payload)
         | SessionInboundMessage::PluginRemove(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentTimelineSetSubscription(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SessionEventsSetSubscription(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FetchAgentTimeline(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WaitForFinish(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SetAgentMode(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SetAgentModel(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SetAgentThinking(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SetAgentFeature(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentConfigApply(payload) => Some(&payload.request_id),
+        SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ListProviderModels(payload)
+        | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FileUpload(payload) => Some(&payload.request_id),
     }
 }

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"checkout_commit_response","payload":{"cwd":"/Users/dev/src/libesim","success":false,"error":{"code":"UNKNOWN","message":"nothing to commit, working tree clean"},"requestId":"req-commit"}}}
