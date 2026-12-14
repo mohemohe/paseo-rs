@@ -2006,6 +2006,19 @@ fn escape_restores_only_undispatched_sends_in_order_once() {
 }
 
 #[test]
+fn app_escape_withdraws_an_idle_upload_without_composer_focus() {
+    let (mut state, received) = live_state();
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    state.set_agent_status(&workspace, &agent, AgentStatus::Idle);
+    let mut rt = runtime(state);
+    let id = send_with_file(&mut rt, &received, "pending");
+    rt.update(|state, tx| assert!(crate::on_key(state, &KeyEvent::from(Key::Escape), tx)));
+    assert!(rt.state.compose.pending_sends[&id].dispatch.withdrawn());
+    assert_eq!(interrupts(&received), 0);
+}
+
+#[test]
 fn idle_escape_withdraws_before_new_input_without_interrupting() {
     let (mut state, received) = live_state();
     let workspace = state.selected_workspace.clone();
@@ -2326,7 +2339,7 @@ fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
 
 #[test]
 fn folded_model_menu_keeps_agent_settings_reachable() {
-    for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0] {
+    for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0] {
         let mut state = State::default();
         stream_selected(&mut state);
         let window = width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
@@ -2342,12 +2355,21 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
         };
         let row = rect("composer-toolbar");
         assert_eq!(rect("composer-box")[2], width, "{row:?}");
-        for key in [
-            "composer-attach",
-            "composer-model",
-            "composer-context",
-            "interrupt",
-        ] {
+        assert_eq!(rt.find("composer-context").is_some(), row[2] >= 128.0);
+        if width == 68.0 {
+            // Rune's 420 pt window minimum leaves less than three buttons can occupy.
+            assert_eq!(row[2], 48.0);
+            continue;
+        }
+        if width < 214.0 {
+            let controls = rect("composer-controls");
+            let model = rect("composer-model");
+            assert!(model[0] + model[2] <= controls[0] + controls[2]);
+        }
+        for key in ["composer-attach", "composer-model", "interrupt", "composer-context"] {
+            if key == "composer-context" && row[2] < 128.0 {
+                continue;
+            }
             let [x, y, w, h] = rect(key);
             assert!(
                 x >= row[0] && x + w <= row[0] + row[2],

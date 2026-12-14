@@ -637,7 +637,7 @@ fn density(view: &ControlsView, available: f32) -> (Density, f32) {
         let floor = match step {
             Density::Full | Density::Condensed => labelled_width(&view.model_label, step.carets()),
             Density::Tight | Density::Compact => labelled_width("", false) + FAMILY_WIDTH,
-            Density::IconOnly => 0.0,
+            Density::IconOnly => slot,
         };
         if remaining >= floor {
             return (step, remaining);
@@ -655,8 +655,12 @@ fn toolbar(
     layer: &mut Vec<El>,
 ) -> El {
     let mut right = row().key("composer-actions").gap(4.0).center_y();
-    // Upstream shows the meter for every agent, empty until the agent reports usage.
-    let ring = view.filter(|view| matches!(view.target, ControlTarget::Agent { .. }));
+    // Reserve both icon buttons, both discs and the three gaps before showing the meter.
+    const WITH_RING: f32 = 2.0 * metrics::TOOLBAR_BUTTON + 2.0 * DISC + 4.0 + 8.0 + 4.0;
+    let ring = view.filter(|view| {
+        matches!(view.target, ControlTarget::Agent { .. })
+            && toolbar_width.is_none_or(|width| width >= WITH_RING)
+    });
     if let Some(view) = ring {
         right.push_child(context_ring(view.usage, t));
     }
