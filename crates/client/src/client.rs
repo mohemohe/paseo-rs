@@ -11,14 +11,17 @@ use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
 use paseo_protocol::{
-    ClientType, FileBeginMetadata, FileTransferEncodeError, FileTransferEncoding,
-    FileUploadRequestPayload, HelloCapabilities, HelloClientInfo, HelloClientPlatform,
-    MaxUtf16String, NonEmptyString, OutboundRead, RpcErrorPayload, ServerInfoStatusPayload,
-    SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage,
-    SessionOutboundMessage, SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest,
-    UploadedFileAttachment, UsageListReportsRequestPayload, UsageReportEntry, WS_PROTOCOL_VERSION,
-    WSInboundMessage, WSOutboundMessage, decode_ws_outbound, encode_file_begin, encode_file_chunk,
-    encode_file_end, encode_ws_inbound, read_ws_outbound_lenient,
+    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, ClientType, FileBeginMetadata,
+    FileTransferEncodeError, FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities,
+    HelloClientInfo, HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead,
+    RpcErrorPayload, ServerInfoStatusPayload, SessionEventSubscription,
+    SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage, SessionOutboundMessage,
+    SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest, UploadedFileAttachment,
+    UsageListReportsRequestPayload, UsageReportEntry, WORKSPACE_ARCHIVE_UNDO_FEATURE,
+    WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE, WS_PROTOCOL_VERSION, WSInboundMessage,
+    WSOutboundMessage, WorkspaceLabelListResponsePayload, WorkspaceLabelSyncCursor,
+    decode_ws_outbound, encode_file_begin, encode_file_chunk, encode_file_end, encode_ws_inbound,
+    is_response_message_type, read_ws_outbound_lenient,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -381,6 +384,26 @@ impl DaemonClient {
         server_feature(&self.server_info, PROJECT_LIST_FEATURE)
     }
 
+    pub fn supports_workspace_labels(&self) -> bool {
+        server_feature(&self.server_info, WORKSPACE_LABELS_FEATURE)
+    }
+
+    pub fn supports_workspace_mark_unread(&self) -> bool {
+        server_feature(&self.server_info, WORKSPACE_MARK_UNREAD_FEATURE)
+    }
+
+    pub fn supports_workspace_archive_undo(&self) -> bool {
+        server_feature(&self.server_info, WORKSPACE_ARCHIVE_UNDO_FEATURE)
+    }
+
+    pub fn supports_agent_fork_context(&self) -> bool {
+        server_feature(&self.server_info, AGENT_FORK_CONTEXT_FEATURE)
+    }
+
+    pub fn supports_agent_fork_context_cursor(&self) -> bool {
+        server_feature(&self.server_info, AGENT_FORK_CONTEXT_CURSOR_FEATURE)
+    }
+
     /// Whether the host pushes `status` / `usage_report_changed` to sources
     /// subscribed to `status.usage_report_changed` (feature `usageReportUpdates`).
     pub fn supports_usage_report_updates(&self) -> bool {
@@ -455,6 +478,31 @@ impl DaemonClient {
         subscription_id: Option<&str>,
     ) -> Result<Option<String>, ClientError> {
         accept_subscription_id_for(self.owned_subscriptions(), subscription_id)
+    }
+
+    /// Subscribe to catalog changes and return the initial snapshot or delta.
+    /// As with `observe_timeline`, frames before the response are not kept.
+    pub async fn observe_workspace_labels(
+        &mut self,
+        sync: Option<WorkspaceLabelSyncCursor>,
+    ) -> Result<WorkspaceLabelListResponsePayload, ClientError> {
+        if !self.supports_workspace_labels() {
+            return Err(ClientError::protocol(
+                "Update the host to use workspace labels.",
+            ));
+        }
+        let request_id = new_request_id();
+        let message =
+            crate::workspace_label_list_request(&request_id, Some(self.subscribe_request()), sync);
+        let SessionOutboundMessage::WorkspaceLabelListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected workspace.label.list.response from daemon",
+            ));
+        };
+        self.accept_subscription_id(payload.subscription_id.as_deref())?;
+        Ok(*payload)
     }
 
     /// Subscribes this connection to the timelines of `agent_ids` and waits for
@@ -658,7 +706,7 @@ impl DaemonClient {
         // The host answers once the whole file is stored, which for a large file can take
         // longer than a short connection default.
         let deadline = self.request_timeout.max(DEFAULT_REQUEST_TIMEOUT);
-        match self.next_response_within(&request_id, deadline).await? {
+        match self.wait_for_response(&request_id, Some(deadline)).await? {
             SessionOutboundMessage::FileUploadResponse { payload } => {
                 let payload = *payload;
                 match (payload.file.into_option(), payload.error.into_option()) {
@@ -754,9 +802,9 @@ impl DaemonClient {
         message: SessionInboundMessage,
         request_id: &str,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        let deadline = self.request_timeout;
-        self.request_with_timeout(message, request_id, deadline)
-            .await
+        let deadline = response_timeout(&message, self.request_timeout);
+        self.send(message).await?;
+        self.wait_for_response(request_id, deadline).await
     }
 
     /// [`Self::request`] with its own deadline, for requests the host may take longer to
@@ -768,7 +816,7 @@ impl DaemonClient {
         deadline: Duration,
     ) -> Result<SessionOutboundMessage, ClientError> {
         self.send(message).await?;
-        self.next_response_within(request_id, deadline).await
+        self.wait_for_response(request_id, Some(deadline)).await
     }
 
     /// Waits for the next session message correlated with `request_id`
@@ -778,14 +826,14 @@ impl DaemonClient {
         &mut self,
         request_id: &str,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        let deadline = self.request_timeout;
-        self.next_response_within(request_id, deadline).await
+        self.wait_for_response(request_id, Some(self.request_timeout))
+            .await
     }
 
-    async fn next_response_within(
+    async fn wait_for_response(
         &mut self,
         request_id: &str,
-        deadline: Duration,
+        deadline: Option<Duration>,
     ) -> Result<SessionOutboundMessage, ClientError> {
         let result = self.read_response_within(request_id, deadline).await;
         self.note_transport(result)
@@ -794,13 +842,13 @@ impl DaemonClient {
     async fn read_response_within(
         &mut self,
         request_id: &str,
-        deadline: Duration,
+        deadline: Option<Duration>,
     ) -> Result<SessionOutboundMessage, ClientError> {
         let reader = self
             .reader
             .as_mut()
             .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-        timeout(deadline, async {
+        let response = async {
             loop {
                 let Some(incoming) = reader.next().await else {
                     return Err(ClientError::closed(
@@ -838,11 +886,17 @@ impl DaemonClient {
                     | Message::Frame(_) => {}
                 }
             }
-        })
-        .await
-        .map_err(|_| ClientError::Timeout {
-            message: format!("daemon request {request_id} timed out"),
-        })?
+        };
+        match deadline {
+            Some(duration) => {
+                timeout(duration, response)
+                    .await
+                    .map_err(|_| ClientError::Timeout {
+                        message: format!("daemon request {request_id} timed out"),
+                    })?
+            }
+            None => response.await,
+        }
     }
 
     pub async fn close(mut self) {
@@ -914,14 +968,13 @@ fn iso8601_now() -> String {
     )
 }
 
-/// Upstream `extractCorrelatedResponseIdentity`
-/// (`packages/client/src/daemon-client-core.ts`): `rpc_error` and
-/// `*_response` / `*.response` / `*/response` session messages answer requests.
-fn is_response_message_type(message_type: &str) -> bool {
-    message_type == "rpc_error"
-        || message_type.ends_with("_response")
-        || message_type.ends_with(".response")
-        || message_type.ends_with("/response")
+fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Option<Duration> {
+    match message {
+        // Upstream waits for queued checkout and teardown until the response or disconnect.
+        SessionInboundMessage::ArchiveWorkspace { .. } => None,
+        SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
+        _ => Some(default),
+    }
 }
 
 /// Classifies a text frame received while `request_id` is pending.
@@ -1279,6 +1332,26 @@ mod tests {
             payload["features"] = features;
         }
         serde_json::from_value(payload).expect("server_info decodes")
+    }
+
+    #[test]
+    fn workspace_and_fork_deadlines_match_upstream() {
+        let default = Duration::from_secs(9);
+        assert_eq!(
+            response_timeout(&crate::archive_workspace_request("r", "w", false), default),
+            None
+        );
+        assert_eq!(
+            response_timeout(
+                &crate::agent_fork_context_request("r", "a", None, None),
+                default
+            ),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            response_timeout(&crate::workspace_archive_undo_request("r", "w"), default),
+            Some(default)
+        );
     }
 
     #[test]

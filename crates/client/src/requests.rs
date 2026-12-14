@@ -2,12 +2,112 @@
 //! messages upstream's `DaemonClient` sends (`packages/client/src/daemon-client-core.ts`).
 
 use paseo_protocol::{
-    AgentConfigApply, AgentConfigApplyRequestPayload, CheckoutCommitRequestPayload,
-    DirectorySyncRequest, GetProvidersSnapshotRequestPayload, ListProviderCatalogRequestPayload,
-    ProviderControlsListRequestPayload, ProviderDraftConfig, RequiredNullable,
-    SessionInboundMessage, SetAgentModeRequestPayload, SetAgentModelRequestPayload,
-    SetAgentThinkingRequestPayload, UsageListReportsRequestPayload,
+    AgentConfigApply, AgentConfigApplyRequestPayload, AgentTimelineCursor,
+    CheckoutCommitRequestPayload, DirectorySyncRequest, GetProvidersSnapshotRequestPayload,
+    ListProviderCatalogRequestPayload, ProviderControlsListRequestPayload, ProviderDraftConfig,
+    RequiredNullable, SessionInboundMessage, SetAgentModeRequestPayload,
+    SetAgentModelRequestPayload, SetAgentThinkingRequestPayload, SubscribeRequest,
+    UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelDefinition,
+    WorkspaceLabelSyncCursor,
 };
+
+/// Pass `None` to clear the title override.
+pub fn workspace_title_set_request(
+    request_id: &str,
+    workspace_id: &str,
+    title: Option<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceTitleSet {
+        workspace_id: workspace_id.to_owned(),
+        title: title.into(),
+        request_id: request_id.to_owned(),
+    }
+}
+
+pub fn workspace_clear_attention_request(
+    request_id: &str,
+    workspace_id: impl Into<WorkspaceIds>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceClearAttention {
+        workspace_id: workspace_id.into(),
+        request_id: request_id.to_owned(),
+    }
+}
+
+pub fn workspace_mark_unread_request(
+    request_id: &str,
+    workspace_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceMarkUnread {
+        workspace_id: workspace_id.to_owned(),
+        request_id: request_id.to_owned(),
+    }
+}
+
+/// Use [`crate::DaemonClient::subscribe_request`] to observe subsequent catalog changes.
+pub fn workspace_label_list_request(
+    request_id: &str,
+    subscribe: Option<SubscribeRequest>,
+    sync: Option<WorkspaceLabelSyncCursor>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceLabelList {
+        request_id: request_id.to_owned(),
+        subscribe,
+        sync,
+    }
+}
+
+pub fn workspace_label_assignment_set_request(
+    request_id: &str,
+    workspace_id: &str,
+    label: WorkspaceLabelDefinition,
+    assigned: bool,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceLabelAssignmentSet {
+        request_id: request_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        label,
+        assigned,
+    }
+}
+
+/// Upstream `archiveWorkspace` sends `force` only when explicitly enabled.
+pub fn archive_workspace_request(
+    request_id: &str,
+    workspace_id: &str,
+    force: bool,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ArchiveWorkspace {
+        workspace_id: workspace_id.to_owned(),
+        force: force.then_some(true),
+        request_id: request_id.to_owned(),
+    }
+}
+
+pub fn workspace_archive_undo_request(
+    request_id: &str,
+    workspace_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceArchiveUndo {
+        workspace_id: workspace_id.to_owned(),
+        request_id: request_id.to_owned(),
+    }
+}
+
+/// Omit both boundaries to fork an in-flight turn.
+pub fn agent_fork_context_request(
+    request_id: &str,
+    agent_id: &str,
+    boundary_cursor: Option<AgentTimelineCursor>,
+    boundary_message_id: Option<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::AgentForkContext {
+        agent_id: agent_id.to_owned(),
+        boundary_cursor,
+        boundary_message_id: boundary_message_id.filter(|id| !id.is_empty()),
+        request_id: request_id.to_owned(),
+    }
+}
 
 /// `workspace.pin.set.request` (upstream `setWorkspacePinned`).
 pub fn workspace_pin_set_request(
@@ -214,6 +314,93 @@ mod tests {
     fn wire(message: SessionInboundMessage) -> Value {
         let text = encode_ws_inbound(&WSInboundMessage::Session { message }).expect("encodes");
         serde_json::from_str::<Value>(&text).expect("json")["message"].clone()
+    }
+
+    #[test]
+    fn workspace_and_fork_builders_match_upstream_frames() {
+        for (action, message) in [
+            (
+                "workspace_title_set",
+                workspace_title_set_request("title-1", "w1", Some("Review".into())),
+            ),
+            (
+                "workspace_clear_attention",
+                workspace_clear_attention_request("read-1", vec!["w1".to_owned(), "w2".to_owned()]),
+            ),
+            (
+                "workspace_mark_unread",
+                workspace_mark_unread_request("unread-1", "w1"),
+            ),
+            (
+                "workspace_label_list",
+                workspace_label_list_request(
+                    "labels-1",
+                    Some(SubscribeRequest {
+                        subscription_id: None,
+                    }),
+                    Some(WorkspaceLabelSyncCursor {
+                        generation: "g1".into(),
+                        after_seq: 1,
+                    }),
+                ),
+            ),
+            (
+                "workspace_label_assignment_set",
+                workspace_label_assignment_set_request(
+                    "assign-1",
+                    "w1",
+                    WorkspaceLabelDefinition {
+                        name: "Review".into(),
+                        color: paseo_protocol::WorkspaceLabelColor::Violet,
+                    },
+                    true,
+                ),
+            ),
+            (
+                "archive_workspace",
+                archive_workspace_request("archive-1", "w1", true),
+            ),
+            (
+                "workspace_archive_undo",
+                workspace_archive_undo_request("undo-1", "w1"),
+            ),
+            (
+                "agent_fork_context",
+                agent_fork_context_request(
+                    "fork-1",
+                    "a1",
+                    Some(AgentTimelineCursor {
+                        epoch: "e1".into(),
+                        seq: 42,
+                    }),
+                    Some("m1".into()),
+                ),
+            ),
+        ] {
+            let path = format!(
+                "{}/../../tests/fixtures/protocol/{action}_request.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let expected: Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect(action)).unwrap();
+            assert_eq!(wire(message), expected["message"], "{action}");
+        }
+        assert_eq!(
+            wire(workspace_title_set_request("r", "w", None)),
+            json!({"type":"workspace.title.set.request","workspaceId":"w","title":null,"requestId":"r"})
+        );
+        assert_eq!(
+            wire(workspace_clear_attention_request("r", "w"))["workspaceId"],
+            "w"
+        );
+        assert_eq!(
+            wire(archive_workspace_request("r", "w", false)),
+            json!({"type":"archive_workspace_request","workspaceId":"w","requestId":"r"})
+        );
+        assert_eq!(
+            wire(agent_fork_context_request("r", "a", None, None)),
+            json!({"type":"agent.fork_context.request","agentId":"a","requestId":"r"})
+        );
     }
 
     #[test]
