@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use paseo_client::{set_agent_mode_request, set_agent_thinking_request};
@@ -12,6 +15,177 @@ use crate::output::{CliError, QuietId, print_output, print_table};
 
 fn id_arg() -> Arg {
     Arg::new("id").help("Agent ID (or prefix)")
+}
+
+pub(super) fn open_command() -> Command {
+    Command::new("open")
+        .about("Open an existing agent in Paseo Desktop")
+        .arg(id_arg().value_name("agent-id").help("Existing agent ID"))
+        .arg(
+            Arg::new("server")
+                .long("server")
+                .value_name("server-id")
+                .help("Server ID (defaults to the local daemon)"),
+        )
+}
+
+pub(super) async fn open(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let id = args
+        .get_one::<String>("id")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| CliError::new("MISSING_AGENT_ID", "Agent ID is required."))?;
+    let (server, agent) = match args.get_one::<String>("server").map(|v| v.trim()) {
+        Some(server) if !server.is_empty() => (server.to_owned(), id.to_owned()),
+        _ => resolve_open_target(global, id).await?,
+    };
+    launch_desktop(&agent_url(&server, &agent))?;
+    let data = json!({"serverId": server, "agentId": agent, "status": "opened"});
+    print_output(&data, QuietId::Field("agentId"), || {
+        print_table(
+            &[("AGENT ID", 0), ("SERVER ID", 0), ("STATUS", 0)],
+            &[vec![agent, server, "opened".to_owned()]],
+        )
+    })
+}
+
+async fn resolve_open_target(
+    global: &GlobalOptions,
+    id: &str,
+) -> Result<(String, String), CliError> {
+    let unavailable = || {
+        CliError::new(
+            "SERVER_ID_UNAVAILABLE",
+            "The daemon did not report a server ID.",
+        )
+    };
+    let mut client = connect(global).await.map_err(|err| {
+        // The protocol requires serverId, so a missing field fails during the handshake.
+        if err.message.starts_with("invalid daemon handshake frame:")
+            && err.message.contains("missing field `serverId`")
+        {
+            unavailable()
+        } else {
+            err
+        }
+    })?;
+    let server = client.server_info().server_id.as_str().trim().to_owned();
+    let result = if server.is_empty() {
+        Err(unavailable())
+    } else {
+        resolve_agent(&mut client, id)
+            .await
+            .map(|agent| (server, agent.id))
+            .map_err(|err| {
+                if err.code == "AGENT_NOT_FOUND" {
+                    err.with_details(r#"Use "paseo ls" to list available agents"#)
+                } else {
+                    CliError::new(
+                        "OPEN_FAILED",
+                        format!("Failed to open agent: {}", err.message),
+                    )
+                }
+            })
+    };
+    client.close().await;
+    result
+}
+
+fn agent_url(server: &str, agent: &str) -> String {
+    fn encode_component(value: &str) -> String {
+        use std::fmt::Write;
+        let mut encoded = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                encoded.push(char::from(byte));
+            } else {
+                write!(encoded, "%{byte:02X}").expect("writing to a String cannot fail");
+            }
+        }
+        encoded
+    }
+    format!(
+        "paseo://h/{}/agent/{}",
+        encode_component(server),
+        encode_component(agent)
+    )
+}
+
+fn desktop_app() -> Option<PathBuf> {
+    let (system, user): (&[&str], Option<PathBuf>) = match std::env::consts::OS {
+        "macos" => (
+            &["/Applications/Paseo.app"],
+            std::env::home_dir().map(|p| p.join("Applications/Paseo.app")),
+        ),
+        "linux" => (
+            &["/usr/bin/Paseo", "/opt/Paseo/Paseo"],
+            std::env::home_dir().map(|p| p.join("Applications/Paseo.AppImage")),
+        ),
+        "windows" => (
+            &[],
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(p).join("Programs/Paseo/Paseo.exe")),
+        ),
+        _ => return None,
+    };
+    system
+        .iter()
+        .map(PathBuf::from)
+        .chain(user)
+        .find(|path| path.exists())
+}
+
+fn launch_plan<'a>(macos: bool, app: &'a Path, url: &'a str) -> (&'a OsStr, Vec<&'a OsStr>) {
+    if macos {
+        (
+            OsStr::new("open"),
+            vec![
+                "-n".as_ref(),
+                "-g".as_ref(),
+                "-a".as_ref(),
+                app.as_os_str(),
+                "--args".as_ref(),
+                url.as_ref(),
+            ],
+        )
+    } else {
+        (app.as_os_str(), vec![url.as_ref()])
+    }
+}
+
+fn launch_desktop(url: &str) -> Result<(), CliError> {
+    if std::env::var_os("PASEO_DESKTOP_CLI").as_deref() == Some(OsStr::new("1")) {
+        return Err(CliError::unknown(
+            "Cannot open Paseo Desktop while running in desktop CLI passthrough mode.",
+        ));
+    }
+    let app = desktop_app().ok_or_else(|| CliError::unknown("Paseo desktop app not found. Install it from https://github.com/getpaseo/paseo/releases"))?;
+    let (program, args) = launch_plan(cfg!(target_os = "macos"), &app, url);
+    let mut command = ProcessCommand::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .env_remove("ELECTRON_NO_ATTACH_CONSOLE")
+        .env_remove("PASEO_NODE_ENV");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        command.creation_flags(0x00000008 | 0x00000200);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| CliError::unknown(err.to_string()))
 }
 
 pub(super) fn inspect_command() -> Command {
@@ -458,6 +632,36 @@ fn inspect(a: &AgentSnapshot) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_url_encodes_each_utf8_component() {
+        assert_eq!(
+            agent_url("a/Z ?#%", "猫+&:="),
+            "paseo://h/a%2FZ%20%3F%23%25/agent/%E7%8C%AB%2B%26%3A%3D"
+        );
+        assert_eq!(
+            agent_url("Az09", "-_.!~*'()"),
+            "paseo://h/Az09/agent/-_.!~*'()"
+        );
+    }
+
+    #[test]
+    fn desktop_launch_arguments() {
+        let url = "paseo://h/server/agent/id";
+        let app = Path::new("/My Apps/Paseo.app");
+        let (program, args) = launch_plan(true, app, url);
+        assert_eq!(program, "open");
+        assert_eq!(
+            args,
+            ["-n", "-g", "-a", "/My Apps/Paseo.app", "--args", url].map(OsStr::new)
+        );
+        for app in ["/usr/bin/Paseo", r"C:\Programs\Paseo\Paseo.exe"] {
+            let (program, args) = launch_plan(false, Path::new(app), url);
+            assert_eq!(program, app);
+            assert_eq!(args, [OsStr::new(url)]);
+        }
+    }
+
     #[test]
     fn labels_preserve_values_and_replace_duplicates() {
         let labels = parse_labels(["x=old, , y = a=b , ", " x =new,empty="].into_iter()).unwrap();

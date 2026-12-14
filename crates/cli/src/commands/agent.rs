@@ -42,6 +42,7 @@ pub fn command() -> Command {
         .arg_required_else_help(true)
         .subcommands(shortcut_commands())
         .subcommand(reload_command())
+        .subcommand(agent_manage::open_command())
         .subcommand(agent_manage::mode_command())
         .subcommand(agent_manage::update_command())
 }
@@ -487,6 +488,7 @@ pub async fn run_shortcut(
         "reload" => reload_agent(submatches, global).await,
         "stop" => stop_agent(submatches, global).await,
         "wait" => wait_agent(submatches, global).await,
+        "open" => agent_manage::open(submatches, global).await,
         "inspect" | "mode" | "update" => agent_manage::run(name, submatches, global).await,
         "logs" | "attach" => agent_stream::run(name, submatches, global).await,
         _ => Err(CliError::unknown("unknown agent subcommand")),
