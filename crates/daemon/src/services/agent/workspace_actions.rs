@@ -1,0 +1,566 @@
+//! Agent-side workspace actions. Ownership is by workspace ID even when
+//! several workspaces share one checkout.
+
+use super::*;
+use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
+use crate::services::workspace::{iso8601_to_unix_ms, status_priority as workspace_priority};
+use paseo_core::agent_storage::{AgentStatus as Status, AttentionReason as Reason};
+use paseo_protocol::WorkspaceStatus;
+
+/// Only run before the first session can start. Approval handles belong to the
+/// previous provider process and cannot be answered after a daemon restart.
+pub(super) fn reconcile_startup_status(storage: &AgentStorage) {
+    let records = match storage.list_all() {
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("failed to load agents for startup recovery: {error}");
+            return;
+        }
+    };
+    for record in records {
+        if record.attention_reason.as_option() != Some(&Reason::Permission)
+            && !matches!(record.last_status, Status::Running | Status::Initializing)
+        {
+            continue;
+        }
+        if let Err(error) = storage.update_with(&record.id, |record| {
+            if record.attention_reason.as_option() == Some(&Reason::Permission) {
+                set_attention(record, None, "");
+            }
+            // Upstream restart-recovery.prepareStartup closes stale sessions.
+            // This is not a turn completion and must not generate attention.
+            if matches!(record.last_status, Status::Running | Status::Initializing) {
+                record.last_status = Status::Closed;
+            }
+        }) {
+            eprintln!(
+                "failed to reconcile agent {} at startup: {error}",
+                record.id
+            );
+        }
+    }
+}
+
+fn visible(record: &StoredAgentRecord) -> bool {
+    record.internal != Some(true) && record.archived_at.as_option().is_none()
+}
+
+fn parent_id(record: &StoredAgentRecord) -> Option<&str> {
+    record
+        .labels
+        .get("paseo.parent-agent-id")
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+}
+
+// The parent chain ends at a missing parent or a workspace boundary. A cycle
+// has no workspace root and contributes no status, even if a member runs.
+fn workspace_root<'a>(
+    mut record: &'a StoredAgentRecord,
+    agents: &HashMap<&str, &'a StoredAgentRecord>,
+) -> Option<&'a StoredAgentRecord> {
+    let mut seen = HashSet::new();
+    while let Some(parent) = parent_id(record).and_then(|id| agents.get(id)) {
+        if parent.workspace_id != record.workspace_id {
+            break;
+        }
+        if !seen.insert(&record.id) {
+            return None;
+        }
+        record = parent;
+    }
+    Some(record)
+}
+
+pub(super) fn bucket(record: &StoredAgentRecord) -> WorkspaceStatus {
+    let reason = record.attention_reason.as_option();
+    let unread = record.requires_attention == Some(true);
+    if reason == Some(&Reason::Permission) {
+        WorkspaceStatus::NeedsInput
+    } else if unread && reason == Some(&Reason::Error) {
+        WorkspaceStatus::Failed
+    } else if record.last_status == Status::Running {
+        WorkspaceStatus::Running
+    } else if unread {
+        WorkspaceStatus::Attention
+    } else {
+        WorkspaceStatus::Done
+    }
+}
+
+/// Compare under the same storage lock used for the write. A second
+/// turn_started or a provider session ID update needs no workspace event.
+pub(super) async fn update_activity(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    update: impl FnOnce(&mut StoredAgentRecord) + Send + 'static,
+) -> Option<StoredAgentRecord> {
+    let storage = inner.storage.clone();
+    let id = agent_id.to_owned();
+    let (record, changed) = tokio::task::spawn_blocking(move || {
+        let mut changed = false;
+        let record = storage
+            .update_with(&id, |record| {
+                let previous = bucket(record);
+                update(record);
+                changed = previous != bucket(record);
+            })
+            .ok()??;
+        Some((record, changed))
+    })
+    .await
+    .ok()??;
+    broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
+    if changed
+        && visible(&record)
+        && record.background != Some(true)
+        && let Some(id) = &record.workspace_id
+    {
+        inner.workspace_updates.publish_agent_status(id).await;
+    }
+    Some(record)
+}
+
+/// The actor mirrors pending permission state into the shared record before
+/// publishing. All workspace reads, including restart, use the same snapshot.
+pub(crate) fn workspace_statuses(
+    storage: &AgentStorage,
+) -> io::Result<HashMap<String, (WorkspaceStatus, String)>> {
+    let records = storage.list_active()?;
+    let agents: HashMap<_, _> = records
+        .iter()
+        .filter(|agent| visible(agent) && agent.background != Some(true))
+        .map(|agent| (agent.id.as_str(), agent))
+        .collect();
+    let mut result = HashMap::new();
+    for agent in agents.values() {
+        let Some(workspace_id) = &agent.workspace_id else {
+            continue;
+        };
+        let Some(root) = workspace_root(agent, &agents) else {
+            continue;
+        };
+        let status = if root.id == agent.id {
+            bucket(agent)
+        } else if agent.last_status == Status::Running {
+            WorkspaceStatus::Running
+        } else {
+            continue;
+        };
+        let timestamp = agent
+            .attention_timestamp
+            .as_option()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&agent.updated_at);
+        let (winning, entered_at) = result
+            .entry(workspace_id.clone())
+            .or_insert((WorkspaceStatus::Done, String::new()));
+        if workspace_priority(status) < workspace_priority(*winning)
+            || (status == *winning && timestamp > entered_at)
+        {
+            *winning = status;
+            entered_at.clone_from(timestamp);
+        }
+    }
+    Ok(result)
+}
+
+fn next_updated_at(record: &StoredAgentRecord) -> String {
+    let previous = iso8601_to_unix_ms(&record.updated_at).unwrap_or_default();
+    iso8601_utc_from_unix_ms(unix_time_ms().max(previous + 1))
+}
+
+pub(super) fn set_attention(
+    record: &mut StoredAgentRecord,
+    reason: Option<Reason>,
+    timestamp: &str,
+) {
+    record.requires_attention = Some(reason.is_some());
+    record.attention_reason =
+        reason.map_or(StoredOptionalNullable::Null, StoredOptionalNullable::Value);
+    record.attention_timestamp = if reason.is_some() {
+        StoredOptionalNullable::Value(timestamp.to_owned())
+    } else {
+        StoredOptionalNullable::Null
+    };
+}
+
+/// Upstream agent-manager.ts raises a notification on running -> idle or a
+/// new error. A read error remains in the error lifecycle without a red dot.
+pub(super) fn apply_status(record: &mut StoredAgentRecord, status: Status, now: &str) {
+    let previous = std::mem::replace(&mut record.last_status, status);
+    if !visible(record)
+        || record.background == Some(true)
+        || record.attention_reason.as_option() == Some(&Reason::Permission)
+    {
+        return;
+    }
+    match status {
+        Status::Idle if previous == Status::Running && record.requires_attention != Some(true) => {
+            set_attention(record, Some(Reason::Finished), now)
+        }
+        Status::Error if previous != Status::Error => {
+            set_attention(record, Some(Reason::Error), now)
+        }
+        Status::Running if record.attention_reason.as_option() == Some(&Reason::Error) => {
+            set_attention(record, None, now)
+        }
+        _ => {}
+    }
+}
+
+fn unread_reason(record: &StoredAgentRecord) -> Option<Reason> {
+    if !visible(record)
+        || record.background == Some(true)
+        || record.requires_attention == Some(true)
+    {
+        return None;
+    }
+    match record.last_status {
+        Status::Closed | Status::Idle => Some(Reason::Finished),
+        Status::Error => Some(Reason::Error),
+        _ => None,
+    }
+}
+
+fn clearable(record: &StoredAgentRecord) -> bool {
+    visible(record)
+        && record.requires_attention == Some(true)
+        && record.attention_reason.as_option() != Some(&Reason::Permission)
+}
+
+enum Mutation {
+    MarkUnread,
+    Clear,
+    Archive(String),
+    Restore(String),
+}
+
+impl Mutation {
+    fn apply(&self, record: &mut StoredAgentRecord) -> bool {
+        match self {
+            Self::MarkUnread => {
+                let Some(reason) = unread_reason(record) else {
+                    return false;
+                };
+                let now = next_updated_at(record);
+                set_attention(record, Some(reason), &now);
+                record.updated_at = now;
+            }
+            Self::Clear if clearable(record) => {
+                let now = next_updated_at(record);
+                set_attention(record, None, &now);
+                record.updated_at = now;
+            }
+            Self::Archive(stamp) if record.archived_at.as_option().is_none() => {
+                record.archived_at = StoredOptionalNullable::Value(stamp.clone());
+                if stamp > &record.updated_at {
+                    record.updated_at.clone_from(stamp);
+                }
+                if matches!(record.last_status, Status::Running | Status::Initializing) {
+                    record.last_status = Status::Idle;
+                }
+                set_attention(record, None, stamp);
+            }
+            Self::Restore(stamp) if record.archived_at.as_option() == Some(stamp) => {
+                record.archived_at = StoredOptionalNullable::Null;
+                record.updated_at = iso8601_utc_now();
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl AgentService {
+    async fn workspace_records(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<StoredAgentRecord>, String> {
+        let storage = self.inner.storage.clone();
+        let id = workspace_id.to_owned();
+        tokio::task::spawn_blocking(move || storage.list_by_workspace(&id))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(io_error_message)
+    }
+
+    pub(crate) async fn mark_workspace_unread(&self, workspace_id: &str) -> Result<String, String> {
+        let records = self.workspace_records(workspace_id).await?;
+        let agents: HashMap<_, _> = records
+            .iter()
+            .filter(|record| visible(record))
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+        let id = {
+            let state = self.inner.state.lock().await;
+            agents
+                .values()
+                .filter(|record| unread_reason(record).is_some())
+                .filter(|record| !has_pending_permissions(&state, &record.id))
+                .filter(|record| {
+                    workspace_root(record, &agents).is_some_and(|root| root.id == record.id)
+                })
+                .min_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|record| record.id.clone())
+                .ok_or_else(|| {
+                    format!("Workspace has no read agent to mark unread: {workspace_id}")
+                })?
+        };
+        if !self
+            .mutate_workspace_agent(workspace_id, &id, Mutation::MarkUnread)
+            .await?
+        {
+            return Err(format!("Agent is no longer settled and read: {id}"));
+        }
+        Ok(id)
+    }
+
+    pub(crate) async fn clear_workspace_attention(
+        &self,
+        workspace_id: &str,
+        cleared_agent_ids: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for record in self
+            .workspace_records(workspace_id)
+            .await?
+            .into_iter()
+            .filter(clearable)
+        {
+            if self
+                .mutate_workspace_agent(workspace_id, &record.id, Mutation::Clear)
+                .await?
+            {
+                cleared_agent_ids.push(record.id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn archive_workspace_agents(
+        &self,
+        workspace_id: &str,
+        archived_at: &str,
+    ) -> Result<(), String> {
+        for record in self.workspace_records(workspace_id).await? {
+            if record.archived_at.as_option().is_none() {
+                self.mutate_workspace_agent(
+                    workspace_id,
+                    &record.id,
+                    Mutation::Archive(archived_at.to_owned()),
+                )
+                .await?;
+            }
+        }
+        // A concurrent storage deletion can make update_with return no record.
+        // Fail closed if any agent is still active after the lifecycle mutations.
+        if self
+            .workspace_records(workspace_id)
+            .await?
+            .iter()
+            .any(|record| record.archived_at.as_option().is_none())
+        {
+            return Err(format!(
+                "Agent teardown incomplete for workspace {workspace_id}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn restore_workspace_agents(
+        &self,
+        workspace_id: &str,
+        archived_at: &str,
+        allow_legacy_fallback: bool,
+    ) -> Result<(), String> {
+        let records = self.workspace_records(workspace_id).await?;
+        let legacy = allow_legacy_fallback
+            && !records.iter().any(|record| {
+                record
+                    .archived_at
+                    .as_option()
+                    .is_some_and(|stamp| stamp == archived_at)
+            });
+        for record in records {
+            let Some(stamp) = record.archived_at.into_option() else {
+                continue;
+            };
+            // Pre-0.15.3 archives used separate timestamps, up to one minute apart.
+            let within_minute = || {
+                iso8601_to_unix_ms(archived_at)
+                    .zip(iso8601_to_unix_ms(&stamp))
+                    .is_some_and(|(workspace, agent)| (0..=60_000).contains(&(workspace - agent)))
+            };
+            if stamp == archived_at || (legacy && within_minute()) {
+                self.mutate_workspace_agent(workspace_id, &record.id, Mutation::Restore(stamp))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn mutate_workspace_agent(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        mutation: Mutation,
+    ) -> Result<bool, String> {
+        let inner = &self.inner;
+        let lifecycle = agent_lifecycle_lock(inner.clone(), agent_id).await;
+        let guard = lifecycle.lock().await;
+        let result = self
+            .mutate_in_lifecycle(workspace_id, agent_id, mutation)
+            .await;
+        drop(guard);
+        release_agent_lifecycle_lock(inner.clone(), agent_id, &lifecycle).await;
+        result
+    }
+
+    async fn mutate_in_lifecycle(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        mutation: Mutation,
+    ) -> Result<bool, String> {
+        let inner = &self.inner;
+        if matches!(mutation, Mutation::Archive(_)) {
+            let session = inner
+                .sessions
+                .lock()
+                .await
+                .get(agent_id)
+                .map(|s| (s.commands.clone(), s.generation, s.torn_down.clone()));
+            if let Some((commands, generation, torn_down)) = session {
+                // Let the actor finish pending writes before stamping the record.
+                let _ = commands.send(SessionCommand::Archive).await;
+                wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+            }
+        } else if matches!(mutation, Mutation::MarkUnread | Mutation::Clear)
+            && has_pending_permissions(&*inner.state.lock().await, agent_id)
+        {
+            return Ok(false);
+        }
+        let storage = inner.storage.clone();
+        let agent_id = agent_id.to_owned();
+        let workspace_id = workspace_id.to_owned();
+        let updated = tokio::task::spawn_blocking(move || {
+            let mut changed = false;
+            storage
+                .update_with(&agent_id, |record| {
+                    changed = record.workspace_id.as_ref() == Some(&workspace_id)
+                        && mutation.apply(record);
+                })
+                .map(|record| record.filter(|_| changed))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(io_error_message)?;
+        if let Some(record) = updated {
+            broadcast_agent_upsert(inner.clone(), record, None).await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn has_pending_permissions(state: &AgentServiceState, agent_id: &str) -> bool {
+    state
+        .live
+        .get(agent_id)
+        .is_some_and(|live| !live.pending_permissions.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: &str = "2026-11-16T00:00:00.000Z";
+    const FINISH: &str = "2026-11-16T00:00:01.000Z";
+
+    fn agent(id: &str) -> StoredAgentRecord {
+        let mut agent = StoredAgentRecord::minimal(id, "claude", "/tmp/checkout", START);
+        agent.workspace_id = Some("workspace".to_owned());
+        agent
+    }
+
+    #[test]
+    fn attention_follows_turn_transitions_and_preserves_permissions() {
+        let mut record = agent("turn");
+        apply_status(&mut record, Status::Idle, START);
+        assert_eq!(bucket(&record), WorkspaceStatus::Done);
+        apply_status(&mut record, Status::Running, START);
+        apply_status(&mut record, Status::Idle, FINISH);
+        assert_eq!(bucket(&record), WorkspaceStatus::Attention);
+        apply_status(&mut record, Status::Error, FINISH);
+        assert_eq!(bucket(&record), WorkspaceStatus::Failed);
+        assert!(Mutation::Clear.apply(&mut record));
+        assert_eq!(bucket(&record), WorkspaceStatus::Done);
+        assert!(Mutation::MarkUnread.apply(&mut record));
+        assert_eq!(bucket(&record), WorkspaceStatus::Failed);
+        set_attention(&mut record, Some(Reason::Permission), FINISH);
+        assert!(!Mutation::Clear.apply(&mut record));
+        assert!(!Mutation::MarkUnread.apply(&mut record));
+        assert_eq!(bucket(&record), WorkspaceStatus::NeedsInput);
+    }
+
+    #[test]
+    fn workspace_status_uses_foreground_roots_and_running_descendants() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = AgentStorage::new(home.path().join("agents"));
+        let status = || {
+            workspace_statuses(&storage)
+                .unwrap()
+                .remove("workspace")
+                .unwrap()
+        };
+        let mut root = agent("root");
+        set_attention(&mut root, Some(Reason::Finished), FINISH);
+        storage.upsert(root.clone()).unwrap();
+        let mut child = agent("child");
+        child
+            .labels
+            .insert("paseo.parent-agent-id".into(), " root ".into());
+        set_attention(&mut child, Some(Reason::Permission), FINISH);
+        storage.upsert(child.clone()).unwrap();
+        let mut background = agent("background");
+        background.background = Some(true);
+        set_attention(&mut background, Some(Reason::Permission), FINISH);
+        storage.upsert(background).unwrap();
+        assert_eq!(status(), (WorkspaceStatus::Attention, FINISH.to_owned()));
+        child.last_status = Status::Running;
+        storage.upsert(child.clone()).unwrap();
+        assert_eq!(status().0, WorkspaceStatus::Running);
+        set_attention(&mut root, Some(Reason::Error), FINISH);
+        storage.upsert(root.clone()).unwrap();
+        assert_eq!(status().0, WorkspaceStatus::Failed);
+        root.workspace_id = Some("sibling".into());
+        storage.upsert(root.clone()).unwrap();
+        assert_eq!(status().0, WorkspaceStatus::NeedsInput);
+        root.workspace_id = Some("workspace".into());
+        root.labels
+            .insert("paseo.parent-agent-id".into(), "child".into());
+        storage.upsert(root).unwrap();
+        assert!(workspace_statuses(&storage).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_keeps_a_newer_update_and_restores_only_the_matching_stamp() {
+        let mut record = agent("archived");
+        record.last_status = Status::Running;
+        record.updated_at = FINISH.into();
+        set_attention(&mut record, Some(Reason::Permission), FINISH);
+        assert!(Mutation::Archive(START.into()).apply(&mut record));
+        assert_eq!(record.last_status, Status::Idle);
+        assert_eq!(record.updated_at, FINISH);
+        assert_eq!(record.requires_attention, Some(false));
+        assert!(record.attention_reason.is_null());
+        assert!(record.attention_timestamp.is_null());
+        assert!(!Mutation::Restore(FINISH.into()).apply(&mut record));
+        assert!(Mutation::Restore(START.into()).apply(&mut record));
+        assert!(record.archived_at.is_null());
+    }
+}

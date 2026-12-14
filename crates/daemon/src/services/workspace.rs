@@ -5,23 +5,29 @@
 //! project/workspace record creation, creation-receipt idempotency, and
 //! response payloads, plus `fetch_workspaces_request` with upstream
 //! filter/sort/page semantics and `workspace_update` subscriptions.
-//! Change-request worktree sources, initial-agent creation, caller-agent
-//! inheritance, and creation-progress subscriptions are outside the MVP and
-//! rejected with a stable `rpc_error` code.
+//! Embedded agents use the same Claude launch path as `agent.create.request`.
+//! Change-request worktree sources, caller-agent inheritance and creation-progress
+//! subscriptions remain outside the MVP.
 
+mod actions;
+mod archive;
+mod backing;
 mod canonical;
 mod creation;
 mod cursor;
 mod describe;
+mod labels;
 pub(crate) mod remote;
 mod runtime;
 pub(crate) mod worktree;
 
 use super::SharedRegistries;
+use super::agent::{AgentService, derive_initial_agent_title};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
+use paseo_core::agent_storage::AgentStorage;
 use paseo_core::get_pid_lock_info;
 use paseo_core::registry::{
     CheckoutPlacementInput, ProjectAllocationInput, ProjectRecord, ProjectRegistry,
@@ -34,9 +40,9 @@ use paseo_core::workspace_provisioning::{
 use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::workspace::WorkspaceDescriptor;
 use paseo_protocol::{
-    CreationFailedStage, CreationKind, CreationPhase, CreationSnapshot,
-    FetchWorkspacesRequestPayload, FetchWorkspacesResponsePayload, PageInfo, ProjectUpdatePayload,
-    RequiredNullable, SessionEventSubscription, SessionOutboundMessage,
+    AgentSnapshot, CreationFailedStage, CreationKind, CreationPhase, CreationSnapshot,
+    DaemonPermission, FetchWorkspacesRequestPayload, FetchWorkspacesResponsePayload, PageInfo,
+    ProjectUpdatePayload, RequiredNullable, SessionEventSubscription, SessionOutboundMessage,
     WorkspaceCreateRequestPayload, WorkspaceCreateResponsePayload, WorkspaceCreateSource,
     WorkspaceDirectoryFilter, WorkspaceProjectDescriptor, WorkspaceSortKey, WorkspaceUpdateKind,
 };
@@ -45,8 +51,10 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::router::{SessionContext, iso8601_utc_now};
 use crate::services::git::GitRuntimeService;
+pub(crate) use archive::ArchiveAction;
 use creation::{CreationRecord, CreationStore, SnapshotUpdate};
-use describe::{apply_git_snapshot, describe_workspace_record, status_priority};
+pub(crate) use describe::status_priority;
+use describe::{apply_git_snapshot, describe_workspace_record};
 
 /// Upstream `delivery.begin("workspaces", ...)` family (also the legacy slot).
 const WORKSPACES_SUBSCRIPTION_FAMILY: &str = "workspaces";
@@ -54,7 +62,7 @@ const MVP_UNSUPPORTED_CODE: &str = "mvp_unsupported";
 const MVP_UNSUPPORTED_MESSAGE: &str = "not supported by paseo-rs MVP";
 
 pub(crate) enum WorkspaceRequest {
-    Create(Box<WorkspaceCreateRequestPayload>),
+    Create(Box<WorkspaceCreateRequestPayload>, AgentService),
     Fetch(Box<FetchWorkspacesRequestPayload>),
 }
 
@@ -78,11 +86,37 @@ struct SubscriberSnapshot {
     delivered: bool,
 }
 
+#[derive(Default)]
+struct KeyedLocks(Mutex<HashMap<String, Weak<AsyncMutex<()>>>>);
+
+impl KeyedLocks {
+    async fn lock(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.0.lock().expect("workspace locks poisoned");
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            let entry = gates.entry(key).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(AsyncMutex::new(()));
+                *entry = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        gate.lock_owned().await
+    }
+}
+
 struct WorkspaceServiceInner {
     paseo_home: PathBuf,
     projects: ProjectRegistry,
     workspaces: WorkspaceRegistry,
     creations: CreationStore,
+    /// Acquired before operation_lock and held through embedded agent launch.
+    receipt_locks: KeyedLocks,
+    agents: AgentStorage,
+    labels: labels::WorkspaceLabels,
+    archives: archive::ArchiveOperations,
+    /// Preserve the entry time while the winning status remains unchanged.
+    status_history: Mutex<HashMap<String, (paseo_protocol::WorkspaceStatus, String)>>,
     /// Serializes create provision+broadcast against fetch subscribe+bootstrap
     /// so a concurrent create is either fully inside the bootstrap entries or
     /// fully after them, matching upstream's bootstrap coalescing outcome.
@@ -174,6 +208,11 @@ impl WorkspaceService {
         let service = Self {
             inner: Arc::new(WorkspaceServiceInner {
                 creations: CreationStore::new(&paseo_home),
+                receipt_locks: KeyedLocks::default(),
+                agents: AgentStorage::new(paseo_home.join("agents")),
+                labels: labels::WorkspaceLabels::new(&registries.workspaces),
+                archives: archive::ArchiveOperations::default(),
+                status_history: Mutex::default(),
                 projects: registries.projects.clone(),
                 workspaces: registries.workspaces.clone(),
                 paseo_home,
@@ -197,14 +236,39 @@ impl WorkspaceService {
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: WorkspaceRequest) {
         match message {
-            WorkspaceRequest::Create(payload) => self.handle_create(ctx, *payload).await,
+            WorkspaceRequest::Create(payload, agents) => {
+                self.handle_create(ctx, *payload, agents).await
+            }
             WorkspaceRequest::Fetch(payload) => self.handle_fetch(ctx, *payload).await,
         }
     }
 
-    async fn handle_create(&self, ctx: &SessionContext, payload: WorkspaceCreateRequestPayload) {
+    async fn handle_create(
+        &self,
+        ctx: &SessionContext,
+        payload: WorkspaceCreateRequestPayload,
+        agents: AgentService,
+    ) {
         let request_id = payload.request_id.clone();
+        if payload.agent.is_some()
+            && !ctx.has_any_permission(&[
+                DaemonPermission::WorkspaceWrite,
+                DaemonPermission::HubExecute,
+            ])
+        {
+            send_creation_error(
+                ctx,
+                request_id,
+                CreateError::coded("Session is not authorized to create an agent", "unknown"),
+            )
+            .await;
+            return;
+        }
         if let Some(error) = validate_create_request(&payload) {
+            if payload.agent.is_some() {
+                send_creation_error(ctx, request_id, error).await;
+                return;
+            }
             ctx.send_rpc_error(
                 request_id,
                 Some("workspace.create.request".to_owned()),
@@ -221,7 +285,7 @@ impl WorkspaceService {
         let inner = Arc::clone(&self.inner);
         let creator = ctx.clone();
         let creation =
-            tokio::spawn(async move { run_create_request(inner, creator, payload).await });
+            tokio::spawn(async move { run_create_request(inner, creator, payload, agents).await });
         if let Err(join_error) = creation.await {
             ctx.send_rpc_error(
                 request_id,
@@ -377,19 +441,66 @@ impl WorkspaceService {
     }
 }
 
+async fn send_creation_error(ctx: &SessionContext, request_id: String, error: CreateError) {
+    ctx.send_session(SessionOutboundMessage::WorkspaceCreateResponse {
+        payload: Box::new(WorkspaceCreateResponsePayload {
+            request_id,
+            workspace: RequiredNullable::null(),
+            setup_terminal_id: RequiredNullable::null(),
+            setup_skipped_reason: None,
+            agent: None,
+            creation: None,
+            error: RequiredNullable::value(error.message),
+            error_code: error.code,
+        }),
+    })
+    .await;
+}
+
 /// Provision an accepted `workspace.create.request`, fan the new workspace out, and reply.
 async fn run_create_request(
     inner: Arc<WorkspaceServiceInner>,
     ctx: SessionContext,
     payload: WorkspaceCreateRequestPayload,
+    agents: AgentService,
 ) {
     let request_id = payload.request_id.clone();
-    let _guard = inner.operation_lock.lock().await;
+    let identity = creation::identity_for(
+        "workspace",
+        payload.idempotency_key.as_deref().unwrap_or(&request_id),
+    );
+    let pending = if let Some(agent) = &payload.agent {
+        let receipt = WorkspaceAgentReceipt {
+            inner: inner.clone(),
+            identity: identity.clone(),
+        };
+        match agents
+            .prepare_workspace_prompt(&ctx, agent, receipt.clone())
+            .await
+        {
+            Ok(prompt) => Some((receipt, prompt)),
+            Err(error) => {
+                send_creation_error(&ctx, request_id, CreateError::coded(error, "unknown")).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    // A retry must see the final receipt, never mistake a live launch for
+    // an interrupted one. Wait outside the global provisioning lock.
+    let _receipt = inner.receipt_locks.lock(identity.clone()).await;
+    let provisioning = inner.operation_lock.lock().await;
     let provision_inner = Arc::clone(&inner);
-    let outcome =
-        tokio::task::spawn_blocking(move || run_create_flow(&provision_inner, &payload)).await;
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
+    let outcome = tokio::task::spawn_blocking(move || {
+        (
+            run_create_flow(&provision_inner, &payload, &identity),
+            payload,
+        )
+    })
+    .await;
+    let (outcome, payload) = match outcome {
+        Ok(result) => result,
         Err(join_error) => {
             ctx.send_rpc_error(
                 request_id,
@@ -403,24 +514,71 @@ async fn run_create_request(
     };
 
     match outcome {
-        Ok(mut success) => {
-            runtime::warm_descriptor(&inner.git, &mut success.descriptor).await;
-            if success.created {
-                broadcast_created(&inner, &ctx, &success.descriptor).await;
+        Ok(CreationOutcome {
+            mut snapshot,
+            created,
+        }) => {
+            let mut workspace = snapshot.workspace.clone();
+            if let Some(descriptor) = workspace.as_deref_mut() {
+                runtime::warm_descriptor(&inner.git, descriptor).await;
+                if created {
+                    let mut update = descriptor.clone();
+                    if payload.agent.is_some() {
+                        update.status = paseo_protocol::WorkspaceStatus::Running;
+                    }
+                    broadcast_created(&inner, &ctx, &update).await;
+                }
+            }
+            drop(provisioning);
+            if snapshot.phase == CreationPhase::WorkspaceReady
+                && let (Some((receipt, prompt)), Some(agent), Some(id), Some(descriptor)) = (
+                    pending,
+                    payload.agent,
+                    snapshot.agent_id.as_option(),
+                    workspace.as_deref(),
+                )
+            {
+                let result = agents
+                    .create_workspace_agent(
+                        agent,
+                        &payload.source,
+                        descriptor,
+                        id,
+                        &request_id,
+                        prompt,
+                    )
+                    .await;
+                let finished = receipt.finish(result).await;
+                // The initial Running upsert is provisional. An idle launch or
+                // a failed launch may never produce an agent status transition.
+                let publisher = WorkspaceUpdatePublisher {
+                    inner: inner.clone(),
+                };
+                publisher.publish_status(&descriptor.id, Some(&ctx)).await;
+                snapshot = match finished {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        send_creation_error(&ctx, request_id, CreateError::internal(error)).await;
+                        return;
+                    }
+                };
             }
             ctx.send_session(SessionOutboundMessage::WorkspaceCreateResponse {
                 payload: Box::new(WorkspaceCreateResponsePayload {
-                    agent: None,
-                    creation: Some(success.snapshot),
-                    workspace: RequiredNullable::value(Box::new(success.descriptor)),
+                    agent: snapshot.agent.clone(),
+                    setup_skipped_reason: snapshot.setup_skipped_reason.clone(),
+                    error: snapshot.error.clone(),
+                    error_code: snapshot.error_code.clone(),
+                    creation: Some(snapshot),
+                    workspace: RequiredNullable::from(workspace),
                     setup_terminal_id: RequiredNullable::null(),
-                    setup_skipped_reason: None,
-                    error: RequiredNullable::null(),
-                    error_code: None,
                     request_id,
                 }),
             })
             .await;
+        }
+        Err(error) if payload.agent.is_some() => {
+            send_creation_error(&ctx, request_id, error).await;
         }
         Err(error) => {
             ctx.send_rpc_error(
@@ -609,20 +767,41 @@ pub(crate) struct WorkspaceUpdatePublisher {
 }
 
 impl WorkspaceUpdatePublisher {
+    pub(crate) fn agent_storage(&self) -> AgentStorage {
+        self.inner.agents.clone()
+    }
+
+    pub(crate) fn creation_guard(&self, workspace_id: &str) -> tokio::sync::watch::Sender<()> {
+        self.inner.archives.track_creation(workspace_id)
+    }
+
     pub(crate) async fn publish_upsert(&self, workspace_id: &str) {
         // Read the checkout before taking the lock: a slow git read must not hold up
         // subscriptions or other upserts.
         if let Some(mut descriptor) = self.describe(workspace_id).await {
             runtime::warm_descriptor(&self.inner.git, &mut descriptor).await;
         }
+        self.publish_agent_status(workspace_id).await;
+    }
+
+    /// Status changes must not wait on git or trigger another forge refresh.
+    pub(crate) async fn publish_agent_status(&self, workspace_id: &str) {
+        self.publish_status(workspace_id, None).await;
+    }
+
+    async fn publish_status(&self, workspace_id: &str, creator: Option<&SessionContext>) {
         // Serialized against subscribe+bootstrap like a `workspace.create.request` fan-out, but
         // not against another creation's provisioning. The record is read again under the lock
         // so concurrent upserts of one workspace publish in order.
         let _guard = self.inner.publication_lock.lock().await;
         if let Some(mut descriptor) = self.describe(workspace_id).await {
             runtime::apply_cached_git(&self.inner.git, &mut descriptor);
-            announce_project(&self.inner, &descriptor.project_id).await;
-            fan_out_upsert(&self.inner, &descriptor, None).await;
+            if let Some(ctx) = creator {
+                broadcast_created(&self.inner, ctx, &descriptor).await;
+            } else {
+                announce_project(&self.inner, &descriptor.project_id).await;
+                fan_out_upsert(&self.inner, &descriptor, None).await;
+            }
         }
     }
 
@@ -636,7 +815,8 @@ impl WorkspaceUpdatePublisher {
                 return None;
             }
             let project = inner.projects.get(&workspace.project_id).ok().flatten();
-            Some(describe_workspace_record(&workspace, project.as_ref()))
+            let statuses = crate::services::agent::workspace_statuses(&inner.agents).ok()?;
+            Some(inner.describe_active(&workspace, project.as_ref(), &statuses))
         })
         .await
         .ok()
@@ -659,16 +839,6 @@ fn validate_create_request(payload: &WorkspaceCreateRequestPayload) -> Option<Cr
     if payload.internal == Some(true) {
         return Some(CreateError::invalid(
             "Public internal workspaces were removed; use background workspace creation.",
-        ));
-    }
-    if payload.agent.is_some() {
-        return Some(CreateError::unsupported(
-            "initial agent creation in workspace.create",
-        ));
-    }
-    if payload.first_agent_context.is_some() {
-        return Some(CreateError::unsupported(
-            "firstAgentContext in workspace.create",
         ));
     }
     if payload.caller_agent_id.is_some() {
@@ -755,16 +925,126 @@ fn matches_workspace_filter(
     true
 }
 
-struct CreateSuccess {
+struct CreationOutcome {
     snapshot: CreationSnapshot,
-    descriptor: WorkspaceDescriptor,
     created: bool,
+}
+
+/// The agent lifecycle commits its snapshot before dispatching the prompt. A crash
+/// during that dispatch leaves the receipt in flight, so replay cannot send it twice.
+#[derive(Clone)]
+pub(super) struct WorkspaceAgentReceipt {
+    inner: Arc<WorkspaceServiceInner>,
+    identity: String,
+}
+
+impl WorkspaceAgentReceipt {
+    async fn update(
+        self,
+        change: impl FnOnce(&Self, &mut CreationRecord) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<CreationSnapshot, String> {
+        tokio::task::spawn_blocking(move || {
+            let mut record = self
+                .inner
+                .creations
+                .read(&self.identity)?
+                .ok_or_else(|| std::io::Error::other("missing workspace creation receipt"))?;
+            change(&self, &mut record)?;
+            Ok::<_, std::io::Error>(record.snapshot)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("failed to update creation receipt: {error}"))
+    }
+
+    fn publish(&self, record: &mut CreationRecord, phase: CreationPhase) -> std::io::Result<()> {
+        creation::publish(
+            &self.inner.creations,
+            &self.identity,
+            record,
+            SnapshotUpdate {
+                phase: Some(phase),
+                ..SnapshotUpdate::default()
+            },
+        )
+    }
+
+    pub(super) async fn agent_ready(
+        self,
+        agent: AgentSnapshot,
+        has_prompt: bool,
+    ) -> Result<(), String> {
+        self.update(move |receipt, record| {
+            record.in_flight = has_prompt.then(|| "prompt".to_owned());
+            record.snapshot.agent = Some(Box::new(agent));
+            receipt.publish(record, CreationPhase::AgentReady)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn finish(
+        self,
+        result: Result<AgentSnapshot, String>,
+    ) -> Result<CreationSnapshot, String> {
+        self.update(move |receipt, record| {
+            let stage = record
+                .in_flight
+                .take()
+                .unwrap_or_else(|| "agent".to_owned());
+            match result {
+                Ok(agent) => {
+                    let started = !agent.last_user_message_at.is_null();
+                    record.snapshot.agent = Some(Box::new(agent));
+                    if started {
+                        receipt.publish(record, CreationPhase::PromptStarted)?;
+                    }
+                    receipt.publish(record, CreationPhase::Completed)
+                }
+                Err(error) => {
+                    let unknown =
+                        stage == "prompt"
+                            || record.snapshot.agent_id.as_option().is_some_and(|id| {
+                                !matches!(receipt.inner.agents.get(id), Ok(None))
+                            });
+                    publish_failure(
+                        &receipt.inner.creations,
+                        &receipt.identity,
+                        record,
+                        error,
+                        Some("unknown".to_owned()),
+                        &stage,
+                        unknown,
+                    )
+                }
+            }
+        })
+        .await
+    }
+}
+
+fn workspace_title(payload: &WorkspaceCreateRequestPayload) -> Option<String> {
+    if let Some(title) = payload
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(title.to_owned());
+    }
+    // An embedded agent replaces any client-supplied naming context.
+    let prompt = match &payload.agent {
+        Some(agent) => agent.fields.initial_prompt.as_deref(),
+        None => payload.first_agent_context.as_ref()?.prompt.as_deref(),
+    };
+    prompt.and_then(derive_initial_agent_title)
 }
 
 fn run_create_flow(
     inner: &WorkspaceServiceInner,
     payload: &WorkspaceCreateRequestPayload,
-) -> Result<CreateSuccess, CreateError> {
+    identity: &str,
+) -> Result<CreationOutcome, CreateError> {
     let directory_cwd = match &payload.source {
         WorkspaceCreateSource::Directory { path, .. } => Some(resolve_directory_path(path)),
         WorkspaceCreateSource::Worktree { .. } => None,
@@ -776,13 +1056,12 @@ fn run_create_flow(
         .unwrap_or_else(|| payload.request_id.clone());
     let intent = creation_intent(payload)?;
     let fingerprint = creation::digest_json(&intent);
-    let identity = creation::identity_for("workspace", &key);
     let store = &inner.creations;
     store.ensure_directory().map_err(|error| {
         CreateError::internal(format!("failed to create creations directory: {error}"))
     })?;
 
-    let mut record = store.read(&identity).map_err(|error| {
+    let mut record = store.read(identity).map_err(|error| {
         CreateError::internal(format!("failed to read creation receipt: {error}"))
     })?;
     if let Some(existing) = &record
@@ -790,7 +1069,11 @@ fn run_create_flow(
     {
         return Err(CreateError::coded(
             "workspace_request_key_conflict",
-            "workspace_request_key_conflict",
+            if payload.agent.is_some() {
+                "unknown"
+            } else {
+                "workspace_request_key_conflict"
+            },
         ));
     }
 
@@ -798,17 +1081,13 @@ fn run_create_flow(
         let completed = existing.snapshot.phase == CreationPhase::Completed;
         let outcome_unknown = existing.snapshot.outcome_unknown == Some(true);
         if completed || outcome_unknown {
-            let descriptor = existing
-                .snapshot
-                .workspace
-                .as_ref()
-                .map(|workspace| (**workspace).clone())
-                .ok_or_else(|| {
-                    CreateError::internal("completed creation receipt has no workspace")
-                })?;
-            return Ok(CreateSuccess {
+            if existing.snapshot.workspace.is_none() && payload.agent.is_none() {
+                return Err(CreateError::internal(
+                    "completed creation receipt has no workspace",
+                ));
+            }
+            return Ok(CreationOutcome {
                 snapshot: existing.snapshot.clone(),
-                descriptor,
                 created: false,
             });
         }
@@ -817,7 +1096,7 @@ fn run_create_flow(
             record.in_flight = None;
             publish_failure(
                 store,
-                &identity,
+                identity,
                 &mut record,
                 format!(
                     "{}_request_outcome_unknown",
@@ -830,6 +1109,12 @@ fn run_create_flow(
             .map_err(|error| {
                 CreateError::internal(format!("failed to update creation receipt: {error}"))
             })?;
+            if payload.agent.is_some() {
+                return Ok(CreationOutcome {
+                    snapshot: record.snapshot,
+                    created: false,
+                });
+            }
             return Err(CreateError::coded(
                 "workspace creation outcome is unknown; inspect the workspace before retrying",
                 "workspace_request_outcome_unknown",
@@ -840,15 +1125,28 @@ fn run_create_flow(
     let needs_provisioning = record
         .as_ref()
         .is_none_or(|existing| existing.snapshot.workspace.is_none());
-    if needs_provisioning
+    let provision_error = if payload
+        .agent
+        .as_ref()
+        .is_some_and(|agent| agent.fields.background.is_some())
+    {
+        Some(CreateError::coded(
+            "Configure background on the workspace, not its initial agent.",
+            "unknown",
+        ))
+    } else if needs_provisioning
         && let Some(cwd) = &directory_cwd
         && !std::fs::metadata(cwd).is_ok_and(|metadata| metadata.is_dir())
     {
-        return Err(CreateError::coded(
-            format!("Directory not found: {cwd}"),
-            "directory_not_found",
-        ));
-    }
+        let error =
+            CreateError::coded(format!("Directory not found: {cwd}"), "directory_not_found");
+        if payload.agent.is_none() {
+            return Err(error);
+        }
+        Some(error)
+    } else {
+        None
+    };
 
     let workspace_id = record
         .as_ref()
@@ -863,8 +1161,17 @@ fn run_create_flow(
         .unwrap_or_else(generate_workspace_id);
 
     if record.is_none() {
-        let initial = creation::initial_record(fingerprint.clone(), &key, workspace_id.clone());
-        store.write(&identity, &initial).map_err(|error| {
+        let mut initial = creation::initial_record(fingerprint.clone(), &key, workspace_id.clone());
+        if let Some(agent) = &payload.agent {
+            initial.snapshot.agent_id = RequiredNullable::value(
+                agent
+                    .agent_id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            );
+        }
+        store.write(identity, &initial).map_err(|error| {
             CreateError::internal(format!("failed to write creation receipt: {error}"))
         })?;
         record = Some(initial);
@@ -879,8 +1186,18 @@ fn run_create_flow(
         })?
         .is_some();
     store
-        .claim(&identity, "workspace", &workspace_id, claimed)
+        .claim(identity, "workspace", &workspace_id, claimed)
         .map_err(CreateError::internal)?;
+    if let Some(id) = record.snapshot.agent_id.as_option() {
+        let exists = inner
+            .agents
+            .get(id)
+            .map_err(|error| CreateError::internal(error.to_string()))?
+            .is_some();
+        store
+            .claim(identity, "agent", id, exists)
+            .map_err(|error| CreateError::coded(error, "unknown"))?;
+    }
 
     if record.snapshot.phase == CreationPhase::Failed {
         let phase = if record.snapshot.workspace.is_some() {
@@ -890,7 +1207,7 @@ fn run_create_flow(
         };
         creation::publish(
             store,
-            &identity,
+            identity,
             &mut record,
             SnapshotUpdate {
                 phase: Some(phase),
@@ -903,39 +1220,23 @@ fn run_create_flow(
         })?;
     }
 
-    if let Some(workspace) = record.snapshot.workspace.as_ref() {
-        let descriptor = (**workspace).clone();
-        creation::publish(
-            store,
-            &identity,
-            &mut record,
-            SnapshotUpdate {
-                phase: Some(CreationPhase::Completed),
-                ..SnapshotUpdate::default()
-            },
-        )
-        .map_err(|error| {
-            CreateError::internal(format!("failed to update creation receipt: {error}"))
-        })?;
-        return Ok(CreateSuccess {
-            snapshot: record.snapshot.clone(),
-            descriptor,
-            created: false,
-        });
+    if record.snapshot.workspace.is_some() {
+        return finish_provisioning(store, identity, record, false);
     }
 
     record.in_flight = Some("workspace".to_owned());
-    store.write(&identity, &record).map_err(|error| {
+    store.write(identity, &record).map_err(|error| {
         CreateError::internal(format!("failed to write creation receipt: {error}"))
     })?;
 
-    let provisioned = match (&payload.source, &directory_cwd) {
-        (WorkspaceCreateSource::Directory { project_id, .. }, Some(cwd)) => {
+    let provisioned = match (provision_error, &payload.source, &directory_cwd) {
+        (Some(error), _, _) => Err(error),
+        (None, WorkspaceCreateSource::Directory { project_id, .. }, Some(cwd)) => {
             provision_directory_workspace(
                 inner,
                 cwd,
                 project_id.as_deref(),
-                payload.title.as_deref(),
+                workspace_title(payload).as_deref(),
                 payload.metadata.as_ref(),
                 payload.background == Some(true),
                 &workspace_id,
@@ -950,16 +1251,25 @@ fn run_create_flow(
             record.in_flight = None;
             publish_failure(
                 store,
-                &identity,
+                identity,
                 &mut record,
                 error.message.clone(),
                 error.code.clone(),
                 "workspace",
-                true,
+                !matches!(
+                    error.code.as_deref(),
+                    Some("directory_not_found" | "source_required")
+                ),
             )
             .map_err(|write_error| {
                 CreateError::internal(format!("failed to update creation receipt: {write_error}"))
             })?;
+            if payload.agent.is_some() {
+                return Ok(CreationOutcome {
+                    snapshot: record.snapshot,
+                    created: false,
+                });
+            }
             return Err(error);
         }
     };
@@ -969,34 +1279,47 @@ fn run_create_flow(
     let descriptor = describe_workspace_record(&workspace_record, project_ref);
     creation::publish(
         store,
-        &identity,
+        identity,
         &mut record,
         SnapshotUpdate {
             phase: Some(CreationPhase::WorkspaceReady),
-            workspace: Some(descriptor.clone()),
+            workspace: Some(descriptor),
             ..SnapshotUpdate::default()
         },
     )
     .map_err(|error| {
         CreateError::internal(format!("failed to update creation receipt: {error}"))
     })?;
-    creation::publish(
-        store,
-        &identity,
-        &mut record,
-        SnapshotUpdate {
-            phase: Some(CreationPhase::Completed),
-            ..SnapshotUpdate::default()
-        },
-    )
+    finish_provisioning(store, identity, record, true)
+}
+
+fn finish_provisioning(
+    store: &CreationStore,
+    identity: &str,
+    mut record: CreationRecord,
+    created: bool,
+) -> Result<CreationOutcome, CreateError> {
+    if !record.snapshot.agent_id.is_null() && record.snapshot.agent.is_none() {
+        record.in_flight = Some("agent".to_owned());
+        store.write(identity, &record)
+    } else {
+        creation::publish(
+            store,
+            identity,
+            &mut record,
+            SnapshotUpdate {
+                phase: Some(CreationPhase::Completed),
+                ..SnapshotUpdate::default()
+            },
+        )
+    }
     .map_err(|error| {
         CreateError::internal(format!("failed to update creation receipt: {error}"))
     })?;
 
-    Ok(CreateSuccess {
-        snapshot: record.snapshot.clone(),
-        descriptor,
-        created: true,
+    Ok(CreationOutcome {
+        snapshot: record.snapshot,
+        created,
     })
 }
 
@@ -1031,7 +1354,7 @@ fn provision_worktree_source(
         branch_name: branch_name.clone().map(String::from),
         change_request: checkout_source.is_some() || github_pr_number.is_some(),
         workspace_id: workspace_id.to_owned(),
-        title: payload.title.clone(),
+        title: workspace_title(payload),
         metadata: payload.metadata.clone(),
         background: payload.background == Some(true),
     };
@@ -1081,7 +1404,7 @@ fn publish_failure(
     )
 }
 
-fn resolve_directory_path(path: &str) -> String {
+pub(super) fn resolve_directory_path(path: &str) -> String {
     let expanded = expand_tilde(path);
     let path = PathBuf::from(&expanded);
     let absolute = if path.is_absolute() {
@@ -1251,6 +1574,41 @@ fn derive_project_key_for_checkout(
     ))
 }
 
+impl WorkspaceServiceInner {
+    fn describe_active(
+        &self,
+        workspace: &WorkspaceRecord,
+        project: Option<&ProjectRecord>,
+        statuses: &HashMap<String, (paseo_protocol::WorkspaceStatus, String)>,
+    ) -> WorkspaceDescriptor {
+        let mut descriptor = describe_workspace_record(workspace, project);
+        descriptor.archiving_at = self.archives.archiving_at(&workspace.workspace_id);
+        let contribution = statuses.get(&workspace.workspace_id);
+        if let Some((status, _)) = contribution {
+            descriptor.status = *status;
+        }
+        // On first observation use the newest contributing timestamp. When
+        // clearing a higher priority status reveals another one, it starts now.
+        let mut history = self
+            .status_history
+            .lock()
+            .expect("workspace status history poisoned");
+        let previous = history
+            .entry(workspace.workspace_id.clone())
+            .or_insert_with(|| {
+                contribution
+                    .cloned()
+                    .unwrap_or_else(|| (descriptor.status, workspace.created_at.clone()))
+            });
+        if previous.0 != descriptor.status {
+            *previous = (descriptor.status, iso8601_utc_now());
+        }
+        descriptor.status_entered_at = Some(previous.1.clone());
+        descriptor.last_user_message_at = OptionalNullable::Null;
+        descriptor
+    }
+}
+
 struct ListingPage {
     entries: Vec<WorkspaceDescriptor>,
     empty_projects: Vec<WorkspaceProjectDescriptor>,
@@ -1312,17 +1670,15 @@ fn list_workspaces_blocking(
     let merged_filter = merged_subscription_filter(payload);
     let filter = merged_filter.as_ref();
     let mut entries: Vec<WorkspaceDescriptor> = Vec::new();
+    let statuses = crate::services::agent::workspace_statuses(&inner.agents).map_err(|error| {
+        ListingError::internal(format!("failed to read agent storage: {error}"))
+    })?;
     for workspace in &active {
         let project = projects_by_id.get(workspace.project_id.as_str()).copied();
-        let mut descriptor = describe_workspace_record(workspace, project);
+        let mut descriptor = inner.describe_active(workspace, project, &statuses);
         if let Some(snapshot) = inner.git.cached(&workspace.cwd) {
             apply_git_snapshot(&mut descriptor, &snapshot);
         }
-        // Directory-listing resolution: an empty workspace enters its initial
-        // `done` bucket at creation time, and lastUserMessageAt is always
-        // present (null without agents in the MVP).
-        descriptor.status_entered_at = Some(workspace.created_at.clone());
-        descriptor.last_user_message_at = OptionalNullable::Null;
         if matches_workspace_filter(
             &descriptor.id,
             &descriptor.project_id,

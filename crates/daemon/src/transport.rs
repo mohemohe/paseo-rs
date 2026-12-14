@@ -252,6 +252,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
         .finish_creations(SHUTDOWN_SOCKET_CLOSE_GRACE)
         .await;
 
+    runtime.services.workspace.finish_archives().await;
     runtime.services.shutdown_plugins().await;
 
     if let Some(heartbeat) = heartbeat {
@@ -364,6 +365,28 @@ async fn start_daemon_with_options(
             });
         }
     };
+    // Recover the two label files before advertising readiness or accepting clients.
+    let service_home = home.clone();
+    let startup = tokio::task::spawn_blocking(move || {
+        let services = DaemonServices::new(service_home, integrations);
+        services
+            .workspace
+            .check_labels()
+            .map_err(|error| DaemonError::Internal {
+                message: error.to_string(),
+            })?;
+        Ok(Arc::new(services))
+    })
+    .await
+    .map_err(join_error)
+    .and_then(|result| result);
+    let services = match startup {
+        Ok(services) => services,
+        Err(error) => {
+            cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+            return Err(error);
+        }
+    };
     let update_home = home.clone();
     let update_listen = format_actual_listen(local_addr);
     let update_server_id = acquisition.server_id.clone();
@@ -387,7 +410,6 @@ async fn start_daemon_with_options(
     }
 
     let server_info = Arc::new(build_server_info(&acquisition));
-    let services = Arc::new(DaemonServices::new(home.clone(), integrations));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
     let connections = Arc::new(AsyncMutex::new(JoinSet::new()));
@@ -765,6 +787,11 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
             (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
+            ("workspaceLabels".to_owned(), Value::Bool(true)),
+            ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
+            ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
+            ("agentForkContext".to_owned(), Value::Bool(true)),
+            ("agentForkContextCursor".to_owned(), Value::Bool(true)),
             // Upstream's agent composer: the provider catalogue, per-agent config changes,
             // option controls and uploaded image attachments (websocket-server.ts features).
             (PROVIDERS_SNAPSHOT_FEATURE.to_owned(), Value::Bool(true)),
@@ -1240,6 +1267,16 @@ async fn handle_text_message(
                 && ctx.allows_inbound(&message)
             {
                 connection.uploads.begin(request).await;
+                return true;
+            }
+            // Claim the daemon-owned operation synchronously, so a following undo
+            // always queues behind the archive, even on a multithreaded runtime.
+            if matches!(
+                message,
+                SessionInboundMessage::ArchiveWorkspace { .. }
+                    | SessionInboundMessage::WorkspaceArchiveUndo { .. }
+            ) {
+                crate::router::dispatch(Arc::clone(services), ctx.clone(), message).await;
                 return true;
             }
             while connection.request_tasks.try_join_next().is_some() {}

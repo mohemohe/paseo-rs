@@ -1,0 +1,83 @@
+//! The initial agent of a workspace shares the normal creation and launch path.
+
+use super::*;
+use crate::services::workspace::WorkspaceAgentReceipt;
+use paseo_protocol::{
+    UuidString, WorkspaceCreateSource, WorkspaceDescriptor, WorkspaceInitialAgent,
+};
+
+pub(in crate::services) struct WorkspacePrompt {
+    pub(super) prompt: prompt::AgentPrompt,
+    pub(super) receipt: WorkspaceAgentReceipt,
+}
+
+impl AgentService {
+    /// Resolve uploaded images before provisioning, as in session.ts handleWorkspaceCreation.
+    pub(in crate::services) async fn prepare_workspace_prompt(
+        &self,
+        ctx: &SessionContext,
+        agent: &WorkspaceInitialAgent,
+        receipt: WorkspaceAgentReceipt,
+    ) -> Result<WorkspacePrompt, String> {
+        register_agent_event_connection(self.inner.clone(), ctx).await;
+        let prompt = prompt::resolve_prompt(
+            self.inner.paseo_home.clone(),
+            agent
+                .fields
+                .initial_prompt
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            agent.fields.images.clone().unwrap_or_default(),
+            agent.attachments.clone().unwrap_or_default(),
+        )
+        .await?;
+        Ok(WorkspacePrompt { prompt, receipt })
+    }
+
+    pub(in crate::services) async fn create_workspace_agent(
+        &self,
+        agent: WorkspaceInitialAgent,
+        source: &WorkspaceCreateSource,
+        workspace: &WorkspaceDescriptor,
+        agent_id: &str,
+        request_id: &str,
+        prepared: WorkspacePrompt,
+    ) -> Result<AgentSnapshot, String> {
+        if workspace.workspace_directory.is_empty() {
+            return Err("Created workspace has no directory".to_owned());
+        }
+        let root = match source {
+            WorkspaceCreateSource::Directory { path, .. } => path,
+            WorkspaceCreateSource::Worktree { cwd, .. } => cwd
+                .as_ref()
+                .filter(|cwd| !cwd.is_empty())
+                .unwrap_or(&workspace.project_root_path),
+        };
+        let mut fields = agent.fields;
+        let resolved = crate::services::workspace::resolve_directory_path;
+        if !Path::new(&resolved(&fields.config.cwd)).starts_with(resolved(root)) {
+            return Err("Agent directory must be inside the workspace source".to_owned());
+        }
+        // resolveCreateAgentIntent selects the registered cwd for explicit workspaceId.
+        fields.config.cwd = workspace.workspace_directory.clone();
+        if fields.config.provider != "claude" {
+            return Err("provider not supported by paseo-rs MVP".to_owned());
+        }
+        let request = AgentCreateRequest {
+            fields,
+            agent_id: Some(UuidString::new(agent_id)?),
+            request_id: request_id.to_owned(),
+            workspace_id: Some(workspace.id.clone()),
+            idempotency_key: None,
+            worktree_name: None,
+            worktree: None,
+            git: None,
+            attachments: agent.attachments,
+            subscribe: None,
+        };
+        validate_create_request_supported(&request)?;
+        self.start_creation(request, Some(prepared)).await
+    }
+}

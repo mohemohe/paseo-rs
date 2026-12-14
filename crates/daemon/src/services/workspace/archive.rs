@@ -1,0 +1,496 @@
+//! Per-workspace archive/undo ordering, including cancellation before disk removal.
+//! The operation belongs to the daemon, so disconnecting cannot interrupt teardown.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use paseo_core::paths::normalize_path_for_identity;
+use paseo_core::registry::WorkspaceRecord;
+use paseo_protocol::{
+    ArchiveWorkspaceDirectoryLeftBehind, ArchiveWorkspaceResponsePayload, RequiredNullable,
+    SessionOutboundMessage, WorkspaceArchiveUndoResponsePayload, WorkspaceUpdateKind,
+};
+
+use super::{
+    SessionContext, WorkspaceService, backing, empty_projects_from_records, iso8601_utc_now,
+};
+use crate::services::{DaemonServices, agent::AgentService};
+use tokio::sync::{OwnedMutexGuard, watch};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ArchiveAction {
+    Archive { force: bool },
+    Undo,
+}
+
+#[derive(Clone)]
+enum Outcome {
+    Archived {
+        at: String,
+        removed: bool,
+        left: Option<ArchiveWorkspaceDirectoryLeftBehind>,
+    },
+    Canceled(String),
+    Restored,
+}
+
+type Completion = Shared<BoxFuture<'static, Result<Outcome, String>>>;
+
+struct Operation {
+    action: ArchiveAction,
+    canceled: Arc<AtomicBool>,
+    done: Completion,
+}
+
+#[derive(Default)]
+pub(super) struct ArchiveOperations {
+    pending: Mutex<HashMap<String, Operation>>,
+    started: Mutex<HashMap<String, String>>,
+    checkouts: super::KeyedLocks,
+    creations: Mutex<Vec<(String, watch::Receiver<()>)>>,
+}
+
+impl ArchiveOperations {
+    async fn lock_checkout(&self, record: &WorkspaceRecord) -> Result<OwnedMutexGuard<()>, String> {
+        let path = record
+            .worktree_root
+            .clone()
+            .unwrap_or_else(|| record.cwd.clone());
+        let key = tokio::task::spawn_blocking(move || normalize_path_for_identity(&path))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(self.checkouts.lock(key).await)
+    }
+
+    // Register before reading an explicit workspace or publishing a new one.
+    // Dropping the sender signals completion, including task cancellation.
+    pub(super) fn track_creation(&self, id: &str) -> watch::Sender<()> {
+        let (sender, receiver) = watch::channel(());
+        let mut creations = self.creations.lock().expect("agent creations poisoned");
+        creations.retain(|(_, old)| old.has_changed().is_ok());
+        creations.push((id.to_owned(), receiver));
+        sender
+    }
+
+    async fn drain_prior_creations(&self, id: &str) {
+        let pending: Vec<_> = self
+            .creations
+            .lock()
+            .expect("agent creations poisoned")
+            .iter()
+            .filter(|(target, _)| target == id)
+            .map(|(_, done)| done.clone())
+            .collect();
+        for mut done in pending {
+            let _ = done.changed().await;
+        }
+    }
+
+    pub(super) fn archiving_at(&self, id: &str) -> Option<String> {
+        self.started
+            .lock()
+            .expect("archive state poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    fn enqueue(
+        &self,
+        services: Arc<DaemonServices>,
+        connection: u64,
+        id: String,
+        action: ArchiveAction,
+    ) -> Completion {
+        let mut pending = self.pending.lock().expect("archive queue poisoned");
+        let previous = pending.get(&id);
+        if let Some(current) = previous {
+            if current.action == action {
+                return current.done.clone();
+            }
+            if matches!(
+                (current.action, action),
+                (ArchiveAction::Archive { .. }, ArchiveAction::Archive { .. })
+            ) {
+                return futures_util::future::ready(Err(
+                    "An archive with different force settings is already running.".to_owned(),
+                ))
+                .boxed()
+                .shared();
+            }
+            if action == ArchiveAction::Undo {
+                current.canceled.store(true, Ordering::Release);
+            }
+        }
+        let previous = previous.map(|op| op.done.clone());
+        let canceled = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&canceled);
+        let key = id.clone();
+        let task = tokio::spawn(async move {
+            let interrupted = match previous {
+                Some(done) => match done.await {
+                    Ok(Outcome::Canceled(stamp)) => Some(stamp),
+                    _ => None,
+                },
+                None => None,
+            };
+            let workspace = &services.workspace;
+            // Workspace lane first, then the normalized backing checkout. Read
+            // the target again inside the gate after any sibling operation.
+            let result = async {
+                let record = workspace.record(&key, true).await?;
+                let _checkout = workspace.inner.archives.lock_checkout(&record).await?;
+                match action {
+                    ArchiveAction::Archive { force } => {
+                        workspace
+                            .archive(&services.agent, &key, connection, force, token.clone())
+                            .await
+                    }
+                    ArchiveAction::Undo => {
+                        workspace.restore(&services.agent, &key, interrupted).await
+                    }
+                }
+            }
+            .await;
+            let mut pending = workspace
+                .inner
+                .archives
+                .pending
+                .lock()
+                .expect("archive queue poisoned");
+            if pending
+                .get(&key)
+                .is_some_and(|op| Arc::ptr_eq(&op.canceled, &token))
+            {
+                pending.remove(&key);
+            }
+            result
+        });
+        let done = task
+            .map(|result| result.unwrap_or_else(|error| Err(error.to_string())))
+            .boxed()
+            .shared();
+        pending.insert(
+            id,
+            Operation {
+                action,
+                canceled,
+                done: done.clone(),
+            },
+        );
+        done
+    }
+}
+
+impl WorkspaceService {
+    pub(crate) fn begin_archive(
+        &self,
+        services: Arc<DaemonServices>,
+        ctx: SessionContext,
+        workspace_id: String,
+        request_id: String,
+        action: ArchiveAction,
+    ) {
+        let done = self.inner.archives.enqueue(
+            services,
+            ctx.connection_id(),
+            workspace_id.clone(),
+            action,
+        );
+        tokio::spawn(async move {
+            let outcome = done.await;
+            let message = match action {
+                ArchiveAction::Undo => SessionOutboundMessage::WorkspaceArchiveUndoResponse {
+                    payload: Box::new(WorkspaceArchiveUndoResponsePayload {
+                        request_id,
+                        workspace_id,
+                        accepted: outcome.is_ok(),
+                        error: outcome.err().into(),
+                    }),
+                },
+                ArchiveAction::Archive { .. } => {
+                    let mut reply = ArchiveWorkspaceResponsePayload {
+                        workspace_id,
+                        request_id,
+                        error: RequiredNullable::null(),
+                        archived_at: RequiredNullable::null(),
+                        removed_directory: None,
+                        directory_left_behind: None,
+                        canceled: None,
+                    };
+                    match outcome {
+                        Ok(Outcome::Archived { at, removed, left }) => {
+                            reply.archived_at = RequiredNullable::value(at);
+                            reply.removed_directory = Some(removed);
+                            reply.directory_left_behind = left;
+                        }
+                        Ok(Outcome::Canceled(_)) => {
+                            reply.error =
+                                RequiredNullable::value("Workspace archive was undone".to_owned());
+                            reply.canceled = Some(true);
+                        }
+                        Err(error) => reply.error = RequiredNullable::value(error),
+                        Ok(Outcome::Restored) => unreachable!("archive joined an undo"),
+                    }
+                    SessionOutboundMessage::ArchiveWorkspaceResponse {
+                        payload: Box::new(reply),
+                    }
+                }
+            };
+            ctx.send_session(message).await;
+        });
+    }
+
+    pub(crate) async fn finish_archives(&self) {
+        let pending: Vec<_> = self
+            .inner
+            .archives
+            .pending
+            .lock()
+            .expect("archive queue poisoned")
+            .values()
+            .map(|op| op.done.clone())
+            .collect();
+        for done in pending {
+            let _ = done.await;
+        }
+    }
+
+    async fn archive(
+        &self,
+        agents: &AgentService,
+        id: &str,
+        connection: u64,
+        force: bool,
+        canceled: Arc<AtomicBool>,
+    ) -> Result<Outcome, String> {
+        let record = self.record(id, true).await?;
+        let inner = Arc::clone(&self.inner);
+        let (record, expected) = tokio::task::spawn_blocking(move || {
+            let observed = inner.git.checkout_observation(&record.cwd, connection);
+            let expected = backing::preflight(
+                &inner.paseo_home,
+                &inner.workspaces,
+                &record,
+                force,
+                observed.as_ref(),
+            )?;
+            Ok::<_, std::io::Error>((record, expected))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if let Some(at) = record.archived_at.as_option().cloned() {
+            // The workspace stamp bars new launches, but a crash may have
+            // interrupted teardown. Finish it with the original undo stamp.
+            self.finish_agent_archive(agents, id, &at).await?;
+            return self
+                .remove_backing(record, at, force, expected, canceled)
+                .await;
+        }
+        let at = iso8601_utc_now();
+        if canceled.load(Ordering::Acquire) {
+            return Ok(Outcome::Canceled(at));
+        }
+        self.inner
+            .archives
+            .started
+            .lock()
+            .expect("archive state poisoned")
+            .insert(id.to_owned(), at.clone());
+        let publisher = self.update_publisher();
+        publisher.publish_agent_status(id).await;
+        let result = async {
+            if canceled.load(Ordering::Acquire) {
+                return Ok(Outcome::Canceled(at.clone()));
+            }
+            let registry = self.inner.workspaces.clone();
+            let stamp = at.clone();
+            let checked_head = expected.as_ref().map(|checkout| checkout.head.clone());
+            let archived = tokio::task::spawn_blocking(move || {
+                let head = checked_head.or_else(|| backing::head(&record));
+                registry.update_with(&record.workspace_id, |current| {
+                    current.updated_at = stamp.clone();
+                    current.archived_at = Some(stamp).into();
+                    current.head = head;
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Workspace not found: {id}"))?;
+            if let Err(error) = self.finish_agent_archive(agents, id, &at).await {
+                let registry = self.inner.workspaces.clone();
+                let key = id.to_owned();
+                tokio::task::spawn_blocking(move || registry.unarchive(&key))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                return Err(error);
+            }
+            self.remove_backing(archived, at.clone(), force, expected, canceled)
+                .await
+        }
+        .await;
+        self.inner
+            .archives
+            .started
+            .lock()
+            .expect("archive state poisoned")
+            .remove(id);
+        let current = self.record(id, true).await?;
+        if current.archived_at.as_option().is_some() {
+            self.publish_remove(current).await;
+        } else {
+            // A failed shutdown must not leave a visible workspace's agents archived.
+            if result.is_err() {
+                let _ = agents.restore_workspace_agents(id, &at, false).await;
+            }
+            publisher.publish_agent_status(id).await;
+        }
+        result
+    }
+
+    async fn finish_agent_archive(
+        &self,
+        agents: &AgentService,
+        id: &str,
+        at: &str,
+    ) -> Result<(), String> {
+        self.inner.archives.drain_prior_creations(id).await;
+        agents.archive_workspace_agents(id, at).await
+    }
+
+    async fn remove_backing(
+        &self,
+        record: WorkspaceRecord,
+        at: String,
+        force: bool,
+        expected: Option<backing::ArchiveCheckout>,
+        canceled: Arc<AtomicBool>,
+    ) -> Result<Outcome, String> {
+        let inner = Arc::clone(&self.inner);
+        let removal = tokio::task::spawn_blocking(move || {
+            backing::remove_if_unreferenced(
+                &inner.paseo_home,
+                &inner.workspaces,
+                &inner.agents,
+                &record,
+                force,
+                expected.as_ref(),
+                &canceled,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(match removal {
+            Some((removed, left)) => Outcome::Archived { at, removed, left },
+            None => Outcome::Canceled(at),
+        })
+    }
+
+    async fn publish_remove(&self, record: WorkspaceRecord) {
+        let _guard = self.inner.publication_lock.lock().await;
+        self.inner
+            .status_history
+            .lock()
+            .expect("workspace status history poisoned")
+            .remove(&record.workspace_id);
+        let inner = Arc::clone(&self.inner);
+        let empty_project = tokio::task::spawn_blocking(move || {
+            let project = inner.projects.get(&record.project_id).ok()??;
+            let active = inner.workspaces.list_active().ok()?;
+            empty_projects_from_records(&active, &[project], false)
+                .pop()
+                .map(Box::new)
+        })
+        .await
+        .ok()
+        .flatten();
+        let recipients: Vec<_> = self
+            .inner
+            .subscribers
+            .lock()
+            .expect("workspace subscribers mutex poisoned")
+            .values_mut()
+            .filter_map(|subscriber| {
+                subscriber
+                    .delivered
+                    .remove(&record.workspace_id)
+                    .then(|| (subscriber.ctx.clone(), subscriber.subscription_id.clone()))
+            })
+            .collect();
+        for (ctx, subscription_id) in recipients {
+            ctx.send_session(SessionOutboundMessage::WorkspaceUpdate {
+                payload: Box::new(WorkspaceUpdateKind::Remove {
+                    subscription_id: Some(subscription_id),
+                    id: record.workspace_id.clone(),
+                    empty_project: empty_project.clone(),
+                    // A workspace archive never removes its project.
+                    removed_project_id: None,
+                    generation: None,
+                    seq: None,
+                }),
+            })
+            .await;
+        }
+    }
+
+    async fn restore(
+        &self,
+        agents: &AgentService,
+        id: &str,
+        interrupted: Option<String>,
+    ) -> Result<Outcome, String> {
+        let workspace = self.record(id, true).await?;
+        let archived_at = workspace.archived_at.as_option().cloned();
+        if archived_at.is_some() {
+            let inner = Arc::clone(&self.inner);
+            tokio::task::spawn_blocking(move || {
+                let project = inner
+                    .projects
+                    .get(&workspace.project_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Unknown project: {}", workspace.project_id))?;
+                backing::restore(&inner.paseo_home, &workspace, &project.root_path)
+                    .map_err(|e| e.to_string())?;
+                if project.archived_at.as_option().is_some() {
+                    inner
+                        .projects
+                        .update_with(&project.project_id, |current| {
+                            current.archived_at = None.into();
+                            current.updated_at = iso8601_utc_now();
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        // The stamp is the durable retry key. Already restored agents no
+        // longer match it if a later write fails or the daemon exits.
+        if let Some(stamp) = archived_at.as_ref().or(interrupted.as_ref()) {
+            agents
+                .restore_workspace_agents(id, stamp, archived_at.is_some())
+                .await?;
+        }
+        if archived_at.is_some() {
+            let registry = self.inner.workspaces.clone();
+            let key = id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                registry.update_with(&key, |current| {
+                    current.archived_at = None.into();
+                    current.updated_at = iso8601_utc_now();
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Workspace not found: {id}"))?;
+        }
+        self.update_publisher().publish_upsert(id).await;
+        Ok(Outcome::Restored)
+    }
+}

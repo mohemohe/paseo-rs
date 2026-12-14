@@ -20,8 +20,7 @@ pub(super) struct AgentPrompt {
     pub(super) text: String,
     pub(super) images: Vec<ImageAttachment>,
     pub(super) attachments: Vec<AgentAttachment>,
-    /// The client's id for the message (`messageId` of a send, `clientMessageId` of a
-    /// create); only a prompt with one is recorded in the timeline as a `user_message`.
+    /// The client's optional id (`messageId` of a send, `clientMessageId` of a create).
     pub(super) client_message_id: Option<String>,
     /// The uploaded images (`uploaded_file` with `role: "image"`) the prompt was sent with, as
     /// its `user_message` row lists them (upstream `uploadedImages`).
@@ -119,36 +118,41 @@ pub(super) async fn queued_prompt(
     Ok(prompt)
 }
 
-/// Upstream `recordSubmittedPrompt` (`agent-manager.ts`): a prompt sent with a client message
-/// id becomes a `user_message` row of the agent's timeline, persisted and delivered like the
-/// provider's rows, so every client shows what was sent. Upstream's `submittedPromptText`
-/// keeps the text blocks only, trimmed; the row lists the prompt's uploaded images.
+/// Upstream reconciles Claude's `emitSubmittedUserMessage` with `recordSubmittedPrompt`.
+/// Without a client id the provider echo still contributes a user row to history and forks.
 pub(super) async fn record_submitted_prompt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     prompt: &AgentPrompt,
+    provider_message_id: &str,
 ) {
-    let Some(client_message_id) = prompt.client_message_id.clone() else {
-        return;
-    };
+    let message_id = prompt
+        .client_message_id
+        .as_deref()
+        .unwrap_or(provider_message_id);
+    let turn_id = prompt
+        .client_message_id
+        .is_none()
+        .then_some(provider_message_id);
     let event = AgentStreamEvent::Timeline {
         provider: "claude".to_owned(),
         item: Box::new(AgentTimelineItem::UserMessage {
             text: trim_javascript_whitespace(&prompt.text).to_owned(),
-            message_id: Some(client_message_id.clone()),
-            client_message_id: Some(client_message_id),
+            message_id: Some(message_id.to_owned()),
+            client_message_id: prompt.client_message_id.clone(),
             images: (!prompt.uploaded_images.is_empty()).then(|| prompt.uploaded_images.clone()),
         }),
-        turn_id: None,
+        turn_id: turn_id.map(str::to_owned),
         turn_metrics: None,
     };
     let AgentStreamEvent::Timeline { provider, item, .. } = &event else {
         unreachable!("built as a timeline event");
     };
     let timestamp = iso8601_utc_now();
-    let (seq, epoch) = persist_timeline_event(inner.clone(), agent_id, provider, item, None, None)
-        .await
-        .map_or((None, None), |(seq, epoch)| (Some(seq), Some(epoch)));
+    let (seq, epoch) =
+        persist_timeline_event(inner.clone(), agent_id, provider, item, turn_id, None)
+            .await
+            .map_or((None, None), |(seq, epoch)| (Some(seq), Some(epoch)));
     deliver_agent_stream(
         inner,
         agent_id,

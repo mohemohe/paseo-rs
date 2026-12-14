@@ -1,10 +1,17 @@
 mod catalog;
 mod config;
+mod fork_context;
 mod history;
 mod prompt;
+mod turn_metrics;
+mod workspace_actions;
+mod workspace_create;
+
+pub(crate) use workspace_actions::workspace_statuses;
+use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 
 use super::SharedRegistries;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -105,6 +112,12 @@ pub(crate) enum AgentRequest {
     SetTimelineSubscription(Box<SetAgentTimelineSubscriptionRequestPayload>),
     SetEventsSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     FetchTimeline(Box<FetchAgentTimelineRequestPayload>),
+    ForkContext {
+        request_id: String,
+        agent_id: String,
+        boundary_cursor: Option<paseo_protocol::AgentTimelineCursor>,
+        boundary_message_id: Option<String>,
+    },
     WaitForFinish(Box<WaitForFinishRequestPayload>),
     SetMode(Box<paseo_protocol::SetAgentModeRequestPayload>),
     SetModel(Box<paseo_protocol::SetAgentModelRequestPayload>),
@@ -148,7 +161,7 @@ struct AgentServiceInner {
     storage: AgentStorage,
     projects: ProjectRegistry,
     workspaces: WorkspaceRegistry,
-    /// Publishes workspaces an agent create registered to workspace subscribers.
+    /// Publishes newly registered workspaces and agent state changes.
     workspace_updates: WorkspaceUpdatePublisher,
     state: Mutex<AgentServiceState>,
     sessions: Mutex<HashMap<String, AgentSessionHandle>>,
@@ -251,6 +264,7 @@ struct DispatchBoundary {
 }
 
 enum SessionCommand {
+    Archive,
     SendPrompt {
         prompt: prompt::AgentPrompt,
         behavior: AgentActiveTurnBehavior,
@@ -334,17 +348,32 @@ struct AgentSubscriber {
     implicit: ImplicitAgentDelivery,
     filter: Option<AgentDirectoryFilter>,
     include_background: bool,
+    /// A paginated snapshot may omit agents the client already holds.
+    delivered: Option<HashSet<String>>,
     /// `Some` until the subscription's `fetch_agents_response` is sent: the `agent_update`s
     /// produced meanwhile wait here, latest per agent, so none reaches the client before the
     /// snapshot (upstream `isBootstrapping` / `pendingUpdatesByAgentId`).
-    bootstrap: Option<Vec<PendingAgentUpsert>>,
+    bootstrap: Option<Vec<PendingAgentUpdate>>,
 }
 
-/// An `agent_update` upsert held back while its subscription bootstraps.
-struct PendingAgentUpsert {
+/// An `agent_update` held back while its subscription bootstraps.
+struct PendingAgentUpdate {
     agent_id: String,
-    updated_at: String,
+    /// Removals don't carry an agent snapshot.
+    updated_at: Option<String>,
     frame: String,
+}
+
+impl PendingAgentUpdate {
+    /// Never send a removal for an agent this subscription did not see.
+    fn track(&self, delivered: &mut Option<HashSet<String>>) -> bool {
+        let Some(ids) = delivered else { return true };
+        if self.updated_at.is_none() {
+            return ids.remove(&self.agent_id);
+        }
+        ids.insert(self.agent_id.clone());
+        true
+    }
 }
 
 struct AgentStreamObserver {
@@ -362,6 +391,9 @@ struct AgentEventConnection {
 #[derive(Clone, Default)]
 struct LiveAgentState {
     active_turn: Option<AgentActiveTurn>,
+    // The Claude init frame can omit the prompt id even when the result includes it.
+    // Keep submission order when a successor is dispatched before the previous result.
+    pending_turn_ids: VecDeque<String>,
     pending_permissions: BTreeMap<String, paseo_protocol::AgentPermissionRequest>,
     internal: bool,
     reopen_queue_on_turn_started: bool,
@@ -375,6 +407,7 @@ struct LiveAgentState {
     last_usage: Option<paseo_protocol::AgentUsage>,
 }
 
+#[derive(Clone)]
 pub(crate) struct AgentService {
     inner: Arc<AgentServiceInner>,
 }
@@ -397,9 +430,11 @@ impl AgentService {
         workspace_updates: WorkspaceUpdatePublisher,
         claude_executable: Option<PathBuf>,
     ) -> Self {
+        let storage = workspace_updates.agent_storage();
+        workspace_actions::reconcile_startup_status(&storage);
         Self {
             inner: Arc::new(AgentServiceInner {
-                storage: AgentStorage::new(paseo_home.join("agents")),
+                storage,
                 projects: registries.projects.clone(),
                 workspaces: registries.workspaces.clone(),
                 workspace_updates,
@@ -462,6 +497,21 @@ impl AgentService {
             }
             AgentRequest::FetchTimeline(payload) => {
                 self.handle_fetch_timeline(ctx, *payload).await;
+            }
+            AgentRequest::ForkContext {
+                request_id,
+                agent_id,
+                boundary_cursor,
+                boundary_message_id,
+            } => {
+                self.handle_fork_context(
+                    ctx,
+                    request_id,
+                    agent_id,
+                    boundary_cursor,
+                    boundary_message_id,
+                )
+                .await;
             }
             AgentRequest::WaitForFinish(payload) => {
                 self.handle_wait_for_finish(ctx, *payload).await;
@@ -709,6 +759,14 @@ impl AgentService {
     }
 
     async fn create_agent(&self, request: AgentCreateRequest) -> Result<AgentSnapshot, String> {
+        self.start_creation(request, None).await
+    }
+
+    async fn start_creation(
+        &self,
+        request: AgentCreateRequest,
+        workspace_prompt: Option<workspace_create::WorkspacePrompt>,
+    ) -> Result<AgentSnapshot, String> {
         // The agent (and a worktree with its workspace) is created, or rolled back, by a daemon
         // task, as upstream's creation service finishes a creation regardless of the socket: a
         // requester that disconnects aborts only its wait for the outcome, never the creation
@@ -735,12 +793,16 @@ impl AgentService {
             creations.tasks.spawn(async move {
                 let outcome = match request.worktree.clone() {
                     Some(target) => service.create_agent_in_new_worktree(request, target).await,
-                    None => match resolve_workspace_for_create(service.inner.clone(), &request)
-                        .await
-                    {
-                        Ok(resolved) => service.create_agent_in_workspace(request, resolved).await,
-                        Err(error) => Err(error),
-                    },
+                    None => {
+                        match resolve_workspace_for_create(service.inner.clone(), &request).await {
+                            Ok((resolved, _creation)) => {
+                                service
+                                    .create_agent_in_workspace(request, resolved, workspace_prompt)
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                 };
                 let _ = outcome_tx.send(outcome);
             });
@@ -777,13 +839,18 @@ impl AgentService {
         request: AgentCreateRequest,
         target: CreateAgentWorktreeTarget,
     ) -> Result<AgentSnapshot, String> {
-        let provisioned = provision_agent_worktree(self.inner.clone(), &request, target).await?;
+        let workspace_id = paseo_core::registry::generate_workspace_id();
+        let _creation = self.inner.workspace_updates.creation_guard(&workspace_id);
+        let provisioned =
+            provision_agent_worktree(self.inner.clone(), &request, target, workspace_id).await?;
         let resolved = CreateResolution {
             workspace_id: provisioned.workspace.workspace_id.clone(),
             cwd: provisioned.workspace.cwd.clone(),
             created_workspace: true,
         };
-        let created = self.create_agent_in_workspace(request, resolved).await;
+        let created = self
+            .create_agent_in_workspace(request, resolved, None)
+            .await;
         if created.is_err() {
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
         }
@@ -794,6 +861,7 @@ impl AgentService {
         &self,
         request: AgentCreateRequest,
         resolved: CreateResolution,
+        workspace_prompt: Option<workspace_create::WorkspacePrompt>,
     ) -> Result<AgentSnapshot, String> {
         let inner = self.inner.clone();
         let now = iso8601_utc_now();
@@ -821,7 +889,14 @@ impl AgentService {
             .created_workspace
             .then(|| resolved.workspace_id.clone());
         let created = self
-            .create_agent_in_lifecycle(request, resolved, cwd_path, agent_id.clone(), now)
+            .create_agent_in_lifecycle(
+                request,
+                resolved,
+                cwd_path,
+                agent_id.clone(),
+                now,
+                workspace_prompt,
+            )
             .await;
         drop(guard);
         release_agent_lifecycle_lock(inner.clone(), &agent_id, &lifecycle).await;
@@ -832,6 +907,11 @@ impl AgentService {
         // registration, before the agent exists: workspace-provisioning-service.ts:356-359).
         if let Some(workspace_id) = created_workspace {
             inner.workspace_updates.publish_upsert(&workspace_id).await;
+        } else if let Some(id) = &record.workspace_id
+            && record.background != Some(true)
+            && bucket(&record) != paseo_protocol::WorkspaceStatus::Done
+        {
+            inner.workspace_updates.publish_agent_status(id).await;
         }
         broadcast_agent_upsert(inner, record, None).await;
         monitor.release();
@@ -847,6 +927,7 @@ impl AgentService {
         cwd_path: PathBuf,
         agent_id: String,
         now: String,
+        workspace_prompt: Option<workspace_create::WorkspacePrompt>,
     ) -> Result<(StoredAgentRecord, AgentSnapshot, SessionMonitorRelease), String> {
         let inner = self.inner.clone();
         if agent_exists(inner.clone(), agent_id.clone()).await? {
@@ -917,13 +998,19 @@ impl AgentService {
             .build_spec(&launch_options)
             .map_err(|error| format!("Failed to build Claude launch command: {error}"))?;
         // The initial prompt's uploaded images are read before anything starts.
-        let mut initial_prompt = prompt::resolve_prompt(
-            inner.paseo_home.clone(),
-            request.fields.initial_prompt.clone().unwrap_or_default(),
-            request.fields.images.clone().unwrap_or_default(),
-            request.attachments.clone().unwrap_or_default(),
-        )
-        .await?;
+        let (mut initial_prompt, receipt) = match workspace_prompt {
+            Some(prepared) => (prepared.prompt, Some(prepared.receipt)),
+            None => (
+                prompt::resolve_prompt(
+                    inner.paseo_home.clone(),
+                    request.fields.initial_prompt.clone().unwrap_or_default(),
+                    request.fields.images.clone().unwrap_or_default(),
+                    request.attachments.clone().unwrap_or_default(),
+                )
+                .await?,
+                None,
+            ),
+        };
         initial_prompt.client_message_id = request.fields.client_message_id.clone();
         let mut session = ClaudeAgentSession::start(spec)
             .await
@@ -953,7 +1040,13 @@ impl AgentService {
             now.clone(),
         );
         record.workspace_id = Some(resolved.workspace_id.clone());
-        record.last_status = paseo_core::agent_storage::AgentStatus::Initializing;
+        // The session handshake has completed. Without a first prompt there
+        // is no turn event to settle it for mark-unread (agent-manager.ts:6514).
+        record.last_status = if initial_prompt.is_empty() {
+            paseo_core::agent_storage::AgentStatus::Idle
+        } else {
+            paseo_core::agent_storage::AgentStatus::Initializing
+        };
         record.title = optional_string_to_stored(provisional_title);
         record.labels = request.fields.labels.clone();
         record.metadata =
@@ -969,6 +1062,7 @@ impl AgentService {
         record.internal = request.fields.internal.filter(|value| *value);
         record.background = request.fields.background.filter(|value| *value);
         record.archived_at = StoredOptionalNullable::Null;
+        set_attention(&mut record, None, &now);
         record.last_error = StoredOptionalNullable::Null;
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
@@ -978,11 +1072,28 @@ impl AgentService {
         // fails here has sent nothing, and a resend under the same agent id finds the agent
         // instead of running the prompt (and recording it) a second time.
         persist_agent_record(inner.clone(), record.clone()).await?;
+        if let Some(receipt) = receipt {
+            let ready = snapshot_from_record_with_live(
+                &record,
+                Some(capabilities.clone()),
+                request.fields.config.mode_id.clone(),
+            );
+            receipt
+                .agent_ready(ready, !initial_prompt.is_empty())
+                .await?;
+        }
+        let mut initial_turn = None;
         if !initial_prompt.is_empty() {
             match session.send_prompt(initial_prompt.to_claude()).await {
-                Ok(_) => {
-                    prompt::record_submitted_prompt(inner.clone(), &agent_id, &initial_prompt)
-                        .await;
+                Ok(turn_id) => {
+                    prompt::record_submitted_prompt(
+                        inner.clone(),
+                        &agent_id,
+                        &initial_prompt,
+                        &turn_id,
+                    )
+                    .await;
+                    initial_turn = Some(turn_id);
                     let prompt_at = iso8601_utc_now();
                     record.last_user_message_at = StoredOptionalNullable::Value(prompt_at.clone());
                     record.last_activity_at = Some(prompt_at);
@@ -993,8 +1104,13 @@ impl AgentService {
                     // discarding it as a create failure.
                     let prompt_error = format!("Failed to forward initial prompt: {error}");
                     record.last_error = StoredOptionalNullable::Value(prompt_error);
-                    record.last_status = paseo_core::agent_storage::AgentStatus::Error;
-                    record.updated_at = iso8601_utc_now();
+                    let failed_at = iso8601_utc_now();
+                    apply_status(
+                        &mut record,
+                        paseo_core::agent_storage::AgentStatus::Error,
+                        &failed_at,
+                    );
+                    record.updated_at = failed_at;
                 }
             }
             // The agent exists already; a record that cannot be updated keeps its creation
@@ -1011,9 +1127,14 @@ impl AgentService {
             Some(capabilities),
             request.fields.config.mode_id.clone(),
         );
-        let (_, monitor) =
-            spawn_held_session_monitor(inner, agent_id, session, record.internal == Some(true))
-                .await;
+        let (_, monitor) = spawn_held_session_monitor(
+            inner,
+            agent_id,
+            session,
+            record.internal == Some(true),
+            initial_turn,
+        )
+        .await;
         Ok((record, snapshot, monitor))
     }
 
@@ -1108,6 +1229,11 @@ impl AgentService {
 
         match self.fetch_agent_entries(&request).await {
             Ok((entries, page_info)) => {
+                let complete = !page_info.has_more
+                    && request
+                        .page
+                        .as_ref()
+                        .is_none_or(|page| page.cursor.is_none());
                 let snapshot_updated_at: HashMap<String, String> = entries
                     .iter()
                     .map(|entry| (entry.agent.id.clone(), entry.agent.updated_at.clone()))
@@ -1137,6 +1263,7 @@ impl AgentService {
                         &self.inner,
                         subscription_id,
                         &snapshot_updated_at,
+                        complete,
                     )
                     .await;
                 }
@@ -1511,6 +1638,7 @@ impl AgentService {
             implicit: implicit_agent_delivery(ctx),
             filter: request.filter.clone(),
             include_background,
+            delivered: None,
             bootstrap: Some(Vec::new()),
         };
         self.inner
@@ -2745,6 +2873,19 @@ fn trim_javascript_whitespace(value: &str) -> &str {
     value.trim_matches(is_javascript_whitespace)
 }
 
+/// JavaScript's string length counts UTF-16 code units. Keep a valid Rust
+/// string when the cut would land between a pair of surrogates.
+fn utf16_prefix(text: &str, units: usize) -> &str {
+    let mut remaining = units;
+    for (index, ch) in text.char_indices() {
+        let Some(left) = remaining.checked_sub(ch.len_utf16()) else {
+            return &text[..index];
+        };
+        remaining = left;
+    }
+    text
+}
+
 fn is_command_prompt(text: &str) -> bool {
     let trimmed = trim_javascript_whitespace(text);
     let Some(rest) = trimmed.strip_prefix('/') else {
@@ -3157,6 +3298,12 @@ async fn resume_agent_session(
                 format!("Agent not found: {agent_id}"),
             )
         })?;
+    if record.archived_at.as_option().is_some() {
+        return Err(AgentResumeError::new(
+            Reason::AgentNotFound,
+            format!("Agent not found: {agent_id}"),
+        ));
+    }
     // agent-loading.ts:77
     if record.provider != "claude" {
         return Err(AgentResumeError::new(
@@ -3213,7 +3360,6 @@ async fn resume_agent_session(
     )
     .await
     {
-        broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
         broadcast_agent_status(inner.clone(), agent_id, record).await;
     }
     let commands = spawn_session_monitor(
@@ -3622,14 +3768,17 @@ fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(),
     Ok(())
 }
 
-fn derive_initial_agent_title(prompt: &str) -> Option<String> {
+pub(super) fn derive_initial_agent_title(prompt: &str) -> Option<String> {
     let first = prompt
         .split(['\r', '\n'])
         .map(str::trim)
         .find(|line| !line.is_empty())?;
-    let normalized = first.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clamped: String = normalized.chars().take(60).collect();
-    let trimmed = clamped.trim();
+    let normalized = first
+        .split(is_javascript_whitespace)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = trim_javascript_whitespace(utf16_prefix(&normalized, 60));
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
@@ -3707,6 +3856,7 @@ async fn provision_agent_worktree(
     inner: Arc<AgentServiceInner>,
     request: &AgentCreateRequest,
     target: CreateAgentWorktreeTarget,
+    workspace_id: String,
 ) -> Result<workspace_worktree::ProvisionedWorktree, String> {
     let cwd = normalize_path(&expand_tilde(&request.fields.config.cwd));
     if !Path::new(&cwd).is_dir() {
@@ -3740,7 +3890,7 @@ async fn provision_agent_worktree(
         base_branch: None,
         branch_name: None,
         change_request,
-        workspace_id: paseo_core::registry::generate_workspace_id(),
+        workspace_id,
         title: request
             .fields
             .initial_prompt
@@ -3775,7 +3925,7 @@ async fn rollback_agent_worktree(
 async fn resolve_workspace_for_create(
     inner: Arc<AgentServiceInner>,
     request: &AgentCreateRequest,
-) -> Result<CreateResolution, String> {
+) -> Result<(CreateResolution, watch::Sender<()>), String> {
     let requested_workspace_id = request.workspace_id.clone();
     let cwd = normalize_path(&expand_tilde(&request.fields.config.cwd));
     let title = request
@@ -3786,6 +3936,9 @@ async fn resolve_workspace_for_create(
     let background = request.fields.background.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         if let Some(workspace_id) = requested_workspace_id {
+            // Register before reading active state so archive cannot miss a launch
+            // that observed the workspace before its archive stamp was written.
+            let creation = inner.workspace_updates.creation_guard(&workspace_id);
             let workspace = inner
                 .workspaces
                 .get(&workspace_id)
@@ -3796,11 +3949,14 @@ async fn resolve_workspace_for_create(
             if workspace.archived_at.as_option().is_some() {
                 return Err(format!("Workspace {workspace_id} not found"));
             }
-            return Ok(CreateResolution {
-                workspace_id,
-                cwd: workspace.cwd,
-                created_workspace: false,
-            });
+            return Ok((
+                CreateResolution {
+                    workspace_id,
+                    cwd: workspace.cwd,
+                    created_workspace: false,
+                },
+                creation,
+            ));
         }
 
         if !Path::new(&cwd).is_dir() {
@@ -3843,15 +3999,21 @@ async fn resolve_workspace_for_create(
             (!title.is_empty()).then_some(title)
         });
         workspace.background = background;
+        let creation = inner
+            .workspace_updates
+            .creation_guard(&workspace.workspace_id);
         inner
             .workspaces
             .upsert(workspace.clone())
             .map_err(io_error_message)?;
-        Ok(CreateResolution {
-            workspace_id: workspace.workspace_id,
-            cwd,
-            created_workspace: true,
-        })
+        Ok((
+            CreateResolution {
+                workspace_id: workspace.workspace_id,
+                cwd,
+                created_workspace: true,
+            },
+            creation,
+        ))
     })
     .await
     .map_err(|error| format!("workspace creation task failed: {error}"))?
@@ -4586,7 +4748,8 @@ async fn spawn_session_monitor(
     session: ClaudeAgentSession,
     internal: bool,
 ) -> mpsc::Sender<SessionCommand> {
-    let (commands, monitor) = spawn_held_session_monitor(inner, agent_id, session, internal).await;
+    let (commands, monitor) =
+        spawn_held_session_monitor(inner, agent_id, session, internal, None).await;
     monitor.release();
     commands
 }
@@ -4598,6 +4761,7 @@ async fn spawn_held_session_monitor(
     agent_id: String,
     session: ClaudeAgentSession,
     internal: bool,
+    initial_turn: Option<String>,
 ) -> (mpsc::Sender<SessionCommand>, SessionMonitorRelease) {
     // The actor owns the live child session, but only weakly references the
     // service. Client disconnects never own agent processes; when the daemon
@@ -4615,6 +4779,7 @@ async fn spawn_held_session_monitor(
             agent_id.clone(),
             LiveAgentState {
                 internal,
+                pending_turn_ids: initial_turn.into_iter().collect(),
                 session_generation: generation,
                 ..LiveAgentState::default()
             },
@@ -4675,7 +4840,13 @@ async fn monitor_session(
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                handle_session_command(inner, &agent_id, &mut session, command).await
+                let archive = matches!(command, SessionCommand::Archive);
+                let flush = handle_session_command(inner, &agent_id, &mut session, command).await;
+                if archive {
+                    // The caller owns the final archive status and timestamp.
+                    return;
+                }
+                flush
             }
             SessionIo::Command(None) => break,
             SessionIo::Event(Some(event)) => {
@@ -4746,7 +4917,6 @@ async fn monitor_session(
     )
     .await
     {
-        broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
         broadcast_agent_status(inner, &agent_id, record).await;
     }
 }
@@ -4767,6 +4937,10 @@ async fn handle_session_command(
     command: SessionCommand,
 ) -> Option<oneshot::Sender<QueueFlushOutcome>> {
     match command {
+        SessionCommand::Archive => {
+            let _ = session.close().await;
+            None
+        }
         SessionCommand::SendPrompt {
             prompt,
             behavior,
@@ -4781,18 +4955,17 @@ async fn handle_session_command(
                 AgentActiveTurnBehavior::Queue => false,
             };
             let reopens_held_queue = !is_command_prompt(&prompt.text);
-            let submitted = prompt.clone();
             let result = dispatch_direct_prompt(
                 inner.clone(),
                 agent_id,
                 session,
-                prompt,
+                &prompt,
                 behavior,
                 before_dispatch,
             )
             .await;
-            if result.is_ok() {
-                prompt::record_submitted_prompt(inner.clone(), agent_id, &submitted).await;
+            if let Ok(message_id) = &result {
+                prompt::record_submitted_prompt(inner.clone(), agent_id, &prompt, message_id).await;
                 let current_stop_generation =
                     current_queue_stop_generation(inner.clone(), agent_id).await;
                 let stop_intervened = current_stop_generation != queue_stop_generation;
@@ -4805,7 +4978,7 @@ async fn handle_session_command(
                 }
                 record_user_message(inner, agent_id).await;
             }
-            let _ = respond.send(result);
+            let _ = respond.send(result.map(drop));
             None
         }
         SessionCommand::FlushQueue { done } => Some(done),
@@ -4843,14 +5016,30 @@ async fn handle_session_command(
     }
 }
 
+async fn submit_turn(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    content: paseo_agent::ClaudePromptInput,
+) -> Result<String, String> {
+    let id = session
+        .send_prompt(content)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.pending_turn_ids.push_back(id.clone());
+    }
+    Ok(id)
+}
+
 async fn dispatch_direct_prompt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ClaudeAgentSession,
-    prompt: prompt::AgentPrompt,
+    prompt: &prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
     mut before_dispatch: Option<DispatchBoundary>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if behavior == AgentActiveTurnBehavior::Queue {
         return Err("queue behavior must be admitted through the durable message queue".to_owned());
     }
@@ -4861,15 +5050,10 @@ async fn dispatch_direct_prompt(
         AgentActiveTurnBehavior::Steer if in_turn => session
             .steer(content)
             .await
-            .map(|_| ())
             .map_err(|error| error.to_string()),
         AgentActiveTurnBehavior::Steer => {
-            config::relaunch_if_needed(inner, agent_id, session).await?;
-            session
-                .send_prompt(content)
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            config::relaunch_if_needed(inner.clone(), agent_id, session).await?;
+            submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Interrupt => {
             if in_turn {
@@ -4877,15 +5061,11 @@ async fn dispatch_direct_prompt(
                     .interrupt(false)
                     .await
                     .map_err(|error| error.to_string())?;
-                relaunch_after_interrupt(inner, agent_id, session).await?;
+                relaunch_after_interrupt(inner.clone(), agent_id, session).await?;
             } else {
-                config::relaunch_if_needed(inner, agent_id, session).await?;
+                config::relaunch_if_needed(inner.clone(), agent_id, session).await?;
             }
-            session
-                .send_prompt(content)
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
     }
@@ -4975,21 +5155,19 @@ async fn interrupt_active_turn(session: &mut ClaudeAgentSession) -> Result<(), S
 
 async fn record_user_message(inner: Arc<AgentServiceInner>, agent_id: &str) {
     let now = iso8601_utc_now();
-    let storage = inner.storage.clone();
-    let update_agent_id = agent_id.to_owned();
-    let updated = tokio::task::spawn_blocking(move || {
-        storage
-            .update_with(&update_agent_id, |record| {
-                record.last_status = paseo_core::agent_storage::AgentStatus::Running;
-                record.last_user_message_at = StoredOptionalNullable::Value(now.clone());
-                record.last_activity_at = Some(now.clone());
-                record.updated_at = now.clone();
-            })
-            .map_err(io_error_message)
+    let updated = update_activity(&inner, agent_id, move |record| {
+        record.last_status = paseo_core::agent_storage::AgentStatus::Running;
+        if record.attention_reason.as_option()
+            != Some(&paseo_core::agent_storage::AttentionReason::Permission)
+        {
+            set_attention(record, None, &now);
+        }
+        record.last_user_message_at = StoredOptionalNullable::Value(now.clone());
+        record.last_activity_at = Some(now.clone());
+        record.updated_at = now;
     })
     .await;
-    if let Ok(Ok(Some(record))) = updated {
-        broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
+    if let Some(record) = updated {
         broadcast_agent_status(inner, agent_id, record).await;
     }
 }
@@ -5050,7 +5228,7 @@ async fn take_queue_reopen_on_turn_started(inner: Arc<AgentServiceInner>, agent_
 async fn handle_session_event(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    event: AgentStreamEvent,
+    mut event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
 ) {
     if matches!(&event, AgentStreamEvent::TurnStarted { .. })
@@ -5060,7 +5238,8 @@ async fn handle_session_event(
     }
 
     let timestamp = iso8601_utc_now();
-    update_live_agent_state(inner.clone(), agent_id, &event, &timestamp).await;
+    update_live_agent_state(inner.clone(), agent_id, &mut event, &timestamp).await;
+    let footer = turn_metrics::stamp(&inner, agent_id, &mut event).await;
     let queued_successor_pending = inner
         .state
         .lock()
@@ -5083,16 +5262,15 @@ async fn handle_session_event(
         }
         _ => None,
     };
-    if let Some(requires_attention) = permission_attention
-        && let Some(record) = update_agent_permission_attention(
-            inner.clone(),
-            agent_id,
-            requires_attention,
-            &timestamp,
-        )
-        .await
-    {
-        broadcast_agent_upsert(inner.clone(), record, None).await;
+    if let Some(requires_attention) = permission_attention {
+        let now = timestamp.clone();
+        update_activity(&inner, agent_id, move |record| {
+            let reason = requires_attention
+                .then_some(paseo_core::agent_storage::AttentionReason::Permission);
+            set_attention(record, reason, &now);
+            record.updated_at = now;
+        })
+        .await;
     }
 
     if let AgentStreamEvent::TurnFailed { error, .. } = &event {
@@ -5124,9 +5302,6 @@ async fn handle_session_event(
             error,
         )
         .await;
-        if let Some(record) = updated_record.clone() {
-            broadcast_agent_upsert(inner.clone(), record, None).await;
-        }
     }
 
     let (seq, epoch) = match &event {
@@ -5162,6 +5337,9 @@ async fn handle_session_event(
     )
     .await;
 
+    if let Some(footer) = footer {
+        deliver_agent_stream(inner.clone(), agent_id, footer).await;
+    }
     match event {
         AgentStreamEvent::PermissionRequested { request, .. } => {
             let internal = inner
@@ -5216,38 +5394,55 @@ async fn handle_session_event(
 async fn update_live_agent_state(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    event: &AgentStreamEvent,
+    event: &mut AgentStreamEvent,
     timestamp: &str,
 ) {
     let mut state = inner.state.lock().await;
     let live = state.live.entry(agent_id.to_owned()).or_default();
+    // attachManagedTurnIdentity: Claude's text and reasoning deltas often
+    // have no id of their own. Bind them before either persistence or fan-out.
+    let active = || live.active_turn.as_ref().map(|turn| turn.turn_id.clone());
+    match event {
+        AgentStreamEvent::Timeline { turn_id, .. }
+        | AgentStreamEvent::TurnCompleted { turn_id, .. }
+        | AgentStreamEvent::TurnFailed { turn_id, .. }
+        | AgentStreamEvent::TurnCanceled { turn_id, .. }
+            if turn_id.is_none() =>
+        {
+            *turn_id = active();
+        }
+        _ => {}
+    }
     match event {
         AgentStreamEvent::TurnStarted { turn_id, .. } => {
+            if let Some(id) = turn_id.as_ref() {
+                live.pending_turn_ids.retain(|pending| pending != id);
+            }
+            let id = turn_id.get_or_insert_with(|| {
+                live.pending_turn_ids
+                    .pop_front()
+                    .or_else(active)
+                    .unwrap_or_else(|| format!("autonomous-{}", uuid::Uuid::new_v4()))
+            });
             live.active_turn = Some(AgentActiveTurn {
-                turn_id: turn_id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                turn_id: id.clone(),
                 started_at: RequiredNullable::value(timestamp.to_owned()),
             });
         }
         AgentStreamEvent::TurnCompleted { turn_id, .. }
         | AgentStreamEvent::TurnFailed { turn_id, .. }
         | AgentStreamEvent::TurnCanceled { turn_id, .. } => {
+            if let Some(id) = turn_id {
+                live.queued_successor_turns.remove(id);
+                live.pending_turn_ids.retain(|pending| pending != id);
+            }
             // Upstream `onTurnCompleted`: `{ ...lastUsage, ...usage }`; a completion without
             // usage keeps what the agent last reported.
             if let AgentStreamEvent::TurnCompleted {
                 usage: Some(usage), ..
-            } = event
+            } = &*event
             {
                 live.last_usage = Some(merge_usage(live.last_usage.take(), usage));
-            }
-            let terminal_turn_id = turn_id.clone().or_else(|| {
-                live.active_turn
-                    .as_ref()
-                    .map(|active_turn| active_turn.turn_id.clone())
-            });
-            if let Some(terminal_turn_id) = terminal_turn_id {
-                live.queued_successor_turns.remove(&terminal_turn_id);
             }
             live.active_turn = None;
         }
@@ -5303,42 +5498,6 @@ fn snapshot_usage(
     usage
 }
 
-async fn update_agent_permission_attention(
-    inner: Arc<AgentServiceInner>,
-    agent_id: &str,
-    requires_attention: bool,
-    timestamp: &str,
-) -> Option<StoredAgentRecord> {
-    let storage = inner.storage.clone();
-    let update_agent_id = agent_id.to_owned();
-    let timestamp = timestamp.to_owned();
-    let updated = tokio::task::spawn_blocking(move || {
-        storage
-            .update_with(&update_agent_id, |record| {
-                record.requires_attention = Some(requires_attention);
-                record.attention_reason = if requires_attention {
-                    StoredOptionalNullable::Value(
-                        paseo_core::agent_storage::AttentionReason::Permission,
-                    )
-                } else {
-                    StoredOptionalNullable::Null
-                };
-                record.attention_timestamp = if requires_attention {
-                    StoredOptionalNullable::Value(timestamp.clone())
-                } else {
-                    StoredOptionalNullable::Null
-                };
-                record.updated_at = timestamp.clone();
-            })
-            .map_err(io_error_message)
-    })
-    .await;
-    match updated {
-        Ok(Ok(record)) => record,
-        _ => None,
-    }
-}
-
 async fn update_agent_status(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
@@ -5347,42 +5506,30 @@ async fn update_agent_status(
     error: Option<String>,
 ) -> Option<StoredAgentRecord> {
     let now = iso8601_utc_now();
-    let storage = inner.storage.clone();
-    let update_agent_id = agent_id.to_owned();
-    let updated = tokio::task::spawn_blocking(move || {
-        storage
-            .update_with(&update_agent_id, |record| {
-                if let Some(status) = status {
-                    record.last_status = status;
-                }
-                record.updated_at = now.clone();
-                record.last_activity_at = Some(now.clone());
-                if let Some(session_id) = persistence_session_id.clone() {
-                    record.persistence = StoredOptionalNullable::Value(
-                        paseo_core::agent_storage::AgentPersistenceHandle::new(
-                            "claude", session_id,
-                        ),
-                    );
-                    record.runtime_info = Some(paseo_core::agent_storage::AgentRuntimeInfo {
-                        provider: "claude".into(),
-                        session_id: StoredRequiredNullable::from(persistence_session_id.clone()),
-                        model: StoredOptionalNullable::Missing,
-                        thinking_option_id: StoredOptionalNullable::Missing,
-                        mode_id: StoredOptionalNullable::Missing,
-                        extra: None,
-                    });
-                }
-                if let Some(error) = error.clone() {
-                    record.last_error = StoredOptionalNullable::Value(error);
-                }
-            })
-            .map_err(io_error_message)
+    update_activity(&inner, agent_id, move |record| {
+        if let Some(status) = status {
+            apply_status(record, status, &now);
+        }
+        record.updated_at = now.clone();
+        record.last_activity_at = Some(now.clone());
+        if let Some(session_id) = persistence_session_id.clone() {
+            record.persistence = StoredOptionalNullable::Value(
+                paseo_core::agent_storage::AgentPersistenceHandle::new("claude", session_id),
+            );
+            record.runtime_info = Some(paseo_core::agent_storage::AgentRuntimeInfo {
+                provider: "claude".into(),
+                session_id: StoredRequiredNullable::from(persistence_session_id.clone()),
+                model: StoredOptionalNullable::Missing,
+                thinking_option_id: StoredOptionalNullable::Missing,
+                mode_id: StoredOptionalNullable::Missing,
+                extra: None,
+            });
+        }
+        if let Some(error) = error.clone() {
+            record.last_error = StoredOptionalNullable::Value(error);
+        }
     })
-    .await;
-    match updated {
-        Ok(Ok(record)) => record,
-        _ => None,
-    }
+    .await
 }
 
 async fn persist_timeline_event(
@@ -5756,10 +5903,7 @@ async fn flush_agent_queue(
             }
             match interrupt_active_turn(session).await {
                 Ok(()) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await {
-                    Ok(()) => session
-                        .send_prompt(text)
-                        .await
-                        .map_err(|error| error.to_string()),
+                    Ok(()) => submit_turn(&inner, agent_id, session, text).await,
                     Err(error) => Err(error),
                 },
                 Err(error) => Err(error),
@@ -5767,16 +5911,13 @@ async fn flush_agent_queue(
         }
         (true, None) => return QueueFlushOutcome::Owned,
         (false, _) => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
-            Ok(()) => session
-                .send_prompt(text)
-                .await
-                .map_err(|error| error.to_string()),
+            Ok(()) => submit_turn(&inner, agent_id, session, text).await,
             Err(error) => Err(error),
         },
     };
     match result {
         Ok(turn_id) => {
-            prompt::record_submitted_prompt(inner.clone(), agent_id, &submitted).await;
+            prompt::record_submitted_prompt(inner.clone(), agent_id, &submitted, &turn_id).await;
             note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
             // Recorded before the row leaves the queue, so a hand-off that then finds no row
             // knows the message was delivered.
@@ -6086,22 +6227,38 @@ async fn broadcast_agent_upsert(
             {
                 continue;
             }
-            if !subscriber_accepts(
+            let payload = if subscriber_accepts(
                 subscriber.filter.as_ref(),
                 subscriber.include_background,
                 &record,
                 placement.as_ref(),
             ) {
-                continue;
-            }
-            let frame = agent_upsert_frame(&subscriber.response_id, &snapshot, placement.clone());
+                AgentUpdatePayload::Upsert {
+                    subscription_id: Some(subscriber.response_id.clone()),
+                    agent: Box::new(snapshot.clone()),
+                    project: match placement.clone() {
+                        Some(project) => OptionalNullable::Value(project),
+                        None => OptionalNullable::Null,
+                    },
+                    generation: None,
+                    seq: None,
+                }
+            } else {
+                AgentUpdatePayload::Remove {
+                    subscription_id: Some(subscriber.response_id.clone()),
+                    agent_id: snapshot.id.clone(),
+                    generation: None,
+                    seq: None,
+                }
+            };
+            let update = PendingAgentUpdate {
+                agent_id: snapshot.id.clone(),
+                updated_at: matches!(payload, AgentUpdatePayload::Upsert { .. })
+                    .then(|| snapshot.updated_at.clone()),
+                frame: agent_update_frame(payload),
+            };
             match subscriber.bootstrap.as_mut() {
                 Some(pending) => {
-                    let update = PendingAgentUpsert {
-                        agent_id: snapshot.id.clone(),
-                        updated_at: snapshot.updated_at.clone(),
-                        frame,
-                    };
                     // Latest per agent, in first-buffered order (upstream `Map.set`).
                     match pending
                         .iter_mut()
@@ -6111,7 +6268,10 @@ async fn broadcast_agent_upsert(
                         None => pending.push(update),
                     }
                 }
-                None => deliveries.push((subscriber.outbound.clone(), frame)),
+                None if update.track(&mut subscriber.delivered) => {
+                    deliveries.push((subscriber.outbound.clone(), update.frame))
+                }
+                None => {}
             }
         }
         deliveries
@@ -6121,21 +6281,7 @@ async fn broadcast_agent_upsert(
     }
 }
 
-fn agent_upsert_frame(
-    response_id: &str,
-    snapshot: &AgentSnapshot,
-    placement: Option<paseo_protocol::ProjectPlacement>,
-) -> String {
-    let payload = AgentUpdatePayload::Upsert {
-        subscription_id: Some(response_id.to_owned()),
-        agent: Box::new(snapshot.clone()),
-        project: match placement {
-            Some(project) => OptionalNullable::Value(project),
-            None => OptionalNullable::Null,
-        },
-        generation: None,
-        seq: None,
-    };
+fn agent_update_frame(payload: AgentUpdatePayload) -> String {
     paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session {
         message: SessionOutboundMessage::AgentUpdate {
             payload: Box::new(payload),
@@ -6153,7 +6299,9 @@ async fn flush_agent_subscriber_bootstrap(
     inner: &AgentServiceInner,
     subscription_id: &str,
     snapshot_updated_at: &HashMap<String, String>,
+    complete: bool,
 ) {
+    let mut delivered = complete.then(|| snapshot_updated_at.keys().cloned().collect());
     loop {
         let (outbound, pending) = {
             let mut state = inner.state.lock().await;
@@ -6165,6 +6313,7 @@ async fn flush_agent_subscriber_bootstrap(
             };
             if pending.is_empty() {
                 subscriber.bootstrap = None;
+                subscriber.delivered = delivered;
                 return;
             }
             (subscriber.outbound.clone(), std::mem::take(pending))
@@ -6172,13 +6321,16 @@ async fn flush_agent_subscriber_bootstrap(
         for update in pending {
             // Upstream compares `Date.parse` values; both sides are the agent record's own
             // ISO-8601 `updatedAt`, which orders the same as text (as the directory sort does).
-            if snapshot_updated_at
-                .get(&update.agent_id)
-                .is_some_and(|snapshot| update.updated_at.as_str() < snapshot.as_str())
+            if let Some(at) = &update.updated_at
+                && snapshot_updated_at
+                    .get(&update.agent_id)
+                    .is_some_and(|snapshot| at < snapshot)
             {
                 continue;
             }
-            outbound.send_text(update.frame).await;
+            if update.track(&mut delivered) {
+                outbound.send_text(update.frame).await;
+            }
         }
     }
 }
@@ -6356,7 +6508,7 @@ mod tests {
             crate::services::workspace::WorkspaceService::new(home.to_path_buf(), &registries, git)
                 .update_publisher();
         Arc::new(AgentServiceInner {
-            storage: AgentStorage::new(home.join("agents")),
+            storage: workspace_updates.agent_storage(),
             projects: registries.projects.clone(),
             workspaces: registries.workspaces.clone(),
             workspace_updates,

@@ -7,7 +7,7 @@ use paseo_protocol::{
     CheckoutMutationResponsePayload, RequiredNullable, SessionOutboundMessage,
 };
 
-use super::{GIT_SNAPSHOT_TTL, GitRuntimeService, mutation, not_git_status};
+use super::{GIT_SNAPSHOT_TTL, GitRuntimeService, mutation};
 use crate::router::SessionContext;
 
 /// Which mutation a `checkout_*_request` asked for.
@@ -26,13 +26,25 @@ impl GitRuntimeService {
         request_id: String,
     ) {
         let resolved = expand_tilde(&cwd);
-        let snapshot = self.refresh_git(&resolved, Some(GIT_SNAPSHOT_TTL)).await;
+        let snapshot = self.read_git(&resolved, None, false).await;
         self.spawn_forge_refresh_if_due(&resolved);
-        let payload = if snapshot.git.is_some() {
-            snapshot.checkout_status(&cwd, &request_id)
-        } else {
-            not_git_status(&cwd, &request_id, None)
-        };
+        let payload = snapshot.checkout_status(&cwd, &request_id);
+        if let Some(facts) = &snapshot.git {
+            let mut states = self.states();
+            let observations = &mut states.entry(resolved).or_default().observations;
+            observations.retain(|_, seen| !*seen.disconnected.borrow());
+            observations.insert(
+                ctx.connection_id(),
+                super::CheckoutObservation {
+                    head: facts.head_sha.clone(),
+                    ahead: match facts.upstream {
+                        super::UpstreamStatus::Tracked { ahead, .. } => ahead,
+                        _ => 0,
+                    },
+                    disconnected: ctx.disconnect_watch(),
+                },
+            );
+        }
         ctx.send_session(SessionOutboundMessage::CheckoutStatusResponse {
             payload: Box::new(payload),
         })

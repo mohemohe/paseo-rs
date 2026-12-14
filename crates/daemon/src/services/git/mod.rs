@@ -448,6 +448,9 @@ fn upstream_counts(upstream: &UpstreamStatus) -> (Option<f64>, Option<f64>) {
 #[derive(Default)]
 struct CwdState {
     snapshot: Option<Arc<WorkspaceGitSnapshot>>,
+    // Only explicit status replies describe the risk this client could have seen.
+    // Background observer reads must never advance that baseline.
+    observations: HashMap<u64, CheckoutObservation>,
     git_refreshed_at: Option<Instant>,
     forge_key: Option<String>,
     /// `None` means the next forge poll is due now.
@@ -459,6 +462,13 @@ struct CwdState {
     announce_pending: bool,
     /// [`snapshot::quick_fingerprint`] as of the last full read.
     fingerprint: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CheckoutObservation {
+    pub(crate) head: Option<String>,
+    pub(crate) ahead: u64,
+    disconnected: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Receives the cwd of every snapshot that changed.
@@ -574,6 +584,27 @@ impl GitRuntimeService {
         cwd: &str,
         max_age: Option<Duration>,
     ) -> Arc<WorkspaceGitSnapshot> {
+        self.read_git(cwd, max_age, true).await
+    }
+
+    pub(crate) fn checkout_observation(
+        &self,
+        cwd: &str,
+        connection: u64,
+    ) -> Option<CheckoutObservation> {
+        self.states()
+            .get(cwd)?
+            .observations
+            .get(&connection)
+            .cloned()
+    }
+
+    async fn read_git(
+        &self,
+        cwd: &str,
+        max_age: Option<Duration>,
+        retain_dirty_on_error: bool,
+    ) -> Arc<WorkspaceGitSnapshot> {
         let lock = self.git_lock(cwd);
         let _guard = lock.lock().await;
         if let Some(max_age) = max_age
@@ -596,8 +627,10 @@ impl GitRuntimeService {
                 .as_ref()
                 .and_then(|facts| snapshot::quick_fingerprint(&path, facts));
             let mut facts = collect_git_facts(&path, &home);
-            // A failed `git status` keeps the last known dirty state.
-            if let Some(facts) = facts.as_mut()
+            // Observers can retain the previous value. An explicit archive
+            // preflight must surface the error even after a successful read.
+            if retain_dirty_on_error
+                && let Some(facts) = facts.as_mut()
                 && facts.is_dirty.is_none()
             {
                 facts.is_dirty = previous.as_ref().and_then(|previous| previous.is_dirty);
@@ -611,6 +644,11 @@ impl GitRuntimeService {
         })
         .await
         .unwrap_or_default();
+        // An explicit failed status is a request error. Keep the last good
+        // snapshot for observers without returning it to the caller.
+        if !retain_dirty_on_error && facts.as_ref().is_some_and(|git| git.is_dirty.is_none()) {
+            return Arc::new(WorkspaceGitSnapshot::new(facts, None));
+        }
         let (snapshot, notify) = {
             let mut states = self.states();
             let state = states.entry(cwd.to_owned()).or_default();

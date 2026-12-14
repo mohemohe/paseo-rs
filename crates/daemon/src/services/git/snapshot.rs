@@ -726,6 +726,16 @@ fn ahead_behind_for(git: &GitCli, comparison: &str, branch: &str) -> Option<(u64
     Some((ahead, behind))
 }
 
+/// Same local tracking refs as aheadOfOrigin. Archive never fetches a remote.
+pub(crate) fn archive_ahead(root: &Path, branch: &str) -> Option<u64> {
+    let git = GitCli::new(root);
+    let tracking = read_upstream_tracking(&git, branch)?;
+    Some(match resolve_upstream_status(Some(tracking), false) {
+        UpstreamStatus::Tracked { ahead, .. } => ahead,
+        _ => 0,
+    })
+}
+
 /// Upstream `readUpstreamTracking`: `(ref, track)`, `None` when the read fails.
 fn read_upstream_tracking(git: &GitCli, branch: &str) -> Option<(String, String)> {
     let output = git.run(&[

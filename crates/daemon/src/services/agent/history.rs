@@ -32,6 +32,54 @@ use std::sync::Arc;
 /// A timeline page read from `paseo.db`, or `None` when the agent has no timeline yet.
 type TimelinePage = Option<TimelineFetchResult>;
 
+pub(super) fn wire_epoch(epoch: &str, retirements: i64, applies_rewinds: bool) -> String {
+    if applies_rewinds || retirements == 0 {
+        epoch.to_owned()
+    } else {
+        format!("{epoch}.r{retirements}")
+    }
+}
+
+fn read_cursor(cursor: &AgentTimelineCursor, applies_rewinds: bool) -> TimelineCursor {
+    let mut epoch = cursor.epoch.as_str();
+    let mut retirement_count = None;
+    if !applies_rewinds {
+        retirement_count = Some(0);
+        if let Some((base, suffix)) = epoch.rsplit_once(".r")
+            && !suffix.starts_with('0')
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(count) = suffix.parse()
+        {
+            epoch = base;
+            retirement_count = Some(count);
+        }
+    }
+    TimelineCursor {
+        epoch: epoch.to_owned(),
+        seq: i64::try_from(cursor.seq).unwrap_or(i64::MAX),
+        retirement_count,
+    }
+}
+
+pub(super) fn fetch_page(
+    database: &super::DaemonDatabase,
+    scope: &TimelineScope,
+    options: &TimelineFetchOptions,
+) -> Result<TimelinePage, String> {
+    let backend = create_sqlite_timeline_backend(database);
+    if backend
+        .head(scope)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    backend
+        .fetch(scope, options)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 impl AgentService {
     /// Upstream `handleFetchAgentTimelineRequest`: a projected page of the agent's stored
     /// timeline. An unknown agent (or a failed read) answers `agent: null` with `error`.
@@ -99,11 +147,10 @@ impl AgentService {
                 AgentTimelineDirection::Before => TimelineFetchDirection::Before,
                 AgentTimelineDirection::After => TimelineFetchDirection::After,
             }),
-            cursor: request.cursor.as_ref().map(|cursor| TimelineCursor {
-                epoch: cursor.epoch.clone(),
-                seq: i64::try_from(cursor.seq).unwrap_or(i64::MAX),
-                retirement_count: None,
-            }),
+            cursor: request
+                .cursor
+                .as_ref()
+                .map(|cursor| read_cursor(cursor, ctx.applies_timeline_rewinds())),
             limit: request
                 .limit
                 .map(|limit| i64::try_from(limit).unwrap_or(i64::MAX)),
@@ -111,18 +158,7 @@ impl AgentService {
         };
         let scope = TimelineScope::root(record.id.clone());
         let page: TimelinePage = with_agent_database(inner.paseo_home.clone(), move |database| {
-            let backend = create_sqlite_timeline_backend(database);
-            if backend
-                .head(&scope)
-                .map_err(|error| error.to_string())?
-                .is_none()
-            {
-                return Ok(None);
-            }
-            backend
-                .fetch(&scope, &options)
-                .map(Some)
-                .map_err(|error| error.to_string())
+            fetch_page(database, &scope, &options)
         })
         .await?;
         Ok(timeline_page_payload(
@@ -182,7 +218,11 @@ fn timeline_page_payload(
             error: RequiredNullable::null(),
         };
     };
-    let epoch = page.epoch.clone();
+    let epoch = wire_epoch(
+        &page.epoch,
+        page.retirement_count,
+        ctx.applies_timeline_rewinds(),
+    );
     let cursor_at = |seq: Option<i64>| -> RequiredNullable<AgentTimelineCursor> {
         seq.and_then(|seq| u64::try_from(seq).ok())
             .map(|seq| AgentTimelineCursor {
@@ -202,7 +242,7 @@ fn timeline_page_payload(
         agent_id: request.agent_id.clone(),
         direction,
         projection: AgentTimelineProjection::Projected,
-        epoch: page.epoch.clone(),
+        epoch: epoch.clone(),
         reset: page.reset,
         stale_cursor: page.stale_cursor,
         gap: page.gap,

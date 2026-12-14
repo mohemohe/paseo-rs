@@ -19,7 +19,7 @@ use crate::services::DaemonServices;
 use crate::services::agent::AgentRequest;
 use crate::services::git::requests::CheckoutMutation;
 use crate::services::plugin::PluginRequest;
-use crate::services::workspace::WorkspaceRequest;
+use crate::services::workspace::{ArchiveAction, WorkspaceRequest};
 
 pub(crate) const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -625,10 +625,14 @@ fn required_permission_for_inbound(
         SessionInboundMessage::SessionEventsSetSubscription(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::WaitForFinish(_) => {
+        SessionInboundMessage::AgentForkContext { .. }
+        | SessionInboundMessage::WorkspaceLabelList { .. }
+        | SessionInboundMessage::WaitForFinish(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
-        SessionInboundMessage::AgentPermissionResponse { .. } => {
+        SessionInboundMessage::WorkspaceClearAttention { .. }
+        | SessionInboundMessage::WorkspaceMarkUnread { .. }
+        | SessionInboundMessage::AgentPermissionResponse { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
         SessionInboundMessage::WorkspaceCreate(_) => {
@@ -648,7 +652,16 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginRemove(_) => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::WorkspacePinSet { .. } => {
+        SessionInboundMessage::WorkspaceTitleSet { .. }
+        | SessionInboundMessage::ArchiveWorkspace { .. }
+        | SessionInboundMessage::WorkspaceArchiveUndo { .. } => {
+            InboundPermissionRequirement::Any(&[
+                DaemonPermission::WorkspaceManage,
+                DaemonPermission::HubExecute,
+            ])
+        }
+        SessionInboundMessage::WorkspaceLabelAssignmentSet { .. }
+        | SessionInboundMessage::WorkspacePinSet { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
         SessionInboundMessage::ProjectList { .. } => {
@@ -719,6 +732,18 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PluginDisable(_) => "plugin.disable.request",
         SessionInboundMessage::PluginRemove(_) => "plugin.remove.request",
         SessionInboundMessage::WorkspacePinSet { .. } => "workspace.pin.set.request",
+        SessionInboundMessage::AgentForkContext { .. } => "agent.fork_context.request",
+        SessionInboundMessage::WorkspaceTitleSet { .. } => "workspace.title.set.request",
+        SessionInboundMessage::WorkspaceClearAttention { .. } => {
+            "workspace.clear_attention.request"
+        }
+        SessionInboundMessage::WorkspaceMarkUnread { .. } => "workspace.mark_unread.request",
+        SessionInboundMessage::WorkspaceLabelList { .. } => "workspace.label.list.request",
+        SessionInboundMessage::WorkspaceLabelAssignmentSet { .. } => {
+            "workspace.label.assignment.set.request"
+        }
+        SessionInboundMessage::ArchiveWorkspace { .. } => "archive_workspace_request",
+        SessionInboundMessage::WorkspaceArchiveUndo { .. } => "workspace.archive.undo.request",
         SessionInboundMessage::ProjectList { .. } => "project.list.request",
         SessionInboundMessage::UsageListReports(_) => "usage.list_reports.request",
         SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
@@ -922,7 +947,10 @@ pub(crate) async fn dispatch(
         SessionInboundMessage::WorkspaceCreate(payload) => {
             services
                 .workspace
-                .handle(&ctx, WorkspaceRequest::Create(payload))
+                .handle(
+                    &ctx,
+                    WorkspaceRequest::Create(payload, services.agent.clone()),
+                )
                 .await;
         }
         SessionInboundMessage::FetchWorkspaces(payload) => {
@@ -1037,6 +1065,101 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::WaitForFinish(payload))
                 .await;
+        }
+        SessionInboundMessage::AgentForkContext {
+            request_id,
+            agent_id,
+            boundary_cursor,
+            boundary_message_id,
+        } => {
+            services
+                .agent
+                .handle(
+                    &ctx,
+                    AgentRequest::ForkContext {
+                        request_id,
+                        agent_id,
+                        boundary_cursor,
+                        boundary_message_id,
+                    },
+                )
+                .await;
+        }
+        SessionInboundMessage::WorkspaceTitleSet {
+            workspace_id,
+            title,
+            request_id,
+        } => {
+            services
+                .workspace
+                .handle_title_set(&ctx, workspace_id, title.into_option(), request_id)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceMarkUnread {
+            workspace_id,
+            request_id,
+        } => {
+            services
+                .workspace
+                .handle_mark_unread(&services.agent, &ctx, workspace_id, request_id)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceClearAttention {
+            workspace_id,
+            request_id,
+        } => {
+            services
+                .workspace
+                .handle_clear_attention(&services.agent, &ctx, workspace_id, request_id)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceLabelList {
+            request_id,
+            subscribe,
+            sync,
+        } => {
+            services
+                .workspace
+                .handle_label_list(&ctx, request_id, subscribe, sync)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceLabelAssignmentSet {
+            request_id,
+            workspace_id,
+            label,
+            assigned,
+        } => {
+            services
+                .workspace
+                .handle_label_assignment_set(&ctx, request_id, workspace_id, label, assigned)
+                .await;
+        }
+        SessionInboundMessage::ArchiveWorkspace {
+            workspace_id,
+            force,
+            request_id,
+        } => {
+            services.workspace.begin_archive(
+                Arc::clone(&services),
+                ctx,
+                workspace_id,
+                request_id,
+                ArchiveAction::Archive {
+                    force: force.unwrap_or(false),
+                },
+            );
+        }
+        SessionInboundMessage::WorkspaceArchiveUndo {
+            workspace_id,
+            request_id,
+        } => {
+            services.workspace.begin_archive(
+                Arc::clone(&services),
+                ctx,
+                workspace_id,
+                request_id,
+                ArchiveAction::Undo,
+            );
         }
         SessionInboundMessage::WorkspacePinSet {
             workspace_id,

@@ -1,0 +1,532 @@
+//! Archive and restore share a checkout gate. The registry also excludes new
+//! references during removal. Filesystem work runs off the async runtime.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use super::worktree::{RefSnapshot, repository_default_base_ref};
+use crate::services::git::{
+    CheckoutObservation,
+    snapshot::{archive_ahead, branch_name_from_ref},
+};
+use paseo_core::agent_storage::AgentStorage;
+use paseo_core::bounded_command::run_bounded_capturing_output;
+use paseo_core::paths::normalize_path_for_identity;
+use paseo_core::registry::{RegistryRecord, WorkspaceKind, WorkspaceRecord, WorkspaceRegistry};
+use paseo_core::workspace_provisioning::{
+    has_paseo_worktree_metadata_in_git_dir, validate_new_worktree_path,
+    write_paseo_worktree_metadata,
+};
+use paseo_protocol::ArchiveWorkspaceDirectoryLeftBehind;
+
+const UNPROVEN: &str = "Could not verify the archived worktree identity.";
+
+fn kept_commit_ref(commit: &str) -> String {
+    format!("refs/paseo/kept-commits/{commit}")
+}
+
+fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
+    let mut command = Command::new("git");
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let output = run_bounded_capturing_output(&mut command, None, Duration::from_secs(120))?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+/// Upstream readWorktreeHeadReference preserves detached commits as well as branch names.
+pub(super) fn head(workspace: &WorkspaceRecord) -> Option<String> {
+    let root = Path::new(workspace.worktree_root.as_deref().unwrap_or(&workspace.cwd));
+    if workspace.kind != WorkspaceKind::Worktree || !root.join(".git").exists() {
+        return None;
+    }
+    git(root, &["symbolic-ref", "--quiet", "HEAD"])
+        .or_else(|_| git(root, &["rev-parse", "--verify", "HEAD^{commit}"]))
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Recreate the original checkout before publishing any unarchived record.
+/// A branch may have advanced. A detached checkout must use its exact commit.
+pub(super) fn restore(
+    paseo_home: &Path,
+    workspace: &WorkspaceRecord,
+    project_root: &str,
+) -> io::Result<()> {
+    let cwd = Path::new(&workspace.cwd);
+    if workspace.kind != WorkspaceKind::Worktree {
+        return if cwd.is_dir() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "The archived workspace directory no longer exists and cannot be recreated.",
+            ))
+        };
+    }
+    let repo_path = workspace.main_repo_root.as_deref().unwrap_or(project_root);
+    let repo = Path::new(repo_path);
+    let path = workspace.worktree_root.as_deref().unwrap_or(&workspace.cwd);
+    let root = Path::new(path);
+    if root.try_exists()? {
+        // A manual worktree can reuse both the path and the branch. Check
+        // the source registration and, for Paseo checkouts, its own marker.
+        let registered = verified_root(paseo_home, workspace, repo, root)?;
+        let expected = workspace.head.clone().or_else(|| {
+            workspace
+                .branch
+                .as_ref()
+                .map(|branch| format!("refs/heads/{branch}"))
+        });
+        if !cwd.is_dir()
+            || !cwd.canonicalize()?.starts_with(registered)
+            || expected.is_none()
+            || head(workspace) != expected
+        {
+            return Err(io::Error::other(
+                "The checkout does not match the archived worktree.",
+            ));
+        }
+        return Ok(());
+    }
+    if !workspace.is_paseo_owned_worktree {
+        return Err(io::Error::other("Cannot recreate an external worktree."));
+    }
+    validate_new_worktree_path(root, repo_path)?;
+    if root.is_symlink()
+        || !Path::new(&normalize_path_for_identity(&workspace.cwd))
+            .starts_with(normalize_path_for_identity(path))
+    {
+        return Err(io::Error::other("Invalid archived worktree path"));
+    }
+
+    let base = match &workspace.base_branch {
+        Some(base) => Some(base.clone()),
+        None => repository_default_base_ref(&RefSnapshot::read(repo)?, repo)?,
+    };
+    let branch = match &workspace.head {
+        Some(head) => head.strip_prefix("refs/heads/"),
+        None => workspace.branch.as_deref(),
+    };
+    if let Some(branch) = branch {
+        git(repo, &["check-ref-format", "--branch", branch])?;
+        git(
+            repo,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )?;
+        git(repo, &["worktree", "add", "--", path, branch])?;
+    } else if let Some(commit) = &workspace.head {
+        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(io::Error::other("Invalid archived worktree commit"));
+        }
+        // Older archives have only the SHA. Never follow a moved pin.
+        let kept = kept_commit_ref(commit);
+        let target = if git(repo, &["show-ref", "--verify", "--hash", &kept])
+            .is_ok_and(|sha| sha.trim() == commit)
+        {
+            &kept
+        } else {
+            commit
+        };
+        git(repo, &["worktree", "add", "--detach", "--", path, target])?;
+    } else {
+        let base = base
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Missing worktree base"))?;
+        let name = format!("restored/{:.8}", uuid::Uuid::new_v4().simple().to_string());
+        git(repo, &["worktree", "add", "-b", &name, "--", path, base])?;
+    }
+    let validate = || {
+        if workspace.head.is_some() && head(workspace) != workspace.head {
+            return Err(io::Error::other(
+                "The restored worktree HEAD changed during undo.",
+            ));
+        }
+        if !cwd.is_dir() || !cwd.canonicalize()?.starts_with(root.canonicalize()?) {
+            return Err(io::Error::other(
+                "Selected project directory is missing from the restored worktree",
+            ));
+        }
+        let name = base
+            .as_deref()
+            .map(branch_name_from_ref)
+            .unwrap_or_else(|| branch.unwrap_or("restored").to_owned());
+        write_paseo_worktree_metadata(root, &name, base.as_deref())
+    };
+    if let Err(error) = validate() {
+        // Only roll back a clean checkout this invocation created.
+        let _ = git(repo, &["worktree", "remove", path]);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A linked checkout has a separate admin directory under the *source* repository's
+/// common dir. Neither a stale registry path nor a copied marker suffices on its own.
+fn verified_root(
+    paseo_home: &Path,
+    workspace: &WorkspaceRecord,
+    repo: &Path,
+    root: &Path,
+) -> io::Result<PathBuf> {
+    if !root.is_absolute() || root.is_symlink() || !root.join(".git").symlink_metadata()?.is_file()
+    {
+        return Err(io::Error::other(UNPROVEN));
+    }
+    let root = root.canonicalize()?;
+    let path = root.to_str().ok_or_else(|| io::Error::other(UNPROVEN))?;
+    if !Path::new(&normalize_path_for_identity(&workspace.cwd)).starts_with(&root)
+        || repo.canonicalize()?.starts_with(&root)
+        || paseo_home.canonicalize()?.starts_with(&root)
+    {
+        return Err(io::Error::other(UNPROVEN));
+    }
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let admin = git(&root, &["rev-parse", "--absolute-git-dir"])?;
+    let admin = fs::canonicalize(admin.trim_end())?;
+    // Check both directions. A stale .git file can point at a different live
+    // worktree's admin dir (and therefore at that worktree's marker).
+    let checkout_link = fs::read_to_string(admin.join("gitdir"))?;
+    let registrations = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    // External worktrees may be reopened without a marker, but are never
+    // eligible for removal. An owned worktree always requires its marker.
+    if admin.parent() != Some(&fs::canonicalize(common.trim_end())?.join("worktrees"))
+        || admin.join(checkout_link.trim_end()).canonicalize()? != root.join(".git")
+        || !registrations
+            .split('\0')
+            .any(|entry| entry.strip_prefix("worktree ") == Some(path))
+        || (workspace.is_paseo_owned_worktree && !has_paseo_worktree_metadata_in_git_dir(&admin))
+    {
+        return Err(io::Error::other(
+            "The Git registration or Paseo metadata does not match the archived worktree.",
+        ));
+    }
+    Ok(root)
+}
+
+#[derive(PartialEq)]
+pub(super) struct ArchiveCheckout {
+    pub(super) head: String,
+    commit: String,
+    ahead: u64,
+}
+
+fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<ArchiveCheckout> {
+    let head = head(workspace).ok_or_else(|| io::Error::other("Missing worktree HEAD"))?;
+    let commit = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?
+        .trim()
+        .to_owned();
+    let ahead = match head.strip_prefix("refs/heads/") {
+        Some(branch) => archive_ahead(root, branch)
+            .ok_or_else(|| io::Error::other("Git could not check the upstream branch."))?,
+        None => 0,
+    };
+    // Match upstream assertCleanWorktree, including Git's exclusion of ignored files.
+    let status = git(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .map_err(|_| io::Error::other("Git could not check the worktree for uncommitted changes."))?;
+    if !force && !status.is_empty() {
+        return Err(io::Error::other("The worktree has uncommitted changes."));
+    }
+    Ok(ArchiveCheckout {
+        head,
+        commit,
+        ahead,
+    })
+}
+
+/// Only a proven, last-reference checkout can be removed. Validate it before
+/// stopping agents, then check again at the point of removal.
+pub(super) fn preflight(
+    paseo_home: &Path,
+    workspaces: &WorkspaceRegistry,
+    workspace: &WorkspaceRecord,
+    force: bool,
+    observed: Option<&CheckoutObservation>,
+) -> io::Result<Option<ArchiveCheckout>> {
+    if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
+        return Ok(None);
+    }
+    let (Some(path), Some(repo)) = (&workspace.worktree_root, &workspace.main_repo_root) else {
+        return Ok(None);
+    };
+    let Ok(root) = verified_root(paseo_home, workspace, Path::new(repo), Path::new(path)) else {
+        return Ok(None);
+    };
+    if workspaces.list_active()?.iter().any(|record| {
+        record.workspace_id != workspace.workspace_id && record.references_checkout(&root)
+    }) {
+        return Ok(None);
+    }
+    let checkout = inspect(&root, workspace, force)?;
+    // The 0.20.3 wire has no separate confirmation bit for unpushed commits.
+    // An ahead-only confirmation sends force=false. Reject a changed warning.
+    if checkout.ahead > 0
+        && observed.is_some_and(|seen| {
+            checkout.ahead > seen.ahead || seen.head.as_ref() != Some(&checkout.commit)
+        })
+    {
+        return Err(io::Error::other(
+            "The worktree has new unpushed commits. Check its status again.",
+        ));
+    }
+    Ok(Some(checkout))
+}
+
+/// A nested checkout can belong to a different repository, so the outer
+/// repository's worktree list alone cannot prove the directory is safe.
+fn assert_no_nested_linked_worktrees(root: &Path) -> io::Result<()> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let is_directory = entry.file_type()?.is_dir();
+            if entry.file_name() != ".git" {
+                if is_directory {
+                    pending.push(entry.path());
+                }
+                continue;
+            }
+            // Submodules and clones with a separate Git directory can also
+            // have a .git file, but their admin dir has no commondir file.
+            if directory != root && !is_directory {
+                let common = git(
+                    &directory,
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        "commondir",
+                    ],
+                )?;
+                if Path::new(common.trim_end()).try_exists()? {
+                    return Err(io::Error::other(format!(
+                        "Refusing to delete worktree {}: contains nested Git worktree {}",
+                        root.display(),
+                        directory.display(),
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove(
+    paseo_home: &Path,
+    workspaces: &WorkspaceRegistry,
+    agents: &AgentStorage,
+    workspace: &WorkspaceRecord,
+    force: bool,
+    expected: Option<&ArchiveCheckout>,
+    canceled: &AtomicBool,
+) -> io::Result<Option<bool>> {
+    let (Some(path), Some(repo)) = (&workspace.worktree_root, &workspace.main_repo_root) else {
+        return Err(io::Error::other(UNPROVEN));
+    };
+    let repo = Path::new(repo);
+    let root = verified_root(paseo_home, workspace, repo, Path::new(path))?;
+    let Some(_reservation) = workspaces.reserve_checkout_removal(&root)? else {
+        return Ok(Some(false));
+    };
+    // A sibling may have persisted archivedAt and crashed before its own
+    // agent teardown. It still needs the checkout until that archive resumes.
+    let active_ids: HashSet<_> = agents
+        .list_active()?
+        .into_iter()
+        .filter_map(|agent| agent.workspace_id)
+        .collect();
+    if workspaces.list_all()?.iter().any(|record| {
+        active_ids.contains(&record.workspace_id) && record.references_checkout(&root)
+    }) {
+        return Err(io::Error::other("The checkout still has active agents."));
+    }
+    let checkout = inspect(&root, workspace, force)?;
+    if expected != Some(&checkout) || workspace.head.as_ref() != Some(&checkout.head) {
+        return Err(io::Error::other("The worktree changed during archive."));
+    }
+    assert_no_nested_linked_worktrees(&root)?;
+    // Status and traversal can take time. Recheck the registration and its
+    // marker even if a replacement has the same HEAD and branch.
+    if verified_root(paseo_home, workspace, repo, Path::new(path))? != root {
+        return Err(io::Error::other(UNPROVEN));
+    }
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(root.to_str().ok_or_else(|| io::Error::other(UNPROVEN))?);
+    if canceled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // A saved SHA alone is not a GC root once the linked HEAD disappears.
+    git(
+        repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            &kept_commit_ref(&checkout.commit),
+            &checkout.commit,
+        ],
+    )?;
+    if canceled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // Never fall back to recursive deletion if Git fails, even with force.
+    git(repo, &args)?;
+    Ok(Some(true))
+}
+
+/// None denotes cancellation before the point of no return. A failed cleanup
+/// still leaves the workspace archived, with a reason for the retained checkout.
+pub(super) fn remove_if_unreferenced(
+    paseo_home: &Path,
+    workspaces: &WorkspaceRegistry,
+    agents: &AgentStorage,
+    workspace: &WorkspaceRecord,
+    force: bool,
+    expected: Option<&ArchiveCheckout>,
+    canceled: &AtomicBool,
+) -> Option<(bool, Option<ArchiveWorkspaceDirectoryLeftBehind>)> {
+    if canceled.load(Ordering::Acquire) {
+        return None;
+    }
+    if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
+        return Some((false, None));
+    }
+    match remove(
+        paseo_home, workspaces, agents, workspace, force, expected, canceled,
+    ) {
+        Ok(result) => result.map(|removed| (removed, None)),
+        Err(error) => Some((
+            false,
+            Some(ArchiveWorkspaceDirectoryLeftBehind {
+                path: workspace
+                    .worktree_root
+                    .clone()
+                    .unwrap_or_else(|| workspace.cwd.clone()),
+                reason: error.to_string(),
+            }),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paseo_core::registry::create_workspace_record;
+    use paseo_core::workspace_provisioning::write_paseo_worktree_metadata;
+
+    #[test]
+    fn forced_removal_requires_real_ownership_and_last_reference() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let repo = tempfile::tempdir()?;
+        let path = home.path().join("custom-location");
+        let cwd = path.to_string_lossy().into_owned();
+        git(repo.path(), &["init", "-b", "main"])?;
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Paseo",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )?;
+        git(repo.path(), &["worktree", "add", "-b", "topic", &cwd])?;
+        let mut workspace = create_workspace_record(
+            "project".into(),
+            cwd.clone(),
+            WorkspaceKind::Worktree,
+            "topic".into(),
+            "2026-01-01T00:00:00Z".into(),
+        );
+        workspace.is_paseo_owned_worktree = true;
+        workspace.worktree_root = Some(cwd.clone());
+        workspace.main_repo_root = Some(repo.path().to_string_lossy().into_owned());
+        assert_eq!(head(&workspace).as_deref(), Some("refs/heads/topic"));
+        let records = WorkspaceRegistry::new(home.path().join("workspaces.json"));
+        let agents = AgentStorage::new(home.path().join("agents"));
+        let canceled = AtomicBool::new(false);
+        workspace.head = head(&workspace);
+        let attempt = || {
+            let expected = preflight(home.path(), &records, &workspace, true, None).unwrap();
+            remove_if_unreferenced(
+                home.path(),
+                &records,
+                &agents,
+                &workspace,
+                true,
+                expected.as_ref(),
+                &canceled,
+            )
+        };
+        fs::write(path.join("dirty"), "keep me")?;
+        assert!(matches!(attempt(), Some((false, Some(_)))));
+        assert!(
+            path.join("dirty").is_file(),
+            "the registry flag alone is insufficient"
+        );
+
+        write_paseo_worktree_metadata(&path, "main", Some("refs/heads/main"))?;
+        let alias = home.path().join("alias");
+        std::os::unix::fs::symlink(&path, &alias)?;
+        let mut sibling = workspace.clone();
+        sibling.workspace_id = "sibling".into();
+        sibling.cwd = alias.to_string_lossy().into_owned();
+        sibling.worktree_root = None;
+        records.upsert(sibling.clone())?;
+        assert_eq!(attempt(), Some((false, None)));
+        records.archive(&sibling.workspace_id, "2026-01-02T00:00:00Z")?;
+        canceled.store(true, Ordering::Release);
+        assert_eq!(attempt(), None);
+        assert!(path.join("dirty").is_file());
+        canceled.store(false, Ordering::Release);
+        assert_eq!(attempt(), Some((true, None)));
+        assert!(!path.exists());
+        Ok(())
+    }
+}

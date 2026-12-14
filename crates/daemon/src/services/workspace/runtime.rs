@@ -21,7 +21,7 @@ use paseo_protocol::{
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
-use super::describe::{apply_git_snapshot, describe_workspace_record};
+use super::describe::apply_git_snapshot;
 use super::{WorkspaceService, WorkspaceServiceInner, fan_out_upsert, project_descriptor};
 use crate::router::{SessionContext, iso8601_utc_now};
 use crate::services::git::GitRuntimeService;
@@ -315,6 +315,8 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) {
     let owned_cwd = cwd.to_owned();
     let descriptors = tokio::task::spawn_blocking(move || {
         let workspaces = registries.workspaces.list_active().unwrap_or_default();
+        let statuses =
+            crate::services::agent::workspace_statuses(&registries.agents).unwrap_or_default();
         workspaces
             .iter()
             .filter(|workspace| {
@@ -334,7 +336,7 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) {
                 {
                     return None;
                 }
-                Some(describe_workspace_record(workspace, project.as_ref()))
+                Some(registries.describe_active(workspace, project.as_ref(), &statuses))
             })
             .collect::<Vec<_>>()
     })
