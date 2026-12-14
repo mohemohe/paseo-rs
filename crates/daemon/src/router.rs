@@ -47,6 +47,12 @@ pub(crate) struct OutboundSender {
 }
 
 impl OutboundSender {
+    pub(crate) async fn send_session(&self, message: SessionOutboundMessage) -> bool {
+        let outbound = WSOutboundMessage::Session { message };
+        let text = encode_ws_outbound(&outbound).expect("protocol outbound values serialize");
+        self.send_text(text).await
+    }
+
     pub(crate) async fn send_text(&self, text: String) -> bool {
         self.send_frame(OutboundFrame::Text(text), false).await
     }
@@ -143,7 +149,7 @@ pub(crate) struct OwnedSubscriptionIds {
 }
 
 struct SubscriptionEntry {
-    family: &'static str,
+    family: String,
     response_id: String,
     release: SubscriptionReleaseHandle,
 }
@@ -157,7 +163,7 @@ pub(crate) struct SubscriptionRegistry {
 struct SubscriptionState {
     releases: HashMap<String, SubscriptionEntry>,
     // Keep the watermark even after release: an older dispatch can still arrive.
-    latest: HashMap<&'static str, u64>,
+    latest: HashMap<String, u64>,
 }
 
 impl SubscriptionRegistry {
@@ -166,7 +172,7 @@ impl SubscriptionRegistry {
     /// unregistered and returned so the caller can release it.
     fn register(
         &self,
-        family: &'static str,
+        family: &str,
         ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
         legacy: bool,
@@ -180,7 +186,7 @@ impl SubscriptionRegistry {
         let SubscriptionState { releases, latest } = &mut *state;
         let mut displaced = Vec::new();
         if legacy {
-            let watermark = latest.entry(family).or_default();
+            let watermark = latest.entry(family.to_owned()).or_default();
             if receipt < *watermark {
                 return vec![release];
             }
@@ -199,7 +205,7 @@ impl SubscriptionRegistry {
         if let Some(previous) = releases.insert(
             ids.id,
             SubscriptionEntry {
-                family,
+                family: family.to_owned(),
                 response_id: ids.response_id,
                 release,
             },
@@ -241,6 +247,7 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
     pub(crate) explicit_event_subscriptions: bool,
+    pub(crate) project_updates: bool,
     pub(crate) timeline_rewind_operations: bool,
     pub(crate) reasoning_merge_enum: bool,
 }
@@ -346,6 +353,11 @@ impl SessionContext {
     /// without an event subscription.
     pub(crate) fn receives_implicit_agent_events(&self) -> bool {
         !self.owned_subscriptions() && !self.delivery_capabilities().explicit_event_subscriptions
+    }
+
+    pub(crate) fn receives_implicit_project_updates(&self) -> bool {
+        let caps = self.delivery_capabilities();
+        !self.owned_subscriptions() && caps.project_updates && !caps.explicit_event_subscriptions
     }
 
     /// Upstream skips `attention_required` stream events for modern and
@@ -560,7 +572,7 @@ impl SessionContext {
     /// subscription of the same family); callers run them.
     pub(crate) fn register_subscription(
         &self,
-        family: &'static str,
+        family: &str,
         ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
     ) -> Vec<SubscriptionReleaseHandle> {
@@ -570,7 +582,7 @@ impl SessionContext {
     /// Publication runs synchronously under the registry lock. Only touch the stream table.
     pub(crate) fn register_subscription_with_publish(
         &self,
-        family: &'static str,
+        family: &str,
         ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
         publish: impl FnOnce(),
@@ -627,9 +639,7 @@ impl SessionContext {
     }
 
     pub(crate) async fn send_session(&self, message: SessionOutboundMessage) -> bool {
-        let outbound = WSOutboundMessage::Session { message };
-        let text = encode_ws_outbound(&outbound).expect("protocol outbound values serialize");
-        self.outbound.send_text(text).await
+        self.outbound.send_session(message).await
     }
 
     pub(crate) async fn send_rpc_error(
@@ -737,6 +747,7 @@ fn required_permission_for_inbound(
         }
         SessionInboundMessage::FetchAgents(_)
         | SessionInboundMessage::FetchAgent { .. }
+        | SessionInboundMessage::FetchWorkspace(_)
         | SessionInboundMessage::FetchWorkspaces(_)
         | SessionInboundMessage::AgentTimelineSetSubscription(_)
         | SessionInboundMessage::FetchAgentTimeline(_) => {
@@ -783,7 +794,13 @@ fn required_permission_for_inbound(
                 DaemonPermission::HubExecute,
             ])
         }
-        SessionInboundMessage::WorkspaceLabelAssignmentSet { .. }
+        SessionInboundMessage::WorkspaceMetadataUpdate(_)
+        | SessionInboundMessage::WorkspaceLabelUpdate(_)
+        | SessionInboundMessage::WorkspaceLabelDelete(_)
+        | SessionInboundMessage::ProjectRename(_)
+        | SessionInboundMessage::ProjectRemove(_)
+        | SessionInboundMessage::ProjectIconSet(_)
+        | SessionInboundMessage::WorkspaceLabelAssignmentSet { .. }
         | SessionInboundMessage::WorkspacePinSet { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
@@ -794,6 +811,10 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
         SessionInboundMessage::FileExplorer(_)
+        | SessionInboundMessage::CreationSubscribe(_)
+        | SessionInboundMessage::ProjectIconGet(_)
+        | SessionInboundMessage::ProjectIcon(_)
+        | SessionInboundMessage::WorkspaceLabelDeleteInspect(_)
         | SessionInboundMessage::CheckoutStatus { .. }
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
@@ -839,6 +860,19 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::AgentCreate(_) => "agent.create.request",
         SessionInboundMessage::WorkspaceCreate(_) => "workspace.create.request",
         SessionInboundMessage::FetchAgents(_) => "fetch_agents_request",
+        SessionInboundMessage::FetchWorkspace(_) => "fetch_workspace_request",
+        SessionInboundMessage::WorkspaceMetadataUpdate(_) => "workspace.metadata.update.request",
+        SessionInboundMessage::WorkspaceLabelUpdate(_) => "workspace.label.update.request",
+        SessionInboundMessage::WorkspaceLabelDelete(_) => "workspace.label.delete.request",
+        SessionInboundMessage::WorkspaceLabelDeleteInspect(_) => {
+            "workspace.label.delete.inspect.request"
+        }
+        SessionInboundMessage::ProjectRename(_) => "project.rename.request",
+        SessionInboundMessage::ProjectRemove(_) => "project.remove.request",
+        SessionInboundMessage::ProjectIconSet(_) => "project.icon.set.request",
+        SessionInboundMessage::ProjectIconGet(_) => "project.icon.get.request",
+        SessionInboundMessage::ProjectIcon(_) => "project_icon_request",
+        SessionInboundMessage::CreationSubscribe(_) => "creation.subscribe.request",
         SessionInboundMessage::FetchWorkspaces(_) => "fetch_workspaces_request",
         SessionInboundMessage::FetchAgent { .. } => "fetch_agent_request",
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
@@ -923,6 +957,8 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::AgentCreate(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::FetchAgents(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::FetchWorkspace(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
@@ -1127,6 +1163,24 @@ pub(crate) async fn dispatch(
                 )
                 .await;
         }
+        SessionInboundMessage::CreationSubscribe(request) => {
+            services
+                .workspace
+                .handle_creation_subscribe(&ctx, *request)
+                .await;
+        }
+        SessionInboundMessage::FetchWorkspace(payload) => {
+            services
+                .workspace
+                .handle_fetch_workspace(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceMetadataUpdate(payload) => {
+            services
+                .workspace
+                .handle_metadata_update(&ctx, *payload)
+                .await;
+        }
         SessionInboundMessage::FetchWorkspaces(payload) => {
             services
                 .workspace
@@ -1314,6 +1368,72 @@ pub(crate) async fn dispatch(
                 .handle_label_assignment_set(&ctx, request_id, workspace_id, label, assigned)
                 .await;
         }
+        SessionInboundMessage::WorkspaceLabelUpdate(request) => {
+            let result = services
+                .workspace
+                .update_label(&request)
+                .await
+                .map(|(payload, ids)| {
+                    (
+                        SessionOutboundMessage::WorkspaceLabelUpdateResponse {
+                            payload: Box::new(payload),
+                        },
+                        ids,
+                    )
+                });
+            reply_label(
+                &services,
+                &ctx,
+                request.request_id,
+                "workspace.label.update.request",
+                result,
+            )
+            .await;
+        }
+        SessionInboundMessage::WorkspaceLabelDelete(request) => {
+            let result = services
+                .workspace
+                .delete_label(&request)
+                .await
+                .map(|(payload, ids)| {
+                    (
+                        SessionOutboundMessage::WorkspaceLabelDeleteResponse {
+                            payload: Box::new(payload),
+                        },
+                        ids,
+                    )
+                });
+            reply_label(
+                &services,
+                &ctx,
+                request.request_id,
+                "workspace.label.delete.request",
+                result,
+            )
+            .await;
+        }
+        SessionInboundMessage::WorkspaceLabelDeleteInspect(request) => {
+            let result = services
+                .workspace
+                .inspect_delete(&request)
+                .await
+                .map(|payload| {
+                    (
+                        SessionOutboundMessage::WorkspaceLabelDeleteInspectResponse {
+                            payload: Box::new(payload),
+                        },
+                        Vec::new(),
+                    )
+                });
+            reply_label(
+                &services,
+                &ctx,
+                request.request_id,
+                "workspace.label.delete.inspect.request",
+                result,
+            )
+            .await;
+        }
         SessionInboundMessage::ArchiveWorkspace {
             workspace_id,
             force,
@@ -1351,10 +1471,37 @@ pub(crate) async fn dispatch(
                 .handle_pin_set(&ctx, workspace_id, pinned, request_id)
                 .await;
         }
-        SessionInboundMessage::ProjectList { request_id, .. } => {
+        SessionInboundMessage::ProjectRename(request) => {
             services
                 .workspace
-                .handle_project_list(&ctx, request_id)
+                .handle_project_rename(&ctx, *request)
+                .await;
+        }
+        SessionInboundMessage::ProjectRemove(request) => {
+            services
+                .workspace
+                .handle_project_remove(&services, &ctx, *request)
+                .await;
+        }
+        SessionInboundMessage::ProjectIconSet(request) => {
+            services
+                .workspace
+                .handle_project_icon_set(&ctx, *request)
+                .await;
+        }
+        SessionInboundMessage::ProjectIconGet(request) => {
+            services
+                .workspace
+                .handle_project_icon_get(&ctx, *request)
+                .await;
+        }
+        SessionInboundMessage::ProjectIcon(request) => {
+            services.workspace.handle_project_icon(&ctx, *request).await;
+        }
+        SessionInboundMessage::ProjectList { request_id, sync } => {
+            services
+                .workspace
+                .handle_project_list(&ctx, request_id, sync)
                 .await;
         }
         SessionInboundMessage::UsageListReports(payload) => {
@@ -1476,6 +1623,34 @@ pub(crate) async fn dispatch(
         }
         // An authorized upload is begun by the connection's read loop, ahead of its frames.
         SessionInboundMessage::FileUpload(_) => {}
+    }
+}
+
+async fn reply_label(
+    services: &DaemonServices,
+    ctx: &SessionContext,
+    request_id: String,
+    request_type: &str,
+    result: Result<(SessionOutboundMessage, Vec<String>), (&str, String)>,
+) {
+    match result {
+        Ok((response, ids)) => {
+            // The catalog has already sent the label journal event.
+            let publisher = services.workspace.update_publisher();
+            for id in ids {
+                publisher.publish_upsert(&id).await;
+            }
+            ctx.send_session(response).await;
+        }
+        Err((code, message)) => {
+            ctx.send_rpc_error(
+                request_id,
+                Some(request_type.into()),
+                message,
+                Some(code.into()),
+            )
+            .await;
+        }
     }
 }
 

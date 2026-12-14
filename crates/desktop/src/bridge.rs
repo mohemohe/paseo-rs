@@ -105,6 +105,53 @@ const USAGE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// Cross-thread wake callback with the same shape as Rune's native `Waker`.
 pub type BridgeWaker = Arc<dyn Fn() + Send + Sync>;
 
+/// A one-shot reply destination. Cloned commands keep the same channel identity.
+#[derive(Clone, Debug)]
+pub struct ProjectReply<T>(Arc<Sender<T>>);
+
+impl<T> PartialEq for ProjectReply<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> Eq for ProjectReply<T> {}
+
+impl<T> ProjectReply<T> {
+    pub fn channel() -> (Self, Receiver<T>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (Self(Arc::new(sender)), receiver)
+    }
+
+    pub(crate) fn send(self, result: T) {
+        let _ = self.0.send(result);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ProjectHeaders {
+    pub(crate) host: String,
+    pub(crate) remove: bool,
+    pub(crate) icons: bool,
+    pub(crate) revisions: BTreeMap<String, (Option<String>, bool)>,
+}
+
+impl ProjectHeaders {
+    /// A known project's icon revision and whether it has a custom icon.
+    pub fn icon_state(&self, project_id: &str) -> Option<(Option<&str>, bool)> {
+        self.revisions
+            .get(project_id)
+            .map(|(revision, custom)| (revision.as_deref(), *custom))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProjectAction {
+    Rename(Option<String>),
+    SetIcon(paseo_protocol::ProjectIconSource),
+    GetIcon,
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq, Eq)]
 pub enum BridgeCommand {
@@ -153,6 +200,16 @@ pub enum BridgeCommand {
     PressPluginComposerPill { plugin_id: String, pill_key: String },
     /// A row action on the events connection, correlated independently of other requests.
     WorkspaceAction(WorkspaceAction),
+    WatchProjectHeaders(ProjectReply<ProjectHeaders>),
+    ProjectAction {
+        project_id: String,
+        action: ProjectAction,
+        reply: ProjectReply<Result<Option<String>, String>>,
+    },
+    RemoveProject {
+        project_id: String,
+        reply: ProjectReply<Result<(), String>>,
+    },
     /// Pin or unpin a workspace (`workspace.pin.set.request`).
     SetWorkspacePinned { workspace_id: String, pinned: bool },
     /// Create a directory workspace in a project (`workspace.create.request`).
@@ -276,6 +333,9 @@ impl std::fmt::Debug for BridgeCommand {
                 .finish(),
             Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
+            Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
+            Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
+            Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             Self::WorkspaceAction(_) => formatter.write_str("WorkspaceAction(..)"),
             Self::SetWorkspacePinned {
                 workspace_id,
@@ -817,6 +877,7 @@ struct DirectoryState {
     reads_in_flight: HashMap<String, VecDeque<TimelineRead>>,
     /// Lent by the bridge for the connection's lifetime.
     shown: ShownTimelines,
+    headers: Option<(ProjectReply<ProjectHeaders>, ProjectHeaders)>,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
     projects: BTreeMap<String, WorkspaceProjectDescriptor>,
     /// The host's `serverId`, which seeds upstream's project view keys.
@@ -828,6 +889,14 @@ struct DirectoryState {
 }
 
 impl DirectoryState {
+    fn remove_project(&mut self, id: &str) -> bool {
+        self.projects.remove(id);
+        let before = self.workspaces.len();
+        self.workspaces
+            .retain(|_, workspace| workspace.project_id != id);
+        self.workspaces.len() != before
+    }
+
     fn new(
         workspace_subscription: DirectorySubscription,
         agent_subscription: DirectorySubscription,
@@ -848,6 +917,7 @@ impl DirectoryState {
             reads_in_flight: HashMap::new(),
             shown: ShownTimelines::default(),
             projects: BTreeMap::new(),
+            headers: None,
             server_id: String::new(),
             project_list_request: None,
             shown_projects: None,
@@ -2161,6 +2231,11 @@ fn drain_disconnected_commands(
                     action.reject("ホストが接続されていません".to_owned()),
                 );
             }
+            Ok(
+                BridgeCommand::ProjectAction { .. }
+                | BridgeCommand::WatchProjectHeaders(_)
+                | BridgeCommand::RemoveProject { .. },
+            ) => {}
             Ok(BridgeCommand::SendPrompt { .. })
             | Ok(BridgeCommand::InterruptAgent { .. })
             | Ok(BridgeCommand::RespondPermission { .. })
@@ -2627,6 +2702,20 @@ async fn run_connected(
                             }
                             continue 'connected;
                         }
+                        if sidebar.finish_project_action(&message) {
+                            continue 'connected;
+                        }
+                        if let SessionOutboundMessage::ProjectRemoveResponse { payload } = &message {
+                            if let Some(id) = sidebar.finish_project_remove(payload) {
+                                directory.remove_project(&id);
+                                if !emit_projects(&mut directory, events, waker)
+                                    || (directory.ready() && !emit_directory(&mut directory, events, waker))
+                                {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            continue 'connected;
+                        }
                         if let Some(observed) = sidebar.observe(&message) {
                             if let Some(follow_up) = observed.follow_up
                                 && let Err(error) = events_client.send(follow_up).await
@@ -2675,6 +2764,7 @@ async fn run_connected(
                             )));
                         }
                     }
+                    Err(ref error) if sidebar.reject_project_remove(error) => {}
                     Err(error) => match sidebar_rejection(&mut sidebar, error) {
                         Ok(event) => {
                             if matches!(event, BridgeEvent::UsageFailed { .. }) {
@@ -3321,6 +3411,31 @@ async fn run_connected(
                                     plugin_id,
                                     pill_key,
                                 });
+                            }
+                        }
+                        Ok(BridgeCommand::WatchProjectHeaders(reply)) => {
+                            directory.headers = Some((reply, ProjectHeaders {
+                                host: directory.server_id.clone(),
+                                remove: events_client.supports_project_remove(),
+                                icons: events_client.supports_project_custom_icon(),
+                                ..Default::default()
+                            }));
+                            publish_headers(&mut directory, waker);
+                        }
+                        Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
+                            let message = sidebar.project_request(project_id, action, reply);
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(BridgeCommand::RemoveProject { project_id, reply }) => {
+                            if !events_client.supports_project_remove() {
+                                reply.send(Err("プロジェクトを削除するにはホストを更新してください。".into()));
+                                continue;
+                            }
+                            let message = sidebar.remove_project_request(project_id, reply);
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
                         Ok(BridgeCommand::WorkspaceAction(action)) => {
@@ -5169,12 +5284,7 @@ fn process_session_message(
                     if !live.routes_event(subscription_id.as_ref()) {
                         return true;
                     }
-                    directory.projects.remove(&project_id);
-                    let before = directory.workspaces.len();
-                    directory
-                        .workspaces
-                        .retain(|_, workspace| workspace.project_id != project_id);
-                    directory.workspaces.len() != before
+                    directory.remove_project(&project_id)
                 }
             };
             if !emit_projects(directory, events, waker) {
@@ -5523,6 +5633,35 @@ fn flush_pending_timeline(
 }
 
 /// Hands the UI the host's project list when it changed.
+// Icon-only upserts need to reach the sidebar even when ProjectInfo is unchanged.
+fn publish_headers(directory: &mut DirectoryState, waker: &BridgeWaker) {
+    if let Some((reply, headers)) = &mut directory.headers {
+        headers.revisions = directory
+            .projects
+            .values()
+            .map(|p| {
+                (
+                    p.project_id.clone(),
+                    (
+                        p.project_icon_revision.clone(),
+                        p.project_custom_icon_revision.as_value().is_some(),
+                    ),
+                )
+            })
+            .collect();
+        for w in directory.workspaces.values() {
+            if w.project_custom_icon_revision.as_value().is_some() {
+                headers
+                    .revisions
+                    .entry(w.project_id.clone())
+                    .or_insert((None, true));
+            }
+        }
+        reply.clone().send(headers.clone());
+        waker();
+    }
+}
+
 fn emit_projects(
     directory: &mut DirectoryState,
     events: &Sender<BridgeEvent>,
@@ -5531,6 +5670,7 @@ fn emit_projects(
     if !directory.workspaces_loaded {
         return true;
     }
+    publish_headers(directory, waker);
     let projects = project_infos(
         &directory.server_id,
         directory.projects.values(),

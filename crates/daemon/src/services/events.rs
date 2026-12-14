@@ -21,7 +21,7 @@ pub(crate) struct EventSources {
 }
 
 impl EventSources {
-    /// Remembers a source after it set an event subscription, until it
+    /// Remembers an implicit or explicitly subscribed source until it
     /// disconnects.
     pub(crate) fn register(self: &Arc<Self>, ctx: &SessionContext) {
         let connection_id = ctx.connection_id();
@@ -61,7 +61,7 @@ impl EventSources {
             .filter_map(|ctx| {
                 let subscriptions = ctx.event_subscriptions_for(event);
                 if subscriptions.is_empty() {
-                    return None;
+                    return implicit(ctx, event).then(|| (ctx.clone(), vec![None]));
                 }
                 let tags = subscriptions
                     .iter()
@@ -78,7 +78,10 @@ impl EventSources {
             .lock()
             .expect("event sources mutex poisoned")
             .values()
-            .any(|ctx| event_allowed(ctx, event) && !ctx.event_subscriptions_for(event).is_empty())
+            .any(|ctx| {
+                event_allowed(ctx, event)
+                    && (implicit(ctx, event) || !ctx.event_subscriptions_for(event).is_empty())
+            })
     }
 }
 
@@ -95,4 +98,8 @@ fn required_permission(event: SessionEventSubscription) -> &'static [DaemonPermi
 
 fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
     ctx.has_any_permission(required_permission(event))
+}
+
+fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
+    event == SessionEventSubscription::ProjectUpdate && ctx.receives_implicit_project_updates()
 }

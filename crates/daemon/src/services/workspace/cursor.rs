@@ -32,7 +32,7 @@ fn discovery_key(entry: &EntrySortValues) -> (u8, std::cmp::Reverse<i64>, &str) 
     )
 }
 
-fn compare_values(left: &Value, right: &Value) -> Ordering {
+fn compare_values(key: WorkspaceSortKey, left: &Value, right: &Value) -> Ordering {
     if left == right {
         return Ordering::Equal;
     }
@@ -47,7 +47,11 @@ fn compare_values(left: &Value, right: &Value) -> Ordering {
         _ => {
             let left = left.as_str().unwrap_or_default();
             let right = right.as_str().unwrap_or_default();
-            left.cmp(right)
+            if key == WorkspaceSortKey::Name {
+                crate::services::collation::compare_names(left, right)
+            } else {
+                left.cmp(right)
+            }
         }
     }
 }
@@ -68,7 +72,11 @@ pub(crate) fn compare_entries(
         return discovery_key(left).cmp(&discovery_key(right));
     }
     for spec in sort {
-        let base = compare_values(left.value_for(spec.key), right.value_for(spec.key));
+        let base = compare_values(
+            spec.key,
+            left.value_for(spec.key),
+            right.value_for(spec.key),
+        );
         if base != Ordering::Equal {
             return directed(base, spec.direction);
         }
@@ -93,7 +101,7 @@ pub(crate) fn compare_with_cursor(
         DecodedCursor::Sorted { values, id } => (values, id),
     };
     for (spec, value) in sort.iter().zip(values) {
-        let base = compare_values(entry.value_for(spec.key), value);
+        let base = compare_values(spec.key, entry.value_for(spec.key), value);
         if base != Ordering::Equal {
             return directed(base, spec.direction);
         }
@@ -302,4 +310,36 @@ fn base64url_decode(token: &str) -> Option<Vec<u8>> {
         }
     }
     Some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_cursor_preserves_accent_order_and_id_ties() {
+        let sort = [WorkspaceSort {
+            key: WorkspaceSortKey::Name,
+            direction: SortDirection::Asc,
+        }];
+        let entry = |id: &str, name: &str| EntrySortValues {
+            id: id.into(),
+            name: json!(name),
+            status_priority: Value::Null,
+            activity_at: Value::Null,
+            match_rank: None,
+            project_id: Value::Null,
+        };
+        let mut entries = [entry("c", "f"), entry("b", "é"), entry("a", "é")];
+        entries.sort_by(|a, b| compare_entries(a, b, &sort));
+        assert_eq!(entries.each_ref().map(|e| e.id.as_str()), ["a", "b", "c"]);
+        let token = encode_cursor(&entries[0], &sort);
+        let cursor = decode_cursor(&token, &sort, false).unwrap_or_else(|err| panic!("{}", err.0));
+        assert_eq!(
+            entries
+                .each_ref()
+                .map(|e| compare_with_cursor(e, &cursor, &sort)),
+            [Ordering::Equal, Ordering::Greater, Ordering::Greater]
+        );
+    }
 }

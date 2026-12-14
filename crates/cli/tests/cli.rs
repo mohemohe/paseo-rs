@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use paseo_core::acquire_pid_lock;
-use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
+use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon_with_integrations};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -128,13 +128,19 @@ fn assert_success(output: &Output, args: &[&str]) {
     );
 }
 
+#[path = "../../desktop/tests/support/offline_daemon.rs"]
+mod offline_daemon;
+
 async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
     timeout(
         DAEMON_TIMEOUT,
-        start_daemon(DaemonConfig {
-            paseo_home: home.path().to_path_buf(),
-            listen: "0".to_owned(),
-        }),
+        start_daemon_with_integrations(
+            DaemonConfig {
+                paseo_home: home.path().to_path_buf(),
+                listen: "0".to_owned(),
+            },
+            offline_daemon::integrations(),
+        ),
     )
     .await
     .expect("daemon start should be bounded")
@@ -352,4 +358,128 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     );
 
     shutdown_test_daemon(handle).await;
+}
+
+#[test]
+fn workspace_rename_validates_before_connecting() {
+    let home = TempDir::new().unwrap();
+    for (args, expected) in [
+        (&[][..], "workspace-id"),
+        (&["id", "name", "extra"], "extra"),
+    ] {
+        let output = run_cli(home.path(), &[&["workspace", "rename"][..], args].concat());
+        assert!(!output.status.success());
+        assert!(
+            stderr_text(&output).contains(expected),
+            "{args:?}: {}",
+            stderr_text(&output)
+        );
+    }
+    let missing = (
+        "MISSING_TITLE",
+        "Title cannot be empty",
+        "Usage: paseo workspace rename <workspace-id> <title> | --reset",
+    );
+    let conflict = (
+        "INVALID_OPTIONS",
+        "--reset cannot be combined with a title",
+        "Pass a title to rename the workspace, or --reset to revert to the derived name",
+    );
+    for (args, (code, message, details)) in [
+        (&["id"][..], missing),
+        (&["id", "  "], missing),
+        (&["id", "name", "--reset"], conflict),
+        (&["id", "--reset", ""], conflict),
+    ] {
+        let args = [&["workspace", "rename"][..], args].concat();
+        let output = run_cli(home.path(), &args);
+        assert!(!output.status.success());
+        assert_eq!(
+            stderr_text(&output).trim_end(),
+            format!("Error [{code}]: {message}\n{details}")
+        );
+
+        let output = run_cli(home.path(), &[&["--json"][..], &args].concat());
+        assert!(!output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+            json!({"error": {"code": code, "message": message, "details": details}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_ls_includes_empty_projects() {
+    use paseo_core::registry::{
+        ProjectKind, ProjectRegistry, RegistryPaths, create_project_record,
+    };
+
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let path = root.path().to_str().unwrap();
+    let mut project = create_project_record(
+        path.into(),
+        ProjectKind::NonGit,
+        "2026-01-01T00:00:00.000Z".into(),
+    );
+    project.custom_name = Some("Empty project".into());
+    let id = project.project_id.clone();
+    ProjectRegistry::new(RegistryPaths::new(home.path()).projects_file)
+        .upsert(project)
+        .unwrap();
+    let daemon = start_test_daemon(&home).await;
+    let args = ["project", "ls", "--json"];
+    let output = run_cli_async(home.path(), &args).await;
+    assert_success(&output, &args);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([{
+            "projectId": id, "name": "Empty project", "kind": "non_git", "path": path
+        }])
+    );
+    let args = ["project", "ls"];
+    let output = run_cli_async(home.path(), &args).await;
+    assert_success(&output, &args);
+    let table = stdout_text(&output);
+    assert_eq!(
+        table.split_whitespace().collect::<Vec<_>>(),
+        [
+            "PROJECT", "ID", "NAME", "KIND", "PATH", &id, "Empty", "project", "non_git", path
+        ]
+    );
+    shutdown_test_daemon(daemon).await;
+}
+
+#[tokio::test]
+async fn workspace_rename_and_reset() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let daemon = start_test_daemon(&home).await;
+    let args = [
+        "workspace",
+        "create",
+        root.path().to_str().unwrap(),
+        "--json",
+    ];
+    let output = run_cli_async(home.path(), &args).await;
+    assert_success(&output, &args);
+    let created: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = created["workspaceId"].as_str().unwrap();
+    for (arg, title) in [("  New title  ", Some("New title")), ("--reset", None)] {
+        let args = ["workspace", "rename", id, arg, "--json"];
+        let output = run_cli_async(home.path(), &args).await;
+        assert_success(&output, &args);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"workspaceId":id,"title":title})
+        );
+    }
+    let output = run_cli_async(home.path(), &["workspace", "rename", "missing", "name"]).await;
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains("Workspace not found"),
+        "{}",
+        stderr_text(&output)
+    );
+    shutdown_test_daemon(daemon).await;
 }

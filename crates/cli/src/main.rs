@@ -68,6 +68,7 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
         }
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
         Some(("plugin", submatches)) => commands::plugin::run(submatches, global).await,
+        Some(("project", submatches)) => commands::project::run(submatches, global).await,
         Some(("workspace", submatches)) => commands::workspace::run(submatches, global).await,
         Some((name, _)) => Err(CliError::unknown(format!("unknown command: {name}"))),
         None => Err(CliError::unknown("missing command")),

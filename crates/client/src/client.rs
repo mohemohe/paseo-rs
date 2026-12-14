@@ -50,6 +50,11 @@ pub const OMITTED_SUBSCRIPTION_ID: &str = "The host omitted its subscription ID"
 const USAGE_SOURCES_FEATURE: &str = "usageSources";
 /// Upstream server_info feature: the host serves `project.list.request`.
 const PROJECT_LIST_FEATURE: &str = "projectList";
+const PROJECT_REMOVE_FEATURE: &str = "projectRemove";
+const PROJECT_CUSTOM_ICON_FEATURE: &str = "projectCustomIcon";
+const ENTITY_METADATA_FEATURE: &str = "entityMetadata";
+const BACKGROUND_WORKSPACES_FEATURE: &str = "backgroundWorkspaces";
+const DIRECTORY_SYNC_FEATURE: &str = "directorySync";
 /// Upstream server_info feature: the host serves the legacy `provider.usage.list.request`.
 const PROVIDER_USAGE_LIST_FEATURE: &str = "providerUsageList";
 /// Upstream server_info feature: the host accepts the
@@ -384,6 +389,26 @@ impl DaemonClient {
     /// Whether the host serves `project.list.request` (feature `projectList`).
     pub fn supports_project_list(&self) -> bool {
         server_feature(&self.server_info, PROJECT_LIST_FEATURE)
+    }
+
+    pub fn supports_project_remove(&self) -> bool {
+        server_feature(&self.server_info, PROJECT_REMOVE_FEATURE)
+    }
+
+    pub fn supports_project_custom_icon(&self) -> bool {
+        server_feature(&self.server_info, PROJECT_CUSTOM_ICON_FEATURE)
+    }
+
+    pub fn supports_entity_metadata(&self) -> bool {
+        server_feature(&self.server_info, ENTITY_METADATA_FEATURE)
+    }
+
+    pub fn supports_background_workspaces(&self) -> bool {
+        server_feature(&self.server_info, BACKGROUND_WORKSPACES_FEATURE)
+    }
+
+    pub fn supports_directory_sync(&self) -> bool {
+        server_feature(&self.server_info, DIRECTORY_SYNC_FEATURE)
     }
 
     pub fn supports_workspace_labels(&self) -> bool {

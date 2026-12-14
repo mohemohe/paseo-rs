@@ -20,6 +20,7 @@ use crate::sidebar_model::{
     format_pct, group_visibility, identity_color_index, pinned_usage, project_initial,
     sidebar_groups, usage_reset_label,
 };
+use crate::sidebar_project_menu as project_menu;
 use crate::state::{
     ConnectionStatus, Page, ShellMenu, State, Workspace, WorkspaceKind, open_settings,
     set_open_menu, toggle_sidebar,
@@ -37,6 +38,7 @@ pub(super) fn sidebar(
     chrome: Chrome,
     layer: &mut Vec<El>,
 ) -> El {
+    project_menu::dialog(state, t, kit, layer);
     col()
         .key("navigation-pane")
         .role("navigation")
@@ -430,6 +432,7 @@ fn project_block(
         .on_press(move |state: &mut State| {
             create_workspace_in_project(state, &project_id, &root_path)
         });
+    let secondary_id = group.key.clone();
     let header = row()
         .key(format!("project-{}", group.key))
         .role("group")
@@ -442,24 +445,37 @@ fn project_block(
         .gap(8.0)
         .center_y()
         .radius(8.0)
-        // Hovering only reveals "+": upstream's press collapses the project, which this
-        // sidebar does not do (see docs/known-limitations.md), so the row is not drawn as
-        // pressable.
         .child(
-            el().size(16.0, 20.0)
-                .center()
-                .child(project_avatar(&group.avatar_key, &group.name)),
+            el().size(16.0, 20.0).center().child(
+                state
+                    .row_actions
+                    .project
+                    .icons
+                    .image(&group.key)
+                    .map(|image| el().size(16., 16.).radius(4.).pixels(image.pixels()))
+                    .unwrap_or_else(|| project_avatar(&group.avatar_key, &group.name)),
+            ),
         )
         .child(
-            text(group.name.clone())
-                .font(type_scale::BASE)
-                .color(t.foreground_muted)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
+            project_menu::editor(state, &group.key, kit).unwrap_or_else(|| {
+                text(group.name.clone())
+                    .font(type_scale::BASE)
+                    .color(t.foreground_muted)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
+            }),
         )
-        .child(row().mr(-6.0).child(add));
+        .child(
+            row()
+                .mr(-6.0)
+                .child(project_menu::button(state, group, t, kit, layer))
+                .child(add),
+        )
+        .on_secondary_press(move |s: &mut State, point: PointerPress, _: &mut Tx| {
+            project_menu::open(s, &secondary_id, Some(point))
+        });
     let mut block = col()
         .key(format!("project-block-{}", group.key))
         .w_full()

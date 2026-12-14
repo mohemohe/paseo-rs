@@ -3529,6 +3529,8 @@ name = "paseo-daemon"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "icu_collator",
+ "icu_locale_core",
  "paseo-agent",
  "paseo-core",
  "paseo-plugin-compiler",
@@ -3548,6 +3550,7 @@ dependencies = [
 name = "paseo-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "paseo-client",
  "paseo-core",
  "paseo-daemon",

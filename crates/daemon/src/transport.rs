@@ -796,6 +796,7 @@ fn set_delivery_capabilities(
             == Some(&Value::Bool(true)),
         selective_agent_timeline: capabilities.and_then(|caps| caps.selective_agent_timeline)
             == Some(true),
+        project_updates: capabilities.and_then(|caps| caps.project_updates) == Some(true),
         explicit_event_subscriptions: capabilities
             .and_then(|caps| caps.explicit_event_subscriptions)
             == Some(true),
@@ -844,7 +845,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            ("projectCustomIcon".to_owned(), Value::Bool(true)),
+            ("projectRemove".to_owned(), Value::Bool(true)),
             (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
+            ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
             ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
             ("workspaceLabels".to_owned(), Value::Bool(true)),
             ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
@@ -1271,6 +1275,9 @@ async fn handle_text_message(
                 effective_permissions(server_info, session_permissions.as_deref());
             let server_info = encode_server_info(server_info, &negotiated_permissions);
             ctx.set_effective_permissions(negotiated_permissions);
+            if ctx.receives_implicit_project_updates() {
+                services.events.register(ctx);
+            }
             outbound.send_text(server_info).await
         }
         Ok(WSInboundMessage::Ping) => {

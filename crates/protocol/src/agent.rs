@@ -3885,6 +3885,12 @@ pub struct PageInfo {
     pub next_cursor: RequiredNullable<String>,
     pub prev_cursor: RequiredNullable<String>,
     pub has_more: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_count: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -26,6 +26,8 @@ mod sidebar_actions;
 mod sidebar_archive;
 mod sidebar_labels;
 pub mod sidebar_model;
+mod project_icons;
+mod sidebar_project_menu;
 mod sidebar_rows;
 pub mod state;
 mod tab_menu;

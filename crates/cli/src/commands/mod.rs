@@ -9,6 +9,7 @@ pub mod agent;
 pub mod agent_support;
 pub mod daemon;
 pub mod plugin;
+pub mod project;
 pub mod workspace;
 
 pub fn root_command() -> Command {
@@ -69,6 +70,7 @@ pub fn root_command() -> Command {
         .subcommands(agent::shortcut_commands())
         .subcommand(daemon::command())
         .subcommand(plugin::command())
+        .subcommand(project::command())
         .subcommand(workspace::command())
 }
 

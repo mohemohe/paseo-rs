@@ -649,6 +649,28 @@ pub enum SessionInboundMessage {
     PluginDisable(Box<PluginIdRequestPayload>),
     #[serde(rename = "plugin.remove.request")]
     PluginRemove(Box<PluginIdRequestPayload>),
+    #[serde(rename = "fetch_workspace_request")]
+    FetchWorkspace(Box<FetchWorkspaceRequest>),
+    #[serde(rename = "workspace.metadata.update.request")]
+    WorkspaceMetadataUpdate(Box<WorkspaceMetadataUpdateRequest>),
+    #[serde(rename = "workspace.label.update.request")]
+    WorkspaceLabelUpdate(Box<WorkspaceLabelUpdateRequest>),
+    #[serde(rename = "workspace.label.delete.request")]
+    WorkspaceLabelDelete(Box<WorkspaceLabelDeleteRequest>),
+    #[serde(rename = "workspace.label.delete.inspect.request")]
+    WorkspaceLabelDeleteInspect(Box<WorkspaceLabelDeleteInspectRequest>),
+    #[serde(rename = "project.rename.request")]
+    ProjectRename(Box<ProjectRenameRequest>),
+    #[serde(rename = "project.remove.request")]
+    ProjectRemove(Box<ProjectRemoveRequest>),
+    #[serde(rename = "project.icon.set.request")]
+    ProjectIconSet(Box<ProjectIconSetRequest>),
+    #[serde(rename = "project.icon.get.request")]
+    ProjectIconGet(Box<ProjectIconGetRequest>),
+    #[serde(rename = "project_icon_request")]
+    ProjectIcon(Box<ProjectIconRequest>),
+    #[serde(rename = "creation.subscribe.request")]
+    CreationSubscribe(Box<CreationSubscribeRequest>),
     #[serde(rename = "workspace.title.set.request")]
     WorkspaceTitleSet {
         workspace_id: String,
@@ -953,6 +975,54 @@ pub enum SessionOutboundMessage {
     AgentForkContextResponse {
         payload: Box<AgentForkContextResponsePayload>,
     },
+    #[serde(rename = "fetch_workspace_response")]
+    FetchWorkspaceResponse {
+        payload: Box<FetchWorkspaceResponsePayload>,
+    },
+    #[serde(rename = "workspace.metadata.update.response")]
+    WorkspaceMetadataUpdateResponse {
+        payload: Box<WorkspaceMetadataUpdateResponsePayload>,
+    },
+    #[serde(rename = "workspace.label.update.response")]
+    WorkspaceLabelUpdateResponse {
+        payload: Box<WorkspaceLabelUpdateResponsePayload>,
+    },
+    #[serde(rename = "workspace.label.delete.response")]
+    WorkspaceLabelDeleteResponse {
+        payload: Box<WorkspaceLabelDeleteResponsePayload>,
+    },
+    #[serde(rename = "workspace.label.delete.inspect.response")]
+    WorkspaceLabelDeleteInspectResponse {
+        payload: Box<WorkspaceLabelDeleteInspectResponsePayload>,
+    },
+    #[serde(rename = "project.rename.response")]
+    ProjectRenameResponse {
+        payload: Box<ProjectRenameResponsePayload>,
+    },
+    #[serde(rename = "project.remove.response")]
+    ProjectRemoveResponse {
+        payload: Box<ProjectRemoveResponsePayload>,
+    },
+    #[serde(rename = "project.icon.set.response")]
+    ProjectIconSetResponse {
+        payload: Box<ProjectIconSetResponsePayload>,
+    },
+    #[serde(rename = "project.icon.get.response")]
+    ProjectIconGetResponse {
+        payload: Box<ProjectIconGetResponsePayload>,
+    },
+    #[serde(rename = "project_icon_response")]
+    ProjectIconResponse {
+        payload: Box<ProjectIconResponsePayload>,
+    },
+    #[serde(rename = "creation.subscribe.response")]
+    CreationSubscribeResponse {
+        payload: Box<CreationSubscribeResponsePayload>,
+    },
+    #[serde(rename = "workspace.create.update")]
+    WorkspaceCreateUpdate { payload: Box<CreationUpdatePayload> },
+    #[serde(rename = "agent.create.update")]
+    AgentCreateUpdate { payload: Box<CreationUpdatePayload> },
     #[serde(rename = "workspace.title.set.response")]
     WorkspaceTitleSetResponse {
         payload: Box<WorkspaceTitleSetResponsePayload>,
@@ -3094,6 +3164,17 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "plugin.disable.request"
                         | "plugin.remove.request"
                         | "workspace.pin.set.request"
+                        | "fetch_workspace_request"
+                        | "workspace.metadata.update.request"
+                        | "workspace.label.update.request"
+                        | "workspace.label.delete.request"
+                        | "workspace.label.delete.inspect.request"
+                        | "project.rename.request"
+                        | "project.remove.request"
+                        | "project.icon.set.request"
+                        | "project.icon.get.request"
+                        | "project_icon_request"
+                        | "creation.subscribe.request"
                         | "workspace.title.set.request"
                         | "workspace.clear_attention.request"
                         | "workspace.mark_unread.request"
@@ -3197,6 +3278,19 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "plugin.disable.response"
                     | "plugin.remove.response"
                     | "workspace.pin.set.response"
+                    | "fetch_workspace_response"
+                    | "workspace.metadata.update.response"
+                    | "workspace.label.update.response"
+                    | "workspace.label.delete.response"
+                    | "workspace.label.delete.inspect.response"
+                    | "project.rename.response"
+                    | "project.remove.response"
+                    | "project.icon.set.response"
+                    | "project.icon.get.response"
+                    | "project_icon_response"
+                    | "creation.subscribe.response"
+                    | "workspace.create.update"
+                    | "agent.create.update"
                     | "workspace.title.set.response"
                     | "workspace.clear_attention.response"
                     | "workspace.mark_unread.response"
@@ -3481,6 +3575,17 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgents(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FetchWorkspace(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceLabelUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceLabelDelete(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceLabelDeleteInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectRename(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectRemove(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectIconSet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectIconGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectIcon(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CreationSubscribe(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(&payload.request_id),

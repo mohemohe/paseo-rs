@@ -3,13 +3,145 @@
 
 use paseo_protocol::{
     AgentConfigApply, AgentConfigApplyRequestPayload, AgentPersistenceHandle, AgentTimelineCursor,
-    CheckoutCommitRequestPayload, DirectorySyncRequest, GetProvidersSnapshotRequestPayload,
-    ListProviderCatalogRequestPayload, ProviderControlsListRequestPayload, ProviderDraftConfig,
+    CheckoutCommitRequestPayload, CreationKind, CreationSubscribeRequest, DirectorySyncRequest,
+    EntityMetadata, FetchWorkspaceRequest, FetchWorkspacesRequestPayload,
+    GetProvidersSnapshotRequestPayload, ListProviderCatalogRequestPayload, ProjectIconGetRequest,
+    ProjectIconRequest, ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest,
+    ProjectRenameRequest, ProviderControlsListRequestPayload, ProviderDraftConfig,
     RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
     SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
-    SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelDefinition,
-    WorkspaceLabelSyncCursor,
+    SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelColor,
+    WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest, WorkspaceLabelDeleteRequest,
+    WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest, WorkspaceMetadataUpdateRequest,
 };
+
+pub fn fetch_workspace_request(request_id: &str, workspace_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::FetchWorkspace(Box::new(FetchWorkspaceRequest {
+        request_id: request_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+    }))
+}
+
+pub fn workspace_metadata_update_request(
+    request_id: &str,
+    workspace_id: &str,
+    patch: EntityMetadata,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceMetadataUpdate(Box::new(WorkspaceMetadataUpdateRequest {
+        request_id: request_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        patch,
+    }))
+}
+
+pub fn workspace_label_update_request(
+    request_id: &str,
+    name: &str,
+    new_name: Option<String>,
+    color: Option<WorkspaceLabelColor>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceLabelUpdate(Box::new(WorkspaceLabelUpdateRequest {
+        request_id: request_id.to_owned(),
+        name: name.to_owned(),
+        new_name,
+        color,
+    }))
+}
+
+pub fn workspace_label_delete_request(request_id: &str, name: &str) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceLabelDelete(Box::new(WorkspaceLabelDeleteRequest {
+        request_id: request_id.to_owned(),
+        name: name.to_owned(),
+    }))
+}
+
+pub fn workspace_label_delete_inspect_request(
+    request_id: &str,
+    name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceLabelDeleteInspect(Box::new(
+        WorkspaceLabelDeleteInspectRequest {
+            request_id: request_id.to_owned(),
+            name: name.to_owned(),
+        },
+    ))
+}
+
+pub fn project_rename_request(
+    request_id: &str,
+    project_id: &str,
+    custom_name: Option<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectRename(Box::new(ProjectRenameRequest {
+        request_id: request_id.to_owned(),
+        project_id: project_id.to_owned(),
+        custom_name: custom_name.into(),
+    }))
+}
+
+pub fn project_remove_request(request_id: &str, project_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectRemove(Box::new(ProjectRemoveRequest {
+        request_id: request_id.to_owned(),
+        project_id: project_id.to_owned(),
+    }))
+}
+
+pub fn project_icon_set_request(
+    request_id: &str,
+    project_id: &str,
+    source: ProjectIconSource,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectIconSet(Box::new(ProjectIconSetRequest {
+        request_id: request_id.to_owned(),
+        project_id: project_id.to_owned(),
+        source,
+    }))
+}
+
+pub fn project_icon_get_request(request_id: &str, project_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectIconGet(Box::new(ProjectIconGetRequest {
+        request_id: request_id.to_owned(),
+        project_id: project_id.to_owned(),
+    }))
+}
+
+pub fn project_icon_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectIcon(Box::new(ProjectIconRequest {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+    }))
+}
+
+pub fn creation_subscribe_request(
+    request_id: &str,
+    kind: CreationKind,
+    idempotency_key: &str,
+    subscribe: Option<bool>,
+) -> Result<SessionInboundMessage, String> {
+    Ok(SessionInboundMessage::CreationSubscribe(Box::new(
+        CreationSubscribeRequest {
+            request_id: request_id.to_owned(),
+            kind,
+            idempotency_key: paseo_protocol::validate_creation_key(idempotency_key.to_owned())?,
+            subscribe,
+        },
+    )))
+}
+
+pub fn fetch_workspaces_request(
+    request_id: &str,
+    sync: Option<DirectorySyncRequest>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
+        request_id: request_id.to_owned(),
+        include_background: None,
+        filter: None,
+        sort: None,
+        page: None,
+        subscribe: None,
+        sync,
+    }))
+}
 
 /// Pass `None` to clear the title override.
 pub fn workspace_title_set_request(
@@ -337,6 +469,15 @@ mod tests {
     }
 
     #[test]
+    fn creation_subscription_key_bounds() {
+        let build = |key: &str| creation_subscribe_request("r", CreationKind::Workspace, key, None);
+        assert!(build("").is_err());
+        let max = "😀".repeat(256);
+        assert_eq!(wire(build(&max).unwrap())["idempotencyKey"], max);
+        assert!(build(&format!("{max}x")).is_err());
+    }
+
+    #[test]
     fn workspace_and_fork_builders_match_upstream_frames() {
         for (action, message) in [
             (
@@ -450,6 +591,18 @@ mod tests {
         assert_eq!(
             wire(project_list_request("r2", None)),
             json!({"type": "project.list.request", "requestId": "r2"})
+        );
+        let sync = DirectorySyncRequest {
+            generation: Some("g".into()),
+            after_seq: Some(7),
+        };
+        assert_eq!(
+            wire(fetch_workspaces_request("r", Some(sync.clone()))),
+            json!({"type":"fetch_workspaces_request","requestId":"r","sync":{"generation":"g","afterSeq":7}})
+        );
+        assert_eq!(
+            wire(project_list_request("r", Some(sync))),
+            json!({"type":"project.list.request","requestId":"r","sync":{"generation":"g","afterSeq":7}})
         );
         assert_eq!(
             wire(usage_list_reports_request("r3", Some(true))),

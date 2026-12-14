@@ -18,6 +18,8 @@ tempfile = "3"
 
 [dependencies]
 futures-util = "0.3"
+icu_collator = { version = "2.3.1", features = ["compiled_data"] }
+icu_locale_core = "2.3"
 paseo-agent = { version = "0.1.0", path = "../agent" }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-plugin-compiler = { version = "0.1.0", path = "../plugin-compiler" }

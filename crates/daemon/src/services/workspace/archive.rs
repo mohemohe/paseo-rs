@@ -305,30 +305,10 @@ impl WorkspaceService {
             if canceled.load(Ordering::Acquire) {
                 return Ok(Outcome::Canceled(at.clone()));
             }
-            let registry = self.inner.workspaces.clone();
-            let stamp = at.clone();
             let checked_head = expected.as_ref().map(|checkout| checkout.head.clone());
-            let archived = tokio::task::spawn_blocking(move || {
-                let head = checked_head.or_else(|| backing::head(&record));
-                registry.update_with(&record.workspace_id, |current| {
-                    current.updated_at = stamp.clone();
-                    current.archived_at = Some(stamp).into();
-                    current.head = head;
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("Workspace not found: {id}"))?;
-            if let Err(error) = self.finish_agent_archive(agents, id, &at).await {
-                let registry = self.inner.workspaces.clone();
-                let key = id.to_owned();
-                tokio::task::spawn_blocking(move || registry.unarchive(&key))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
-                return Err(error);
-            }
+            let archived = self
+                .archive_contents(agents, record, &at, checked_head)
+                .await?;
             self.remove_backing(archived, at.clone(), force, expected, canceled)
                 .await
         }
@@ -341,7 +321,8 @@ impl WorkspaceService {
             .remove(id);
         let current = self.record(id, true).await?;
         if current.archived_at.as_option().is_some() {
-            self.publish_remove(current).await;
+            self.publish_removals(&[current.workspace_id], &current.project_id, false)
+                .await;
         } else {
             // A failed shutdown must not leave a visible workspace's agents archived.
             if result.is_err() {
@@ -350,6 +331,108 @@ impl WorkspaceService {
             publisher.publish_agent_status(id).await;
         }
         result
+    }
+
+    // Project unregister stops here. Only an ordinary workspace archive can
+    // proceed to remove_backing, even for a daemon-managed worktree.
+    async fn archive_contents(
+        &self,
+        agents: &AgentService,
+        record: WorkspaceRecord,
+        at: &str,
+        checked_head: Option<String>,
+    ) -> Result<WorkspaceRecord, String> {
+        let id = record.workspace_id.clone();
+        let registry = self.inner.workspaces.clone();
+        let stamp = at.to_owned();
+        let archived = tokio::task::spawn_blocking(move || {
+            let head = checked_head.or_else(|| backing::head(&record));
+            registry.update_with(&record.workspace_id, |current| {
+                current.updated_at = stamp.clone();
+                current.archived_at = Some(stamp).into();
+                current.head = head;
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Workspace not found: {id}"))?;
+        if let Err(error) = self.finish_agent_archive(agents, &id, at).await {
+            let registry = self.inner.workspaces.clone();
+            let key = id;
+            tokio::task::spawn_blocking(move || registry.unarchive(&key))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            return Err(error);
+        }
+        Ok(archived)
+    }
+
+    pub(crate) async fn unregister_project(
+        &self,
+        agents: &AgentService,
+        project_id: &str,
+    ) -> Result<(Vec<String>, bool), String> {
+        let inner = Arc::clone(&self.inner);
+        let key = project_id.to_owned();
+        let records = tokio::task::spawn_blocking(move || {
+            // Registry removal is idempotent. Even with no project record,
+            // upstream still archives any active workspaces matching the ID.
+            let mut records = inner.workspaces.list_active()?;
+            records.retain(|record| record.project_id == key);
+            Ok::<_, std::io::Error>(records)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+        let at = iso8601_utc_now();
+        let ids: Vec<_> = records
+            .iter()
+            .map(|record| record.workspace_id.clone())
+            .collect();
+        let started = &self.inner.archives.started;
+        started
+            .lock()
+            .expect("archive state poisoned")
+            .extend(ids.iter().map(|id| (id.clone(), at.clone())));
+        let publisher = self.update_publisher();
+        for id in &ids {
+            publisher.publish_agent_status(id).await;
+        }
+        let mut archived = Vec::new();
+        let result = async {
+            for record in records {
+                let _checkout = self.inner.archives.lock_checkout(&record).await?;
+                let record = self.archive_contents(agents, record, &at, None).await?;
+                archived.push(record.workspace_id);
+            }
+            let projects = self.inner.projects.clone();
+            let key = project_id.to_owned();
+            tokio::task::spawn_blocking(move || projects.remove(&key))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        {
+            let mut started = started.lock().expect("archive state poisoned");
+            for id in &ids {
+                started.remove(id);
+            }
+        }
+        self.publish_removals(&archived, project_id, matches!(result, Ok(true)))
+            .await;
+        // A partially failed unregister leaves the project and remaining
+        // workspaces visible. Clear their transient archiving indicators.
+        if let Some(failed) = ids.get(archived.len()) {
+            let _ = agents.restore_workspace_agents(failed, &at, false).await;
+            for id in &ids[archived.len()..] {
+                publisher.publish_agent_status(id).await;
+            }
+        }
+        result.map(|removed| (archived, removed))
     }
 
     async fn finish_agent_archive(
@@ -390,50 +473,94 @@ impl WorkspaceService {
         })
     }
 
-    async fn publish_remove(&self, record: WorkspaceRecord) {
+    async fn publish_removals(&self, ids: &[String], project_id: &str, project_removed: bool) {
         let _guard = self.inner.publication_lock.lock().await;
-        self.inner
-            .status_history
-            .lock()
-            .expect("workspace status history poisoned")
-            .remove(&record.workspace_id);
-        let inner = Arc::clone(&self.inner);
-        let empty_project = tokio::task::spawn_blocking(move || {
-            let project = inner.projects.get(&record.project_id).ok()??;
-            let active = inner.workspaces.list_active().ok()?;
-            empty_projects_from_records(&active, &[project], false)
-                .pop()
-                .map(Box::new)
-        })
-        .await
-        .ok()
-        .flatten();
-        let recipients: Vec<_> = self
-            .inner
-            .subscribers
-            .lock()
-            .expect("workspace subscribers mutex poisoned")
-            .values_mut()
-            .filter_map(|subscriber| {
-                subscriber
-                    .delivered
-                    .remove(&record.workspace_id)
-                    .then(|| (subscriber.ctx.clone(), subscriber.subscription_id.clone()))
+        {
+            let mut history = self
+                .inner
+                .status_history
+                .lock()
+                .expect("workspace status history poisoned");
+            for id in ids {
+                history.remove(id);
+            }
+        }
+        // Journal real archives once, even when nobody saw the workspace.
+        let removals: Vec<_> = {
+            let mut journal = self
+                .inner
+                .directory
+                .workspaces
+                .lock()
+                .expect("workspace sync poisoned");
+            ids.iter()
+                .map(|id| (id, journal.published_removal(id)))
+                .collect()
+        };
+        let empty_project = if project_removed {
+            None
+        } else {
+            let inner = Arc::clone(&self.inner);
+            let key = project_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let project = inner.projects.get(&key).ok()??;
+                let active = inner.workspaces.list_active().ok()?;
+                empty_projects_from_records(&inner.paseo_home, &active, &[project], false)
+                    .pop()
+                    .map(Box::new)
             })
-            .collect();
-        for (ctx, subscription_id) in recipients {
-            ctx.send_session(SessionOutboundMessage::WorkspaceUpdate {
-                payload: Box::new(WorkspaceUpdateKind::Remove {
-                    subscription_id: Some(subscription_id),
-                    id: record.workspace_id.clone(),
+            .await
+            .ok()
+            .flatten()
+        };
+        let mut recipients = Vec::new();
+        {
+            let mut subscribers = self
+                .inner
+                .subscribers
+                .lock()
+                .expect("workspace subscribers mutex poisoned");
+            for subscriber in subscribers.values_mut() {
+                let mut visible: Vec<_> = removals
+                    .iter()
+                    .copied()
+                    .filter(|(id, _)| subscriber.delivered.remove(*id))
+                    .map(|(id, seq)| (id.clone(), Some(seq)))
+                    .collect();
+                if project_removed
+                    && subscriber.visible_empty_projects.remove(project_id)
+                    && visible.is_empty()
+                {
+                    // Empty project rows have no workspace ID in fetch_workspaces.
+                    visible.push((project_id.to_owned(), None));
+                }
+                if visible.is_empty() {
+                    continue;
+                }
+                if empty_project.is_some() {
+                    subscriber
+                        .visible_empty_projects
+                        .insert(project_id.to_owned());
+                }
+                recipients.push((
+                    subscriber.ctx.clone(),
+                    subscriber.subscription_id.clone(),
+                    visible,
+                ));
+            }
+        }
+        for (ctx, subscription_id, visible) in recipients {
+            for (id, seq) in visible {
+                ctx.send_update(WorkspaceUpdateKind::Remove {
+                    subscription_id: Some(subscription_id.clone()),
+                    id,
                     empty_project: empty_project.clone(),
-                    // A workspace archive never removes its project.
-                    removed_project_id: None,
+                    removed_project_id: project_removed.then(|| project_id.to_owned()),
                     generation: None,
-                    seq: None,
-                }),
-            })
-            .await;
+                    seq,
+                })
+                .await;
+            }
         }
     }
 
