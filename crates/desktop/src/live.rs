@@ -193,6 +193,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_in_flight_sidebar_requests(&reason);
                 }
             }
+            BridgeEvent::InterruptFailed { agent_id } => {
+                state.compose.cancelling.remove(&agent_id);
+            }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
                 state.finish_tab_archive(&agent_id, error);
             }

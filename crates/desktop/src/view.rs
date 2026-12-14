@@ -56,7 +56,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
     let kit = theme::kit(t.dark);
     let insets = cx.chrome_insets();
+    let line = theme::type_scale::content().line_height;
     let chrome = Chrome {
+        window_width: cx.window_size().0,
+        // Rune's plain TextArea has zero padding and auto-grows with wrapped lines.
+        composer_lines: cx
+            .layout_with(COMPOSER_INPUT_KEY, move |rect| {
+                (rect[3] / line).round() as usize
+            })
+            .unwrap_or(1),
+        editor_rows: state.compose.fullscreen.then(|| {
+            cx.layout_with("composer-text", move |rect| {
+                (rect[3] / line).floor() as usize
+            })
+            .unwrap_or(1)
+            .max(1)
+        }),
         leading: insets.leading,
         // Rounded, so the view re-runs only when the width changes by a point.
         composer_toolbar: cx.layout_with("composer-toolbar", |rect| rect[2].round()),
@@ -130,6 +145,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 /// What the window's own controls take of the titlebar band.
 #[derive(Clone, Copy)]
 pub(crate) struct Chrome {
+    window_width: f32,
+    composer_lines: usize,
+    editor_rows: Option<usize>,
     /// The trailing edge of the macOS traffic lights (0 where nothing is drawn there).
     leading: f32,
     /// The composer toolbar's width at the last layout, which picks how much of it shows.

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
+use paseo_plugin_ui::{ComposerPillContribution, HostComponentKind, NeutralNode, NeutralUiTree};
 use paseo_protocol::{AgentMetric, AgentMetricTone};
 use serde_json::{Value, json};
 
@@ -96,6 +96,62 @@ pub(crate) fn composer_attachments_scene(state: &mut State) {
 pub(crate) fn composer_autocomplete_scene(state: &mut State) {
     *state = State::default();
     crate::completion::mock_files(state);
+}
+
+/// More tracks than fit in the conversation column, including the right edge fade.
+fn composer_tracks_scene(state: &mut State) {
+    *state = State::default();
+    state.apply_track(crate::bridge::TrackEvent::Features {
+        detach: true,
+        provider: true,
+        background: true,
+        projected: true,
+        stop: true,
+    });
+    let parent = state.selected_agent.clone();
+    if let Some(agent) = state.agent_by_id_mut(&parent) {
+        agent.background_count = 2;
+    }
+    if let Some(child) = state.agent_by_id_mut("agent-review") {
+        child.parent_agent_id = Some(parent);
+    }
+    let checks = [
+        "Desktop snapshots",
+        "Protocol compatibility",
+        "Integration tests",
+        "Workspace checks",
+        "Documentation preview",
+        "Release notes",
+    ];
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        plugin_id: "checks".to_owned(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        panels: Vec::new(),
+        diagnostics: Vec::new(),
+        command_center_items: Vec::new(),
+        composer_pills: checks
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| ComposerPillContribution {
+                key: format!("check-{i}"),
+                id: format!("check-{i}"),
+                workspace_id: state.selected_workspace.clone(),
+                agent_id: state.selected_agent.clone(),
+                title: title.to_owned(),
+                icon: None,
+                label: None,
+            })
+            .collect(),
+    }];
+}
+
+fn composer_cancelling_scene(state: &mut State) {
+    session_streaming_scene(state);
+    state
+        .compose
+        .cancelling
+        .insert(state.selected_agent.clone());
 }
 
 /// The composer's model selector open above it.
@@ -452,6 +508,8 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center", command_center_scene),
     ("composer-attachments", composer_attachments_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
+    ("composer-tracks", composer_tracks_scene),
+    ("composer-cancelling", composer_cancelling_scene),
     ("model-menu", model_menu_scene),
     ("mode-menu", mode_menu_scene),
     ("sidebar-row-menu", sidebar_row_menu),

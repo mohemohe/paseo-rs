@@ -59,6 +59,10 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
+    pub(crate) fn can_interrupt(self) -> bool {
+        matches!(self, Self::Streaming | Self::WaitingForPermission)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Idle => "Idle",
@@ -1800,6 +1804,12 @@ impl State {
         };
         self.permission_responses.retain(pending);
         self.permission_drafts.retain(|key, _| pending(key));
+        self.compose.cancelling.retain(|id| {
+            workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.agents)
+                .any(|agent| agent.id == *id && agent.status.can_interrupt())
+        });
         self.workspaces = workspaces;
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
@@ -2367,6 +2377,7 @@ impl State {
         self.flush_composer();
         self.recalled_prompt = None;
         self.compose.completion.close();
+        self.compose.fullscreen = false;
         self.store_active_composer_draft();
         let restored = selected
             .as_ref()
@@ -2474,6 +2485,9 @@ impl State {
             agent.status = status;
             // A mock agent streams only inside a turn.
             agent.turn_open = status == AgentStatus::Streaming;
+            if !status.can_interrupt() {
+                self.compose.cancelling.remove(agent_id);
+            }
         }
     }
 
@@ -2943,11 +2957,11 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     let Some((workspace_id, agent_id, status)) = selected else {
         return;
     };
+    if state.compose.cancelling.contains(&agent_id) {
+        return;
+    }
     composer::withdraw_pending_sends(state, &agent_id);
-    if !matches!(
-        status,
-        AgentStatus::Streaming | AgentStatus::WaitingForPermission
-    ) {
+    if !status.can_interrupt() {
         return;
     }
     if state.live_mode {
@@ -2965,7 +2979,9 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
                 })
                 .is_ok()
         });
-        if !sent {
+        if sent {
+            state.compose.cancelling.insert(agent_id);
+        } else {
             state.visible_error = Some(VisibleError {
                 title: "Interrupt not sent".to_owned(),
                 message: "The daemon bridge is not available".to_owned(),

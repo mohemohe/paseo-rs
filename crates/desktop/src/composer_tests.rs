@@ -2171,6 +2171,70 @@ fn command_l_focuses_the_composer() {
 }
 
 #[test]
+fn stop_and_escape_share_pending_interrupts_per_agent() {
+    use crate::bridge::BridgeEvent;
+    use crate::state::interrupt_selected_agent;
+
+    let (mut state, received) = live_state();
+    let (feed, events) = channel();
+    state.bridge_events = Some(events);
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("interrupt");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|el| {
+        el.key.as_deref() == Some("interrupt")
+            && !el.focusable
+            && el.label.as_deref() == Some("エージェントをキャンセル中")
+    }));
+    rt.update(|state, tx| assert!(crate::on_key(state, &Key::Escape.into(), tx)));
+    assert_eq!(interrupts(&received), 1);
+
+    rt.update(|state, _| {
+        select_agent(state, "ws-paseo", "agent-review");
+        stream_selected(state);
+        interrupt_selected_agent(state);
+        state.replace_live_workspaces(state.workspaces.clone());
+    });
+    assert_eq!(interrupts(&received), 1);
+    assert_eq!(rt.state.compose.cancelling.len(), 2);
+
+    feed.send(BridgeEvent::InterruptFailed {
+        agent_id: "agent-review".to_owned(),
+    })
+    .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+        assert!(state.compose.cancelling.contains("agent-claude"));
+        assert!(!state.compose.cancelling.contains("agent-review"));
+        interrupt_selected_agent(state);
+    });
+    assert_eq!(interrupts(&received), 1, "a failed request can be retried");
+
+    let mut workspaces = rt.state.workspaces.clone();
+    workspaces[0].agents[0].status = AgentStatus::Idle;
+    feed.send(BridgeEvent::Directory { workspaces }).unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+        assert!(!state.compose.cancelling.contains("agent-claude"));
+        assert!(state.compose.cancelling.contains("agent-review"));
+    });
+    feed.send(BridgeEvent::ConnectionChanged(
+        ConnectionStatus::Disconnected {
+            reason: "connection lost".to_owned(),
+        },
+    ))
+    .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+        assert!(state.compose.cancelling.is_empty());
+        interrupt_selected_agent(state);
+    });
+    assert_eq!(interrupts(&received), 0);
+}
+
+#[test]
 fn escape_interrupts_a_running_agent_unless_a_menu_or_search_is_open() {
     let (mut state, received) = live_state();
     stream_selected(&mut state);
@@ -2195,6 +2259,11 @@ fn escape_interrupts_a_running_agent_unless_a_menu_or_search_is_open() {
     });
     assert_eq!(interrupts(&received), 0);
 
+    // Start a fresh turn so the previous interrupt is no longer pending.
+    rt.update(|state, _| {
+        state.set_agent_status("ws-paseo", "agent-claude", AgentStatus::Idle);
+        stream_selected(state);
+    });
     // Escape typed in the composer interrupts too.
     rt.click(view::COMPOSER_INPUT_KEY);
     rt.key(escape);
@@ -2463,6 +2532,50 @@ fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
         .find(|toggle| toggle.key == "fast_mode")
         .map(|toggle| toggle.value);
     assert_eq!(after, before.map(|value| !value));
+}
+
+#[test]
+fn toolbar_hysteresis_keeps_the_current_density_for_twelve_points() {
+    let mut state = State::default();
+    stream_selected(&mut state);
+    let viewport = |width: f32| (width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0, 900.0);
+    // Tight fits at 308 pt: 20 box inset, 68 actions, 32 attach, 92 model and 3 × 32.
+    let mut rt = Runtime::new(state, view, viewport(308.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for (width, expected) in [
+        (308.0, Density::Tight),
+        (296.0, Density::Tight),
+        (295.0, Density::Compact),
+        (319.0, Density::Compact),
+        (320.0, Density::Tight),
+    ] {
+        rt.set_viewport(viewport(width), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.compose.toolbar_density, Some(expected), "{width}");
+        assert_eq!(
+            rt.find("composer-mode").is_some(),
+            expected == Density::Tight
+        );
+    }
+}
+
+#[test]
+fn folding_an_open_toolbar_menu_dismisses_it() {
+    for trigger in ["composer-thinking", "composer-mode", "composer-features"] {
+        let mut state = State::default();
+        stream_selected(&mut state);
+        let mut rt = Runtime::new(state, view, (760.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.click(trigger);
+        assert!(rt.state.open_menu.is_some(), "{trigger}");
+        rt.set_viewport((620.0, 600.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(trigger).is_none(), "{trigger}");
+        assert!(rt.state.open_menu.is_none(), "{trigger}");
+    }
 }
 
 #[test]
@@ -3561,4 +3674,61 @@ fn codex_only_picker_sends_selected_provider_and_model_on_creation() {
     };
     assert_eq!(request.provider, "codex");
     assert_eq!(request.model.as_deref(), Some("gpt-b"));
+}
+
+#[test]
+fn fullscreen_requires_compact_editable_unobstructed_multiline_input() {
+    assert!(can_expand(599.0, false, false, 3));
+    assert!(!can_expand(600.0, false, false, 3));
+    assert!(!can_expand(599.0, true, false, 3));
+    assert!(!can_expand(599.0, false, true, 3));
+    assert!(!can_expand(599.0, false, false, 2));
+}
+
+#[test]
+fn fullscreen_preserves_wrapped_draft_selection_and_exits_on_escape_and_send() {
+    let (mut state, received) = live_state();
+    state.sidebar_open = false;
+    stream_selected(&mut state);
+    let draft = "words that wrap ".repeat(22);
+    state.composer.replace_text(draft.clone());
+    let mut rt = Runtime::new(state, view, (599.0, 720.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    rt.click(view::COMPOSER_INPUT_KEY);
+    rt.state.composer.anchor = 2;
+    rt.state.composer.focus = 7;
+    for (index, action) in ["composer-collapse", "escape", "send"].iter().enumerate() {
+        let time = index as f64 + 1.0;
+        rt.frame(time);
+        assert!(rt.find("composer-expand").is_some());
+        rt.click("composer-expand");
+        rt.frame(time + 0.1);
+        rt.frame(time + 0.2);
+        assert!(rt.find("composer-collapse").is_some());
+        assert!(rt.find("composer-toolbar").is_none());
+        let height = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some(key))
+                .unwrap()
+                .rect[3]
+        };
+        assert!(height("composer-box") >= height("session-pane") - 1.0);
+        assert!(height(view::COMPOSER_INPUT_KEY) > 400.0);
+        assert_eq!(rt.state.composer.text, draft);
+        assert_eq!((rt.state.composer.anchor, rt.state.composer.focus), (2, 7));
+        if *action == "escape" {
+            rt.key(Key::Escape.into());
+        } else {
+            rt.click(action);
+        }
+        rt.frame(time + 0.3);
+        assert!(!rt.state.compose.fullscreen);
+    }
+    assert!(rt.state.composer.text.is_empty());
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::SendMessage(_)]
+    ));
 }

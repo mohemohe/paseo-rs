@@ -157,6 +157,12 @@ The desktop displays the daemon’s metric rows in order, including optional ton
 
 ### Desktop composer
 
+Below a **600 pt window width**, an editable draft with more than two rendered lines offers 全画面表示 at the top right when no input overlay is open. The editor covers the conversation column and shares the inline text, selection and draft owner. 全画面表示を終了, Escape or sending returns to the inline editor.
+
+The toolbar responds separately to its measured width. It keeps the current layout up to 12 pt below its threshold and needs 12 pt of spare width to expand. Folding a control into the model menu dismisses its open menu. Agent tracks scroll horizontally in one row with fading edges and no scrollbar.
+
+Stop (中断, Esc) and Escape share a pending cancellation per agent. While waiting, the disc shows a spinner and ignores repeated presses. It clears when the agent stops running, the request fails or the connection drops.
+
 The desktop composer (`crates/desktop/src/composer.rs`, `crates/desktop/src/view/composer.rs`, daemon requests in `crates/desktop/src/bridge_composer.rs`) uses this surface on bridge connections of its own (so Stop and permission answers on the control connection never wait behind an upload or a creation; up to four requests run at once, in order per agent, per draft and among uploads):
 
 - `directory_suggestions_request` for `@` mentions (180 ms debounce, files and directories, limit 50, relative to the agent or draft working directory). Selecting a file or directory inserts its quoted path. `list_commands_request` lists provider commands and skills for the agent or draft configuration. The desktop caches command lists for the connection and filters them locally as the user types.

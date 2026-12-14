@@ -466,6 +466,10 @@ impl std::fmt::Debug for BridgeCommand {
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    /// Release only this agent's Stop button; the existing error event carries details.
+    InterruptFailed {
+        agent_id: String,
+    },
     Track(TrackEvent),
     AgentArchiveFinished {
         agent_id: String,
@@ -3641,9 +3645,10 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::InterruptAgent { agent_id }) => {
                             if control_commands
-                                .try_send(ControlCommand::InterruptAgent { agent_id })
+                                .try_send(ControlCommand::InterruptAgent { agent_id: agent_id.clone() })
                                 .is_err()
                             {
+                                let _ = emit(events, waker, BridgeEvent::InterruptFailed { agent_id });
                                 let _ = emit(
                                     events,
                                     waker,
@@ -4476,10 +4481,13 @@ async fn control_loop(
                 })
             }
             ControlCommand::InterruptAgent { agent_id } => {
-                interrupt_agent_control_event(&mut client, agent_id)
-                    .await
-                    .into_iter()
-                    .collect()
+                match interrupt_agent_control_event(&mut client, agent_id.clone()).await {
+                    Some(error) => vec![
+                        ControlEvent::Emit(Box::new(BridgeEvent::InterruptFailed { agent_id })),
+                        error,
+                    ],
+                    None => Vec::new(),
+                }
             }
             ControlCommand::RespondPermission {
                 agent_id,

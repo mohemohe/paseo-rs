@@ -874,8 +874,24 @@ pub(crate) struct Picker {
     pub folds: BTreeMap<String, bool>,
 }
 
+/// How much of the toolbar shows, widest first (upstream `ComposerControlDensity`): carets
+/// and the effort label go first, with the toggles folding into one 機能 menu, then the mode
+/// label. The last two steps fold the settings into the model menu, then hide its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Density {
+    Full,
+    Condensed,
+    Tight,
+    Compact,
+    IconOnly,
+}
+
 /// Everything the composer keeps besides its text.
 pub struct ComposerStore {
+    pub(crate) fullscreen: bool,
+    /// An accepted interrupt stays pending until the directory reports the agent stopped.
+    pub(crate) cancelling: HashSet<String>,
+    pub(crate) toolbar_density: Option<Density>,
     pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
@@ -926,7 +942,9 @@ impl Default for ComposerStore {
     fn default() -> Self {
         let (picked_sender, picked) = std::sync::mpsc::channel();
         Self {
+            toolbar_density: None,
             picker: Default::default(),
+            fullscreen: false,
             completion: Default::default(),
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
@@ -947,6 +965,7 @@ impl Default for ComposerStore {
             drop_hover: false,
             thumbnails: HashMap::new(),
             message_thumbnails: HashMap::new(),
+            cancelling: HashSet::new(),
             fetching_images: HashSet::new(),
             retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
@@ -2148,6 +2167,7 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 
 /// The connection dropped: nothing in flight will be answered.
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
+    state.compose.cancelling.clear();
     state.compose.completion = Default::default();
     state
         .compose
@@ -2750,6 +2770,14 @@ pub(crate) fn can_send(state: &State) -> bool {
             .is_some_and(|fork| fork.history.is_some())
 }
 
+pub(crate) fn can_expand(width: f32, read_only: bool, overlay: bool, lines: usize) -> bool {
+    width < 600.0 && !read_only && !overlay && lines > 2
+}
+
+pub(crate) fn exit_fullscreen(state: &mut State) -> bool {
+    std::mem::take(&mut state.compose.fullscreen)
+}
+
 /// Sends a message to the selected agent or creates a new agent from a draft.
 pub(crate) fn submit(state: &mut State, tx: &mut Tx) {
     state.sync_composer_owner();
@@ -2759,6 +2787,7 @@ pub(crate) fn submit(state: &mut State, tx: &mut Tx) {
     let Some(key) = state.selected_composer_key() else {
         return;
     };
+    exit_fullscreen(state);
     let text = state.composer.text.trim().to_owned();
     let (images, attachments) = state
         .compose

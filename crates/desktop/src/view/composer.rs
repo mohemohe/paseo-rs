@@ -4,6 +4,8 @@
 //! mode and provider toggles on the left; the context ring and the send / stop disc on the
 //! right).
 
+mod fullscreen;
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -12,14 +14,13 @@ use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
 use crate::completion::{self, Popup, Row};
 use crate::composer::{
-    self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView,
+    self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView, Density,
     UploadStatus,
 };
 use crate::icons;
 use crate::sidebar_actions::primary_git_action;
 use crate::state::{
-    AgentStatus, ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill,
-    set_open_menu,
+    ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill, set_open_menu,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
 
@@ -52,15 +53,14 @@ const TOOLBAR_OVERHANG: f32 = 6.0;
 
 /// The composer column: pills, a provider notice, and the box. `toolbar_width` is the toolbar's
 /// width at the last layout, which picks how much of the toolbar shows.
-pub(crate) fn composer(
-    state: &State,
-    t: &Theme,
-    toolbar_width: Option<f32>,
-    layer: &mut Vec<El>,
-) -> El {
+pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &mut Vec<El>) -> El {
     let Some(key) = state.selected_composer_key() else {
         return el();
     };
+    if state.compose.fullscreen {
+        return fullscreen::editor(state, t, chrome);
+    }
+    let toolbar_width = chrome.composer_toolbar;
     let kit = theme::kit(t.dark);
     let view = composer::controls_view(state);
     let creating = state.compose.creating.contains_key(&key);
@@ -110,7 +110,7 @@ pub(crate) fn composer(
     {
         boxed.push_child(attachment_tray(state, attachments, creating, t));
     }
-    boxed.push_child(text_surface(state, t, creating, toolbar_width));
+    boxed.push_child(text_surface(state, t, creating, chrome));
     boxed.push_child(toolbar(state, view.as_ref(), toolbar_width, t, &kit, layer));
     column.child(boxed)
 }
@@ -286,7 +286,7 @@ fn autocomplete_row(entry: &Row, width: f32, compact: bool, t: &Theme) -> El {
     item
 }
 
-/// Pills above the box (upstream `AgentTracks`).
+/// Pills above the box (upstream `ComposerTrackBar`).
 fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let workspace = state.selected_workspace()?;
     let mut pills = Vec::new();
@@ -369,12 +369,19 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     }
     Some(
         row()
-            .key("composer-pills")
+            .key("composer-track-scroll")
             .w_full()
-            .flex_wrap()
-            .gap(4.0)
-            .center_y()
-            .children(pills),
+            .scroll_x()
+            // HorizontalScrollBoundaryShades uses a 24 pt linear ramp and a 1 pt edge epsilon.
+            .scroll_fade(rune::ScrollFade::strength(24.0).linear().full_at(1.0))
+            .scroll_margin(24.0)
+            .child(
+                row()
+                    .key("composer-pills")
+                    .gap(4.0)
+                    .center_y()
+                    .children(pills),
+            ),
     )
 }
 
@@ -602,7 +609,8 @@ pub(crate) fn placeholder(width: Option<f32>, hint: bool) -> (&'static str, bool
     }
 }
 
-fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) -> El {
+fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome) -> El {
+    let width = chrome.composer_toolbar;
     let kit = theme::composer_kit(t.dark);
     // The toolbar hangs into the box's padding on both sides; the text does not.
     let width = width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
@@ -610,9 +618,10 @@ fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) ->
         width,
         !state.composer.focused && state.composer.text.is_empty(),
     );
+    let (min_rows, max_rows) = chrome.editor_rows.map_or((1, 8), |rows| (rows, rows));
     let input = TextArea::new(&state.composer)
         .plain()
-        .auto_grow(1, 8)
+        .auto_grow(min_rows, max_rows)
         .width(None)
         .placeholder(placeholder)
         .label(INPUT_LABEL)
@@ -638,6 +647,24 @@ fn text_surface(state: &State, t: &Theme, creating: bool, width: Option<f32>) ->
         .min_h(46.0)
         .items_start()
         .child(input);
+    // Reserve the glyph rail even before the button appears, so wrapping stays stable.
+    if chrome.window_width < 600.0 && !state.compose.fullscreen {
+        surface = surface.pr(36.0);
+    }
+    if !state.compose.fullscreen
+        && !state.composer.text.is_empty()
+        && composer::can_expand(
+            chrome.window_width,
+            creating,
+            state.open_menu.is_some()
+                || state.command_center.is_some()
+                || state.compose.drop_hover
+                || completion::popup(state).is_some(),
+            chrome.composer_lines,
+        )
+    {
+        surface.push_child(fullscreen::toggle(t, false));
+    }
     if hint {
         surface.push_child(
             text(FOCUS_HINT)
@@ -658,6 +685,9 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
     if state.open_menu.is_none() && completion::key(state, event, tx) {
         return true;
     }
+    if event.key == Key::Escape && composer::exit_fullscreen(state) {
+        return true;
+    }
     if state.open_menu.is_none() && composer::recall_prompt(state, event, tx) {
         return true;
     }
@@ -676,12 +706,9 @@ fn agent_running(state: &State) -> bool {
     state
         .selected_composer_key()
         .is_some_and(|key| !key.is_draft())
-        && state.selected_agent().is_some_and(|agent| {
-            matches!(
-                agent.status,
-                AgentStatus::Streaming | AgentStatus::WaitingForPermission
-            )
-        })
+        && state
+            .selected_agent()
+            .is_some_and(|agent| agent.status.can_interrupt())
 }
 
 fn toggle_menu(state: &mut State, menu: ShellMenu) {
@@ -704,18 +731,6 @@ fn composer_locked(state: &State) -> bool {
 /// A palette colour, or `fallback` should the literal not parse.
 fn palette(value: &str, fallback: Color) -> Color {
     rune::color::hex(value).unwrap_or(fallback)
-}
-
-/// How much of the toolbar shows, widest first (upstream `ComposerControlDensity`): carets
-/// and the effort label go first, with the toggles folding into one 機能 menu, then the mode
-/// label. The last two steps fold the settings into the model menu, then hide its label.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Density {
-    Full,
-    Condensed,
-    Tight,
-    Compact,
-    IconOnly,
 }
 
 impl Density {
@@ -768,10 +783,10 @@ fn labelled_width(label: &str, caret: bool) -> f32 {
     chrome + width + if caret { 4.0 + metrics::ICON_SM } else { 0.0 }
 }
 
-/// The widest density whose controls fit `available` points (upstream
-/// `resolveComposerControlDensity`, without hysteresis: the toolbar's width does not depend on
-/// what it shows).
-fn density(view: &ControlsView, available: f32) -> (Density, f32) {
+/// Upstream `resolveComposerControlDensity`: keep the current step until 12 pt below
+/// its floor, and require 12 pt spare before widening. The first measurement is neutral.
+fn density(view: &ControlsView, available: f32, current: Option<Density>) -> (Density, f32) {
+    const HYSTERESIS: f32 = 12.0;
     const GAP: f32 = 4.0;
     const FAMILY_WIDTH: f32 = 56.0;
     let slot = metrics::TOOLBAR_BUTTON;
@@ -809,7 +824,12 @@ fn density(view: &ControlsView, available: f32) -> (Density, f32) {
             Density::Tight | Density::Compact => labelled_width("", false) + FAMILY_WIDTH,
             Density::IconOnly => slot,
         };
-        if remaining >= floor {
+        let required = match current {
+            Some(previous) if step < previous => floor + HYSTERESIS,
+            Some(previous) if step == previous => floor - HYSTERESIS,
+            _ => floor,
+        };
+        if remaining >= required {
             return (step, remaining);
         }
     }
@@ -852,10 +872,40 @@ fn toolbar(
     if let Some(view) = view {
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
         let (density, model_width) = toolbar_width.map_or((Density::Full, 0.0), |width| {
-            density(view, width - actions_width - 8.0)
+            density(
+                view,
+                width - actions_width - 8.0,
+                state.compose.toolbar_density,
+            )
         });
+        let measured = toolbar_width.map(|_| density);
+        let hidden_menu = match state.open_menu {
+            Some(ShellMenu::ComposerThinking | ShellMenu::ComposerMode) => density.folded(),
+            Some(ShellMenu::ComposerFeatures) => density.folded() || !density.aggregate_toggles(),
+            _ => false,
+        };
+        // Key the layout effect by step so consecutive resizes each commit their
+        // density without remounting the actual controls or disturbing focus.
+        if measured != state.compose.toolbar_density || hidden_menu {
+            left.push_child(
+                el().key(format!("composer-density-{density:?}-{hidden_menu}"))
+                    .pin(Some(0.0), None, None, Some(0.0))
+                    .size(0.0, 0.0)
+                    .on_mount(move |state: &mut State, tx| {
+                        state.compose.toolbar_density = measured;
+                        if hidden_menu {
+                            set_open_menu(state, None);
+                        } else {
+                            // The current view already uses this density.
+                            tx.live_only();
+                        }
+                    }),
+            );
+        }
         let mut model = model_menu(state, view, density, t, kit, layer);
-        if matches!(density, Density::Tight | Density::Compact) {
+        // In the 12 pt tolerance band let the model label truncate before clipping
+        // the trailing controls.
+        if measured.is_some() && density.model_label() {
             model = model.max_w(model_width);
         }
         controls.push(model);
@@ -1338,21 +1388,42 @@ fn primary_disc(state: &State, t: &Theme) -> El {
             .and_then(|key| state.compose.attachments.get(&key))
             .is_some_and(|attachments| !attachments.is_empty());
     let running = agent_running(state);
-    if !has_content && running {
+    if !has_content && running && !state.compose.fullscreen {
+        let cancelling = state.compose.cancelling.contains(&state.selected_agent);
+        let enabled = state.is_connected() && !cancelling;
+        let (label, glyph) = if cancelling {
+            (
+                "エージェントをキャンセル中",
+                icon(&icons::LOADER_CIRCLE, metrics::ICON_MD)
+                    .key("interrupt-spinner")
+                    .color(Color::WHITE)
+                    .sequence(
+                        rune::Sequence::new(super::workspace::RING_TURN)
+                            .repeating()
+                            .fps(30.0),
+                    ),
+            )
+        } else {
+            (
+                "エージェントを停止",
+                el().size(12.0, 12.0).radius(1.5).fill(Color::WHITE),
+            )
+        };
         return el()
             .key("interrupt")
             .role("button")
-            // Upstream: the accessibility label stops the agent, the tooltip reads ja
-            // `composer.cancel.interrupt`.
-            .label("エージェントを停止")
+            .label(label)
             .help("中断")
-            .focusable(true)
+            .help_keys(["Esc"])
+            .help_above()
+            .help_delay(0.0)
+            .disabled(!enabled)
+            .focusable(enabled)
             .size(DISC, DISC)
             .center()
             .radius(DISC / 2.0)
             .fill(palette(STOP_RED, t.destructive))
-            // Lucide `square` filled at `ICON_MD`: a 12 pt square.
-            .child(el().size(12.0, 12.0).radius(1.5).fill(Color::WHITE))
+            .child(glyph)
             .on_press(interrupt_selected_agent);
     }
     let can_send = composer::can_send(state);
@@ -1437,8 +1508,8 @@ mod tests {
                 + rune::text::measure(&label, &[], type_scale::base(), None).0;
         }
         width += view.toggles.len() as f32 * (4.0 + metrics::TOOLBAR_BUTTON);
-        let below = density(&view, width - 1.0).0;
-        let above = density(&view, width + 1.0).0;
+        let below = density(&view, width - 1.0, None).0;
+        let above = density(&view, width + 1.0, None).0;
         theme::install_appearance(original);
         assert_ne!(below, Density::Full);
         assert_eq!(above, Density::Full);

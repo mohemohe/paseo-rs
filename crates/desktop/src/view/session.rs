@@ -91,12 +91,7 @@ pub(super) fn session_content(
     if let Some(cards) = permission::cards(state, t) {
         pane.push_child(cards);
     }
-    let pane = pane.child(super::composer::composer(
-        state,
-        t,
-        chrome.composer_toolbar,
-        layer,
-    ));
+    let pane = pane.child(super::composer::composer(state, t, chrome, layer));
     super::composer::file_drop_zone(pane, state, t)
 }
 

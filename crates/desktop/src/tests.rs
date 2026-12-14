@@ -680,6 +680,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "command-center",
             "composer-attachments",
             "composer-autocomplete",
+            "composer-tracks",
+            "composer-cancelling",
             "model-menu",
             "mode-menu",
             "sidebar-row-menu",
@@ -753,6 +755,12 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "{name} renders the timeline unless a plugin tab is active"
         );
         match name {
+            "composer-tracks" => {
+                assert!(rt.find("composer-track-scroll").is_some());
+                assert!(rt.find("composer-subagents-pill").is_some());
+                assert!(rt.find("composer-background-pill").is_some());
+            }
+            "composer-cancelling" => assert!(rt.find("interrupt-spinner").is_some()),
             "session-streaming" => assert!(rt.elements().iter().any(|element| {
                 element
                     .key
