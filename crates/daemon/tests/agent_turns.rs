@@ -1235,6 +1235,60 @@ async fn wait_for_finish_includes_a_queue_restored_at_startup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_command_dispatches_after_the_plain_prompt() {
+    let Some(_) = require_fake_claude("queued_command_dispatches_after_the_plain_prompt") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let record = workdir.path().join("command-record");
+    let mut create = create_agent_message(
+        "command",
+        &workdir.path().to_string_lossy(),
+        "permission-allow",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "command", create).await;
+    send_prompt(&mut client, "start", &id, "hold").await;
+    let mut permission = receive_session_type(&mut client, "agent_permission_request").await;
+    let prompts = [("plain", "finish this"), ("compact", "/compact")];
+    for (request, text) in prompts {
+        send_session_message(
+            &mut client,
+            json!({
+                "type":"send_agent_message_request","agentId":id,"requestId":request,
+                "messageId":request,"text":text,"activeTurnBehavior":"queue"
+            }),
+        )
+        .await;
+        let response = receive_send_response(&mut client, request).await;
+        assert_eq!(
+            response["payload"]["deliveryStatus"], "queued",
+            "{response}"
+        );
+    }
+    for (index, (_, text)) in prompts.into_iter().enumerate() {
+        send_session_message(
+            &mut client,
+            json!({
+                "type":"agent_permission_response","agentId":id,
+                "requestId":permission["payload"]["request"]["id"],
+                "response":{"behavior":"allow"}
+            }),
+        )
+        .await;
+        permission = receive_session_type(&mut client, "agent_permission_request").await;
+        let frames = recorded_user_frames(&record);
+        assert_eq!(frames.len(), index + 2, "{frames:?}");
+        let content = &frames[index + 1]["message"]["content"];
+        assert_eq!(content.as_array().unwrap().len(), 1, "{content}");
+        assert_eq!(content[0]["text"], text);
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_follow_up_dispatches_before_terminal_idle_signal() {
     let Some(_) = require_fake_claude("queued_follow_up_dispatches_before_terminal_idle_signal")
     else {

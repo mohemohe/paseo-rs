@@ -5958,10 +5958,20 @@ fn queue_release(
     } else {
         None
     };
-    // An unset mode inherits the group mode. An explicit switch starts the next group.
-    let split = items
-        .iter()
-        .position(|item| item.session_mode.is_some() && item.session_mode != items[0].session_mode);
+    // Human commands must start their own provider input and travel alone.
+    let command = |item: &PersistedQueuedMessage| {
+        item.source.is_none() && is_command_prompt(item.text.lossy())
+    };
+    let split = if items.first().is_some_and(command) {
+        Some(1)
+    } else {
+        // An unset mode inherits the group mode. An explicit switch starts the next group.
+        (1..items.len()).find(|&index| {
+            let item = &items[index];
+            command(item)
+                || (item.session_mode.is_some() && item.session_mode != items[0].session_mode)
+        })
+    };
     if !running {
         items.truncate(split.unwrap_or(items.len()));
         return (items, None, Vec::new());
@@ -7136,6 +7146,28 @@ mod tests {
         .expect("enqueue the test message");
         // The claim ends here: no hand-off of the row is under way.
         assert!(matches!(result, (EnqueueStoreResult::Inserted { .. }, _)));
+    }
+
+    #[tokio::test]
+    async fn human_commands_travel_alone_in_idle_and_interrupt_releases() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Arc::default()));
+        for id in ["before", "command", "after"] {
+            enqueue_test_message(&inner, id).await;
+        }
+        let mut rows = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
+        rows[1].text = Utf16Text::from("/compact");
+        for row in &mut rows {
+            row.urgency = Some(QueuedMessageUrgency::Interrupt);
+        }
+        for running in [false, true] {
+            assert_eq!(queue_release(rows.clone(), running).0, rows[..1]);
+            assert_eq!(queue_release(rows[1..].to_vec(), running).0, rows[1..2]);
+        }
+        rows[1].source = Some(LosslessJson::from_value(
+            json!({"kind":"agent-message","agentId":"peer"}),
+        ));
+        assert_eq!(queue_release(rows.clone(), true).0, rows);
     }
 
     #[tokio::test]
