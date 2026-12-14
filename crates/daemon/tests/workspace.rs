@@ -591,7 +591,10 @@ async fn explicit_workspace_key_replays_across_request_ids_and_restart() {
             message: SessionOutboundMessage::RpcError { payload },
         } => {
             assert_eq!(payload.request_id, "different-intent");
-            assert_eq!(payload.code.as_deref(), Some("workspace_request_key_conflict"));
+            assert_eq!(
+                payload.code.as_deref(),
+                Some("workspace_request_key_conflict")
+            );
         }
         other => panic!("expected receipt conflict, received {other:?}"),
     }
