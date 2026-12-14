@@ -95,7 +95,7 @@ pub(super) fn claude_default_mode_id(provider_env: &BTreeMap<String, String>) ->
 
 /// Validates a Claude mode change: upstream's `VALID_CLAUDE_MODES`, with `bypassPermissions`
 /// refused by paseo-rs policy.
-fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
+pub(super) fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
     match mode_id {
         "plan" | "default" | "acceptEdits" | "auto" => parse_claude_permission_mode(mode_id),
         "bypassPermissions" => parse_claude_permission_mode(mode_id),

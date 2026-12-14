@@ -7,8 +7,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use paseo_core::Utf16Text;
 use paseo_core::agent_message_queue::{
-    AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, QueuedMessageUrgency,
-    create_sqlite_agent_message_queue_store,
+    AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, QueuedMessageState,
+    QueuedMessageUrgency, create_sqlite_agent_message_queue_store,
 };
 use paseo_core::database::open_paseo_database;
 use paseo_core::timeline::TIMELINE_SCHEMA;
@@ -476,6 +476,16 @@ fn initialize_agent_database(home: &TempDir) {
 }
 
 fn enqueue_interrupt_owned_message(home: &TempDir, agent_id: &str, message_id: &str, text: &str) {
+    seed_interrupt(home, agent_id, message_id, text, None);
+}
+
+fn seed_interrupt(
+    home: &TempDir,
+    agent_id: &str,
+    message_id: &str,
+    text: &str,
+    mode: Option<&str>,
+) {
     let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA])
         .expect("open test agent queue database");
     let result = create_sqlite_agent_message_queue_store(&database)
@@ -486,7 +496,7 @@ fn enqueue_interrupt_owned_message(home: &TempDir, agent_id: &str, message_id: &
             text: Utf16Text::from(text),
             attachments: Vec::new(),
             source: None,
-            session_mode: None,
+            session_mode: mode.map(Utf16Text::from),
             provider_switch: None,
             unarchive: false,
             clear_pending_permissions: false,
@@ -660,6 +670,67 @@ async fn send_session_mode_precedes_turn_and_persists() {
             .iter()
             .any(|frame| frame["request"]["subtype"] == "set_permission_mode"
                 && frame["request"]["mode"] == "plan")
+    );
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn queued_mode_rejection_preserves_the_compatible_batch() {
+    let Some(_) = require_fake_claude("queued_mode_rejection_preserves_the_compatible_batch")
+    else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let id = create_agent(
+        &mut client,
+        "mode-failure",
+        &workdir.path().to_string_lossy(),
+        "permission-plan-retry",
+    )
+    .await;
+    let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+    let queue = create_sqlite_agent_message_queue_store(&database);
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"send_agent_message_request","agentId":id,"requestId":"invalid",
+            "messageId":"invalid","text":"invalid","activeTurnBehavior":"queue",
+            "sessionMode":"bypassPermissions"
+        }),
+    )
+    .await;
+    let rejected = receive_send_response(&mut client, "invalid").await;
+    assert_eq!(rejected["payload"]["accepted"], false, "{rejected}");
+    assert!(
+        rejected["payload"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("bypassPermissions"),
+        "{rejected}"
+    );
+    assert!(queue.list_by_recipient(&id).unwrap().is_empty());
+
+    seed_interrupt(&home, &id, "first", "plan this", Some("plan"));
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"send_agent_message_request","agentId":id,"requestId":"second",
+            "messageId":"second","text":"also this","activeTurnBehavior":"queue"
+        }),
+    )
+    .await;
+    let response = receive_send_response(&mut client, "second").await;
+    assert_eq!(response["payload"]["accepted"], true, "{response}");
+    let rows = queue.list_by_recipient(&id).unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.id.lossy()).collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.held && row.state == QueuedMessageState::Queued),
+        "{rows:?}"
     );
     shutdown_cleanly(handle).await;
 }

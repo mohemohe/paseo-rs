@@ -1837,6 +1837,13 @@ async fn send_request_prompt(
     inner: &Arc<AgentServiceInner>,
     request: &SendAgentMessageRequestPayload,
 ) -> Result<prompt::AgentPrompt, SendAgentError> {
+    if let Some(mode) = request
+        .session_mode
+        .as_deref()
+        .filter(|mode| !mode.is_empty())
+    {
+        config::validate_claude_mode(mode).map_err(SendAgentError::Rejected)?;
+    }
     let mut prompt = prompt::resolve_prompt(
         inner.paseo_home.clone(),
         request.text.clone(),
@@ -5932,34 +5939,40 @@ fn queue_release(
     Vec<Utf16Text>,
 ) {
     items.retain(|item| item.state == QueuedMessageState::Queued && !item.held);
-    if !running {
-        items.truncate(1);
-        return (items, None, Vec::new());
-    }
-    let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
-        return (Vec::new(), None, Vec::new());
-    };
-    items.truncate(last + 1);
-    items.retain(|item| item.source.is_some() || item.urgency.is_some());
-    let urgency = if items
-        .iter()
-        .any(|item| item.urgency == Some(QueuedMessageUrgency::Interrupt))
-    {
-        QueuedMessageUrgency::Interrupt
+    let urgency = if running {
+        let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
+            return (Vec::new(), None, Vec::new());
+        };
+        items.truncate(last + 1);
+        items.retain(|item| item.source.is_some() || item.urgency.is_some());
+        Some(
+            if items
+                .iter()
+                .any(|item| item.urgency == Some(QueuedMessageUrgency::Interrupt))
+            {
+                QueuedMessageUrgency::Interrupt
+            } else {
+                QueuedMessageUrgency::Steer
+            },
+        )
     } else {
-        QueuedMessageUrgency::Steer
+        None
     };
     // An unset mode inherits the group mode. An explicit switch starts the next group.
     let split = items
         .iter()
         .position(|item| item.session_mode.is_some() && item.session_mode != items[0].session_mode);
+    if !running {
+        items.truncate(split.unwrap_or(items.len()));
+        return (items, None, Vec::new());
+    }
     // Consume the entire prefix's urgency so later flushes wait for turn completion.
     let deferred = items
         .drain(split.unwrap_or(items.len())..)
         .filter(|item| item.urgency.is_some())
         .map(|item| item.id)
         .collect();
-    (items, Some(urgency), deferred)
+    (items, urgency, deferred)
 }
 
 async fn defer_queue_urgency(
@@ -6062,17 +6075,9 @@ async fn flush_agent_queue(
                 if let Err(error) =
                     config::apply_message_mode(&inner, agent_id, session, mode).await
                 {
-                    for item in &items {
-                        discard_queued_message(
-                            &inner,
-                            agent_id,
-                            item,
-                            vec![item.id.clone()],
-                            &error,
-                        )
-                        .await;
-                    }
-                    continue;
+                    eprintln!("queued mode change failed: agent_id={agent_id} error={error}");
+                    settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+                    return QueueFlushOutcome::Owned;
                 }
             }
             Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
@@ -7209,7 +7214,19 @@ mod tests {
             .unwrap();
         let remaining = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
         assert!(queue_release(remaining.clone(), true).0.is_empty());
-        let (next, urgency, _) = queue_release(remaining, false);
+        let mut remaining = remaining;
+        for (id, mode) in [
+            ("third", Some("plan")),
+            ("fourth", None),
+            ("fifth", Some("default")),
+        ] {
+            let mut row = remaining[0].clone();
+            row.id = Utf16Text::from(id);
+            row.session_mode = mode.map(Utf16Text::from);
+            remaining.push(row);
+        }
+        let (next, urgency, _) = queue_release(remaining.clone(), false);
+        assert_eq!(next, remaining[..3]);
         assert_eq!(next[0].id.lossy(), "second");
         assert_eq!(next[0].session_mode, Some(Utf16Text::from("plan")));
         assert_eq!(urgency, None);
