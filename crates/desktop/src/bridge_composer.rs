@@ -805,12 +805,17 @@ pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<Strin
         .filter(ProviderSnapshotEntry::is_enabled)
     {
         if entry.status == ProviderStatus::Ready
-            && let Err(message) = complete_provider_entry(client, cwd, &mut entry).await
+            && let Err(message) = complete_provider_models(client, cwd, &mut entry).await
         {
             entry.status = ProviderStatus::Error;
             entry.error = Some(message);
         }
-        catalogs.push(provider_catalog(entry));
+        let mode_error = if entry.status == ProviderStatus::Ready {
+            complete_provider_modes(client, cwd, &mut entry).await.err()
+        } else {
+            None
+        };
+        catalogs.push(provider_catalog(entry, mode_error));
     }
     if catalogs.is_empty() {
         BridgeEvent::ProvidersFailed {
@@ -822,7 +827,7 @@ pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<Strin
 }
 
 /// An explicit empty list is authoritative. Only request fields omitted from a ready snapshot.
-async fn complete_provider_entry(
+async fn complete_provider_models(
     client: &mut DaemonClient,
     cwd: Option<&str>,
     entry: &mut ProviderSnapshotEntry,
@@ -846,6 +851,14 @@ async fn complete_provider_entry(
             _ => return Err("unexpected daemon response to the provider models request".to_owned()),
         }
     }
+    Ok(())
+}
+
+async fn complete_provider_modes(
+    client: &mut DaemonClient,
+    cwd: Option<&str>,
+    entry: &mut ProviderSnapshotEntry,
+) -> Result<(), String> {
     if entry.modes.is_none() {
         let id = new_request_id();
         let request = list_provider_modes_request(&id, &entry.provider, cwd);
@@ -868,7 +881,10 @@ async fn complete_provider_entry(
     Ok(())
 }
 
-pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog {
+pub(crate) fn provider_catalog(
+    entry: ProviderSnapshotEntry,
+    mode_error: Option<String>,
+) -> ProviderCatalog {
     let models = entry
         .models
         .unwrap_or_default()
@@ -893,6 +909,7 @@ pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog 
         })
         .collect();
     ProviderCatalog {
+        mode_error,
         error: matches!(
             entry.status,
             ProviderStatus::Error | ProviderStatus::Unavailable

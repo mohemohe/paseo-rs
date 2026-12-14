@@ -92,11 +92,14 @@ impl<'a> List<'a> {
         self.body.push_child(line);
     }
     fn modes(&mut self, view: &ControlsView, query: &str) {
-        self.heading("モード", None);
+        let start = self.actions.len();
         for mode in &view.modes {
             let label = composer::mode_label(mode);
             if !label.to_lowercase().contains(query) {
                 continue;
+            }
+            if self.actions.len() == start {
+                self.heading("モード", None);
             }
             let id = mode.id.clone();
             self.item(
@@ -206,6 +209,7 @@ impl<'a> List<'a> {
             .build(kit)
             .key("composer-picker-search");
         let body = col()
+            .on_escape(|s: &mut State, _| set_open_menu(s, None))
             .w_full()
             .shrink()
             .min_h(0.)
@@ -329,6 +333,7 @@ pub(super) fn models(
                 let star = el()
                     .key(format!("{key}-star"))
                     .role("button")
+                    .focusable(true)
                     .label(help)
                     .help(help)
                     .size(32., 32.)
@@ -367,11 +372,22 @@ pub(super) fn models(
             }
         }
     }
-    if !query.is_empty() && list.actions.is_empty() {
-        list.heading("検索に一致するモデルがありません", None);
+    if folded {
+        if query.is_empty() {
+            list.settings(view);
+        } else {
+            list.modes(view, &query.to_lowercase());
+        }
     }
-    if folded && query.is_empty() {
-        list.settings(view);
+    if !query.is_empty() && list.actions.is_empty() {
+        list.heading(
+            if folded {
+                "一致なし"
+            } else {
+                "検索に一致するモデルがありません"
+            },
+            None,
+        );
     }
     list.show(
         state,

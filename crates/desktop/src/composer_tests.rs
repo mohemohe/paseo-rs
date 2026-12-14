@@ -3610,7 +3610,7 @@ fn mixed_snapshot_retries_unavailable_provider_until_ready() {
         &mut state,
         vec![
             ProviderCatalog::mock_claude(),
-            crate::bridge_composer::provider_catalog(entry),
+            crate::bridge_composer::provider_catalog(entry, None),
         ],
     );
     assert!(!view_of(&state).models.is_empty());
@@ -3731,4 +3731,71 @@ fn fullscreen_preserves_wrapped_draft_selection_and_exits_on_escape_and_send() {
         drain(&received).as_slice(),
         [BridgeCommand::SendMessage(_)]
     ));
+}
+
+#[test]
+fn mode_failure_keeps_agent_models_selectable_during_retry() {
+    let (mut state, received) = live_state();
+    let entry = serde_json::from_value(serde_json::json!({
+        "provider":"claude", "status":"ready", "enabled":true,
+        "models":[{"provider":"claude", "id":"alternative", "label":"Alternative"}]
+    }))
+    .unwrap();
+    let catalog = crate::bridge_composer::provider_catalog(entry, Some("timeout".into()));
+    state.compose.catalog_requested = true;
+    catalog_loaded(&mut state, vec![catalog]);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    drain(&received);
+    rt.update(|s, tx| retry_failed_requests(s, 10., tx));
+    rt.update(|s, tx| retry_failed_requests(s, 11., tx));
+    assert!(
+        drain(&received)
+            .iter()
+            .any(|c| matches!(c, BridgeCommand::FetchProviders { .. }))
+    );
+    rt.click("composer-model");
+    rt.click("composer-model-alternative");
+    assert!(drain(&received).iter().any(|c| matches!(c, BridgeCommand::SetAgentConfig { change: ConfigChange::Model(Some(id)), .. } if id == "alternative")));
+}
+
+#[test]
+fn folded_picker_search_selects_matching_mode() {
+    let mut rt = Runtime::new(State::default(), view, (532., 900.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.frame(1. / 60.);
+    assert!(rt.find("composer-mode").is_none());
+    rt.click("composer-model");
+    rt.paste(" PLAn ");
+    rt.frame(0.);
+    assert!(rt.find("composer-mode-plan").is_some());
+    assert!(rt.find("composer-mode-default").is_none());
+    rt.key(Key::Enter.into());
+    rt.frame(0.);
+    assert_eq!(view_of(&rt.state).mode_id.as_deref(), Some("plan"));
+}
+
+#[test]
+fn escape_dismisses_picker_from_favorite_star() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.);
+    rt.click("composer-model");
+    rt.paste("opus 5");
+    rt.frame(0.);
+    let star_focused = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|e| e.focused && e.key.as_deref().is_some_and(|key| key.ends_with("-star")))
+    };
+    for _ in 0..3 {
+        rt.key(Key::Tab.into());
+        rt.frame(0.);
+        if star_focused(&rt) {
+            break;
+        }
+    }
+    assert!(star_focused(&rt), "{:?}", focused_path(&rt));
+    rt.key(Key::Escape.into());
+    rt.frame(0.);
+    assert!(rt.state.open_menu.is_none());
 }

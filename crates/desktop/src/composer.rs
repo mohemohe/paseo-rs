@@ -227,6 +227,8 @@ pub struct ProviderCatalog {
     /// right after it starts: its models come in a later snapshot, so the composer asks again.
     pub loading: bool,
     pub error: Option<String>,
+    /// Mode discovery can fail independently of a usable model list.
+    pub mode_error: Option<String>,
 }
 
 /// One control change the composer asks the daemon for.
@@ -1091,7 +1093,7 @@ impl ComposerStore {
 
 impl ProviderCatalog {
     fn needs_retry(&self) -> bool {
-        self.loading || self.error.is_some()
+        self.loading || self.error.is_some() || self.mode_error.is_some()
     }
 
     /// Upstream's Claude catalogue (`model-manifest.ts`) for mock mode and the scenes.
@@ -1141,6 +1143,7 @@ impl ProviderCatalog {
             default_mode: Some("auto".to_owned()),
             loading: false,
             error: None,
+            mode_error: None,
         }
     }
 
