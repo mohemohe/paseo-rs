@@ -1103,7 +1103,7 @@ fn permission_card(request: &PermissionRequest, responding: bool, t: &Theme) -> 
                         .font(type_scale::CODE)
                         .color(t.foreground_muted)
                         .w_full()
-                        .wrap()
+                        .wrap_anywhere()
                         .selectable(true),
                 ),
         )
