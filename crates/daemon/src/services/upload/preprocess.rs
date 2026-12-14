@@ -26,7 +26,6 @@ pub(super) fn process(mut input: ImageAttachment) -> Result<ImageAttachment, Str
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let format = reader.format();
-    let wide = matches!(format, Some(ImageFormat::Bmp | ImageFormat::Tiff));
     let mime = input
         .mime_type
         .split(';')
@@ -34,6 +33,8 @@ pub(super) fn process(mut input: ImageAttachment) -> Result<ImageAttachment, Str
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    let wide = matches!(format, Some(ImageFormat::Bmp | ImageFormat::Tiff))
+        || (format.is_none() && matches!(mime.as_str(), "image/bmp" | "image/tiff"));
     let passthrough = (!wide && matches!(mime.as_str(), "image/gif" | "image/svg+xml"))
         || (format == Some(ImageFormat::WebP)
             && bytes.get(12..16) == Some(b"VP8X")
@@ -170,6 +171,18 @@ mod tests {
             assert!(process(input).unwrap_err().contains("Cannot transcode"));
         }
     }
+    #[test]
+    fn unrecognized_bmp_and_tiff_headers_are_rejected() {
+        for (mime, header) in [("image/tiff", b"I"), ("image/bmp", b"B")] {
+            let input = ImageAttachment {
+                data: base64_encode(header),
+                mime_type: format!(" {} ; name=test", mime.to_ascii_uppercase()),
+            };
+            let error = process(input).unwrap_err();
+            assert!(error.starts_with(&format!("Cannot transcode {mime} image attachment")));
+        }
+    }
+
     #[test]
     fn bmp_and_tiff_become_png() {
         for format in [ImageFormat::Bmp, ImageFormat::Tiff] {
