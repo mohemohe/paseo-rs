@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use paseo_client::{list_provider_models_request, providers_snapshot_request};
-use paseo_protocol::{OptionalNullable, ProviderStatus, SessionOutboundMessage};
+use paseo_protocol::{
+    OptionalNullable, ProviderStatus, SessionInboundMessage, SessionOutboundMessage,
+};
 use serde_json::{Value, json};
 
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
@@ -14,6 +16,11 @@ pub fn command() -> Command {
         .about("Manage agent providers")
         .subcommand_required(true)
         .subcommand(Command::new("ls").about("List available providers and status"))
+        .subcommand(
+            Command::new("diagnostic")
+                .about("Show a provider diagnostic report")
+                .arg(Arg::new("provider").required(true)),
+        )
         .subcommand(
             Command::new("models")
                 .about("List models for a provider")
@@ -30,6 +37,9 @@ pub fn command() -> Command {
 pub async fn run(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     match matches.subcommand() {
         Some(("ls", _)) => list(global).await,
+        Some(("diagnostic", args)) => {
+            diagnostic(global, args.get_one::<String>("provider").unwrap()).await
+        }
         Some(("models", args)) => {
             models(
                 global,
@@ -96,7 +106,12 @@ async fn list(global: &GlobalOptions) -> Result<(), CliError> {
     )
 }
 
-async fn models(global: &GlobalOptions, provider: &str, thinking: bool) -> Result<(), CliError> {
+async fn provider_request(
+    global: &GlobalOptions,
+    request: SessionInboundMessage,
+    id: &str,
+    timeout: Duration,
+) -> Result<SessionOutboundMessage, CliError> {
     let target = select_daemon_target(global, false)?;
     let connection = resolve_connection_target(&target)?;
     let mut client = DaemonClient::connect(
@@ -106,15 +121,32 @@ async fn models(global: &GlobalOptions, provider: &str, thinking: bool) -> Resul
     )
     .await
     .map_err(crate::client::ClientError::into_cli_error)?;
+    let response = client.request_with_timeout(request, id, timeout).await;
+    client.close().await;
+    response.map_err(crate::client::ClientError::into_cli_error)
+}
+
+async fn diagnostic(global: &GlobalOptions, provider: &str) -> Result<(), CliError> {
+    let id = new_request_id();
+    let request = paseo_client::DaemonClient::provider_diagnostic_request(
+        &id,
+        &provider.trim().to_lowercase(),
+    );
+    let response = provider_request(global, request, &id, Duration::from_secs(180)).await?;
+    let SessionOutboundMessage::ProviderDiagnosticResponse { payload } = response else {
+        return Err(CliError::unknown("Unexpected provider diagnostic response"));
+    };
+    let value = json!({"provider": payload.provider, "diagnostic": payload.diagnostic});
+    print_output(&value, QuietId::Field("provider"), || {
+        println!("{}", payload.diagnostic);
+    })
+}
+
+async fn models(global: &GlobalOptions, provider: &str, thinking: bool) -> Result<(), CliError> {
     let id = new_request_id();
     let request = list_provider_models_request(&id, &provider.to_lowercase(), None);
-    let response = client
-        .request_with_timeout(request, &id, Duration::from_secs(90))
-        .await;
-    client.close().await;
-    let SessionOutboundMessage::ListProviderModelsResponse { payload } =
-        response.map_err(crate::client::ClientError::into_cli_error)?
-    else {
+    let response = provider_request(global, request, &id, Duration::from_secs(90)).await?;
+    let SessionOutboundMessage::ListProviderModelsResponse { payload } = response else {
         return Err(CliError::unknown("Unexpected provider models response"));
     };
     if let OptionalNullable::Value(error) = payload.error

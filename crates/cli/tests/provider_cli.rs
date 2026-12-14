@@ -159,3 +159,28 @@ async fn unknown_provider() {
     );
     timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_diagnostic() {
+    let (home, daemon) = setup("stream").await;
+    let h = home.path();
+    let report: Value =
+        serde_json::from_str(&cli(h, &["diagnostic", " Claude ", "--json"], 0).await).unwrap();
+    assert_eq!(report.as_object().unwrap().len(), 2);
+    assert_eq!(report["provider"], "claude");
+    assert!(
+        report["diagnostic"]
+            .as_str()
+            .unwrap()
+            .starts_with("Claude Code\n")
+    );
+    assert_eq!(
+        cli(h, &["diagnostic", " Missing "], 0).await,
+        "missing\n  Error: Provider missing is not configured\n"
+    );
+    assert_eq!(
+        cli(h, &["diagnostic", " Claude ", "-q"], 0).await,
+        "claude\n"
+    );
+    timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
+}
