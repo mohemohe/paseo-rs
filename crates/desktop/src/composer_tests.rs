@@ -1404,6 +1404,10 @@ fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
         element.key.as_deref() == Some("composer-model")
             && element.label.as_deref() == Some("モデルを変更: claude-sonnet-5-5 · 読み込み中")
     }));
+    assert!(rt.elements().iter().any(|element| {
+        element.key.as_deref() == Some("composer-thinking")
+            && element.label.as_deref() == Some("思考モード: 読み込み中")
+    }));
     for trigger in ["composer-model", "composer-thinking"] {
         rt.click(trigger);
         assert!(rt.state.open_menu.is_none());
@@ -1747,6 +1751,33 @@ fn message_images_deduplicate_and_retry_after_disconnect() {
     let thumbnail = &state.compose.message_thumbnails[&path];
     assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
     assert!(thumbnail.failed());
+    fail_in_flight(&mut state, "offline again");
+    retry_message_images(&mut state);
+    assert!(drain(&received).is_empty(), "completed errors stay local");
+}
+
+#[test]
+fn poll_rebuilds_a_rendered_thumbnail_on_decode_failure_once() {
+    let (mut state, _received) = live_state();
+    add_image_bytes(&mut state, Arc::from(&b"invalid png"[..]));
+    let key = state.selected_composer_key().unwrap();
+    let id = state.compose.attachments[&key][0].id;
+    // Hold the decode result back until the first frame, independent of worker speed.
+    let image = state.compose.thumbnails.get_mut(&id).unwrap().image.take().unwrap();
+    let mut rt = runtime(state);
+    let glyph = |rt: &Runtime<State>| rt.elements().iter().any(|e| {
+        e.label.as_deref() == Some("画像を読み込めません")
+    });
+    rt.frame(0.0);
+    assert!(!glyph(&rt));
+    assert!(image.wait().is_err());
+    rt.update(move |state, tx| {
+        state.compose.thumbnails.get_mut(&id).unwrap().image = Some(image);
+        assert!(crate::live::poll(state, 0.0, tx));
+        assert!(!poll_thumbnail_errors(&mut state.compose));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(glyph(&rt));
 }
 
 #[test]
@@ -1975,7 +2006,50 @@ fn escape_restores_only_undispatched_sends_in_order_once() {
 }
 
 #[test]
-fn interrupt_leaves_other_agents_and_newer_input_alone() {
+fn idle_escape_withdraws_before_new_input_without_interrupting() {
+    let (mut state, received) = live_state();
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    state.set_agent_status(&workspace, &agent, AgentStatus::Idle);
+    let mut rt = runtime(state);
+    let key = rt.state.selected_composer_key().unwrap();
+    let first = send_with_file(&mut rt, &received, "first");
+    let second = send_with_file(&mut rt, &received, "second");
+    rt.frame(0.0);
+    rt.click(view::COMPOSER_INPUT_KEY);
+    assert!(can_withdraw(&rt.state));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(interrupts(&received), 0);
+    let a = rt.state.compose.pending_sends[&first].attachments[0].clone();
+    let b = rt.state.compose.pending_sends[&second].attachments[0].id;
+    let first_id = a.id;
+    rt.update(move |state, _| {
+        assert!(state.compose.pending_sends[&first].dispatch.withdrawn());
+        assert!(state.compose.pending_sends[&second].dispatch.withdrawn());
+        state.selected_composer_mut().replace_text("newer".to_owned());
+        add_image_bytes(state, Arc::from(&b"png"[..]));
+        let key = state.selected_composer_key().unwrap();
+        state.compose.attachments.get_mut(&key).unwrap().push(a);
+        for id in [first, second, first] {
+            message_send_finished(state, id, false);
+        }
+    });
+    assert_eq!(rt.state.composer.text, "first
+
+second
+
+newer");
+    assert_eq!(rt.state.composer.anchor, rt.state.composer.text.len());
+    assert_eq!(rt.state.composer.focus, rt.state.composer.anchor);
+    let list = &rt.state.compose.attachments[&key];
+    assert_eq!(list.len(), 3);
+    assert_eq!((list[0].id, list[1].id), (first_id, b));
+    assert_ne!(list[2].id, first_id);
+}
+
+#[test]
+fn interrupt_preserves_other_agents_and_merges_newer_input() {
     let (mut state, received) = live_state();
     stream_selected(&mut state);
     let mut rt = runtime(state);
@@ -2000,7 +2074,7 @@ fn interrupt_leaves_other_agents_and_newer_input_alone() {
     assert!(other.dispatch.try_dispatch());
     assert!(rt.state.compose.pending_sends[&second].dispatch.withdrawn());
     rt.update(move |state, _| message_send_finished(state, second, false));
-    assert_eq!(rt.state.composer.text, "newer");
+    assert_eq!(rt.state.composer.text, "withdraw me\n\nnewer");
     assert!(pending_rows(&rt.state, "agent-review").is_empty());
     assert_eq!(pending_rows(&rt.state, "agent-claude").len(), 1);
 }
@@ -2322,6 +2396,19 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
         assert_eq!(controls.mode_id.as_deref(), Some("plan"));
         assert_ne!(fast(&rt.state), before);
     }
+}
+
+#[test]
+fn folded_effort_is_disabled_while_loading() {
+    let (mut state, _received) = live_state();
+    state.compose.catalog = None;
+    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.click("composer-model");
+    assert!(rt.find("composer-thinking-loading").is_some());
+    rt.click("composer-thinking-loading");
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
 }
 
 #[test]

@@ -49,6 +49,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = composer::drain_picked_files(state);
+    changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
     let mut stick_timeline_to_bottom = false;
     loop {

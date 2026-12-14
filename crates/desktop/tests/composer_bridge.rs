@@ -704,6 +704,14 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
             )
         })
     };
+    // Just over the inline budget, still below the WebSocket frame limit
+    // after encoding. A normal refusal must leave the next fetch working.
+    let large = Path::new(&path).with_file_name("large.png");
+    let mut bytes = png_bytes();
+    bytes.resize(11 * 1024 * 1024 + 1, 0);
+    std::fs::write(&large, bytes).unwrap();
+    let large = large.to_string_lossy().into_owned();
+    assert_eq!(fetch(&large), BridgeEvent::MessageImageFailed { path: large });
     assert_eq!(
         fetch(&path),
         BridgeEvent::MessageImageLoaded {

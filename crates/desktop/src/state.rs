@@ -2457,6 +2457,7 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     let Some((workspace_id, agent_id, status)) = selected else {
         return;
     };
+    composer::withdraw_pending_sends(state, &agent_id);
     if !matches!(
         status,
         AgentStatus::Streaming | AgentStatus::WaitingForPermission
@@ -2478,9 +2479,7 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
                 })
                 .is_ok()
         });
-        if sent {
-            composer::withdraw_pending_sends(state, &agent_id);
-        } else {
+        if !sent {
             state.visible_error = Some(VisibleError {
                 title: "Interrupt not sent".to_owned(),
                 message: "The daemon bridge is not available".to_owned(),

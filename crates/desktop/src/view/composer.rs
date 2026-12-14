@@ -496,7 +496,7 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
         composer::submit(state, tx);
         return true;
     }
-    if matches!(event.key, Key::Escape) && agent_running(state) {
+    if matches!(event.key, Key::Escape) && (agent_running(state) || composer::can_withdraw(state)) {
         interrupt_selected_agent(state);
         return true;
     }
@@ -611,7 +611,7 @@ fn density(view: &ControlsView, available: f32) -> (Density, f32) {
         // Reserve attachment and any separate settings first. The model can use the rest.
         let mut remaining = available - slot - GAP;
         if !step.folded() {
-            if !view.thinking.is_empty() {
+            if view.model_loading || !view.thinking.is_empty() {
                 remaining -= GAP
                     + if step.thinking_label() {
                         labelled_width(&thinking, step.carets())
@@ -684,7 +684,7 @@ fn toolbar(
         }
         controls.push(model);
         if !density.folded() {
-            if !view.thinking.is_empty() {
+            if view.model_loading || !view.thinking.is_empty() {
                 controls.push(thinking_menu(state, view, density, t, kit, layer));
             }
             if !view.modes.is_empty() {
@@ -850,7 +850,7 @@ fn model_menu(
     );
     // A missing catalogue disables model and effort selection only.
     if view.models.is_empty()
-        && (!density.folded() || (view.modes.is_empty() && view.toggles.is_empty()))
+        && (!density.folded() || (!view.model_loading && view.modes.is_empty() && view.toggles.is_empty()))
     {
         return trigger.disabled(true);
     }
@@ -888,7 +888,13 @@ fn model_menu(
         }
     }
     if density.folded() {
-        if !view.models.is_empty() && !view.thinking.is_empty() {
+        if view.model_loading {
+            menu = menu.group_label("思考").item(
+                MenuItem::new("読み込み中")
+                    .key("composer-thinking-loading")
+                    .disabled(true),
+            );
+        } else if !view.models.is_empty() && !view.thinking.is_empty() {
             menu = thinking_rows(menu.separator().group_label("思考"), view, t);
         }
         if !view.modes.is_empty() {
@@ -923,9 +929,7 @@ fn thinking_menu(
         },
         t,
     );
-    // Without a catalogue for the agent's provider the model's efforts are unknown: the pill
-    // names the current one and stays shut, as the model pill does.
-    if view.models.is_empty() {
+    if view.model_loading || view.models.is_empty() {
         return trigger.disabled(true);
     }
     let trigger = trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));

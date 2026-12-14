@@ -658,7 +658,9 @@ async fn read_message_image(client: &mut DaemonClient, path: &str) -> Option<Vec
         mode: "file".into(),
         request_id: request_id.clone(),
         accept_binary: None,
-        max_bytes: Some(50 * 1024 * 1024),
+        // DaemonClient uses connect_async defaults (16 MiB frame, 64 MiB message).
+        // 4 * ceil(11 MiB / 3) = 15,379,116 bytes, leaving >1 MiB for JSON.
+        max_bytes: Some(11 * 1024 * 1024),
     };
     let SessionOutboundMessage::FileExplorerResponse { payload } = client
         .request_with_timeout(

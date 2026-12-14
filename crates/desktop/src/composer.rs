@@ -682,7 +682,20 @@ impl ConfigOverlay {
 /// A thumbnail's pixels, with the decode handle that fills them.
 pub(crate) struct Thumbnail {
     image: Option<Image>,
+    failure_reported: bool,
     pub(crate) pixels: Pixels,
+}
+
+/// Pixel updates repaint directly, but a failed decode needs a new element tree.
+pub(crate) fn poll_thumbnail_errors(store: &mut ComposerStore) -> bool {
+    let mut changed = false;
+    for tile in store.thumbnails.values_mut().chain(store.message_thumbnails.values_mut()) {
+        if !tile.failure_reported && tile.failed() {
+            tile.failure_reported = true;
+            changed = true;
+        }
+    }
+    changed
 }
 
 impl Thumbnail {
@@ -1205,6 +1218,9 @@ pub(crate) struct ControlsView {
 
 impl ControlsView {
     pub(crate) fn thinking_label(&self) -> Option<String> {
+        if self.model_loading {
+            return Some("読み込み中".to_owned());
+        }
         let id = self.thinking_id.as_deref()?;
         let label = self
             .thinking
@@ -2091,6 +2107,7 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
                 id,
                 Thumbnail {
                     pixels: image.pixels().clone(),
+                    failure_reported: false,
                     image: Some(image),
                 },
             );
@@ -2195,6 +2212,7 @@ pub(crate) fn add_image_bytes(state: &mut State, png: Arc<[u8]>) {
         id,
         Thumbnail {
             pixels: image.pixels().clone(),
+            failure_reported: false,
             image: Some(image),
         },
     );
@@ -2227,6 +2245,7 @@ pub(crate) fn add_image_with_pixels(
         id,
         Thumbnail {
             image: None,
+            failure_reported: false,
             pixels,
         },
     );
@@ -2928,7 +2947,7 @@ pub(crate) fn agent_create_failed(
 /// if it was closed meanwhile), unless the user has written or attached something there since.
 fn restore_creation(state: &mut State, key: &ComposerDraftKey, creation: Creation) {
     if recover_closed_draft(state, key, &creation) {
-        put_back(state, key, creation.prompt, creation.attachments);
+        put_back(state, key, creation.prompt, creation.attachments, false);
     } else {
         state.compose.drop_thumbnails(&creation.attachments);
     }
@@ -2963,6 +2982,15 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
         state.compose.forget_draft(key);
         false
     }
+}
+
+pub(crate) fn can_withdraw(state: &State) -> bool {
+    state.selected_composer_key().is_some_and(|key| {
+        !key.is_draft() && state.compose.pending_sends.values().any(|send| {
+            send.agent_id == key.agent_id && !send.accepted
+                && send.dispatch.state.load(Ordering::Relaxed) == SendDispatch::PENDING
+        })
+    })
 }
 
 /// Let the bridge finish any current upload and report withdrawals in lane order.
@@ -3062,10 +3090,8 @@ pub(crate) fn retry_message_images(state: &mut State) {
 
 pub(crate) fn finish_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
     if state.compose.fetching_images.remove(&path) {
-        if bytes.is_none() {
-            // A composer socket can fail just before the event connection disconnects.
-            state.compose.retry_images.insert(path.clone());
-        }
+        // Only fail_in_flight schedules retries. A completed error (including
+        // an oversized file) uses the local fallback permanently.
         cache_message_image(state, path, bytes);
     }
 }
@@ -3080,6 +3106,7 @@ fn cache_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) 
         path,
         Thumbnail {
             pixels: image.pixels().clone(),
+            failure_reported: false,
             image: Some(image),
         },
     );
@@ -3138,6 +3165,7 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
         &pending.key,
         pending.text.clone(),
         pending.attachments,
+        pending.dispatch.withdrawn(),
     );
     // A withdrawal never consumed the retry, even if this was already a resend.
     if put == PutBack::Alone && (!pending.reused_id || pending.dispatch.withdrawn()) {
@@ -3152,52 +3180,54 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
     }
 }
 
-/// Puts sent content back into `key`'s composer: into an empty composer, or after what an
-/// earlier failed send put back there, so several sends failing together all come back. It is
-/// dropped when the user has written or attached something there since (upstream's draft
-/// revision check).
+/// Restore in lane order. Only withdrawals may precede newer user input.
+/// Track the restored prefix separately so the next withdrawal joins before that input.
 fn put_back(
     state: &mut State,
     key: &ComposerDraftKey,
     text: String,
     attachments: Vec<ComposerAttachment>,
+    withdrawn: bool,
 ) -> PutBack {
-    let current_ids: Vec<u64> = state
-        .compose
-        .attachments
-        .get(key)
-        .map(|list| list.iter().map(|attachment| attachment.id).collect())
-        .unwrap_or_default();
+    let current = state.composer_text(key);
+    let current_ids: Vec<_> = state.compose.attachments.get(key).into_iter().flatten()
+        .map(|attachment| attachment.id)
+        .collect();
+    let previous = state.compose.restored.get(key).filter(|restored| {
+        if withdrawn {
+            current.starts_with(&restored.text) && current_ids.starts_with(&restored.attachment_ids)
+        } else {
+            current == restored.text && current_ids == restored.attachment_ids
+        }
+    });
     let put = if state.composer_is_empty(key) {
         PutBack::Alone
-    } else if state.compose.restored.get(key).is_some_and(|restored| {
-        restored.text == state.composer_text(key) && restored.attachment_ids == current_ids
-    }) {
+    } else if withdrawn || previous.is_some() {
         PutBack::Joined
     } else {
-        PutBack::Dropped
+        state.compose.drop_thumbnails(&attachments);
+        return PutBack::Dropped;
     };
-    let text = match put {
-        PutBack::Dropped => {
-            state.compose.drop_thumbnails(&attachments);
-            return put;
-        }
-        PutBack::Alone => text,
-        PutBack::Joined => {
-            // The joined message is not any one earlier send: it gets a fresh id.
-            state.compose.resends.remove(key);
-            let earlier = state.composer_text(key).to_owned();
-            match (earlier.is_empty(), text.is_empty()) {
-                (true, _) => text,
-                (false, true) => earlier,
-                (false, false) => format!("{earlier}\n\n{text}"),
-            }
-        }
+    let (earlier, mut newer) = current.split_at(previous.map_or(0, |r| r.text.len()));
+    if !earlier.is_empty() {
+        newer = newer.strip_prefix("\n\n").unwrap_or(newer);
+    }
+    let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_owned(),
+        (_, true) => a.to_owned(),
+        _ => format!("{a}\n\n{b}"),
     };
-    state.set_composer_text(key, text.clone());
+    let text = join(earlier, &text);
+    let merged = join(&text, newer);
+    let index = previous.map_or(0, |r| r.attachment_ids.len());
+    state.compose.resends.remove(key);
+    state.set_composer_text(key, merged);
     let list = state.compose.attachments.entry(key.clone()).or_default();
-    list.extend(attachments);
+    let newer = list.split_off(index);
+    let mut seen: HashSet<_> = list.iter().map(|attachment| attachment.id).collect();
+    list.extend(attachments.into_iter().filter(|attachment| seen.insert(attachment.id)));
     let attachment_ids = list.iter().map(|attachment| attachment.id).collect();
+    list.extend(newer.into_iter().filter(|attachment| seen.insert(attachment.id)));
     if list.is_empty() {
         state.compose.attachments.remove(key);
     }
