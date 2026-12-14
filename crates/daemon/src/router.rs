@@ -612,6 +612,7 @@ fn required_permission_for_inbound(
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
         | SessionInboundMessage::SendAgentMessage(_)
+        | SessionInboundMessage::ArchiveAgent { .. }
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
@@ -631,6 +632,7 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::WorkspaceClearAttention { .. }
+        | SessionInboundMessage::UpdateAgent { .. }
         | SessionInboundMessage::WorkspaceMarkUnread { .. }
         | SessionInboundMessage::ResumeAgent(_)
         | SessionInboundMessage::RefreshAgent(_)
@@ -714,6 +716,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
+        SessionInboundMessage::ArchiveAgent { .. } => "archive_agent_request",
+        SessionInboundMessage::UpdateAgent { .. } => "update_agent_request",
         SessionInboundMessage::CancelAgent { .. } => "cancel_agent_request",
         SessionInboundMessage::AgentPermissionResponse { .. } => "agent_permission_response",
         SessionInboundMessage::AgentTimelineSetSubscription(_) => {
@@ -786,6 +790,8 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => {
             Some(payload.request_id.as_str())
@@ -930,6 +936,26 @@ pub(crate) async fn dispatch(
             services
                 .agent
                 .handle(&ctx, AgentRequest::Refresh(payload))
+                .await;
+        }
+        SessionInboundMessage::ArchiveAgent {
+            request_id,
+            agent_id,
+        } => {
+            services
+                .agent
+                .archive_agent(&ctx, request_id, agent_id)
+                .await;
+        }
+        SessionInboundMessage::UpdateAgent {
+            request_id,
+            agent_id,
+            name,
+            labels,
+        } => {
+            services
+                .agent
+                .update_agent(&ctx, request_id, agent_id, name, labels)
                 .await;
         }
         SessionInboundMessage::CancelAgent {

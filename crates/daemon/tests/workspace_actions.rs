@@ -1552,3 +1552,177 @@ async fn immediate_undo_is_ordered_after_archive() {
     assert!(registry(home.path())[0]["archivedAt"].is_null());
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn agent_tab_actions_persist_and_notify_only_the_selected_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = AgentStorage::new(home.path().join("agents"));
+    for id in ["first", "second"] {
+        let mut record = StoredAgentRecord::minimal(
+            id,
+            "claude",
+            dir.path().to_str().unwrap(),
+            "2026-01-01T00:00:00.000Z",
+        );
+        record.workspace_id = Some("workspace".into());
+        record.labels.insert("keep".into(), "yes".into());
+        storage.upsert(record).unwrap();
+    }
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let first = agent_file(home.path(), dir.path(), "first");
+    let second = agent_file(home.path(), dir.path(), "second");
+    let before = read(&second);
+    client
+        .request(
+            json!({"type":"fetch_agents_request","subscribe":{}}),
+            "fetch_agents_response",
+        )
+        .await;
+    let ack = client.request(
+        json!({"type":"update_agent_request","agentId":"first","name":" \u{feff} New title \u{feff} ","labels":{"add":"ok"}}),
+        "update_agent_response",
+    ).await;
+    assert_eq!(ack["agentId"], "first");
+    assert_eq!(ack["accepted"], true);
+    assert_eq!(ack.get("error"), Some(&Value::Null));
+    let update = client.event("agent_update").await;
+    assert_eq!(update["agent"]["title"], "New title");
+    assert_eq!(update["agent"]["labels"], json!({"keep":"yes","add":"ok"}));
+    assert_eq!(read(&first)["title"], "New title");
+
+    let archive = json!({"type":"archive_agent_request","agentId":"first"});
+    let reply = client.request(archive.clone(), "agent_archived").await;
+    assert_eq!(reply["agentId"], "first");
+    assert!(reply["archivedAt"].is_string());
+    assert_eq!(read(&first)["archivedAt"], reply["archivedAt"]);
+    let removal = client.event("agent_update").await;
+    assert_eq!(removal["kind"], "remove");
+    assert_eq!(removal["agentId"], "first");
+    assert_eq!(
+        client.request(archive, "agent_archived").await["archivedAt"],
+        reply["archivedAt"]
+    );
+    assert_eq!(read(second), before);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_tab_actions_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let error = client
+        .request(
+            json!({"type":"archive_agent_request","agentId":"missing"}),
+            "rpc_error",
+        )
+        .await;
+    assert_eq!(error["requestType"], "archive_agent_request");
+    assert_eq!(error["code"], "handler_error");
+    assert_eq!(error["error"], "Request failed: Unknown agent 'missing'");
+    for (name, expected) in [
+        ("title", "Agent not found: missing"),
+        (
+            " \u{feff} ",
+            "Nothing to update (provide name and/or labels)",
+        ),
+    ] {
+        let ack = client
+            .request(
+                json!({"type":"update_agent_request","agentId":"missing","name":name}),
+                "update_agent_response",
+            )
+            .await;
+        assert_eq!(ack["accepted"], false);
+        assert_eq!(ack["error"], expected);
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_agent_settles_live_turn_and_publishes_workspace_status() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    configure_claude(
+        home.path(),
+        &fake_claude::find().expect("required integration test fixture"),
+    );
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect_as(&daemon, None, false).await;
+    let id = client.directory(dir.path()).await;
+    let created = client
+        .request(
+            json!({
+                "type":"agent.create.request","workspaceId":id,
+                "config":{"provider":"claude","cwd":dir.path()},
+                "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"interrupt"}
+            }),
+            "agent.create.response",
+        )
+        .await;
+    assert!(created["error"].is_null(), "{created}");
+    let agent = &created["agent"]["id"];
+    client.subscribe().await;
+    client
+        .request(
+            json!({"type":"fetch_agents_request","subscribe":{}}),
+            "fetch_agents_response",
+        )
+        .await;
+    let sent = client
+        .request(
+            json!({
+                "type":"send_agent_message_request","agentId":agent,"text":"first"
+            }),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    while client.event("agent_stream").await["event"]["type"] != "turn_started" {}
+    let queued = client
+        .request(
+            json!({
+                "type":"send_agent_message_request","agentId":agent,"messageId":"queued",
+                "text":"second","activeTurnBehavior":"queue"
+            }),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(queued["deliveryStatus"], "queued", "{queued}");
+    client.events.clear();
+    let reply = client
+        .request(
+            json!({"type":"archive_agent_request","agentId":agent}),
+            "agent_archived",
+        )
+        .await;
+    assert!(reply["archivedAt"].is_string());
+    let events = &client.events;
+    let canceled = events
+        .iter()
+        .position(|m| {
+            m["type"] == "agent_stream" && m["payload"]["event"]["type"] == "turn_canceled"
+        })
+        .expect("turn canceled");
+    let removed = events
+        .iter()
+        .position(|m| m["type"] == "agent_update" && m["payload"]["kind"] == "remove")
+        .expect("agent removed");
+    assert!(canceled < removed);
+    assert!(
+        !events
+            .iter()
+            .any(|m| m["payload"]["event"]["type"] == "turn_started")
+    );
+    assert!(
+        events[removed + 1..]
+            .iter()
+            .any(|m| m["type"] == "workspace_update"
+                && m["payload"]["workspace"]["id"] == id
+                && m["payload"]["workspace"]["status"] == "done"),
+        "{events:?}"
+    );
+    daemon.shutdown().await.unwrap();
+}

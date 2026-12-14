@@ -98,3 +98,20 @@ fn send_error_code() {
         assert_eq!(to_value(parsed).unwrap(), value);
     }
 }
+
+#[test]
+fn agent_tab_actions() {
+    inbound(json!({"type":"archive_agent_request","agentId":"a","requestId":"r"}));
+    inbound(json!({"type":"update_agent_request","agentId":"a","requestId":"r","name":"New"}));
+    inbound(
+        json!({"type":"update_agent_request","agentId":"a","requestId":"r","labels":{"x":"y"}}),
+    );
+    for message in [
+        json!({"type":"agent_archived","payload":{"agentId":"a","requestId":"r","archivedAt":"2026-01-01T00:00:00.000Z"}}),
+        json!({"type":"update_agent_response","payload":{"agentId":"a","requestId":"r","accepted":true,"error":null}}),
+    ] {
+        let frame = json!({"type":"session","message":message});
+        let decoded = decode_ws_outbound(&frame.to_string()).unwrap();
+        assert_eq!(to_value(decoded).unwrap(), frame);
+    }
+}
