@@ -165,11 +165,17 @@ async fn rename(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<()
             return Err(CliError::new(
                 "INVALID_OPTIONS",
                 "--reset cannot be combined with a title",
+            )
+            .with_details(
+                "Pass a title to rename the workspace, or --reset to revert to the derived name",
             ));
         }
         (true, None) => None,
         (false, Some(title)) if !title.trim().is_empty() => Some(title.trim().to_owned()),
-        (false, _) => return Err(CliError::new("MISSING_TITLE", "Title cannot be empty")),
+        (false, _) => {
+            return Err(CliError::new("MISSING_TITLE", "Title cannot be empty")
+                .with_details("Usage: paseo workspace rename <workspace-id> <title> | --reset"));
+        }
     };
     let request_id = new_request_id();
     let message = paseo_client::workspace_title_set_request(&request_id, workspace_id, title);

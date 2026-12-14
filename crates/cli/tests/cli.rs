@@ -357,16 +357,6 @@ fn workspace_rename_validates_before_connecting() {
     let home = TempDir::new().unwrap();
     for (args, expected) in [
         (&[][..], "workspace-id"),
-        (&["id"], "Title cannot be empty"),
-        (&["id", "  "], "Title cannot be empty"),
-        (
-            &["id", "name", "--reset"],
-            "--reset cannot be combined with a title",
-        ),
-        (
-            &["id", "--reset", ""],
-            "--reset cannot be combined with a title",
-        ),
         (&["id", "name", "extra"], "extra"),
     ] {
         let output = run_cli(home.path(), &[&["workspace", "rename"][..], args].concat());
@@ -375,6 +365,37 @@ fn workspace_rename_validates_before_connecting() {
             stderr_text(&output).contains(expected),
             "{args:?}: {}",
             stderr_text(&output)
+        );
+    }
+    let missing = (
+        "MISSING_TITLE",
+        "Title cannot be empty",
+        "Usage: paseo workspace rename <workspace-id> <title> | --reset",
+    );
+    let conflict = (
+        "INVALID_OPTIONS",
+        "--reset cannot be combined with a title",
+        "Pass a title to rename the workspace, or --reset to revert to the derived name",
+    );
+    for (args, (code, message, details)) in [
+        (&["id"][..], missing),
+        (&["id", "  "], missing),
+        (&["id", "name", "--reset"], conflict),
+        (&["id", "--reset", ""], conflict),
+    ] {
+        let args = [&["workspace", "rename"][..], args].concat();
+        let output = run_cli(home.path(), &args);
+        assert!(!output.status.success());
+        assert_eq!(
+            stderr_text(&output).trim_end(),
+            format!("Error [{code}]: {message}\n{details}")
+        );
+
+        let output = run_cli(home.path(), &[&["--json"][..], &args].concat());
+        assert!(!output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+            json!({"error": {"code": code, "message": message, "details": details}})
         );
     }
 }

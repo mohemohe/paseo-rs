@@ -4,6 +4,7 @@ use std::fmt;
 pub struct CliError {
     pub code: String,
     pub message: String,
+    details: Option<String>,
 }
 
 impl CliError {
@@ -11,7 +12,13 @@ impl CliError {
         Self {
             code: code.into(),
             message: message.into(),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: impl Into<String>) -> Self {
+        self.details = Some(details.into());
+        self
     }
 
     pub fn unknown(message: impl Into<String>) -> Self {
@@ -63,12 +70,15 @@ pub fn print_json(value: &serde_json::Value) -> Result<(), CliError> {
 
 pub fn print_error(error: &CliError, json: bool) {
     if json {
-        let rendered = serde_json::json!({
+        let mut rendered = serde_json::json!({
             "error": {
                 "code": error.code.as_str(),
                 "message": error.message.as_str(),
             }
         });
+        if let Some(details) = &error.details {
+            rendered["error"]["details"] = details.as_str().into();
+        }
         eprintln!(
             "{}",
             serde_json::to_string_pretty(&rendered).unwrap_or_else(|_| {
@@ -78,5 +88,8 @@ pub fn print_error(error: &CliError, json: bool) {
         );
     } else {
         eprintln!("Error [{}]: {}", error.code, error.message);
+        if let Some(details) = &error.details {
+            eprintln!("{details}");
+        }
     }
 }
