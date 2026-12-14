@@ -5,6 +5,7 @@ mod config;
 mod directory;
 mod fork_context;
 mod history;
+mod peer_window;
 mod prompt;
 mod provider_work;
 mod queue_recovery;
@@ -315,6 +316,7 @@ enum SessionCommand {
 
 #[derive(Default)]
 struct AgentServiceState {
+    peer_windows: peer_window::PeerWindows,
     children: children::Children,
     // Managed-agent usage survives provider teardown, but is not written to disk.
     last_usage: HashMap<String, paseo_protocol::AgentUsage>,
@@ -2155,18 +2157,28 @@ async fn withdraw_queued_message(
     message_id: &str,
 ) -> Result<WithdrawStoreResult, String> {
     let id = Utf16Text::from(message_id);
-    let result = queue_sync::mutate(&inner, agent_id, move |store, recipient| {
-        // An edit relies on getting the complete prompt back. Verify the
-        // stored shape before deleting it, under the same queue write lock.
-        if let Some(row) = store
-            .list_by_recipient(recipient)?
-            .iter()
-            .find(|row| row.id == id && row.state == QueuedMessageState::Queued)
-        {
-            queue_sync::project(row).map_err(paseo_core::database::DatabaseError::InvalidInput)?;
-        }
-        store.withdraw(recipient, id)
-    })
+    let result = queue_sync::mutate_with(
+        &inner,
+        agent_id,
+        move |store, recipient| {
+            // An edit relies on getting the complete prompt back. Verify the
+            // stored shape before deleting it, under the same queue write lock.
+            if let Some(row) = store
+                .list_by_recipient(recipient)?
+                .iter()
+                .find(|row| row.id == id && row.state == QueuedMessageState::Queued)
+            {
+                queue_sync::project(row)
+                    .map_err(paseo_core::database::DatabaseError::InvalidInput)?;
+            }
+            store.withdraw(recipient, id)
+        },
+        |windows, result| {
+            if let WithdrawStoreResult::Withdrawn { item } = result {
+                windows.withdraw(agent_id, item.seq);
+            }
+        },
+    )
     .await;
     if matches!(result, Ok(WithdrawStoreResult::Withdrawn { .. })) {
         inner
@@ -3259,6 +3271,7 @@ async fn remove_session_handle(inner: &AgentServiceInner, agent_id: &str, genera
         .is_some_and(|live| live.session_generation == generation)
     {
         state.live.remove(agent_id);
+        state.peer_windows.cancel(agent_id);
     }
 }
 
@@ -3677,8 +3690,17 @@ async fn enqueue_agent_message(
     // Claimed before the row exists: the send that writes it hands the queue to a session,
     // holding the returned claim until that hand-off ends.
     let claim = claim_agent_queue(&inner, agent_id);
-    let result =
-        queue_sync::mutate(&inner, agent_id, move |store, _| store.enqueue(&input)).await?;
+    let result = queue_sync::mutate_with(
+        &inner,
+        agent_id,
+        move |store, _| store.enqueue(&input),
+        |windows, result| {
+            if let EnqueueStoreResult::Inserted { record } = result {
+                windows.admit(record);
+            }
+        },
+    )
+    .await?;
     Ok((result, claim))
 }
 
@@ -4947,6 +4969,9 @@ async fn monitor_session(
             tokio::select! {
                 command = commands.recv(), if accepting_commands => SessionIo::Command(command),
                 event = next_event => SessionIo::Event(event),
+                _ = peer_window::elapsed(&inner, &agent_id), if accepting_commands => {
+                    SessionIo::Command(Some(SessionCommand::FlushPersistedQueue))
+                }
             }
         };
         let flush_queue = match io {
@@ -5126,7 +5151,7 @@ async fn handle_session_command(
             None
         }
         SessionCommand::FlushPersistedQueue => {
-            // Already accepted before shutdown, so no waiting sender can settle a failure.
+            // Recovery and quiet-window expiry have no waiting sender to settle a failure.
             flush_agent_queue(inner, agent_id, session, &mut None).await;
             None
         }
@@ -6162,12 +6187,12 @@ async fn flush_agent_queue(
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
     'prepare: loop {
-        let items = match list_agent_queue(inner.clone(), agent_id).await {
+        let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+        let items = match peer_window::ready_rows(&inner, agent_id, running).await {
             Ok(items) => items,
             Err(error) if ack.is_some() => return QueueFlushOutcome::DispatchFailed(error),
             Err(error) => return queue_storage_failure(inner, agent_id, Vec::new(), error).await,
         };
-        let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
         let (items, urgency, deferred) = queue_release(items, running);
         if items.is_empty() {
             return QueueFlushOutcome::Owned;
@@ -6528,6 +6553,7 @@ async fn mark_agent_queue_held(
 ) -> Result<Vec<PersistedQueuedMessage>, String> {
     let partition = inner.queue_sync.partition(agent_id);
     let mut collection = partition.lock().await;
+    inner.state.lock().await.peer_windows.cancel(agent_id);
     let recipient_id = agent_id.to_owned();
     let result = with_agent_database(inner.paseo_home.clone(), move |database| {
         create_sqlite_agent_message_queue_store(database)

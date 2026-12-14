@@ -210,6 +210,16 @@ impl fmt::Debug for DaemonHandle {
 }
 
 impl DaemonHandle {
+    /// Per-daemon timing override for integration tests, before sending any peers.
+    #[doc(hidden)]
+    pub async fn set_peer_window_for_tests(&self, quiet: Duration, maximum: Duration) {
+        self.runtime
+            .services
+            .agent
+            .set_peer_window(quiet, maximum)
+            .await;
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -249,6 +259,7 @@ async fn teardown_daemon(runtime: Arc<DaemonRuntime>) {
 
 async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     let _ = runtime.shutdown_tx.send_replace(true);
+    runtime.services.agent.close_peer_windows().await;
     runtime.services.provider_installation.shutdown().await;
 
     let (accept_task, heartbeat) = {

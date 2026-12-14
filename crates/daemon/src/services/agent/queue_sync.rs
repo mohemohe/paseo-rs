@@ -271,6 +271,17 @@ pub(super) async fn mutate<T: Send + 'static>(
     id: &str,
     write: impl FnOnce(&SqliteAgentMessageQueueStore<'_>, &str) -> DatabaseResult<T> + Send + 'static,
 ) -> Result<T, String> {
+    mutate_with(inner, id, write, |_, _| {}).await
+}
+
+// Update the timer under the same partition lock as the durable mutation.
+// A concurrent turn end must not see a new row without its quiet window.
+pub(super) async fn mutate_with<T: Send + 'static>(
+    inner: &Arc<AgentServiceInner>,
+    id: &str,
+    write: impl FnOnce(&SqliteAgentMessageQueueStore<'_>, &str) -> DatabaseResult<T> + Send + 'static,
+    committed: impl FnOnce(&mut peer_window::PeerWindows, &T),
+) -> Result<T, String> {
     let partition = inner.queue_sync.partition(id);
     let mut collection = partition.lock().await;
     let recipient = id.to_owned();
@@ -278,6 +289,7 @@ pub(super) async fn mutate<T: Send + 'static>(
         write(&create_sqlite_agent_message_queue_store(db), &recipient).map_err(|e| e.to_string())
     })
     .await?;
+    committed(&mut inner.state.lock().await.peer_windows, &result);
     collection.changed(inner, id).await;
     Ok(result)
 }
@@ -440,9 +452,16 @@ impl AgentService {
                     ActiveTurnBehavior::Interrupt => QueuedMessageUrgency::Interrupt,
                 };
                 let claim = claim_agent_queue(&inner, &id);
-                let result = mutate(&inner, &id, move |store, recipient| {
-                    store.promote(recipient, target, urgency)
-                })
+                let result = mutate_with(
+                    &inner,
+                    &id,
+                    move |store, recipient| store.promote(recipient, target, urgency),
+                    |windows, result| {
+                        if matches!(result, PromoteStoreResult::Promoted { .. }) {
+                            windows.cancel(&id);
+                        }
+                    },
+                )
                 .await?;
                 Ok::<_, String>(match result {
                     PromoteStoreResult::Promoted { .. } => {

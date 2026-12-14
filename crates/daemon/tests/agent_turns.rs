@@ -1932,7 +1932,7 @@ impl QueueWatch {
     }
 }
 
-async fn start_queue_turn(
+async fn create_queue_recipient(
     handle: &DaemonHandle,
     workdir: &TempDir,
     script: &str,
@@ -1945,10 +1945,198 @@ async fn start_queue_turn(
         create_agent_message("create", &workdir.path().to_string_lossy(), script, None);
     create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
     let id = create_agent_with_message(&mut client, "create", create).await;
+    (client, id, record)
+}
+
+async fn start_queue_turn(
+    handle: &DaemonHandle,
+    workdir: &TempDir,
+    script: &str,
+) -> (ClientWebSocket, String, PathBuf) {
+    let (mut client, id, record) = create_queue_recipient(handle, workdir, script).await;
     send_prompt(&mut client, "start", &id, "hold this turn").await;
     wait_for_recorded_user_frames(&record, 1).await;
     wait_for_agent_status(&mut client, &id, "running").await;
     (client, id, record)
+}
+
+async fn queue_peer(client: &mut ClientWebSocket, id: &str, message: &str) {
+    send_session_message(client, json!({
+        "type":"send_agent_message_request", "agentId":id, "requestId":message,
+        "messageId":message, "sourceAgentId":"peer", "text":message, "activeTurnBehavior":"queue"
+    })).await;
+    let response = receive_send_response(client, message).await;
+    assert_eq!(
+        response["payload"]["deliveryStatus"], "queued",
+        "{response}"
+    );
+    assert_eq!(response["payload"]["messageId"], message);
+}
+
+#[tokio::test]
+async fn peer_burst_extends_quiet_window_and_dispatches_as_one_turn() {
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let (mut client, id, record) = create_queue_recipient(&handle, &workdir, "stream").await;
+    let mut watch = QueueWatch::connect(&handle, &workdir, &id).await;
+    queue_peer(&mut client, &id, "first").await;
+    assert_eq!(watch.next_delta().await.upserts[0].value.id, "first");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = tokio::time::Instant::now();
+    queue_peer(&mut client, &id, "second").await;
+    assert_eq!(watch.next_delta().await.upserts[0].value.id, "second");
+    assert!(recorded_user_frames(&record).is_empty());
+    let dispatch = watch.next_delta().await;
+    assert!(second.elapsed() >= Duration::from_secs(2));
+    assert_eq!(dispatch.upserts.len(), 2);
+    assert!(
+        dispatch
+            .upserts
+            .iter()
+            .all(|r| r.value.state == QueueState::Dispatching)
+    );
+    assert_eq!(watch.next_delta().await.removals.len(), 2);
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    let frames = recorded_user_frames(&record);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let text = frames[0]["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("first\n\n<paseo-message "), "{text}");
+    assert!(text.contains("\n\nsecond\n\n<paseo-message "), "{text}");
+    assert_eq!(text.matches("<paseo-message ").count(), 2);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn direct_human_bypasses_peers_and_queued_human_flushes_them_in_order() {
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    handle
+        .set_peer_window_for_tests(Duration::from_secs(15), Duration::from_secs(30))
+        .await;
+    let (mut client, id, record) = create_queue_recipient(&handle, &workdir, "stream").await;
+    queue_peer(&mut client, &id, "pending").await;
+    send_prompt(&mut client, "direct", &id, "human now").await;
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    assert_eq!(recorded_user_prompts(&record, "human now"), 1);
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "human",
+        &id,
+        "human queued",
+        None,
+        Some("queue"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 2).await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    let frames = recorded_user_frames(&record);
+    assert_eq!(frames.len(), 2);
+    let text = frames[1]["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("pending\n\n<paseo-message "), "{text}");
+    assert!(text.ends_with("\n\nhuman queued"), "{text}");
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn withdrawal_and_promotion_during_collection_send_only_the_remaining_peer() {
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    handle
+        .set_peer_window_for_tests(Duration::from_secs(15), Duration::from_secs(30))
+        .await;
+    let (mut client, id, record) = create_queue_recipient(&handle, &workdir, "stream").await;
+    let mut watch = QueueWatch::connect(&handle, &workdir, &id).await;
+    queue_peer(&mut client, &id, "keep").await;
+    queue_peer(&mut client, &id, "withdraw").await;
+    let removed = watch
+        .client
+        .agent_queue_withdraw(&id, "withdraw")
+        .await
+        .unwrap();
+    assert!(removed.withdrawn, "{removed:?}");
+    let promoted = watch
+        .client
+        .agent_queue_promote(&id, "keep", ActiveTurnBehavior::Steer)
+        .await
+        .unwrap();
+    assert!(promoted.promoted, "{promoted:?}");
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    let frames = recorded_user_frames(&record);
+    assert_eq!(frames.len(), 1);
+    let text = frames[0]["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("keep\n\n<paseo-message "), "{text}");
+    assert!(!text.contains("withdraw"), "{text}");
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn shutdown_preserves_a_collecting_batch_for_restart() {
+    let (home, workdir, handle) = start_fake_daemon().await;
+    handle
+        .set_peer_window_for_tests(Duration::from_secs(15), Duration::from_secs(30))
+        .await;
+    let (mut client, id, record) = create_queue_recipient(&handle, &workdir, "stream").await;
+    queue_peer(&mut client, &id, "before-restart").await;
+    queue_peer(&mut client, &id, "also-pending").await;
+    drop(client);
+    shutdown_cleanly(handle).await;
+    assert!(recorded_user_frames(&record).is_empty());
+
+    let handle = start_test_daemon(&home).await;
+    wait_for_recorded_user_frames(&record, 1).await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    let frames = recorded_user_frames(&record);
+    assert_eq!(frames.len(), 1);
+    let text = frames[0]["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("before-restart\n\n<paseo-message "),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n\nalso-pending\n\n<paseo-message "),
+        "{text}"
+    );
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn continuous_peer_stream_releases_at_the_window_cap() {
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let maximum = Duration::from_millis(1800);
+    handle
+        .set_peer_window_for_tests(Duration::from_millis(900), maximum)
+        .await;
+    let (mut client, id, record) = create_queue_recipient(&handle, &workdir, "stream").await;
+    let start = tokio::time::Instant::now();
+    queue_peer(&mut client, &id, "start").await;
+    let admitted = tokio::time::Instant::now();
+    timeout(maximum + Duration::from_millis(650), async {
+        for index in 1.. {
+            if timeout(
+                Duration::from_millis(200),
+                wait_for_recorded_user_frames(&record, 1),
+            )
+            .await
+            .is_ok()
+            {
+                break;
+            }
+            queue_peer(&mut client, &id, &format!("more-{index}")).await;
+        }
+    })
+    .await
+    .expect("continuous arrivals kept the window open past its cap");
+    assert!(start.elapsed() >= maximum, "stream released before its cap");
+    let frames = recorded_user_frames(&record);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let text = frames[0]["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("start\n\n<paseo-message "), "{text}");
+    assert!(text.contains("more-3\n\n<paseo-message "), "{text}");
+    eprintln!(
+        "continuous peer batch reached Claude after {:?}",
+        admitted.elapsed()
+    );
+    shutdown_cleanly(handle).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
