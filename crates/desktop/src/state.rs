@@ -2248,8 +2248,12 @@ impl State {
     }
 
     pub(crate) fn composer_changed(&mut self, tx: &mut rune::Tx) {
+        self.composer_text_changed(None, tx);
+    }
+
+    pub(crate) fn composer_text_changed(&mut self, recall: Option<usize>, tx: &mut rune::Tx) {
+        self.recalled_prompt = recall;
         crate::completion::refresh(self, tx);
-        self.recalled_prompt = None;
         if self
             .composer_owner
             .as_ref()

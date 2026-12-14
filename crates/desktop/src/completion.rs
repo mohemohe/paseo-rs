@@ -25,7 +25,7 @@ struct Search {
 
 fn search(state: &State) -> Option<Search> {
     let edit = &state.composer;
-    if edit.anchor != edit.focus || edit.preedit().is_some() {
+    if state.recalled_prompt.is_some() || edit.anchor != edit.focus || edit.preedit().is_some() {
         return None;
     }
     let token = autocomplete::token(&edit.text, edit.focus)?;

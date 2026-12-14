@@ -180,12 +180,15 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             if !tx.focus_within(crate::view::COMPOSER_INPUT_KEY) || state.open_menu.is_some() {
                 return false;
             }
-            if tx.key_repeat() {
-                return true;
-            }
             let Some(view) = composer::controls_view(state) else {
                 return false;
             };
+            if matches!(action, CycleMode) && view.modes.len() < 2 {
+                return false;
+            }
+            if tx.key_repeat() {
+                return true;
+            }
             if matches!(&view.target, composer::ControlTarget::Draft(key) if state.compose.creating.contains_key(key))
             {
                 return true;

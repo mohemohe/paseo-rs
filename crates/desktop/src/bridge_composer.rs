@@ -800,10 +800,10 @@ pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<Strin
         Err(message) => return BridgeEvent::ProvidersFailed { message },
     };
     let mut catalogs = Vec::new();
-    for mut entry in entries {
-        if !entry.is_enabled() || entry.status == ProviderStatus::Unavailable {
-            continue;
-        }
+    for mut entry in entries
+        .into_iter()
+        .filter(ProviderSnapshotEntry::is_enabled)
+    {
         if entry.status == ProviderStatus::Ready
             && let Err(message) = complete_provider_entry(client, cwd, &mut entry).await
         {
@@ -893,7 +893,11 @@ pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog 
         })
         .collect();
     ProviderCatalog {
-        error: (entry.status == ProviderStatus::Error).then(|| {
+        error: matches!(
+            entry.status,
+            ProviderStatus::Error | ProviderStatus::Unavailable
+        )
+        .then(|| {
             entry
                 .error
                 .unwrap_or_else(|| format!("failed to load {}", entry.provider))

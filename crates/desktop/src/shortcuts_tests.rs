@@ -410,3 +410,25 @@ fn entering_focus_mode_dismisses_only_header_menus() {
     s.toggle_focus_mode();
     assert_eq!(s.open_menu, Some(ShellMenu::NewTab));
 }
+
+#[test]
+fn shift_tab_passes_through_without_an_alternate_mode() {
+    for count in [0, 1] {
+        let mut state = State::default();
+        let id = state.selected_agent().unwrap().id.clone();
+        let mut modes = crate::composer::controls_view(&state).unwrap().modes;
+        modes.truncate(count);
+        let config = &mut state.agent_by_id_mut(&id).unwrap().config;
+        config.provider = "other".into();
+        config.modes = modes;
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        rt.click(crate::view::COMPOSER_INPUT_KEY);
+        let mut event = tab(true);
+        event.mods.ctrl = false;
+        rt.update(|s, tx| assert!(!crate::shortcuts::on_key(s, &event, tx)));
+        rt.repeat_key(event);
+        rt.frame(0.);
+        assert!(!rt.state.composer.focused);
+    }
+}

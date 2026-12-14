@@ -862,8 +862,7 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
         String::new()
     };
     state.composer.replace_text(text);
-    state.composer_changed(tx);
-    state.recalled_prompt = next;
+    state.composer_text_changed(next, tx);
     true
 }
 
@@ -2515,7 +2514,23 @@ fn linked_paste_markdown(plain: &str, html: &str) -> Option<String> {
             linked.push(ch);
         }
         linked.push_str("](");
-        linked.push_str(href);
+        if href.contains(['(', ')', '<', '>', '\\']) || href.contains(char::is_whitespace) {
+            linked.push('<');
+            for ch in href.chars() {
+                match ch {
+                    '\n' => linked.push_str("%0A"),
+                    '\r' => linked.push_str("%0D"),
+                    '<' | '>' | '\\' => {
+                        linked.push('\\');
+                        linked.push(ch);
+                    }
+                    _ => linked.push(ch),
+                }
+            }
+            linked.push('>');
+        } else {
+            linked.push_str(href);
+        }
         linked.push(')');
         cursor = range.end;
     }

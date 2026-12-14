@@ -3219,7 +3219,7 @@ fn autocomplete_commands_filter_in_flight_and_cache_per_composer() {
 }
 
 #[test]
-fn autocomplete_keys_precede_recall_submit_and_interrupt() {
+fn autocomplete_keys_precede_submit_and_interrupt() {
     use crate::completion::{mock_files, popup};
 
     let (mut state, received) = live_state();
@@ -3231,7 +3231,6 @@ fn autocomplete_keys_precede_recall_submit_and_interrupt() {
         state.live_mode = false;
         mock_files(state);
         state.live_mode = true;
-        state.recalled_prompt = Some(0);
     });
     rt.frame(0.01);
     let selected = popup(&rt.state).unwrap().selected;
@@ -3459,4 +3458,107 @@ fn mode_picker_filters_labels_resets_and_navigates() {
         rt.frame(0.);
     }
     assert_eq!(view_of(&rt.state).mode_id.as_deref(), Some("default"));
+}
+
+#[test]
+fn recalled_command_stays_closed_until_edited() {
+    let mut state = State::default();
+    let id = state.selected_agent().unwrap().id.clone();
+    let rows = &mut state.agent_by_id_mut(&id).unwrap().timeline;
+    rows.truncate(1);
+    rows[0].kind = TimelineKind::User;
+    rows[0].body = "/compact".into();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click(view::COMPOSER_INPUT_KEY);
+    for key in [Key::Up, Key::Down, Key::Up] {
+        let down = key == Key::Down;
+        rt.key(key.into());
+        rt.frame(0.01);
+        assert_eq!(rt.state.composer.text, if down { "" } else { "/compact" });
+        assert!(crate::completion::popup(&rt.state).is_none());
+    }
+    rt.key(Key::Backspace.into());
+    rt.frame(0.01);
+    assert!(rt.state.recalled_prompt.is_none());
+    assert!(crate::completion::popup(&rt.state).is_some());
+}
+
+#[test]
+fn mixed_snapshot_retries_unavailable_provider_until_ready() {
+    let (mut state, received) = live_state();
+    let mut tx = Tx::default();
+    let entry = serde_json::from_value(serde_json::json!({
+        "provider":"codex", "status":"unavailable", "enabled":true
+    }))
+    .unwrap();
+    state.compose.catalog_requested = true;
+    catalog_loaded(
+        &mut state,
+        vec![
+            ProviderCatalog::mock_claude(),
+            crate::bridge_composer::provider_catalog(entry),
+        ],
+    );
+    assert!(!view_of(&state).models.is_empty());
+    retry_failed_requests(&mut state, 0., &mut tx);
+    assert!(drain(&received).is_empty());
+    retry_failed_requests(&mut state, 1., &mut tx);
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchProviders { .. }]
+    ));
+    catalog_loaded(
+        &mut state,
+        vec![ProviderCatalog::mock_claude(), codex_catalog()],
+    );
+    assert!(
+        state
+            .compose
+            .catalogue("codex")
+            .unwrap()
+            .model("gpt-b")
+            .is_some()
+    );
+    retry_failed_requests(&mut state, 2., &mut tx);
+    retry_failed_requests(&mut state, 60., &mut tx);
+    assert!(drain(&received).is_empty());
+}
+
+#[test]
+fn pasted_destinations_round_trip_through_rune_markdown() {
+    for href in [
+        "https://a.test/a)b",
+        "https://a.test/(b",
+        "https://a.test/a b",
+    ] {
+        let html = format!("<a href='{href}'>link</a>");
+        let markdown = linked_paste_markdown("link", &html).unwrap();
+        let blocks = rune_kit::markdown::parse(&markdown);
+        let [rune_kit::markdown::Block::Para(line)] = blocks.as_slice() else {
+            panic!("{markdown}")
+        };
+        assert_eq!(line.text, "link");
+        assert_eq!(line.links, vec![(0, 4, href.to_owned())]);
+    }
+}
+
+#[test]
+fn codex_only_picker_sends_selected_provider_and_model_on_creation() {
+    let (mut state, received) = live_state();
+    state.compose.catalogs = vec![codex_catalog()];
+    open_new_agent_tab(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-model");
+    rt.click("composer-model-codex-gpt-b");
+    rt.update(|s, _| s.selected_composer_mut().replace_text("task"));
+    drain(&received);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::CreateAgent(request)] = commands.as_slice() else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(request.provider, "codex");
+    assert_eq!(request.model.as_deref(), Some("gpt-b"));
 }
