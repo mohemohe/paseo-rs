@@ -1443,10 +1443,10 @@ pub(crate) async fn dispatch(
         SessionInboundMessage::ProjectIcon(request) => {
             services.workspace.handle_project_icon(&ctx, *request).await;
         }
-        SessionInboundMessage::ProjectList { request_id, .. } => {
+        SessionInboundMessage::ProjectList { request_id, sync } => {
             services
                 .workspace
-                .handle_project_list(&ctx, request_id)
+                .handle_project_list(&ctx, request_id, sync)
                 .await;
         }
         SessionInboundMessage::UsageListReports(payload) => {

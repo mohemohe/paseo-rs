@@ -24,6 +24,7 @@ pub(crate) mod worktree;
 
 use super::SharedRegistries;
 use super::agent::{AgentService, derive_initial_agent_title};
+use super::directory_sync::DirectorySync;
 use super::text_match::{MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -43,10 +44,11 @@ use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::workspace::WorkspaceDescriptor;
 use paseo_protocol::{
     AgentSnapshot, CreationFailedStage, CreationKind, CreationPhase, CreationSnapshot,
-    DaemonPermission, FetchWorkspacesRequestPayload, FetchWorkspacesResponsePayload, PageInfo,
-    ProjectUpdatePayload, RequiredNullable, SessionEventSubscription, SessionOutboundMessage,
-    WorkspaceCreateRequestPayload, WorkspaceCreateResponsePayload, WorkspaceCreateSource,
-    WorkspaceDirectoryFilter, WorkspaceProjectDescriptor, WorkspaceSortKey, WorkspaceUpdateKind,
+    DaemonPermission, DirectorySyncMetadata, FetchWorkspacesRequestPayload,
+    FetchWorkspacesResponsePayload, PageInfo, ProjectUpdatePayload, RequiredNullable,
+    SessionEventSubscription, SessionOutboundMessage, WorkspaceCreateRequestPayload,
+    WorkspaceCreateResponsePayload, WorkspaceCreateSource, WorkspaceDirectoryFilter,
+    WorkspaceProjectDescriptor, WorkspaceSortKey, WorkspaceUpdateKind,
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -71,7 +73,7 @@ pub(crate) enum WorkspaceRequest {
 struct Subscriber {
     connection_id: u64,
     subscription_id: String,
-    ctx: SessionContext,
+    ctx: WorkspaceDelivery,
     filter: Option<WorkspaceDirectoryFilter>,
     /// Workspaces this subscription last saw as an upsert (upstream
     /// `lastEmittedByWorkspaceId`), so one that stops matching the filter is
@@ -84,9 +86,49 @@ struct SubscriberSnapshot {
     registration_id: String,
     connection_id: u64,
     subscription_id: String,
-    ctx: SessionContext,
+    ctx: WorkspaceDelivery,
     filter: Option<WorkspaceDirectoryFilter>,
     delivered: bool,
+}
+
+/// Both live updates and the archive service's removals go through this
+/// subscription's outbound sender and carry its visibility generation.
+#[derive(Clone)]
+struct WorkspaceDelivery {
+    outbound: crate::router::OutboundSender,
+    directory: Arc<DirectorySync>,
+    include_background: bool,
+}
+
+impl WorkspaceDelivery {
+    async fn send_session(&self, mut message: SessionOutboundMessage) -> bool {
+        if let SessionOutboundMessage::WorkspaceUpdate { payload } = &mut message {
+            let generation = match payload.as_mut() {
+                WorkspaceUpdateKind::Upsert { generation, .. } => generation,
+                WorkspaceUpdateKind::Remove {
+                    id,
+                    generation,
+                    seq,
+                    ..
+                } => {
+                    // Filter exits already have the live descriptor's sequence.
+                    // Actual archives share one tombstone across recipients.
+                    if seq.is_none() {
+                        *seq = Some(
+                            self.directory
+                                .workspaces
+                                .lock()
+                                .expect("workspace sync poisoned")
+                                .published_removal(id),
+                        );
+                    }
+                    generation
+                }
+            };
+            *generation = Some(self.directory.generation(self.include_background));
+        }
+        self.outbound.send_session(message).await
+    }
 }
 
 #[derive(Default)]
@@ -112,6 +154,7 @@ struct WorkspaceServiceInner {
     paseo_home: PathBuf,
     projects: ProjectRegistry,
     workspaces: WorkspaceRegistry,
+    directory: Arc<DirectorySync>,
     creations: CreationStore,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
@@ -212,6 +255,7 @@ impl WorkspaceService {
                 status_history: Mutex::default(),
                 projects: registries.projects.clone(),
                 workspaces: registries.workspaces.clone(),
+                directory: Arc::new(DirectorySync::new()),
                 paseo_home,
                 operation_lock: AsyncMutex::new(()),
                 publication_lock: AsyncMutex::new(()),
@@ -296,6 +340,16 @@ impl WorkspaceService {
 
     async fn handle_fetch(&self, ctx: &SessionContext, payload: FetchWorkspacesRequestPayload) {
         let request_id = payload.request_id.clone();
+        if payload.sync.is_some() && payload.filter.is_some() {
+            ctx.send_rpc_error(
+                request_id,
+                Some("fetch_workspaces_request".to_owned()),
+                "Sequenced workspace directory reads do not support filters.",
+                Some("invalid_request".to_owned()),
+            )
+            .await;
+            return;
+        }
         let subscription = match payload.subscribe.as_ref() {
             Some(subscribe) => {
                 match ctx.begin_subscription(&request_id, subscribe.subscription_id.as_deref()) {
@@ -326,7 +380,12 @@ impl WorkspaceService {
             let subscriber = Subscriber {
                 connection_id: ctx.connection_id(),
                 subscription_id: ids.response_id.clone(),
-                ctx: ctx.clone(),
+                ctx: WorkspaceDelivery {
+                    outbound: ctx.subscription_outbound(&registration_id),
+                    directory: Arc::clone(&self.inner.directory),
+                    include_background: filter.as_ref().and_then(|f| f.include_background)
+                        == Some(true),
+                },
                 filter,
                 delivered: HashSet::new(),
                 visible_empty_projects: HashSet::new(),
@@ -401,9 +460,7 @@ impl WorkspaceService {
                         .get_mut(registration_id)
                 {
                     // Upstream `seedWorkspaceSubscriptionSnapshot`.
-                    subscriber
-                        .delivered
-                        .extend(page.entries.iter().map(|entry| entry.id.clone()));
+                    subscriber.delivered = page.visible_ids;
                     subscriber.visible_empty_projects.extend(
                         page.empty_projects
                             .iter()
@@ -420,7 +477,7 @@ impl WorkspaceService {
                         entries: page.entries,
                         empty_projects: page.empty_projects,
                         page_info: page.page_info,
-                        sync: None,
+                        sync: page.sync,
                     }),
                 })
                 .await;
@@ -552,6 +609,10 @@ async fn run_create_request(
                 runtime::warm_descriptor(&inner.git, descriptor).await;
                 if created {
                     let mut update = descriptor.clone();
+                    // The creation receipt stores the base descriptor. Publish the
+                    // same activity fields as the first directory read.
+                    update.status_entered_at.clone_from(&update.created_at);
+                    update.last_user_message_at = OptionalNullable::Null;
                     if payload.agent.is_some() {
                         update.status = paseo_protocol::WorkspaceStatus::Running;
                     }
@@ -636,15 +697,15 @@ async fn broadcast_created(
     descriptor: &WorkspaceDescriptor,
 ) {
     announce_project(inner, &descriptor.project_id).await;
-    let creator_has_subscription =
+    let (creator_has_subscription, seq) =
         fan_out_upsert(inner, descriptor, Some(ctx.connection_id())).await;
     if !creator_has_subscription && descriptor.background != Some(true) {
         ctx.send_session(SessionOutboundMessage::WorkspaceUpdate {
             payload: Box::new(WorkspaceUpdateKind::Upsert {
                 subscription_id: None,
                 workspace: Box::new(descriptor.clone()),
-                generation: None,
-                seq: None,
+                generation: Some(inner.directory.generation(false)),
+                seq: Some(seq),
             }),
         })
         .await;
@@ -657,7 +718,13 @@ async fn fan_out_upsert(
     inner: &WorkspaceServiceInner,
     descriptor: &WorkspaceDescriptor,
     creator_connection: Option<u64>,
-) -> bool {
+) -> (bool, u64) {
+    let seq = inner
+        .directory
+        .workspaces
+        .lock()
+        .expect("workspace sync poisoned")
+        .replace(descriptor);
     let subscribers: Vec<SubscriberSnapshot> = {
         let guard = inner
             .subscribers
@@ -694,7 +761,7 @@ async fn fan_out_upsert(
                 subscription_id: Some(subscriber.subscription_id.clone()),
                 workspace: Box::new(descriptor.clone()),
                 generation: None,
-                seq: None,
+                seq: Some(seq),
             }
         } else if subscriber.delivered {
             WorkspaceUpdateKind::Remove {
@@ -703,22 +770,16 @@ async fn fan_out_upsert(
                 empty_project: None,
                 removed_project_id: None,
                 generation: None,
-                seq: None,
+                seq: Some(seq),
             }
         } else {
             continue;
         };
-        let frame = paseo_protocol::WSOutboundMessage::Session {
-            message: SessionOutboundMessage::WorkspaceUpdate {
-                payload: Box::new(payload),
-            },
-        };
         let sent = subscriber
             .ctx
-            .subscription_outbound(&subscriber.registration_id)
-            .send_text(
-                paseo_protocol::encode_ws_outbound(&frame).expect("workspace update serializes"),
-            )
+            .send_session(SessionOutboundMessage::WorkspaceUpdate {
+                payload: Box::new(payload),
+            })
             .await;
         if sent {
             visibility.push((subscriber.registration_id.clone(), matches));
@@ -747,7 +808,7 @@ async fn fan_out_upsert(
             }
         }
     }
-    creator_has_subscription
+    (creator_has_subscription, seq)
 }
 
 /// Sends a `project.update` upsert for `project_id` to the sources that
@@ -777,7 +838,7 @@ async fn announce_project(inner: &WorkspaceServiceInner, project_id: &str) {
 async fn publish_project(
     inner: &WorkspaceServiceInner,
     project_id: &str,
-    descriptor: Option<WorkspaceProjectDescriptor>,
+    mut descriptor: Option<WorkspaceProjectDescriptor>,
 ) {
     {
         let mut announced = inner
@@ -793,6 +854,21 @@ async fn publish_project(
             announced.remove(project_id);
         }
     }
+    let seq = {
+        let mut projects = inner
+            .directory
+            .projects
+            .lock()
+            .expect("project sync poisoned");
+        Some(match &descriptor {
+            Some(project) => projects.replace(project),
+            None => projects.published_removal(project_id),
+        })
+    };
+    if let Some(project) = &mut descriptor {
+        project.sync_seq = seq;
+    }
+    let generation = inner.directory.generation(false);
     for (ctx, tags) in inner
         .git
         .events()
@@ -803,14 +879,14 @@ async fn publish_project(
                 Some(project) => ProjectUpdatePayload::Upsert {
                     subscription_id,
                     project: Box::new(project.clone()),
-                    generation: None,
-                    seq: None,
+                    generation: Some(generation.clone()),
+                    seq,
                 },
                 None => ProjectUpdatePayload::Remove {
                     subscription_id,
                     project_id: project_id.to_owned(),
-                    generation: None,
-                    seq: None,
+                    generation: Some(generation.clone()),
+                    seq,
                 },
             };
             ctx.send_session(SessionOutboundMessage::ProjectUpdate {
@@ -1825,6 +1901,10 @@ impl WorkspaceServiceInner {
 
 struct ListingPage {
     entries: Vec<WorkspaceDescriptor>,
+    // A resumed subscriber holds the whole visible snapshot, including rows
+    // omitted from the changes response.
+    visible_ids: HashSet<String>,
+    sync: Option<DirectorySyncMetadata>,
     empty_projects: Vec<WorkspaceProjectDescriptor>,
     page_info: PageInfo,
 }
@@ -1895,6 +1975,10 @@ fn list_workspaces_blocking(
         if let Some(snapshot) = inner.git.cached(&workspace.cwd) {
             apply_git_snapshot(&mut descriptor, &snapshot);
         }
+        if payload.sync.is_some() {
+            entries.push(descriptor);
+            continue;
+        }
         let Some(class) = filter.evaluate(&descriptor) else {
             continue;
         };
@@ -1919,6 +2003,40 @@ fn list_workspaces_blocking(
             project_id: Value::from(descriptor.project_id.to_lowercase()),
         });
         entries.push(descriptor);
+    }
+
+    if let Some(cursor) = &payload.sync {
+        let visible =
+            |row: &WorkspaceDescriptor| filter.include_background || row.background != Some(true);
+        let visible_ids = entries
+            .iter()
+            .filter(|row| visible(row))
+            .map(|row| row.id.clone())
+            .collect();
+        let (mut entries, sync) = inner
+            .directory
+            .workspaces
+            .lock()
+            .expect("workspace sync poisoned")
+            .synchronize(
+                &entries,
+                cursor,
+                inner.directory.generation(filter.include_background),
+                |row, seq| row.sync_seq = Some(seq),
+            );
+        entries.retain(visible);
+        return Ok(ListingPage {
+            entries,
+            visible_ids,
+            sync: Some(sync),
+            empty_projects: Vec::new(),
+            page_info: PageInfo {
+                next_cursor: RequiredNullable::null(),
+                prev_cursor: RequiredNullable::null(),
+                has_more: false,
+                total_count: None,
+            },
+        });
     }
 
     let sort = cursor::normalize_sort(payload.sort.clone());
@@ -1975,6 +2093,8 @@ fn list_workspaces_blocking(
     };
 
     Ok(ListingPage {
+        visible_ids: paged_entries.iter().map(|row| row.id.clone()).collect(),
+        sync: None,
         entries: paged_entries,
         empty_projects,
         page_info: PageInfo {

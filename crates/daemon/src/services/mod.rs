@@ -13,6 +13,7 @@ use crate::integrations::DaemonIntegrations;
 
 pub(crate) mod agent;
 mod collation;
+mod directory_sync;
 pub(crate) mod events;
 pub(crate) mod file_explorer;
 pub(crate) mod git;
