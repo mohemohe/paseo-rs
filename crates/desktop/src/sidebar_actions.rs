@@ -622,42 +622,45 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult) {
     }
 }
 
-/// How the checkout's branch relates to its upstream (upstream `readUpstreamState`, from the
-/// descriptor's `gitRuntime` as upstream's compatibility path reads it: counts mean a tracked
-/// upstream, and only a Paseo worktree's missing upstream is trusted as never pushed).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UpstreamState {
-    Tracked,
-    None,
-    Unknown,
-}
+use crate::state::GitUpstreamState;
 
-fn upstream_state(git: &GitSummary) -> UpstreamState {
-    if git.ahead.is_some() {
-        UpstreamState::Tracked
+/// Upstream `readUpstreamState` infers the state only for older or missing checkout status.
+fn upstream_state(git: &GitSummary) -> GitUpstreamState {
+    if let Some(state) = git.upstream_state {
+        state
+    } else if git.ahead.is_some() {
+        GitUpstreamState::Tracked
     } else if git.is_paseo_owned_worktree {
-        UpstreamState::None
+        GitUpstreamState::None
     } else {
-        UpstreamState::Unknown
+        GitUpstreamState::Unknown
     }
 }
 
-/// Upstream `readSyncRemotes` without `pullRemote`/`pushRemote`: pull needs a remote; push does
-/// too, and a first push only from a Paseo worktree (which is the only `none` upstream here).
+/// Upstream `readSyncRemotes` uses the two directions independently when both are reported.
 fn has_pull_remote(git: &GitSummary) -> bool {
-    git.has_remote
+    git.sync_remotes
+        .map_or(git.has_remote, |remotes| remotes.pull)
 }
 
 fn has_push_remote(git: &GitSummary) -> bool {
-    git.has_remote && (upstream_state(git) != UpstreamState::None || git.is_paseo_owned_worktree)
+    if let Some(remotes) = git.sync_remotes {
+        return remotes.push;
+    }
+    git.has_remote
+        && (upstream_state(git) != GitUpstreamState::None
+            || git.is_paseo_owned_worktree
+            || git.has_first_push_remote)
 }
 
 /// Upstream `hasPushableCommits`.
 fn has_pushable_commits(git: &GitSummary) -> bool {
     match upstream_state(git) {
-        UpstreamState::Tracked => git.ahead.unwrap_or(0) > 0,
-        UpstreamState::None => git.ahead_of_base > 0,
-        UpstreamState::Unknown => git.is_paseo_owned_worktree && git.ahead_of_base > 0,
+        GitUpstreamState::Tracked => git.ahead.unwrap_or(0) > 0,
+        GitUpstreamState::None => git.ahead_of_base > 0,
+        GitUpstreamState::Gone | GitUpstreamState::Unknown => {
+            git.is_paseo_owned_worktree && git.ahead_of_base > 0
+        }
     }
 }
 
@@ -698,14 +701,20 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
     match action {
         GitAction::Commit => None,
         GitAction::Pull => {
-            if !has_pull_remote(git) || git.behind.is_none() {
-                Some(
-                    "このブランチはまだリモートに接続されていないため、プルはここでは利用できません",
-                )
+            let no_remote =
+                "このブランチはまだリモートに接続されていないため、プルはここでは利用できません";
+            // Preserve the descriptor-only message when the upstream count is missing.
+            let descriptor_only = git.sync_remotes.is_none()
+                && git.upstream_state.is_none()
+                && !git.has_first_push_remote;
+            if !has_pull_remote(git) || (descriptor_only && git.behind.is_none()) {
+                Some(no_remote)
             } else if git.is_dirty {
                 Some(
                     "ローカルに変更があるためプルは利用できません。先にコミットまたはスタッシュしてください",
                 )
+            } else if git.behind.is_none() {
+                Some(no_remote)
             } else if git.behind == Some(0) {
                 Some("このブランチはすでに最新のため、プルは利用できません")
             } else {
@@ -721,6 +730,8 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
                 Some("取り込む必要がある新しい変更があるため、まだプッシュは利用できません")
             } else if has_pushable_commits(git) {
                 None
+            } else if upstream_state(git) == GitUpstreamState::Gone {
+                Some("このブランチが追跡しているブランチが存在しないため、プッシュは利用できません")
             } else {
                 Some("プッシュする変更がないため、プッシュは利用できません")
             }
