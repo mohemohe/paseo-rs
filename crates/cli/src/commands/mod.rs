@@ -6,6 +6,7 @@ use crate::home::{GlobalOptions, resolve_connection_target, select_daemon_target
 use crate::output::CliError;
 
 pub mod agent;
+pub mod agent_support;
 pub mod daemon;
 pub mod plugin;
 pub mod workspace;
@@ -41,7 +42,31 @@ pub fn root_command() -> Command {
                 .global(true)
                 .action(ArgAction::SetTrue),
         )
+        .arg(
+            Arg::new("format")
+                .short('o')
+                .long("format")
+                .value_name("format")
+                .help("Output format (table, json, yaml)")
+                .global(true),
+        )
+        .arg(
+            Arg::new("quiet")
+                .short('q')
+                .long("quiet")
+                .help("Print only IDs")
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("no-headers")
+                .long("no-headers")
+                .help("Omit table headers")
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
         .subcommand(agent::command())
+        .subcommands(agent::shortcut_commands())
         .subcommand(daemon::command())
         .subcommand(plugin::command())
         .subcommand(workspace::command())

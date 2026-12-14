@@ -12,7 +12,7 @@ use crate::commands::daemon_request;
 use crate::home::{
     DaemonTarget, GlobalOptions, expand_user_path, resolve_connection_target, select_daemon_target,
 };
-use crate::output::{CliError, print_json};
+use crate::output::{CliError, QuietId, print_output, print_table};
 
 pub fn command() -> Command {
     Command::new("workspace")
@@ -380,12 +380,9 @@ async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<()
     };
 
     let row = WorkspaceRow::from_descriptor(workspace);
-    if global.json {
-        print_json(&row.to_json())
-    } else {
+    print_output(&row.to_json(), QuietId::Field("workspaceId"), || {
         print_workspace_table(std::slice::from_ref(&row), false);
-        Ok(())
-    }
+    })
 }
 
 async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
@@ -447,13 +444,10 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
     }
     client.close().await;
 
-    if global.json {
-        let value = serde_json::Value::Array(rows.iter().map(WorkspaceRow::to_json).collect());
-        print_json(&value)
-    } else {
+    let value = serde_json::Value::Array(rows.iter().map(WorkspaceRow::to_json).collect());
+    print_output(&value, QuietId::Field("workspaceId"), || {
         print_workspace_table(&rows, include_background);
-        Ok(())
-    }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -527,49 +521,6 @@ fn print_workspace_table(rows: &[WorkspaceRow], include_background: bool) {
         headers.push(("BACKGROUND", 8));
     }
     print_table(&headers, &table);
-}
-
-/// Render an upstream-style fixed-column table: column widths are the maximum
-/// of the header, the width hint, and every cell, joined by two spaces.
-pub(crate) fn print_table(headers: &[(&str, usize)], rows: &[Vec<String>]) {
-    if rows.is_empty() {
-        return;
-    }
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|(header, hint)| header.len().max(*hint))
-        .collect();
-    for row in rows {
-        for (index, cell) in row.iter().enumerate() {
-            if let Some(width) = widths.get_mut(index) {
-                *width = (*width).max(cell.chars().count());
-            }
-        }
-    }
-    let header_line = headers
-        .iter()
-        .enumerate()
-        .map(|(index, (header, _))| pad_cell(header, widths[index]))
-        .collect::<Vec<_>>()
-        .join("  ");
-    println!("{header_line}");
-    for row in rows {
-        let line = row
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| pad_cell(cell, widths.get(index).copied().unwrap_or(0)))
-            .collect::<Vec<_>>()
-            .join("  ");
-        println!("{}", line.trim_end());
-    }
-}
-
-fn pad_cell(cell: &str, width: usize) -> String {
-    let visible = cell.chars().count();
-    if visible >= width {
-        return cell.to_owned();
-    }
-    format!("{cell}{}", " ".repeat(width - visible))
 }
 
 fn unexpected_response(expected: &str) -> CliError {

@@ -1,25 +1,31 @@
 use std::collections::VecDeque;
-use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Arg, ArgAction, Command};
 use paseo_core::paths::resolve_path_string;
 use paseo_protocol::{
-    ActiveScope, AgentCreateFields, AgentCreateRequest, AgentPermissionRequest,
-    AgentRefreshedStatusPayload, AgentSessionConfig, AgentSnapshot, AgentStatus, AgentStreamEvent,
-    AgentTimelineItem, FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, OptionalNullable,
-    PageLimit, PageRequest, SendAgentMessageRequestPayload, SessionEventSubscription,
-    SessionInboundMessage, SessionOutboundMessage, UuidString, WaitForFinishRequestPayload,
-    WaitForFinishResponsePayload, WaitForFinishStatus, WorkspaceCreateRequestPayload,
-    WorkspaceCreateSource, WorkspaceDescriptor, WorkspaceDirectoryFilter, WorkspacePageRequest,
+    ActiveScope, AgentActiveTurnBehavior, AgentCreateFields, AgentCreateRequest,
+    AgentPermissionRequest, AgentRefreshedStatusPayload, AgentSessionConfig, AgentSnapshot,
+    AgentStatus, AgentTimelineDirection, AgentTimelineProjection, FetchAgentTimelineRequestPayload,
+    FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, OptionalNullable, PageLimit,
+    PageRequest, SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage,
+    UuidString, WaitForFinishRequestPayload, WaitForFinishResponsePayload, WaitForFinishStatus,
+    WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
+    WorkspaceDirectoryFilter, WorkspacePageRequest,
 };
 
-use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
-use crate::commands::workspace::{WorktreeFlags, print_table};
-use crate::home::{
-    GlobalOptions, expand_user_path, resolve_connection_target, select_daemon_target,
+use super::agent_support::{
+    KeyValueKind, append_activity, format_recent_activity, parse_key_values, parse_timeout_option,
+    permission_message, read_run_images, read_send_images, resolve_provider_model,
+    validate_thinking, wait_timeout_message,
 };
-use crate::output::{CliError, print_json};
+use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id};
+use crate::commands::workspace::WorktreeFlags;
+use crate::home::{
+    DaemonConnectionTarget, GlobalOptions, expand_user_path, resolve_connection_target,
+    select_daemon_target,
+};
+use crate::output::{CliError, QuietId, print_output, print_table};
 
 const SEND_DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -28,124 +34,220 @@ pub fn command() -> Command {
         .about("Manage agents")
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .subcommand(
-            Command::new("ls")
-                .about("List agents for the current directory")
-                .arg(
-                    Arg::new("global")
-                        .short('g')
-                        .long("global")
-                        .help("List agents across all directories")
-                        .action(ArgAction::SetTrue),
-                ),
+        .subcommands(shortcut_commands())
+        .subcommand(reload_command())
+}
+
+pub fn shortcut_commands() -> Vec<Command> {
+    vec![
+        ls_command(),
+        run_command(),
+        send_command(),
+        stop_command(),
+        wait_command(),
+    ]
+}
+
+fn ls_command() -> Command {
+    Command::new("ls")
+        .about("List agents for the current directory")
+        .arg(
+            Arg::new("global")
+                .short('g')
+                .long("global")
+                .help("List agents across all directories")
+                .action(ArgAction::SetTrue),
         )
-        .subcommand(
-            Command::new("run")
-                .about("Create and start a Claude agent with a task")
-                .arg(Arg::new("prompt").index(1).required(true))
-                .arg(
-                    Arg::new("cwd")
-                        .long("cwd")
-                        .value_name("path")
-                        .help("Working directory (default: current)")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("title")
-                        .long("title")
-                        .value_name("title")
-                        .help("Assign a title to the agent")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("mode")
-                        .long("mode")
-                        .value_name("mode")
-                        .help("Provider permission mode (e.g. plan, default)")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("provider")
-                        .long("provider")
-                        .value_name("provider")
-                        .help("Agent provider (only claude is supported)")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("no-wait")
-                        .long("no-wait")
-                        .help("Return immediately without waiting for completion")
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("timeout")
-                        .long("timeout")
-                        .value_name("seconds")
-                        .help("Maximum time to wait for the agent to finish (default: no limit)")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                )
-                .args(new_workspace_args()),
+}
+
+fn image_arg() -> Arg {
+    Arg::new("image")
+        .long("image")
+        .value_name("path")
+        .action(ArgAction::Append)
+        .help("Attach an image (repeatable)")
+}
+
+fn run_command() -> Command {
+    Command::new("run")
+        .about("Create and start a Claude agent with a task")
+        .arg(Arg::new("prompt").index(1).required(true))
+        .arg(
+            Arg::new("cwd")
+                .long("cwd")
+                .value_name("path")
+                .help("Working directory (default: current)")
+                .num_args(1)
+                .action(ArgAction::Set),
         )
-        .subcommand(
-            Command::new("send")
-                .about("Send a message to an existing agent")
-                .arg(Arg::new("id").index(1).required(true))
-                .arg(Arg::new("prompt").index(2).required(false))
-                .arg(
-                    Arg::new("prompt-file")
-                        .long("prompt-file")
-                        .value_name("path")
-                        .help("Read the message from a UTF-8 text file")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("no-wait")
-                        .long("no-wait")
-                        .help("Return immediately without waiting for completion")
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("timeout")
-                        .long("timeout")
-                        .value_name("seconds")
-                        .help("Maximum time to wait for the agent to finish (default: 600)")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                ),
+        .arg(
+            Arg::new("title")
+                .long("title")
+                .value_name("title")
+                .help("Assign a title to the agent")
+                .num_args(1)
+                .action(ArgAction::Set),
         )
-        .subcommand(
-            Command::new("reload")
-                .about("Reload an agent (restarts the underlying process)")
-                .arg(
-                    Arg::new("id")
-                        .index(1)
-                        .required(true)
-                        .help("Agent ID, prefix, or name"),
-                ),
+        .arg(
+            Arg::new("mode")
+                .long("mode")
+                .value_name("mode")
+                .help("Provider permission mode (e.g. plan, default)")
+                .num_args(1)
+                .action(ArgAction::Set),
         )
-        .subcommand(
-            Command::new("stop")
-                .about("Cancel the running turn of an agent")
-                .arg(Arg::new("id").index(1).required(true)),
+        .arg(
+            Arg::new("provider")
+                .long("provider")
+                .value_name("provider")
+                .help("Agent provider (only claude is supported)")
+                .num_args(1)
+                .action(ArgAction::Set),
         )
-        .subcommand(
-            Command::new("wait")
-                .about("Wait for an agent to become idle")
-                .arg(Arg::new("id").index(1).required(true))
-                .arg(
-                    Arg::new("timeout")
-                        .long("timeout")
-                        .value_name("seconds")
-                        .help("Maximum wait time in seconds (default: no limit)")
-                        .num_args(1)
-                        .action(ArgAction::Set),
-                ),
+        .arg(
+            Arg::new("no-wait")
+                .long("no-wait")
+                .help("Return immediately without waiting for completion")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(Arg::new("model").long("model").value_name("model"))
+        .arg(
+            Arg::new("thinking")
+                .long("thinking")
+                .value_name("id")
+                .help("Thinking option ID"),
+        )
+        .arg(
+            Arg::new("env")
+                .long("env")
+                .value_name("key=value")
+                .action(ArgAction::Append)
+                .help("Set an environment variable (repeatable)"),
+        )
+        .arg(
+            Arg::new("label")
+                .long("label")
+                .value_name("key=value")
+                .action(ArgAction::Append)
+                .help("Set an agent label (repeatable)"),
+        )
+        .arg(image_arg())
+        .arg(
+            Arg::new("workspace")
+                .long("workspace")
+                .value_name("id")
+                .help("Use an existing workspace"),
+        )
+        .arg(
+            Arg::new("worktree")
+                .long("worktree")
+                .value_name("name")
+                .hide(true),
+        )
+        .arg(Arg::new("name").long("name").hide(true))
+        .arg(
+            Arg::new("background")
+                .long("background")
+                .short('d')
+                .action(ArgAction::SetTrue)
+                .hide(true),
+        )
+        .arg(
+            Arg::new("detach")
+                .long("detach")
+                .action(ArgAction::SetTrue)
+                .hide(true),
+        )
+        .arg(
+            Arg::new("timeout")
+                .long("timeout")
+                .allow_hyphen_values(true)
+                .value_name("duration")
+                .hide(true),
+        )
+        .arg(
+            Arg::new("wait-timeout")
+                .long("wait-timeout")
+                .allow_hyphen_values(true)
+                .value_name("duration")
+                .help("Maximum wait for completion (e.g. 5m, default: no limit)"),
+        )
+        .args(new_workspace_args())
+}
+
+fn send_command() -> Command {
+    Command::new("send")
+        .about("Send a message to an existing agent")
+        .arg(Arg::new("id").index(1).required(true))
+        .arg(Arg::new("prompt").index(2).required(false))
+        .arg(Arg::new("inline-prompt").long("prompt").value_name("text"))
+        .arg(image_arg())
+        .arg(
+            Arg::new("behavior")
+                .long("behavior")
+                .value_name("behavior")
+                .value_parser(clap::builder::PossibleValuesParser::new([
+                    "queue",
+                    "steer",
+                    "interrupt",
+                ]))
+                .help("How to deliver while a turn is active"),
+        )
+        .arg(
+            Arg::new("prompt-file")
+                .long("prompt-file")
+                .value_name("path")
+                .help("Read the message from a UTF-8 text file")
+                .num_args(1)
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("no-wait")
+                .long("no-wait")
+                .help("Return immediately without waiting for completion")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("timeout")
+                .long("timeout")
+                .allow_hyphen_values(true)
+                .value_name("duration")
+                .help("Maximum time to wait for the agent to finish (default: 600s)")
+                .num_args(1)
+                .action(ArgAction::Set),
+        )
+}
+
+fn reload_command() -> Command {
+    Command::new("reload")
+        .about("Reload an agent (restarts the underlying process)")
+        .arg(
+            Arg::new("id")
+                .index(1)
+                .required(true)
+                .help("Agent ID, prefix, or name"),
+        )
+}
+
+fn stop_command() -> Command {
+    Command::new("stop")
+        .about("Cancel the running turn of an agent")
+        .arg(Arg::new("id").index(1).required(true))
+}
+
+fn wait_command() -> Command {
+    Command::new("wait")
+        .about("Wait for an agent to become idle")
+        .arg(Arg::new("id").index(1).required(true))
+        .arg(
+            Arg::new("timeout")
+                .long("timeout")
+                .allow_hyphen_values(true)
+                .value_name("duration")
+                .help("Maximum wait time (e.g. 30s, 2m, default: no limit)")
+                .allow_negative_numbers(true)
+                .num_args(1)
+                .action(ArgAction::Set),
         )
 }
 
@@ -196,6 +298,20 @@ fn run_workspace_source(
     let new_workspace = matches
         .get_one::<String>("new-workspace")
         .map(String::as_str);
+    let legacy = matches.get_one::<String>("worktree");
+    if new_workspace.is_some() && legacy.is_some() {
+        return Err(CliError::new(
+            "INVALID_OPTIONS",
+            "--new-workspace conflicts with --worktree",
+        ));
+    }
+    if matches.contains_id("workspace") && (legacy.is_some() || new_workspace.is_some()) {
+        return Err(CliError::new(
+            "INVALID_OPTIONS",
+            "--workspace conflicts with --new-workspace or --worktree",
+        ));
+    }
+    let new_workspace = new_workspace.or(legacy.map(|_| "worktree"));
     if let Some(kind) = new_workspace
         && kind != "local"
         && kind != "worktree"
@@ -205,7 +321,8 @@ fn run_workspace_source(
             format!("Unsupported new workspace kind: {kind}"),
         ));
     }
-    let flags = WorktreeFlags::from_matches(matches, "worktree-mode");
+    let mut flags = WorktreeFlags::from_matches(matches, "worktree-mode");
+    flags.worktree_slug = flags.worktree_slug.or_else(|| legacy.cloned());
     if flags.any_present() && new_workspace != Some("worktree") {
         return Err(CliError::new(
             "INVALID_OPTIONS",
@@ -303,13 +420,24 @@ async fn create_run_workspace(
 }
 
 pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    match matches.subcommand() {
-        Some(("ls", submatches)) => list(submatches, global).await,
-        Some(("run", submatches)) => run_agent(submatches, global).await,
-        Some(("send", submatches)) => send_message(submatches, global).await,
-        Some(("reload", submatches)) => reload_agent(submatches, global).await,
-        Some(("stop", submatches)) => stop_agent(submatches, global).await,
-        Some(("wait", submatches)) => wait_agent(submatches, global).await,
+    let (name, args) = matches
+        .subcommand()
+        .ok_or_else(|| CliError::unknown("unknown agent subcommand"))?;
+    run_shortcut(name, args, global).await
+}
+
+pub async fn run_shortcut(
+    name: &str,
+    submatches: &clap::ArgMatches,
+    global: &GlobalOptions,
+) -> Result<(), CliError> {
+    match name {
+        "ls" => list(submatches, global).await,
+        "run" => run_agent(submatches, global).await,
+        "send" => send_message(submatches, global).await,
+        "reload" => reload_agent(submatches, global).await,
+        "stop" => stop_agent(submatches, global).await,
+        "wait" => wait_agent(submatches, global).await,
         _ => Err(CliError::unknown("unknown agent subcommand")),
     }
 }
@@ -322,8 +450,17 @@ async fn connect_with_timeout(
     global: &GlobalOptions,
     timeout: Duration,
 ) -> Result<DaemonClient, CliError> {
-    let target = select_daemon_target(global, false)?;
-    let connection = resolve_connection_target(&target)?;
+    connect_to(connection_target(global)?, timeout).await
+}
+
+fn connection_target(global: &GlobalOptions) -> Result<DaemonConnectionTarget, CliError> {
+    resolve_connection_target(&select_daemon_target(global, false)?)
+}
+
+async fn connect_to(
+    connection: DaemonConnectionTarget,
+    timeout: Duration,
+) -> Result<DaemonClient, CliError> {
     DaemonClient::connect(&connection.listen, &connection.client_home, timeout)
         .await
         .map_err(crate::client::ClientError::into_cli_error)
@@ -334,98 +471,6 @@ fn unexpected_response(expected: &str) -> CliError {
         "DAEMON_PROTOCOL_ERROR",
         format!("expected {expected} from daemon"),
     )
-}
-
-fn parse_timeout(matches: &clap::ArgMatches) -> Result<Option<Duration>, CliError> {
-    let Some(raw) = matches.get_one::<String>("timeout") else {
-        return Ok(None);
-    };
-    let seconds: u64 = raw.parse().map_err(|_| {
-        CliError::new(
-            "INVALID_TIMEOUT",
-            format!("Invalid timeout value: {raw} (expected positive seconds)"),
-        )
-    })?;
-    if seconds == 0 {
-        return Err(CliError::new("INVALID_TIMEOUT", "Timeout must be positive"));
-    }
-    Ok(Some(Duration::from_secs(seconds)))
-}
-
-/// Subscribe the connection to the agent directory so the daemon fans out
-/// agent stream and permission frames to us. The subscription precedes any
-/// agent creation so no turn event can be missed.
-async fn subscribe_agent_directory(client: &mut DaemonClient) -> Result<(), CliError> {
-    let request_id = new_request_id();
-    let message = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
-        request_id: request_id.clone(),
-        scope: None,
-        include_background: None,
-        filter: None,
-        order: None,
-        sort: None,
-        page: Some(PageRequest {
-            limit: PageLimit::new(1).expect("1 is a valid page limit"),
-            cursor: None,
-        }),
-        subscribe: Some(client.subscribe_request()),
-        sync: None,
-    }));
-    let response = client
-        .request(message, &request_id)
-        .await
-        .map_err(crate::client::ClientError::into_cli_error)?;
-    let SessionOutboundMessage::FetchAgentsResponse { .. } = response else {
-        return Err(unexpected_response("fetch_agents_response"));
-    };
-    Ok(())
-}
-
-/// Live delivery of one agent's frames on this connection.
-#[derive(Default)]
-struct AgentObservation {
-    /// The host id tagging this agent's `agent_stream` frames, when an owned
-    /// timeline subscription was accepted. Untagged frames (implicit delivery
-    /// that a host may still send next to the owned copy) are then ignored, so
-    /// every event is seen once.
-    timeline_subscription_id: Option<String>,
-}
-
-impl AgentObservation {
-    fn routes_stream(&self, subscription_id: Option<&String>) -> bool {
-        match &self.timeline_subscription_id {
-            Some(expected) => subscription_id == Some(expected),
-            None => true,
-        }
-    }
-}
-
-/// Subscribes the connection to the agent's timeline and to permission requests the way
-/// upstream's CLI observes an agent (`subscribeAgentTimeline`): a modern daemon delivers
-/// `agent_stream` and `agent_permission_request` only through such subscriptions. A daemon
-/// that rejects them with `rpc_error`, or a legacy daemon without the features, streams
-/// implicitly instead, so the rejection is not an error. Subscribe before the request whose
-/// effects are watched: frames that arrive while subscribing are not kept.
-async fn observe_agent(
-    client: &mut DaemonClient,
-    agent_id: &str,
-) -> Result<AgentObservation, CliError> {
-    let timeline_subscription_id = match client.observe_timeline(vec![agent_id.to_owned()]).await {
-        Ok(subscription) => subscription.and_then(|subscription| subscription.subscription_id),
-        Err(error) if error.is_rpc_rejection() => None,
-        Err(error) => return Err(error.into_cli_error()),
-    };
-    match client
-        .observe_events(&[SessionEventSubscription::AgentPermissionRequest], None)
-        .await
-    {
-        Ok(_) => {}
-        Err(error) if error.is_rpc_rejection() => {}
-        Err(error) => return Err(error.into_cli_error()),
-    }
-    Ok(AgentObservation {
-        timeline_subscription_id,
-    })
 }
 
 async fn resolve_agent(
@@ -547,13 +592,10 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
     });
 
     let items: Vec<AgentListItem> = agents.iter().map(AgentListItem::from_snapshot).collect();
-    if global.json {
-        let value = serde_json::Value::Array(items.iter().map(AgentListItem::to_json).collect());
-        print_json(&value)
-    } else {
-        print_agent_table(&items);
-        Ok(())
-    }
+    let value = serde_json::Value::Array(items.iter().map(AgentListItem::to_json).collect());
+    print_output(&value, QuietId::Field("shortId"), || {
+        print_agent_table(&items)
+    })
 }
 
 struct AgentListItem {
@@ -812,7 +854,6 @@ struct FinishState {
     status: WaitForFinishStatus,
     final_agent: Option<Box<AgentSnapshot>>,
     error: Option<String>,
-    last_message: Option<String>,
 }
 
 impl FinishState {
@@ -829,180 +870,17 @@ impl FinishState {
     }
 }
 
-/// What the stream carried after the latest assistant message, as upstream's
-/// `readLastAssistantMessage` (`assistant-message.ts:34-59`) delimits a message.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AfterMessage {
-    /// Nothing: the next chunk continues the message unless its turn or message id differs
-    /// (`continuesAssistantMessage`, `assistant-message.ts:7-15`).
-    Nothing,
-    /// Only notifications of its turn: only a chunk with the same message id continues it.
-    Notices,
-    /// Another timeline item, such as a tool call: the next chunk starts a new message.
-    Break,
-}
-
-/// The latest assistant message the stream carried.
-struct StreamedMessage {
-    text: String,
-    turn_id: Option<String>,
-    message_id: Option<String>,
-    after: AfterMessage,
-}
-
-/// Prints the watched agent's assistant text as it streams in while a wait is outstanding.
-/// Only output: whether the turn finished is the daemon's answer to the wait.
-struct TurnStream {
-    agent_id: String,
-    observation: AgentObservation,
-    print: bool,
-    /// Whether streamed text was written without a trailing newline yet.
-    printed: bool,
-    /// All assistant text of the turn streamed so far.
-    text: Option<String>,
-    /// The latest assistant message, delimited the way the daemon's `last_message` is.
-    message: Option<StreamedMessage>,
-}
-
-impl TurnStream {
-    fn new(agent_id: String, observation: AgentObservation, print: bool) -> Self {
-        Self {
-            agent_id,
-            observation,
-            print,
-            printed: false,
-            text: None,
-            message: None,
-        }
-    }
-
-    fn observe(&mut self, message: &SessionOutboundMessage) {
-        let SessionOutboundMessage::AgentStream { payload } = message else {
-            return;
-        };
-        if payload.agent_id != self.agent_id
-            || !self
-                .observation
-                .routes_stream(payload.subscription_id.as_ref())
-        {
-            return;
-        }
-        let AgentStreamEvent::Timeline { item, turn_id, .. } = &payload.event else {
-            return;
-        };
-        match item.as_ref() {
-            AgentTimelineItem::AssistantMessage { text, message_id } => {
-                if self.print {
-                    print!("{text}");
-                    let _ = std::io::stdout().flush();
-                    self.printed = true;
-                }
-                self.text.get_or_insert_with(String::new).push_str(text);
-                let continues = self.message.as_ref().is_some_and(|current| {
-                    current.turn_id == *turn_id
-                        && match current.after {
-                            AfterMessage::Nothing => {
-                                message_id.is_none() || *message_id == current.message_id
-                            }
-                            AfterMessage::Notices => {
-                                message_id.is_some() && *message_id == current.message_id
-                            }
-                            AfterMessage::Break => false,
-                        }
-                });
-                match &mut self.message {
-                    Some(current) if continues => {
-                        current.text.push_str(text);
-                        current.message_id.clone_from(message_id);
-                        current.after = AfterMessage::Nothing;
-                    }
-                    _ => {
-                        self.message = Some(StreamedMessage {
-                            text: text.clone(),
-                            turn_id: turn_id.clone(),
-                            message_id: message_id.clone(),
-                            after: AfterMessage::Nothing,
-                        });
-                    }
-                }
-            }
-            // A notice of the same turn interrupts a message without ending it.
-            AgentTimelineItem::Notification { .. } => {
-                if let Some(current) = &mut self.message
-                    && current.after != AfterMessage::Break
-                {
-                    current.after = if turn_id.is_none() || *turn_id == current.turn_id {
-                        AfterMessage::Notices
-                    } else {
-                        AfterMessage::Break
-                    };
-                }
-            }
-            _ => {
-                if let Some(current) = &mut self.message {
-                    current.after = AfterMessage::Break;
-                }
-            }
-        }
-    }
-
-    /// The turn's final text once the wait reply said the turn finished: the streamed text,
-    /// completed from the daemon's `last_message` when the stream fell short of it. Upstream
-    /// 0.20.3 queues `agent_stream` frames behind pending `agent_update`s
-    /// (`session.ts:2504-2506`) but sends `wait_for_finish_response` at once
-    /// (`session.ts:10555-10558`), so the reply can overtake the end of the assistant text
-    /// and the connection closes before that text arrives. `last_message` is only the latest
-    /// assistant message (`assistant-message.ts:34-59`), so it is compared with the latest
-    /// streamed message, not with earlier messages of the turn: when that message is missing
-    /// (none was streamed, or a later item such as a tool call ended the streamed one) or is a
-    /// strict prefix of `last_message`, the missing remainder is printed and appended to the
-    /// streamed text; otherwise the streamed text stands.
-    fn finish(&mut self, last_message: Option<String>) -> Option<String> {
-        let streamed = self.text.take();
-        let message = self.message.take();
-        let Some(last_message) = last_message else {
-            return streamed;
-        };
-        let have = match &message {
-            None => 0,
-            Some(current) if current.text == last_message => return streamed,
-            // The daemon's latest message came after the streamed one ended.
-            Some(current) if current.after == AfterMessage::Break => 0,
-            Some(current) if last_message.starts_with(&current.text) => current.text.len(),
-            Some(_) => return streamed,
-        };
-        let remainder = &last_message[have..];
-        if self.print && !remainder.is_empty() {
-            print!("{remainder}");
-            let _ = std::io::stdout().flush();
-            self.printed = true;
-        }
-        let mut text = streamed.unwrap_or_default();
-        text.push_str(remainder);
-        Some(text)
-    }
-
-    fn end_line(&mut self) {
-        if self.printed {
-            println!();
-            self.printed = false;
-        }
-    }
-}
-
 /// Waits for the agent to finish its turn the way upstream's CLI does
 /// (`DaemonClient.waitForFinish`): one `wait_for_finish_request`, whose reply says whether the
 /// agent became idle, asked for a permission, failed, or did not finish within `timeout`. The
 /// daemon decides when the turn that took the message is over, so a message steered into a
 /// running turn finishes with that turn, and a create that reports `initializing` then `idle`
-/// before its first turn does not end the wait. `stash` holds frames read before the request;
-/// they and every frame read meanwhile only feed `stream`.
+/// before its first turn does not end the wait.
 async fn wait_for_finish(
     client: &mut DaemonClient,
     agent_id: &str,
     timeout: Option<Duration>,
     mut stash: VecDeque<SessionOutboundMessage>,
-    mut stream: Option<&mut TurnStream>,
 ) -> Result<FinishState, CliError> {
     let request_id = new_request_id();
     let timeout_ms = timeout.map(|limit| {
@@ -1021,11 +899,12 @@ async fn wait_for_finish(
         .await
         .map_err(crate::client::ClientError::into_cli_error)?;
     let receive = async {
+        let mut liveness = Liveness::new();
         loop {
             let message = match stash.pop_front() {
                 Some(message) => message,
                 None => client
-                    .next_session_message_answering(Some(&request_id))
+                    .next_session_message_answering_live(Some(&request_id), &mut liveness)
                     .await
                     .map_err(crate::client::ClientError::into_cli_error)?,
             };
@@ -1034,26 +913,22 @@ async fn wait_for_finish(
             {
                 return Ok::<WaitForFinishResponsePayload, CliError>((**payload).clone());
             }
-            if let Some(stream) = stream.as_deref_mut() {
-                stream.observe(&message);
-            }
         }
     };
-    let reply = match timeout {
-        // The daemon answers `timeout` itself once the limit passes; the client stops waiting
-        // for that answer only after a grace period.
-        Some(limit) => {
-            match tokio::time::timeout(limit.saturating_add(WAIT_REPLY_GRACE), receive).await {
-                Ok(reply) => reply?,
-                Err(_) => {
-                    return Ok(FinishState {
-                        status: WaitForFinishStatus::Timeout,
-                        final_agent: None,
-                        error: None,
-                        last_message: None,
-                    });
-                }
-            }
+    let reply = match timeout_ms {
+        Some(ms) => {
+            let deadline = Duration::from_millis(ms) + WAIT_REPLY_GRACE;
+            tokio::time::timeout(deadline, receive)
+                .await
+                .map_err(|_| {
+                    CliError::new(
+                        "DAEMON_REQUEST_TIMEOUT",
+                        format!(
+                            "No response to wait_for_finish_request after {}ms",
+                            deadline.as_millis()
+                        ),
+                    )
+                })??
         }
         None => receive.await?,
     };
@@ -1061,7 +936,6 @@ async fn wait_for_finish(
         status: reply.status,
         final_agent: reply.final_agent.into_option(),
         error: reply.error.into_option(),
-        last_message: reply.last_message.into_option(),
     })
 }
 
@@ -1120,45 +994,32 @@ fn run_title<'a>(
         .map(String::as_str)
 }
 
-/// Reports a permission the wait ended on; the daemon may not name it (a stored agent).
-fn report_permission(request: Option<&AgentPermissionRequest>) {
-    match request {
-        Some(request) => permission_stderr(request),
-        None => eprintln!("Permission requested"),
-    }
-}
-
-fn permission_stderr(request: &AgentPermissionRequest) {
-    let detail = request
-        .description
-        .clone()
-        .or_else(|| request.title.clone())
-        .map(|text| format!(": {text}"))
-        .unwrap_or_default();
-    eprintln!(
-        "Permission requested: {}{} (request id: {})",
-        request.name, detail, request.id
-    );
-}
-
-fn finish_with_exit(exit_code: i32) -> ! {
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    std::process::exit(exit_code);
-}
-
-fn wait_status_exit_code(status: &str) -> i32 {
-    match status {
-        "timeout" | "permission" | "error" => 1,
-        _ => 0,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // agent run
 // ---------------------------------------------------------------------------
 
-async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+fn option<'a>(matches: &'a clap::ArgMatches, id: &str) -> Option<&'a str> {
+    matches.get_one::<String>(id).map(String::as_str)
+}
+
+fn repeated(matches: &clap::ArgMatches, id: &str) -> Vec<String> {
+    matches
+        .get_many::<String>(id)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+fn image_base() -> Result<std::path::PathBuf, CliError> {
+    std::env::current_dir()
+        .map_err(|error| CliError::unknown(format!("Failed to resolve current directory: {error}")))
+}
+
+fn build_create_fields(
+    matches: &clap::ArgMatches,
+    cwd: String,
+) -> Result<AgentCreateFields, CliError> {
     let prompt = matches
         .get_one::<String>("prompt")
         .map(String::as_str)
@@ -1166,43 +1027,103 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     if prompt.trim().is_empty() {
         return Err(CliError::new("MISSING_PROMPT", "A prompt is required"));
     }
-    let provider = matches
-        .get_one::<String>("provider")
-        .map(String::as_str)
-        .unwrap_or("claude");
+    let (provider, model) =
+        resolve_provider_model(option(matches, "provider"), option(matches, "model"))?;
+    let provider = provider.as_deref().unwrap_or("claude");
     if provider != "claude" {
         return Err(CliError::new(
             "PROVIDER_UNSUPPORTED",
             format!("Provider not supported by paseo-rs: {provider} (only claude is supported)"),
         ));
     }
-    let timeout = parse_timeout(matches)?;
-    let no_wait = matches.get_flag("no-wait");
+
+    let title = matches
+        .get_one::<String>("title")
+        .or_else(|| matches.get_one::<String>("name"))
+        .cloned();
+    let mode = matches.get_one::<String>("mode").cloned();
+    let thinking_option_id = validate_thinking(option(matches, "thinking"))?;
+    let env = parse_key_values(&repeated(matches, "env"), KeyValueKind::Env)?;
+    let labels = parse_key_values(&repeated(matches, "label"), KeyValueKind::Label)?;
+    let images = read_run_images(&repeated(matches, "image"), &image_base()?)?;
+    Ok(AgentCreateFields {
+        config: AgentSessionConfig {
+            provider: "claude".to_owned(),
+            cwd,
+            mode_id: mode,
+            model,
+            thinking_option_id,
+            feature_values: None,
+            title: match title {
+                Some(title) => OptionalNullable::Value(title),
+                None => OptionalNullable::Missing,
+            },
+            provider_options: None,
+            tool_policy: None,
+            system_prompt: None,
+            mcp_servers: None,
+        },
+        env: (!env.is_empty()).then_some(env),
+        caller_agent_id: None,
+        initial_prompt: Some(prompt.to_owned()),
+        client_message_id: None,
+        output_schema: None,
+        images: (!images.is_empty()).then_some(images),
+        auto_archive: None,
+        internal: None,
+        background: None,
+        labels,
+        metadata: None,
+    })
+}
+
+async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    if matches.get_flag("background") {
+        eprintln!("Warning: --background (-d) is deprecated. Use --no-wait instead.");
+    }
+    let no_wait =
+        matches.get_flag("no-wait") || matches.get_flag("background") || matches.get_flag("detach");
+    let timeout = parse_timeout_option(
+        option(matches, "wait-timeout").or(option(matches, "timeout")),
+        "Invalid wait timeout value",
+    )?;
     let cwd_input = matches
         .get_one::<String>("cwd")
         .map(String::as_str)
         .unwrap_or(".");
     let expanded = expand_user_path(cwd_input);
     let cwd = resolve_path_string(&expanded);
-    let title = matches.get_one::<String>("title").cloned();
-    let mode = matches.get_one::<String>("mode").cloned();
     let workspace_source = run_workspace_source(matches, &cwd)?;
-
+    let mut fields = build_create_fields(matches, cwd)?;
+    let ambient = std::env::var("PASEO_WORKSPACE_ID").ok();
+    let existing = option(matches, "workspace")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            ambient
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
     let mut client = connect(global).await?;
     let workspace = if let Some(source) = workspace_source {
         create_run_workspace(&mut client, source).await.map(Some)
-    } else if let Ok(id) = std::env::var("PASEO_WORKSPACE_ID")
-        && !id.trim().is_empty()
-    {
-        existing_run_workspace(&mut client, id.trim())
+    } else if let Some(id) = existing {
+        existing_run_workspace(&mut client, id)
             .await
-            .map(Some)
+            .map(|workspace| {
+                eprintln!("Using workspace {id}");
+                Some(workspace)
+            })
     } else {
         Ok(None)
     };
-    let (workspace_id, cwd) = match workspace {
-        Ok(Some(workspace)) => (Some(workspace.id), workspace.workspace_directory),
-        Ok(None) => (None, cwd),
+    let workspace_id = match workspace {
+        Ok(Some(workspace)) => {
+            fields.config.cwd = workspace.workspace_directory;
+            Some(workspace.id)
+        }
+        Ok(None) => None,
         Err(error) => {
             client.close().await;
             return Err(error);
@@ -1215,35 +1136,7 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     let request_id = new_request_id();
     let create_message = SessionInboundMessage::AgentCreate(Box::new(AgentCreateRequest {
         idempotency_key: None,
-        fields: AgentCreateFields {
-            config: AgentSessionConfig {
-                provider: "claude".to_owned(),
-                cwd: cwd.clone(),
-                mode_id: mode,
-                model: None,
-                thinking_option_id: None,
-                feature_values: None,
-                title: match title {
-                    Some(title) => OptionalNullable::Value(title),
-                    None => OptionalNullable::Missing,
-                },
-                provider_options: None,
-                tool_policy: None,
-                system_prompt: None,
-                mcp_servers: None,
-            },
-            env: None,
-            caller_agent_id: None,
-            initial_prompt: Some(prompt.to_owned()),
-            client_message_id: None,
-            output_schema: None,
-            images: None,
-            auto_archive: None,
-            internal: None,
-            background: None,
-            labels: Default::default(),
-            metadata: None,
-        },
+        fields,
         workspace_id,
         worktree_name: None,
         git: None,
@@ -1290,36 +1183,19 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         let provider = agent.provider.clone();
         let agent_cwd = agent.cwd.clone();
         client.close().await;
-        print_run_result(
-            global.json,
+        return print_run_result(
             &agent_uuid,
             status,
             &provider,
             &agent_cwd,
             resolved_title.as_deref(),
-            None,
         );
-        return Ok(());
     }
-
-    if let Err(error) = subscribe_agent_directory(&mut client).await {
-        client.close().await;
-        return Err(error);
-    }
-    // The agent id is minted here, so its timeline is observed before it exists.
-    let observation = match observe_agent(&mut client, &agent_uuid).await {
-        Ok(observation) => observation,
-        Err(error) => {
-            client.close().await;
-            return Err(error);
-        }
-    };
     client
         .send(create_message)
         .await
         .map_err(crate::client::ClientError::into_cli_error)?;
     let mut stash = VecDeque::new();
-    let mut stream = TurnStream::new(agent_uuid.clone(), observation, !global.json);
     let result = async {
         let created = admit_create(&mut client, &request_id, &mut stash).await?;
         let state = if created.status == AgentStatus::Error {
@@ -1332,85 +1208,58 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
                         .clone()
                         .unwrap_or_else(|| "Agent finished with error".to_owned()),
                 ),
-                last_message: None,
             }
         } else {
-            wait_for_finish(&mut client, &agent_uuid, timeout, stash, Some(&mut stream)).await?
+            wait_for_finish(&mut client, &agent_uuid, timeout, stash).await?
         };
-        Ok((created, state))
+        Ok::<_, CliError>((created, state))
     }
     .await;
-    let (created, mut state) = match result {
-        Ok(result) => result,
-        Err(error) => {
-            stream.end_line();
-            client.close().await;
-            return Err(error);
-        }
-    };
-    let turn_text = if state.status == WaitForFinishStatus::Idle {
-        stream.finish(state.last_message.take())
-    } else {
-        None
-    };
-    stream.end_line();
     client.close().await;
+    let (created, state) = result?;
 
     let resolved_title = run_title(&created, state.final_agent.as_deref());
-    let (status, text) = match state.status {
-        // The streamed text of the turn, completed from the daemon's last assistant message
-        // when the stream fell short of it.
-        WaitForFinishStatus::Idle => ("completed", turn_text),
-        WaitForFinishStatus::Permission => {
-            report_permission(state.pending_permission());
-            ("permission", None)
-        }
-        WaitForFinishStatus::Error => {
-            eprintln!("Agent finished with error: {}", state.error_message());
-            ("error", None)
-        }
-        WaitForFinishStatus::Timeout => {
-            eprintln!("Timed out waiting for agent to finish");
-            ("timeout", None)
-        }
+    let status = match state.status {
+        WaitForFinishStatus::Idle => "completed",
+        WaitForFinishStatus::Permission => "permission",
+        WaitForFinishStatus::Error => "error",
+        WaitForFinishStatus::Timeout => "timeout",
     };
+    let snapshot = state.final_agent.as_deref().unwrap_or(&created);
     print_run_result(
-        global.json,
         &agent_uuid,
         status,
-        "claude",
-        &cwd,
+        &snapshot.provider,
+        &snapshot.cwd,
         resolved_title,
-        text.as_deref(),
-    );
-    let exit_code = wait_status_exit_code(status);
-    if exit_code != 0 {
-        finish_with_exit(exit_code);
-    }
-    Ok(())
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn print_run_result(
-    json: bool,
+fn run_json(
     agent_id: &str,
     status: &str,
     provider: &str,
     cwd: &str,
     title: Option<&str>,
-    text: Option<&str>,
-) {
-    if json {
-        let value = serde_json::json!({
-            "agentId": agent_id,
-            "status": status,
-            "provider": provider,
-            "cwd": cwd,
-            "title": title,
-            "text": text,
-        });
-        let _ = print_json(&value);
-    } else {
+) -> serde_json::Value {
+    serde_json::json!({
+        "agentId": agent_id,
+        "status": status,
+        "provider": provider,
+        "cwd": cwd,
+        "title": title,
+    })
+}
+
+fn print_run_result(
+    agent_id: &str,
+    status: &str,
+    provider: &str,
+    cwd: &str,
+    title: Option<&str>,
+) -> Result<(), CliError> {
+    let value = run_json(agent_id, status, provider, cwd, title);
+    print_output(&value, QuietId::Field("agentId"), || {
         print_table(
             &[
                 ("AGENT ID", 12_usize),
@@ -1420,14 +1269,14 @@ fn print_run_result(
                 ("TITLE", 20),
             ],
             &[vec![
-                agent_id.chars().take(7).collect(),
+                agent_id.to_owned(),
                 status.to_owned(),
                 provider.to_owned(),
-                shorten_home_path(cwd),
-                title.unwrap_or("-").to_owned(),
+                cwd.to_owned(),
+                title.unwrap_or_default().to_owned(),
             ]],
         );
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1435,21 +1284,17 @@ fn print_run_result(
 // ---------------------------------------------------------------------------
 
 fn resolve_send_prompt(matches: &clap::ArgMatches) -> Result<String, CliError> {
-    let positional = matches
-        .get_one::<String>("prompt")
-        .map(String::as_str)
-        .filter(|value| !value.trim().is_empty());
-    let file = matches
-        .get_one::<String>("prompt-file")
-        .map(String::as_str)
-        .filter(|value| !value.trim().is_empty());
-    if positional.is_some() && file.is_some() {
+    let nonblank = |id| option(matches, id).filter(|s| !s.trim().is_empty());
+    let positional = nonblank("prompt");
+    let inline = nonblank("inline-prompt");
+    let file = nonblank("prompt-file").map(str::trim);
+    if [positional, inline, file].into_iter().flatten().count() > 1 {
         return Err(CliError::new(
             "CONFLICTING_PROMPT_INPUT",
-            "Provide exactly one of prompt argument or --prompt-file",
+            "Provide exactly one of prompt argument, --prompt, or --prompt-file",
         ));
     }
-    if let Some(prompt) = positional {
+    if let Some(prompt) = positional.or(inline) {
         return Ok(prompt.to_owned());
     }
     if let Some(path) = file {
@@ -1461,15 +1306,37 @@ fn resolve_send_prompt(matches: &clap::ArgMatches) -> Result<String, CliError> {
                 format!("Failed to read prompt file: {path}: {error}"),
             )
         })?;
-        if contents.trim().is_empty() {
-            return Err(CliError::new(
-                "MISSING_PROMPT",
-                format!("Prompt file is empty: {path}"),
-            ));
-        }
         return Ok(contents);
     }
     Err(CliError::new("MISSING_PROMPT", "A prompt is required"))
+}
+
+fn build_send_request(
+    matches: &clap::ArgMatches,
+    agent_id: String,
+) -> Result<SendAgentMessageRequestPayload, CliError> {
+    let text = resolve_send_prompt(matches)?;
+    let images = read_send_images(&repeated(matches, "image"), &image_base()?)?;
+    let active_turn_behavior = option(matches, "behavior").map(|value| match value {
+        "queue" => AgentActiveTurnBehavior::Queue,
+        "interrupt" => AgentActiveTurnBehavior::Interrupt,
+        "steer" => AgentActiveTurnBehavior::Steer,
+        _ => unreachable!("validated by clap"),
+    });
+    Ok(SendAgentMessageRequestPayload {
+        request_id: new_request_id(),
+        agent_id,
+        text,
+        source_agent_id: std::env::var("PASEO_AGENT_ID")
+            .ok()
+            .and_then(|value| paseo_protocol::NonEmptyString::new(value.trim().to_owned()).ok()),
+        source_agent_server_id: None,
+        session_mode: None,
+        message_id: Some(uuid::Uuid::new_v4().to_string()),
+        active_turn_behavior,
+        images: (!images.is_empty()).then_some(images),
+        attachments: None,
+    })
 }
 
 async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
@@ -1480,22 +1347,12 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     if identifier.trim().is_empty() {
         return Err(CliError::new("MISSING_AGENT_ID", "Agent ID is required"));
     }
-    let prompt = resolve_send_prompt(matches)?;
+    let mut request = build_send_request(matches, identifier.to_owned())?;
     let no_wait = matches.get_flag("no-wait");
-    let timeout = match parse_timeout(matches)? {
-        Some(timeout) => Some(timeout),
-        None if no_wait => None,
-        None => Some(SEND_DEFAULT_WAIT_TIMEOUT),
-    };
-
+    let timeout = parse_timeout_option(option(matches, "timeout"), "Invalid timeout value")?
+        .or(Some(SEND_DEFAULT_WAIT_TIMEOUT));
     let mut client = connect(global).await?;
-    let source_agent_id = std::env::var("PASEO_AGENT_ID")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .and_then(|value| paseo_protocol::NonEmptyString::new(value).ok());
-
-    if source_agent_id.is_some()
+    if request.source_agent_id.is_some()
         && client
             .server_info()
             .features
@@ -1517,25 +1374,15 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
             return Err(error);
         }
     };
-    let agent_id = agent.id.clone();
-    let request_id = new_request_id();
-    let send = |request_id: &str| {
-        SessionInboundMessage::SendAgentMessage(Box::new(SendAgentMessageRequestPayload {
-            request_id: request_id.to_owned(),
-            agent_id: agent_id.clone(),
-            text: prompt.clone(),
-            source_agent_id: source_agent_id.clone(),
-            source_agent_server_id: None,
-            session_mode: None,
-            message_id: None,
-            active_turn_behavior: None,
-            images: None,
-            attachments: None,
-        }))
-    };
-
+    let agent_id = agent.id;
+    request.agent_id = agent_id.clone();
+    let request_id = request.request_id.clone();
     let response = client
-        .request(send(&request_id), &request_id)
+        .request_with_timeout(
+            SessionInboundMessage::SendAgentMessage(Box::new(request)),
+            &request_id,
+            Duration::from_secs(150),
+        )
         .await
         .map_err(crate::client::ClientError::into_cli_error);
     let response = match response {
@@ -1562,23 +1409,30 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     }
 
     if no_wait {
-        let queued = payload.delivery_status.is_some();
-        let message = if queued {
-            payload.guidance.clone().unwrap_or_else(|| {
-                "Message queued for delivery after the current turn ends".to_owned()
-            })
-        } else {
-            "Message sent, not waiting for completion".to_owned()
+        let (status, message) = match payload.delivery_status {
+            Some(paseo_protocol::QueuedDeliveryStatus::Queued) => (
+                "queued",
+                payload
+                    .guidance
+                    .as_deref()
+                    .unwrap_or("Message queued for delivery after the current turn ends"),
+            ),
+            None => ("sent", "Message sent, not waiting for completion"),
         };
-        let status = if queued { "queued" } else { "sent" };
         client.close().await;
-        print_send_result(global.json, &agent_id, status, &message);
+        print_status_result(
+            identifier,
+            &agent_id,
+            status,
+            message,
+            payload.active_turn_behavior,
+        )?;
         return Ok(());
     }
 
     // As upstream's `paseo send`: the daemon reports when the agent is done with the message,
     // whether it started a turn, was steered into the running one, or was queued behind it.
-    let state = wait_for_finish(&mut client, &agent_id, timeout, VecDeque::new(), None).await;
+    let state = wait_for_finish(&mut client, &agent_id, timeout, VecDeque::new()).await;
     client.close().await;
     let state = state?;
 
@@ -1588,7 +1442,6 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
             "Agent completed processing the message".to_owned(),
         ),
         WaitForFinishStatus::Permission => {
-            report_permission(state.pending_permission());
             ("permission", "Agent is waiting for permission".to_owned())
         }
         WaitForFinishStatus::Error => ("error", state.error_message()),
@@ -1597,36 +1450,35 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
             "Timed out waiting for agent to finish".to_owned(),
         ),
     };
-    print_send_result(global.json, &agent_id, status, &message);
-    let exit_code = wait_status_exit_code(status);
-    if exit_code != 0 {
-        finish_with_exit(exit_code);
+    let final_id = state
+        .final_agent
+        .as_ref()
+        .map_or(identifier, |agent| agent.id.as_str());
+    print_status_result(final_id, final_id, status, &message, None)
+}
+
+fn status_row(agent_id: &str, status: &str, message: &str) -> Vec<String> {
+    vec![agent_id.to_owned(), status.to_owned(), message.to_owned()]
+}
+
+fn print_status_result(
+    agent_id: &str,
+    table_id: &str,
+    status: &str,
+    message: &str,
+    behavior: Option<AgentActiveTurnBehavior>,
+) -> Result<(), CliError> {
+    let mut value = serde_json::json!({"agentId":agent_id,"status":status});
+    if let Some(behavior) = behavior {
+        value["activeTurnBehavior"] = serde_json::json!(behavior);
     }
-    Ok(())
-}
-
-fn print_send_result(json: bool, agent_id: &str, status: &str, message: &str) {
-    print_status_result(json, agent_id, status, message);
-}
-
-fn print_status_result(json: bool, agent_id: &str, status: &str, message: &str) {
-    if json {
-        let value = serde_json::json!({
-            "agentId": agent_id,
-            "status": status,
-            "message": message,
-        });
-        let _ = print_json(&value);
-    } else {
+    value["message"] = message.into();
+    print_output(&value, QuietId::Field("agentId"), || {
         print_table(
             &[("AGENT ID", 12_usize), ("STATUS", 12), ("MESSAGE", 40)],
-            &[vec![
-                agent_id.chars().take(7).collect(),
-                status.to_owned(),
-                message.to_owned(),
-            ]],
+            &[status_row(table_id, status, message)],
         );
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1669,15 +1521,12 @@ async fn reload_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     .await;
     client.close().await;
     let refreshed = result?;
-    if global.json {
-        print_json(&reload_json(&refreshed))
-    } else {
+    print_output(&reload_json(&refreshed), QuietId::Field("agentId"), || {
         print_table(
             &[("AGENT ID", 12), ("STATUS", 12), ("TIMELINE", 10)],
             &[reload_row(&refreshed)],
         );
-        Ok(())
-    }
+    })
 }
 
 fn reload_failed(error: CliError) -> CliError {
@@ -1760,17 +1609,14 @@ async fn stop_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Resul
     }
     client.close().await;
 
-    if global.json {
-        let value = serde_json::json!({
-            "stoppedCount": stopped.len(),
-            "agentIds": stopped,
-        });
-        print_json(&value)
-    } else {
+    let value = serde_json::json!({
+        "stoppedCount": stopped.len(),
+        "agentIds": stopped,
+    });
+    print_output(&value, QuietId::Fields("agentIds"), || {
         let count = stopped.len().to_string();
         print_table(&[("INTERRUPTED", 10_usize)], &[vec![count]]);
-        Ok(())
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1785,96 +1631,88 @@ async fn wait_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Resul
     if identifier.trim().is_empty() {
         return Err(CliError::new("MISSING_AGENT_ID", "Agent ID is required"));
     }
-    let timeout = parse_timeout(matches)?;
-
+    let timeout = parse_timeout_option(option(matches, "timeout"), "Invalid timeout value")?;
     let mut client = connect(global).await?;
     let result = wait_agent_inner(&mut client, identifier, timeout).await;
     client.close().await;
-    let (agent_id, status, message, permission) = match result {
-        Ok(outcome) => outcome,
-        Err(error) => return Err(error),
-    };
-    if let Some(request) = permission {
-        permission_stderr(&request);
-    }
-    print_status_result(global.json, &agent_id, &status, &message);
-    let exit_code = wait_status_exit_code(&status);
-    if exit_code != 0 {
-        finish_with_exit(exit_code);
-    }
-    Ok(())
+    let (agent_id, status, message) = result?;
+    print_status_result(&agent_id, &agent_id, status, &message, None)
+}
+
+fn wait_failed(error: CliError) -> CliError {
+    CliError::new(
+        "WAIT_FAILED",
+        format!("Failed to wait for agent: {}", error.message),
+    )
 }
 
 async fn wait_agent_inner(
     client: &mut DaemonClient,
     identifier: &str,
     timeout: Option<Duration>,
-) -> Result<(String, String, String, Option<Box<AgentPermissionRequest>>), CliError> {
-    let resolved = resolve_agent(client, identifier).await?;
-    let state = wait_for_finish(client, &resolved.id, timeout, VecDeque::new(), None).await?;
-    let outcome = match state.status {
-        WaitForFinishStatus::Idle => WaitOutcome::Idle,
-        WaitForFinishStatus::Permission => WaitOutcome::Permission {
-            request: state.pending_permission().cloned().map(Box::new),
-        },
-        // Upstream answers an identifier it cannot resolve with an error and no agent; an
-        // agent that finished in error always comes with its payload.
-        WaitForFinishStatus::Error if state.final_agent.is_none() => {
-            return Err(CliError::new(
-                "AGENT_NOT_FOUND",
+) -> Result<(String, &'static str, String), CliError> {
+    let state = wait_for_finish(client, identifier, timeout, VecDeque::new())
+        .await
+        .map_err(wait_failed)?;
+    let id = state
+        .final_agent
+        .as_ref()
+        .map_or(identifier, |agent| agent.id.as_str());
+    let (status, message) = match state.status {
+        WaitForFinishStatus::Idle => ("idle", "Agent is idle.".to_owned()),
+        WaitForFinishStatus::Timeout => ("timeout", wait_timeout_message(id, timeout)),
+        WaitForFinishStatus::Permission => (
+            "permission",
+            permission_message(
                 state
-                    .error
-                    .unwrap_or_else(|| format!("Agent not found: {identifier}")),
-            ));
-        }
-        WaitForFinishStatus::Error => WaitOutcome::Error {
-            error: state.error_message(),
-        },
-        WaitForFinishStatus::Timeout => WaitOutcome::Timeout,
-    };
-    Ok(wait_result_tuple(resolved.id, outcome))
-}
-
-enum WaitOutcome {
-    Idle,
-    Permission {
-        request: Option<Box<AgentPermissionRequest>>,
-    },
-    Error {
-        error: String,
-    },
-    Timeout,
-}
-
-fn wait_result_tuple(
-    agent_id: String,
-    outcome: WaitOutcome,
-) -> (String, String, String, Option<Box<AgentPermissionRequest>>) {
-    match outcome {
-        WaitOutcome::Idle => (
-            agent_id,
-            "idle".to_owned(),
-            "Agent is idle.".to_owned(),
-            None,
+                    .pending_permission()
+                    .map(permission_kind_name)
+                    .as_deref(),
+            ),
         ),
-        WaitOutcome::Permission { request } => {
-            let message = match request.as_deref() {
-                Some(request) => format!(
-                    "Agent is waiting for permission: {}",
-                    permission_kind_name(request)
-                ),
-                None => "Agent is waiting for permission.".to_owned(),
-            };
-            (agent_id, "permission".to_owned(), message, request)
-        }
-        WaitOutcome::Error { error } => (agent_id, "error".to_owned(), error, None),
-        WaitOutcome::Timeout => {
-            let message = format!(
-                "Agent did not finish within the timeout. Run `paseo-rs agent wait {}` again to keep waiting.",
-                agent_id
+        WaitForFinishStatus::Error if state.final_agent.is_none() => {
+            return Err(
+                CliError::new("AGENT_NOT_FOUND", format!("Agent not found: {id}"))
+                    .with_details("Use `paseo ls` to list available agents"),
             );
-            (agent_id, "timeout".to_owned(), message, None)
         }
+        WaitForFinishStatus::Error => ("error", state.error_message()),
+    };
+    let message = if matches!(
+        state.status,
+        WaitForFinishStatus::Idle | WaitForFinishStatus::Timeout
+    ) {
+        append_activity(message, recent_activity(client, id).await.as_deref())
+    } else {
+        message
+    };
+    Ok((id.to_owned(), status, message))
+}
+
+async fn recent_activity(client: &mut DaemonClient, id: &str) -> Option<String> {
+    let request_id = new_request_id();
+    let request =
+        SessionInboundMessage::FetchAgentTimeline(Box::new(FetchAgentTimelineRequestPayload {
+            request_id: request_id.clone(),
+            agent_id: id.to_owned(),
+            direction: Some(AgentTimelineDirection::Tail),
+            projection: Some(AgentTimelineProjection::Projected),
+            limit: Some(0),
+            cursor: None,
+            merge_window: None,
+            whole_turns: None,
+        }));
+    match client
+        .request_with_timeout(request, &request_id, Duration::from_secs(2))
+        .await
+        .ok()?
+    {
+        SessionOutboundMessage::FetchAgentTimelineResponse { payload }
+            if payload.error.as_option().is_none() =>
+        {
+            format_recent_activity(&payload.entries)
+        }
+        _ => None,
     }
 }
 
@@ -1888,6 +1726,219 @@ fn permission_kind_name(request: &AgentPermissionRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_and_wait_table_keeps_full_agent_id() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        assert_eq!(status_row(id, "idle", "done"), [id, "idle", "done"]);
+    }
+
+    #[test]
+    fn negative_timeouts_reach_duration_parser() {
+        for (command, args, key) in [
+            (
+                run_command(),
+                &["run", "hi", "--wait-timeout"][..],
+                "wait-timeout",
+            ),
+            (run_command(), &["run", "hi", "--timeout"], "timeout"),
+            (
+                send_command(),
+                &["send", "id", "hi", "--timeout"],
+                "timeout",
+            ),
+            (wait_command(), &["wait", "id", "--timeout"], "timeout"),
+        ] {
+            let matches = command
+                .try_get_matches_from(args.iter().copied().chain(["-1"]))
+                .unwrap();
+            assert_eq!(
+                parse_timeout_option(option(&matches, key), "invalid"),
+                Err(CliError::new("INVALID_TIMEOUT", "invalid").with_details(
+                    "Invalid duration format: -1. Use formats like: 5m, 30s, 1h, 2h30m, 1d"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn run_options_build_create_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("file.png");
+        std::fs::write(&image, b"abc").unwrap();
+        let path = image.to_str().unwrap();
+        let m = run_command()
+            .try_get_matches_from([
+                "run",
+                "hi",
+                "--provider",
+                "claude/a",
+                "--model",
+                " a ",
+                "--thinking",
+                " high ",
+                "--name",
+                "legacy",
+                "--env",
+                "A=1",
+                "--env",
+                "A=x=y",
+                "--label",
+                "team=a",
+                "--label",
+                "b=c",
+                "--image",
+                path,
+                "--image",
+                path,
+                "--workspace",
+                "id",
+                "--wait-timeout",
+                "1h2m",
+                "--timeout",
+                "1",
+                "-d",
+                "--detach",
+            ])
+            .unwrap();
+        assert!(m.get_flag("background") && m.get_flag("detach"));
+        assert_eq!(option(&m, "workspace"), Some("id"));
+        assert_eq!(option(&m, "wait-timeout"), Some("1h2m"));
+        let v = serde_json::to_value(build_create_fields(&m, "/repo".into()).unwrap()).unwrap();
+        assert_eq!(v["config"]["model"], "a");
+        assert_eq!(v["config"]["thinkingOptionId"], "high");
+        assert_eq!(v["config"]["title"], "legacy");
+        assert_eq!(v["env"]["A"], "x=y");
+        assert_eq!(v["labels"], serde_json::json!({"team":"a","b":"c"}));
+        assert_eq!(v["images"][0]["mimeType"], "image/png");
+        assert_eq!(v["images"][1]["data"], "YWJj");
+    }
+
+    #[test]
+    fn workspace_conflicts_and_legacy_slug() {
+        for pair in [
+            ["--workspace", "id", "--new-workspace", "local"],
+            ["--workspace", "id", "--worktree", "foo"],
+            ["--new-workspace", "worktree", "--worktree", "foo"],
+        ] {
+            let m = run_command()
+                .try_get_matches_from(["run", "hi"].into_iter().chain(pair))
+                .unwrap();
+            assert_eq!(
+                run_workspace_source(&m, "/repo").unwrap_err().code,
+                "INVALID_OPTIONS"
+            );
+        }
+        for (args, slug) in [(&[][..], "foo"), (&["--worktree-slug", "bar"][..], "bar")] {
+            let m = run_command()
+                .try_get_matches_from(
+                    ["run", "hi", "--worktree", "foo"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )
+                .unwrap();
+            let v = serde_json::to_value(run_workspace_source(&m, "/repo").unwrap()).unwrap();
+            assert_eq!(v["worktreeSlug"], slug);
+        }
+    }
+
+    #[test]
+    fn send_options_build_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("file.webp");
+        std::fs::write(&image, b"abc").unwrap();
+        let path = image.to_str().unwrap();
+        for behavior in ["queue", "steer", "interrupt"] {
+            let m = send_command()
+                .try_get_matches_from([
+                    "send",
+                    "id",
+                    " ",
+                    "--prompt",
+                    " hi ",
+                    "--behavior",
+                    behavior,
+                    "--image",
+                    path,
+                    "--image",
+                    path,
+                    "--timeout",
+                    "3m",
+                ])
+                .unwrap();
+            let v = serde_json::to_value(build_send_request(&m, "id".into()).unwrap()).unwrap();
+            assert_eq!(v["text"], " hi ");
+            assert_eq!(v["activeTurnBehavior"], behavior);
+            assert_eq!(v["images"][1]["mimeType"], "image/webp");
+            assert_eq!(
+                uuid::Uuid::parse_str(v["messageId"].as_str().unwrap())
+                    .unwrap()
+                    .get_version_num(),
+                4
+            );
+            assert_ne!(v["requestId"], v["messageId"]);
+        }
+        assert!(
+            send_command()
+                .try_get_matches_from(["send", "id", "hi", "--behavior", "Queue"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn send_requires_one_nonblank_prompt_source() {
+        for (args, code) in [
+            (&["--image", "x"][..], "MISSING_PROMPT"),
+            (&["hi", "--prompt", "x"][..], "CONFLICTING_PROMPT_INPUT"),
+            (
+                &["--prompt", "x", "--prompt-file", "file"][..],
+                "CONFLICTING_PROMPT_INPUT",
+            ),
+        ] {
+            let m = send_command()
+                .try_get_matches_from(["send", "id"].into_iter().chain(args.iter().copied()))
+                .unwrap();
+            assert_eq!(resolve_send_prompt(&m).unwrap_err().code, code);
+        }
+    }
+
+    #[test]
+    fn shortcuts_parse_like_agent_subcommands() {
+        for args in [
+            &["ls", "-g"][..],
+            &["run", "--provider", "claude", "hi"],
+            &["send", "abc", "hi"],
+            &["stop", "abc"],
+            &["wait", "abc", "--timeout", "5"],
+        ] {
+            let parse = |prefix: &[&str]| {
+                crate::commands::root_command()
+                    .try_get_matches_from(prefix.iter().chain(args).copied())
+                    .unwrap()
+            };
+            let direct = parse(&["paseo-rs"]);
+            let nested = parse(&["paseo-rs", "agent"]);
+            assert_eq!(
+                direct.subcommand(),
+                nested.subcommand_matches("agent").unwrap().subcommand()
+            );
+        }
+    }
+
+    #[test]
+    fn run_json_preserves_key_order() {
+        let value = run_json("abc", "completed", "claude", "/repo", None);
+        assert_eq!(
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["agentId", "status", "provider", "cwd", "title"]
+        );
+        assert!(value["title"].is_null());
+    }
 
     #[test]
     fn display_model_prefers_runtime_then_non_default_saved_model() {

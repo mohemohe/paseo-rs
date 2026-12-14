@@ -3,7 +3,7 @@ use std::path::Path;
 
 use paseo_core::PidLockInfo;
 
-use crate::output::CliError;
+use crate::output::{CliError, OutputOptions};
 
 pub use paseo_client::{DaemonConnectionTarget, DaemonTarget, expand_user_path};
 
@@ -12,6 +12,7 @@ pub struct GlobalOptions {
     pub home: Option<String>,
     pub host: Option<String>,
     pub json: bool,
+    pub output: OutputOptions,
 }
 
 pub fn select_daemon_target(
