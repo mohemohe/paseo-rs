@@ -2303,6 +2303,7 @@ async fn send_subscription(
                 scope: None,
                 include_background: None,
                 filter: None,
+                order: None,
                 sort: None,
                 page: None,
                 subscribe: Some(subscribe),

@@ -323,6 +323,7 @@ async fn subscribe_agent_directory(client: &mut DaemonClient) -> Result<(), CliE
         scope: None,
         include_background: None,
         filter: None,
+        order: None,
         sort: None,
         page: Some(PageRequest {
             limit: PageLimit::new(1).expect("1 is a valid page limit"),
@@ -451,6 +452,7 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
             },
             include_background: None,
             filter: None,
+            order: None,
             sort: None,
             page: Some(PageRequest {
                 limit: PageLimit::new(200).expect("200 is a valid page limit"),

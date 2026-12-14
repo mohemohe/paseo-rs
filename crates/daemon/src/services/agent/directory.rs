@@ -3,20 +3,24 @@ use crate::services::text_match::{
     MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter,
 };
 
-pub(super) struct DirectoryData {
+use crate::services::workspace::iso8601_to_unix_ms;
+use paseo_protocol::{AgentListOrder, AgentSort, AgentSortKey, AttentionReason, SortDirection};
+use std::cmp::Ordering;
+
+struct DirectoryData {
     records: Vec<StoredAgentRecord>,
     workspaces: HashMap<String, WorkspaceRecord>,
     projects: HashMap<String, ProjectRecord>,
 }
 
-pub(super) struct DirectoryRow {
-    pub(super) record: StoredAgentRecord,
-    #[allow(dead_code)] // Retained for relevance ordering in #125.
-    pub(super) match_class: MatchClass,
-    pub(super) project: paseo_protocol::ProjectPlacement,
+struct DirectoryRow {
+    record: StoredAgentRecord,
+    priority: u8,
+    match_class: MatchClass,
+    project: paseo_protocol::ProjectPlacement,
 }
 
-pub(super) async fn load_directory(inner: Arc<AgentServiceInner>) -> Result<DirectoryData, String> {
+async fn load_directory(inner: Arc<AgentServiceInner>) -> Result<DirectoryData, String> {
     tokio::task::spawn_blocking(move || {
         let records = inner.storage.list_all().map_err(io_error_message)?;
         let workspaces = inner
@@ -43,7 +47,7 @@ pub(super) async fn load_directory(inner: Arc<AgentServiceInner>) -> Result<Dire
     .map_err(|error| format!("agent directory task failed: {error}"))?
 }
 
-fn status_priority(status: AgentStatus) -> u8 {
+fn status_rank(status: AgentStatus) -> u8 {
     match status {
         AgentStatus::Running => 0,
         AgentStatus::Initializing => 1,
@@ -53,45 +57,385 @@ fn status_priority(status: AgentStatus) -> u8 {
     }
 }
 
-pub(super) fn compare_directory_rows(
-    left: &DirectoryRow,
-    right: &DirectoryRow,
-    sort: &[(paseo_protocol::AgentSortKey, SortDirection)],
-) -> std::cmp::Ordering {
-    for (key, direction) in sort {
-        let ordering = match key {
-            paseo_protocol::AgentSortKey::StatusPriority => {
-                status_priority(wire_status(left.record.last_status))
-                    .cmp(&status_priority(wire_status(right.record.last_status)))
-            }
-            paseo_protocol::AgentSortKey::CreatedAt => {
-                left.record.created_at.cmp(&right.record.created_at)
-            }
-            paseo_protocol::AgentSortKey::UpdatedAt => {
-                left.record.updated_at.cmp(&right.record.updated_at)
-            }
-            paseo_protocol::AgentSortKey::Title => left
-                .record
-                .title
-                .as_option()
-                .map(|title| title.to_lowercase())
-                .cmp(
-                    &right
-                        .record
-                        .title
-                        .as_option()
-                        .map(|title| title.to_lowercase()),
-                ),
-        };
-        let ordering = match direction {
-            SortDirection::Asc => ordering,
-            SortDirection::Desc => ordering.reverse(),
-        };
-        if ordering != std::cmp::Ordering::Equal {
-            return ordering;
+#[derive(Debug)]
+pub(super) enum ListingError {
+    InvalidCursor(&'static str),
+    Failed(String),
+}
+
+impl ListingError {
+    pub(super) fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidCursor(_) => "invalid_cursor",
+            Self::Failed(_) => "fetch_agents_failed",
         }
     }
-    left.record.id.cmp(&right.record.id)
+
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::InvalidCursor(message) => message.to_string(),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
+fn status_priority(agent: &AgentSnapshot) -> u8 {
+    let reason = agent.attention_reason.as_value();
+    if !agent.pending_permissions.is_empty() || reason == Some(&AttentionReason::Permission) {
+        0
+    } else if agent.requires_attention == Some(true) && reason == Some(&AttentionReason::Error) {
+        1
+    } else if agent.status == AgentStatus::Running
+        || agent
+            .background_work
+            .as_ref()
+            .is_some_and(|work| work.running_count.unwrap_or(work.count) > 0)
+    {
+        2
+    } else if agent.status == AgentStatus::Initializing {
+        3
+    } else {
+        4
+    }
+}
+
+fn recency(record: &StoredAgentRecord) -> i64 {
+    [
+        Some(&record.updated_at),
+        record.last_user_message_at.as_option(),
+        record.attention_timestamp.as_option(),
+        record.archived_at.as_option(),
+        Some(&record.created_at),
+    ]
+    .into_iter()
+    .map(|date| date.and_then(|s| iso8601_to_unix_ms(s)).unwrap_or_default())
+    .max()
+    .unwrap_or_default()
+}
+
+enum ListOrder<'a> {
+    Sorted(Vec<AgentSort>),
+    Attention,
+    Query(&'a str),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum SortValue {
+    Number(i64),
+    Text(String),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    tag = "mode",
+    rename_all_fields = "camelCase"
+)]
+enum RankedCursor {
+    #[serde(rename = "agent_attention")]
+    Attention {
+        requires_attention: bool,
+        status_rank: u16,
+        recency_ms: i64,
+    },
+    #[serde(rename = "agent_query")]
+    Query {
+        query: String,
+        match_class_rank: u8,
+        recency_ms: i64,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Position {
+    Ranked(RankedCursor),
+    Sorted {
+        sort: Vec<AgentSort>,
+        values: BTreeMap<String, SortValue>,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Cursor {
+    id: String,
+    #[serde(flatten)]
+    position: Position,
+}
+
+fn key_name(key: AgentSortKey) -> &'static str {
+    match key {
+        AgentSortKey::CreatedAt => "created_at",
+        AgentSortKey::UpdatedAt => "updated_at",
+        AgentSortKey::Title => "title",
+        AgentSortKey::StatusPriority => "status_priority",
+    }
+}
+
+impl<'a> ListOrder<'a> {
+    fn new(request: &'a FetchAgentsRequestPayload) -> Self {
+        let mut sort = Vec::<AgentSort>::new();
+        for spec in request.sort.iter().flatten() {
+            if !sort.iter().any(|item| item.key == spec.key) {
+                sort.push(*spec);
+            }
+        }
+        if !sort.is_empty() {
+            Self::Sorted(sort)
+        } else if let Some(query) = request
+            .filter
+            .as_ref()
+            .and_then(|f| f.query.as_deref())
+            .and_then(normalized)
+        {
+            Self::Query(query)
+        } else if request.order == Some(AgentListOrder::Attention) {
+            Self::Attention
+        } else {
+            Self::Sorted(vec![AgentSort {
+                key: AgentSortKey::UpdatedAt,
+                direction: SortDirection::Desc,
+            }])
+        }
+    }
+
+    fn cursor(&self, row: &DirectoryRow) -> Cursor {
+        let record = &row.record;
+        let position = match self {
+            Self::Attention => Position::Ranked(RankedCursor::Attention {
+                requires_attention: record.requires_attention.unwrap_or_default(),
+                status_rank: status_rank(wire_status(record.last_status)).into(),
+                recency_ms: recency(record),
+            }),
+            Self::Query(query) => Position::Ranked(RankedCursor::Query {
+                query: query.to_string(),
+                match_class_rank: row.match_class.rank(),
+                recency_ms: recency(record),
+            }),
+            Self::Sorted(sort) => Position::Sorted {
+                sort: sort.clone(),
+                values: sort
+                    .iter()
+                    .map(|spec| {
+                        let value = match spec.key {
+                            AgentSortKey::CreatedAt => SortValue::Number(
+                                iso8601_to_unix_ms(&record.created_at).unwrap_or_default(),
+                            ),
+                            AgentSortKey::UpdatedAt => SortValue::Number(
+                                iso8601_to_unix_ms(&record.updated_at).unwrap_or_default(),
+                            ),
+                            AgentSortKey::StatusPriority => SortValue::Number(row.priority.into()),
+                            AgentSortKey::Title => SortValue::Text(
+                                record
+                                    .title
+                                    .as_option()
+                                    .map(|s| s.to_lowercase())
+                                    .unwrap_or_default(),
+                            ),
+                        };
+                        (key_name(spec.key).to_owned(), value)
+                    })
+                    .collect(),
+            },
+        };
+        Cursor {
+            id: record.id.clone(),
+            position,
+        }
+    }
+
+    fn decode(&self, token: &str) -> Result<Cursor, ListingError> {
+        let invalid = || ListingError::InvalidCursor("Invalid fetch_agents cursor");
+        let bytes = base64url_decode(token).ok_or_else(invalid)?;
+        let cursor: Cursor = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        match (self, &cursor.position) {
+            (Self::Attention, Position::Ranked(RankedCursor::Attention { .. })) => {}
+            (Self::Query(expected), Position::Ranked(RankedCursor::Query { query, .. })) => {
+                if query != expected {
+                    return Err(ListingError::InvalidCursor(
+                        "fetch_agents cursor does not match current query",
+                    ));
+                }
+            }
+            (Self::Sorted(expected), Position::Sorted { sort, values }) => {
+                if sort != expected {
+                    return Err(ListingError::InvalidCursor(
+                        "fetch_agents cursor does not match current sort",
+                    ));
+                }
+                for spec in sort {
+                    let value = values.get(key_name(spec.key)).ok_or_else(invalid)?;
+                    if matches!(value, SortValue::Text(_)) != (spec.key == AgentSortKey::Title) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(cursor)
+    }
+}
+
+impl Cursor {
+    fn compare(&self, other: &Self) -> Ordering {
+        use RankedCursor::{Attention, Query};
+        let order = match (&self.position, &other.position) {
+            (
+                Position::Ranked(Attention {
+                    requires_attention: a,
+                    status_rank: b,
+                    recency_ms: c,
+                }),
+                Position::Ranked(Attention {
+                    requires_attention: x,
+                    status_rank: y,
+                    recency_ms: z,
+                }),
+            ) => x.cmp(a).then(b.cmp(y)).then(z.cmp(c)),
+            (
+                Position::Ranked(Query {
+                    match_class_rank: a,
+                    recency_ms: b,
+                    ..
+                }),
+                Position::Ranked(Query {
+                    match_class_rank: x,
+                    recency_ms: y,
+                    ..
+                }),
+            ) => a.cmp(x).then(y.cmp(b)),
+            (Position::Sorted { sort, values: left }, Position::Sorted { values: right, .. }) => {
+                sort.iter()
+                    .map(|spec| {
+                        let key = key_name(spec.key);
+                        let cmp = left[key].cmp(&right[key]);
+                        match spec.direction {
+                            SortDirection::Asc => cmp,
+                            SortDirection::Desc => cmp.reverse(),
+                        }
+                    })
+                    .find(|cmp| !cmp.is_eq())
+                    .unwrap_or(Ordering::Equal)
+            }
+            _ => unreachable!("cursor mode validated against listing order"),
+        };
+        order.then_with(|| self.id.cmp(&other.id))
+    }
+
+    fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).expect("serializable agent cursor");
+        crate::services::upload::base64_encode(&json)
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_")
+    }
+}
+
+fn base64url_decode(token: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(token.len() * 3 / 4);
+    let mut bits = 0;
+    let mut buffer = 0u16;
+    for byte in token.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u16::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+        }
+    }
+    (bits < 6 && buffer & ((1 << bits) - 1) == 0).then_some(bytes)
+}
+
+fn page(
+    request: &FetchAgentsRequestPayload,
+    rows: Vec<DirectoryRow>,
+) -> Result<(Vec<DirectoryRow>, AgentPageInfo), ListingError> {
+    let order = ListOrder::new(request);
+    let token = request
+        .page
+        .as_ref()
+        .and_then(|page| page.cursor.as_ref())
+        .map(|cursor| cursor.as_str());
+    let boundary = token.map(|token| order.decode(token)).transpose()?;
+    let limit = request
+        .page
+        .as_ref()
+        .map_or(200, |page| page.limit.get() as usize);
+    let total_count = rows.len() as u64;
+    let mut keyed: Vec<_> = rows
+        .into_iter()
+        .map(|row| (order.cursor(&row), row))
+        .filter(|(key, _)| {
+            boundary
+                .as_ref()
+                .is_none_or(|cursor| key.compare(cursor).is_gt())
+        })
+        .collect();
+    keyed.sort_unstable_by(|(a, _), (b, _)| a.compare(b));
+    let has_more = keyed.len() > limit;
+    keyed.truncate(limit);
+    let next = keyed
+        .last()
+        .filter(|_| has_more)
+        .map(|(cursor, _)| cursor.encode());
+    Ok((
+        keyed.into_iter().map(|(_, row)| row).collect(),
+        AgentPageInfo {
+            next_cursor: RequiredNullable::from(next),
+            prev_cursor: RequiredNullable::from(token.map(str::to_owned)),
+            has_more,
+            total_count: Some(total_count),
+        },
+    ))
+}
+
+pub(super) async fn list(
+    inner: Arc<AgentServiceInner>,
+    request: &FetchAgentsRequestPayload,
+    filter: &DirectoryFilter,
+) -> Result<(Vec<AgentDirectoryResponseEntry>, AgentPageInfo), ListingError> {
+    let directory = load_directory(inner.clone())
+        .await
+        .map_err(ListingError::Failed)?;
+    let mut rows = directory_rows(&directory, filter, request.scope.is_some());
+    if request
+        .sort
+        .iter()
+        .flatten()
+        .any(|spec| spec.key == AgentSortKey::StatusPriority)
+    {
+        let state = inner.state.lock().await;
+        for row in &mut rows {
+            if state
+                .live
+                .get(&row.record.id)
+                .is_some_and(|live| !live.pending_permissions.is_empty())
+            {
+                row.priority = 0;
+            }
+        }
+    }
+    let (rows, info) = page(request, rows)?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        entries.push(AgentDirectoryResponseEntry {
+            agent: snapshot_from_record_live(inner.clone(), &row.record).await,
+            project: row.project,
+            search_score: None,
+            search_matches: None,
+            sync_seq: None,
+        });
+    }
+    Ok((entries, info))
 }
 
 #[derive(PartialEq, Eq)]
@@ -257,7 +601,7 @@ pub(super) fn subscriber_accepts(
         .is_some_and(|(project, background)| filter.matches(agent, project, *background).is_some())
 }
 
-pub(super) fn directory_rows(
+fn directory_rows(
     directory: &DirectoryData,
     filter: &DirectoryFilter,
     active: bool,
@@ -277,12 +621,10 @@ pub(super) fn directory_rows(
                 return None;
             }
             let project = project_placement(workspace, project);
-            let match_class = filter.matches(
-                &snapshot_from_record(record),
-                &project,
-                workspace.background,
-            )?;
+            let snapshot = snapshot_from_record(record);
+            let match_class = filter.matches(&snapshot, &project, workspace.background)?;
             Some(DirectoryRow {
+                priority: status_priority(&snapshot),
                 record: record.clone(),
                 project,
                 match_class,
@@ -331,6 +673,117 @@ mod tests {
             &serde_json::from_value(json!({"requestId":"r","filter":fields})).unwrap(),
             false,
         )
+    }
+
+    fn listing(
+        data: &DirectoryData,
+        wire: Value,
+    ) -> Result<(Vec<String>, AgentPageInfo), ListingError> {
+        let request = serde_json::from_value(wire).unwrap();
+        let rows = directory_rows(data, &DirectoryFilter::new(&request, false), false);
+        let (rows, info) = page(&request, rows)?;
+        Ok((rows.into_iter().map(|row| row.record.id).collect(), info))
+    }
+
+    #[test]
+    fn ranking_precedence_and_activity() {
+        use paseo_core::agent_storage::AgentStatus;
+        let mut data = fixture();
+        let template = data.records.pop().unwrap();
+        for (id, attention, status, title) in [
+            ("a", false, AgentStatus::Running, "wing"),
+            ("b", true, AgentStatus::Error, "swing"),
+            ("c", true, AgentStatus::Idle, "wing"),
+            ("d", true, AgentStatus::Idle, "wing"),
+        ] {
+            let mut agent = template.clone();
+            agent.id = id.into();
+            agent.last_status = status;
+            agent.requires_attention = Some(attention);
+            agent.title = StoredOptionalNullable::Value(title.into());
+            data.records.push(agent);
+        }
+        data.records[3].last_user_message_at =
+            StoredOptionalNullable::Value("2026-02-01T00:00:00Z".into());
+        data.records[1].attention_timestamp =
+            StoredOptionalNullable::Value("2026-03-01T00:00:00Z".into());
+        let mut request = json!({"requestId":"r","order":"attention","sort":[]});
+        assert_eq!(
+            listing(&data, request.clone()).unwrap().0,
+            ["d", "c", "b", "a"]
+        );
+        request["filter"] = json!({"query":"wing"});
+        assert_eq!(
+            listing(&data, request.clone()).unwrap().0,
+            ["d", "a", "c", "b"]
+        );
+        request["sort"] =
+            json!([{"key":"title","direction":"asc"},{"key":"title","direction":"desc"}]);
+        assert_eq!(listing(&data, request).unwrap().0, ["b", "a", "c", "d"]);
+    }
+
+    #[test]
+    fn keysets_survive_removal_and_reject_incompatible_requests() {
+        for mode in ["sorted", "agent_attention", "agent_query"] {
+            let mut data = fixture();
+            let mut second = data.records[0].clone();
+            second.id = "second".into();
+            data.records.push(second);
+            let mut request = json!({"requestId":"r","page":{"limit":1}});
+            if mode == "agent_attention" {
+                request["order"] = json!("attention");
+            }
+            if mode == "agent_query" {
+                request["filter"] = json!({"query":"  Butter  "});
+            }
+            let (first, info) = listing(&data, request.clone()).unwrap();
+            assert_eq!(info.total_count, Some(2));
+            assert_eq!(first, ["identifier"]);
+            let token = info.next_cursor.as_option().unwrap();
+            let wire: Value = serde_json::from_slice(&base64url_decode(token).unwrap()).unwrap();
+            if mode == "sorted" {
+                assert_eq!(
+                    wire,
+                    json!({"id":"identifier","sort":[{"key":"updated_at","direction":"desc"}],"values":{"updated_at":1767225600000_i64}})
+                );
+            } else {
+                assert_eq!(wire["mode"], mode);
+                assert_eq!(wire["recencyMs"], 1767225600000_i64);
+            }
+            request["page"]["cursor"] = json!(token);
+            data.records.remove(0);
+            let (last, info) = listing(&data, request.clone()).unwrap();
+            assert_eq!(info.total_count, Some(1));
+            assert_eq!(last, ["second"]);
+            assert_eq!(info.prev_cursor.as_option(), Some(token));
+            assert!(!info.has_more && info.next_cursor.as_option().is_none());
+            if mode == "agent_query" {
+                request["filter"]["query"] = json!("butter");
+                assert_eq!(
+                    listing(&data, request.clone()).unwrap_err().code(),
+                    "invalid_cursor"
+                );
+            }
+            request["sort"] = json!([{"key":"updated_at","direction":"asc"}]);
+            assert_eq!(
+                listing(&data, request).unwrap_err().code(),
+                "invalid_cursor"
+            );
+        }
+    }
+
+    #[test]
+    fn background_count_only_falls_back_when_running_count_is_absent() {
+        let mut agent = snapshot_from_record(&fixture().records[0]);
+        agent.background_work = Some(paseo_protocol::AgentBackgroundWorkSummary {
+            count: 1,
+            running_count: None,
+        });
+        assert_eq!(status_priority(&agent), 2);
+        agent.background_work.as_mut().unwrap().running_count = Some(0);
+        assert_eq!(status_priority(&agent), 4);
+        agent.attention_reason = OptionalNullable::Value(AttentionReason::Permission);
+        assert_eq!(status_priority(&agent), 0);
     }
 
     #[test]

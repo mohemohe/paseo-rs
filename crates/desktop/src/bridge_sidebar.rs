@@ -155,6 +155,7 @@ impl SidebarRequests {
                 include_internal: None,
                 include_background: None,
             }),
+            order: None,
             sort: Some(vec![AgentSort {
                 key: AgentSortKey::UpdatedAt,
                 direction: SortDirection::Desc,

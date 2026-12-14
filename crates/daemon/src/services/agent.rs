@@ -9,10 +9,7 @@ mod turn_metrics;
 mod workspace_actions;
 mod workspace_create;
 
-use directory::{
-    DirectoryFilter, compare_directory_rows, directory_rows, effective_thinking, load_directory,
-    subscriber_accepts,
-};
+use directory::{DirectoryFilter, effective_thinking, subscriber_accepts};
 pub(crate) use workspace_actions::workspace_statuses;
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 
@@ -55,17 +52,17 @@ use paseo_protocol::{
     AgentActiveTurn, AgentActiveTurnBehavior, AgentCapabilityFlags, AgentCreateFailedStatusLiteral,
     AgentCreateFailedStatusPayload, AgentCreateRequest, AgentCreateResponsePayload,
     AgentCreatedStatusLiteral, AgentCreatedStatusPayload, AgentDirectoryResponseEntry,
-    AgentMetricTone as WireMetricTone, AgentPermissionRequestPayload,
+    AgentMetricTone as WireMetricTone, AgentPageInfo, AgentPermissionRequestPayload,
     AgentPermissionResolvedPayload, AgentPermissionResponse as AgentPermissionResponsePayload,
     AgentSnapshot, AgentStatus, AgentStatusPayload, AgentStreamEvent, AgentStreamPayload,
     AgentTimelineItem, AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
     FetchAgentResponsePayload, FetchAgentTimelineRequestPayload, FetchAgentsRequestPayload,
-    FetchAgentsResponsePayload, NonEmptyString, OptionalNullable, PageInfo, QueuedDeliveryStatus,
+    FetchAgentsResponsePayload, NonEmptyString, OptionalNullable, QueuedDeliveryStatus,
     RequiredNullable, SendAgentMessageRequestPayload, SendAgentMessageResponsePayload,
     SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload,
     SessionEventsSetSubscriptionResponsePayload, SessionInboundMessage, SessionOutboundMessage,
     SetAgentTimelineSubscriptionRequestPayload, SetAgentTimelineSubscriptionResponsePayload,
-    SortDirection, WaitForFinishRequestPayload, WorktreeAction,
+    WaitForFinishRequestPayload, WorktreeAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1294,8 +1291,8 @@ impl AgentService {
                 ctx.send_rpc_error(
                     request.request_id,
                     Some("fetch_agents_request".to_owned()),
-                    error,
-                    Some("fetch_agents_failed".to_owned()),
+                    error.message(),
+                    Some(error.code().to_owned()),
                 )
                 .await;
             }
@@ -1663,66 +1660,8 @@ impl AgentService {
         &self,
         request: &FetchAgentsRequestPayload,
         filter: &DirectoryFilter,
-    ) -> Result<(Vec<AgentDirectoryResponseEntry>, PageInfo), String> {
-        let inner = self.inner.clone();
-        let directory = load_directory(inner.clone()).await?;
-        let mut rows = directory_rows(&directory, filter, request.scope.is_some());
-
-        let default_sort = [(paseo_protocol::AgentSortKey::UpdatedAt, SortDirection::Desc)];
-        let sort_specs: Vec<(paseo_protocol::AgentSortKey, SortDirection)> = request
-            .sort
-            .as_ref()
-            .filter(|sort| !sort.is_empty())
-            .map(|sort| sort.iter().map(|item| (item.key, item.direction)).collect())
-            .unwrap_or_else(|| default_sort.into_iter().collect());
-        rows.sort_by(|left, right| compare_directory_rows(left, right, &sort_specs));
-
-        if let Some(cursor) = request.page.as_ref().and_then(|page| page.cursor.as_ref()) {
-            let cursor = cursor.as_str();
-            let Some(position) = rows.iter().position(|row| row.record.id == cursor) else {
-                return Err(format!("invalid cursor: {cursor}"));
-            };
-            rows.drain(..=position);
-        }
-
-        let limit = request
-            .page
-            .as_ref()
-            .map(|page| page.limit.get() as usize)
-            .unwrap_or(200);
-        let has_more = rows.len() > limit;
-        let mut entries = Vec::new();
-        for row in rows.iter().take(limit) {
-            entries.push(AgentDirectoryResponseEntry {
-                agent: snapshot_from_record_live(inner.clone(), &row.record).await,
-                project: row.project.clone(),
-                search_score: None,
-                search_matches: None,
-                sync_seq: None,
-            });
-        }
-        let next_cursor = if has_more {
-            entries
-                .last()
-                .map(|entry| RequiredNullable::value(entry.agent.id.clone()))
-                .unwrap_or_else(RequiredNullable::null)
-        } else {
-            RequiredNullable::null()
-        };
-        Ok((
-            entries,
-            PageInfo {
-                next_cursor,
-                prev_cursor: RequiredNullable::from(
-                    request
-                        .page
-                        .as_ref()
-                        .and_then(|page| page.cursor.as_ref())
-                        .map(|cursor| cursor.as_str().to_owned()),
-                ),
-                has_more,
-            },
-        ))
+    ) -> Result<(Vec<AgentDirectoryResponseEntry>, AgentPageInfo), directory::ListingError> {
+        directory::list(self.inner.clone(), request, filter).await
     }
 }
 
@@ -7500,6 +7439,73 @@ mod tests {
             messages.push(frame["message"].clone());
         }
         messages
+    }
+
+    #[tokio::test]
+    async fn invalid_agent_cursor_releases_subscription_and_returns_rpc_code() {
+        let home = tempfile::tempdir().unwrap();
+        let service = AgentService {
+            inner: test_inner(home.path(), default_agent_resumer()),
+        };
+        let mut connection = test_connection(1);
+        let request = serde_json::from_value(json!({
+            "requestId":"r", "subscribe":{}, "page":{"limit":1,"cursor":"!"}
+        }))
+        .unwrap();
+        service.handle_fetch_list(&connection.ctx, request).await;
+        let messages = drain_session_messages(&mut connection.frames);
+        assert_eq!(messages[0]["type"], "rpc_error");
+        assert_eq!(messages[0]["payload"]["code"], "invalid_cursor");
+        assert!(service.inner.state.lock().await.subscribers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_listing_prioritizes_live_permissions_then_unread_errors() {
+        use paseo_core::agent_storage::{AgentStatus, AttentionReason};
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let cwd = home.path().to_str().unwrap();
+        for (id, status) in [
+            ("a", AgentStatus::Running),
+            ("b", AgentStatus::Error),
+            ("c", AgentStatus::Idle),
+        ] {
+            let mut record = placed_agent_record(&inner, id, cwd, "2026-01-02T00:00:00.000Z");
+            record.last_status = status;
+            if id == "b" {
+                record.requires_attention = Some(true);
+                record.attention_reason = StoredOptionalNullable::Value(AttentionReason::Error);
+            }
+            inner.storage.upsert(record).unwrap();
+        }
+        let permission = serde_json::from_value(json!({
+            "id":"p", "name":"Read", "kind":"tool", "provider":"claude"
+        }))
+        .unwrap();
+        inner
+            .state
+            .lock()
+            .await
+            .live
+            .entry("c".into())
+            .or_default()
+            .pending_permissions
+            .insert("p".into(), permission);
+        let service = AgentService { inner };
+        let request = serde_json::from_value(json!({
+            "requestId":"r", "sort":[{"key":"status_priority","direction":"asc"}],
+            "page":{"limit":2}
+        }))
+        .unwrap();
+        let filter = DirectoryFilter::new(&request, false);
+        let (entries, info) = service
+            .fetch_agent_entries(&request, &filter)
+            .await
+            .unwrap();
+        assert_eq!(entries[0].agent.id, "c");
+        assert_eq!(entries[0].agent.pending_permissions.len(), 1);
+        assert_eq!(entries[1].agent.id, "b");
+        assert!(info.has_more);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
