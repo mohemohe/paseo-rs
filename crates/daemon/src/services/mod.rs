@@ -12,6 +12,7 @@ use self::workspace::WorkspaceService;
 use crate::integrations::DaemonIntegrations;
 
 pub(crate) mod agent;
+pub(crate) mod agent_skills;
 pub(crate) mod events;
 pub(crate) mod file_explorer;
 pub(crate) mod git;
@@ -45,6 +46,10 @@ impl SharedRegistries {
 pub(crate) struct DaemonServices {
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
+    pub(crate) agent_skills: agent_skills::AgentSkills,
+    /// Plugin mutations share this gate and serialize internally. Skill config writes
+    /// take exclusive access so both services read the latest config before saving.
+    pub(crate) config_gate: Arc<tokio::sync::RwLock<()>>,
     pub(crate) plugin: PluginService,
     pub(crate) usage: UsageService,
     /// Sessions with `session.events.set_subscription` subscriptions, for the
@@ -55,7 +60,11 @@ pub(crate) struct DaemonServices {
 }
 
 impl DaemonServices {
-    pub(crate) fn new(paseo_home: PathBuf, integrations: DaemonIntegrations) -> Self {
+    pub(crate) fn new(
+        paseo_home: PathBuf,
+        integrations: DaemonIntegrations,
+        skills_home: Option<PathBuf>,
+    ) -> Self {
         let registries = SharedRegistries::new(&paseo_home);
         let events = Arc::new(EventSources::default());
         let git = GitRuntimeService::new(
@@ -75,7 +84,14 @@ impl DaemonServices {
             &registries,
             workspace.update_publisher(),
         );
+        let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         Self {
+            agent_skills: agent_skills::AgentSkills::new(
+                paseo_home.clone(),
+                skills_home,
+                config_gate.clone(),
+            ),
+            config_gate,
             workspace,
             agent,
             plugin: PluginService::new(paseo_home.clone()),

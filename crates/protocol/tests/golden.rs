@@ -904,7 +904,8 @@ fn codec_reports_skipped_unknown_array_variant_paths() {
             "cwd":"/repo",
             "toolPolicy":{"preapproved":[
                 {"kind":"mcp","type":"unrelated","server":"paseo","tool":"list_agents"},
-                {"kind":"plugin_tool","plugin":"jira","tool":"search"}
+                {"kind":"plugin_tool","plugin":"jira","tool":"search"},
+                {"kind":"tool","name":"Read"}
             ]}
         }
     }});
@@ -925,16 +926,11 @@ fn codec_reports_skipped_unknown_array_variant_paths() {
     else {
         panic!("expected agent create request");
     };
+    let refs = request.fields.config.tool_policy.unwrap().preapproved;
+    assert_eq!(refs.len(), 2);
     assert_eq!(
-        request
-            .fields
-            .config
-            .tool_policy
-            .as_ref()
-            .unwrap()
-            .preapproved
-            .len(),
-        1
+        serde_json::to_value(&refs[1]).unwrap(),
+        json!({"kind":"tool","name":"Read"})
     );
 }
 
