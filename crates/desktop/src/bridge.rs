@@ -5553,7 +5553,7 @@ fn timeline_entry(
             error,
             ..
         } => {
-            let view = tool_call_view(
+            let (view, source) = tool_call_view(
                 ToolCallInput {
                     call_id,
                     name,
@@ -5564,6 +5564,7 @@ fn timeline_entry(
                 *status,
                 error,
             );
+            entry.tool_source = Some(source.into());
             entry.streaming = view.status == ToolStatus::Running;
             let body = timeline::tool_body(view.status);
             entry.tool = Some(Box::new(view));
@@ -5701,14 +5702,48 @@ fn strip_cwd_prefix(path: &str, cwd: Option<&str>) -> String {
 
 /// What a tool call row shows (upstream `buildToolCallDisplayModel` and
 /// `getToolCallIconName`'s kinds).
-fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Value) -> ToolCallView {
-    let ToolCallInput {
-        call_id,
-        name,
-        detail,
-        metadata,
-        cwd,
-    } = input;
+fn tool_call_view(
+    input: ToolCallInput<'_>,
+    status: ToolCallStatus,
+    error: &Value,
+) -> (ToolCallView, timeline::ToolSource) {
+    let mut source = timeline::ToolSource {
+        json_previews: [None, None],
+        detail: input.detail.clone(),
+        cwd: input.cwd.map(str::to_owned),
+        metadata: input
+            .metadata
+            .and_then(|metadata| metadata.get_key_value("subAgentActivity"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .into_iter()
+            .collect(),
+    };
+    source.bound_detail();
+    let status = match status {
+        ToolCallStatus::Running => ToolStatus::Running,
+        ToolCallStatus::Completed => ToolStatus::Completed,
+        ToolCallStatus::Failed => ToolStatus::Failed,
+        ToolCallStatus::Canceled => ToolStatus::Canceled,
+    };
+    let error = match error {
+        Value::Null => None,
+        Value::String(message) => Some(message.trim().to_owned()).filter(|s| !s.is_empty()),
+        other => compact_permission_json_value(other),
+    };
+    let view = tool_display(input.call_id, input.name, &source, status, error);
+    source.bound_labels(&view);
+    (view, source)
+}
+
+pub(crate) fn tool_display(
+    call_id: &str,
+    name: &str,
+    source: &timeline::ToolSource,
+    status: ToolStatus,
+    error: Option<String>,
+) -> ToolCallView {
+    let detail = &source.detail;
+    let cwd = source.cwd.as_deref();
     let text = |value: &str| Some(value.trim().to_owned()).filter(|value| !value.is_empty());
     let shown_path = |value: &str| text(value).map(|path| strip_cwd_prefix(&path, cwd));
     let optional = |value: &Option<String>| value.as_deref().and_then(text);
@@ -5835,16 +5870,18 @@ fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Valu
     // its own (upstream `mergeUnknownValue`); the row shows them joined.
     let unknown = match detail {
         ToolCallDetail::Unknown { input, output } => {
-            let value = |value: &Value| {
+            let value = |value: &Value, preview: &Option<String>| {
                 (!value.is_null()).then(|| UnknownValue {
-                    text: compact_permission_json_value(value)
-                        .and_then(|value| timeline::bounded_detail(&value)),
+                    text: preview.clone().or_else(|| {
+                        compact_permission_json_value(value)
+                            .and_then(|value| timeline::bounded_detail(&value))
+                    }),
                     object: value.as_object().is_some_and(|object| !object.is_empty()),
                 })
             };
             Some(UnknownDetail {
-                input: value(input),
-                output: value(output),
+                input: value(input, &source.json_previews[0]),
+                output: value(output, &source.json_previews[1]),
             })
         }
         _ => None,
@@ -5859,8 +5896,9 @@ fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Valu
     // activity, and a `Terminal` call is named so whatever its detail.
     let lower_name = name.trim().to_ascii_lowercase();
     let (kind, display_name, summary) = if kind == ToolKind::Unknown && lower_name == "task" {
-        let activity = metadata
-            .and_then(|metadata| metadata.get("subAgentActivity"))
+        let activity = source
+            .metadata
+            .get("subAgentActivity")
             .and_then(Value::as_str)
             .and_then(text);
         (ToolKind::SubAgent, "Task".to_owned(), activity)
@@ -5868,17 +5906,6 @@ fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Valu
         (kind, "Terminal".to_owned(), summary)
     } else {
         (kind, display_name, summary)
-    };
-    let status = match status {
-        ToolCallStatus::Running => ToolStatus::Running,
-        ToolCallStatus::Completed => ToolStatus::Completed,
-        ToolCallStatus::Failed => ToolStatus::Failed,
-        ToolCallStatus::Canceled => ToolStatus::Canceled,
-    };
-    let error = match error {
-        Value::Null => None,
-        Value::String(message) => text(message),
-        other => compact_permission_json_value(other),
     };
     ToolCallView {
         call_id: call_id.to_owned(),
@@ -5922,6 +5949,68 @@ mod tool_display_tests {
             ToolCallStatus::Completed,
             &Value::Null,
         )
+        .0
+    }
+
+    #[test]
+    fn tool_metadata_keeps_only_present_activity_including_null() {
+        let detail = ToolCallDetail::Unknown {
+            input: Value::Null,
+            output: Value::Null,
+        };
+        let retained = |metadata| {
+            tool_call_view(
+                ToolCallInput {
+                    call_id: "call-1",
+                    name: "Task",
+                    detail: &detail,
+                    metadata: Some(&metadata),
+                    cwd: None,
+                },
+                ToolCallStatus::Running,
+                &Value::Null,
+            )
+            .1
+            .metadata
+        };
+        let mut metadata =
+            BTreeMap::from([("paseoStructuredOutput".into(), serde_json::json!({}))]);
+        assert!(retained(metadata.clone()).is_empty());
+        metadata.insert("subAgentActivity".into(), Value::Null);
+        assert_eq!(
+            retained(metadata),
+            BTreeMap::from([("subAgentActivity".into(), Value::Null)])
+        );
+    }
+
+    #[test]
+    fn tool_shell_retains_only_a_bounded_output_with_the_same_preview() {
+        let output = "あ".repeat(350_000);
+        let expected = timeline::bounded_detail(&output);
+        let detail = serde_json::from_value(
+            serde_json::json!({"type":"shell","command":"cat","output":output}),
+        )
+        .expect("shell");
+        let (view, source) = tool_call_view(
+            ToolCallInput {
+                call_id: "id",
+                name: "Shell",
+                detail: &detail,
+                metadata: None,
+                cwd: None,
+            },
+            ToolCallStatus::Completed,
+            &Value::Null,
+        );
+        let ToolCallDetail::Shell {
+            output: Some(output),
+            ..
+        } = source.detail
+        else {
+            panic!("missing output")
+        };
+        assert!(output.capacity() <= timeline::TOOL_FIELD_BYTES);
+        assert_eq!(view.detail, expected);
     }
 
     #[test]

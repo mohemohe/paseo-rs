@@ -13,8 +13,11 @@
 //! summary row (`tool-calls/detail-level/grouping.ts`) and the footer under a finished turn
 //! (`agent-stream/turn-footer.tsx`).
 
-use paseo_protocol::{AgentMetric, AgentTimelineCursor};
+use std::{collections::BTreeMap, sync::Arc};
+
+use paseo_protocol::{AgentMetric, AgentTimelineCursor, ToolCallDetail};
 use rune::LocalTime;
+use serde_json::Value;
 
 use crate::sidebar_model::iso_millis;
 
@@ -187,31 +190,6 @@ pub struct UnknownDetail {
 }
 
 impl UnknownDetail {
-    /// Upstream `mergeUnknownValue`: a `null` keeps what was there, and a value other than a
-    /// non-empty object never replaces a non-empty object.
-    fn merge_value(
-        existing: Option<UnknownValue>,
-        incoming: Option<UnknownValue>,
-    ) -> Option<UnknownValue> {
-        match incoming {
-            None => existing,
-            Some(incoming)
-                if !incoming.object && existing.as_ref().is_some_and(|value| value.object) =>
-            {
-                existing
-            }
-            incoming => incoming,
-        }
-    }
-
-    /// Upstream `mergeToolCallDetail` for two `unknown` details: input and output merge apart.
-    fn merged(self, incoming: Self) -> Self {
-        Self {
-            input: Self::merge_value(self.input, incoming.input),
-            output: Self::merge_value(self.output, incoming.output),
-        }
-    }
-
     /// What the expanded row shows: the input, the output, or both on their own lines.
     pub(crate) fn text(&self) -> Option<String> {
         let text =
@@ -223,77 +201,333 @@ impl UnknownDetail {
     }
 }
 
+/// Original display inputs shared by clones of a timeline row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSource {
+    pub(crate) detail: ToolCallDetail,
+    pub(crate) json_previews: [Option<String>; 2],
+    pub(crate) cwd: Option<String>,
+    pub(crate) metadata: BTreeMap<String, Value>,
+}
+
+// Protocol details here come from JSON, whose numbers exclude NaN.
+impl Eq for ToolSource {}
+
+fn keep_unknown(existing: &Value, incoming: &Value) -> bool {
+    let object = |value: &Value| value.as_object().is_some_and(|map| !map.is_empty());
+    incoming.is_null() || (object(existing) && !object(incoming))
+}
+
+fn merge_unknown(existing: Value, incoming: Value) -> Value {
+    if keep_unknown(&existing, &incoming) {
+        existing
+    } else {
+        incoming
+    }
+}
+
+// The protocol serializer skips absent fields but preserves explicit nulls.
+// Spread only the top level so arrays and nested objects replace whole.
+fn overlay_detail(existing: &ToolCallDetail, incoming: Value) -> Option<ToolCallDetail> {
+    let Value::Object(mut fields) = serde_json::to_value(existing).ok()? else {
+        return None;
+    };
+    let Value::Object(update) = incoming else {
+        return None;
+    };
+    fields.extend(update);
+    serde_json::from_value(Value::Object(fields)).ok()
+}
+
+fn merge_detail(existing: ToolCallDetail, incoming: ToolCallDetail) -> ToolCallDetail {
+    use ToolCallDetail::Unknown;
+    match (existing, incoming) {
+        (
+            Unknown { input, output },
+            Unknown {
+                input: next_input,
+                output: next_output,
+            },
+        ) => Unknown {
+            input: merge_unknown(input, next_input),
+            output: merge_unknown(output, next_output),
+        },
+        (known, Unknown { .. }) | (Unknown { .. }, known) => known,
+        (old, new) if std::mem::discriminant(&old) == std::mem::discriminant(&new) => {
+            serde_json::to_value(&new)
+                .ok()
+                .and_then(|update| overlay_detail(&old, update))
+                .unwrap_or(new)
+        }
+        (_, new) => new,
+    }
+}
+
+// Four bytes per displayed character plus room for a truncation marker. Rebuild
+// oversized strings so the row doesn't keep the original allocation.
+pub(crate) const TOOL_FIELD_BYTES: usize = MAX_TOOL_DETAIL_CHARS * 4 + 4;
+
+fn cap_text(value: &mut String) {
+    if value.len() > TOOL_FIELD_BYTES {
+        *value = bounded_detail(value)
+            .unwrap_or_default()
+            .into_boxed_str()
+            .into_string();
+    }
+}
+
+fn cap_optional(value: &mut Option<String>) {
+    if let Some(value) = value {
+        cap_text(value);
+    }
+}
+
+// Auxiliary arrays are replaced wholesale by updates. Keep only a bounded prefix.
+fn cap_array<T>(values: &mut Vec<T>, bytes: impl Fn(&T) -> usize) {
+    let mut remaining = TOOL_FIELD_BYTES;
+    let count = values
+        .iter()
+        .take_while(|item| {
+            let size = bytes(item) + std::mem::size_of::<T>();
+            if size > remaining {
+                return false;
+            }
+            remaining -= size;
+            true
+        })
+        .count();
+    values.truncate(count);
+    values.shrink_to_fit();
+}
+
+impl ToolSource {
+    // Labels and paths are displayed in full. Keep only a prefix in the typed
+    // copy and recover oversized labels from the view while folding updates.
+    fn visit_labels(&mut self, view: &ToolCallView, mut visit: impl FnMut(&mut String, &str)) {
+        use ToolCallDetail::*;
+        let summary = view.summary.as_deref().unwrap_or_default();
+        match &mut self.detail {
+            Shell { command, .. } => visit(command, summary),
+            Read { file_path, .. } | Write { file_path, .. } | Edit { file_path, .. } => {
+                visit(file_path, view.file_path.as_deref().unwrap_or_default())
+            }
+            Search(search) => visit(&mut search.query, summary),
+            Fetch(fetch) => visit(&mut fetch.url, summary),
+            WorktreeSetup { branch_name, .. } => visit(branch_name, summary),
+            SubAgent {
+                description,
+                sub_agent_type,
+                ..
+            } => {
+                if let Some(value) = description {
+                    visit(value, summary);
+                }
+                if let Some(value) = sub_agent_type {
+                    visit(value, &view.display_name);
+                }
+            }
+            PlainText { label, icon, .. } => {
+                if let Some(value) = label {
+                    visit(value, summary);
+                }
+                if let Some(value) = icon {
+                    visit(value, view.icon.as_deref().unwrap_or_default());
+                }
+            }
+            Plan { .. } | Unknown { .. } => {}
+        }
+    }
+
+    pub(crate) fn bound_labels(&mut self, view: &ToolCallView) {
+        self.visit_labels(view, |value, shown| {
+            if value.len() > TOOL_FIELD_BYTES {
+                *value = shown[..shown.floor_char_boundary(TOOL_FIELD_BYTES)].to_owned();
+            }
+        });
+    }
+
+    pub(crate) fn bound_detail(&mut self) {
+        use ToolCallDetail::*;
+        match &mut self.detail {
+            Shell { output, cwd, .. } => {
+                cap_optional(output);
+                cap_optional(cwd);
+            }
+            Read { content, .. } | Write { content, .. } => cap_optional(content),
+            Edit {
+                old_string,
+                new_string,
+                unified_diff,
+                ..
+            } => {
+                cap_optional(unified_diff);
+                for value in [old_string, new_string].into_iter().flatten() {
+                    // A later line or the other half of the diff can make trailing
+                    // whitespace significant. Preserve newlines and long blank runs.
+                    if value.len() > TOOL_FIELD_BYTES {
+                        let end = value.floor_char_boundary(TOOL_FIELD_BYTES - 3);
+                        let marker = if value[end..]
+                            .strip_suffix('\n')
+                            .unwrap_or(&value[end..])
+                            .contains('\n')
+                            || !value[end..].trim().is_empty()
+                        {
+                            "…"
+                        } else {
+                            " "
+                        };
+                        *value = format!("{}{marker}", &value[..end])
+                            .into_boxed_str()
+                            .into_string();
+                    }
+                }
+            }
+            Search(search) => {
+                cap_optional(&mut search.content);
+                if let Some(paths) = &mut search.file_paths
+                    && (paths.len() > TOOL_FIELD_BYTES
+                        || paths.iter().map(|p| p.len() + 1).sum::<usize>() > TOOL_FIELD_BYTES)
+                {
+                    let mut joined = paths.join("\n");
+                    cap_text(&mut joined);
+                    *paths = vec![joined];
+                }
+                if let Some(results) = &mut search.web_results {
+                    cap_array(results, |r| r.title.len() + r.url.len());
+                }
+                if let Some(notes) = &mut search.annotations {
+                    cap_array(notes, String::len);
+                }
+            }
+            Fetch(fetch) => {
+                cap_optional(&mut fetch.result);
+                cap_optional(&mut fetch.prompt);
+                cap_optional(&mut fetch.code_text);
+            }
+            WorktreeSetup {
+                log,
+                commands,
+                worktree_path,
+                ..
+            } => {
+                cap_text(log);
+                cap_text(worktree_path);
+                cap_array(commands, |c| c.command.len() + c.cwd.len() + c.log.len());
+            }
+            SubAgent {
+                log,
+                actions,
+                child_session_id,
+                ..
+            } => {
+                cap_optional(log);
+                cap_optional(child_session_id);
+                if let Some(actions) = actions {
+                    cap_array(actions, |a| {
+                        a.tool_name.len() + a.summary.as_ref().map_or(0, String::len)
+                    });
+                }
+            }
+            PlainText { text, .. } => cap_optional(text),
+            Plan { text } => cap_text(text),
+            Unknown { input, output } => {
+                // A clipped JSON document cannot be parsed back. Keep its exact
+                // preview and only the shape needed by mergeUnknownValue.
+                for (value, preview) in [input, output].into_iter().zip(&mut self.json_previews) {
+                    if let Ok(json) = serde_json::to_string(value)
+                        && json.len() > TOOL_FIELD_BYTES
+                    {
+                        *preview = bounded_detail(&json);
+                        *value = if value.is_object() {
+                            serde_json::json!({"…":null})
+                        } else {
+                            Value::Bool(false)
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    fn merged(mut self, incoming: Self) -> Self {
+        if let (
+            ToolCallDetail::Unknown { input, output },
+            ToolCallDetail::Unknown {
+                input: next_input,
+                output: next_output,
+            },
+        ) = (&self.detail, &incoming.detail)
+        {
+            for ((old, new), (preview, next)) in [(input, next_input), (output, next_output)]
+                .into_iter()
+                .zip(self.json_previews.iter_mut().zip(incoming.json_previews))
+            {
+                if !keep_unknown(old, new) {
+                    *preview = next;
+                }
+            }
+        } else {
+            self.json_previews = [None, None];
+        }
+        self.detail = merge_detail(self.detail, incoming.detail);
+        self.bound_detail();
+        self.cwd = incoming.cwd.or(self.cwd);
+        self.metadata.extend(incoming.metadata);
+        self
+    }
+}
+
 impl ToolCallView {
-    /// Upstream `mergeAgentToolCallItem`: the newer update's fields win where it has them, the
-    /// status merges, and a failure keeps an error.
-    fn merged(self, incoming: Self) -> Self {
+    fn merged(self, mut incoming: Self, source: Option<&ToolSource>) -> Self {
         let status = ToolStatus::merge(self.status, incoming.status);
         let error = (status == ToolStatus::Failed).then(|| {
             incoming
                 .error
-                .clone()
-                .or(self.error.clone())
+                .take()
+                .or(self.error)
                 .unwrap_or_else(|| "Tool call failed".to_owned())
         });
-        match (self.unknown.is_some(), incoming.unknown.is_some()) {
-            // An `unknown` detail never replaces a known one (`mergeToolCallDetail` keeps the
-            // existing detail whole), so everything drawn from the detail stays.
-            (false, true) => Self {
-                name: incoming.name,
+        if let Some(source) = source {
+            return crate::bridge::tool_display(
+                &self.call_id,
+                &incoming.name,
+                source,
                 status,
                 error,
-                ..self
-            },
-            // Two `unknown` details merge their input and output apart.
-            (true, true) => {
-                let unknown = self
-                    .unknown
-                    .unwrap_or_default()
-                    .merged(incoming.unknown.unwrap_or_default());
-                Self {
-                    call_id: self.call_id,
-                    name: incoming.name,
-                    kind: incoming.kind,
-                    status,
-                    display_name: incoming.display_name,
-                    summary: incoming.summary.or(self.summary),
-                    detail: unknown.text(),
-                    error,
-                    file_path: incoming.file_path.or(self.file_path),
-                    unknown: Some(unknown),
-                    icon: None,
-                }
-            }
-            // A known detail replaces an `unknown` one whole.
-            (true, false) => Self {
-                call_id: self.call_id,
-                summary: incoming.summary.or(self.summary),
-                file_path: incoming.file_path.or(self.file_path),
-                status,
-                error,
-                ..incoming
-            },
-            (false, false) => Self {
-                // Details of one type merge (upstream spreads the incoming over the existing);
-                // another type replaces the detail, icon and all.
-                icon: if incoming.kind == self.kind {
-                    incoming.icon.or(self.icon)
-                } else {
-                    incoming.icon
-                },
-                call_id: self.call_id,
-                name: incoming.name,
-                kind: incoming.kind,
-                status,
-                display_name: incoming.display_name,
-                summary: incoming.summary.or(self.summary),
-                detail: incoming.detail.or(self.detail),
-                error,
-                file_path: incoming.file_path.or(self.file_path),
-                unknown: None,
-            },
+            );
+        }
+        // Local and plugin rows have no protocol detail.
+        Self {
+            status,
+            error,
+            ..incoming
         }
     }
+}
+
+fn merge_tool_views(
+    older: (ToolCallView, Option<Arc<ToolSource>>),
+    newer: (ToolCallView, Option<Arc<ToolSource>>),
+) -> (ToolCallView, Option<Arc<ToolSource>>) {
+    let restore = |view: &ToolCallView, source: Option<Arc<ToolSource>>| {
+        source.map(Arc::unwrap_or_clone).map(|mut source| {
+            source.visit_labels(view, |value, shown| {
+                if shown.len() > TOOL_FIELD_BYTES {
+                    *value = shown.to_owned();
+                }
+            });
+            source
+        })
+    };
+    let mut source = match (restore(&older.0, older.1), restore(&newer.0, newer.1)) {
+        (Some(old), Some(new)) => Some(old.merged(new)),
+        (old, new) => new.or(old),
+    };
+    let view = older.0.merged(newer.0, source.as_ref());
+    if let Some(source) = &mut source {
+        source.bound_labels(&view);
+    }
+    (view, source.map(Arc::new))
 }
 
 /// The prefix of a plugin timeline item's call id, which keeps it apart from tool call ids.
@@ -445,6 +679,8 @@ pub struct TimelineEntry {
     pub message_id: Option<String>,
     /// A tool call row's call.
     pub tool: Option<Box<ToolCallView>>,
+    /// Protocol inputs for rebuilding the row after a streamed update.
+    pub tool_source: Option<Arc<ToolSource>>,
     /// A notification or error row's level.
     pub notice: Option<NoticeLevel>,
     /// What a divider row marks.
@@ -606,7 +842,11 @@ fn underlay_tool(target: &mut TimelineEntry, mut earlier: TimelineEntry) {
     }
     target.advance(&mut earlier);
     if let (Some(newer), Some(older)) = (target.tool.take(), earlier.tool) {
-        let merged = older.merged(*newer);
+        let (merged, source) = merge_tool_views(
+            (*older, earlier.tool_source),
+            (*newer, target.tool_source.take()),
+        );
+        target.tool_source = source;
         target.body = tool_body(merged.status);
         target.streaming = merged.status == ToolStatus::Running;
         target.tool = Some(Box::new(merged));
@@ -623,7 +863,11 @@ fn underlay_tool(target: &mut TimelineEntry, mut earlier: TimelineEntry) {
 fn join_tool(target: &mut TimelineEntry, mut update: TimelineEntry) {
     target.advance(&mut update);
     if let (Some(existing), Some(incoming)) = (target.tool.take(), update.tool) {
-        let merged = existing.merged(*incoming);
+        let (merged, source) = merge_tool_views(
+            (*existing, target.tool_source.take()),
+            (*incoming, update.tool_source),
+        );
+        target.tool_source = source;
         target.body = tool_body(merged.status);
         target.streaming = merged.status == ToolStatus::Running;
         target.title = update.title;
@@ -1616,20 +1860,37 @@ mod tests {
     }
 
     fn tool(seq: u64, call_id: &str, status: ToolStatus, detail: Option<&str>) -> TimelineEntry {
+        tool_row(
+            seq,
+            call_id,
+            status,
+            ToolCallDetail::Shell {
+                command: "cargo test".into(),
+                cwd: None,
+                output: detail.map(str::to_owned),
+                exit_code: Default::default(),
+            },
+        )
+    }
+
+    fn tool_row(
+        seq: u64,
+        call_id: &str,
+        status: ToolStatus,
+        detail: ToolCallDetail,
+    ) -> TimelineEntry {
+        let mut source = ToolSource {
+            detail,
+            json_previews: [None, None],
+            cwd: None,
+            metadata: BTreeMap::new(),
+        };
+        source.bound_detail();
         TimelineEntry {
-            tool: Some(Box::new(ToolCallView {
-                call_id: call_id.to_owned(),
-                name: "Bash".to_owned(),
-                kind: ToolKind::Shell,
-                status,
-                display_name: "Shell".to_owned(),
-                summary: Some("cargo test".to_owned()),
-                detail: detail.map(str::to_owned),
-                error: None,
-                file_path: None,
-                unknown: None,
-                icon: None,
-            })),
+            tool: Some(Box::new(crate::bridge::tool_display(
+                call_id, "Bash", &source, status, None,
+            ))),
+            tool_source: Some(source.into()),
             title: "Bash".to_owned(),
             streaming: status == ToolStatus::Running,
             ..chunk(seq, TimelineKind::Tool, &tool_body(status), None)
@@ -1908,6 +2169,194 @@ mod tests {
     }
 
     #[test]
+    fn tool_shell_overlay_keeps_required_fields_and_distinguishes_missing_from_null() {
+        use serde_json::json;
+        // The wire decoder requires command, so exercise its omission at the spread boundary.
+        let shell = serde_json::from_value(json!({"type":"shell","command":"pwd","cwd":"/repo"}))
+            .expect("shell");
+        let updated =
+            overlay_detail(&shell, json!({"output":"/repo","exitCode":0})).expect("overlay");
+        assert!(matches!(&updated, ToolCallDetail::Shell { command, .. } if command == "pwd"));
+        let patch = |fields| serde_json::from_value(fields).expect("shell update");
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, tool_row(1, "id", ToolStatus::Running, shell));
+        let completion = patch(json!({
+            "type":"shell","command":"pwd","output":"done","exitCode":0
+        }));
+        apply_live_row(
+            &mut rows,
+            tool_row(2, "id", ToolStatus::Completed, completion),
+        );
+        assert_eq!(rows.len(), 1);
+        let source = rows[0].tool_source.as_ref().expect("shell source");
+        assert!(matches!(
+            &source.detail,
+            ToolCallDetail::Shell { cwd: Some(cwd), .. } if cwd == "/repo"
+        ));
+        let view = rows[0].tool.as_ref().expect("shell row");
+        assert_eq!(view.summary.as_deref(), Some("pwd"));
+        assert_eq!(view.detail.as_deref(), Some("done"));
+
+        let kept = merge_detail(
+            updated,
+            patch(json!({"type":"shell","command":"pwd","output":""})),
+        );
+        let fields = serde_json::to_value(&kept).expect("fields");
+        assert_eq!(fields["cwd"], "/repo");
+        assert_eq!(fields["exitCode"], 0.0);
+        assert_eq!(fields["output"], "");
+        let cleared = merge_detail(
+            kept,
+            patch(json!({"type":"shell","command":"","exitCode":null})),
+        );
+        let fields = serde_json::to_value(cleared).expect("fields");
+        assert_eq!(fields.get("exitCode"), Some(&Value::Null));
+        assert_eq!(fields["command"], "");
+    }
+
+    #[test]
+    fn tool_unknown_large_object_keeps_its_preview_over_a_scalar_update() {
+        let input = serde_json::json!({"key": "x".repeat(100_000)});
+        let expected = bounded_detail(&input.to_string());
+        let unknown = |seq, input| {
+            tool_row(
+                seq,
+                "id",
+                ToolStatus::Running,
+                ToolCallDetail::Unknown {
+                    input,
+                    output: Value::Null,
+                },
+            )
+        };
+        let mut row = unknown(1, input);
+        join_tool(&mut row, unknown(2, Value::Bool(true)));
+        assert_eq!(row.tool.expect("view").detail, expected);
+        assert!(
+            serde_json::to_vec(&row.tool_source.as_ref().expect("source").detail)
+                .expect("json")
+                .len()
+                <= TOOL_FIELD_BYTES
+        );
+    }
+
+    #[test]
+    fn tool_read_partial_update_keeps_offset_and_shows_content() {
+        use serde_json::json;
+        let read = |fields| serde_json::from_value(fields).expect("wire read");
+        let mut row = tool_row(
+            1,
+            "id",
+            ToolStatus::Running,
+            read(json!({"type":"read","filePath":"/repo/a","offset":12})),
+        );
+        join_tool(
+            &mut row,
+            tool_row(
+                2,
+                "id",
+                ToolStatus::Completed,
+                read(json!({"type":"read","filePath":"/repo/a","content":"result"})),
+            ),
+        );
+        assert!(matches!(
+            row.tool_source.as_ref().expect("source").detail,
+            ToolCallDetail::Read {
+                offset: Some(12.0),
+                ..
+            }
+        ));
+        let view = row.tool.expect("read");
+        assert_eq!(view.summary.as_deref(), Some("/repo/a"));
+        assert_eq!(view.file_path.as_deref(), Some("/repo/a"));
+        assert_eq!(view.detail.as_deref(), Some("result"));
+    }
+
+    #[test]
+    fn tool_edit_rebuilds_diff_and_relative_path_in_both_fold_directions() {
+        use serde_json::json;
+        let edit = serde_json::from_value(
+            json!({"type":"edit","filePath":"/repo/a","oldString":"before"}),
+        )
+        .expect("edit");
+        let partial = overlay_detail(&edit, json!({"newString":"after"})).expect("overlay");
+        assert!(matches!(partial, ToolCallDetail::Edit {file_path, ..} if file_path == "/repo/a"));
+        let mut older = tool_row(1, "id", ToolStatus::Running, edit);
+        Arc::make_mut(older.tool_source.as_mut().expect("source")).cwd = Some("/repo".into());
+        let newer = tool_row(
+            2,
+            "id",
+            ToolStatus::Completed,
+            serde_json::from_value(json!({"type":"edit","filePath":"/repo/a","newString":"after"}))
+                .expect("edit"),
+        );
+        let mut joined = older.clone();
+        join_tool(&mut joined, newer.clone());
+        let mut underlaid = newer;
+        underlay_tool(&mut underlaid, older);
+        for row in [joined, underlaid] {
+            let view = row.tool.expect("edit row");
+            assert_eq!(view.file_path.as_deref(), Some("/repo/a"));
+            assert_eq!(view.summary.as_deref(), Some("a"));
+            assert_eq!(view.detail.as_deref(), Some("-before\n+after"));
+        }
+    }
+
+    #[test]
+    fn tool_search_replaces_arrays_and_falsy_values_then_switches_type() {
+        use serde_json::json;
+        let search = |fields| serde_json::from_value(fields).expect("detail");
+        let updated = merge_detail(
+            search(
+                json!({"type":"search","query":"x","filePaths":["a"],"truncated":true,"numFiles":3,"mode":"content"}),
+            ),
+            search(
+                json!({"type":"search","query":"","filePaths":[],"truncated":false,"numFiles":0}),
+            ),
+        );
+        let fields = serde_json::to_value(&updated).expect("fields");
+        assert_eq!(fields["mode"], "content");
+        assert_eq!(fields["filePaths"], json!([]));
+        assert_eq!(fields["numFiles"], 0.0);
+        assert_eq!(fields["truncated"], false);
+        let plan = ToolCallDetail::Plan {
+            text: "next".into(),
+        };
+        assert_eq!(merge_detail(updated, plan.clone()), plan);
+    }
+
+    #[test]
+    fn tool_task_uses_protocol_variant_even_when_both_kinds_are_sub_agent() {
+        use serde_json::json;
+        let row = |detail| {
+            let mut row = tool_row(
+                1,
+                "id",
+                ToolStatus::Running,
+                serde_json::from_value(detail).expect("detail"),
+            );
+            let view = crate::bridge::tool_display(
+                "id",
+                "Task",
+                row.tool_source.as_deref().expect("source"),
+                ToolStatus::Running,
+                None,
+            );
+            assert_eq!(view.kind, ToolKind::SubAgent);
+            row.tool = Some(Box::new(view));
+            row
+        };
+        let known = row(json!({"type":"sub_agent","description":"review","log":"working"}));
+        let unknown = row(json!({"type":"unknown","input":{"query":"x"},"output":null}));
+        for (mut first, second) in [(known.clone(), unknown.clone()), (unknown, known)] {
+            join_tool(&mut first, second);
+            let view = first.tool.expect("task");
+            assert_eq!(view.summary.as_deref(), Some("review"));
+            assert_eq!(view.detail.as_deref(), Some("working"));
+        }
+    }
+
+    #[test]
     fn tool_call_updates_fold_by_call_id_and_keep_the_known_detail() {
         let mut rows = Vec::new();
         apply_live_row(&mut rows, tool(1, "call-1", ToolStatus::Running, None));
@@ -2104,19 +2553,15 @@ mod tests {
             &mut rows,
             tool(1, "call-1", ToolStatus::Running, Some("Compiling")),
         );
-        let mut unknown = tool(2, "call-1", ToolStatus::Completed, Some("{\"output\":1}"));
-        if let Some(view) = unknown.tool.as_mut() {
-            view.kind = ToolKind::Unknown;
-            view.display_name = "Bash".to_owned();
-            view.summary = None;
-            view.unknown = Some(UnknownDetail {
-                input: None,
-                output: Some(UnknownValue {
-                    text: Some("{\"output\":1}".to_owned()),
-                    object: true,
-                }),
-            });
-        }
+        let unknown = tool_row(
+            2,
+            "call-1",
+            ToolStatus::Completed,
+            ToolCallDetail::Unknown {
+                input: Value::Null,
+                output: serde_json::json!({"output":1}),
+            },
+        );
         apply_live_row(&mut rows, unknown);
         let call = rows[0].tool.as_ref().expect("a tool row");
         assert_eq!(call.kind, ToolKind::Shell);
@@ -2184,23 +2629,19 @@ mod tests {
     #[test]
     fn unknown_updates_merge_their_input_and_output_apart() {
         let unknown = |seq: u64, status, input: Option<&str>, output: Option<&str>| {
-            let mut row = tool(seq, "call-1", status, None);
-            if let Some(view) = row.tool.as_mut() {
-                let value = |text: Option<&str>| {
-                    text.map(|text| UnknownValue {
-                        text: Some(text.to_owned()),
-                        object: true,
-                    })
-                };
-                let detail = UnknownDetail {
+            let value = |text: Option<&str>| {
+                text.map(|s| serde_json::from_str(s).expect("JSON"))
+                    .unwrap_or_default()
+            };
+            tool_row(
+                seq,
+                "call-1",
+                status,
+                ToolCallDetail::Unknown {
                     input: value(input),
                     output: value(output),
-                };
-                view.kind = ToolKind::Unknown;
-                view.detail = detail.text();
-                view.unknown = Some(detail);
-            }
-            row
+                },
+            )
         };
         let mut rows = Vec::new();
         apply_live_row(
@@ -2217,16 +2658,7 @@ mod tests {
             Some("{\"query\":\"x\"}\n{\"hits\":3}")
         );
         // A value that is no object never replaces an object.
-        let mut scalar = unknown(3, ToolStatus::Completed, None, None);
-        if let Some(view) = scalar.tool.as_mut() {
-            view.unknown = Some(UnknownDetail {
-                input: None,
-                output: Some(UnknownValue {
-                    text: Some("\"done\"".to_owned()),
-                    object: false,
-                }),
-            });
-        }
+        let scalar = unknown(3, ToolStatus::Completed, None, Some(r#""done""#));
         apply_live_row(&mut rows, scalar);
         let call = rows[0].tool.as_ref().expect("a tool row");
         assert_eq!(
