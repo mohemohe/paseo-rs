@@ -610,12 +610,19 @@ impl DaemonClient {
     }
 
     pub async fn send(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
-        let result = self.write_message(message).await;
+        let result = self
+            .write_message(WSInboundMessage::Session { message })
+            .await;
         self.note_transport(result)
     }
 
-    async fn write_message(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
-        let outbound = WSInboundMessage::Session { message };
+    /// Send an envelope ping without starting a session RPC.
+    pub async fn send_ping(&mut self) -> Result<(), ClientError> {
+        let result = self.write_message(WSInboundMessage::Ping).await;
+        self.note_transport(result)
+    }
+
+    async fn write_message(&mut self, outbound: WSInboundMessage) -> Result<(), ClientError> {
         let text = encode_ws_inbound(&outbound).map_err(|error| {
             ClientError::protocol(format!("failed to encode daemon request: {error}"))
         })?;
@@ -740,19 +747,25 @@ impl DaemonClient {
     /// response-shaped message with a string `requestId`), it is returned as
     /// [`ClientError::InvalidResponse`] for that request instead.
     pub async fn next_session_message(&mut self) -> Result<SessionOutboundMessage, ClientError> {
-        let result = self.read_session_message().await;
-        self.note_transport(result)
+        loop {
+            if let Some(WSOutboundMessage::Session { message }) = self.next_frame().await? {
+                return Ok(message);
+            }
+        }
     }
 
-    async fn read_session_message(&mut self) -> Result<SessionOutboundMessage, ClientError> {
+    /// Like [`Self::next_session_message`], but also report envelope pongs and
+    /// other transport activity (`None` for a skipped frame). Cancellation is
+    /// safe: partial reads live in the socket and decoding never yields.
+    pub async fn next_frame(&mut self) -> Result<Option<WSOutboundMessage>, ClientError> {
         if let Some(event) = self.pending_events.pop_front() {
-            return Ok(event);
+            return Ok(Some(WSOutboundMessage::Session { message: event }));
         }
-        let reader = self
-            .reader
-            .as_mut()
-            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-        loop {
+        let result = async {
+            let reader = self
+                .reader
+                .as_mut()
+                .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
             let Some(incoming) = reader.next().await else {
                 return Err(ClientError::closed("daemon closed the connection"));
             };
@@ -761,16 +774,15 @@ impl DaemonClient {
             })?;
             match frame {
                 Message::Text(text) => match read_ws_outbound_lenient(text.as_str()) {
-                    OutboundRead::Decoded(read) => match read.data {
-                        WSOutboundMessage::Session { message } => {
-                            if let SessionOutboundMessage::RpcError { payload } = message {
-                                let payload = *payload;
-                                return Err(ClientError::rpc(payload));
-                            }
-                            return Ok(message);
+                    OutboundRead::Decoded(read) => {
+                        if let WSOutboundMessage::Session {
+                            message: SessionOutboundMessage::RpcError { payload },
+                        } = read.data
+                        {
+                            return Err(ClientError::rpc(*payload));
                         }
-                        WSOutboundMessage::Pong | WSOutboundMessage::HelloRejected { .. } => {}
-                    },
+                        return Ok(Some(read.data));
+                    }
                     OutboundRead::Unrecognized(unrecognized) => {
                         if let Some(correlation) = unrecognized.correlation {
                             // The decode error is not included: it can quote payload values.
@@ -799,7 +811,10 @@ impl DaemonClient {
                 }
                 Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
             }
+            Ok(None)
         }
+        .await;
+        self.note_transport(result)
     }
 
     pub async fn request(
