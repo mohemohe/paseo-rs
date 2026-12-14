@@ -60,6 +60,20 @@ Oxc compilation and `paseo-core` persistence are synchronous. The daemon runs th
 3. `paseo-agent` translates Claude stream-json/control frames into provider-neutral events.
 4. The daemon fans snapshots and stream events out to subscribed clients.
 
+### Turns, forks and tabs
+
+Claude's submitted UUID identifies a user message when the sender supplies no client ID. The daemon records the prompt before processing the reply. The translator emits reasoning separately from assistant text. `ClaudeResultMeter` formats the result's timings, steps, tokens, cache ratio and cost delta. The daemon sends the rows on `turn_completed` and stamps the last assistant reply or final tool call in SQLite. The desktop merges live and fetched metrics on the same turn and renders reasoning as a collapsed Thinking row.
+
+A projected row keeps its first sequence for display identity and its last sequence for an inclusive fork cursor. The daemon curates the projected history through that boundary, leaving out reasoning. An in-flight fork has no boundary. The desktop captures the source settings and attaches the returned `chat_history` to a draft. Submission uses `agent.create.request` in the current workspace or `workspace.create.request` with an initial agent in the source checkout. The latter resolves attachments before provisioning and tracks both resources in the workspace creation receipt.
+
+Each workspace has one ordered list of `WorkspaceTabSlot` values. Initial agent order follows creation time and then ID. Directory updates append new agents and reconcile pending creations by ID so a draft keeps its slot among agent and plugin tabs regardless of response order.
+
+### Workspace directory and actions
+
+The bridge correlates sidebar requests by request ID while directory events update the visible rows independently. Title, pin and label assignments live in `projects/workspaces.json`. Read state comes from agent attention. The label catalog in `projects/workspace-labels.json` has its own subscription and generation/sequence cursor. The desktop refreshes a gap from the last applied cursor and accepts a new snapshot if the journal cannot cover it.
+
+Bulk archive checks worktree status, combines warnings and issues parallel per-workspace requests. The UI tracks optimistic removals and undo per batch. The daemon serializes archive and undo per workspace, closes and archives its agents, publishes directory removal and checks ownership and remaining references before removing any worktree. Archive leaves non-owned checkouts and checkouts containing nested linked worktrees in place. Undo can cancel an archive or restore the workspace and its agents. Before reusing an existing worktree, the daemon verifies its Git registration, HEAD and, for Paseo-owned worktrees, ownership marker. For a removed Paseo-owned worktree, it validates the recorded path, recreates the checkout from the saved local branch or detached commit pinned at `refs/paseo/kept-commits/<sha>`, then checks the restored HEAD and working directory.
+
 ### Worktree workspaces
 
 1. A `workspace.create.request` with a `worktree` source (`branch-off` or `checkout-branch`), or an agent create with a `worktree` target, makes the daemon create a git worktree through `paseo-core` under `$PASEO_HOME/worktrees/<repo hash>/<slug>` and register it as a Paseo-owned `worktree` workspace in the source checkout's project.

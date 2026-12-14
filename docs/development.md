@@ -59,7 +59,7 @@ How tests find and use it:
 }
 ```
 
-- `PASEO_FAKE_CLAUDE_SCRIPT` selects a scripted scenario (for example `stream`, `permission-allow`, `interrupt`, `early-eof`, `malformed`, `nonzero-exit`, or `controls-unsupported` / `controls-silent`, which reject or never answer `set_model`, `set_permission_mode` and `apply_flag_settings`).
+- `PASEO_FAKE_CLAUDE_SCRIPT` selects a scripted scenario (for example `stream`, `metrics` (timings, token and cache counts, steps and cumulative cost), `permission-allow`, `interrupt`, `early-eof`, `malformed`, `nonzero-exit`, or `controls-unsupported` / `controls-silent`, which reject or never answer `set_model`, `set_permission_mode` and `apply_flag_settings`).
 - `PASEO_FAKE_CLAUDE_RECORD_DIR` makes the fake write what it received (`argv.json`, `cwd.txt`, `env.json`, `stdin.jsonl`, and `controls.jsonl` with each session-configuration request and the resulting model, permission mode and flag settings) for assertions.
 - `PASEO_FAKE_CLAUDE_REPLY` replaces the streamed reply's text ("Hello world" by default; an empty value keeps it). It is streamed as two `text_delta` chunks split after its first line, so a test can stream a Markdown reply.
 - `PASEO_FAKE_CLAUDE_CANCEL_SYNC_DIR`, `PASEO_FAKE_CLAUDE_CHUNK_MODE`, `PASEO_FAKE_CLAUDE_HOLD_MS`, `PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS`, `PASEO_FAKE_CLAUDE_INITIALIZE_ID`, and `PASEO_FAKE_CLAUDE_PARTIAL` control timing, output chunking, cancellation synchronization, and initialization edge cases. The fake's source is the authoritative reference.
@@ -74,6 +74,8 @@ The fake implements only the scripted cases the tests need. Running against a re
 
 - `default`
 - `session-streaming` (a reply streaming, with the composer's Fast and Ultracode toggles on)
+- `timeline-thinking` (expanded reasoning) and `turn-stats` (the footer hover card)
+- `sidebar-row-menu`, `sidebar-label-create`, `sidebar-selection` and `archive-confirm`
 - `timeline-tools` (the top of the default turn, a tool-call summary expanded with an edit's diff open)
 - `pending-permission`
 - `plugin-counter`
@@ -115,7 +117,7 @@ Headless runs use the mock scene state only: the live bridge is not installed, s
 
 - **Element tree and accessibility**: unit tests in `crates/desktop/src/tests.rs` render every scene with `rune::Runtime` and check keys, roles, labels, and accessibility state.
 - **Scripted input** (`tests::script_replay` in `crates/desktop/src/tests.rs`): Rune's `--script` runner replays the JSON fixtures in `crates/desktop/tests/fixtures/scripts/` and `tests/fixtures/ui/primary_flow.json` against a scene. Rune does the hit testing, focus, and key routing; the tests do not call handlers directly. Each test checks the `--tree` and `--tree-at mark:NAME` element dumps, plus a copy of the final state taken by an observing `AppSpec::poll` hook that wraps the real `live::poll`. The scripts cover typing and pressing Enter in the composer, approving and denying a permission card, the primary navigation → prompt → interrupt → counter flow, pressing the `live-plugin-panel` counter, and reloading a plugin from the Settings page. For the live-mode scripts, an in-memory channel stands in for the bridge, so no thread or daemon is started. For the counter, a later panel render (revision 2, handler 2) is delivered mid-script. The test then asserts that each press sends `DispatchPluginUiEvent` with the revision and handler id of the tree on screen at that moment. For the reload (`plugin_settings_reload.json`), the script opens Settings from the sidebar footer, goes to ホスト → プラグイン, selects `local-example` and taps its Reload control. The test asserts that the UI sends one `ReloadPlugin` for that id and shows the reload as in progress with the plugin's controls disabled. It then feeds the bridge's reload result, a refreshed plugin list, and the restarted runtime's panel through the channel. At the `reloaded` mark the Settings page must show `Local example を再読み込みしました` and the refreshed version; the script then taps 戻る, and the plugin panel tab, still open, must show the restarted runtime's first render. The Settings page does not show whether the previous runtime's cleanup ran, so that is not checked in the tree.
-- **Live end to end** (`crates/desktop/src/live_e2e_tests.rs`): starts the paseo-rs daemon in a temporary `PASEO_HOME` on a free port with the fake Claude (script `interrupt`, a Markdown `PASEO_FAKE_CLAUDE_REPLY`), creates a workspace for a git checkout on a feature branch with uncommitted changes, and drives the real view, `live::poll` and the bridge with Rune's hit testing: the sidebar row's branch and diff stat, selecting the workspace, a new 新しいエージェント tab whose model, effort, mode and Fast choices create an agent (checked in the fake's `argv.json` and `controls.jsonl`), the prompt's user row, interrupt, live effort, mode, Ultracode, Fast and model changes (the exact `controls.jsonl` sequence), a dropped PNG sent with a message (an image block in `stdin.jsonl`), and the streamed Markdown reply drawn as heading, list, table and code. It needs `git` and the fake binary and skips without the fake.
+- **Live end to end** (`crates/desktop/src/live_e2e_tests.rs`): starts the paseo-rs daemon in a temporary `PASEO_HOME` on a free port with the fake Claude (script `interrupt`, a Markdown `PASEO_FAKE_CLAUDE_REPLY`), creates a workspace for a git checkout on a feature branch with uncommitted changes, and drives the real view, `live::poll` and the bridge with Rune's hit testing: the sidebar row's branch and diff stat, selecting the workspace, a new 新しいエージェント tab whose model, effort, mode and Fast choices create an agent (checked in the fake's `argv.json` and `controls.jsonl`), the prompt's user row, interrupt, live effort, mode, Ultracode, Fast and model changes (the exact `controls.jsonl` sequence), a dropped PNG sent with a message (an image block in `stdin.jsonl`), the streamed Markdown reply drawn as heading, list, table and code, Thinking, the statistics button and a fork into a draft tab with chat history. It needs `git` and the fake binary and skips without the fake.
 - **PNG snapshots** (`crates/desktop/tests/headless_snapshots.rs`): every registered scene is rendered offscreen with `--snap --scale 1` (1280×800) in the dark theme (Rune's headless default), with the app's titlebar and `--chrome` drawing the macOS traffic lights; `default`, `timeline-tools` and `settings-plugins` are also rendered with `--theme light` as `<scene>-light.png`. The test checks the PNG signature and IHDR by hand, decodes the image, and checks that it is not blank. It then compares the image against `crates/desktop/tests/golden/<scene>.png`. A pixel counts as different when a channel differs by more than 16; at most 0.02% of pixels may differ. A failing render is written to `$CARGO_TARGET_TMPDIR/paseo-desktop-snapshots/`.
 
 Rune renders headless frames on a virtual clock. The scenes use the app's own font setup (`paseo_desktop::spec()` and `paseo_desktop::app()`): Inter for Latin text, Hiragino Kaku Gothic ProN for Japanese, and on macOS CoreText with font smoothing off (upstream's `-webkit-font-smoothing: antialiased`). On the machine that produced the goldens repeated runs are byte-identical. Another GPU or driver may anti-alias differently. After an intentional UI change, or on a machine whose GPU renders outside the tolerance, regenerate the goldens and look at every changed PNG before committing it:
@@ -128,14 +130,11 @@ These tests need a GPU adapter for Rune's offscreen renderer (Metal on macOS). W
 
 ## Upstream daemon interop check (opt-in)
 
-The automated suite runs the desktop and CLI only against the Rust daemon. `crates/desktop/tests/upstream_interop.rs` runs the desktop bridge against a real upstream (TypeScript) Paseo daemon; it was last run against upstream `0.20.3` (the `Paseo.app` release). It is skipped unless `PASEO_RS_UPSTREAM_PASEO_HOME` is set. When it runs, it checks that:
+The CLI composer, desktop bridge and live Rune tests run against an offline Rust daemon. Set `PASEO_RS_UPSTREAM_PASEO_HOME` to repeat their assertions against a disposable upstream `0.20.3` daemon. The shared guard in `crates/desktop/tests/support/interop.rs` requires a numeric loopback address, a non-default port and the fake Claude command. The tests modify workspaces, agents and labels. Never use the default home or port 6767.
 
-- the bridge connects and receives the bootstrap workspace/agent directory and the plugin list, and at no point reports a disconnect or an error;
-- a `workspace_update` for a workspace the test creates reaches the bridge under the subscription id the daemon assigned (a client-chosen subscription id fails with upstream's `Subscription IDs are assigned by the host`);
-- the daemon accepts an `agent.timeline.set_subscription.request` (for an agent id that does not exist) and a `session.events.set_subscription.request`, answers each with its own subscription id, echoes their `subscription.release.request`, and sends no frame the client cannot decode;
-- when the daemon's `config.json` points the Claude provider at `paseo-agent-fake-claude` (see below), a `stream` agent's assistant text reaches the bridge for the selected agent, and a `permission-allow` agent's permission request reaches the bridge, is approved through it, and resolves. A modern daemon delivers these only through the bridge's owned timeline and session-event subscriptions. Without that config this part is skipped, so the real Claude CLI is never started.
-
-The test creates workspaces and agents on that daemon, so use a disposable daemon with its own temporary home and a free loopback port. Never use the default home or port 6767. The test refuses `~/.paseo`.
+- `upstream_interop` exercises the directory, plugin list, owned subscriptions and release, rename, pin/unpin, label snapshot and delta, assignment and `workspace.label.update`, unread/read, archive/undo, a live reply and permission resolution.
+- `composer_interop` subscribes before agent creation, compares live metrics with fetched history, checks reasoning, forks at the assistant reply’s `seqEnd` and creates a workspace with the forked agent. The fake must receive chat history before the new prompt.
+- `live_e2e_tests` drives the desktop through a reply, checks the Thinking and statistics controls, and opens a forked draft with the source tabs still in place.
 
 To run agents without the real Claude CLI or an account, write the temporary home's `config.json` before starting the daemon. Upstream starts the configured command through the Claude Agent SDK, and the fake answers that launch, but two upstream behaviours need a setting:
 
@@ -147,7 +146,9 @@ The other providers are disabled so that upstream does not start their CLIs, and
 ```sh
 cargo build -p paseo-agent --bins --locked
 target_dir=$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-home=$(mktemp -d); mkdir -p "$home/fakehome/claude"
+home=$(mktemp -d)
+mkdir -p "$home/fakehome/claude"
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 cat > "$home/config.json" <<EOF
 {
   "daemon": { "tools": { "enabled": false } },
@@ -162,22 +163,22 @@ cat > "$home/config.json" <<EOF
   } }
 }
 EOF
-HOME=$home/fakehome PASEO_HOME=$home PASEO_LISTEN=127.0.0.1:<free port> PASEO_RELAY_ENABLED=false \
+HOME=$home/fakehome PASEO_HOME=$home PASEO_LISTEN=127.0.0.1:$port PASEO_RELAY_ENABLED=false \
   PASEO_WEB_UI_ENABLED=false PASEO_DICTATION_ENABLED=false PASEO_VOICE_MODE_ENABLED=false \
   /Applications/Paseo.app/Contents/Resources/bin/paseo daemon run --home "$home"
-# in another terminal
+# In another terminal, use the same value of home.
 PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-desktop --locked --test upstream_interop
 PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-cli --locked --test composer_interop
 PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-desktop --locked --lib live_e2e_tests::live_desktop_drives_an_upstream_daemon
 ```
 
-`live_desktop_drives_an_upstream_daemon` runs the desktop's live end-to-end scenario (see [Automated headless tests](#automated-headless-tests)) against that daemon; it skips unless the provider command is the fake. To check everything it checks against our daemon, add these to the Claude provider's `env`: `"PASEO_FAKE_CLAUDE_SCRIPT": "interrupt"` (the first turn stays open until the desktop interrupts it), `"PASEO_FAKE_CLAUDE_RECORD_DIR": "$home/record"` (the recorded argv, controls and prompts) and `"PASEO_FAKE_CLAUDE_REPLY"` set to the test's `MARKDOWN_REPLY` text (the Markdown checks); without them those parts are skipped. Agents of the other two tests set their own script and reply through `agent.create`'s `env`. Upstream reports the Claude provider as `loading` for a few seconds after it starts; the desktop asks for the snapshot again until it is ready.
+`live_desktop_drives_an_upstream_daemon` runs the desktop's live end-to-end scenario (see [Automated headless tests](#automated-headless-tests)) against that daemon. An explicit upstream home with a missing or non-fake provider fails the isolation check. To check everything it checks against our daemon, add these to the Claude provider's `env`: `"PASEO_FAKE_CLAUDE_SCRIPT": "interrupt"` (the first turn stays open until the desktop interrupts it), `"PASEO_FAKE_CLAUDE_RECORD_DIR": "$home/record"` (the recorded argv, controls and prompts) and `"PASEO_FAKE_CLAUDE_REPLY"` set to the test's `MARKDOWN_REPLY` text (the Markdown checks); without them those parts are skipped. Agents of the other two tests set their own script and reply through `agent.create`'s `env`. Upstream reports the Claude provider as `loading` for a few seconds after it starts; the desktop asks for the snapshot again until it is ready.
 
 `composer_interop` runs the composer flow (provider snapshot and model list, option controls, a file upload, an agent created with a model, mode, thinking option and an uploaded image, then `set_agent_mode`/`set_agent_model`/`set_agent_thinking` and `agent.config.apply`) against that daemon and the paseo-rs daemon, and checks the fake's recorded argv, content blocks and `controls.jsonl` are the same for both. Upstream's Claude model discovery fails against the fake, so it lists the same models as paseo-rs (no Mythos).
 
-The test sets `PASEO_FAKE_CLAUDE_SCRIPT` per agent through `agent.create`'s `env`, which upstream layers over the provider `env`. Agents the CLI creates get the provider's script, so to see the CLI's permission path, restart the daemon with `"PASEO_FAKE_CLAUDE_SCRIPT": "permission-allow"`.
+The bridge and composer tests set `PASEO_FAKE_CLAUDE_SCRIPT` per agent through `agent.create`'s `env`, which upstream layers over the provider `env`. Agents the CLI creates get the provider's script, so to see the CLI's permission path, restart the daemon with `"PASEO_FAKE_CLAUDE_SCRIPT": "permission-allow"`.
 
-The bridge finds the daemon through `$home/paseo.pid`, like the desktop app does with `~/.paseo`, and does not start a daemon itself. Check the CLI against the same daemon with its own temporary home, for example:
+The upstream tests find the running daemon through `$home/paseo.pid`. Check the CLI against the same daemon with its own temporary home, for example:
 
 ```sh
 export PASEO_HOME=$(mktemp -d)
