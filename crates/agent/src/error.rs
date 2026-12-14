@@ -129,6 +129,13 @@ pub enum ClaudeControlError {
         request_id: String,
         reason: String,
     },
+    /// The CLI did not answer a host control request in time. The host has
+    /// already sent `control_cancel_request` for it, as the SDK does on abort.
+    Timeout {
+        request_id: String,
+        subtype: String,
+        timeout_ms: u64,
+    },
 }
 
 impl Display for ClaudeControlError {
@@ -156,6 +163,14 @@ impl Display for ClaudeControlError {
             Self::MalformedResponse { request_id, reason } => write!(
                 formatter,
                 "control response for `{request_id}` was malformed: {reason}"
+            ),
+            Self::Timeout {
+                request_id,
+                subtype,
+                timeout_ms,
+            } => write!(
+                formatter,
+                "control request `{request_id}` ({subtype}) timed out after {timeout_ms}ms"
             ),
         }
     }

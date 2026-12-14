@@ -1,12 +1,13 @@
 use crate::control::{
     ClaudeControlClient, ClaudeInitializeResponse, ClaudeInterruptReceipt, CompletedHostControl,
-    ControlLifecycleEvent, ControlState, PendingControlKind, PendingPermission,
-    PermissionResponseCompletion, PermissionResponseCompletionSender, PermissionResponseStart,
-    SharedStdin, StdinState, lock_control,
+    ControlLifecycleEvent, ControlState, DEFAULT_CONTROL_REQUEST_TIMEOUT, PendingControlKind,
+    PendingPermission, PermissionResponseCompletion, PermissionResponseCompletionSender,
+    PermissionResponseStart, SharedStdin, StdinState, lock_control,
 };
 use crate::error::{ClaudeControlError, ClaudeError, ClaudeProtocolError};
-use crate::launch::ClaudeCommandSpec;
+use crate::launch::{ClaudeCommandSpec, ClaudeFlagSettings, ClaudePermissionMode};
 use crate::process::spawn_child_serialized;
+use crate::prompt::ClaudePromptInput;
 use crate::stderr::BoundedStderrTail;
 use crate::translator::{
     ClaudeEventTranslator, InterruptionTarget, PROVIDER, ReleasedDeferredSettlement,
@@ -308,6 +309,7 @@ pub struct ClaudeAgentSession {
     process_command: UnboundedSender<ProcessCommand>,
     tasks: Vec<JoinHandle<()>>,
     closed: bool,
+    control_request_timeout: Duration,
 }
 
 impl ClaudeAgentSession {
@@ -427,6 +429,7 @@ impl ClaudeAgentSession {
             process_command,
             tasks,
             closed: false,
+            control_request_timeout: DEFAULT_CONTROL_REQUEST_TIMEOUT,
         })
     }
 
@@ -462,23 +465,72 @@ impl ClaudeAgentSession {
         self.events.recv().await
     }
 
-    pub async fn send_prompt(&mut self, content: impl Into<String>) -> Result<String, ClaudeError> {
-        self.send_user_message(content, None).await
+    /// The next event already received, without waiting for one.
+    pub fn try_next_event(&mut self) -> Option<AgentStreamEvent> {
+        self.events.try_recv().ok()
+    }
+
+    /// Send a prompt. Text, base64 images and rendered attachments are sent
+    /// as `message.content` blocks like upstream's `toSdkUserMessage`.
+    pub async fn send_prompt(
+        &mut self,
+        prompt: impl Into<ClaudePromptInput>,
+    ) -> Result<String, ClaudeError> {
+        self.send_user_message(prompt.into(), None).await
     }
 
     /// Send a next-turn steering prompt using the verified `priority:"next"` input form.
-    pub async fn steer(&mut self, content: impl Into<String>) -> Result<String, ClaudeError> {
-        self.send_user_message(content, Some("next")).await
+    pub async fn steer(
+        &mut self,
+        prompt: impl Into<ClaudePromptInput>,
+    ) -> Result<String, ClaudeError> {
+        self.send_user_message(prompt.into(), Some("next")).await
+    }
+
+    /// Deadline for `set_permission_mode`, `set_model` and
+    /// `apply_flag_settings` (default [`DEFAULT_CONTROL_REQUEST_TIMEOUT`]).
+    pub fn set_control_request_timeout(&mut self, deadline: Duration) {
+        self.control_request_timeout = deadline;
+    }
+
+    /// Switch the live permission mode (`set_permission_mode`).
+    pub async fn set_permission_mode(
+        &mut self,
+        mode: ClaudePermissionMode,
+    ) -> Result<(), ClaudeError> {
+        self.ensure_live()?;
+        self.control
+            .set_permission_mode(mode, self.control_request_timeout)
+            .await
+    }
+
+    /// Switch the live model (`set_model`); `None` restores Claude Code's default.
+    pub async fn set_model(&mut self, model: Option<&str>) -> Result<(), ClaudeError> {
+        self.ensure_live()?;
+        self.control
+            .set_model(model, self.control_request_timeout)
+            .await
+    }
+
+    /// Merge flag settings into the live session (`apply_flag_settings`).
+    pub async fn apply_flag_settings(
+        &mut self,
+        settings: &ClaudeFlagSettings,
+    ) -> Result<(), ClaudeError> {
+        self.ensure_live()?;
+        self.control
+            .apply_flag_settings(settings, self.control_request_timeout)
+            .await
     }
 
     async fn send_user_message(
         &mut self,
-        content: impl Into<String>,
+        prompt: ClaudePromptInput,
         priority: Option<&str>,
     ) -> Result<String, ClaudeError> {
         self.ensure_live()?;
         let uuid = Uuid::new_v4().to_string();
-        let mut message = ClaudeUserMessage::prompt(content.into(), uuid.clone());
+        let mut message = ClaudeUserMessage::with_content(prompt.to_content(), uuid.clone());
         message.priority = priority.map(ToOwned::to_owned);
         let write_result = self
             .control
@@ -2612,6 +2664,7 @@ mod tests {
             process_command,
             tasks: vec![finished, blocked],
             closed: false,
+            control_request_timeout: DEFAULT_CONTROL_REQUEST_TIMEOUT,
         };
 
         tokio::time::timeout(
@@ -2654,6 +2707,7 @@ mod tests {
             process_command,
             tasks: vec![blocked],
             closed: false,
+            control_request_timeout: DEFAULT_CONTROL_REQUEST_TIMEOUT,
         };
 
         let cancelled = tokio::time::timeout(

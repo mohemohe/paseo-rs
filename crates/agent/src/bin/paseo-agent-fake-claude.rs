@@ -7,10 +7,44 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
 const MODEL: &str = "claude-sonnet-4-5";
+const PERMISSION_MODES: [&str; 7] = [
+    "acceptEdits",
+    "auto",
+    "bypassPermissions",
+    "default",
+    "dontAsk",
+    "manual",
+    "plan",
+];
+const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+
+/// Session configuration the fake reports in `system/init` and changes through
+/// `set_model`, `set_permission_mode` and `apply_flag_settings`.
+struct SessionConfig {
+    model: String,
+    permission_mode: String,
+    flag_settings: serde_json::Map<String, Value>,
+}
+
+static SESSION_CONFIG: Mutex<Option<SessionConfig>> = Mutex::new(None);
+
+fn with_session_config<T>(apply: impl FnOnce(&mut SessionConfig) -> T) -> T {
+    let mut guard = SESSION_CONFIG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let config = guard.get_or_insert_with(|| SessionConfig {
+        model: MODEL.to_string(),
+        permission_mode: "default".to_string(),
+        flag_settings: serde_json::Map::new(),
+    });
+    apply(config)
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -113,6 +147,16 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     validate_streaming_args(&args)?;
+    let launch_settings = launch_flag_settings(&args)?;
+    with_session_config(|config| {
+        if let Some(model) = flag_value(&args, "--model") {
+            config.model = model;
+        }
+        if let Some(mode) = flag_value(&args, "--permission-mode") {
+            config.permission_mode = mode;
+        }
+        config.flag_settings = launch_settings;
+    });
 
     let script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| "stream".to_string());
     let preinit_script = script == "interrupt-rate-limit-queue-started-preinit";
@@ -283,6 +327,7 @@ fn run() -> Result<(), String> {
         };
         match frame.get("type").and_then(Value::as_str) {
             Some("user") => {
+                validate_user_content(&frame)?;
                 let user_uuid = frame
                     .get("uuid")
                     .and_then(Value::as_str)
@@ -467,7 +512,18 @@ fn run() -> Result<(), String> {
                     .get("request_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if subtype == "interrupt" {
+                if matches!(
+                    subtype,
+                    "set_model" | "set_permission_mode" | "apply_flag_settings"
+                ) {
+                    handle_session_config_request(
+                        &script,
+                        record_dir.as_deref(),
+                        subtype,
+                        request_id,
+                        frame.get("request").unwrap_or(&Value::Null),
+                    )?;
+                } else if subtype == "interrupt" {
                     let first_interrupt = !interrupted_once;
                     interrupted_once = true;
                     if script == "interrupt-second-error" && !first_interrupt {
@@ -685,11 +741,223 @@ fn validate_streaming_args(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--print") {
         return Err("--print must not be used on the bidirectional stream-json path".to_string());
     }
-    if args
-        .iter()
-        .any(|arg| arg == "--dangerously-skip-permissions")
-    {
+    // Upstream Paseo always launches Claude with `--allow-dangerously-skip-permissions` (it can
+    // switch to bypass later); interop runs against upstream opt in to accepting that flag.
+    // paseo-rs never passes either flag.
+    let allow_bypass_launch_flag =
+        env::var("PASEO_FAKE_CLAUDE_ALLOW_BYPASS_LAUNCH_FLAG").is_ok_and(|value| value == "1");
+    if args.iter().any(|arg| {
+        arg == "--dangerously-skip-permissions"
+            || (arg == "--allow-dangerously-skip-permissions" && !allow_bypass_launch_flag)
+    }) {
         return Err("bypass permissions must never be enabled".to_string());
+    }
+    let expect_value = |flag: &str, allowed: &[&str]| -> Result<(), String> {
+        match flag_value(args, flag) {
+            Some(value) if !allowed.contains(&value.as_str()) => {
+                Err(format!("unexpected {flag} value `{value}`"))
+            }
+            _ => Ok(()),
+        }
+    };
+    expect_value("--effort", &EFFORT_LEVELS)?;
+    expect_value("--thinking", &["adaptive", "disabled"])?;
+    expect_value("--thinking-display", &["summarized", "omitted"])?;
+    expect_value("--permission-mode", &PERMISSION_MODES)?;
+    if flag_value(args, "--thinking-display").is_some()
+        && flag_value(args, "--thinking").as_deref() == Some("disabled")
+    {
+        return Err("--thinking-display must not accompany --thinking=disabled".to_string());
+    }
+    Ok(())
+}
+
+/// A flag's value in either `--flag=value` or `--flag value` form.
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let joined = format!("{flag}=");
+    args.iter().enumerate().find_map(|(index, arg)| {
+        if let Some(value) = arg.strip_prefix(&joined) {
+            Some(value.to_string())
+        } else if arg == flag {
+            args.get(index + 1).cloned()
+        } else {
+            None
+        }
+    })
+}
+
+/// The `--settings <json>` object, validated like Claude Code's flag layer.
+fn launch_flag_settings(args: &[String]) -> Result<serde_json::Map<String, Value>, String> {
+    let Some(raw) = flag_value(args, "--settings") else {
+        return Ok(serde_json::Map::new());
+    };
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|error| format!("invalid --settings JSON: {error}"))?;
+    let Value::Object(settings) = value else {
+        return Err("--settings must be a JSON object".to_string());
+    };
+    validate_flag_settings(&settings)?;
+    Ok(settings)
+}
+
+/// The checks behind Claude Code's `apply_flag_settings` error strings.
+fn validate_flag_settings(settings: &serde_json::Map<String, Value>) -> Result<(), String> {
+    if let Some(ultracode) = settings.get("ultracode")
+        && !ultracode.is_boolean()
+        && !ultracode.is_null()
+    {
+        return Err("apply_flag_settings: ultracode must be a boolean".to_string());
+    }
+    if let Some(fast_mode) = settings.get("fastMode")
+        && !fast_mode.is_boolean()
+        && !fast_mode.is_null()
+    {
+        return Err("apply_flag_settings: fastMode must be a boolean".to_string());
+    }
+    match settings.get("effortLevel") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(level)) if EFFORT_LEVELS.contains(&level.as_str()) => Ok(()),
+        Some(Value::String(level)) => Err(format!(
+            "apply_flag_settings: unrecognized effortLevel `{level}`"
+        )),
+        Some(_) => Err("apply_flag_settings: effortLevel must be a string or null".to_string()),
+    }
+}
+
+fn handle_session_config_request(
+    script: &str,
+    record_dir: Option<&std::path::Path>,
+    subtype: &str,
+    request_id: &str,
+    request: &Value,
+) -> Result<(), String> {
+    if script == "controls-silent" {
+        return Ok(());
+    }
+    if script == "controls-unsupported" {
+        return emit(
+            json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":format!("Unsupported control request subtype: {subtype}"),"error_code":"unsupported_subtype"}}),
+            false,
+        );
+    }
+    let outcome = with_session_config(|config| -> Result<(), String> {
+        match subtype {
+            "set_model" => {
+                config.model = match request.get("model") {
+                    None => MODEL.to_string(),
+                    Some(Value::String(model)) if !model.trim().is_empty() => model.clone(),
+                    Some(_) => {
+                        return Err("set_model: model must be a non-empty string".to_string());
+                    }
+                };
+            }
+            "set_permission_mode" => {
+                let mode = request
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|mode| PERMISSION_MODES.contains(mode))
+                    .ok_or_else(|| "set_permission_mode: invalid mode".to_string())?;
+                if mode == "bypassPermissions" {
+                    return Err(
+                        "Cannot set permission mode to bypassPermissions because the session was not launched with --allow-dangerously-skip-permissions"
+                            .to_string(),
+                    );
+                }
+                config.permission_mode = mode.to_string();
+            }
+            _ => {
+                let Some(Value::Object(settings)) = request.get("settings") else {
+                    return Err(
+                        "apply_flag_settings requires `settings` to be an object".to_string()
+                    );
+                };
+                validate_flag_settings(settings)?;
+                for (key, value) in settings {
+                    if value.is_null() {
+                        config.flag_settings.remove(key);
+                    } else {
+                        config.flag_settings.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    if let Some(directory) = record_dir {
+        let state = with_session_config(|config| {
+            json!({
+                "model": config.model,
+                "permissionMode": config.permission_mode,
+                "flagSettings": Value::Object(config.flag_settings.clone()),
+            })
+        });
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("controls.jsonl"))
+            .map_err(|error| error.to_string())?;
+        let entry = json!({
+            "subtype": subtype,
+            "request": request,
+            "accepted": outcome.is_ok(),
+            "state": state,
+        });
+        writeln!(file, "{entry}").map_err(|error| error.to_string())?;
+    }
+    // Answers `set_model` only after the change is recorded and some time has passed, so a
+    // test can act while a config bundle waits on its first step.
+    if script == "controls-slow-model" && subtype == "set_model" {
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    match outcome {
+        Ok(()) => emit(
+            json!({"type":"control_response","response":{"subtype":"success","request_id":request_id}}),
+            false,
+        ),
+        Err(error) => emit(
+            json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":error}}),
+            false,
+        ),
+    }
+}
+
+/// Reject user content Claude Code would not accept: content is a string or
+/// an array of `text` / base64 `image` blocks.
+fn validate_user_content(frame: &Value) -> Result<(), String> {
+    let content = frame
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .ok_or_else(|| "user frame has no message.content".to_string())?;
+    let blocks = match content {
+        Value::String(_) => return Ok(()),
+        Value::Array(blocks) if !blocks.is_empty() => blocks,
+        _ => return Err("user message.content must be a string or a non-empty array".to_string()),
+    };
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") if block.get("text").is_some_and(Value::is_string) => {}
+            Some("image") => {
+                let source = block
+                    .get("source")
+                    .ok_or_else(|| "image block has no source".to_string())?;
+                let media_type = source.get("media_type").and_then(Value::as_str);
+                let data = source
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let base64 = data
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
+                if source.get("type").and_then(Value::as_str) != Some("base64")
+                    || !media_type.is_some_and(|media_type| IMAGE_MEDIA_TYPES.contains(&media_type))
+                    || data.is_empty()
+                    || !base64
+                {
+                    return Err(format!("invalid image block: {block}"));
+                }
+            }
+            _ => return Err(format!("unsupported user content block: {block}")),
+        }
     }
     Ok(())
 }
@@ -700,9 +968,11 @@ fn emit_system_init(user_uuid: &str, capabilities: bool) -> Result<(), String> {
     } else {
         json!([])
     };
+    let (model, permission_mode) =
+        with_session_config(|config| (config.model.clone(), config.permission_mode.clone()));
     emit(
         json!({
-            "type":"system","subtype":"init","uuid":"system-init","session_id":SESSION_ID,"claude_code_version":"2.1.326","model":MODEL,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":["Bash","Read"],"mcp_servers":[],"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":"default","capabilities":capabilities,
+            "type":"system","subtype":"init","uuid":"system-init","session_id":SESSION_ID,"claude_code_version":"2.1.326","model":model,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":["Bash","Read"],"mcp_servers":[],"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":permission_mode,"capabilities":capabilities,
             "user_message_uuid":user_uuid
         }),
         false,
@@ -717,14 +987,33 @@ fn stream_event_uuid(turn_sequence: u64, event_index: u64) -> String {
     )
 }
 
+/// The text of a streamed reply and its two `text_delta` chunks: "Hello world" ("Hello",
+/// " world"), or `PASEO_FAKE_CLAUDE_REPLY` split after its first line, so tests can stream a
+/// Markdown reply.
+fn stream_reply() -> (String, String, String) {
+    match env::var("PASEO_FAKE_CLAUDE_REPLY") {
+        Ok(reply) if !reply.is_empty() => {
+            let split = reply.find('\n').map_or(reply.len(), |index| index + 1);
+            let (head, tail) = reply.split_at(split);
+            (reply.clone(), head.to_string(), tail.to_string())
+        }
+        _ => (
+            "Hello world".to_string(),
+            "Hello".to_string(),
+            " world".to_string(),
+        ),
+    }
+}
+
 fn emit_stream_turn(user_uuid: &str, partial: bool, turn_sequence: u64) -> Result<(), String> {
     emit_system_init(user_uuid, true)?;
+    let (reply, head, tail) = stream_reply();
     if partial && env::var("PASEO_FAKE_CLAUDE_PARTIAL").unwrap_or_else(|_| "1".to_string()) == "1" {
         let frames = vec![
             json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
             json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 1),"session_id":SESSION_ID}),
-            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 2),"session_id":SESSION_ID}),
-            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 3),"session_id":SESSION_ID}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":head}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 2),"session_id":SESSION_ID}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":tail}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 3),"session_id":SESSION_ID}),
             json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 4),"session_id":SESSION_ID}),
             json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"short reasoning"}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 5),"session_id":SESSION_ID}),
             json!({"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 6),"session_id":SESSION_ID}),
@@ -739,7 +1028,7 @@ fn emit_stream_turn(user_uuid: &str, partial: bool, turn_sequence: u64) -> Resul
     }
     emit(
         json!({
-            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[{"type":"text","text":"Hello world"}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-text","session_id":SESSION_ID,"user_message_uuid":user_uuid
+            "type":"assistant","message":{"id":"msg-stream","role":"assistant","model":MODEL,"content":[{"type":"text","text":reply}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-stream-text","session_id":SESSION_ID,"user_message_uuid":user_uuid
         }),
         false,
     )?;

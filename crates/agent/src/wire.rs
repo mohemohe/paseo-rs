@@ -46,6 +46,33 @@ pub struct ClaudeCanUseToolRequest {
     pub extra: JsonMap,
 }
 
+/// SDK `Query.setPermissionMode(mode)` → `{subtype:"set_permission_mode", mode}`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ClaudeSetPermissionModeRequest {
+    pub mode: String,
+    #[serde(flatten)]
+    pub extra: JsonMap,
+}
+
+/// SDK `Query.setModel(model?)` → `{subtype:"set_model", model}`. An absent
+/// model (the SDK's `undefined`) selects Claude Code's default model.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ClaudeSetModelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(flatten)]
+    pub extra: JsonMap,
+}
+
+/// SDK `Query.applyFlagSettings(settings)` →
+/// `{subtype:"apply_flag_settings", settings}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ClaudeApplyFlagSettingsRequest {
+    pub settings: JsonMap,
+    #[serde(flatten)]
+    pub extra: JsonMap,
+}
+
 /// The verified control-request inner variants used by the MVP. Unknown variants
 /// are preserved so the session layer can answer with an explicit unsupported error.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +81,9 @@ pub enum ClaudeControlRequestInner {
     Interrupt(ClaudeInterruptRequest),
     CancelAsyncMessage(ClaudeCancelAsyncMessageRequest),
     CanUseTool(ClaudeCanUseToolRequest),
+    SetPermissionMode(ClaudeSetPermissionModeRequest),
+    SetModel(ClaudeSetModelRequest),
+    ApplyFlagSettings(ClaudeApplyFlagSettingsRequest),
     Unknown { subtype: String, raw: JsonMap },
 }
 
@@ -64,6 +94,9 @@ impl ClaudeControlRequestInner {
             Self::Interrupt(_) => "interrupt",
             Self::CancelAsyncMessage(_) => "cancel_async_message",
             Self::CanUseTool(_) => "can_use_tool",
+            Self::SetPermissionMode(_) => "set_permission_mode",
+            Self::SetModel(_) => "set_model",
+            Self::ApplyFlagSettings(_) => "apply_flag_settings",
             Self::Unknown { subtype, .. } => subtype,
         }
     }
@@ -150,8 +183,14 @@ pub struct ClaudeUserMessage {
 
 impl ClaudeUserMessage {
     pub fn prompt(content: impl Into<String>, uuid: impl Into<String>) -> Self {
+        Self::with_content(Value::String(content.into()), uuid)
+    }
+
+    /// A user message with explicit `message.content` (a string or an array
+    /// of content blocks).
+    pub fn with_content(content: Value, uuid: impl Into<String>) -> Self {
         Self {
-            content: Value::String(content.into()),
+            content,
             parent_tool_use_id: None,
             uuid: uuid.into(),
             priority: None,
@@ -366,6 +405,19 @@ fn control_request_inner_to_value(
                 ClaudeProtocolError::invalid_field("control_request", "request", error.to_string())
             })?
         }
+        ClaudeControlRequestInner::SetPermissionMode(value) => serde_json::to_value(value)
+            .map_err(|error| {
+                ClaudeProtocolError::invalid_field("control_request", "request", error.to_string())
+            })?,
+        ClaudeControlRequestInner::SetModel(value) => {
+            serde_json::to_value(value).map_err(|error| {
+                ClaudeProtocolError::invalid_field("control_request", "request", error.to_string())
+            })?
+        }
+        ClaudeControlRequestInner::ApplyFlagSettings(value) => serde_json::to_value(value)
+            .map_err(|error| {
+                ClaudeProtocolError::invalid_field("control_request", "request", error.to_string())
+            })?,
         ClaudeControlRequestInner::Unknown { raw, .. } => Value::Object(raw.clone()),
     };
     insert_typed_fields(&mut output, "control_request", serialized)?;
@@ -406,6 +458,26 @@ fn decode_control_request_inner(
             .map_err(|error| {
                 ClaudeProtocolError::invalid_field("control_request", "request", error.to_string())
             }),
+        // Host-originated subtypes: a malformed copy from the CLI stays an
+        // unknown request (answered as unsupported) instead of a fatal error.
+        "set_permission_mode" => Ok(serde_json::from_value(without_subtype)
+            .map(ClaudeControlRequestInner::SetPermissionMode)
+            .unwrap_or_else(|_| ClaudeControlRequestInner::Unknown {
+                subtype: subtype.to_string(),
+                raw: map.clone(),
+            })),
+        "set_model" => Ok(serde_json::from_value(without_subtype)
+            .map(ClaudeControlRequestInner::SetModel)
+            .unwrap_or_else(|_| ClaudeControlRequestInner::Unknown {
+                subtype: subtype.to_string(),
+                raw: map.clone(),
+            })),
+        "apply_flag_settings" => Ok(serde_json::from_value(without_subtype)
+            .map(ClaudeControlRequestInner::ApplyFlagSettings)
+            .unwrap_or_else(|_| ClaudeControlRequestInner::Unknown {
+                subtype: subtype.to_string(),
+                raw: map.clone(),
+            })),
         unknown => Ok(ClaudeControlRequestInner::Unknown {
             subtype: unknown.to_string(),
             raw: map.clone(),

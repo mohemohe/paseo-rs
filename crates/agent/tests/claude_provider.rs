@@ -321,7 +321,7 @@ fn launcher_preserves_fixed_prefix_and_never_adds_bypass_or_print() {
             .iter()
             .any(|arg| arg == "--dangerously-skip-permissions")
     );
-    let model = spec.args.iter().position(|arg| arg == "--model");
+    let model = spec.args.iter().position(|arg| arg.starts_with("--model"));
     assert_eq!(model, None);
     let permission_tool = spec
         .args
@@ -331,14 +331,9 @@ fn launcher_preserves_fixed_prefix_and_never_adds_bypass_or_print() {
     let permission_mode = spec
         .args
         .iter()
-        .position(|arg| arg == "--permission-mode")
-        .expect("permission mode flag");
+        .position(|arg| arg == "--permission-mode=default")
+        .expect("permission mode flag in the SDK's joined form");
     assert!(permission_tool < permission_mode);
-    assert!(
-        spec.args
-            .windows(2)
-            .any(|window| window[0] == "--permission-mode" && window[1] == "default")
-    );
     assert!(
         spec.args
             .iter()
@@ -369,10 +364,10 @@ fn permission_prompt_tool_uses_sdk_argv_order_after_model() {
             .position(|arg| arg == needle)
             .unwrap_or_else(|| panic!("missing {needle}: {:?}", spec.args))
     };
-    let model = position("--model");
+    let model = position("--model=claude-sonnet-4-5");
     let prompt_tool = position("--permission-prompt-tool=stdio");
-    let resume = position("--resume");
-    let permission_mode = position("--permission-mode");
+    let resume = position(&format!("--resume={SESSION_ID}"));
+    let permission_mode = position("--permission-mode=default");
     assert!(model < prompt_tool, "{:?}", spec.args);
     assert!(prompt_tool < resume, "{:?}", spec.args);
     assert!(prompt_tool < permission_mode, "{:?}", spec.args);
@@ -1507,8 +1502,8 @@ async fn fresh_session_id_uses_verified_session_id_flag() {
         .expect("spec");
     assert!(
         spec.args
-            .windows(2)
-            .any(|window| window[0] == "--session-id" && window[1] == SESSION_ID)
+            .iter()
+            .any(|arg| *arg == format!("--session-id={SESSION_ID}"))
     );
     let mut session = ClaudeAgentSession::start(spec).await.expect("start");
     session.send_prompt("fresh").await.expect("prompt");
@@ -1538,8 +1533,8 @@ async fn resume_uses_verified_resume_flag_and_captures_session_id() {
         .expect("spec");
     assert!(
         spec.args
-            .windows(2)
-            .any(|window| window[0] == "--resume" && window[1] == SESSION_ID)
+            .iter()
+            .any(|arg| *arg == format!("--resume={SESSION_ID}"))
     );
     let mut session = ClaudeAgentSession::start(spec).await.expect("start");
     session.send_prompt("resume").await.expect("prompt");
@@ -1874,12 +1869,14 @@ async fn dropped_first_prompt_then_steer_preserves_submission_order() {
         .collect::<Vec<_>>();
     assert_eq!(user_frames.len(), 2, "recorded stdin frames: {stdin:?}");
     assert_eq!(
-        user_frames[0]["message"]["content"].as_str().map(str::len),
+        user_frames[0]["message"]["content"][0]["text"]
+            .as_str()
+            .map(str::len),
         Some(4 * 1024 * 1024),
         "the dropped large prompt must remain first: {user_frames:?}"
     );
     assert_eq!(
-        user_frames[1]["message"]["content"].as_str(),
+        user_frames[1]["message"]["content"][0]["text"].as_str(),
         Some("steer after drop"),
         "the steer must not overtake the first prompt: {user_frames:?}"
     );

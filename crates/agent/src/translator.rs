@@ -60,6 +60,49 @@ pub struct ClaudeEventTranslator {
     successor_output_evidence: Option<SuccessorOutputEvidence>,
     retired_canceled_turns: Vec<RetiredCanceledTurn>,
     canceled_tool_evidence: VecDeque<(String, u64)>,
+    /// Results so far (upstream `completedResultTurns`): only the first one's whole-request
+    /// totals describe the context window.
+    completed_result_turns: u64,
+}
+
+/// The context window a result's turn used (upstream `buildResultUsage`): the last usage
+/// iteration's total (`readActiveUsageTokens`), else, for the session's first result only, the
+/// result's whole-request totals (`readLegacyResultUsageTokens`), which later results sum over
+/// every request of the turn.
+fn result_context_window_used_tokens(
+    usage: &BTreeMap<String, Value>,
+    first_result: bool,
+) -> Option<f64> {
+    let active = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|iterations| iterations.iter().rev().find_map(Value::as_object))
+        .and_then(|iteration| usage_token_total(|key| iteration.get(key)));
+    active.or_else(|| {
+        first_result
+            .then(|| usage_token_total(|key| usage.get(key)))
+            .flatten()
+    })
+}
+
+/// Upstream `readUsageTokenTotal`: input, cache creation, cache read and output tokens, or
+/// nothing when they add up to zero.
+fn usage_token_total<'a>(field: impl Fn(&str) -> Option<&'a Value>) -> Option<f64> {
+    let total: f64 = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .into_iter()
+    .map(|key| {
+        field(key)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+    })
+    .sum();
+    (total > 0.0).then_some(total)
 }
 
 #[derive(Debug)]
@@ -432,6 +475,7 @@ impl ClaudeEventTranslator {
             successor_output_evidence: None,
             retired_canceled_turns: Vec::new(),
             canceled_tool_evidence: VecDeque::new(),
+            completed_result_turns: 0,
         }
     }
 
@@ -2184,6 +2228,10 @@ impl ClaudeEventTranslator {
     }
 
     fn translate_result(&mut self, result: &ClaudeResultMessage) -> Vec<AgentStreamEvent> {
+        // Upstream counts every result (in a `finally`), failed or suppressed ones too, with or
+        // without usage: only the session's first result reports its own totals as the context.
+        let first_result = self.completed_result_turns == 0;
+        self.completed_result_turns += 1;
         let transition = self.classify_result(result);
         let mut events = self.ensure_thread(&result.session_id);
         let failed = !result.subtype.is_success() || result.is_error;
@@ -2458,9 +2506,7 @@ impl ClaudeEventTranslator {
             output_tokens: usage.get("output_tokens").and_then(Value::as_f64),
             total_cost_usd: result.total_cost_usd,
             context_window_max_tokens: None,
-            context_window_used_tokens: usage
-                .get("context_window_used_tokens")
-                .and_then(Value::as_f64),
+            context_window_used_tokens: result_context_window_used_tokens(usage, first_result),
         });
         events.push(AgentStreamEvent::TurnCompleted {
             provider: PROVIDER.to_string(),
@@ -3376,7 +3422,9 @@ impl ClaudeEventTranslator {
                         status: ToolCallStatus::Canceled,
                         error: Value::Null,
                     },
-                    turn_id.clone(),
+                    // Every update of a call carries the turn it started in, so a client
+                    // folding updates by call and turn folds this one into its row.
+                    tool.turn_id.clone().or_else(|| turn_id.clone()),
                 ));
             }
         }
@@ -3583,7 +3631,8 @@ impl ClaudeEventTranslator {
                     Value::Null
                 },
             },
-            None,
+            // The turn the call started in, as its running updates carried it.
+            entry.turn_id.clone(),
         ))
     }
 }
@@ -4195,6 +4244,51 @@ mod tests {
         result_message(ClaudeResultSubtype::ErrorDuringExecution, true)
     }
 
+    fn completed_context_tokens(events: &[AgentStreamEvent]) -> Option<f64> {
+        events.iter().find_map(|event| match event {
+            AgentStreamEvent::TurnCompleted { usage, .. } => usage
+                .as_ref()
+                .and_then(|usage| usage.context_window_used_tokens),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn only_the_sessions_first_result_reports_its_totals_as_context_even_after_a_failure() {
+        let usage: BTreeMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "input_tokens": 100,
+            "output_tokens": 20,
+        }))
+        .expect("usage");
+
+        // A failed first result still counts as the first.
+        let mut translator = ClaudeEventTranslator::new();
+        translator.turn_open = true;
+        let mut failure = error_result();
+        failure.usage = Some(usage.clone());
+        let _ = translator.translate_result(&failure);
+        let mut success = success_result();
+        success.uuid = "result-second".to_string();
+        success.user_message_uuid = Some("turn-second".to_string());
+        success.user_message_uuids = vec!["turn-second".to_string()];
+        success.usage = Some(usage.clone());
+        translator.turn_open = true;
+        let completed = translator.translate_result(&success);
+        assert_eq!(completed_context_tokens(&completed), None, "{completed:?}");
+
+        // A successful first result reports its totals.
+        let mut translator = ClaudeEventTranslator::new();
+        translator.turn_open = true;
+        let mut first = success_result();
+        first.usage = Some(usage);
+        let completed = translator.translate_result(&first);
+        assert_eq!(
+            completed_context_tokens(&completed),
+            Some(120.0),
+            "{completed:?}"
+        );
+    }
+
     fn success_result() -> ClaudeResultMessage {
         result_message(ClaudeResultSubtype::Success, false)
     }
@@ -4769,6 +4863,35 @@ mod tests {
         ));
         let finished = translator.translate_frame(&tool_result_frame(new_id, false));
         assert_eq!(tool_events(&finished), vec![ToolCallStatus::Completed]);
+    }
+
+    /// A client folds a call's updates by call id and turn (upstream `agentToolCallIdentity`),
+    /// so its completion and its cancellation carry the turn the call started in.
+    #[test]
+    fn a_tool_calls_settling_updates_carry_the_turn_it_started_in() {
+        let mut translator = ClaudeEventTranslator::new();
+        let done = "toolu-settles-in-turn";
+        let started =
+            translator.translate_frame(&assistant_tool_frame_for_turn(done, "a", "turn-tools"));
+        assert!(tool_event_has_turn(
+            &started,
+            done,
+            ToolCallStatus::Running,
+            "turn-tools"
+        ));
+        let finished = translator.translate_frame(&tool_result_frame(done, false));
+        assert!(
+            tool_event_has_turn(&finished, done, ToolCallStatus::Completed, "turn-tools"),
+            "{finished:?}"
+        );
+
+        let open = "toolu-canceled-in-turn";
+        let _ = translator.translate_frame(&assistant_tool_frame_for_turn(open, "b", "turn-tools"));
+        let canceled = translator.fail_open_tools(INTERRUPTED_TURN_REASON, None);
+        assert!(
+            tool_event_has_turn(&canceled, open, ToolCallStatus::Canceled, "turn-tools"),
+            "{canceled:?}"
+        );
     }
 
     #[test]

@@ -1,14 +1,17 @@
 use crate::error::{ClaudeControlError, ClaudeError};
+use crate::launch::{ClaudeFlagSettings, ClaudePermissionMode};
 use crate::wire::{
-    ClaudeCancelAsyncMessageRequest, ClaudeControlRequest, ClaudeControlRequestInner,
-    ClaudeControlResponsePayload, ClaudeControlResponseSuccess, ClaudeInitializeRequest,
-    ClaudeInterruptRequest, ClaudeOutboundFrame, ClaudeWireCodec, json_map_to_btree,
+    ClaudeApplyFlagSettingsRequest, ClaudeCancelAsyncMessageRequest, ClaudeControlRequest,
+    ClaudeControlRequestInner, ClaudeControlResponsePayload, ClaudeControlResponseSuccess,
+    ClaudeInitializeRequest, ClaudeInterruptRequest, ClaudeOutboundFrame, ClaudeSetModelRequest,
+    ClaudeSetPermissionModeRequest, ClaudeWireCodec, json_map_to_btree,
 };
 use paseo_protocol::AgentPermissionResponse;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -106,6 +109,9 @@ pub(crate) enum PendingControlKind {
     Initialize,
     Interrupt,
     CancelAsyncMessage,
+    SetPermissionMode,
+    SetModel,
+    ApplyFlagSettings,
 }
 
 impl PendingControlKind {
@@ -114,9 +120,18 @@ impl PendingControlKind {
             Self::Initialize => "req-init",
             Self::Interrupt => "req-int",
             Self::CancelAsyncMessage => "req-cancel",
+            Self::SetPermissionMode => "req-mode",
+            Self::SetModel => "req-model",
+            Self::ApplyFlagSettings => "req-flags",
         }
     }
 }
+
+/// Default deadline for the session-configuration control requests
+/// (`set_permission_mode`, `set_model`, `apply_flag_settings`). The SDK itself
+/// waits without a deadline; paseo-rs bounds the wait like upstream bounds its
+/// interrupt (`INTERRUPT_SESSION_TIMEOUT_MS`).
+pub const DEFAULT_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct PendingHostControl {
     kind: PendingControlKind,
@@ -588,6 +603,124 @@ impl ClaudeControlClient {
             self.notify_lifecycle(ControlLifecycleEvent::InterruptFailed(request_id.clone()));
         }
         result.map_err(ClaudeError::Control)
+    }
+
+    /// Send a host control request and wait at most `deadline` for its
+    /// response. On expiry the pending request is dropped and a
+    /// `control_cancel_request` is written, as the SDK does when a request's
+    /// abort signal fires; a late response is then ignored as unknown.
+    async fn send_request_with_timeout(
+        &self,
+        kind: PendingControlKind,
+        inner: ClaudeControlRequestInner,
+        deadline: Duration,
+    ) -> Result<ClaudeControlResponseSuccess, ClaudeError> {
+        let subtype = inner.subtype().to_string();
+        let (request_id, receiver) = {
+            let mut state = lock_control(&self.state);
+            state.register_host(kind, None)?
+        };
+        let request = ClaudeControlRequest {
+            request_id: request_id.clone(),
+            request: inner,
+        };
+        if let Err(error) = self
+            .write_frame(&ClaudeOutboundFrame::ControlRequest(request))
+            .await
+        {
+            let _ = lock_control(&self.state).cancel_host(&request_id);
+            return Err(error);
+        }
+        match tokio::time::timeout(deadline, receiver).await {
+            Ok(result) => result
+                .map_err(|_| {
+                    ClaudeError::Control(ClaudeControlError::ChannelClosed {
+                        request_id: request_id.clone(),
+                        reason: "response waiter was dropped".to_string(),
+                    })
+                })?
+                .map_err(ClaudeError::Control),
+            Err(_) => {
+                let still_pending = lock_control(&self.state).cancel_host(&request_id).is_some();
+                if still_pending {
+                    // Best effort: the CLI may already be gone.
+                    let _ = self.enqueue_frame(&ClaudeOutboundFrame::ControlCancelRequest {
+                        request_id: request_id.clone(),
+                    });
+                }
+                Err(ClaudeError::Control(ClaudeControlError::Timeout {
+                    request_id,
+                    subtype,
+                    timeout_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+                }))
+            }
+        }
+    }
+
+    /// `Query.setPermissionMode(mode)`. Live: no restart.
+    pub async fn set_permission_mode(
+        &self,
+        mode: ClaudePermissionMode,
+        deadline: Duration,
+    ) -> Result<(), ClaudeError> {
+        self.send_request_with_timeout(
+            PendingControlKind::SetPermissionMode,
+            ClaudeControlRequestInner::SetPermissionMode(ClaudeSetPermissionModeRequest {
+                mode: mode.as_str().to_string(),
+                extra: Map::new(),
+            }),
+            deadline,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `Query.setModel(model)`. `None` (or a blank id, which upstream
+    /// normalizes to `undefined`) selects Claude Code's default model.
+    pub async fn set_model(
+        &self,
+        model: Option<&str>,
+        deadline: Duration,
+    ) -> Result<(), ClaudeError> {
+        let model = model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(ToOwned::to_owned);
+        self.send_request_with_timeout(
+            PendingControlKind::SetModel,
+            ClaudeControlRequestInner::SetModel(ClaudeSetModelRequest {
+                model,
+                extra: Map::new(),
+            }),
+            deadline,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `Query.applyFlagSettings(settings)`: merge `effortLevel`, `fastMode`
+    /// and/or `ultracode` into the live session's flag settings layer.
+    pub async fn apply_flag_settings(
+        &self,
+        settings: &ClaudeFlagSettings,
+        deadline: Duration,
+    ) -> Result<(), ClaudeError> {
+        if settings.is_empty() {
+            return Err(ClaudeError::InvalidState {
+                expected: "at least one flag setting to apply",
+                actual: "an empty settings object".to_string(),
+            });
+        }
+        self.send_request_with_timeout(
+            PendingControlKind::ApplyFlagSettings,
+            ClaudeControlRequestInner::ApplyFlagSettings(ClaudeApplyFlagSettingsRequest {
+                settings: settings.to_json_map(),
+                extra: Map::new(),
+            }),
+            deadline,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn initialize(&self) -> Result<ClaudeInitializeResponse, ClaudeError> {
