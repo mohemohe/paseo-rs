@@ -719,15 +719,15 @@ fn make_fifo(path: &Path) {
     assert!(status.success(), "mkfifo {} failed", path.display());
 }
 
-/// A Claude command that runs the fake CLI, but holds a session launch (not the version
-/// probe) until the test writes to `release`, after announcing the launch on `started`.
+/// Let version and model discovery probes through. Only the session launch should
+/// announce itself on `started` and wait for the test to write to `release`.
 #[cfg(unix)]
 fn write_gated_claude(dir: &Path, fake_claude: &Path, started: &Path, release: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = format!(
         "#!/bin/sh\n\
          for arg in \"$@\"; do\n\
-           if [ \"$arg\" = \"--version\" ]; then exec '{fake}' \"$@\"; fi\n\
+           case \"$arg\" in --version|--no-session-persistence) exec '{fake}' \"$@\" ;; esac\n\
          done\n\
          printf started > '{started}'\n\
          read release < '{release}'\n\
