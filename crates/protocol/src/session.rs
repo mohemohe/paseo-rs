@@ -562,6 +562,52 @@ pub enum SessionInboundMessage {
     ResumeAgent(Box<ResumeAgentRequestPayload>),
     #[serde(rename = "refresh_agent_request")]
     RefreshAgent(Box<RefreshAgentRequestPayload>),
+    #[serde(rename = "agent.provider_subagents.list.request")]
+    ListProviderSubagents {
+        request_id: String,
+        parent_agent_id: String,
+    },
+    #[serde(rename = "agent.provider_subagents.timeline.get.request")]
+    FetchProviderSubagentTimeline {
+        request_id: String,
+        parent_agent_id: String,
+        subagent_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        direction: Option<AgentTimelineDirection>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        cursor: Option<AgentTimelineCursor>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        limit: Option<u64>,
+    },
+    #[serde(rename = "agent.detach.request")]
+    DetachAgent {
+        request_id: String,
+        agent_id: String,
+    },
+    #[serde(rename = "agent.background_work.list.request")]
+    ListBackgroundWork {
+        request_id: String,
+        agent_id: String,
+    },
+    #[serde(rename = "agent.background_work.stop.request")]
+    StopBackgroundWork {
+        request_id: String,
+        agent_id: String,
+        item_id: String,
+        stop_token: String,
+    },
     #[serde(rename = "archive_agent_request")]
     ArchiveAgent {
         request_id: String,
@@ -838,6 +884,30 @@ pub enum SessionOutboundMessage {
     SetAgentFeatureResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent.config.apply.response")]
     AgentConfigApplyResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent.provider_subagents.list.response")]
+    ProviderSubagentListResponse {
+        payload: Box<ProviderSubagentListResponsePayload>,
+    },
+    #[serde(rename = "agent.provider_subagents.timeline.get.response")]
+    ProviderSubagentTimelineResponse {
+        payload: Box<ProviderSubagentTimelineResponsePayload>,
+    },
+    #[serde(rename = "agent.background_work.list.response")]
+    AgentBackgroundWorkListResponse {
+        payload: Box<AgentBackgroundWorkListResponsePayload>,
+    },
+    #[serde(rename = "agent.background_work.stop.response")]
+    AgentBackgroundWorkStopResponse {
+        payload: Box<AgentBackgroundWorkStopResponsePayload>,
+    },
+    #[serde(rename = "agent.provider_subagents.update")]
+    ProviderSubagentUpdate {
+        payload: Box<ProviderSubagentUpdatePayload>,
+    },
+    #[serde(rename = "agent.background_work.update")]
+    AgentBackgroundWorkUpdate {
+        payload: Box<AgentBackgroundWorkUpdatePayload>,
+    },
     #[serde(rename = "agent.detach.response")]
     AgentDetachResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent_archived")]
@@ -3073,6 +3143,11 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "send_agent_message_request"
                         | "resume_agent_request"
                         | "refresh_agent_request"
+                        | "agent.provider_subagents.list.request"
+                        | "agent.provider_subagents.timeline.get.request"
+                        | "agent.detach.request"
+                        | "agent.background_work.list.request"
+                        | "agent.background_work.stop.request"
                         | "archive_agent_request"
                         | "update_agent_request"
                         | "cancel_agent_request"
@@ -3166,6 +3241,12 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "set_agent_thinking_response"
                     | "set_agent_feature_response"
                     | "agent.config.apply.response"
+                    | "agent.provider_subagents.list.response"
+                    | "agent.provider_subagents.timeline.get.response"
+                    | "agent.background_work.list.response"
+                    | "agent.background_work.stop.response"
+                    | "agent.provider_subagents.update"
+                    | "agent.background_work.update"
                     | "agent.detach.response"
                     | "agent_archived"
                     | "update_agent_response"
@@ -3475,6 +3556,11 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::ListProviderSubagents { request_id, .. }
+        | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
+        | SessionInboundMessage::DetachAgent { request_id, .. }
+        | SessionInboundMessage::ListBackgroundWork { request_id, .. }
+        | SessionInboundMessage::StopBackgroundWork { request_id, .. }
         | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)

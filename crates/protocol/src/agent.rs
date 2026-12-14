@@ -1,6 +1,9 @@
 //! Agent wire types for the native MVP subset.
 
 use crate::json::{OptionalNullable, RequiredNullable};
+use crate::timeline::{
+    AgentTimelineCursor, AgentTimelineDirection, AgentTimelineSeqRange, AgentTimelineWindow,
+};
 use crate::validated::{NonEmptyString, TrimmedNonEmptyString, UuidString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -2005,6 +2008,37 @@ pub struct ProviderSwitchContext {
     pub omitted_reasons: Option<Vec<String>>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentState {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_subagent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub status: ProviderSubagentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBackgroundTask {
+    pub task_id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub can_stop: bool,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum AgentStreamEvent {
@@ -2120,6 +2154,50 @@ pub enum AgentStreamEvent {
         )]
         notification: Option<AttentionNotification>,
     },
+    #[serde(rename = "usage_updated")]
+    UsageUpdated {
+        provider: String,
+        usage: AgentUsage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    #[serde(rename = "mode_changed")]
+    ModeChanged {
+        provider: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        current_mode_id: Option<String>,
+        available_modes: Vec<AgentMode>,
+    },
+    #[serde(rename = "provider_subagent_upserted")]
+    ProviderSubagentUpserted {
+        provider: String,
+        subagent: ProviderSubagentState,
+    },
+    #[serde(rename = "provider_subagent_timeline")]
+    ProviderSubagentTimeline {
+        provider: String,
+        subagent_id: String,
+        item: AgentTimelineItem,
+    },
+    #[serde(rename = "background_work_changed")]
+    BackgroundWorkChanged {
+        provider: String,
+        items: Vec<ProviderBackgroundTask>,
+    },
+}
+
+impl AgentStreamEvent {
+    /// Provider state changes consumed by the daemon and excluded from `agent_stream`.
+    pub fn is_internal_provider_event(&self) -> bool {
+        matches!(
+            self,
+            Self::UsageUpdated { .. }
+                | Self::ModeChanged { .. }
+                | Self::ProviderSubagentUpserted { .. }
+                | Self::ProviderSubagentTimeline { .. }
+                | Self::BackgroundWorkChanged { .. }
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -2230,6 +2308,34 @@ enum AgentStreamEventWire {
             deserialize_with = "crate::json::deserialize_optional_nonnull"
         )]
         notification: Option<AttentionNotification>,
+    },
+    #[serde(rename = "usage_updated")]
+    UsageUpdated {
+        provider: String,
+        usage: AgentUsage,
+        turn_id: Option<String>,
+    },
+    #[serde(rename = "mode_changed")]
+    ModeChanged {
+        provider: String,
+        current_mode_id: Option<String>,
+        available_modes: Vec<AgentMode>,
+    },
+    #[serde(rename = "provider_subagent_upserted")]
+    ProviderSubagentUpserted {
+        provider: String,
+        subagent: ProviderSubagentState,
+    },
+    #[serde(rename = "provider_subagent_timeline")]
+    ProviderSubagentTimeline {
+        provider: String,
+        subagent_id: String,
+        item: AgentTimelineItem,
+    },
+    #[serde(rename = "background_work_changed")]
+    BackgroundWorkChanged {
+        provider: String,
+        items: Vec<ProviderBackgroundTask>,
     },
 }
 
@@ -3953,4 +4059,215 @@ pub struct FetchAgentsResponsePayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub sync: Option<DirectorySyncMetadata>,
+}
+
+// Keep the public Option fields while requiring an explicit value or null.
+fn deserialize_nullable_string<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    RequiredNullable::<String>::deserialize(d).map(RequiredNullable::into_option)
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderSubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentDescriptor {
+    pub id: String,
+    pub parent_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_subagent_id: Option<String>,
+    pub provider: String,
+    #[serde(deserialize_with = "deserialize_nullable_string")]
+    pub title: Option<String>,
+    #[serde(deserialize_with = "deserialize_nullable_string")]
+    pub description: Option<String>,
+    pub status: ProviderSubagentStatus,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(deserialize_with = "deserialize_nullable_string")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBackgroundWorkItem {
+    pub id: String,
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_nullable_string")]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub command: Option<String>,
+    pub started_at: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub can_stop: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentListResponsePayload {
+    pub request_id: String,
+    pub parent_agent_id: String,
+    pub subagents: Vec<ProviderSubagentDescriptor>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderSubagentTimelineProjection {
+    Projected,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentTimelineRow {
+    pub item: AgentTimelineItem,
+    pub timestamp: String,
+    pub seq: u64,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub seq_start: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub seq_end: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_seq_ranges: Option<Vec<AgentTimelineSeqRange>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentTimelineResponsePayload {
+    pub request_id: String,
+    pub parent_agent_id: String,
+    pub subagent_id: String,
+    pub provider: RequiredNullable<String>,
+    pub direction: AgentTimelineDirection,
+    pub epoch: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub projection: Option<ProviderSubagentTimelineProjection>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub start_cursor: OptionalNullable<AgentTimelineCursor>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub end_cursor: OptionalNullable<AgentTimelineCursor>,
+    pub reset: bool,
+    pub stale_cursor: bool,
+    pub gap: bool,
+    pub window: AgentTimelineWindow,
+    pub has_older: bool,
+    pub has_newer: bool,
+    pub rows: Vec<ProviderSubagentTimelineRow>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBackgroundWorkListResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub items: Vec<AgentBackgroundWorkItem>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBackgroundWorkStopResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub item_id: String,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBackgroundWorkUpdatePayload {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub agent_id: String,
+    pub items: Vec<AgentBackgroundWorkItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ProviderSubagentUpdatePayload {
+    Upsert {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        subagent: ProviderSubagentDescriptor,
+    },
+    Timeline {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        parent_agent_id: String,
+        subagent_id: String,
+        provider: String,
+        item: AgentTimelineItem,
+        timestamp: String,
+        seq: u64,
+        epoch: String,
+    },
+    Remove {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+        parent_agent_id: String,
+        subagent_id: String,
+    },
 }

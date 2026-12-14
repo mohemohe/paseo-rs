@@ -14,11 +14,13 @@ pub use client::{
 pub use requests::{
     agent_config_apply_request, agent_fork_context_request, archive_workspace_request,
     checkout_commit_request, checkout_pr_status_request, checkout_pull_request,
-    checkout_push_request, checkout_status_request, list_provider_models_request,
-    list_provider_modes_request, project_list_request, provider_controls_list_request,
-    providers_snapshot_request, refresh_agent_request, resume_agent_request,
-    set_agent_mode_request, set_agent_model_request, set_agent_thinking_request,
-    usage_list_reports_request, workspace_archive_undo_request, workspace_clear_attention_request,
+    checkout_push_request, checkout_status_request, detach_agent_request,
+    fetch_provider_subagent_timeline_request, list_background_work_request,
+    list_provider_models_request, list_provider_modes_request, list_provider_subagents_request,
+    project_list_request, provider_controls_list_request, providers_snapshot_request,
+    refresh_agent_request, resume_agent_request, set_agent_mode_request, set_agent_model_request,
+    set_agent_thinking_request, stop_background_work_request, usage_list_reports_request,
+    workspace_archive_undo_request, workspace_clear_attention_request,
     workspace_label_assignment_set_request, workspace_label_list_request,
     workspace_mark_unread_request, workspace_pin_set_request, workspace_title_set_request,
 };
