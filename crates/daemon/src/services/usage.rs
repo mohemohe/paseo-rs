@@ -1,0 +1,1178 @@
+//! `usage.list_reports` for the built-in Claude usage source.
+//!
+//! Ported from upstream v0.20.3 `plugins/claude-usage-source` (`discover`,
+//! `fetchUsage`, window mapping, 429 waits) and the host's
+//! `UsageSourceRegistry` (`fetchId`, `freshFor`, `scheduledBackoff`, the
+//! transient-backoff grace and `lastSuccessful` history), for the daemon-wide
+//! (global) scope and the local Claude Code login only.
+//!
+//! The login and the HTTP calls go through [`ClaudeUsageBackend`], so tests
+//! inject a fake and never read real credentials or reach the network.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use paseo_core::config::read_persisted_config;
+use paseo_protocol::json::OptionalNullable;
+use paseo_protocol::{
+    AvailableUsageReport, IsoDateTimeString, OtherStatusPayload, SessionEventSubscription,
+    SessionOutboundMessage, TaggedAvailableUsageReport, UsageAccount, UsageBalance,
+    UsageBalanceUnit, UsageDetail, UsageEntryReport, UsageErrorReport, UsageLastSuccessful,
+    UsageLoginError, UsageLoginErrorReport, UsageProblem, UsageRefreshDeferred, UsageReportEntry,
+    UsageTone, UsageWindow,
+};
+use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
+
+use super::events::EventSources;
+use crate::integrations::{ClaudeCredentials, ClaudeUsageBackend, sha256_hex};
+use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
+use crate::services::workspace::iso8601_to_unix_ms;
+
+/// Upstream `CLAUDE_USAGE_CACHE_TTL_MS`.
+const CLAUDE_USAGE_CACHE_TTL_MS: i64 = 15 * 60_000;
+/// Upstream `ERROR_RETRY_MS`.
+const ERROR_RETRY_MS: i64 = 30_000;
+/// Upstream `TRANSIENT_BACKOFF_GRACE_MS`.
+const TRANSIENT_BACKOFF_GRACE_MS: i64 = 30 * 60_000;
+/// Upstream `WAIT_FLOOR_MS` (rate-limit.ts).
+const RATE_LIMIT_WAIT_FLOOR_MS: [i64; 4] = [5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000];
+/// Upstream `MAX_WAIT_MS`.
+const RATE_LIMIT_MAX_WAIT_MS: i64 = 60 * 60_000;
+const SOURCE_ID: &str = "claude";
+const SOURCE_LABEL: &str = "Claude";
+/// Upstream `plugins/claude-usage-source/icon.svg` (v0.20.3, Apache-2.0; see
+/// docs/third-party-notices.md), which upstream's server inlines as every Claude entry's `icon`.
+const SOURCE_ICON: &str = include_str!("../../assets/claude-usage-icon.svg");
+const HARNESS_LABEL: &str = "Claude";
+const REFRESHED_BY: &str = "claude";
+/// Upstream `UsageSession.handleListReports` when `daemon.usage.enabled` is false.
+pub(crate) const USAGE_OFF_MESSAGE: &str = "Usage is off on this host.";
+
+struct CachedEntry {
+    entry: UsageReportEntry,
+    stale_at_ms: i64,
+}
+
+struct Backoff {
+    started_at_ms: i64,
+    retry_at_ms: i64,
+    report: UsageEntryReport,
+}
+
+struct LoginWait {
+    until_ms: i64,
+    strikes: usize,
+}
+
+#[derive(Default)]
+struct UsageState {
+    cache: HashMap<String, CachedEntry>,
+    successful: HashMap<String, UsageLastSuccessful>,
+    failures: HashMap<String, u32>,
+    backoff: HashMap<String, Backoff>,
+    waits: HashMap<String, LoginWait>,
+}
+
+struct UsageInner {
+    paseo_home: PathBuf,
+    backend: Arc<dyn ClaudeUsageBackend>,
+    events: Arc<EventSources>,
+    state: Mutex<UsageState>,
+    fetch_lock: AsyncMutex<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct UsageService {
+    inner: Arc<UsageInner>,
+}
+
+/// One discovered login (upstream `UsageAccount` + its credentials).
+struct Login {
+    id: String,
+    cache_key: String,
+    login_key: String,
+    credentials: ClaudeCredentials,
+}
+
+impl UsageService {
+    pub(crate) fn new(
+        paseo_home: PathBuf,
+        backend: Arc<dyn ClaudeUsageBackend>,
+        events: Arc<EventSources>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(UsageInner {
+                paseo_home,
+                backend,
+                events,
+                state: Mutex::new(UsageState::default()),
+                fetch_lock: AsyncMutex::new(()),
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, UsageState> {
+        self.inner.state.lock().expect("usage state mutex poisoned")
+    }
+
+    /// Upstream `isEnabled`: `daemon.usage.enabled !== false`.
+    fn is_enabled(&self) -> bool {
+        read_persisted_config(&self.inner.paseo_home, true)
+            .ok()
+            .and_then(|config| config.daemon)
+            .and_then(|daemon| daemon.usage)
+            .and_then(|usage| usage.enabled)
+            != Some(false)
+    }
+
+    /// Upstream `listUsageReports`: every report the request selects, each
+    /// passed to `on_report` as it resolves. `Err` is the response's `error`.
+    ///
+    /// `agent` is the request's `agentId` and whether that agent is live.
+    /// Upstream rejects an unknown agent and reports a live one's
+    /// session-scoped logins (`listAgentReports`); session scopes are not
+    /// modelled here, so a live agent gets no reports rather than the host's.
+    pub(crate) async fn list_reports(
+        &self,
+        report_ids: Option<&[String]>,
+        agent: Option<(&str, bool)>,
+        force_refresh: bool,
+        mut on_report: impl FnMut(UsageReportEntry),
+    ) -> Result<(), String> {
+        if !self.is_enabled() {
+            return Err(USAGE_OFF_MESSAGE.to_owned());
+        }
+        if agent.is_some() && report_ids.is_some() {
+            return Err("agentId and reportIds cannot be combined".to_owned());
+        }
+        if let Some((agent_id, live)) = agent {
+            return if live {
+                Ok(())
+            } else {
+                Err(format!("Unknown agent: {agent_id}"))
+            };
+        }
+        let backend = self.inner.backend.clone();
+        let credentials = tokio::task::spawn_blocking(move || backend.read_credentials())
+            .await
+            .ok()
+            .flatten();
+        let Some(credentials) = credentials else {
+            return Ok(());
+        };
+        let login = discover_login(credentials, unix_time_ms());
+        if let Some(ids) = report_ids
+            && !ids.iter().any(|id| id == &login.id)
+        {
+            return Ok(());
+        }
+        let entry = self.fetch_entry(&login, force_refresh).await;
+        on_report(entry);
+        Ok(())
+    }
+
+    /// Upstream `fetchId` for one login.
+    async fn fetch_entry(&self, login: &Login, force_refresh: bool) -> UsageReportEntry {
+        let _guard = self.inner.fetch_lock.lock().await;
+        let now = unix_time_ms();
+        {
+            let mut state = self.state();
+            if !force_refresh
+                && let Some(cached) = state.cache.get(&login.cache_key)
+                && now < cached.stale_at_ms
+            {
+                return cached.entry.clone();
+            }
+            if !force_refresh
+                && let Some(backoff) = state.backoff.get(&login.cache_key)
+                && now < backoff.retry_at_ms
+                && now >= backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS
+            {
+                let retry_at_ms = backoff.retry_at_ms;
+                let promoted = failed_entry(
+                    &login.id,
+                    iso8601_utc_from_unix_ms(now),
+                    backoff.report.clone(),
+                    state.successful.get(&login.cache_key).cloned(),
+                );
+                state.cache.insert(
+                    login.cache_key.clone(),
+                    CachedEntry {
+                        entry: promoted.clone(),
+                        stale_at_ms: retry_at_ms,
+                    },
+                );
+                return promoted;
+            }
+        }
+
+        let fetched_at = iso8601_utc_from_unix_ms(unix_time_ms());
+        let report = self.fetch_usage(login).await;
+        let completed_ms = unix_time_ms();
+        let completed_at = iso8601_utc_from_unix_ms(completed_ms);
+
+        let mut state = self.state();
+        let scheduled = scheduled_backoff(&report, completed_ms);
+        let prior_successful = state.successful.get(&login.cache_key).cloned();
+        let backoff_started_at = scheduled.as_ref().map(|_| {
+            state
+                .backoff
+                .get(&login.cache_key)
+                .map_or(completed_ms, |backoff| backoff.started_at_ms)
+        });
+        // Upstream: a vendor backoff shortly after a success keeps showing that success.
+        let deferred = match (&scheduled, &prior_successful, backoff_started_at) {
+            (Some(scheduled), Some(prior), Some(started))
+                if completed_ms - started < TRANSIENT_BACKOFF_GRACE_MS =>
+            {
+                Some((scheduled.clone(), prior.clone()))
+            }
+            _ => None,
+        };
+        let transient = deferred.is_some();
+        let entry = match deferred {
+            Some(((reason, retry_at_ms), prior)) => UsageReportEntry {
+                successful_at: Some(prior.fetched_at.clone()),
+                refresh_deferred: Some(UsageRefreshDeferred {
+                    reason,
+                    retry_at: iso(retry_at_ms),
+                }),
+                ..base_entry(
+                    &login.id,
+                    fetched_at,
+                    UsageEntryReport::Available(prior.report.report),
+                )
+            },
+            None if matches!(report, UsageEntryReport::Available(_)) => UsageReportEntry {
+                successful_at: Some(completed_at.clone()),
+                ..base_entry(&login.id, fetched_at, report.clone())
+            },
+            None => failed_entry(&login.id, fetched_at, report.clone(), prior_successful),
+        };
+
+        if !transient && let UsageEntryReport::Available(available) = &report {
+            state.successful.insert(
+                login.cache_key.clone(),
+                UsageLastSuccessful {
+                    fetched_at: completed_at,
+                    report: TaggedAvailableUsageReport {
+                        status: Default::default(),
+                        report: available.clone(),
+                    },
+                },
+            );
+        }
+        match (scheduled, backoff_started_at) {
+            (Some((_, retry_at_ms)), Some(started_at_ms)) => {
+                state.backoff.insert(
+                    login.cache_key.clone(),
+                    Backoff {
+                        started_at_ms,
+                        retry_at_ms,
+                        report: report.clone(),
+                    },
+                );
+            }
+            _ => {
+                state.backoff.remove(&login.cache_key);
+            }
+        }
+        if matches!(report, UsageEntryReport::Error(_)) {
+            *state.failures.entry(login.cache_key.clone()).or_default() += 1;
+        } else {
+            state.failures.remove(&login.cache_key);
+        }
+        let stale_at_ms = completed_ms + fresh_for(&state, &login.cache_key, &entry, completed_ms);
+        state.cache.insert(
+            login.cache_key.clone(),
+            CachedEntry {
+                entry: entry.clone(),
+                stale_at_ms,
+            },
+        );
+        let grace_ends_at = transient
+            .then(|| {
+                state
+                    .backoff
+                    .get(&login.cache_key)
+                    .map(|backoff| backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS)
+            })
+            .flatten();
+        drop(state);
+        if let Some(grace_ends_at) = grace_ends_at {
+            self.schedule_grace_promotion(login.cache_key.clone(), entry.clone(), grace_ends_at);
+        }
+        entry
+    }
+
+    /// Upstream `syncBackoffTimer`: a deferred report that is still cached when
+    /// the grace window ends turns into the error it stands for, announced to
+    /// `status.usage_report_changed` subscribers.
+    fn schedule_grace_promotion(&self, cache_key: String, deferred: UsageReportEntry, at_ms: i64) {
+        let service = Arc::downgrade(&self.inner);
+        let delay = Duration::from_millis(u64::try_from(at_ms - unix_time_ms()).unwrap_or(0));
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(inner) = service.upgrade() else {
+                return;
+            };
+            let service = UsageService { inner };
+            let promoted = {
+                let mut state = service.state();
+                let now = unix_time_ms();
+                let Some(cached) = state.cache.get(&cache_key) else {
+                    return;
+                };
+                if cached.entry != deferred {
+                    return;
+                }
+                let Some(backoff) = state.backoff.get(&cache_key) else {
+                    return;
+                };
+                if now >= backoff.retry_at_ms {
+                    return;
+                }
+                let retry_at_ms = backoff.retry_at_ms;
+                let promoted = failed_entry(
+                    &deferred.id,
+                    iso8601_utc_from_unix_ms(now),
+                    backoff.report.clone(),
+                    state.successful.get(&cache_key).cloned(),
+                );
+                state.cache.insert(
+                    cache_key,
+                    CachedEntry {
+                        entry: promoted.clone(),
+                        stale_at_ms: retry_at_ms,
+                    },
+                );
+                promoted
+            };
+            service.announce(&promoted).await;
+        });
+    }
+
+    /// Sends `status: usage_report_changed` to every subscribed session.
+    async fn announce(&self, report: &UsageReportEntry) {
+        let Ok(payload) = OtherStatusPayload::usage_report_changed(report) else {
+            return;
+        };
+        for (ctx, tags) in self
+            .inner
+            .events
+            .recipients(SessionEventSubscription::StatusUsageReportChanged)
+        {
+            for tag in tags {
+                let mut payload = payload.clone();
+                if let Some(tag) = tag {
+                    payload
+                        .fields
+                        .insert("subscriptionId".to_owned(), Value::String(tag));
+                }
+                ctx.send_session(SessionOutboundMessage::OtherStatus {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Upstream `fetchUsage` for a Claude login.
+    async fn fetch_usage(&self, login: &Login) -> UsageEntryReport {
+        let credentials = &login.credentials;
+        let now = unix_time_ms();
+        if let Some(expires_at) = credentials.expires_at_ms
+            && expires_at <= now
+        {
+            return UsageEntryReport::Unavailable {
+                problem: UsageProblem::Expired {
+                    expires_at: iso(expires_at),
+                    refreshed_by: Some(REFRESHED_BY.to_owned()),
+                },
+            };
+        }
+        if let Some(wait) = self.state().waits.get(&login.login_key)
+            && wait.until_ms > now
+        {
+            return rate_limited(wait.until_ms);
+        }
+        let backend = self.inner.backend.clone();
+        let token = credentials.access_token.clone();
+        let response = tokio::task::spawn_blocking(move || backend.fetch("usage", &token))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return error_report(error),
+        };
+        if response.status == 429 {
+            let until = self.record_rate_limit(
+                &login.login_key,
+                response.retry_after.as_deref(),
+                unix_time_ms(),
+            );
+            return rate_limited(until);
+        }
+        if response.status == 401 || response.status == 403 {
+            return UsageEntryReport::Unavailable {
+                problem: UsageProblem::Rejected {
+                    status: i64::from(response.status),
+                    refreshed_by: Some(REFRESHED_BY.to_owned()),
+                },
+            };
+        }
+        if !(200..300).contains(&response.status) {
+            return error_report(format!("Claude usage API returned {}", response.status));
+        }
+        self.decay_rate_limit(&login.login_key);
+        let body: Value = match serde_json::from_str(&response.body) {
+            Ok(body) => body,
+            Err(error) => {
+                return error_report(format!("Claude usage response is not JSON: {error}"));
+            }
+        };
+        match parse_usage_response(&body) {
+            Ok(usage) => UsageEntryReport::Available(AvailableUsageReport {
+                plan_label: build_claude_plan(
+                    credentials.subscription_type.as_deref(),
+                    credentials.rate_limit_tier.as_deref(),
+                ),
+                observed_at: None,
+                windows: usage_windows(&usage),
+                balances: Some(extra_usage_balances(usage.extra_usage.as_ref())),
+                details: Some(extra_usage_details(usage.extra_usage.as_ref())),
+            }),
+            Err(error) => error_report(error),
+        }
+    }
+
+    /// Upstream `recordRateLimit` (without jitter): the time the login may
+    /// call the OAuth API again.
+    fn record_rate_limit(&self, login: &str, retry_after: Option<&str>, now: i64) -> i64 {
+        let mut state = self.state();
+        let strikes = state
+            .waits
+            .get(login)
+            .map_or(0, |wait| wait.strikes)
+            .saturating_add(1)
+            .min(RATE_LIMIT_WAIT_FLOOR_MS.len());
+        let floor = RATE_LIMIT_WAIT_FLOOR_MS[strikes - 1];
+        let wait = floor
+            .max(retry_after_ms(retry_after, now))
+            .min(RATE_LIMIT_MAX_WAIT_MS);
+        let until_ms = now + wait;
+        state
+            .waits
+            .insert(login.to_owned(), LoginWait { until_ms, strikes });
+        until_ms
+    }
+
+    /// Upstream `decayRateLimit`.
+    fn decay_rate_limit(&self, login: &str) {
+        let mut state = self.state();
+        let Some(wait) = state.waits.get_mut(login) else {
+            return;
+        };
+        wait.strikes = wait.strikes.saturating_sub(1);
+        wait.until_ms = 0;
+        if wait.strikes == 0 {
+            state.waits.remove(login);
+        }
+    }
+}
+
+fn iso(ms: i64) -> IsoDateTimeString {
+    IsoDateTimeString::new(iso8601_utc_from_unix_ms(ms))
+        .expect("the daemon's own timestamps are ISO datetimes")
+}
+
+fn rate_limited(until_ms: i64) -> UsageEntryReport {
+    UsageEntryReport::Error(UsageErrorReport {
+        error: "Rate limited by Claude.".to_owned(),
+        retry_at: Some(iso(until_ms)),
+    })
+}
+
+fn error_report(error: String) -> UsageEntryReport {
+    UsageEntryReport::Error(UsageErrorReport {
+        error,
+        retry_at: None,
+    })
+}
+
+/// Upstream `retryAfterMs`: seconds or an HTTP date; zero when absent.
+fn retry_after_ms(header: Option<&str>, now: i64) -> i64 {
+    let Some(header) = header.map(str::trim).filter(|value| !value.is_empty()) else {
+        return 0;
+    };
+    if let Ok(seconds) = header.parse::<f64>() {
+        return if seconds.is_finite() {
+            (seconds * 1_000.0).max(0.0) as i64
+        } else {
+            0
+        };
+    }
+    parse_http_date_ms(header).map_or(0, |at| (at - now).max(0))
+}
+
+/// IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`) to epoch milliseconds.
+fn parse_http_date_ms(value: &str) -> Option<i64> {
+    let mut parts = value.split_whitespace().skip(1);
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: u32 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    iso8601_to_unix_ms(&format!("{year:04}-{month:02}-{day:02}T{time}Z"))
+}
+
+/// Upstream `discover` for the local login: identified by its account and
+/// organization when the credentials carry them, otherwise by its locator.
+fn discover_login(credentials: ClaudeCredentials, now: i64) -> Login {
+    let fallback_key = sha256_hex(credentials.route.as_bytes());
+    let expired = credentials
+        .expires_at_ms
+        .is_some_and(|expires_at| expires_at <= now);
+    let local_key = match (&credentials.account_uuid, &credentials.organization_uuid) {
+        (Some(account), Some(organization)) if !expired => {
+            Some(format!("{account}.{organization}"))
+        }
+        _ => None,
+    };
+    let key = local_key.clone().unwrap_or(fallback_key);
+    let id = format!("{SOURCE_ID}:{key}");
+    // Upstream `loginKey`: the locator with sorted keys.
+    let login_key = sha256_hex(canonical_json(&credentials.route).as_bytes());
+    let cache_key = format!("{id}:{}", sha256_hex(credentials.route.as_bytes()));
+    Login {
+        id,
+        cache_key,
+        login_key,
+        credentials,
+    }
+}
+
+fn canonical_json(route: &str) -> String {
+    match serde_json::from_str::<BTreeMap<String, Value>>(route) {
+        Ok(object) => serde_json::to_string(&object).unwrap_or_else(|_| route.to_owned()),
+        Err(_) => route.to_owned(),
+    }
+}
+
+fn base_entry(id: &str, fetched_at: String, report: UsageEntryReport) -> UsageReportEntry {
+    UsageReportEntry {
+        id: id.to_owned(),
+        account: UsageAccount::default(),
+        fetched_at,
+        source_id: SOURCE_ID.to_owned(),
+        source_label: SOURCE_LABEL.to_owned(),
+        icon: Some(SOURCE_ICON.to_owned()),
+        default_enabled: None,
+        refresh: None,
+        report,
+        successful_at: None,
+        refresh_deferred: None,
+        last_successful: None,
+        login_errors: None,
+    }
+}
+
+/// A report whose only login failed: upstream `fetchWithFallback` keeps the
+/// failure as `report` and in `loginErrors`, plus the last success.
+fn failed_entry(
+    id: &str,
+    fetched_at: String,
+    report: UsageEntryReport,
+    last_successful: Option<UsageLastSuccessful>,
+) -> UsageReportEntry {
+    let login_error = match &report {
+        UsageEntryReport::Unavailable { problem } => Some(UsageLoginErrorReport::Unavailable {
+            problem: problem.clone(),
+        }),
+        UsageEntryReport::Error(error) => Some(UsageLoginErrorReport::Error(error.clone())),
+        UsageEntryReport::Available(_) | UsageEntryReport::NotFetched => None,
+    };
+    UsageReportEntry {
+        last_successful,
+        login_errors: login_error.map(|report| {
+            vec![UsageLoginError {
+                harness: HARNESS_LABEL.to_owned(),
+                report,
+            }]
+        }),
+        ..base_entry(id, fetched_at, report)
+    }
+}
+
+/// Upstream `scheduledBackoff`: `(reason, retryAt)` of an error with a future
+/// `retryAt`.
+fn scheduled_backoff(report: &UsageEntryReport, now: i64) -> Option<(String, i64)> {
+    let UsageEntryReport::Error(error) = report else {
+        return None;
+    };
+    let retry_at = iso8601_to_unix_ms(error.retry_at.as_ref()?.as_str())?;
+    (retry_at > now).then(|| (error.error.clone(), retry_at))
+}
+
+/// Upstream `freshFor`: how long a cached entry answers.
+fn fresh_for(state: &UsageState, cache_key: &str, entry: &UsageReportEntry, now: i64) -> i64 {
+    let ttl = CLAUDE_USAGE_CACHE_TTL_MS;
+    if let (UsageEntryReport::Available(_), Some(deferred)) =
+        (&entry.report, &entry.refresh_deferred)
+    {
+        let retry_at = iso8601_to_unix_ms(deferred.retry_at.as_str()).unwrap_or(now + ttl);
+        let grace_ends = state.backoff.get(cache_key).map_or(retry_at, |backoff| {
+            backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS
+        });
+        return (retry_at.min(grace_ends) - now).max(0);
+    }
+    let UsageEntryReport::Error(error) = &entry.report else {
+        return ttl;
+    };
+    let failures = state.failures.get(cache_key).copied().unwrap_or(1).max(1);
+    let backoff = ttl.min(ERROR_RETRY_MS.saturating_mul(1_i64 << (failures - 1).min(20)));
+    match error
+        .retry_at
+        .as_ref()
+        .and_then(|retry_at| iso8601_to_unix_ms(retry_at.as_str()))
+    {
+        Some(retry_at) => backoff.max(retry_at - now),
+        None => backoff,
+    }
+}
+
+/// Upstream `buildClaudePlan`.
+pub(crate) fn build_claude_plan(
+    subscription_type: Option<&str>,
+    rate_limit_tier: Option<&str>,
+) -> Option<String> {
+    let subscription_type = subscription_type.filter(|value| !value.is_empty())?;
+    let mut chars = subscription_type.chars();
+    let first = chars.next()?;
+    let label = format!("{}{}", first.to_uppercase(), chars.as_str());
+    let tier = rate_limit_tier.and_then(|tier| tier.split('_').next_back());
+    match tier {
+        Some(tier)
+            if tier.len() > 1
+                && tier[..tier.len() - 1].chars().all(|ch| ch.is_ascii_digit())
+                && tier.ends_with(['x', 'X']) =>
+        {
+            Some(format!("{label} {tier}"))
+        }
+        _ => Some(label),
+    }
+}
+
+/// Upstream `ClaudeUsageWindowSchema`.
+struct ClaudeWindow {
+    utilization: f64,
+    resets_at: Option<String>,
+}
+
+struct ExtraUsage {
+    is_enabled: Option<bool>,
+    monthly_limit: Option<f64>,
+    used_credits: Option<f64>,
+    currency: Option<String>,
+}
+
+struct ScopedLimit {
+    dimension: &'static str,
+    id: Option<String>,
+    name: String,
+    used_pct: Option<f64>,
+    resets_at: Option<String>,
+}
+
+struct ClaudeUsage {
+    five_hour: Option<ClaudeWindow>,
+    seven_day: Option<ClaudeWindow>,
+    legacy_scoped: Vec<ScopedLimit>,
+    limits: Vec<ScopedLimit>,
+    extra_usage: Option<ExtraUsage>,
+}
+
+/// zod `z.coerce.number().finite()`.
+fn api_number(value: &Value) -> Option<f64> {
+    let number = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) if text.trim().is_empty() => Some(0.0),
+        Value::String(text) => text.trim().parse().ok(),
+        Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+        Value::Null => Some(0.0),
+        _ => None,
+    }?;
+    number.is_finite().then_some(number)
+}
+
+/// `.nullish()` number: absent or null is `None`, anything else must coerce.
+fn nullish_number(object: &Value, key: &str) -> Result<Option<f64>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => api_number(value)
+            .map(Some)
+            .ok_or_else(|| format!("Claude usage response has an invalid {key}")),
+    }
+}
+
+fn nullish_string(object: &Value, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("Claude usage response has an invalid {key}")),
+    }
+}
+
+fn parse_window(body: &Value, key: &str) -> Result<Option<ClaudeWindow>, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(window @ Value::Object(_)) => Ok(Some(ClaudeWindow {
+            utilization: window
+                .get("utilization")
+                .and_then(api_number)
+                .ok_or_else(|| format!("Claude usage response has an invalid {key}"))?,
+            resets_at: nullish_string(window, "resets_at")?,
+        })),
+        Some(_) => Err(format!("Claude usage response has an invalid {key}")),
+    }
+}
+
+/// Upstream `ClaudeUsageResponseSchema.parse`.
+fn parse_usage_response(body: &Value) -> Result<ClaudeUsage, String> {
+    if !body.is_object() {
+        return Err("Claude usage response is not an object".to_owned());
+    }
+    let mut legacy_scoped = Vec::new();
+    for (field, name) in [
+        ("seven_day_opus", "Opus"),
+        ("seven_day_omelette", "Omelette"),
+    ] {
+        if let Some(window) = parse_window(body, field)? {
+            legacy_scoped.push(ScopedLimit {
+                dimension: "model",
+                id: None,
+                name: name.to_owned(),
+                used_pct: Some(window.utilization),
+                resets_at: window.resets_at,
+            });
+        }
+    }
+    let limits = match body.get("limits") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(entries)) => entries.iter().filter_map(scoped_limit_from_entry).collect(),
+        Some(_) => return Err("Claude usage response has an invalid limits".to_owned()),
+    };
+    let extra_usage = match body.get("extra_usage") {
+        None | Some(Value::Null) => None,
+        Some(extra @ Value::Object(_)) => Some(ExtraUsage {
+            is_enabled: match extra.get("is_enabled") {
+                None => None,
+                Some(Value::Bool(flag)) => Some(*flag),
+                Some(_) => {
+                    return Err("Claude usage response has an invalid is_enabled".to_owned());
+                }
+            },
+            monthly_limit: nullish_number(extra, "monthly_limit")?,
+            used_credits: nullish_number(extra, "used_credits")?,
+            currency: nullish_string(extra, "currency")?,
+        }),
+        Some(_) => return Err("Claude usage response has an invalid extra_usage".to_owned()),
+    };
+    Ok(ClaudeUsage {
+        five_hour: parse_window(body, "five_hour")?,
+        seven_day: parse_window(body, "seven_day")?,
+        legacy_scoped,
+        limits,
+        extra_usage,
+    })
+}
+
+/// Upstream `scopedLimitsFromResponse` for one entry: malformed or other
+/// kinds are skipped.
+fn scoped_limit_from_entry(entry: &Value) -> Option<ScopedLimit> {
+    if entry.get("kind").and_then(Value::as_str)? != "weekly_scoped" {
+        return None;
+    }
+    let used_pct = nullish_number(entry, "percent").ok()?;
+    let resets_at = nullish_string(entry, "resets_at").ok()?;
+    let scope = entry.get("scope").filter(|scope| !scope.is_null());
+    for dimension in ["model", "surface"] {
+        let Some(label) = scope
+            .and_then(|scope| scope.get(dimension))
+            .filter(|label| !label.is_null())
+        else {
+            continue;
+        };
+        let text = |key: &str| {
+            label
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let id = text("id");
+        if let Some(name) = text("display_name").or_else(|| id.clone()) {
+            return Some(ScopedLimit {
+                dimension,
+                id,
+                name,
+                used_pct,
+                resets_at,
+            });
+        }
+    }
+    None
+}
+
+/// Upstream `normalizeName`.
+fn normalize_name(name: &str) -> String {
+    let mut normalized = String::new();
+    let mut pending_separator = false;
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            if pending_separator && !normalized.is_empty() {
+                normalized.push('_');
+            }
+            pending_separator = false;
+            normalized.push(ch);
+        } else {
+            pending_separator = true;
+        }
+    }
+    normalized
+}
+
+/// Upstream `isSameLimit`.
+fn is_same_limit(left: &ScopedLimit, right: &ScopedLimit) -> bool {
+    if left.dimension != right.dimension {
+        return false;
+    }
+    if let (Some(left_id), Some(right_id)) = (&left.id, &right.id) {
+        return left_id == right_id;
+    }
+    normalize_name(&left.name) == normalize_name(&right.name)
+}
+
+/// Upstream `usageWindows`.
+fn usage_windows(usage: &ClaudeUsage) -> Vec<UsageWindow> {
+    let mut windows = Vec::new();
+    for (window, id, label, short_label, duration) in [
+        (&usage.five_hour, "five_hour", "Session", "5h", 5 * 3_600),
+        (&usage.seven_day, "weekly", "Weekly", "wk", 7 * 86_400),
+    ] {
+        if let Some(window) = window {
+            windows.push(window_from_used_pct(
+                id.to_owned(),
+                label.to_owned(),
+                Some(short_label.to_owned()),
+                true,
+                Some(window.utilization),
+                Some(f64::from(duration)),
+                window.resets_at.clone(),
+            ));
+        }
+    }
+    // Upstream `reconcileScopedLimits`.
+    let mut reconciled: Vec<ScopedLimit> = Vec::new();
+    for limit in usage.legacy_scoped.iter() {
+        reconciled.push(ScopedLimit {
+            dimension: limit.dimension,
+            id: limit.id.clone(),
+            name: limit.name.clone(),
+            used_pct: limit.used_pct,
+            resets_at: limit.resets_at.clone(),
+        });
+    }
+    for limit in &usage.limits {
+        let merged = ScopedLimit {
+            dimension: limit.dimension,
+            id: limit.id.clone(),
+            name: limit.name.clone(),
+            used_pct: limit.used_pct,
+            resets_at: limit.resets_at.clone(),
+        };
+        match reconciled
+            .iter_mut()
+            .find(|candidate| is_same_limit(candidate, limit))
+        {
+            Some(twin) => {
+                *twin = ScopedLimit {
+                    used_pct: merged.used_pct.or(twin.used_pct),
+                    resets_at: merged.resets_at.clone().or(twin.resets_at.clone()),
+                    ..merged
+                };
+            }
+            None => reconciled.push(merged),
+        }
+    }
+    let mut taken: Vec<String> = Vec::new();
+    for limit in reconciled {
+        let candidate = format!(
+            "weekly_{}_{}",
+            limit.dimension,
+            limit
+                .id
+                .clone()
+                .unwrap_or_else(|| normalize_name(&limit.name))
+        );
+        let mut id = candidate.clone();
+        let mut suffix = 2;
+        while taken.contains(&id) {
+            id = format!("{candidate}_{suffix}");
+            suffix += 1;
+        }
+        taken.push(id.clone());
+        windows.push(window_from_used_pct(
+            id,
+            format!("Weekly \u{00b7} {}", limit.name),
+            Some(format!("wk {}", limit.name)),
+            false,
+            limit.used_pct,
+            Some(f64::from(7 * 86_400)),
+            limit.resets_at,
+        ));
+    }
+    if !windows.is_empty() {
+        return windows;
+    }
+    // Upstream `extraUsageSummaryWindow`.
+    if let Some(extra) = &usage.extra_usage
+        && extra.is_enabled != Some(false)
+        && let Some(used_pct) = used_pct_of(extra.used_credits, extra.monthly_limit)
+    {
+        windows.push(window_from_used_pct(
+            "extra_usage_monthly".to_owned(),
+            "Monthly spend".to_owned(),
+            Some("mo".to_owned()),
+            true,
+            Some(used_pct),
+            None,
+            None,
+        ));
+    }
+    windows
+}
+
+/// Upstream `usedPctOf`.
+fn used_pct_of(used: Option<f64>, limit: Option<f64>) -> Option<f64> {
+    match (used, limit) {
+        (Some(used), Some(limit)) if limit > 0.0 => Some(used / limit * 100.0),
+        _ => None,
+    }
+}
+
+/// Upstream `toneFromUsedPct`.
+pub(crate) fn tone_from_used_pct(used_pct: Option<f64>) -> UsageTone {
+    match used_pct {
+        None => UsageTone::Default,
+        Some(used) if used > 90.0 => UsageTone::Danger,
+        Some(used) if used >= 70.0 => UsageTone::Warning,
+        Some(_) => UsageTone::Ok,
+    }
+}
+
+/// Upstream `windowFromUsedPct` (with `toneFromUsedPct`).
+fn window_from_used_pct(
+    id: String,
+    label: String,
+    short_label: Option<String>,
+    summary: bool,
+    used_pct: Option<f64>,
+    duration_seconds: Option<f64>,
+    resets_at: Option<String>,
+) -> UsageWindow {
+    let nullable = |value: Option<f64>| match value {
+        Some(value) => OptionalNullable::Value(value),
+        None => OptionalNullable::Null,
+    };
+    UsageWindow {
+        id,
+        label,
+        short_label,
+        summary: summary.then_some(true),
+        used_pct: nullable(used_pct),
+        remaining_pct: nullable(used_pct.map(|used| (100.0 - used).max(0.0))),
+        resets_at: match resets_at {
+            Some(resets_at) => OptionalNullable::Value(resets_at),
+            None => OptionalNullable::Null,
+        },
+        duration_seconds,
+        runs_out_at: OptionalNullable::Missing,
+        shortfall_pct: OptionalNullable::Missing,
+        tone: Some(tone_from_used_pct(used_pct)),
+    }
+}
+
+/// Upstream `extraUsageBalances`.
+fn extra_usage_balances(extra: Option<&ExtraUsage>) -> Vec<UsageBalance> {
+    let Some(extra) = extra else {
+        return Vec::new();
+    };
+    if !extra
+        .currency
+        .as_deref()
+        .is_some_and(|currency| currency.eq_ignore_ascii_case("usd"))
+    {
+        return Vec::new();
+    }
+    let used = extra.used_credits.map(|credits| credits / 100.0);
+    let limit = extra.monthly_limit.map(|limit| limit / 100.0);
+    if used.is_none() && limit.is_none() {
+        return Vec::new();
+    }
+    let optional = |value: Option<f64>| match value {
+        Some(value) => OptionalNullable::Value(value),
+        None => OptionalNullable::Missing,
+    };
+    let remaining = match (used, limit) {
+        (Some(used), Some(limit)) => Some((limit - used).max(0.0)),
+        _ => None,
+    };
+    let used_pct = match (used, limit) {
+        (Some(used), Some(limit)) if limit > 0.0 => Some(used / limit * 100.0),
+        _ => None,
+    };
+    vec![UsageBalance {
+        id: "extra_usage_monthly".to_owned(),
+        label: "Extra usage".to_owned(),
+        short_label: Some("extra".to_owned()),
+        used: optional(used),
+        remaining: optional(remaining),
+        limit: optional(limit),
+        unit: UsageBalanceUnit::Usd,
+        resets_at: OptionalNullable::Missing,
+        tone: Some(tone_from_used_pct(used_pct)),
+    }]
+}
+
+/// Upstream `extraUsageDetails`.
+fn extra_usage_details(extra: Option<&ExtraUsage>) -> Vec<UsageDetail> {
+    let Some(enabled) = extra.and_then(|extra| extra.is_enabled) else {
+        return Vec::new();
+    };
+    vec![UsageDetail {
+        id: "extra_usage".to_owned(),
+        label: "Extra usage".to_owned(),
+        value: if enabled { "Enabled" } else { "Disabled" }.to_owned(),
+        tone: None,
+    }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plan_labels_follow_upstream() {
+        assert_eq!(
+            build_claude_plan(Some("max"), Some("default_claude_max_20x")).as_deref(),
+            Some("Max 20x")
+        );
+        assert_eq!(build_claude_plan(Some("pro"), None).as_deref(), Some("Pro"));
+        assert_eq!(
+            build_claude_plan(Some("team"), Some("tier_standard")).as_deref(),
+            Some("Team")
+        );
+        assert_eq!(build_claude_plan(None, Some("x_5x")), None);
+    }
+
+    #[test]
+    fn windows_map_like_upstream() {
+        let body = json!({
+            "five_hour": {"utilization": 42.0, "resets_at": "2026-12-12T10:00:00Z"},
+            "seven_day": {"utilization": "75", "resets_at": null},
+            "seven_day_opus": {"utilization": 95},
+            "limits": [
+                {"kind": "weekly_scoped", "percent": null, "scope": {"model": {"display_name": "Opus"}}},
+                {"kind": "weekly_scoped", "percent": 3, "scope": {"surface": {"id": "claude-code", "display_name": "Claude Code"}}},
+                {"kind": "other"},
+                {"broken": true}
+            ],
+            "extra_usage": {"is_enabled": true, "monthly_limit": 5000, "used_credits": 1250, "currency": "USD"}
+        });
+        let usage = parse_usage_response(&body).expect("usage");
+        let windows = usage_windows(&usage);
+        let ids: Vec<&str> = windows.iter().map(|window| window.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "five_hour",
+                "weekly",
+                "weekly_model_opus",
+                "weekly_surface_claude-code"
+            ]
+        );
+        assert_eq!(windows[0].short_label.as_deref(), Some("5h"));
+        assert_eq!(windows[0].used_pct, OptionalNullable::Value(42.0));
+        assert_eq!(windows[0].remaining_pct, OptionalNullable::Value(58.0));
+        assert_eq!(windows[0].tone, Some(UsageTone::Ok));
+        assert_eq!(windows[1].tone, Some(UsageTone::Warning));
+        assert_eq!(windows[1].resets_at, OptionalNullable::Null);
+        // The limits[] twin keeps the legacy percentage it lacks.
+        assert_eq!(windows[2].used_pct, OptionalNullable::Value(95.0));
+        assert_eq!(windows[2].tone, Some(UsageTone::Danger));
+        assert_eq!(windows[2].label, "Weekly \u{00b7} Opus");
+        assert_eq!(windows[2].summary, None);
+        assert_eq!(windows[3].short_label.as_deref(), Some("wk Claude Code"));
+
+        let balances = extra_usage_balances(usage.extra_usage.as_ref());
+        assert_eq!(balances[0].used, OptionalNullable::Value(12.5));
+        assert_eq!(balances[0].remaining, OptionalNullable::Value(37.5));
+        assert_eq!(balances[0].tone, Some(UsageTone::Ok));
+        let details = extra_usage_details(usage.extra_usage.as_ref());
+        assert_eq!(details[0].value, "Enabled");
+    }
+
+    #[test]
+    fn extra_usage_is_the_summary_only_without_windows() {
+        let body =
+            json!({"extra_usage": {"monthly_limit": 1000, "used_credits": 950, "currency": "usd"}});
+        let usage = parse_usage_response(&body).expect("usage");
+        let windows = usage_windows(&usage);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, "extra_usage_monthly");
+        assert_eq!(windows[0].tone, Some(UsageTone::Danger));
+        assert!(extra_usage_details(usage.extra_usage.as_ref()).is_empty());
+    }
+
+    #[test]
+    fn names_normalize_like_upstream() {
+        assert_eq!(normalize_name("  Claude Code!! "), "claude_code");
+        assert_eq!(normalize_name("Opus 4.5"), "opus_4_5");
+    }
+
+    #[test]
+    fn iso_timestamps_round_trip() {
+        for ms in [0, 31 * 86_400_000, 1_700_000_000_123, 1_798_675_200_000] {
+            assert_eq!(iso8601_to_unix_ms(&iso8601_utc_from_unix_ms(ms)), Some(ms));
+        }
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_dates() {
+        assert_eq!(retry_after_ms(Some("30"), 0), 30_000);
+        assert_eq!(retry_after_ms(None, 0), 0);
+        assert_eq!(
+            retry_after_ms(Some("Thu, 01 Jan 1970 00:01:00 GMT"), 0),
+            60_000
+        );
+    }
+}

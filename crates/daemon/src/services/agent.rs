@@ -1,15 +1,21 @@
+mod catalog;
+mod config;
+mod history;
+mod prompt;
+
 use super::SharedRegistries;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 
 use futures_util::future::BoxFuture;
 use paseo_agent::{
     ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
     ClaudePermissionMode, ClaudeProcessState, ClaudeSessionOptions, ClaudeSessionSelection,
+    supports_independent_claude_ultracode,
 };
 use paseo_core::agent_message_queue::{
     AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
@@ -40,26 +46,36 @@ use paseo_protocol::{
     AgentPermissionResolvedPayload, AgentPermissionResponse as AgentPermissionResponsePayload,
     AgentSnapshot, AgentStatus, AgentStatusPayload, AgentStreamEvent, AgentStreamPayload,
     AgentTimelineItem, AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
-    FetchAgentResponsePayload, FetchAgentsRequestPayload, FetchAgentsResponsePayload,
-    NonEmptyString, OptionalNullable, PageInfo, QueuedDeliveryStatus, RequiredNullable,
-    SendAgentMessageRequestPayload, SendAgentMessageResponsePayload, SessionInboundMessage,
-    SessionOutboundMessage, SortDirection, WorktreeAction,
+    FetchAgentResponsePayload, FetchAgentTimelineRequestPayload, FetchAgentsRequestPayload,
+    FetchAgentsResponsePayload, NonEmptyString, OptionalNullable, PageInfo, QueuedDeliveryStatus,
+    RequiredNullable, SendAgentMessageRequestPayload, SendAgentMessageResponsePayload,
+    SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload,
+    SessionEventsSetSubscriptionResponsePayload, SessionInboundMessage, SessionOutboundMessage,
+    SetAgentTimelineSubscriptionRequestPayload, SetAgentTimelineSubscriptionResponsePayload,
+    SortDirection, WaitForFinishRequestPayload, WorktreeAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::workspace::WorkspaceUpdatePublisher;
 use super::workspace::worktree as workspace_worktree;
-use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
+use crate::router::{OutboundSender, OwnedSubscriptionIds, SessionContext, iso8601_utc_now};
+
+/// Upstream `delivery.begin("timelines", ...)` family (also the legacy slot).
+const TIMELINES_SUBSCRIPTION_FAMILY: &str = "timelines";
+/// Upstream `delivery.begin("events", ...)` family (also the legacy slot).
+const EVENTS_SUBSCRIPTION_FAMILY: &str = "events";
 
 /// Upstream launches every Claude query with `includePartialMessages: true`
 /// (packages/server/src/server/agent/providers/claude/agent.ts:4300), which the SDK passes to
 /// the CLI as `--include-partial-messages`. Without it the real CLI emits no `stream_event`
 /// frames and assistant text only arrives once a message is complete.
 const CLAUDE_INCLUDE_PARTIAL_MESSAGES: bool = true;
+/// Upstream `delivery.begin("agents", ...)` family (also the legacy slot).
+const AGENTS_SUBSCRIPTION_FAMILY: &str = "agents";
 
 /// Upstream's classification of a failed resume (session.ts:5458 and 5497: `agent_resume_failed`).
 const AGENT_RESUME_FAILED_CODE: &str = "agent_resume_failed";
@@ -86,6 +102,19 @@ pub(crate) enum AgentRequest {
         request_id: String,
         response: AgentPermissionResponsePayload,
     },
+    SetTimelineSubscription(Box<SetAgentTimelineSubscriptionRequestPayload>),
+    SetEventsSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
+    FetchTimeline(Box<FetchAgentTimelineRequestPayload>),
+    WaitForFinish(Box<WaitForFinishRequestPayload>),
+    SetMode(Box<paseo_protocol::SetAgentModeRequestPayload>),
+    SetModel(Box<paseo_protocol::SetAgentModelRequestPayload>),
+    SetThinking(Box<paseo_protocol::SetAgentThinkingRequestPayload>),
+    SetFeature(Box<paseo_protocol::SetAgentFeatureRequestPayload>),
+    ConfigApply(Box<paseo_protocol::AgentConfigApplyRequestPayload>),
+    ProvidersSnapshot(Box<paseo_protocol::GetProvidersSnapshotRequestPayload>),
+    ProviderControls(Box<paseo_protocol::ProviderControlsListRequestPayload>),
+    ListModels(Box<paseo_protocol::ListProviderCatalogRequestPayload>),
+    ListModes(Box<paseo_protocol::ListProviderCatalogRequestPayload>),
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +154,67 @@ struct AgentServiceInner {
     sessions: Mutex<HashMap<String, AgentSessionHandle>>,
     resume: AgentResumer,
     next_session_generation: AtomicU64,
+    /// Bumped whenever an agent's record changes (every agent upsert) or a row leaves or is
+    /// held in its message queue, so waits on an agent's state (`wait_for_finish_request`)
+    /// re-check it.
+    agent_changes: watch::Sender<u64>,
+    /// The hand-offs of an agent's queue to a session under way, by agent id: a send that
+    /// admitted a row, or a retry that resumes the queue, holds a [`QueueClaim`] until its
+    /// hand-off ends. Another agent's queue rows were left by an earlier daemon or a hand-off
+    /// that ended, and with no session or load of the agent nothing dispatches them until a
+    /// send resumes it. A plain mutex, so a claim ends wherever its holder is dropped.
+    claimed_queues: std::sync::Mutex<HashMap<String, usize>>,
+    /// `claude --version` of each Claude executable probed so far (`None` when its output had
+    /// no version), for the version-dependent Ultracode rules.
+    claude_versions: std::sync::Mutex<HashMap<PathBuf, Option<String>>>,
+    /// Agent creations under way, which outlive the request that started them (see
+    /// [`AgentService::create_agent`]); daemon teardown finishes them before it releases the
+    /// home.
+    creations: std::sync::Mutex<CreationTasks>,
+    #[cfg(test)]
+    subscription_hooks: SubscriptionTestHooks,
+}
+
+/// The daemon's agent creation tasks.
+#[derive(Default)]
+struct CreationTasks {
+    /// Teardown began: no creation starts any more.
+    closed: bool,
+    tasks: JoinSet<()>,
+}
+
+/// A test-only pause point: each call returns a future the request awaits there.
+#[cfg(test)]
+type SubscriptionTestHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Pause points in directory subscription setup, so tests can interleave other work (or an
+/// abort) at an exact await.
+#[cfg(test)]
+#[derive(Default)]
+struct SubscriptionTestHooks {
+    /// After the bootstrap snapshot is read and before `fetch_agents_response` is sent.
+    before_bootstrap_response: std::sync::Mutex<Option<SubscriptionTestHook>>,
+    /// Where a legacy subscription awaits the teardown of the subscription it displaced.
+    before_displaced_release: std::sync::Mutex<Option<SubscriptionTestHook>>,
+    /// Each time a `wait_for_finish_request` finds the agent unsettled, before it waits for
+    /// the next change.
+    wait_for_finish_unsettled: std::sync::Mutex<Option<SubscriptionTestHook>>,
+    /// Where a `wait_for_finish_request` that still waits for admitted rows to dispatch has
+    /// read the agent for its checkpoint, before it lists the queue.
+    wait_for_finish_before_queue_read: std::sync::Mutex<Option<SubscriptionTestHook>>,
+    /// Between a `wait_for_finish_request`'s two reads of the agent's state: its session
+    /// and its snapshot.
+    wait_for_finish_between_reads: std::sync::Mutex<Option<SubscriptionTestHook>>,
+}
+
+#[cfg(test)]
+impl SubscriptionTestHooks {
+    async fn run(slot: &std::sync::Mutex<Option<SubscriptionTestHook>>) {
+        let hook = slot.lock().expect("test hook mutex poisoned").clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
 }
 
 impl Drop for AgentServiceInner {
@@ -162,7 +252,7 @@ struct DispatchBoundary {
 
 enum SessionCommand {
     SendPrompt {
-        text: String,
+        prompt: prompt::AgentPrompt,
         behavior: AgentActiveTurnBehavior,
         queue_stop_generation: u64,
         before_dispatch: Option<DispatchBoundary>,
@@ -180,6 +270,14 @@ enum SessionCommand {
         response: AgentPermissionResponsePayload,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// Apply config changes to the live session, in order, then store the change and mark a
+    /// relaunch it needs, all before the actor takes its next command or event (so no prompt
+    /// can be dispatched on the old process in between).
+    Configure {
+        actions: Vec<config::LiveConfigAction>,
+        change: config::RecordChange,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 #[derive(Default)]
@@ -187,6 +285,8 @@ struct AgentServiceState {
     subscribers: HashMap<String, AgentSubscriber>,
     observers: HashMap<u64, AgentStreamObserver>,
     agent_event_connections: HashMap<u64, AgentEventConnection>,
+    /// Sources owning timeline or event subscriptions, by connection id.
+    delivery_connections: HashMap<u64, SessionContext>,
     live: HashMap<String, LiveAgentState>,
     message_receipt_locks: HashMap<String, Arc<Mutex<()>>>,
     direct_message_claims: HashMap<String, DirectMessageClaim>,
@@ -213,6 +313,9 @@ struct QueuedHandoff {
     /// Set by the session actor once it has submitted the message to the provider: a row that
     /// left the queue counts as delivered only with this receipt.
     delivered: bool,
+    /// Set by the session actor when it discarded the message because its prompt could not be
+    /// resolved: the hand-off is rejected with this error.
+    discarded: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -223,15 +326,31 @@ struct AgentPermissionEventAccess {
 
 struct AgentSubscriber {
     connection_id: u64,
+    /// Subscription id the client sees on every `agent_update`.
+    response_id: String,
     outbound: OutboundSender,
     permission_access: AgentPermissionEventAccess,
+    /// Whether the directory subscriber also stands in for upstream's implicit delivery.
+    implicit: ImplicitAgentDelivery,
     filter: Option<AgentDirectoryFilter>,
     include_background: bool,
+    /// `Some` until the subscription's `fetch_agents_response` is sent: the `agent_update`s
+    /// produced meanwhile wait here, latest per agent, so none reaches the client before the
+    /// snapshot (upstream `isBootstrapping` / `pendingUpdatesByAgentId`).
+    bootstrap: Option<Vec<PendingAgentUpsert>>,
+}
+
+/// An `agent_update` upsert held back while its subscription bootstraps.
+struct PendingAgentUpsert {
+    agent_id: String,
+    updated_at: String,
+    frame: String,
 }
 
 struct AgentStreamObserver {
     outbound: OutboundSender,
     permission_access: AgentPermissionEventAccess,
+    implicit: ImplicitAgentDelivery,
     agent_ids: HashSet<String>,
 }
 
@@ -249,6 +368,11 @@ struct LiveAgentState {
     queued_successor_turns: BTreeSet<String>,
     /// The session generation this state belongs to.
     session_generation: u64,
+    /// A config change needs the Claude process relaunched before the next prompt (upstream
+    /// `queryRestartNeeded`).
+    restart_needed: bool,
+    /// The latest turn's token usage (upstream `ManagedAgent.lastUsage`, kept in memory only).
+    last_usage: Option<paseo_protocol::AgentUsage>,
 }
 
 pub(crate) struct AgentService {
@@ -285,19 +409,24 @@ impl AgentService {
                 sessions: Mutex::new(HashMap::new()),
                 resume: default_agent_resumer(),
                 next_session_generation: AtomicU64::new(1),
+                agent_changes: watch::channel(0).0,
+                claimed_queues: std::sync::Mutex::default(),
+                claude_versions: std::sync::Mutex::default(),
+                creations: std::sync::Mutex::default(),
+                #[cfg(test)]
+                subscription_hooks: SubscriptionTestHooks::default(),
             }),
         }
     }
 
+    /// Whether `agent_id` has a live provider session (upstream
+    /// `agentManager.getAgent(id) !== null`).
+    pub(crate) async fn has_live_agent(&self, agent_id: &str) -> bool {
+        self.inner.sessions.lock().await.contains_key(agent_id)
+    }
+
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
-        register_agent_event_connection(
-            self.inner.clone(),
-            ctx.connection_id(),
-            ctx.outbound(),
-            agent_permission_event_access(ctx),
-            ctx.disconnect_watch(),
-        )
-        .await;
+        register_agent_event_connection(self.inner.clone(), ctx).await;
         match message {
             AgentRequest::Create(payload) => {
                 self.handle_create(ctx, *payload, AgentCreateReplyKind::Modern)
@@ -324,6 +453,118 @@ impl AgentService {
             } => {
                 self.handle_permission_response(ctx, agent_id, request_id, response)
                     .await;
+            }
+            AgentRequest::SetTimelineSubscription(payload) => {
+                self.handle_set_timeline_subscription(ctx, *payload).await;
+            }
+            AgentRequest::SetEventsSubscription(payload) => {
+                self.handle_set_events_subscription(ctx, *payload).await;
+            }
+            AgentRequest::FetchTimeline(payload) => {
+                self.handle_fetch_timeline(ctx, *payload).await;
+            }
+            AgentRequest::WaitForFinish(payload) => {
+                self.handle_wait_for_finish(ctx, *payload).await;
+            }
+            AgentRequest::SetMode(payload) => {
+                let payload = *payload;
+                let bundle = config::ConfigBundle {
+                    mode: Some(payload.mode_id),
+                    ..config::ConfigBundle::default()
+                };
+                self.handle_config(
+                    ctx,
+                    config::ConfigRequest {
+                        kind: config::ConfigRequestKind::Mode,
+                        request_id: payload.request_id,
+                        agent_id: payload.agent_id,
+                        expected_provider: payload.expected_provider,
+                        bundle,
+                    },
+                )
+                .await;
+            }
+            AgentRequest::SetModel(payload) => {
+                let payload = *payload;
+                let bundle = config::ConfigBundle {
+                    model: Some(payload.model_id.into_option()),
+                    ..config::ConfigBundle::default()
+                };
+                self.handle_config(
+                    ctx,
+                    config::ConfigRequest {
+                        kind: config::ConfigRequestKind::Model,
+                        request_id: payload.request_id,
+                        agent_id: payload.agent_id,
+                        expected_provider: payload.expected_provider,
+                        bundle,
+                    },
+                )
+                .await;
+            }
+            AgentRequest::SetThinking(payload) => {
+                let payload = *payload;
+                let bundle = config::ConfigBundle {
+                    thinking: Some(payload.thinking_option_id.into_option()),
+                    ..config::ConfigBundle::default()
+                };
+                self.handle_config(
+                    ctx,
+                    config::ConfigRequest {
+                        kind: config::ConfigRequestKind::Thinking,
+                        request_id: payload.request_id,
+                        agent_id: payload.agent_id,
+                        expected_provider: payload.expected_provider,
+                        bundle,
+                    },
+                )
+                .await;
+            }
+            AgentRequest::SetFeature(payload) => {
+                let payload = *payload;
+                // COMPAT(featureValues): a feature is a one-key options patch.
+                let bundle = config::ConfigBundle {
+                    options: BTreeMap::from([(payload.feature_id, payload.value)]),
+                    ..config::ConfigBundle::default()
+                };
+                self.handle_config(
+                    ctx,
+                    config::ConfigRequest {
+                        kind: config::ConfigRequestKind::Feature,
+                        request_id: payload.request_id,
+                        agent_id: payload.agent_id,
+                        expected_provider: payload.expected_provider,
+                        bundle,
+                    },
+                )
+                .await;
+            }
+            AgentRequest::ConfigApply(payload) => {
+                let payload = *payload;
+                let bundle = config::ConfigBundle::from_apply(payload.config);
+                self.handle_config(
+                    ctx,
+                    config::ConfigRequest {
+                        kind: config::ConfigRequestKind::Apply,
+                        request_id: payload.request_id,
+                        agent_id: payload.agent_id,
+                        expected_provider: payload.expected_provider,
+                        bundle,
+                    },
+                )
+                .await;
+            }
+            AgentRequest::ProvidersSnapshot(payload) => {
+                self.handle_providers_snapshot(ctx, *payload).await;
+            }
+            AgentRequest::ProviderControls(payload) => {
+                self.handle_provider_controls(ctx, *payload).await;
+            }
+            AgentRequest::ListModels(payload) => {
+                self.handle_list_provider_models(ctx, *payload).await;
+            }
+            AgentRequest::ListModes(payload) => {
+                self.handle_list_provider_modes(ctx, *payload).await;
             }
         }
     }
@@ -468,19 +709,65 @@ impl AgentService {
     }
 
     async fn create_agent(&self, request: AgentCreateRequest) -> Result<AgentSnapshot, String> {
-        let Some(target) = request.worktree.clone() else {
-            let resolved = resolve_workspace_for_create(self.inner.clone(), &request).await?;
-            return self.create_agent_in_workspace(request, resolved).await;
-        };
-        // The worktree, its workspace, and the agent are created (or rolled back) by a daemon
-        // task: a requester that disconnects aborts only its wait for the outcome, never the
-        // creation half-way, which would strand a worktree workspace without its agent.
+        // The agent (and a worktree with its workspace) is created, or rolled back, by a daemon
+        // task, as upstream's creation service finishes a creation regardless of the socket: a
+        // requester that disconnects aborts only its wait for the outcome, never the creation
+        // half-way, which would strand a worktree workspace without its agent or a started
+        // prompt without its agent record.
+        // The task is the daemon's, not the connection's: teardown waits for it (see
+        // [`Self::finish_creations`]), so it never persists an agent or starts its prompt once
+        // another daemon may own the home.
         let service = Self {
             inner: self.inner.clone(),
         };
-        tokio::spawn(async move { service.create_agent_in_new_worktree(request, target).await })
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        {
+            let mut creations = self
+                .inner
+                .creations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if creations.closed {
+                return Err("The daemon is shutting down".to_owned());
+            }
+            // Finished creations leave their slot here.
+            while creations.tasks.try_join_next().is_some() {}
+            creations.tasks.spawn(async move {
+                let outcome = match request.worktree.clone() {
+                    Some(target) => service.create_agent_in_new_worktree(request, target).await,
+                    None => match resolve_workspace_for_create(service.inner.clone(), &request)
+                        .await
+                    {
+                        Ok(resolved) => service.create_agent_in_workspace(request, resolved).await,
+                        Err(error) => Err(error),
+                    },
+                };
+                let _ = outcome_tx.send(outcome);
+            });
+        }
+        outcome_rx
             .await
-            .map_err(|error| format!("agent creation task failed: {error}"))?
+            .map_err(|_| "agent creation task failed: it was aborted".to_owned())?
+    }
+
+    /// Daemon teardown: no agent creation starts any more, and those under way get `grace` to
+    /// finish before they are aborted.
+    pub(crate) async fn finish_creations(&self, grace: std::time::Duration) {
+        let mut tasks = {
+            let mut creations = self
+                .inner
+                .creations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            creations.closed = true;
+            std::mem::take(&mut creations.tasks)
+        };
+        let finished =
+            tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+        if finished.is_err() {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
     }
 
     /// Upstream `createSessionAgent` (session.ts:5300-5380): create the worktree workspace
@@ -572,6 +859,8 @@ impl AgentService {
             .probe_version()
             .await
             .map_err(|error| format!("Failed to locate Claude Code CLI: {error}"))?;
+        config::remember_claude_version(&inner, &launch.executable, probe.version.clone());
+        let independent_ultracode = supports_independent_claude_ultracode(probe.version.as_deref());
         let launcher = ClaudeCliLauncher::new(probe.executable);
         let permission_mode = request
             .fields
@@ -580,19 +869,66 @@ impl AgentService {
             .as_deref()
             .map(parse_claude_permission_mode)
             .transpose()?;
+        // Upstream's Claude agent constructor: feature values fold into the options, fast mode
+        // opens off on a model without it, and legacy Ultracode thinking sets the option.
+        let mut agent_config = request.fields.config.clone();
+        // Upstream `normalizeConfig` (agent-manager.ts:8318-8329): a blank or "default" model
+        // becomes the catalogue's default before the provider settings are applied, so the
+        // stored config names it and its Fast mode stays on.
+        agent_config.model = agent_config
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && *model != "default")
+            .map(ToOwned::to_owned)
+            .or_else(|| catalog::claude_default_model_id(probe.version.as_deref()));
+        agent_config.provider_options = config::normalize_create_options(
+            agent_config.model.as_deref(),
+            agent_config.thinking_option_id.as_deref(),
+            config::fold_feature_values(
+                agent_config.feature_values.as_ref(),
+                agent_config.provider_options.as_ref(),
+            ),
+            independent_ultracode,
+        );
+        agent_config.feature_values = None;
+        let settings = config::model_settings(
+            agent_config.model.as_deref(),
+            agent_config.thinking_option_id.as_deref(),
+            &agent_config.provider_options.clone().unwrap_or_default(),
+            independent_ultracode,
+        );
+        let mut launch_options = ClaudeSessionOptions {
+            cwd: cwd_path,
+            permission_mode,
+            include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
+            session: ClaudeSessionSelection::New,
+            env: launch.env.clone(),
+            ..ClaudeSessionOptions::default()
+        };
+        settings
+            .apply_to_launch(&mut launch_options)
+            .map_err(|error| match error {
+                ClaudeError::Unsupported { reason, .. } => reason,
+                ClaudeError::InvalidState { actual, .. } => actual,
+                other => other.to_string(),
+            })?;
         let spec = launcher
-            .build_spec(&ClaudeSessionOptions {
-                cwd: cwd_path,
-                model: request.fields.config.model.clone(),
-                permission_mode,
-                include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
-                session: ClaudeSessionSelection::New,
-                env: launch.env.clone(),
-            })
+            .build_spec(&launch_options)
             .map_err(|error| format!("Failed to build Claude launch command: {error}"))?;
+        // The initial prompt's uploaded images are read before anything starts.
+        let mut initial_prompt = prompt::resolve_prompt(
+            inner.paseo_home.clone(),
+            request.fields.initial_prompt.clone().unwrap_or_default(),
+            request.fields.images.clone().unwrap_or_default(),
+            request.attachments.clone().unwrap_or_default(),
+        )
+        .await?;
+        initial_prompt.client_message_id = request.fields.client_message_id.clone();
         let mut session = ClaudeAgentSession::start(spec)
             .await
             .map_err(|error| format!("Failed to start Claude session: {error}"))?;
+        config::apply_post_launch_settings(&mut session, &settings).await?;
 
         let capabilities = claude_live_capabilities();
         let explicit_title = request
@@ -624,7 +960,11 @@ impl AgentService {
             sanitize_agent_metadata(request.fields.metadata.clone().unwrap_or_default())
                 .into_iter()
                 .collect();
-        record.config = StoredOptionalNullable::Value(serializable_config(&request.fields.config));
+        record.config = StoredOptionalNullable::Value(serializable_config(&agent_config));
+        record.controls = config::stored_controls(&paseo_agent::claude_option_controls(
+            agent_config.model.as_deref(),
+            independent_ultracode,
+        ));
         record.launch_env = Some(launch.env.clone());
         record.internal = request.fields.internal.filter(|value| *value);
         record.background = request.fields.background.filter(|value| *value);
@@ -633,23 +973,23 @@ impl AgentService {
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
 
-        if let Some(prompt) = request
-            .fields
-            .initial_prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|prompt| !prompt.is_empty())
-        {
-            match session.send_prompt(prompt).await {
+        // Upstream commits agent creation before starting the first turn: the record exists
+        // before the prompt is sent or recorded in the agent's timeline, so a creation that
+        // fails here has sent nothing, and a resend under the same agent id finds the agent
+        // instead of running the prompt (and recording it) a second time.
+        persist_agent_record(inner.clone(), record.clone()).await?;
+        if !initial_prompt.is_empty() {
+            match session.send_prompt(initial_prompt.to_claude()).await {
                 Ok(_) => {
+                    prompt::record_submitted_prompt(inner.clone(), &agent_id, &initial_prompt)
+                        .await;
                     let prompt_at = iso8601_utc_now();
                     record.last_user_message_at = StoredOptionalNullable::Value(prompt_at.clone());
                     record.last_activity_at = Some(prompt_at);
                     record.last_status = paseo_core::agent_storage::AgentStatus::Running;
                 }
                 Err(error) => {
-                    // Upstream commits agent creation before starting the first turn:
-                    // initial-prompt failures belong to the created agent rather than
+                    // Initial-prompt failures belong to the created agent rather than
                     // discarding it as a create failure.
                     let prompt_error = format!("Failed to forward initial prompt: {error}");
                     record.last_error = StoredOptionalNullable::Value(prompt_error);
@@ -657,10 +997,15 @@ impl AgentService {
                     record.updated_at = iso8601_utc_now();
                 }
             }
+            // The agent exists already; a record that cannot be updated keeps its creation
+            // state until the session monitor stores the next one.
+            if let Err(error) = persist_agent_record(inner.clone(), record.clone()).await {
+                eprintln!(
+                    "agent record update after initial prompt failed: agent_id={agent_id} error={error}"
+                );
+            }
         }
 
-        let storage_record = record.clone();
-        persist_agent_record(inner.clone(), storage_record).await?;
         let snapshot = snapshot_from_record_with_live(
             &record,
             Some(capabilities),
@@ -729,6 +1074,20 @@ impl AgentService {
     }
 
     async fn handle_fetch_list(&self, ctx: &SessionContext, request: FetchAgentsRequestPayload) {
+        let subscription = match request.subscribe.as_ref() {
+            Some(subscribe) => match ctx
+                .begin_subscription(&request.request_id, subscribe.subscription_id.as_deref())
+            {
+                Ok(ids) => Some(ids),
+                Err(message) => {
+                    ctx.send_handler_error(request.request_id, "fetch_agents_request", message)
+                        .await;
+                    return;
+                }
+            },
+            None => None,
+        };
+
         if request.sync.is_some() {
             ctx.send_rpc_error(
                 request.request_id,
@@ -740,33 +1099,28 @@ impl AgentService {
             return;
         }
 
-        let subscription_id = request.subscribe.as_ref().map(|subscribe| {
-            subscribe
-                .subscription_id
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-        });
-        if let Some(subscription_id) = subscription_id.clone()
-            && let Err(error) = self
-                .register_agent_subscriber(ctx, subscription_id.clone(), &request)
-                .await
-        {
-            ctx.send_rpc_error(
-                request.request_id,
-                Some("fetch_agents_request".to_owned()),
-                error,
-                Some("fetch_agents_failed".to_owned()),
-            )
-            .await;
-            return;
+        // Internal registry key used for release; the client sees `response_id`.
+        let subscription_id = subscription.as_ref().map(|ids| ids.id.clone());
+        let response_subscription_id = subscription.as_ref().map(|ids| ids.response_id.clone());
+        if let Some(ids) = subscription {
+            self.register_agent_subscriber(ctx, ids, &request).await;
         }
 
         match self.fetch_agent_entries(&request).await {
             Ok((entries, page_info)) => {
+                let snapshot_updated_at: HashMap<String, String> = entries
+                    .iter()
+                    .map(|entry| (entry.agent.id.clone(), entry.agent.updated_at.clone()))
+                    .collect();
+                #[cfg(test)]
+                SubscriptionTestHooks::run(
+                    &self.inner.subscription_hooks.before_bootstrap_response,
+                )
+                .await;
                 ctx.send_session(SessionOutboundMessage::FetchAgentsResponse {
                     payload: Box::new(FetchAgentsResponsePayload {
                         request_id: request.request_id,
-                        subscription_id: match subscription_id {
+                        subscription_id: match response_subscription_id {
                             Some(id) => OptionalNullable::Value(id),
                             None => OptionalNullable::Null,
                         },
@@ -776,6 +1130,16 @@ impl AgentService {
                     }),
                 })
                 .await;
+                // Upstream `flushBootstrapped` (session.ts:7525): updates held back during the
+                // bootstrap follow the response.
+                if let Some(subscription_id) = subscription_id.as_deref() {
+                    flush_agent_subscriber_bootstrap(
+                        &self.inner,
+                        subscription_id,
+                        &snapshot_updated_at,
+                    )
+                    .await;
+                }
             }
             Err(error) => {
                 if let Some(subscription_id) = subscription_id
@@ -839,15 +1203,7 @@ impl AgentService {
             return;
         };
 
-        register_agent_observer(
-            inner.clone(),
-            ctx.connection_id(),
-            ctx.outbound(),
-            agent_permission_event_access(ctx),
-            agent_id.clone(),
-            ctx.disconnect_watch(),
-        )
-        .await;
+        register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
         // Stored receipts and conflicts are answered before the agent is loaded
         // (session.ts:10277 `messageReceipts.accept` / `send`): only a message that still has
         // to be dispatched loads the stored agent (agent-prompt.ts:535 `ensureAgentLoaded`).
@@ -962,15 +1318,7 @@ impl AgentService {
         let records = load_agent_records(inner.clone()).await?;
         let resolution = resolve_agent_identifier(&records, identifier);
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
-        register_agent_observer(
-            inner.clone(),
-            ctx.connection_id(),
-            ctx.outbound(),
-            agent_permission_event_access(ctx),
-            agent_id.clone(),
-            ctx.disconnect_watch(),
-        )
-        .await;
+        register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
         let commands = session_command_sender(inner.clone(), &agent_id)
             .await
             .ok_or_else(|| format!("Agent {agent_id} is not running"))?;
@@ -999,13 +1347,120 @@ impl AgentService {
         request_id: String,
         response: AgentPermissionResponsePayload,
     ) {
-        if let Err(error) = self
-            .respond_to_permission(ctx, &identifier, &request_id, response)
+        match self
+            .respond_to_permission(ctx, &identifier, &request_id, response.clone())
             .await
         {
-            ctx.send_activity_log_error(format!("Failed to respond to agent permission: {error}"))
+            Ok(()) => {
+                // Upstream `handleAgentPermissionResponse` (session.ts:6111-6134): a modern
+                // request's outcome is its own reply, whether or not the source observes the
+                // agent's permission events.
+                if ctx.owned_subscriptions() {
+                    ctx.send_session(SessionOutboundMessage::AgentPermissionResolved {
+                        payload: Box::new(AgentPermissionResolvedPayload {
+                            subscription_id: None,
+                            agent_id: identifier,
+                            request_id,
+                            resolution: response,
+                        }),
+                    })
+                    .await;
+                }
+            }
+            Err(error) => {
+                // Upstream logs the failure, then rethrows it: the session dispatcher answers
+                // the request with `handler_error`.
+                ctx.send_activity_log_error(format!(
+                    "Failed to respond to agent permission: {error}"
+                ))
                 .await;
+                ctx.send_handler_error(request_id, "agent_permission_response", &error)
+                    .await;
+            }
         }
+    }
+
+    /// Upstream `handleAgentTimelineSubscription` (session.ts:1673-1705): a new owned
+    /// subscription per request (replace semantics for legacy sources), attached before the
+    /// response so a row appended meanwhile is delivered live. Agent ids are not validated and
+    /// an empty list is a valid subscription that delivers nothing. No rows are replayed;
+    /// history is read with `fetch_agent_timeline_request`.
+    async fn handle_set_timeline_subscription(
+        &self,
+        ctx: &SessionContext,
+        request: SetAgentTimelineSubscriptionRequestPayload,
+    ) {
+        let ids = match ctx.begin_subscription(&request.request_id, None) {
+            Ok(ids) => ids,
+            Err(message) => {
+                ctx.send_handler_error(
+                    request.request_id,
+                    "agent.timeline.set_subscription.request",
+                    message,
+                )
+                .await;
+                return;
+            }
+        };
+        let agent_ids: BTreeSet<String> = request.agent_ids.into_iter().collect();
+        register_delivery_connection(self.inner.clone(), ctx).await;
+        ctx.add_timeline_subscription(&ids, agent_ids.clone());
+        let release = ctx.timeline_subscription_release(ids.id.clone());
+        let subscription_id = ctx.owned_frame_tag(&ids.response_id);
+        for displaced in ctx.register_subscription(TIMELINES_SUBSCRIPTION_FAMILY, ids, release) {
+            displaced().await;
+        }
+        ctx.send_session(
+            SessionOutboundMessage::AgentTimelineSetSubscriptionResponse {
+                payload: Box::new(SetAgentTimelineSubscriptionResponsePayload {
+                    subscription_id,
+                    agent_ids: agent_ids.into_iter().collect(),
+                    request_id: request.request_id,
+                    // COMPAT(timelineFreshnessCheck): this daemon does not advertise the feature,
+                    // so clients send no cursors and get no freshness answer.
+                    timelines: None,
+                    agents: None,
+                }),
+            },
+        )
+        .await;
+    }
+
+    /// Upstream `session.events.set_subscription.request` (session.ts:3501-3525): a new owned
+    /// subscription per request (replace semantics for legacy sources); no snapshot.
+    async fn handle_set_events_subscription(
+        &self,
+        ctx: &SessionContext,
+        request: SessionEventsSetSubscriptionRequestPayload,
+    ) {
+        let ids = match ctx.begin_subscription(&request.request_id, None) {
+            Ok(ids) => ids,
+            Err(message) => {
+                ctx.send_handler_error(
+                    request.request_id,
+                    "session.events.set_subscription.request",
+                    message,
+                )
+                .await;
+                return;
+            }
+        };
+        register_delivery_connection(self.inner.clone(), ctx).await;
+        ctx.add_event_subscription(&ids, request.events.into_iter().collect());
+        let release = ctx.event_subscription_release(ids.id.clone());
+        let subscription_id = ctx.owned_frame_tag(&ids.response_id);
+        for displaced in ctx.register_subscription(EVENTS_SUBSCRIPTION_FAMILY, ids, release) {
+            displaced().await;
+        }
+        ctx.send_session(
+            SessionOutboundMessage::SessionEventsSetSubscriptionResponse {
+                payload: Box::new(SessionEventsSetSubscriptionResponsePayload {
+                    request_id: request.request_id,
+                    subscription_id,
+                }),
+            },
+        )
+        .await;
     }
 
     async fn respond_to_permission(
@@ -1019,15 +1474,7 @@ impl AgentService {
         let records = load_agent_records(inner.clone()).await?;
         let resolution = resolve_agent_identifier(&records, identifier);
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
-        register_agent_observer(
-            inner.clone(),
-            ctx.connection_id(),
-            ctx.outbound(),
-            agent_permission_event_access(ctx),
-            agent_id.clone(),
-            ctx.disconnect_watch(),
-        )
-        .await;
+        register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
         let commands = session_command_sender(inner.clone(), &agent_id)
             .await
             .ok_or_else(|| format!("Agent {agent_id} is not running"))?;
@@ -1045,57 +1492,37 @@ impl AgentService {
         })?
     }
 
+    /// Registers one directory subscriber under its host-assigned id; updates
+    /// carry the id the client sees (`response_id`). A legacy source's earlier
+    /// agent subscription is released first (upstream legacy slot).
     async fn register_agent_subscriber(
         &self,
         ctx: &SessionContext,
-        subscription_id: String,
+        ids: OwnedSubscriptionIds,
         request: &FetchAgentsRequestPayload,
-    ) -> Result<(), String> {
+    ) {
         let include_background = effective_include_background(request);
+        let subscription_id = ids.id.clone();
         let subscriber = AgentSubscriber {
             connection_id: ctx.connection_id(),
+            response_id: ids.response_id.clone(),
             outbound: ctx.outbound(),
             permission_access: agent_permission_event_access(ctx),
+            implicit: implicit_agent_delivery(ctx),
             filter: request.filter.clone(),
             include_background,
+            bootstrap: Some(Vec::new()),
         };
-        {
-            let mut state = self.inner.state.lock().await;
-            if state.subscribers.contains_key(&subscription_id) {
-                return Err(format!("Duplicate subscription id: {subscription_id}"));
-            }
-            state
-                .subscribers
-                .insert(subscription_id.clone(), subscriber);
-        }
+        self.inner
+            .state
+            .lock()
+            .await
+            .subscribers
+            .insert(subscription_id.clone(), subscriber);
 
-        let inner = self.inner.clone();
-        let release_subscription_id = subscription_id.clone();
-        let release = move || -> crate::router::SubscriptionReleaseFuture {
-            let inner = inner.clone();
-            let subscription_id = release_subscription_id.clone();
-            Box::pin(async move {
-                inner
-                    .state
-                    .lock()
-                    .await
-                    .subscribers
-                    .remove(&subscription_id);
-            })
-        };
-        if let Some(previous_release) =
-            ctx.register_subscription(subscription_id.clone(), Box::new(release))
-        {
-            self.inner
-                .state
-                .lock()
-                .await
-                .subscribers
-                .remove(&subscription_id);
-            let _ = ctx.register_subscription(subscription_id.clone(), previous_release);
-            return Err(format!("Duplicate subscription id: {subscription_id}"));
-        }
-
+        // Watch for disconnect before the first await below: connection shutdown aborts this
+        // request, and a subscriber inserted without its watcher would stay in the fan-out
+        // table after the socket closed.
         let inner = self.inner.clone();
         let disconnect_subscription_id = subscription_id.clone();
         let disconnect_watch = ctx.disconnect_watch();
@@ -1111,7 +1538,29 @@ impl AgentService {
                 .subscribers
                 .remove(&disconnect_subscription_id);
         });
-        Ok(())
+
+        let inner = self.inner.clone();
+        let release_subscription_id = subscription_id.clone();
+        let release = move || -> crate::router::SubscriptionReleaseFuture {
+            let inner = inner.clone();
+            let subscription_id = release_subscription_id.clone();
+            Box::pin(async move {
+                inner
+                    .state
+                    .lock()
+                    .await
+                    .subscribers
+                    .remove(&subscription_id);
+            })
+        };
+        for displaced in
+            ctx.register_subscription(AGENTS_SUBSCRIPTION_FAMILY, ids, Box::new(release))
+        {
+            #[cfg(test)]
+            SubscriptionTestHooks::run(&self.inner.subscription_hooks.before_displaced_release)
+                .await;
+            displaced().await;
+        }
     }
 
     async fn fetch_agent_entries(
@@ -1210,6 +1659,9 @@ async fn send_queued_message(
     request: &SendAgentMessageRequestPayload,
     behavior: AgentActiveTurnBehavior,
 ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
+    // Upstream resolves the prompt before admitting it anywhere: an unreadable uploaded image
+    // rejects the send instead of failing its later dispatch.
+    send_request_prompt(&inner, request).await?;
     let agent_id = agent_id.to_owned();
     let request = request.clone();
     tokio::spawn(async move { admit_queued_message(inner, &agent_id, &request, behavior).await })
@@ -1231,11 +1683,13 @@ async fn admit_queued_message(
         accept_queued_message_with_receipt(inner.clone(), agent_id, &message_id, request, behavior)
             .await?;
     match admission {
-        QueuedMessageAdmission::Inserted(outcome) => {
+        QueuedMessageAdmission::Inserted { outcome, claim } => {
             let receipt =
                 queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
             let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
             settle_queued_handoff(&inner, agent_id, &message_id, &outcome, result.clone()).await;
+            // The hand-off ended: a session took the queue, or the row was withdrawn.
+            drop(claim);
             result.map(|()| Some(receipt))
         }
         QueuedMessageAdmission::HandingOff(mut outcome) => {
@@ -1256,7 +1710,7 @@ async fn admit_queued_message(
         QueuedMessageAdmission::AlreadyQueued { held } => {
             let receipt = queued_send_receipt(inner.clone(), agent_id, message_id, behavior).await;
             if !held {
-                resume_queue_for_retry(inner, agent_id);
+                resume_queue_for_retry(inner, agent_id).await;
             }
             Ok(Some(receipt))
         }
@@ -1286,18 +1740,35 @@ async fn send_direct_message(
             DirectSendAdmission::Queued(receipt) => Ok(Some(receipt)),
         };
     }
+    let prompt = send_request_prompt(&inner, request).await?;
     let commands = ensure_agent_session(inner.clone(), agent_id)
         .await
         .map_err(SendAgentError::Resume)?;
     let queue_stop_generation = current_queue_stop_generation(inner, agent_id).await;
-    send_direct_prompt(
-        &commands,
-        request.text.clone(),
-        behavior,
-        queue_stop_generation,
-    )
-    .await?;
+    send_direct_prompt(&commands, prompt, behavior, queue_stop_generation).await?;
     Ok(None)
+}
+
+/// A direct send's prompt, with its uploaded images read back (upstream `resolveAgentPrompt`
+/// runs before the message is admitted, so a failure rejects the send).
+async fn send_request_prompt(
+    inner: &Arc<AgentServiceInner>,
+    request: &SendAgentMessageRequestPayload,
+) -> Result<prompt::AgentPrompt, SendAgentError> {
+    let mut prompt = prompt::resolve_prompt(
+        inner.paseo_home.clone(),
+        request.text.clone(),
+        request.images.clone().unwrap_or_default(),
+        request
+            .attachments
+            .as_ref()
+            .map(|attachments| attachments.0.clone())
+            .unwrap_or_default(),
+    )
+    .await
+    .map_err(SendAgentError::Rejected)?;
+    prompt.client_message_id = request.message_id.clone();
+    Ok(prompt)
 }
 
 /// Hands the agent's queue, which now holds `message_id`, to its live session, loading the
@@ -1330,7 +1801,13 @@ async fn hand_queue_to_session(
             continue;
         }
         match taken.await {
-            Ok(QueueFlushOutcome::Owned) => return Ok(()),
+            Ok(QueueFlushOutcome::Owned) => {
+                // The actor took the queue but discarded this message as undeliverable.
+                return match queued_message_discarded(&inner, agent_id, message_id).await {
+                    Some(error) => Err(SendAgentError::Rejected(error)),
+                    None => Ok(()),
+                };
+            }
             // A live actor could not dispatch the queue.
             Ok(QueueFlushOutcome::DispatchFailed(error)) => {
                 failure = SendAgentError::Rejected(error);
@@ -1361,10 +1838,14 @@ async fn hand_queue_to_session(
 /// recipient resumes (delivery.ts:1222-1226), while here sends are the only resume path. It
 /// runs on a daemon task, so the retry is answered from the queue's receipt whatever happens
 /// here, and the row is never withdrawn: a failed load or dispatch holds the queue until the
-/// next prompt, as upstream `handleDispatchError` does (delivery.ts:757-760).
-fn resume_queue_for_retry(inner: Arc<AgentServiceInner>, agent_id: &str) {
+/// next prompt, as upstream `handleDispatchError` does (delivery.ts:757-760). The queue is
+/// claimed before the retry is answered, so a wait that follows it waits for the dispatch;
+/// the claim ends with the task, however it ends.
+async fn resume_queue_for_retry(inner: Arc<AgentServiceInner>, agent_id: &str) {
+    let claim = claim_agent_queue(&inner, agent_id);
     let agent_id = agent_id.to_owned();
     tokio::spawn(async move {
+        let _claim = claim;
         // A live session owns the queue: its running turn's end or its dispatch flushes it.
         if matches!(live_session(&inner, &agent_id).await, LiveSession::Open(_)) {
             return;
@@ -1399,6 +1880,21 @@ fn resume_queue_for_retry(inner: Arc<AgentServiceInner>, agent_id: &str) {
             }
         }
     });
+}
+
+async fn queued_message_discarded(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    message_id: &str,
+) -> Option<String> {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    inner
+        .state
+        .lock()
+        .await
+        .queued_handoffs
+        .get(&key)
+        .and_then(|handoff| handoff.discarded.clone())
 }
 
 async fn queued_message_delivered(
@@ -1444,12 +1940,14 @@ async fn withdraw_queued_message(
 ) -> Result<WithdrawStoreResult, String> {
     let recipient_id = agent_id.to_owned();
     let id = Utf16Text::from(message_id);
-    with_agent_database(inner.paseo_home.clone(), move |database| {
+    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
         create_sqlite_agent_message_queue_store(database)
             .withdraw(&recipient_id, id)
             .map_err(|error| error.to_string())
     })
-    .await
+    .await;
+    note_agent_change(&inner);
+    result
 }
 
 #[derive(Debug)]
@@ -1497,8 +1995,12 @@ enum DirectSendAdmission {
 }
 
 enum QueuedMessageAdmission {
-    /// This send wrote the row and runs its hand-off, publishing the outcome here.
-    Inserted(Arc<watch::Sender<Option<QueuedHandoffOutcome>>>),
+    /// This send wrote the row and runs its hand-off, publishing the outcome here. The claim
+    /// on the agent's queue lasts until the hand-off ends.
+    Inserted {
+        outcome: Arc<watch::Sender<Option<QueuedHandoffOutcome>>>,
+        claim: QueueClaim,
+    },
     /// An earlier send of the message is handing it off: this send shares that outcome.
     HandingOff(watch::Receiver<Option<QueuedHandoffOutcome>>),
     /// The queue already owns the message from an earlier, accepted send; `held` is whether
@@ -1537,20 +2039,6 @@ async fn send_agent_message_response(
 }
 
 fn validate_send_request_supported(request: &SendAgentMessageRequestPayload) -> Result<(), String> {
-    if request
-        .images
-        .as_ref()
-        .is_some_and(|images| !images.is_empty())
-    {
-        return Err("send agent images are not supported by paseo-rs MVP".into());
-    }
-    if request
-        .attachments
-        .as_ref()
-        .is_some_and(|attachments| !attachments.0.is_empty())
-    {
-        return Err("send agent attachments are not supported by paseo-rs MVP".into());
-    }
     if request.session_mode.is_some() {
         return Err("send agent session modes are not supported by paseo-rs MVP".into());
     }
@@ -1598,27 +2086,52 @@ fn agent_permission_event_access(ctx: &SessionContext) -> AgentPermissionEventAc
     }
 }
 
+/// How a source receives agent events it did not subscribe to (upstream implicit delivery,
+/// `COMPAT(ownedSubscriptions)`): only legacy sources do, and each hello capability opts one
+/// kind of event out.
+#[derive(Clone, Copy)]
+struct ImplicitAgentDelivery {
+    /// `agent_stream` / `agent_status` without a timeline subscription.
+    streams: bool,
+    /// `agent_permission_request` / `agent_permission_resolved` without an event subscription.
+    events: bool,
+}
+
+fn implicit_agent_delivery(ctx: &SessionContext) -> ImplicitAgentDelivery {
+    ImplicitAgentDelivery {
+        streams: ctx.receives_implicit_agent_streams(),
+        events: ctx.receives_implicit_agent_events(),
+    }
+}
+
+/// Registers the source for the agent's implicit stream and permission delivery. Modern
+/// sources receive agent events only through their owned subscriptions, so nothing is
+/// registered for them.
 async fn register_agent_observer(
     inner: Arc<AgentServiceInner>,
-    connection_id: u64,
-    outbound: OutboundSender,
-    permission_access: AgentPermissionEventAccess,
+    ctx: &SessionContext,
     agent_id: String,
-    disconnect_watch: tokio::sync::watch::Receiver<bool>,
 ) {
+    let implicit = implicit_agent_delivery(ctx);
+    if !implicit.streams && !implicit.events {
+        return;
+    }
+    let connection_id = ctx.connection_id();
     {
         let mut state = inner.state.lock().await;
         state
             .observers
             .entry(connection_id)
             .or_insert_with(|| AgentStreamObserver {
-                outbound,
-                permission_access,
+                outbound: ctx.outbound(),
+                permission_access: agent_permission_event_access(ctx),
+                implicit,
                 agent_ids: HashSet::new(),
             })
             .agent_ids
             .insert(agent_id.clone());
     }
+    let disconnect_watch = ctx.disconnect_watch();
     tokio::spawn(async move {
         let mut disconnect_watch = disconnect_watch;
         let _ = disconnect_watch
@@ -1637,35 +2150,28 @@ async fn register_agent_observer(
     });
 }
 
-async fn register_agent_event_connection(
-    inner: Arc<AgentServiceInner>,
-    connection_id: u64,
-    outbound: OutboundSender,
-    permission_access: AgentPermissionEventAccess,
-    disconnect_watch: tokio::sync::watch::Receiver<bool>,
-) {
+/// Registers the source for implicit permission broadcasts of every agent (legacy sources
+/// without `explicit_event_subscriptions` only).
+async fn register_agent_event_connection(inner: Arc<AgentServiceInner>, ctx: &SessionContext) {
+    if !ctx.receives_implicit_agent_events() {
+        return;
+    }
+    let connection_id = ctx.connection_id();
+    let connection = AgentEventConnection {
+        outbound: ctx.outbound(),
+        permission_access: agent_permission_event_access(ctx),
+    };
     let should_watch = {
         let mut state = inner.state.lock().await;
-        match state.agent_event_connections.entry(connection_id) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(AgentEventConnection {
-                    outbound,
-                    permission_access,
-                });
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.insert(AgentEventConnection {
-                    outbound,
-                    permission_access,
-                });
-                false
-            }
-        }
+        state
+            .agent_event_connections
+            .insert(connection_id, connection)
+            .is_none()
     };
     if !should_watch {
         return;
     }
+    let disconnect_watch = ctx.disconnect_watch();
     tokio::spawn(async move {
         let mut disconnect_watch = disconnect_watch;
         let _ = disconnect_watch
@@ -1680,16 +2186,48 @@ async fn register_agent_event_connection(
     });
 }
 
+/// Registers a source that owns timeline or event subscriptions, so agent events reach them
+/// until the source disconnects.
+async fn register_delivery_connection(inner: Arc<AgentServiceInner>, ctx: &SessionContext) {
+    let connection_id = ctx.connection_id();
+    let inserted = {
+        let mut state = inner.state.lock().await;
+        match state.delivery_connections.entry(connection_id) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(ctx.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    };
+    if !inserted {
+        return;
+    }
+    let disconnect_watch = ctx.disconnect_watch();
+    tokio::spawn(async move {
+        let mut disconnect_watch = disconnect_watch;
+        let _ = disconnect_watch
+            .wait_for(|disconnected| *disconnected)
+            .await;
+        inner
+            .state
+            .lock()
+            .await
+            .delivery_connections
+            .remove(&connection_id);
+    });
+}
+
 async fn send_direct_prompt(
     commands: &mpsc::Sender<SessionCommand>,
-    text: String,
+    prompt: prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
     queue_stop_generation: u64,
 ) -> Result<(), String> {
     let (respond, response) = oneshot::channel();
     if commands
         .send(SessionCommand::SendPrompt {
-            text,
+            prompt,
             behavior,
             queue_stop_generation,
             before_dispatch: None,
@@ -1775,30 +2313,37 @@ async fn send_direct_with_receipt(
         }
         DirectMessageClaimAdmission::Claimed => {}
     }
+    // Everything after the claim runs on a daemon task that always finishes it: the request
+    // task can be aborted (its connection closed) at any await, and a claim left behind would
+    // make every retry of the message wait forever.
     let dispatch_inner = inner;
     let dispatch_agent_id = agent_id.to_owned();
-    let text = request.text.clone();
+    let request = request.clone();
     let dispatch = tokio::spawn(async move {
-        // The claimed message still has to be dispatched: only now is the agent loaded. A
-        // failed load leaves no receipt, so a retry tries again.
-        let dispatch_result =
-            match ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await {
-                Ok(commands) => dispatch_direct_with_receipt(
-                    dispatch_inner.clone(),
-                    &key,
-                    &fingerprint,
-                    &dispatch_agent_id,
-                    DirectPrompt {
-                        text,
-                        behavior,
-                        queue_stop_generation,
-                    },
-                    &commands,
-                )
-                .await
-                .map_err(SendAgentError::Rejected),
-                Err(error) => Err(SendAgentError::Resume(error)),
-            };
+        // The claimed message still has to be dispatched: only now are its images read back
+        // and the agent loaded. A failure leaves no receipt, so a retry tries again.
+        let dispatch_result = match send_request_prompt(&dispatch_inner, &request).await {
+            Err(error) => Err(error),
+            Ok(prompt) => {
+                match ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await {
+                    Ok(commands) => dispatch_direct_with_receipt(
+                        dispatch_inner.clone(),
+                        &key,
+                        &fingerprint,
+                        &dispatch_agent_id,
+                        DirectPrompt {
+                            prompt,
+                            behavior,
+                            queue_stop_generation,
+                        },
+                        &commands,
+                    )
+                    .await
+                    .map_err(SendAgentError::Rejected),
+                    Err(error) => Err(SendAgentError::Resume(error)),
+                }
+            }
+        };
         let receipt_result = finish_direct_message_claim(
             dispatch_inner,
             &key,
@@ -1939,7 +2484,7 @@ async fn queued_direct_message(
 
 /// Prompt content and queue-hold generation for one direct dispatch.
 struct DirectPrompt {
-    text: String,
+    prompt: prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
     queue_stop_generation: u64,
 }
@@ -1953,7 +2498,7 @@ async fn dispatch_direct_with_receipt(
     commands: &mpsc::Sender<SessionCommand>,
 ) -> Result<(), String> {
     let DirectPrompt {
-        text,
+        prompt,
         behavior,
         queue_stop_generation,
     } = prompt;
@@ -1963,7 +2508,7 @@ async fn dispatch_direct_with_receipt(
     let (respond, response) = oneshot::channel();
     if commands
         .send(SessionCommand::SendPrompt {
-            text,
+            prompt,
             behavior,
             queue_stop_generation,
             before_dispatch: Some(DispatchBoundary {
@@ -2153,10 +2698,7 @@ fn send_message_fingerprint(
     behavior: AgentActiveTurnBehavior,
 ) -> String {
     let mut object = serde_json::Map::new();
-    object.insert(
-        "prompt".to_owned(),
-        Value::String(trim_javascript_whitespace(&request.text).to_owned()),
-    );
+    object.insert("prompt".to_owned(), prompt::fingerprint_prompt(request));
     if let Some(source_agent_id) = request.source_agent_id.as_ref() {
         object.insert(
             "sourceAgentId".to_owned(),
@@ -2574,6 +3116,9 @@ async fn run_agent_load(
         state.pending_loads.remove(&agent_id);
     }
     outcome.send_replace(Some(loaded));
+    drop(state);
+    // A wait that counted on this load to dispatch the agent's queue re-checks it.
+    note_agent_change(&inner);
 }
 
 /// The provider session id a stored agent resumes with (upstream `toAgentPersistenceHandle`).
@@ -2636,64 +3181,26 @@ async fn resume_agent_session(
         .resuming(resuming));
     }
 
-    let config = record.config.as_option();
-    // persistence-hooks.ts:73: the last live mode wins over the configured one.
-    let mode_id = record
-        .last_mode_id
-        .as_option()
-        .or_else(|| config.and_then(|config| config.mode_id.as_option()))
-        .cloned();
-    let permission_mode = mode_id
-        .as_deref()
-        .map(parse_claude_permission_mode)
-        .transpose()
-        .map_err(|error| {
-            AgentResumeError::new(Reason::InvalidConfiguration, error).resuming(resuming)
-        })?;
-    let model = config.and_then(|config| config.model.as_option()).cloned();
-
-    let launch = resolve_claude_launch(inner.clone(), record.launch_env.as_ref())
-        .await
-        .map_err(|error| {
-            AgentResumeError::new(Reason::InvalidConfiguration, error).resuming(resuming)
-        })?;
-    let probe = ClaudeCliLocator::with_executable(launch.executable.clone())
-        .probe_version()
-        .await
-        .map_err(|error| {
-            AgentResumeError::new(
-                Reason::ClaudeCliUnavailable,
-                format!("Claude Code CLI is not available: {error}"),
-            )
-            .resuming(resuming)
-        })?;
     let session_selection = match resume_session_id {
         Some(session_id) => ClaudeSessionSelection::Resume(session_id),
         None => ClaudeSessionSelection::New,
     };
-    let spec = ClaudeCliLauncher::new(probe.executable)
-        .build_spec(&ClaudeSessionOptions {
-            cwd,
-            model,
-            permission_mode,
-            include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
-            session: session_selection,
-            env: launch.env,
-        })
-        .map_err(|error| {
-            AgentResumeError::new(
-                Reason::ClaudeLaunchFailed,
-                format!("Failed to build Claude launch command: {error}"),
-            )
-            .resuming(resuming)
-        })?;
-    let session = ClaudeAgentSession::start(spec).await.map_err(|error| {
+    let (spec, settings) =
+        config::claude_launch_for_record(inner.clone(), &record, session_selection)
+            .await
+            .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
+    let mut session = ClaudeAgentSession::start(spec).await.map_err(|error| {
         AgentResumeError::new(
             AgentResumeFailureReason::from_start_error(&error),
             format!("Failed to start Claude session: {error}"),
         )
         .resuming(resuming)
     })?;
+    config::apply_post_launch_settings(&mut session, &settings)
+        .await
+        .map_err(|error| {
+            AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
+        })?;
 
     // The resumed session is idle until a prompt arrives; record that before the monitor can
     // report anything newer for it.
@@ -2800,7 +3307,7 @@ async fn enqueue_agent_message(
     request: &SendAgentMessageRequestPayload,
     message_id: &str,
     behavior: AgentActiveTurnBehavior,
-) -> Result<EnqueueStoreResult, String> {
+) -> Result<(EnqueueStoreResult, QueueClaim), String> {
     let source = request.source_agent_id.as_ref().map(|source_agent_id| {
         let mut source = json!({
             "kind": "agent-message",
@@ -2820,12 +3327,22 @@ async fn enqueue_agent_message(
         .message_id
         .as_ref()
         .map(|_| Utf16Text::from(send_message_fingerprint(request, behavior)));
+    let attachments = prompt::queued_attachments(
+        inner.paseo_home.clone(),
+        request.images.clone().unwrap_or_default(),
+        request
+            .attachments
+            .as_ref()
+            .map(|attachments| attachments.0.clone())
+            .unwrap_or_default(),
+    )
+    .await?;
     let input = EnqueueStoreInput {
         id: Utf16Text::from(message_id),
         recipient_id: agent_id.to_owned(),
         enqueued_at: iso8601_utc_now(),
         text: Utf16Text::from(request.text.clone()),
-        attachments: Vec::new(),
+        attachments,
         source,
         session_mode: request
             .session_mode
@@ -2847,12 +3364,16 @@ async fn enqueue_agent_message(
         fingerprint,
         insert_before_id: None,
     };
-    with_agent_database(inner.paseo_home.clone(), move |database| {
+    // Claimed before the row exists: the send that writes it hands the queue to a session,
+    // holding the returned claim until that hand-off ends.
+    let claim = claim_agent_queue(&inner, agent_id);
+    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
         create_sqlite_agent_message_queue_store(database)
             .enqueue(&input)
             .map_err(|error| error.to_string())
     })
-    .await
+    .await?;
+    Ok((result, claim))
 }
 
 enum AcceptQueuedMessageStep {
@@ -2953,6 +3474,7 @@ async fn accept_queued_message_step_locked(
                 fingerprint: fingerprint.to_owned(),
                 outcome: Arc::downgrade(&outcome),
                 delivered: false,
+                discarded: None,
             },
         );
         outcome
@@ -2960,19 +3482,19 @@ async fn accept_queued_message_step_locked(
     let enqueued =
         enqueue_agent_message(inner.clone(), agent_id, request, message_id, behavior).await;
     let admission = match enqueued {
-        Ok(EnqueueStoreResult::Inserted { .. }) => {
+        Ok((EnqueueStoreResult::Inserted { .. }, claim)) => {
             return Ok(AcceptQueuedMessageStep::Done(
-                QueuedMessageAdmission::Inserted(outcome),
+                QueuedMessageAdmission::Inserted { outcome, claim },
             ));
         }
-        Ok(EnqueueStoreResult::Duplicate { record }) => {
+        Ok((EnqueueStoreResult::Duplicate { record }, _)) => {
             Ok(QueuedMessageAdmission::AlreadyQueued { held: record.held })
         }
-        Ok(EnqueueStoreResult::Conflict) => Ok(QueuedMessageAdmission::Conflict),
-        Ok(EnqueueStoreResult::Full { limit }) => Ok(QueuedMessageAdmission::Full { limit }),
+        Ok((EnqueueStoreResult::Conflict, _)) => Ok(QueuedMessageAdmission::Conflict),
+        Ok((EnqueueStoreResult::Full { limit }, _)) => Ok(QueuedMessageAdmission::Full { limit }),
         Err(error) => Err(error),
     };
-    // This send wrote no row, so it has no hand-off to run.
+    // This send wrote no row, so it has no hand-off to run (its claim has ended).
     let mut state = inner.state.lock().await;
     if state
         .queued_handoffs
@@ -3000,6 +3522,7 @@ async fn snapshot_from_record_live(
             None => OptionalNullable::Null,
         };
         snapshot.pending_permissions = live.pending_permissions.into_values().collect();
+        snapshot.last_usage = live.last_usage.map(|usage| snapshot_usage(record, usage));
     }
     snapshot
 }
@@ -3058,23 +3581,11 @@ fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(),
     if request.fields.output_schema.is_some() {
         return Err("create agent output schemas are not supported by paseo-rs MVP".into());
     }
-    if request.fields.config.thinking_option_id.is_some() {
-        return Err("Claude thinking options are not supported by paseo-rs MVP".into());
-    }
-    if request
-        .fields
-        .config
-        .feature_values
-        .as_ref()
-        .is_some_and(|values| !values.is_empty())
-        || request
-            .fields
-            .config
-            .provider_options
-            .as_ref()
-            .is_some_and(|values| !values.is_empty())
-    {
-        return Err("Claude provider/feature options are not supported by paseo-rs MVP".into());
+    if let Some(options) = config::fold_feature_values(
+        request.fields.config.feature_values.as_ref(),
+        request.fields.config.provider_options.as_ref(),
+    ) {
+        config::validate_claude_options(&options, false)?;
     }
     if request.fields.config.tool_policy.is_some() {
         return Err("Claude tool policies are not supported by paseo-rs MVP".into());
@@ -3090,18 +3601,6 @@ fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(),
         .is_some_and(|servers| !servers.is_empty())
     {
         return Err("Claude MCP server configuration is not supported by paseo-rs MVP".into());
-    }
-    if request
-        .fields
-        .images
-        .as_ref()
-        .is_some_and(|images| !images.is_empty())
-        || request
-            .attachments
-            .as_ref()
-            .is_some_and(|items| !items.is_empty())
-    {
-        return Err("create agent image/file attachments are not supported by paseo-rs MVP".into());
     }
     if request.fields.caller_agent_id.is_some() {
         return Err(
@@ -3982,17 +4481,29 @@ fn snapshot_from_record_with_live(
         .as_ref()
         .and_then(|runtime| runtime.thinking_option_id.as_value().cloned())
         .or_else(|| thinking.clone());
+    let options: Option<paseo_protocol::ProviderOptions> = config
+        .and_then(|config| config.provider_options.as_option())
+        .map(|options| options.clone().into_iter().collect());
+    // Upstream `toAgentPayload`: the provider's controls, `features` built from them for apps
+    // that predate controls, and the provider's modes.
+    let controls = config::record_controls(record);
+    let features = controls
+        .as_deref()
+        .map(|controls| config::features_from_controls(controls, options.as_ref()));
+    let available_modes = if record.provider == "claude" {
+        config::claude_modes()
+    } else {
+        Vec::new()
+    };
     AgentSnapshot {
         id: record.id.clone(),
         provider: record.provider.clone(),
         cwd: record.cwd.clone(),
         workspace_id: record.workspace_id.clone(),
         model: RequiredNullable::from(model),
-        features: None,
-        options: config
-            .and_then(|config| config.provider_options.as_option())
-            .map(|options| options.clone().into_iter().collect()),
-        controls: None,
+        features,
+        options,
+        controls,
         thinking_option_id: match thinking {
             Some(value) => OptionalNullable::Value(value),
             None => OptionalNullable::Null,
@@ -4011,7 +4522,7 @@ fn snapshot_from_record_with_live(
         current_mode_id: RequiredNullable::from(
             live_mode_id.or_else(|| record.last_mode_id.as_option().cloned()),
         ),
-        available_modes: Vec::new(),
+        available_modes,
         pending_permissions: Vec::new(),
         persistence,
         runtime_info,
@@ -4257,7 +4768,7 @@ async fn handle_session_command(
 ) -> Option<oneshot::Sender<QueueFlushOutcome>> {
     match command {
         SessionCommand::SendPrompt {
-            text,
+            prompt,
             behavior,
             queue_stop_generation,
             before_dispatch,
@@ -4269,9 +4780,19 @@ async fn handle_session_command(
                 AgentActiveTurnBehavior::Interrupt => true,
                 AgentActiveTurnBehavior::Queue => false,
             };
-            let reopens_held_queue = !is_command_prompt(&text);
-            let result = dispatch_direct_prompt(session, text, behavior, before_dispatch).await;
+            let reopens_held_queue = !is_command_prompt(&prompt.text);
+            let submitted = prompt.clone();
+            let result = dispatch_direct_prompt(
+                inner.clone(),
+                agent_id,
+                session,
+                prompt,
+                behavior,
+                before_dispatch,
+            )
+            .await;
             if result.is_ok() {
+                prompt::record_submitted_prompt(inner.clone(), agent_id, &submitted).await;
                 let current_stop_generation =
                     current_queue_stop_generation(inner.clone(), agent_id).await;
                 let stop_intervened = current_stop_generation != queue_stop_generation;
@@ -4309,12 +4830,24 @@ async fn handle_session_command(
             let _ = respond.send(result);
             None
         }
+        SessionCommand::Configure {
+            actions,
+            change,
+            respond,
+        } => {
+            let result =
+                config::configure_live_session(inner, agent_id, session, actions, change).await;
+            let _ = respond.send(result);
+            None
+        }
     }
 }
 
 async fn dispatch_direct_prompt(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
     session: &mut ClaudeAgentSession,
-    text: String,
+    prompt: prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
     mut before_dispatch: Option<DispatchBoundary>,
 ) -> Result<(), String> {
@@ -4323,32 +4856,96 @@ async fn dispatch_direct_prompt(
     }
     wait_for_dispatch_boundary(&mut before_dispatch).await?;
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    let content = prompt.to_claude();
     match behavior {
         AgentActiveTurnBehavior::Steer if in_turn => session
-            .steer(text)
+            .steer(content)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string()),
-        AgentActiveTurnBehavior::Steer => session
-            .send_prompt(text)
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
+        AgentActiveTurnBehavior::Steer => {
+            config::relaunch_if_needed(inner, agent_id, session).await?;
+            session
+                .send_prompt(content)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
         AgentActiveTurnBehavior::Interrupt => {
             if in_turn {
                 session
                     .interrupt(false)
                     .await
                     .map_err(|error| error.to_string())?;
+                relaunch_after_interrupt(inner, agent_id, session).await?;
+            } else {
+                config::relaunch_if_needed(inner, agent_id, session).await?;
             }
             session
-                .send_prompt(text)
+                .send_prompt(content)
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
     }
+}
+
+/// How long an interrupt-and-replace waits for the interrupted turn to end before it relaunches
+/// a process a config change marked (upstream `INTERRUPT_SETTLEMENT_TIMEOUT_MS`).
+const INTERRUPT_SETTLEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// After an interrupt, relaunches a session whose config change needs it before the replacing
+/// prompt, as upstream does: `cancelRun` waits for the interrupted run to settle (force-settling
+/// it as canceled after `INTERRUPT_SETTLEMENT_TIMEOUT_MS`) and the replacement's `ensureQuery`
+/// then retires the marked query. The interrupted turn's events are handled while it ends, so
+/// the relaunch drops none of them; a turn that outlasts the wait (Claude kept earlier steers
+/// queued, which upstream withdraws before interrupting) dies with the old process and is
+/// settled as canceled.
+async fn relaunch_after_interrupt(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+) -> Result<(), String> {
+    if !config::restart_needed(&inner, agent_id).await {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + INTERRUPT_SETTLEMENT_TIMEOUT;
+    while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
+        match tokio::time::timeout_at(deadline, session.next_event()).await {
+            Ok(Some(event)) => {
+                let terminal = matches!(
+                    event,
+                    AgentStreamEvent::TurnCompleted { .. }
+                        | AgentStreamEvent::TurnFailed { .. }
+                        | AgentStreamEvent::TurnCanceled { .. }
+                );
+                let terminal_provider_in_turn = terminal
+                    && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+                handle_session_event(inner.clone(), agent_id, event, terminal_provider_in_turn)
+                    .await;
+            }
+            // The process is gone or the turn outlasted the wait: the relaunch replaces it.
+            Ok(None) | Err(_) => break,
+        }
+    }
+    let unsettled = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    config::relaunch(inner.clone(), agent_id, session).await?;
+    if unsettled {
+        // Upstream `forceSettleTimedOutRun`: the run that never ended is settled as canceled.
+        handle_session_event(
+            inner,
+            agent_id,
+            AgentStreamEvent::TurnCanceled {
+                provider: "claude".to_owned(),
+                turn_id: None,
+                reason: "interrupted".to_owned(),
+            },
+            false,
+        )
+        .await;
+    }
+    Ok(())
 }
 
 async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> Result<(), String> {
@@ -4551,18 +5148,16 @@ async fn handle_session_event(
         .unwrap_or((None, None)),
         _ => (None, None),
     };
-    broadcast_session_message(
+    deliver_agent_stream(
         inner.clone(),
         agent_id,
-        SessionOutboundMessage::AgentStream {
-            payload: Box::new(AgentStreamPayload {
-                subscription_id: None,
-                agent_id: agent_id.to_owned(),
-                event: event.clone(),
-                timestamp,
-                seq,
-                epoch,
-            }),
+        AgentStreamPayload {
+            subscription_id: None,
+            agent_id: agent_id.to_owned(),
+            event: event.clone(),
+            timestamp,
+            seq,
+            epoch,
         },
     )
     .await;
@@ -4577,7 +5172,7 @@ async fn handle_session_event(
                 .get(agent_id)
                 .is_some_and(|live| live.internal);
             if !internal {
-                broadcast_agent_permission_message(
+                deliver_agent_permission_event(
                     inner.clone(),
                     agent_id,
                     SessionOutboundMessage::AgentPermissionRequest {
@@ -4596,7 +5191,7 @@ async fn handle_session_event(
             resolution,
             ..
         } => {
-            broadcast_agent_permission_message(
+            deliver_agent_permission_event(
                 inner.clone(),
                 agent_id,
                 SessionOutboundMessage::AgentPermissionResolved {
@@ -4638,6 +5233,14 @@ async fn update_live_agent_state(
         AgentStreamEvent::TurnCompleted { turn_id, .. }
         | AgentStreamEvent::TurnFailed { turn_id, .. }
         | AgentStreamEvent::TurnCanceled { turn_id, .. } => {
+            // Upstream `onTurnCompleted`: `{ ...lastUsage, ...usage }`; a completion without
+            // usage keeps what the agent last reported.
+            if let AgentStreamEvent::TurnCompleted {
+                usage: Some(usage), ..
+            } = event
+            {
+                live.last_usage = Some(merge_usage(live.last_usage.take(), usage));
+            }
             let terminal_turn_id = turn_id.clone().or_else(|| {
                 live.active_turn
                     .as_ref()
@@ -4657,6 +5260,47 @@ async fn update_live_agent_state(
         }
         _ => {}
     }
+}
+
+fn merge_usage(
+    previous: Option<paseo_protocol::AgentUsage>,
+    next: &paseo_protocol::AgentUsage,
+) -> paseo_protocol::AgentUsage {
+    let Some(previous) = previous else {
+        return next.clone();
+    };
+    paseo_protocol::AgentUsage {
+        input_tokens: next.input_tokens.or(previous.input_tokens),
+        cached_input_tokens: next.cached_input_tokens.or(previous.cached_input_tokens),
+        output_tokens: next.output_tokens.or(previous.output_tokens),
+        total_cost_usd: next.total_cost_usd.or(previous.total_cost_usd),
+        context_window_max_tokens: next
+            .context_window_max_tokens
+            .or(previous.context_window_max_tokens),
+        context_window_used_tokens: next
+            .context_window_used_tokens
+            .or(previous.context_window_used_tokens),
+    }
+}
+
+/// The agent's last usage as its snapshot reports it: a context window Claude did not report
+/// comes from the model catalogue (upstream `ClaudeContextUsageState`, seeded with
+/// `getClaudeContextWindowMaxTokens`).
+fn snapshot_usage(
+    record: &StoredAgentRecord,
+    usage: paseo_protocol::AgentUsage,
+) -> paseo_protocol::AgentUsage {
+    let mut usage = usage;
+    if usage.context_window_max_tokens.is_none() && record.provider == "claude" {
+        let model = record
+            .config
+            .as_option()
+            .and_then(|config| config.model.as_option())
+            .map(String::as_str);
+        usage.context_window_max_tokens =
+            paseo_agent::claude_context_window_max_tokens(model).map(|tokens| tokens as f64);
+    }
+    usage
 }
 
 async fn update_agent_permission_attention(
@@ -4779,37 +5423,153 @@ async fn persist_timeline_event(
     Some((seq, result.head.epoch))
 }
 
+fn encode_session_message(message: SessionOutboundMessage) -> String {
+    paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session { message })
+        .expect("protocol outbound values serialize")
+}
+
+/// Sends `agent_status` (which upstream never emits) to the legacy sources that still receive
+/// implicit agent delivery.
 async fn broadcast_session_message(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     message: SessionOutboundMessage,
 ) {
-    let recipients = agent_event_recipients(inner, agent_id).await;
+    let recipients = {
+        let state = inner.state.lock().await;
+        implicit_agent_stream_recipients(&state, agent_id, &HashSet::new())
+    };
     if recipients.is_empty() {
         return;
     }
-    let text =
-        paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session { message })
-            .expect("protocol outbound values serialize");
+    let text = encode_session_message(message);
     for outbound in recipients {
         outbound.send_text(text.clone()).await;
     }
 }
 
-async fn broadcast_agent_permission_message(
+/// Upstream `forwardAgentStream`: one `agent_stream` per timeline subscription containing the
+/// agent, tagged with that subscription's id for modern sources (a source holding two
+/// overlapping subscriptions receives the frame twice), plus the implicit untagged frame for
+/// legacy sources that did not subscribe to the agent.
+async fn deliver_agent_stream(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    payload: AgentStreamPayload,
+) {
+    let attention = matches!(payload.event, AgentStreamEvent::AttentionRequired { .. });
+    let (owned, implicit) = {
+        let state = inner.state.lock().await;
+        let mut delivered = HashSet::new();
+        let mut owned = Vec::new();
+        for (connection_id, ctx) in &state.delivery_connections {
+            let subscriptions = ctx.timeline_subscriptions_for(agent_id);
+            if subscriptions.is_empty() {
+                continue;
+            }
+            delivered.insert(*connection_id);
+            if attention && !ctx.receives_attention_stream_events() {
+                continue;
+            }
+            for response_id in subscriptions {
+                owned.push((ctx.outbound(), ctx.owned_frame_tag(&response_id)));
+            }
+        }
+        let implicit = implicit_agent_stream_recipients(&state, agent_id, &delivered);
+        (owned, implicit)
+    };
+    for (outbound, subscription_id) in owned {
+        let mut payload = payload.clone();
+        payload.subscription_id = subscription_id;
+        outbound
+            .send_text(encode_session_message(
+                SessionOutboundMessage::AgentStream {
+                    payload: Box::new(payload),
+                },
+            ))
+            .await;
+    }
+    if implicit.is_empty() {
+        return;
+    }
+    let text = encode_session_message(SessionOutboundMessage::AgentStream {
+        payload: Box::new(payload),
+    });
+    for outbound in implicit {
+        outbound.send_text(text.clone()).await;
+    }
+}
+
+/// Upstream `emitSubscribedEvent` for the agent permission events: one copy per event
+/// subscription selecting the event's category (tagged for modern sources), then the implicit
+/// broadcast to legacy sources none of whose subscriptions delivered it.
+async fn deliver_agent_permission_event(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     message: SessionOutboundMessage,
 ) {
-    let recipients = agent_permission_event_recipients(inner, agent_id, &message).await;
-    if recipients.is_empty() {
+    let category = match &message {
+        SessionOutboundMessage::AgentPermissionRequest { .. } => {
+            SessionEventSubscription::AgentPermissionRequest
+        }
+        SessionOutboundMessage::AgentPermissionResolved { .. } => {
+            SessionEventSubscription::AgentPermissionResolved
+        }
+        _ => return,
+    };
+    let (owned, implicit) = {
+        let state = inner.state.lock().await;
+        let mut delivered = HashSet::new();
+        let mut owned = Vec::new();
+        for (connection_id, ctx) in &state.delivery_connections {
+            if !agent_permission_event_allowed(agent_permission_event_access(ctx), &message) {
+                continue;
+            }
+            let subscriptions = ctx.event_subscriptions_for(category);
+            if subscriptions.is_empty() {
+                continue;
+            }
+            delivered.insert(*connection_id);
+            for response_id in subscriptions {
+                owned.push((ctx.outbound(), ctx.owned_frame_tag(&response_id)));
+            }
+        }
+        let implicit = agent_permission_event_recipients(&state, agent_id, &message, &delivered);
+        (owned, implicit)
+    };
+    for (outbound, subscription_id) in owned {
+        outbound
+            .send_text(encode_session_message(with_event_subscription_id(
+                &message,
+                subscription_id,
+            )))
+            .await;
+    }
+    if implicit.is_empty() {
         return;
     }
-    let text =
-        paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session { message })
-            .expect("protocol outbound values serialize");
-    for outbound in recipients {
+    let text = encode_session_message(message);
+    for outbound in implicit {
         outbound.send_text(text.clone()).await;
+    }
+}
+
+fn with_event_subscription_id(
+    message: &SessionOutboundMessage,
+    subscription_id: Option<String>,
+) -> SessionOutboundMessage {
+    match message {
+        SessionOutboundMessage::AgentPermissionRequest { payload } => {
+            let mut payload = payload.clone();
+            payload.subscription_id = subscription_id;
+            SessionOutboundMessage::AgentPermissionRequest { payload }
+        }
+        SessionOutboundMessage::AgentPermissionResolved { payload } => {
+            let mut payload = payload.clone();
+            payload.subscription_id = subscription_id;
+            SessionOutboundMessage::AgentPermissionResolved { payload }
+        }
+        other => other.clone(),
     }
 }
 
@@ -4824,12 +5584,14 @@ fn agent_permission_event_allowed(
     }
 }
 
-async fn agent_permission_event_recipients(
-    inner: Arc<AgentServiceInner>,
+/// Legacy implicit permission recipients, excluding sources an event subscription already
+/// served (upstream `legacyWantsEvent`).
+fn agent_permission_event_recipients(
+    state: &AgentServiceState,
     agent_id: &str,
     message: &SessionOutboundMessage,
+    delivered: &HashSet<u64>,
 ) -> Vec<OutboundSender> {
-    let state = inner.state.lock().await;
     let mut by_connection: HashMap<u64, OutboundSender> = HashMap::new();
     for (connection_id, connection) in &state.agent_event_connections {
         if agent_permission_event_allowed(connection.permission_access, message) {
@@ -4837,7 +5599,8 @@ async fn agent_permission_event_recipients(
         }
     }
     for (connection_id, observer) in &state.observers {
-        if observer.agent_ids.contains(agent_id)
+        if observer.implicit.events
+            && observer.agent_ids.contains(agent_id)
             && agent_permission_event_allowed(observer.permission_access, message)
         {
             by_connection
@@ -4846,24 +5609,35 @@ async fn agent_permission_event_recipients(
         }
     }
     for subscriber in state.subscribers.values() {
-        if agent_permission_event_allowed(subscriber.permission_access, message) {
+        if subscriber.implicit.events
+            && agent_permission_event_allowed(subscriber.permission_access, message)
+        {
             by_connection
                 .entry(subscriber.connection_id)
                 .or_insert_with(|| subscriber.outbound.clone());
         }
     }
-    by_connection.into_values().collect()
+    by_connection
+        .into_iter()
+        .filter(|(connection_id, _)| !delivered.contains(connection_id))
+        .map(|(_, outbound)| outbound)
+        .collect()
 }
 
-async fn agent_event_recipients(
-    inner: Arc<AgentServiceInner>,
+/// Legacy implicit stream recipients, excluding sources whose timeline subscriptions contain
+/// the agent (upstream `alreadyDelivered`).
+fn implicit_agent_stream_recipients(
+    state: &AgentServiceState,
     agent_id: &str,
+    delivered: &HashSet<u64>,
 ) -> Vec<OutboundSender> {
-    let state = inner.state.lock().await;
     let internal = state.live.get(agent_id).is_some_and(|live| live.internal);
     let mut by_connection: HashMap<u64, OutboundSender> = HashMap::new();
     for (connection_id, observer) in &state.observers {
-        if observer.agent_ids.contains(agent_id) && observer.permission_access.request {
+        if observer.implicit.streams
+            && observer.agent_ids.contains(agent_id)
+            && observer.permission_access.request
+        {
             by_connection.insert(*connection_id, observer.outbound.clone());
         }
     }
@@ -4874,14 +5648,18 @@ async fn agent_event_recipients(
         // stand in for that legacy fan-out; exact-id observers above remain
         // the selective path and are also the only recipients for internal agents.
         for subscriber in state.subscribers.values() {
-            if subscriber.permission_access.request {
+            if subscriber.implicit.streams && subscriber.permission_access.request {
                 by_connection
                     .entry(subscriber.connection_id)
                     .or_insert_with(|| subscriber.outbound.clone());
             }
         }
     }
-    by_connection.into_values().collect()
+    by_connection
+        .into_iter()
+        .filter(|(connection_id, _)| !delivered.contains(connection_id))
+        .map(|(_, outbound)| outbound)
+        .collect()
 }
 
 async fn broadcast_agent_status(
@@ -4925,35 +5703,48 @@ async fn flush_agent_queue(
     session: &mut ClaudeAgentSession,
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
-    let items = match list_agent_queue(inner.clone(), agent_id).await {
-        Ok(items) => items,
-        Err(error) => return QueueFlushOutcome::DispatchFailed(error),
+    let (item, ids, submitted, text, in_turn) = loop {
+        let items = match list_agent_queue(inner.clone(), agent_id).await {
+            Ok(items) => items,
+            Err(error) => return QueueFlushOutcome::DispatchFailed(error),
+        };
+        if items.iter().all(|item| item.held) {
+            return QueueFlushOutcome::Owned;
+        }
+        let Some(item) = items
+            .into_iter()
+            .find(|item| item.state == QueuedMessageState::Queued)
+        else {
+            return QueueFlushOutcome::Owned;
+        };
+        let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+        if in_turn && item.urgency.is_none() {
+            // The running turn's end flushes the queue again.
+            return QueueFlushOutcome::Owned;
+        }
+        let ids = vec![item.id.clone()];
+        match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
+            Ok(marked) if marked.is_empty() => return QueueFlushOutcome::Owned,
+            Ok(_) => {}
+            Err(error) => return QueueFlushOutcome::DispatchFailed(error),
+        }
+        match prompt::queued_prompt(inner.paseo_home.clone(), &item).await {
+            Ok(prompt) => {
+                let text = prompt.to_claude();
+                break (item, ids, prompt, text, in_turn);
+            }
+            // Upstream `discard` (delivery.ts:661-668): a message whose prompt cannot be
+            // resolved can never be delivered, so it leaves the queue and the next one goes.
+            Err(error) => discard_queued_message(&inner, agent_id, &item, ids, &error).await,
+        }
     };
-    if items.iter().all(|item| item.held) {
-        return QueueFlushOutcome::Owned;
-    }
-    let Some(item) = items
-        .into_iter()
-        .find(|item| item.state == QueuedMessageState::Queued)
-    else {
-        return QueueFlushOutcome::Owned;
-    };
-    let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-    if in_turn && item.urgency.is_none() {
-        // The running turn's end flushes the queue again.
-        return QueueFlushOutcome::Owned;
-    }
-    let ids = vec![item.id.clone()];
-    match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
-        Ok(marked) if marked.is_empty() => return QueueFlushOutcome::Owned,
-        Ok(_) => {}
-        Err(error) => return QueueFlushOutcome::DispatchFailed(error),
-    }
-    let text = item.text.lossy().to_owned();
     let receipt = item
         .fingerprint
         .as_ref()
         .map(|fingerprint| (item.id.lossy().to_owned(), fingerprint.lossy().to_owned()));
+    // The turn may have ended while the row was marked and its prompt read: a steer then starts
+    // the next turn, which must first take a relaunch a config change is waiting for.
+    let in_turn = in_turn && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let result = match (in_turn, item.urgency) {
         (true, Some(QueuedMessageUrgency::Steer)) => {
             session.steer(text).await.map_err(|error| error.to_string())
@@ -4964,21 +5755,28 @@ async fn flush_agent_queue(
                 let _ = done.send(QueueFlushOutcome::Owned);
             }
             match interrupt_active_turn(session).await {
-                Ok(()) => session
-                    .send_prompt(text)
-                    .await
-                    .map_err(|error| error.to_string()),
+                Ok(()) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await {
+                    Ok(()) => session
+                        .send_prompt(text)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             }
         }
         (true, None) => return QueueFlushOutcome::Owned,
-        (false, _) => session
-            .send_prompt(text)
-            .await
-            .map_err(|error| error.to_string()),
+        (false, _) => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
+            Ok(()) => session
+                .send_prompt(text)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        },
     };
     match result {
         Ok(turn_id) => {
+            prompt::record_submitted_prompt(inner.clone(), agent_id, &submitted).await;
             note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
             // Recorded before the row leaves the queue, so a hand-off that then finds no row
             // knows the message was delivered.
@@ -4995,8 +5793,10 @@ async fn flush_agent_queue(
             {
                 return QueueFlushOutcome::Owned;
             }
-            let _ = remove_agent_queue_items(inner.clone(), agent_id, ids).await;
-            record_user_message(inner, agent_id).await;
+            // The agent runs before its row leaves the queue, so a wait for the row's dispatch
+            // never reads the state the predecessor turn left.
+            record_user_message(inner.clone(), agent_id).await;
+            let _ = remove_agent_queue_items(inner, agent_id, ids).await;
             QueueFlushOutcome::Owned
         }
         Err(error) => {
@@ -5011,6 +5811,24 @@ async fn flush_agent_queue(
     }
 }
 
+/// Removes a queued message that can never be delivered (upstream `discard`,
+/// delivery.ts:661-668): its row leaves the queue so later messages are not stuck behind it, a
+/// hand-off still waiting on it is told why, and the failure is reported.
+async fn discard_queued_message(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    item: &PersistedQueuedMessage,
+    ids: Vec<Utf16Text>,
+    error: &str,
+) {
+    let key = direct_message_receipt_key(agent_id, item.id.lossy());
+    if let Some(handoff) = inner.state.lock().await.queued_handoffs.get_mut(&key) {
+        handoff.discarded = Some(error.to_owned());
+    }
+    let _ = remove_agent_queue_items(inner.clone(), agent_id, ids).await;
+    eprintln!("queued message discarded: agent_id={agent_id} error={error}");
+}
+
 /// A queued dispatch failed after its send was already answered (a queued interrupt's early
 /// acknowledgement, or a turn-end flush): no sender will take the row back, so the actor
 /// settles it as upstream's `handleDispatchError` does (delivery.ts:757-760): the row goes
@@ -5023,6 +5841,82 @@ async fn settle_unanswered_queue_dispatch_failure(
 ) {
     let _ = revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await;
     hold_agent_queue(inner, agent_id).await;
+}
+
+/// A hand-off of an agent's queue to a session, counted in
+/// `AgentServiceInner::claimed_queues` while it is held. Dropping the last claim of an agent
+/// wakes the waits on it, which then find whether a session or load still dispatches its rows.
+struct QueueClaim {
+    inner: Arc<AgentServiceInner>,
+    agent_id: String,
+}
+
+impl Drop for QueueClaim {
+    fn drop(&mut self) {
+        let released = {
+            let mut claims = self
+                .inner
+                .claimed_queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match claims.get_mut(&self.agent_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    claims.remove(&self.agent_id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if released {
+            note_agent_change(&self.inner);
+        }
+    }
+}
+
+/// Starts a hand-off of the agent's queue to a session (see
+/// `AgentServiceInner::claimed_queues`); it lasts until the returned claim is dropped.
+fn claim_agent_queue(inner: &Arc<AgentServiceInner>, agent_id: &str) -> QueueClaim {
+    *inner
+        .claimed_queues
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(agent_id.to_owned())
+        .or_default() += 1;
+    QueueClaim {
+        inner: inner.clone(),
+        agent_id: agent_id.to_owned(),
+    }
+}
+
+/// Whether a dispatch of the agent's queue can be under way or still to come: it has a
+/// session, a load in flight, or a hand-off of its queue under way. Otherwise its rows were
+/// left by an earlier daemon or a hand-off that ended, and nothing dispatches them until a
+/// send resumes the agent.
+async fn agent_queue_can_dispatch(inner: &AgentServiceInner, agent_id: &str) -> bool {
+    // Read before the load and the session: a hand-off ends only after the load it awaited
+    // retired, and a load retires only after it registered its session.
+    if inner
+        .claimed_queues
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(agent_id)
+    {
+        return true;
+    }
+    if inner
+        .state
+        .lock()
+        .await
+        .pending_loads
+        .contains_key(agent_id)
+    {
+        return true;
+    }
+    !matches!(live_session(inner, agent_id).await, LiveSession::Absent)
 }
 
 /// Holds the agent's queue after a dispatch failed with no sender to take its row back
@@ -5062,12 +5956,14 @@ async fn mark_agent_queue_held(
     agent_id: &str,
 ) -> Result<Vec<PersistedQueuedMessage>, String> {
     let recipient_id = agent_id.to_owned();
-    with_agent_database(inner.paseo_home.clone(), move |database| {
+    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
         create_sqlite_agent_message_queue_store(database)
             .mark_held(&recipient_id)
             .map_err(|error| error.to_string())
     })
-    .await
+    .await;
+    note_agent_change(&inner);
+    result
 }
 
 async fn clear_agent_queue_held(
@@ -5104,12 +6000,14 @@ async fn remove_agent_queue_items(
     ids: Vec<Utf16Text>,
 ) -> Result<(), String> {
     let recipient_id = agent_id.to_owned();
-    with_agent_database(inner.paseo_home.clone(), move |database| {
+    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
         create_sqlite_agent_message_queue_store(database)
             .remove(&recipient_id, ids)
             .map_err(|error| error.to_string())
     })
-    .await
+    .await;
+    note_agent_change(&inner);
+    result
 }
 
 async fn revert_agent_queue_dispatching(
@@ -5160,96 +6058,155 @@ fn stream_event_projection(
     }
 }
 
+/// Wakes the waits on an agent's state (`wait_for_finish_request`) to re-check it: an agent
+/// record or its message queue changed.
+fn note_agent_change(inner: &AgentServiceInner) {
+    inner
+        .agent_changes
+        .send_modify(|generation| *generation = generation.wrapping_add(1));
+}
+
 async fn broadcast_agent_upsert(
     inner: Arc<AgentServiceInner>,
     record: StoredAgentRecord,
     only_subscription: Option<String>,
 ) {
+    note_agent_change(&inner);
     let placement = placement_for_record(inner.clone(), &record)
         .await
         .unwrap_or_default();
     let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
-    let subscribers: Vec<(String, AgentSubscriberSnapshot)> = {
-        let state = inner.state.lock().await;
-        state
-            .subscribers
-            .iter()
-            .filter(|(subscription_id, _)| {
-                only_subscription
-                    .as_ref()
-                    .is_none_or(|only| only.as_str() == subscription_id.as_str())
-            })
-            .map(|(subscription_id, subscriber)| {
-                (
-                    subscription_id.clone(),
-                    AgentSubscriberSnapshot {
-                        outbound: subscriber.outbound.clone(),
-                        filter: subscriber.filter.clone(),
-                        include_background: subscriber.include_background,
-                    },
-                )
-            })
-            .collect()
-    };
-    for (subscription_id, subscriber) in subscribers {
-        if !subscriber_accepts(&subscriber, &record, placement.as_ref()) {
-            continue;
+    let deliveries: Vec<(OutboundSender, String)> = {
+        let mut state = inner.state.lock().await;
+        let mut deliveries = Vec::new();
+        for (subscription_id, subscriber) in state.subscribers.iter_mut() {
+            if only_subscription
+                .as_ref()
+                .is_some_and(|only| only.as_str() != subscription_id.as_str())
+            {
+                continue;
+            }
+            if !subscriber_accepts(
+                subscriber.filter.as_ref(),
+                subscriber.include_background,
+                &record,
+                placement.as_ref(),
+            ) {
+                continue;
+            }
+            let frame = agent_upsert_frame(&subscriber.response_id, &snapshot, placement.clone());
+            match subscriber.bootstrap.as_mut() {
+                Some(pending) => {
+                    let update = PendingAgentUpsert {
+                        agent_id: snapshot.id.clone(),
+                        updated_at: snapshot.updated_at.clone(),
+                        frame,
+                    };
+                    // Latest per agent, in first-buffered order (upstream `Map.set`).
+                    match pending
+                        .iter_mut()
+                        .find(|pending| pending.agent_id == update.agent_id)
+                    {
+                        Some(existing) => *existing = update,
+                        None => pending.push(update),
+                    }
+                }
+                None => deliveries.push((subscriber.outbound.clone(), frame)),
+            }
         }
-        let outbound = subscriber.outbound.clone();
-        let payload = AgentUpdatePayload::Upsert {
-            subscription_id: Some(subscription_id),
-            agent: Box::new(snapshot.clone()),
-            project: match placement.clone() {
-                Some(project) => OptionalNullable::Value(project),
-                None => OptionalNullable::Null,
-            },
-            generation: None,
-            seq: None,
-        };
-        let text =
-            paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session {
-                message: SessionOutboundMessage::AgentUpdate {
-                    payload: Box::new(payload),
-                },
-            })
-            .expect("protocol outbound values serialize");
-        outbound.send_text(text).await;
+        deliveries
+    };
+    for (outbound, frame) in deliveries {
+        outbound.send_text(frame).await;
     }
 }
 
-struct AgentSubscriberSnapshot {
-    outbound: OutboundSender,
-    filter: Option<AgentDirectoryFilter>,
-    include_background: bool,
+fn agent_upsert_frame(
+    response_id: &str,
+    snapshot: &AgentSnapshot,
+    placement: Option<paseo_protocol::ProjectPlacement>,
+) -> String {
+    let payload = AgentUpdatePayload::Upsert {
+        subscription_id: Some(response_id.to_owned()),
+        agent: Box::new(snapshot.clone()),
+        project: match placement {
+            Some(project) => OptionalNullable::Value(project),
+            None => OptionalNullable::Null,
+        },
+        generation: None,
+        seq: None,
+    };
+    paseo_protocol::encode_ws_outbound(&paseo_protocol::WSOutboundMessage::Session {
+        message: SessionOutboundMessage::AgentUpdate {
+            payload: Box::new(payload),
+        },
+    })
+    .expect("protocol outbound values serialize")
+}
+
+/// Ends a directory subscription's bootstrap once its `fetch_agents_response` is sent: the
+/// updates held back meanwhile follow the response, except upserts older than the agent's
+/// snapshot entry (upstream `flushBootstrapped`, agent-updates-service.ts). Updates arriving
+/// while a batch is sent are held back too, and the subscription goes live only once nothing is
+/// pending, so a later update never overtakes a held-back one.
+async fn flush_agent_subscriber_bootstrap(
+    inner: &AgentServiceInner,
+    subscription_id: &str,
+    snapshot_updated_at: &HashMap<String, String>,
+) {
+    loop {
+        let (outbound, pending) = {
+            let mut state = inner.state.lock().await;
+            let Some(subscriber) = state.subscribers.get_mut(subscription_id) else {
+                return;
+            };
+            let Some(pending) = subscriber.bootstrap.as_mut() else {
+                return;
+            };
+            if pending.is_empty() {
+                subscriber.bootstrap = None;
+                return;
+            }
+            (subscriber.outbound.clone(), std::mem::take(pending))
+        };
+        for update in pending {
+            // Upstream compares `Date.parse` values; both sides are the agent record's own
+            // ISO-8601 `updatedAt`, which orders the same as text (as the directory sort does).
+            if snapshot_updated_at
+                .get(&update.agent_id)
+                .is_some_and(|snapshot| update.updated_at.as_str() < snapshot.as_str())
+            {
+                continue;
+            }
+            outbound.send_text(update.frame).await;
+        }
+    }
 }
 
 fn subscriber_accepts(
-    subscriber: &AgentSubscriberSnapshot,
+    filter: Option<&AgentDirectoryFilter>,
+    include_background: bool,
     record: &StoredAgentRecord,
     placement: Option<&paseo_protocol::ProjectPlacement>,
 ) -> bool {
     if record.internal == Some(true)
-        && !subscriber
-            .filter
-            .as_ref()
+        && !filter
             .and_then(|filter| filter.include_internal)
             .unwrap_or_default()
     {
         return false;
     }
-    if record.background == Some(true) && !subscriber.include_background {
+    if record.background == Some(true) && !include_background {
         return false;
     }
     if record.archived_at.as_option().is_some()
-        && !subscriber
-            .filter
-            .as_ref()
+        && !filter
             .and_then(|filter| filter.include_archived)
             .unwrap_or_default()
     {
         return false;
     }
-    let Some(filter) = subscriber.filter.as_ref() else {
+    let Some(filter) = filter else {
         return true;
     };
     if let Some(statuses) = filter.statuses.as_ref()
@@ -5389,8 +6346,14 @@ mod tests {
 
     fn test_inner(home: &Path, resume: AgentResumer) -> Arc<AgentServiceInner> {
         let registries = SharedRegistries::new(home);
+        let git = crate::services::git::GitRuntimeService::new(
+            home.to_path_buf(),
+            std::path::PathBuf::from("gh"),
+            std::time::Duration::from_secs(5),
+            Arc::default(),
+        );
         let workspace_updates =
-            crate::services::workspace::WorkspaceService::new(home.to_path_buf(), &registries)
+            crate::services::workspace::WorkspaceService::new(home.to_path_buf(), &registries, git)
                 .update_publisher();
         Arc::new(AgentServiceInner {
             storage: AgentStorage::new(home.join("agents")),
@@ -5403,7 +6366,43 @@ mod tests {
             sessions: Mutex::new(HashMap::new()),
             resume,
             next_session_generation: AtomicU64::new(1),
+            agent_changes: watch::channel(0).0,
+            claimed_queues: std::sync::Mutex::default(),
+            claude_versions: std::sync::Mutex::default(),
+            creations: std::sync::Mutex::default(),
+            subscription_hooks: SubscriptionTestHooks::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn teardown_aborts_creations_past_the_grace_and_refuses_new_ones() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let service = AgentService {
+            inner: test_inner(home.path(), default_agent_resumer()),
+        };
+        let (alive, aborted) = oneshot::channel::<()>();
+        service
+            .inner
+            .creations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tasks
+            .spawn(async move {
+                let _alive = alive;
+                std::future::pending::<()>().await;
+            });
+
+        bounded(service.finish_creations(std::time::Duration::from_millis(20))).await;
+
+        // The stuck creation was aborted (its sender dropped) before teardown went on.
+        assert!(aborted.await.is_err());
+        let creations = service
+            .inner
+            .creations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(creations.closed);
+        assert!(creations.tasks.is_empty());
     }
 
     /// A session registered the way `spawn_session_monitor` registers one, whose actor the
@@ -5639,7 +6638,8 @@ mod tests {
         )
         .await
         .expect("enqueue the test message");
-        assert!(matches!(result, EnqueueStoreResult::Inserted { .. }));
+        // The claim ends here: no hand-off of the row is under way.
+        assert!(matches!(result, (EnqueueStoreResult::Inserted { .. }, _)));
     }
 
     async fn queued_message_ids(inner: &Arc<AgentServiceInner>) -> Vec<String> {
@@ -6042,5 +7042,621 @@ mod tests {
             seen,
             "a replacement session must not look like a new stop to a send that read the count"
         );
+    }
+
+    /// A live, idle agent whose previous turn answered `previous reply`, with `message_id`
+    /// admitted into its queue but not dispatched yet (as a retried send leaves it while the
+    /// agent loads after a daemon restart). Each time a wait finds the agent unsettled, the
+    /// returned receiver gets a signal.
+    async fn agent_with_an_undispatched_queued_message(
+        inner: &Arc<AgentServiceInner>,
+        message_id: &str,
+    ) -> (FakeSession, mpsc::UnboundedReceiver<()>) {
+        store_idle_agent_with_a_previous_reply(inner).await;
+        let (_commands, session) = register_fake_session(inner, LIFECYCLE_AGENT).await;
+        enqueue_test_message(inner, message_id).await;
+        (session, signal_unsettled_waits(inner))
+    }
+
+    /// A stored, idle agent whose previous turn answered `previous reply`.
+    async fn store_idle_agent_with_a_previous_reply(inner: &Arc<AgentServiceInner>) {
+        let mut record = StoredAgentRecord::minimal(
+            LIFECYCLE_AGENT,
+            "claude",
+            "/tmp",
+            "2026-01-01T00:00:00.000Z",
+        );
+        record.last_status = paseo_core::agent_storage::AgentStatus::Idle;
+        inner.storage.upsert(record).expect("store the agent");
+        persist_timeline_event(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            "claude",
+            &AgentTimelineItem::AssistantMessage {
+                text: "previous reply".to_owned(),
+                message_id: None,
+            },
+            Some("previous-turn"),
+            None,
+        )
+        .await
+        .expect("store the previous turn's reply");
+    }
+
+    /// Each time a wait finds the agent unsettled, the returned receiver gets a signal.
+    fn signal_unsettled_waits(inner: &Arc<AgentServiceInner>) -> mpsc::UnboundedReceiver<()> {
+        let (unsettled, unsettled_waits) = mpsc::unbounded_channel();
+        *inner
+            .subscription_hooks
+            .wait_for_finish_unsettled
+            .lock()
+            .expect("test hook mutex") = Some(Arc::new(move || {
+            let _ = unsettled.send(());
+            Box::pin(async {})
+        }));
+        unsettled_waits
+    }
+
+    fn spawn_wait_for_finish(
+        inner: &Arc<AgentServiceInner>,
+    ) -> JoinHandle<paseo_protocol::WaitForFinishResponsePayload> {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let request = WaitForFinishRequestPayload {
+                request_id: "wait-1".to_owned(),
+                agent_id: LIFECYCLE_AGENT.to_owned(),
+                timeout_ms: None,
+            };
+            history::wait_for_finish(inner, &request).await
+        })
+    }
+
+    /// Waits for the wait to find the agent unsettled; a wait that answers first fails.
+    async fn expect_unsettled(
+        unsettled_waits: &mut mpsc::UnboundedReceiver<()>,
+        wait: &mut JoinHandle<paseo_protocol::WaitForFinishResponsePayload>,
+        moment: &str,
+    ) {
+        bounded(async {
+            tokio::select! {
+                signal = unsettled_waits.recv() => signal.expect("the hook stays installed"),
+                answered = &mut *wait => {
+                    let answered = answered.expect("wait task");
+                    panic!(
+                        "the wait answered {:?} with {:?} {moment}",
+                        answered.status,
+                        answered.last_message.as_option(),
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_for_finish_waits_for_an_admitted_message_to_dispatch_and_finish() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let (_session, mut unsettled_waits) =
+            agent_with_an_undispatched_queued_message(&inner, "admitted-message").await;
+
+        let mut wait = spawn_wait_for_finish(&inner);
+        expect_unsettled(
+            &mut unsettled_waits,
+            &mut wait,
+            "before the admitted message was dispatched",
+        )
+        .await;
+
+        // The session dispatches the row, as `flush_agent_queue` records it.
+        record_user_message(inner.clone(), LIFECYCLE_AGENT).await;
+        remove_agent_queue_items(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            vec![Utf16Text::from("admitted-message")],
+        )
+        .await
+        .expect("the dispatched row leaves the queue");
+        expect_unsettled(
+            &mut unsettled_waits,
+            &mut wait,
+            "while the dispatched message's turn runs",
+        )
+        .await;
+
+        run_admitted_turn(&inner).await;
+        let answered = bounded(wait).await.expect("wait task");
+        assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
+        assert_eq!(
+            answered.last_message.as_option().map(String::as_str),
+            Some("admitted reply"),
+            "the wait answers with the admitted message's turn, not the previous one"
+        );
+    }
+
+    /// The dispatched message's turn starts, answers `admitted reply`, and completes.
+    async fn run_admitted_turn(inner: &Arc<AgentServiceInner>) {
+        for event in [
+            AgentStreamEvent::TurnStarted {
+                provider: "claude".to_owned(),
+                turn_id: Some("admitted-turn".to_owned()),
+            },
+            AgentStreamEvent::Timeline {
+                provider: "claude".to_owned(),
+                item: Box::new(AgentTimelineItem::AssistantMessage {
+                    text: "admitted reply".to_owned(),
+                    message_id: None,
+                }),
+                turn_id: Some("admitted-turn".to_owned()),
+                turn_metrics: None,
+            },
+            AgentStreamEvent::TurnCompleted {
+                provider: "claude".to_owned(),
+                turn_id: Some("admitted-turn".to_owned()),
+                usage: None,
+                metrics: None,
+            },
+        ] {
+            handle_session_event(inner.clone(), LIFECYCLE_AGENT, event, false).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_for_finish_reads_the_agent_after_its_admitted_message_left_the_queue() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let (_session, mut unsettled_waits) =
+            agent_with_an_undispatched_queued_message(&inner, "racing-message").await;
+        let (reached, mut pauses) = mpsc::unbounded_channel();
+        *inner
+            .subscription_hooks
+            .wait_for_finish_before_queue_read
+            .lock()
+            .expect("test hook mutex") = Some(gated_subscription_hook(reached));
+
+        let mut wait = spawn_wait_for_finish(&inner);
+        // The wait has read the idle agent; the session dispatches the row (as
+        // `flush_agent_queue` records it) before the wait lists the queue.
+        let proceed = bounded(pauses.recv())
+            .await
+            .expect("the wait pauses before it lists the queue");
+        record_user_message(inner.clone(), LIFECYCLE_AGENT).await;
+        remove_agent_queue_items(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            vec![Utf16Text::from("racing-message")],
+        )
+        .await
+        .expect("the dispatched row leaves the queue");
+        proceed.send(()).expect("the wait waits at the pause point");
+        expect_unsettled(
+            &mut unsettled_waits,
+            &mut wait,
+            "with the agent state it read before the dispatch",
+        )
+        .await;
+
+        run_admitted_turn(&inner).await;
+        let answered = bounded(wait).await.expect("wait task");
+        assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
+        assert_eq!(
+            answered.last_message.as_option().map(String::as_str),
+            Some("admitted reply")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_for_finish_reports_a_turn_whose_session_failed_between_its_reads_as_failed() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let mut record = StoredAgentRecord::minimal(
+            LIFECYCLE_AGENT,
+            "claude",
+            "/tmp",
+            "2026-01-01T00:00:00.000Z",
+        );
+        record.last_status = paseo_core::agent_storage::AgentStatus::Running;
+        inner
+            .storage
+            .upsert(record)
+            .expect("store the running agent");
+        let (_commands, session) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
+        let (reached, mut pauses) = mpsc::unbounded_channel();
+        *inner
+            .subscription_hooks
+            .wait_for_finish_between_reads
+            .lock()
+            .expect("test hook mutex") = Some(gated_subscription_hook(reached));
+
+        let wait = spawn_wait_for_finish(&inner);
+        let proceed = bounded(pauses.recv())
+            .await
+            .expect("the wait pauses between its reads of the agent");
+        // Claude exits nonzero: the session's teardown stores the failure, then removes its
+        // handle, all between the wait's two reads.
+        update_agent_status(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            Some(paseo_core::agent_storage::AgentStatus::Error),
+            None,
+            Some("Claude process exited unsuccessfully (Some(1))".to_owned()),
+        )
+        .await
+        .expect("the teardown stores the failure");
+        note_agent_change(&inner);
+        session.stop(&inner, LIFECYCLE_AGENT).await;
+        *inner
+            .subscription_hooks
+            .wait_for_finish_between_reads
+            .lock()
+            .expect("test hook mutex") = None;
+        proceed.send(()).expect("the wait waits at the pause point");
+
+        let answered = bounded(wait).await.expect("wait task");
+        assert_eq!(
+            answered.status,
+            paseo_protocol::WaitForFinishStatus::Error,
+            "a failed turn must not settle as idle from a snapshot read before its teardown"
+        );
+        assert_eq!(
+            answered.error.as_option().map(String::as_str),
+            Some("Claude process exited unsuccessfully (Some(1))")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_for_finish_does_not_wait_for_a_queue_row_an_earlier_daemon_left() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        {
+            // The earlier daemon admitted the row, then stopped before a session took it.
+            let earlier = test_inner(home.path(), default_agent_resumer());
+            store_idle_agent_with_a_previous_reply(&earlier).await;
+            enqueue_test_message(&earlier, "stranded-message").await;
+        }
+        let inner = test_inner(home.path(), default_agent_resumer());
+
+        let answered = bounded(spawn_wait_for_finish(&inner))
+            .await
+            .expect("wait task");
+        assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
+        assert_eq!(
+            answered.last_message.as_option().map(String::as_str),
+            Some("previous reply"),
+            "with no session to dispatch the row, the wait answers the stored agent"
+        );
+        assert_eq!(
+            queued_message_ids(&inner).await,
+            ["stranded-message"],
+            "the row waits for the next send to resume the agent"
+        );
+
+        // Once a retry of it claims the queue, a wait waits for the row's dispatch again.
+        let retry = claim_agent_queue(&inner, LIFECYCLE_AGENT);
+        let overlapping = claim_agent_queue(&inner, LIFECYCLE_AGENT);
+        let mut unsettled_waits = signal_unsettled_waits(&inner);
+        let mut wait = spawn_wait_for_finish(&inner);
+        expect_unsettled(
+            &mut unsettled_waits,
+            &mut wait,
+            "before the claimed row was dispatched",
+        )
+        .await;
+
+        // The claim lasts until the last of the overlapping hand-offs ends.
+        drop(retry);
+        assert!(
+            agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await,
+            "a hand-off still under way can dispatch the row"
+        );
+        // Once it ends with no session to take the row, the wait wakes and answers the
+        // stored agent.
+        drop(overlapping);
+        let answered = bounded(wait).await.expect("wait task");
+        assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
+        assert_eq!(
+            answered.last_message.as_option().map(String::as_str),
+            Some("previous reply")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_queued_send_ends_its_claim_on_a_queue_an_earlier_daemon_left() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        {
+            // The earlier daemon admitted the row, then stopped before a session took it.
+            let earlier = test_inner(home.path(), default_agent_resumer());
+            store_idle_agent_with_a_previous_reply(&earlier).await;
+            enqueue_test_message(&earlier, "stranded-message").await;
+        }
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = test_inner(home.path(), counting_failed_resumer(launches.clone()));
+
+        // A new queued send cannot resume Claude: only its own row is withdrawn.
+        let error = bounded(send_queued_test_message(&inner, "new-message"))
+            .await
+            .expect_err("no session took the queue");
+        assert!(matches!(error, SendAgentError::Resume(_)), "{error:?}");
+        assert!(launches.load(Ordering::SeqCst) >= 1);
+        assert_eq!(queued_message_ids(&inner).await, ["stranded-message"]);
+        assert!(
+            !agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await,
+            "the failed hand-off must not leave the queue claimed"
+        );
+
+        // Nothing dispatches the stranded row, so a wait with no timeout answers the stored
+        // agent instead of waiting for it.
+        let answered = bounded(spawn_wait_for_finish(&inner))
+            .await
+            .expect("wait task");
+        assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
+        assert_eq!(
+            answered.last_message.as_option().map(String::as_str),
+            Some("previous reply")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_for_finish_on_an_admitted_message_returns_once_the_queue_is_held() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let (_session, mut unsettled_waits) =
+            agent_with_an_undispatched_queued_message(&inner, "held-message").await;
+
+        let mut wait = spawn_wait_for_finish(&inner);
+        expect_unsettled(
+            &mut unsettled_waits,
+            &mut wait,
+            "before the admitted message was dispatched",
+        )
+        .await;
+
+        // The dispatch failed with no sender left to take the row back: the queue is held
+        // until the next prompt, so nothing more runs.
+        hold_agent_queue(inner.clone(), LIFECYCLE_AGENT).await;
+        let answered = bounded(wait).await.expect("wait task");
+        assert_eq!(answered.status, paseo_protocol::WaitForFinishStatus::Idle);
+        assert_eq!(
+            answered.last_message.as_option().map(String::as_str),
+            Some("previous reply")
+        );
+    }
+
+    /// A pause point whose every call hands the test a sender that lets the request go on.
+    fn gated_subscription_hook(
+        reached: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    ) -> SubscriptionTestHook {
+        Arc::new(move || {
+            let reached = reached.clone();
+            Box::pin(async move {
+                let (proceed, proceeding) = oneshot::channel();
+                reached
+                    .send(proceed)
+                    .expect("test observes the pause point");
+                let _ = proceeding.await;
+            })
+        })
+    }
+
+    struct TestConnection {
+        ctx: SessionContext,
+        frames: mpsc::Receiver<crate::router::OutboundFrame>,
+        disconnect: watch::Sender<bool>,
+    }
+
+    fn test_connection(connection_id: u64) -> TestConnection {
+        let (disconnect, disconnect_watch) = watch::channel(false);
+        let (outbound, frames) = crate::router::outbound_channel(64, disconnect_watch.clone());
+        TestConnection {
+            ctx: SessionContext::new(connection_id, outbound, disconnect_watch),
+            frames,
+            disconnect,
+        }
+    }
+
+    fn subscribe_request(
+        request_id: &str,
+        subscription_id: Option<&str>,
+    ) -> FetchAgentsRequestPayload {
+        let subscribe = match subscription_id {
+            Some(id) => json!({ "subscriptionId": id }),
+            None => json!({}),
+        };
+        serde_json::from_value(json!({ "requestId": request_id, "subscribe": subscribe }))
+            .expect("valid fetch_agents_request")
+    }
+
+    /// An agent record placed in a workspace for `cwd`, so the directory lists it.
+    fn placed_agent_record(
+        inner: &AgentServiceInner,
+        agent_id: &str,
+        cwd: &str,
+        updated_at: &str,
+    ) -> StoredAgentRecord {
+        let project = get_or_create_active_project(
+            &inner.projects,
+            paseo_core::registry::ProjectAllocationInput {
+                root_path: cwd.to_owned(),
+                kind: paseo_core::registry::ProjectKind::NonGit,
+                display_name: "project".to_owned(),
+                project_key: None,
+                timestamp: "2026-01-01T00:00:00.000Z".to_owned(),
+            },
+        )
+        .expect("create the project");
+        let workspace_id = match inner
+            .workspaces
+            .list_all()
+            .expect("list workspaces")
+            .into_iter()
+            .find(|workspace| workspace.project_id == project.project_id)
+        {
+            Some(workspace) => workspace.workspace_id,
+            None => {
+                let workspace = create_workspace_record(
+                    project.project_id,
+                    cwd.to_owned(),
+                    paseo_core::registry::WorkspaceKind::Directory,
+                    "workspace".to_owned(),
+                    "2026-01-01T00:00:00.000Z".to_owned(),
+                );
+                inner
+                    .workspaces
+                    .upsert(workspace.clone())
+                    .expect("store the workspace");
+                workspace.workspace_id
+            }
+        };
+        let mut record = StoredAgentRecord::minimal(agent_id, "claude", cwd, updated_at);
+        record.workspace_id = Some(workspace_id);
+        record
+    }
+
+    fn drain_session_messages(
+        frames: &mut mpsc::Receiver<crate::router::OutboundFrame>,
+    ) -> Vec<Value> {
+        let mut messages = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            let crate::router::OutboundFrame::Text(text) = frame else {
+                panic!("unexpected close frame");
+            };
+            let frame: Value = serde_json::from_str(&text).expect("outbound frames are JSON");
+            messages.push(frame["message"].clone());
+        }
+        messages
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_updates_during_a_subscription_bootstrap_follow_its_response() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let cwd = home.path().to_string_lossy().into_owned();
+        let listed = placed_agent_record(&inner, "agent-listed", &cwd, "2026-01-02T00:00:00.000Z");
+        inner
+            .storage
+            .upsert(listed.clone())
+            .expect("store the listed agent");
+
+        let (reached, mut pauses) = mpsc::unbounded_channel();
+        *inner
+            .subscription_hooks
+            .before_bootstrap_response
+            .lock()
+            .expect("test hook mutex") = Some(gated_subscription_hook(reached));
+        let service = Arc::new(AgentService {
+            inner: inner.clone(),
+        });
+        let mut connection = test_connection(1);
+        connection.ctx.set_owned_subscriptions(true);
+        let ctx = connection.ctx.clone();
+        let request_service = service.clone();
+        let request = tokio::spawn(async move {
+            request_service
+                .handle_fetch_list(&ctx, subscribe_request("fetch-1", None))
+                .await;
+        });
+
+        // The snapshot is read; before its response goes out an agent is created, and an older
+        // copy of the listed agent is published.
+        let proceed = bounded(pauses.recv())
+            .await
+            .expect("the bootstrap pauses before its response");
+        let created =
+            placed_agent_record(&inner, "agent-created", &cwd, "2026-01-03T00:00:00.000Z");
+        inner
+            .storage
+            .upsert(created.clone())
+            .expect("store the created agent");
+        broadcast_agent_upsert(inner.clone(), created, None).await;
+        let mut stale = listed.clone();
+        stale.updated_at = "2026-01-01T00:00:00.000Z".to_owned();
+        broadcast_agent_upsert(inner.clone(), stale, None).await;
+        proceed
+            .send(())
+            .expect("the request waits at the pause point");
+        bounded(request).await.expect("the fetch request finishes");
+
+        let messages = drain_session_messages(&mut connection.frames);
+        let types: Vec<&str> = messages
+            .iter()
+            .map(|message| message["type"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            types,
+            ["fetch_agents_response", "agent_update"],
+            "the response comes first, then only the update its snapshot lacks: {messages:?}"
+        );
+        let response = &messages[0]["payload"];
+        let listed_ids: Vec<&str> = response["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["agent"]["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(listed_ids, ["agent-listed"]);
+        let update = &messages[1]["payload"];
+        assert_eq!(update["kind"], "upsert");
+        assert_eq!(update["agent"]["id"], "agent-created");
+        assert_eq!(update["subscriptionId"], response["subscriptionId"]);
+
+        // Once bootstrapped, updates go straight to the subscriber.
+        let mut later = listed.clone();
+        later.updated_at = "2026-01-04T00:00:00.000Z".to_owned();
+        broadcast_agent_upsert(inner.clone(), later, None).await;
+        let messages = drain_session_messages(&mut connection.frames);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["payload"]["agent"]["id"], "agent-listed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_legacy_resubscription_leaves_no_subscriber_after_disconnect() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let service = Arc::new(AgentService {
+            inner: inner.clone(),
+        });
+        // A legacy source: its second agents subscription displaces the first.
+        let connection = test_connection(1);
+        service
+            .handle_fetch_list(
+                &connection.ctx,
+                subscribe_request("fetch-1", Some("agents")),
+            )
+            .await;
+        assert_eq!(inner.state.lock().await.subscribers.len(), 1);
+
+        let (reached, mut pauses) = mpsc::unbounded_channel();
+        *inner
+            .subscription_hooks
+            .before_displaced_release
+            .lock()
+            .expect("test hook mutex") = Some(gated_subscription_hook(reached));
+        let ctx = connection.ctx.clone();
+        let request_service = service.clone();
+        let request = tokio::spawn(async move {
+            request_service
+                .handle_fetch_list(&ctx, subscribe_request("fetch-2", Some("agents")))
+                .await;
+        });
+        let _proceed = bounded(pauses.recv())
+            .await
+            .expect("the resubscription waits for the displaced teardown");
+        assert_eq!(inner.state.lock().await.subscribers.len(), 2);
+
+        // Connection shutdown aborts the request at that await, then disconnects.
+        request.abort();
+        assert!(
+            bounded(request)
+                .await
+                .expect_err("the request is aborted")
+                .is_cancelled()
+        );
+        connection.disconnect.send_replace(true);
+
+        bounded(async {
+            while !inner.state.lock().await.subscribers.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     }
 }

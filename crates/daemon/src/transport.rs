@@ -18,17 +18,21 @@ use paseo_core::{
 };
 use paseo_protocol::{
     DaemonPermission, NonEmptyString, OptionalNullable, RpcErrorPayload, ServerInfoStatusLiteral,
-    ServerInfoStatusPayload, SessionOutboundMessage, TrimmedNonEmptyString, WS_PROTOCOL_VERSION,
-    WSInboundMessage, WSOutboundMessage, decode_ws_inbound, encode_ws_outbound,
+    ServerInfoStatusPayload, SessionInboundMessage, SessionOutboundMessage, TrimmedNonEmptyString,
+    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, decode_file_transfer_frame,
+    decode_ws_inbound, encode_ws_outbound,
 };
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
 
+use crate::integrations::DaemonIntegrations;
 use crate::router::{
-    OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext, outbound_channel,
+    DeliveryCapabilities, OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext,
+    outbound_channel,
 };
 use crate::services::DaemonServices;
+use crate::services::upload::ConnectionUploads;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
 use tokio_tungstenite::WebSocketStream;
@@ -44,6 +48,32 @@ use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Error as WsError};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upstream `CLIENT_CAPS.ownedSubscriptions` hello capability key.
+const OWNED_SUBSCRIPTIONS_CAPABILITY: &str = "owned_subscriptions";
+/// Upstream server_info feature advertising host-owned subscriptions.
+const OWNED_SUBSCRIPTIONS_FEATURE: &str = "ownedSubscriptions";
+/// Upstream server_info feature: the daemon answers
+/// `agent.timeline.set_subscription.request`.
+const SELECTIVE_AGENT_TIMELINE_FEATURE: &str = "selectiveAgentTimeline";
+/// Upstream server_info feature: the daemon answers
+/// `session.events.set_subscription.request`.
+const EXPLICIT_EVENT_SUBSCRIPTIONS_FEATURE: &str = "explicitEventSubscriptions";
+/// Upstream server_info feature: the daemon answers `usage.list_reports.request`.
+const USAGE_SOURCES_FEATURE: &str = "usageSources";
+/// Upstream server_info feature: the daemon accepts
+/// `status.usage_report_changed` event subscriptions.
+const USAGE_REPORT_UPDATES_FEATURE: &str = "usageReportUpdates";
+/// Upstream server_info feature: the daemon answers `project.list.request`
+/// and publishes `project.update` events.
+const PROJECT_LIST_FEATURE: &str = "projectList";
+/// Upstream server_info feature: the daemon answers
+/// `workspace.pin.set.request`.
+const WORKSPACE_PINNING_FEATURE: &str = "workspacePinning";
+const PROVIDERS_SNAPSHOT_FEATURE: &str = "providersSnapshot";
+const AGENT_THINKING_UPDATE_FEATURE: &str = "agentThinkingUpdate";
+const AGENT_CONFIG_APPLY_FEATURE: &str = "agentConfigApply";
+const PROVIDER_OPTION_CONTROLS_FEATURE: &str = "providerOptionControls";
+const UPLOADED_IMAGE_ATTACHMENTS_FEATURE: &str = "uploadedImageAttachments";
 const SHUTDOWN_SOCKET_CLOSE_GRACE: Duration = Duration::from_secs(1);
 const REQUEST_TASK_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -214,6 +244,14 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
         tasks.abort_all();
     }
 
+    // An agent creation outlives the connection that asked for it: it must not persist an agent
+    // or start its prompt once the home is released.
+    runtime
+        .services
+        .agent
+        .finish_creations(SHUTDOWN_SOCKET_CLOSE_GRACE)
+        .await;
+
     runtime.services.shutdown_plugins().await;
 
     if let Some(heartbeat) = heartbeat {
@@ -241,7 +279,24 @@ pub async fn start_daemon_with_hello_timeout(
     config: DaemonConfig,
     hello_timeout: Duration,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_optional_pid_lock_heartbeat_interval(config, hello_timeout, None, None).await
+    start_daemon_with_options(
+        config,
+        hello_timeout,
+        None,
+        None,
+        DaemonIntegrations::default(),
+    )
+    .await
+}
+
+/// Starts the daemon with injected external integrations (tests use a fake
+/// `gh`, a short git poll interval and a fake Claude usage backend).
+#[doc(hidden)]
+pub async fn start_daemon_with_integrations(
+    config: DaemonConfig,
+    integrations: DaemonIntegrations,
+) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_with_options(config, HELLO_TIMEOUT, None, None, integrations).await
 }
 
 #[doc(hidden)]
@@ -249,11 +304,12 @@ pub async fn start_daemon_with_pid_lock_heartbeat_interval(
     config: DaemonConfig,
     pid_lock_heartbeat_interval: Duration,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_optional_pid_lock_heartbeat_interval(
+    start_daemon_with_options(
         config,
         HELLO_TIMEOUT,
         Some(pid_lock_heartbeat_interval),
         None,
+        DaemonIntegrations::default(),
     )
     .await
 }
@@ -263,20 +319,22 @@ pub async fn start_daemon_with_websocket_size_limit(
     config: DaemonConfig,
     max_websocket_bytes: usize,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_optional_pid_lock_heartbeat_interval(
+    start_daemon_with_options(
         config,
         HELLO_TIMEOUT,
         None,
         Some(max_websocket_bytes),
+        DaemonIntegrations::default(),
     )
     .await
 }
 
-async fn start_daemon_with_optional_pid_lock_heartbeat_interval(
+async fn start_daemon_with_options(
     config: DaemonConfig,
     hello_timeout: Duration,
     pid_lock_heartbeat_interval: Option<Duration>,
     max_websocket_bytes: Option<usize>,
+    integrations: DaemonIntegrations,
 ) -> Result<DaemonHandle, DaemonError> {
     let bind_addr = parse_loopback_tcp_listen(&config.listen)?;
     let home = config.paseo_home.clone();
@@ -329,7 +387,7 @@ async fn start_daemon_with_optional_pid_lock_heartbeat_interval(
     }
 
     let server_info = Arc::new(build_server_info(&acquisition));
-    let services = Arc::new(DaemonServices::new(home.clone()));
+    let services = Arc::new(DaemonServices::new(home.clone(), integrations));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
     let connections = Arc::new(AsyncMutex::new(JoinSet::new()));
@@ -693,7 +751,34 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         password_managed_by_env: Some(false),
         local_credential_auth: Some(false),
         capabilities: None,
-        features: Some(BTreeMap::new()),
+        features: Some(BTreeMap::from([
+            (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
+            (
+                SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
+                Value::Bool(true),
+            ),
+            (
+                EXPLICIT_EVENT_SUBSCRIPTIONS_FEATURE.to_owned(),
+                Value::Bool(true),
+            ),
+            (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
+            (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
+            (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
+            // Upstream's agent composer: the provider catalogue, per-agent config changes,
+            // option controls and uploaded image attachments (websocket-server.ts features).
+            (PROVIDERS_SNAPSHOT_FEATURE.to_owned(), Value::Bool(true)),
+            (AGENT_THINKING_UPDATE_FEATURE.to_owned(), Value::Bool(true)),
+            (AGENT_CONFIG_APPLY_FEATURE.to_owned(), Value::Bool(true)),
+            (
+                PROVIDER_OPTION_CONTROLS_FEATURE.to_owned(),
+                Value::Bool(true),
+            ),
+            (
+                UPLOADED_IMAGE_ATTACHMENTS_FEATURE.to_owned(),
+                Value::Bool(true),
+            ),
+        ])),
         extra: BTreeMap::new(),
     }
 }
@@ -839,8 +924,11 @@ async fn run_connection(
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
     let mut disconnect_watch = disconnect_rx;
-    let mut request_tasks = JoinSet::new();
-    let mut helloed = false;
+    let mut connection = ConnectionState {
+        helloed: false,
+        request_tasks: JoinSet::new(),
+        uploads: ConnectionUploads::new(services.paseo_home.clone()),
+    };
     let hello_deadline = Instant::now() + hello_timeout;
 
     loop {
@@ -849,6 +937,7 @@ async fn run_connection(
             break;
         }
 
+        let stale_upload_due = connection.uploads.next_stale_deadline();
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 send_close(
@@ -862,7 +951,14 @@ async fn run_connection(
             _ = disconnect_watch.changed() => {
                 break;
             }
-            _ = time::sleep_until(hello_deadline), if !helloed => {
+            // An abandoned upload's partial file goes once it is stale, as upstream's
+            // per-upload timer removes it, not only when another upload arrives.
+            _ = time::sleep_until(stale_upload_due.unwrap_or(hello_deadline)),
+                if stale_upload_due.is_some() =>
+            {
+                connection.uploads.prune_stale().await;
+            }
+            _ = time::sleep_until(hello_deadline), if !connection.helloed => {
                 send_close(&outbound, WS_CLOSE_HELLO_TIMEOUT, "Hello timeout").await;
                 break;
             }
@@ -871,12 +967,11 @@ async fn run_connection(
                     Some(Ok(Message::Text(text))) => {
                         if !handle_text_message(
                             text.as_str(),
-                            &mut helloed,
+                            &mut connection,
                             server_info.as_ref(),
                             &outbound,
                             &services,
                             &ctx,
-                            &mut request_tasks,
                         )
                         .await
                         {
@@ -886,7 +981,13 @@ async fn run_connection(
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(_))) => {}
                     Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if connection.helloed
+                            && !handle_binary_message(&bytes, &ctx, &mut connection.uploads).await
+                        {
+                            break;
+                        }
+                    }
                     Some(Ok(Message::Frame(_))) => {}
                     Some(Err(error)) => {
                         if is_message_too_long(&error) {
@@ -907,7 +1008,40 @@ async fn run_connection(
         }
     }
 
-    finish_connection(ctx, outbound, disconnect_tx, writer_task, request_tasks).await;
+    connection.uploads.cancel_all().await;
+    finish_connection(
+        ctx,
+        outbound,
+        disconnect_tx,
+        writer_task,
+        connection.request_tasks,
+    )
+    .await;
+}
+
+/// File-transfer frames (upstream `handleBinaryFrame`): they need `workspace.write`, like the
+/// `file.upload.request` they belong to, and are applied in arrival order. Other binary frames
+/// are ignored. Returns `false` when the connection is gone.
+async fn handle_binary_message(
+    bytes: &[u8],
+    ctx: &SessionContext,
+    uploads: &mut ConnectionUploads,
+) -> bool {
+    let Some(frame) = decode_file_transfer_frame(bytes) else {
+        return true;
+    };
+    if !ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite]) {
+        return true;
+    }
+    match uploads.receive_frame(frame).await {
+        Some(response) => {
+            ctx.send_session(SessionOutboundMessage::FileUploadResponse {
+                payload: Box::new(response),
+            })
+            .await
+        }
+        None => true,
+    }
 }
 
 async fn outbound_writer(
@@ -974,14 +1108,20 @@ fn is_message_too_long(error: &WsError) -> bool {
     )
 }
 
+/// The per-connection state the reader loop owns.
+struct ConnectionState {
+    helloed: bool,
+    request_tasks: JoinSet<()>,
+    uploads: ConnectionUploads,
+}
+
 async fn handle_text_message(
     text: &str,
-    helloed: &mut bool,
+    connection: &mut ConnectionState,
     server_info: &ServerInfoStatusPayload,
     outbound: &OutboundSender,
     services: &Arc<DaemonServices>,
     ctx: &SessionContext,
-    request_tasks: &mut JoinSet<()>,
 ) -> bool {
     match decode_ws_inbound(text) {
         Ok(WSInboundMessage::Hello {
@@ -992,7 +1132,7 @@ async fn handle_text_message(
             session_permissions,
             ..
         }) => {
-            if *helloed {
+            if connection.helloed {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello").await;
                 return false;
             }
@@ -1029,7 +1169,31 @@ async fn handle_text_message(
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 return false;
             }
-            *helloed = true;
+            connection.helloed = true;
+            ctx.set_owned_subscriptions(
+                capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.extra.get(OWNED_SUBSCRIPTIONS_CAPABILITY))
+                    == Some(&Value::Bool(true)),
+            );
+            ctx.set_delivery_capabilities(DeliveryCapabilities {
+                selective_agent_timeline: capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.selective_agent_timeline)
+                    == Some(true),
+                explicit_event_subscriptions: capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.explicit_event_subscriptions)
+                    == Some(true),
+                timeline_rewind_operations: capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.timeline_rewind_operations)
+                    == Some(true),
+                reasoning_merge_enum: capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.reasoning_merge_enum)
+                    == Some(true),
+            });
             let negotiated_permissions =
                 effective_permissions(server_info, session_permissions.as_deref());
             let server_info = encode_server_info(server_info, &negotiated_permissions);
@@ -1037,7 +1201,7 @@ async fn handle_text_message(
             outbound.send_text(server_info).await
         }
         Ok(WSInboundMessage::Ping) => {
-            if !*helloed {
+            if !connection.helloed {
                 send_close(
                     outbound,
                     WS_CLOSE_INVALID_HELLO,
@@ -1049,7 +1213,7 @@ async fn handle_text_message(
             send_outbound(outbound, &WSOutboundMessage::Pong).await
         }
         Ok(WSInboundMessage::RecordingState { .. }) => {
-            if !*helloed {
+            if !connection.helloed {
                 send_close(
                     outbound,
                     WS_CLOSE_INVALID_HELLO,
@@ -1061,7 +1225,7 @@ async fn handle_text_message(
             true
         }
         Ok(WSInboundMessage::Session { message }) => {
-            if !*helloed {
+            if !connection.helloed {
                 send_close(
                     outbound,
                     WS_CLOSE_INVALID_HELLO,
@@ -1070,8 +1234,16 @@ async fn handle_text_message(
                 .await;
                 return false;
             }
-            while request_tasks.try_join_next().is_some() {}
-            request_tasks.spawn(crate::router::dispatch(
+            // An upload is registered before the next frame is read: its binary frames follow
+            // the request immediately and must find it (upstream begins it synchronously).
+            if let SessionInboundMessage::FileUpload(request) = &message
+                && ctx.allows_inbound(&message)
+            {
+                connection.uploads.begin(request).await;
+                return true;
+            }
+            while connection.request_tasks.try_join_next().is_some() {}
+            connection.request_tasks.spawn(crate::router::dispatch(
                 Arc::clone(services),
                 ctx.clone(),
                 message,
@@ -1079,7 +1251,7 @@ async fn handle_text_message(
             true
         }
         Err(error) => {
-            if !*helloed {
+            if !connection.helloed {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 false
             } else {

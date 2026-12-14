@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
+use std::time::Duration;
 
 use paseo_core::get_pid_lock_info;
 use paseo_core::paths::{are_equivalent_paths, last_path_segment};
@@ -477,8 +478,13 @@ fn project_key_for_root(paseo_home: &Path, root: &str) -> Option<String> {
     derive_project_key_for_checkout(root, checkout.as_ref(), server_id.as_deref())
 }
 
+/// Every git command here is bounded, so a hung checkout (a stalled
+/// credential helper or network filesystem) cannot hold a refresh or a
+/// creation forever.
+const WORKTREE_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn run_git(cwd: &Path, args: &[&str]) -> io::Result<Output> {
-    Command::new("git").args(args).current_dir(cwd).output()
+    crate::services::process::run_bounded_raw("git", args, cwd, WORKTREE_GIT_TIMEOUT)
 }
 
 fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {
@@ -492,16 +498,17 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {
 }
 
 /// Upstream `readRefs` snapshot (utils/worktree-base-ref.ts:22).
-struct RefSnapshot {
-    refs: HashSet<String>,
+pub(crate) struct RefSnapshot {
+    pub(crate) refs: HashSet<String>,
     upstreams: HashMap<String, String>,
     /// Remote name to the ref its `HEAD` points at, ordered by remote name.
     heads: BTreeMap<String, String>,
-    remotes: Vec<String>,
+    /// Configured remotes, longest name first.
+    pub(crate) remotes: Vec<String>,
 }
 
 impl RefSnapshot {
-    fn read(cwd: &Path) -> io::Result<Self> {
+    pub(crate) fn read(cwd: &Path) -> io::Result<Self> {
         let listing = git_stdout(
             cwd,
             &[
@@ -555,7 +562,7 @@ impl RefSnapshot {
         })
     }
 
-    fn tracked(&self, branch: &str) -> Option<String> {
+    pub(crate) fn tracked(&self, branch: &str) -> Option<String> {
         self.upstreams
             .get(&format!("refs/heads/{branch}"))
             .filter(|upstream| {
@@ -593,7 +600,14 @@ fn current_branch(cwd: &Path) -> io::Result<Option<String>> {
 /// Upstream `resolveRepositoryDefaultBaseRef` / `defaultRef` (utils/worktree-base-ref.ts:76-121):
 /// the ref a new branch starts from when the request names no base.
 fn resolve_repository_default_base_ref(cwd: &Path) -> io::Result<Option<String>> {
-    let snapshot = RefSnapshot::read(cwd)?;
+    repository_default_base_ref(&RefSnapshot::read(cwd)?, cwd)
+}
+
+/// [`resolve_repository_default_base_ref`] over refs the caller already read.
+pub(crate) fn repository_default_base_ref(
+    snapshot: &RefSnapshot,
+    cwd: &Path,
+) -> io::Result<Option<String>> {
     if let Some(origin) = snapshot.heads.get("origin") {
         let branch = origin
             .strip_prefix("refs/remotes/origin/")

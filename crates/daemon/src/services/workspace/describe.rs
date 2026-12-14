@@ -3,10 +3,12 @@
 //! the workspace-directory status resolution for workspaces without agents.
 
 use paseo_core::paths::last_path_segment;
-use paseo_core::registry::{ProjectRecord, WorkspaceRecord};
+use paseo_core::registry::{ProjectRecord, WorkspaceRecord, derive_workspace_display_name};
 use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::workspace::{ProjectCheckoutLite, ProjectPlacement, WorkspaceDescriptor};
 use paseo_protocol::{ProjectKind, RequiredNullable, WorkspaceKind, WorkspaceStatus};
+
+use crate::services::git::WorkspaceGitSnapshot;
 
 pub(crate) fn resolve_project_display_name(record: &ProjectRecord) -> String {
     record
@@ -37,7 +39,7 @@ fn map_workspace_kind(kind: paseo_core::registry::WorkspaceKind) -> WorkspaceKin
     }
 }
 
-fn optional_nullable(value: Option<String>) -> OptionalNullable<String> {
+fn optional_nullable<T>(value: Option<T>) -> OptionalNullable<T> {
     match value {
         Some(value) => OptionalNullable::Value(value),
         None => OptionalNullable::Null,
@@ -135,6 +137,10 @@ pub(crate) fn describe_workspace_record(
         workspace_kind: map_workspace_kind(workspace.kind),
         name: resolve_workspace_display_name(workspace),
         title: optional_nullable(workspace.title.clone()),
+        // Upstream `resolveOptionalWorkspaceDescriptorFields`: the persisted
+        // branch and base branch (live git data is not projected yet).
+        branch: optional_nullable(workspace.branch.clone()),
+        base_branch: optional_nullable(workspace.base_branch.clone()),
         pinned_at: optional_nullable(workspace.pinned_at.clone()),
         labels,
         metadata: Some(metadata_to_wire(&workspace.metadata)),
@@ -145,6 +151,7 @@ pub(crate) fn describe_workspace_record(
         status_entered_at: None,
         activity_at: RequiredNullable::null(),
         created_at: Some(workspace.created_at.clone()),
+        updated_at: Some(workspace.updated_at.clone()).filter(|value| !value.is_empty()),
         last_user_message_at: OptionalNullable::Missing,
         diff_stat: OptionalNullable::Null,
         scripts: Vec::new(),
@@ -155,6 +162,36 @@ pub(crate) fn describe_workspace_record(
         project: project.map(|record| build_project_placement(workspace, record)),
         sync_seq: None,
     }
+}
+
+/// Upstream `projectWorkspaceDescriptorRecord` with a live git snapshot,
+/// applied to a descriptor built from the persisted record: non-directory
+/// workspaces take the live branch (falling back to the stored one), a
+/// branch-derived name unless titled, the diff stat, and the git and forge
+/// runtimes.
+pub(crate) fn apply_git_snapshot(
+    descriptor: &mut WorkspaceDescriptor,
+    snapshot: &WorkspaceGitSnapshot,
+) {
+    if descriptor.workspace_kind == WorkspaceKind::Directory {
+        return;
+    }
+    let live_branch = snapshot.current_branch().map(str::to_owned);
+    if let Some(branch) = &live_branch {
+        descriptor.branch = OptionalNullable::Value(branch.clone());
+    }
+    if descriptor.title.as_value().is_none() {
+        descriptor.name =
+            derive_workspace_display_name(&descriptor.workspace_directory, live_branch.as_deref());
+    }
+    descriptor.diff_stat = optional_nullable(snapshot.diff_stat());
+    descriptor.git_runtime = match snapshot.git_runtime() {
+        Some(runtime) => OptionalNullable::Value(runtime),
+        None => OptionalNullable::Missing,
+    };
+    descriptor.github_runtime = OptionalNullable::Value(snapshot.github_runtime());
+    descriptor.forge = snapshot.forge_id();
+    descriptor.forge_web = snapshot.forge_web();
 }
 
 /// Wire sort keys use the upstream workspace state bucket priorities.

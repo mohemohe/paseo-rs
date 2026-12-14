@@ -13,11 +13,12 @@ mod canonical;
 mod creation;
 mod cursor;
 mod describe;
-mod remote;
+pub(crate) mod remote;
+mod runtime;
 pub(crate) mod worktree;
 
 use super::SharedRegistries;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -34,18 +35,21 @@ use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::workspace::WorkspaceDescriptor;
 use paseo_protocol::{
     CreationFailedStage, CreationKind, CreationPhase, CreationSnapshot,
-    FetchWorkspacesRequestPayload, FetchWorkspacesResponsePayload, PageInfo, RequiredNullable,
-    SessionOutboundMessage, WorkspaceCreateRequestPayload, WorkspaceCreateResponsePayload,
-    WorkspaceCreateSource, WorkspaceDirectoryFilter, WorkspaceProjectDescriptor, WorkspaceSortKey,
-    WorkspaceUpdateKind,
+    FetchWorkspacesRequestPayload, FetchWorkspacesResponsePayload, PageInfo, ProjectUpdatePayload,
+    RequiredNullable, SessionEventSubscription, SessionOutboundMessage,
+    WorkspaceCreateRequestPayload, WorkspaceCreateResponsePayload, WorkspaceCreateSource,
+    WorkspaceDirectoryFilter, WorkspaceProjectDescriptor, WorkspaceSortKey, WorkspaceUpdateKind,
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::router::{SessionContext, iso8601_utc_now};
+use crate::services::git::GitRuntimeService;
 use creation::{CreationRecord, CreationStore, SnapshotUpdate};
-use describe::{describe_workspace_record, status_priority};
+use describe::{apply_git_snapshot, describe_workspace_record, status_priority};
 
+/// Upstream `delivery.begin("workspaces", ...)` family (also the legacy slot).
+const WORKSPACES_SUBSCRIPTION_FAMILY: &str = "workspaces";
 const MVP_UNSUPPORTED_CODE: &str = "mvp_unsupported";
 const MVP_UNSUPPORTED_MESSAGE: &str = "not supported by paseo-rs MVP";
 
@@ -59,6 +63,10 @@ struct Subscriber {
     subscription_id: String,
     ctx: SessionContext,
     filter: Option<WorkspaceDirectoryFilter>,
+    /// Workspaces this subscription last saw as an upsert (upstream
+    /// `lastEmittedByWorkspaceId`), so one that stops matching the filter is
+    /// removed from the subscriber.
+    delivered: HashSet<String>,
 }
 
 struct SubscriberSnapshot {
@@ -67,6 +75,7 @@ struct SubscriberSnapshot {
     subscription_id: String,
     ctx: SessionContext,
     filter: Option<WorkspaceDirectoryFilter>,
+    delivered: bool,
 }
 
 struct WorkspaceServiceInner {
@@ -84,6 +93,11 @@ struct WorkspaceServiceInner {
     /// registration, workspace-registry.ts:698-710). Lock order: `operation_lock` first.
     publication_lock: AsyncMutex<()>,
     subscribers: Mutex<HashMap<String, Subscriber>>,
+    git: GitRuntimeService,
+    observer: Arc<runtime::Observer>,
+    /// The project descriptor last announced through `project.update`, by
+    /// project id.
+    announced_projects: Mutex<HashMap<String, WorkspaceProjectDescriptor>>,
 }
 
 pub(crate) struct WorkspaceService {
@@ -152,8 +166,12 @@ impl From<worktree::WorktreeError> for CreateError {
 }
 
 impl WorkspaceService {
-    pub(crate) fn new(paseo_home: PathBuf, registries: &SharedRegistries) -> Self {
-        Self {
+    pub(crate) fn new(
+        paseo_home: PathBuf,
+        registries: &SharedRegistries,
+        git: GitRuntimeService,
+    ) -> Self {
+        let service = Self {
             inner: Arc::new(WorkspaceServiceInner {
                 creations: CreationStore::new(&paseo_home),
                 projects: registries.projects.clone(),
@@ -162,8 +180,13 @@ impl WorkspaceService {
                 operation_lock: AsyncMutex::new(()),
                 publication_lock: AsyncMutex::new(()),
                 subscribers: Mutex::new(HashMap::new()),
+                git,
+                observer: Arc::default(),
+                announced_projects: Mutex::new(HashMap::new()),
             }),
-        }
+        };
+        runtime::install_change_sink(&service.inner);
+        service
     }
 
     pub(crate) fn update_publisher(&self) -> WorkspaceUpdatePublisher {
@@ -212,24 +235,39 @@ impl WorkspaceService {
 
     async fn handle_fetch(&self, ctx: &SessionContext, payload: FetchWorkspacesRequestPayload) {
         let request_id = payload.request_id.clone();
+        let subscription = match payload.subscribe.as_ref() {
+            Some(subscribe) => {
+                match ctx.begin_subscription(&request_id, subscribe.subscription_id.as_deref()) {
+                    Ok(ids) => Some(ids),
+                    Err(message) => {
+                        ctx.send_handler_error(request_id, "fetch_workspaces_request", message)
+                            .await;
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+        // Read checkouts before taking the locks: a slow git read must not hold
+        // up creations, and its upserts reach other observers on their own.
+        let cwds = runtime::active_git_cwds(&self.inner).await;
+        runtime::warm_cwds(&self.inner.git, cwds).await;
         let _guard = self.inner.operation_lock.lock().await;
         let _publication_guard = self.inner.publication_lock.lock().await;
 
-        let subscription_id = payload.subscribe.as_ref().map(|subscribe| {
-            subscribe
-                .subscription_id
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-        });
+        // Internal registry key used for release; the client sees `response_id`.
+        let subscription_id = subscription.as_ref().map(|ids| ids.id.clone());
+        let response_subscription_id = subscription.as_ref().map(|ids| ids.response_id.clone());
 
-        if let Some(subscription_id) = &subscription_id {
-            let registration_id = uuid::Uuid::new_v4().to_string();
+        if let Some(ids) = subscription {
+            let registration_id = ids.id.clone();
             let filter = merged_subscription_filter(&payload);
             let subscriber = Subscriber {
                 connection_id: ctx.connection_id(),
-                subscription_id: subscription_id.clone(),
+                subscription_id: ids.response_id.clone(),
                 ctx: ctx.clone(),
                 filter,
+                delivered: HashSet::new(),
             };
             self.inner
                 .subscribers
@@ -239,7 +277,7 @@ impl WorkspaceService {
 
             let inner = Arc::clone(&self.inner);
             let release_registration_id = registration_id.clone();
-            let previous = ctx.register_subscription(subscription_id.clone(), {
+            let displaced = ctx.register_subscription(WORKSPACES_SUBSCRIPTION_FAMILY, ids, {
                 let inner = Arc::clone(&inner);
                 let release_registration_id = release_registration_id.clone();
                 let release: crate::router::SubscriptionReleaseHandle = Box::new(move || {
@@ -254,9 +292,10 @@ impl WorkspaceService {
                 });
                 release
             });
-            if let Some(previous) = previous {
-                previous().await;
+            for release in displaced {
+                release().await;
             }
+            self.kick_observer();
 
             let disconnect = ctx.disconnect_watch();
             let watcher_registration_id = registration_id.clone();
@@ -291,10 +330,23 @@ impl WorkspaceService {
 
         match listing {
             Ok(page) => {
+                if let Some(registration_id) = subscription_id.as_deref()
+                    && let Some(subscriber) = self
+                        .inner
+                        .subscribers
+                        .lock()
+                        .expect("workspace subscribers mutex poisoned")
+                        .get_mut(registration_id)
+                {
+                    // Upstream `seedWorkspaceSubscriptionSnapshot`.
+                    subscriber
+                        .delivered
+                        .extend(page.entries.iter().map(|entry| entry.id.clone()));
+                }
                 ctx.send_session(SessionOutboundMessage::FetchWorkspacesResponse {
                     payload: Box::new(FetchWorkspacesResponsePayload {
                         request_id,
-                        subscription_id: match subscription_id {
+                        subscription_id: match response_subscription_id {
                             Some(id) => OptionalNullable::Value(id),
                             None => OptionalNullable::Missing,
                         },
@@ -351,7 +403,8 @@ async fn run_create_request(
     };
 
     match outcome {
-        Ok(success) => {
+        Ok(mut success) => {
+            runtime::warm_descriptor(&inner.git, &mut success.descriptor).await;
             if success.created {
                 broadcast_created(&inner, &ctx, &success.descriptor).await;
             }
@@ -390,6 +443,7 @@ async fn broadcast_created(
     ctx: &SessionContext,
     descriptor: &WorkspaceDescriptor,
 ) {
+    announce_project(inner, &descriptor.project_id).await;
     let creator_has_subscription =
         fan_out_upsert(inner, descriptor, Some(ctx.connection_id())).await;
     if !creator_has_subscription && descriptor.background != Some(true) {
@@ -425,41 +479,60 @@ async fn fan_out_upsert(
                 subscription_id: subscriber.subscription_id.clone(),
                 ctx: subscriber.ctx.clone(),
                 filter: subscriber.filter.clone(),
+                delivered: subscriber.delivered.contains(&descriptor.id),
             })
             .collect()
     };
 
     let mut dead = Vec::new();
+    // (registration id, whether the subscriber now holds the workspace).
+    let mut visibility = Vec::new();
     let mut creator_has_subscription = false;
     for subscriber in &subscribers {
         if Some(subscriber.connection_id) == creator_connection {
             creator_has_subscription = true;
         }
-        if !matches_workspace_filter(
+        let matches = matches_workspace_filter(
             &descriptor.id,
             &descriptor.project_id,
             descriptor.background == Some(true),
             &descriptor.name,
             subscriber.filter.as_ref(),
-        ) {
+        );
+        // Upstream `emitWorkspaceUpdateBatch`: a workspace that stops matching
+        // is removed from a subscriber that was shown it, and skipped otherwise.
+        let payload = if matches {
+            WorkspaceUpdateKind::Upsert {
+                subscription_id: Some(subscriber.subscription_id.clone()),
+                workspace: Box::new(descriptor.clone()),
+                generation: None,
+                seq: None,
+            }
+        } else if subscriber.delivered {
+            WorkspaceUpdateKind::Remove {
+                subscription_id: Some(subscriber.subscription_id.clone()),
+                id: descriptor.id.clone(),
+                empty_project: None,
+                removed_project_id: None,
+                generation: None,
+                seq: None,
+            }
+        } else {
             continue;
-        }
+        };
         let sent = subscriber
             .ctx
             .send_session(SessionOutboundMessage::WorkspaceUpdate {
-                payload: Box::new(WorkspaceUpdateKind::Upsert {
-                    subscription_id: Some(subscriber.subscription_id.clone()),
-                    workspace: Box::new(descriptor.clone()),
-                    generation: None,
-                    seq: None,
-                }),
+                payload: Box::new(payload),
             })
             .await;
-        if !sent {
+        if sent {
+            visibility.push((subscriber.registration_id.clone(), matches));
+        } else {
             dead.push(subscriber.registration_id.clone());
         }
     }
-    if !dead.is_empty() {
+    {
         let mut guard = inner
             .subscribers
             .lock()
@@ -467,8 +540,63 @@ async fn fan_out_upsert(
         for id in dead {
             guard.remove(&id);
         }
+        for (id, visible) in visibility {
+            if let Some(subscriber) = guard.get_mut(&id) {
+                if visible {
+                    subscriber.delivered.insert(descriptor.id.clone());
+                } else {
+                    subscriber.delivered.remove(&descriptor.id);
+                }
+            }
+        }
     }
     creator_has_subscription
+}
+
+/// Sends a `project.update` upsert for `project_id` to the sources that
+/// subscribed to `project.update` when its descriptor differs from the one
+/// last announced (a project a creation just registered, or one whose name or
+/// kind changed). Upstream emits these from its project registry mutations
+/// (session.ts `emitProjectUpdate`).
+async fn announce_project(inner: &WorkspaceServiceInner, project_id: &str) {
+    let events = Arc::clone(inner.git.events());
+    if !events.any_selects(SessionEventSubscription::ProjectUpdate) {
+        return;
+    }
+    let projects = inner.projects.clone();
+    let id = project_id.to_owned();
+    let project = tokio::task::spawn_blocking(move || projects.get(&id))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    let Some(project) = project.filter(|project| project.archived_at.as_option().is_none()) else {
+        return;
+    };
+    let descriptor = project_descriptor(&project);
+    {
+        let mut announced = inner
+            .announced_projects
+            .lock()
+            .expect("announced projects mutex poisoned");
+        if announced.get(project_id) == Some(&descriptor) {
+            return;
+        }
+        announced.insert(project_id.to_owned(), descriptor.clone());
+    }
+    for (ctx, tags) in events.recipients(SessionEventSubscription::ProjectUpdate) {
+        for subscription_id in tags {
+            ctx.send_session(SessionOutboundMessage::ProjectUpdate {
+                payload: Box::new(ProjectUpdatePayload::Upsert {
+                    subscription_id,
+                    project: Box::new(descriptor.clone()),
+                    generation: None,
+                    seq: None,
+                }),
+            })
+            .await;
+        }
+    }
 }
 
 /// Publishes workspaces that another service registered (an agent create with a `worktree`
@@ -482,12 +610,27 @@ pub(crate) struct WorkspaceUpdatePublisher {
 
 impl WorkspaceUpdatePublisher {
     pub(crate) async fn publish_upsert(&self, workspace_id: &str) {
+        // Read the checkout before taking the lock: a slow git read must not hold up
+        // subscriptions or other upserts.
+        if let Some(mut descriptor) = self.describe(workspace_id).await {
+            runtime::warm_descriptor(&self.inner.git, &mut descriptor).await;
+        }
         // Serialized against subscribe+bootstrap like a `workspace.create.request` fan-out, but
-        // not against another creation's provisioning.
+        // not against another creation's provisioning. The record is read again under the lock
+        // so concurrent upserts of one workspace publish in order.
         let _guard = self.inner.publication_lock.lock().await;
+        if let Some(mut descriptor) = self.describe(workspace_id).await {
+            runtime::apply_cached_git(&self.inner.git, &mut descriptor);
+            announce_project(&self.inner, &descriptor.project_id).await;
+            fan_out_upsert(&self.inner, &descriptor, None).await;
+        }
+    }
+
+    /// The descriptor of an active workspace, without git data.
+    async fn describe(&self, workspace_id: &str) -> Option<WorkspaceDescriptor> {
         let inner = Arc::clone(&self.inner);
         let workspace_id = workspace_id.to_owned();
-        let descriptor = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let workspace = inner.workspaces.get(&workspace_id).ok().flatten()?;
             if workspace.archived_at.as_option().is_some() {
                 return None;
@@ -497,10 +640,7 @@ impl WorkspaceUpdatePublisher {
         })
         .await
         .ok()
-        .flatten();
-        if let Some(descriptor) = descriptor {
-            fan_out_upsert(&self.inner, &descriptor, None).await;
-        }
+        .flatten()
     }
 }
 
@@ -1175,6 +1315,9 @@ fn list_workspaces_blocking(
     for workspace in &active {
         let project = projects_by_id.get(workspace.project_id.as_str()).copied();
         let mut descriptor = describe_workspace_record(workspace, project);
+        if let Some(snapshot) = inner.git.cached(&workspace.cwd) {
+            apply_git_snapshot(&mut descriptor, &snapshot);
+        }
         // Directory-listing resolution: an empty workspace enters its initial
         // `done` bucket at creation time, and lastUserMessageAt is always
         // present (null without agents in the MVP).
@@ -1284,7 +1427,7 @@ fn list_workspaces_blocking(
 /// writes into the upstream millisecond-since-epoch sort value. Anything else
 /// yields `None`, matching `Date.parse` failure to `null` in practice for the
 /// daemon's own timestamps.
-fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
+pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
         return None;
@@ -1327,7 +1470,8 @@ fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
     if month == 0 || month > 12 || day == 0 || day > 31 {
         return None;
     }
-    let era_month = if month <= 2 { month + 10 } else { month - 2 };
+    // Months counted from March (days_from_civil).
+    let era_month = if month <= 2 { month + 9 } else { month - 3 };
     let era_year = if month <= 2 { year - 1 } else { year };
     let era = era_year.div_euclid(400);
     let year_of_era = era_year.rem_euclid(400);
@@ -1356,25 +1500,30 @@ fn empty_projects_from_records(
             project.archived_at.as_option().is_none()
                 && !project_ids_with_active.contains(project.project_id.as_str())
         })
-        .map(|project| WorkspaceProjectDescriptor {
-            project_id: project.project_id.clone(),
-            project_key: project.project_key.clone(),
-            project_display_name: describe::resolve_project_display_name(project),
-            project_custom_name: match &project.custom_name {
-                Some(value) => OptionalNullable::Value(value.clone()),
-                None => OptionalNullable::Null,
-            },
-            project_custom_icon_revision: match &project.custom_icon_revision {
-                Some(value) => OptionalNullable::Value(value.clone()),
-                None => OptionalNullable::Null,
-            },
-            project_icon_revision: None,
-            project_root_path: project.root_path.clone(),
-            project_kind: match project.kind {
-                paseo_core::registry::ProjectKind::Git => paseo_protocol::ProjectKind::Git,
-                paseo_core::registry::ProjectKind::NonGit => paseo_protocol::ProjectKind::NonGit,
-            },
-            sync_seq: None,
-        })
+        .map(project_descriptor)
         .collect()
+}
+
+/// Upstream `buildProjectDescriptor` (custom project icons are not served).
+fn project_descriptor(project: &ProjectRecord) -> WorkspaceProjectDescriptor {
+    WorkspaceProjectDescriptor {
+        project_id: project.project_id.clone(),
+        project_key: project.project_key.clone(),
+        project_display_name: describe::resolve_project_display_name(project),
+        project_custom_name: match &project.custom_name {
+            Some(value) => OptionalNullable::Value(value.clone()),
+            None => OptionalNullable::Null,
+        },
+        project_custom_icon_revision: match &project.custom_icon_revision {
+            Some(value) => OptionalNullable::Value(value.clone()),
+            None => OptionalNullable::Null,
+        },
+        project_icon_revision: None,
+        project_root_path: project.root_path.clone(),
+        project_kind: match project.kind {
+            paseo_core::registry::ProjectKind::Git => paseo_protocol::ProjectKind::Git,
+            paseo_core::registry::ProjectKind::NonGit => paseo_protocol::ProjectKind::NonGit,
+        },
+        sync_seq: None,
+    }
 }

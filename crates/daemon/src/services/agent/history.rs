@@ -1,0 +1,526 @@
+//! Per-view reads of an agent: `fetch_agent_timeline_request` and `wait_for_finish_request`.
+//!
+//! Upstream: `packages/server/src/server/session.ts` (v0.20.3)
+//! `handleFetchAgentTimelineRequest` (:9406-9530) and `handleWaitForFinish` (:10467-10596).
+
+use std::time::Duration;
+
+use paseo_core::timeline::{
+    ProjectedTimelineRow, TimelineCursor, TimelineFetchDirection, TimelineFetchOptions,
+    TimelineFetchResult, TimelineScope, create_sqlite_timeline_backend,
+};
+use paseo_protocol::{
+    AgentMetric, AgentSnapshot, AgentStatus, AgentTimelineCollapse, AgentTimelineCursor,
+    AgentTimelineDirection, AgentTimelineEntry, AgentTimelineItem, AgentTimelineProjection,
+    AgentTimelineRetirement, AgentTimelineSeqRange, AgentTimelineWindow, AttentionReason,
+    FetchAgentTimelineRequestPayload, FetchAgentTimelineResponsePayload, RequiredNullable,
+    SessionOutboundMessage, WaitForFinishRequestPayload, WaitForFinishResponsePayload,
+    WaitForFinishStatus,
+};
+use serde_json::Value;
+use tokio::time::{self, Instant};
+
+use super::{
+    AgentService, AgentServiceInner, LiveSession, agent_queue_can_dispatch, list_agent_queue,
+    live_session, load_agent_records, resolve_agent_identifier, snapshot_from_record_live,
+    with_agent_database,
+};
+use crate::router::SessionContext;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// A timeline page read from `paseo.db`, or `None` when the agent has no timeline yet.
+type TimelinePage = Option<TimelineFetchResult>;
+
+impl AgentService {
+    /// Upstream `handleFetchAgentTimelineRequest`: a projected page of the agent's stored
+    /// timeline. An unknown agent (or a failed read) answers `agent: null` with `error`.
+    pub(super) async fn handle_fetch_timeline(
+        &self,
+        ctx: &SessionContext,
+        request: FetchAgentTimelineRequestPayload,
+    ) {
+        let direction = request.direction.unwrap_or(if request.cursor.is_some() {
+            AgentTimelineDirection::After
+        } else {
+            AgentTimelineDirection::Tail
+        });
+        let merge_window = (request.merge_window == Some(true)).then_some(true);
+        let payload = match self.read_timeline_page(ctx, &request, direction).await {
+            Ok(payload) => payload,
+            Err(error) => FetchAgentTimelineResponsePayload {
+                request_id: request.request_id.clone(),
+                agent_id: request.agent_id.clone(),
+                agent: RequiredNullable::null(),
+                direction,
+                projection: AgentTimelineProjection::Projected,
+                epoch: String::new(),
+                reset: false,
+                stale_cursor: false,
+                gap: false,
+                window: AgentTimelineWindow {
+                    min_seq: 0,
+                    max_seq: 0,
+                    next_seq: 0,
+                },
+                start_cursor: RequiredNullable::null(),
+                end_cursor: RequiredNullable::null(),
+                has_older: false,
+                has_newer: false,
+                merge_window,
+                entries: Vec::new(),
+                retirements: None,
+                active_segment_start_seq: None,
+                error: RequiredNullable::value(error),
+            },
+        };
+        ctx.send_session(SessionOutboundMessage::FetchAgentTimelineResponse {
+            payload: Box::new(payload),
+        })
+        .await;
+    }
+
+    async fn read_timeline_page(
+        &self,
+        ctx: &SessionContext,
+        request: &FetchAgentTimelineRequestPayload,
+        direction: AgentTimelineDirection,
+    ) -> Result<FetchAgentTimelineResponsePayload, String> {
+        let inner = self.inner.clone();
+        let records = load_agent_records(inner.clone()).await?;
+        let record = records
+            .into_iter()
+            .find(|record| record.id == request.agent_id)
+            .ok_or_else(|| format!("Agent not found: {}", request.agent_id))?;
+        let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
+        let options = TimelineFetchOptions {
+            direction: Some(match direction {
+                AgentTimelineDirection::Tail => TimelineFetchDirection::Tail,
+                AgentTimelineDirection::Before => TimelineFetchDirection::Before,
+                AgentTimelineDirection::After => TimelineFetchDirection::After,
+            }),
+            cursor: request.cursor.as_ref().map(|cursor| TimelineCursor {
+                epoch: cursor.epoch.clone(),
+                seq: i64::try_from(cursor.seq).unwrap_or(i64::MAX),
+                retirement_count: None,
+            }),
+            limit: request
+                .limit
+                .map(|limit| i64::try_from(limit).unwrap_or(i64::MAX)),
+            whole_turns: request.whole_turns == Some(true),
+        };
+        let scope = TimelineScope::root(record.id.clone());
+        let page: TimelinePage = with_agent_database(inner.paseo_home.clone(), move |database| {
+            let backend = create_sqlite_timeline_backend(database);
+            if backend
+                .head(&scope)
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            backend
+                .fetch(&scope, &options)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        })
+        .await?;
+        Ok(timeline_page_payload(
+            ctx, request, direction, snapshot, page,
+        ))
+    }
+
+    /// Upstream `handleWaitForFinish`: waits until the agent stops running or asks for a
+    /// permission, or until `timeoutMs` passes. A source that disconnects abandons the wait
+    /// (its request task is aborted), as upstream's request signal does.
+    pub(super) async fn handle_wait_for_finish(
+        &self,
+        ctx: &SessionContext,
+        request: WaitForFinishRequestPayload,
+    ) {
+        let payload = wait_for_finish(self.inner.clone(), &request).await;
+        ctx.send_session(SessionOutboundMessage::WaitForFinishResponse {
+            payload: Box::new(payload),
+        })
+        .await;
+    }
+}
+
+fn timeline_page_payload(
+    ctx: &SessionContext,
+    request: &FetchAgentTimelineRequestPayload,
+    direction: AgentTimelineDirection,
+    snapshot: AgentSnapshot,
+    page: TimelinePage,
+) -> FetchAgentTimelineResponsePayload {
+    let merge_window = (request.merge_window == Some(true)).then_some(true);
+    let Some(page) = page else {
+        // No timeline row was ever stored for the agent: an empty page with no epoch yet.
+        return FetchAgentTimelineResponsePayload {
+            request_id: request.request_id.clone(),
+            agent_id: request.agent_id.clone(),
+            direction,
+            projection: AgentTimelineProjection::Projected,
+            epoch: String::new(),
+            reset: false,
+            stale_cursor: false,
+            gap: false,
+            window: AgentTimelineWindow {
+                min_seq: 0,
+                max_seq: 0,
+                next_seq: 1,
+            },
+            start_cursor: RequiredNullable::null(),
+            end_cursor: RequiredNullable::null(),
+            has_older: false,
+            has_newer: false,
+            merge_window,
+            entries: Vec::new(),
+            retirements: ctx.applies_timeline_rewinds().then(Vec::new),
+            active_segment_start_seq: Some(0),
+            agent: RequiredNullable::value(Box::new(snapshot)),
+            error: RequiredNullable::null(),
+        };
+    };
+    let epoch = page.epoch.clone();
+    let cursor_at = |seq: Option<i64>| -> RequiredNullable<AgentTimelineCursor> {
+        seq.and_then(|seq| u64::try_from(seq).ok())
+            .map(|seq| AgentTimelineCursor {
+                epoch: epoch.clone(),
+                seq,
+            })
+            .into()
+    };
+    let reasoning_merge = ctx.supports_reasoning_merge_enum();
+    let entries = page
+        .rows
+        .iter()
+        .filter_map(|row| timeline_entry(row, &snapshot.provider, reasoning_merge))
+        .collect();
+    FetchAgentTimelineResponsePayload {
+        request_id: request.request_id.clone(),
+        agent_id: request.agent_id.clone(),
+        direction,
+        projection: AgentTimelineProjection::Projected,
+        epoch: page.epoch.clone(),
+        reset: page.reset,
+        stale_cursor: page.stale_cursor,
+        gap: page.gap,
+        window: AgentTimelineWindow {
+            min_seq: nonnegative(page.window.min_seq),
+            max_seq: nonnegative(page.window.max_seq),
+            next_seq: nonnegative(page.window.next_seq),
+        },
+        start_cursor: cursor_at(page.start_seq),
+        end_cursor: cursor_at(page.end_seq),
+        has_older: page.has_older,
+        has_newer: page.has_newer,
+        merge_window,
+        entries,
+        retirements: ctx.applies_timeline_rewinds().then(|| {
+            page.retirements
+                .iter()
+                .map(|retirement| AgentTimelineRetirement {
+                    seq: nonnegative(retirement.seq),
+                    retire_from_seq: nonnegative(retirement.retire_from_seq),
+                })
+                .collect()
+        }),
+        active_segment_start_seq: Some(nonnegative(page.active_segment_start_seq)),
+        agent: RequiredNullable::value(Box::new(snapshot)),
+        error: RequiredNullable::null(),
+    }
+}
+
+fn nonnegative(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+/// One stored projected row as a wire entry. A row whose item this protocol cannot represent
+/// is left out of the page.
+fn timeline_entry(
+    row: &ProjectedTimelineRow,
+    agent_provider: &str,
+    reasoning_merge: bool,
+) -> Option<AgentTimelineEntry> {
+    let item = serde_json::from_value::<AgentTimelineItem>(row.row.item.clone()).ok()?;
+    let collapsed = row
+        .collapsed
+        .iter()
+        .filter(|value| reasoning_merge || value.as_str() != "reasoning_merge")
+        .filter_map(|value| {
+            serde_json::from_value::<AgentTimelineCollapse>(Value::String(value.clone())).ok()
+        })
+        .collect();
+    let turn_metrics = row
+        .row
+        .turn_metrics
+        .clone()
+        .and_then(|metrics| serde_json::from_value::<Vec<AgentMetric>>(metrics).ok());
+    Some(AgentTimelineEntry {
+        // A row keeps the provider that wrote it; older rows have none.
+        provider: row
+            .row
+            .provider
+            .clone()
+            .unwrap_or_else(|| agent_provider.to_owned()),
+        item,
+        turn_id: row.row.turn_id.clone(),
+        timestamp: row.row.timestamp.clone(),
+        seq_start: u64::try_from(row.seq_start).ok()?,
+        seq_end: u64::try_from(row.seq_end).ok()?,
+        source_seq_ranges: row
+            .source_seq_ranges
+            .iter()
+            .filter_map(|range| {
+                Some(AgentTimelineSeqRange {
+                    start_seq: u64::try_from(range.start_seq).ok()?,
+                    end_seq: u64::try_from(range.end_seq).ok()?,
+                })
+            })
+            .collect(),
+        collapsed,
+        turn_metrics,
+    })
+}
+
+/// What a wait settled as, before its response is built.
+struct SettledWait {
+    status: WaitForFinishStatus,
+    snapshot: AgentSnapshot,
+}
+
+pub(super) async fn wait_for_finish(
+    inner: Arc<AgentServiceInner>,
+    request: &WaitForFinishRequestPayload,
+) -> WaitForFinishResponsePayload {
+    let error_response =
+        |error: String, snapshot: Option<AgentSnapshot>| WaitForFinishResponsePayload {
+            request_id: request.request_id.clone(),
+            status: WaitForFinishStatus::Error,
+            final_agent: snapshot.map(Box::new).into(),
+            error: RequiredNullable::value(error),
+            last_message: RequiredNullable::null(),
+        };
+    let records = match load_agent_records(inner.clone()).await {
+        Ok(records) => records,
+        Err(error) => return error_response(error, None),
+    };
+    let resolution = resolve_agent_identifier(&records, &request.agent_id);
+    let Some(agent_id) = resolution.resolved else {
+        return error_response(resolution.error, None);
+    };
+    let deadline = request
+        .timeout_ms
+        .filter(|timeout| *timeout > 0)
+        .map(|timeout| Instant::now() + Duration::from_millis(timeout));
+    let mut changes = inner.agent_changes.subscribe();
+    // Upstream `waitForDispatch` (session.ts:10500, delivery.ts:1512): the messages the queue
+    // already admitted when the wait begins (a retried send's row included) are dispatched
+    // before the agent's state counts as finished. Read after subscribing, so a dispatch
+    // landing after this read wakes the wait.
+    let mut undispatched = match list_agent_queue(inner.clone(), &agent_id).await {
+        Ok(items) => items
+            .into_iter()
+            .map(|item| item.id.lossy().to_owned())
+            .collect::<HashSet<_>>(),
+        Err(error) => {
+            let snapshot = current_snapshot(inner.clone(), &agent_id).await;
+            return error_response(error, snapshot);
+        }
+    };
+    loop {
+        // Mark the current generation seen before reading the agent, so a change landing
+        // after the read wakes the wait below.
+        changes.borrow_and_update();
+        let settled = settled_wait(inner.clone(), &agent_id, &mut undispatched).await;
+        #[cfg(test)]
+        if matches!(settled, Ok(None)) {
+            super::SubscriptionTestHooks::run(&inner.subscription_hooks.wait_for_finish_unsettled)
+                .await;
+        }
+        match settled {
+            Ok(Some(settled)) => {
+                let last_message = last_assistant_message(inner.clone(), &agent_id).await;
+                let error = (settled.status == WaitForFinishStatus::Error).then(|| {
+                    settled
+                        .snapshot
+                        .last_error
+                        .clone()
+                        .filter(|message| !message.trim().is_empty())
+                        .unwrap_or_else(|| "Agent failed".to_owned())
+                });
+                return WaitForFinishResponsePayload {
+                    request_id: request.request_id.clone(),
+                    status: settled.status,
+                    final_agent: RequiredNullable::value(Box::new(settled.snapshot)),
+                    error: error.into(),
+                    last_message: last_message.into(),
+                };
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let snapshot = current_snapshot(inner.clone(), &agent_id).await;
+                return error_response(error, snapshot);
+            }
+        }
+        let changed = match deadline {
+            Some(deadline) => time::timeout_at(deadline, changes.changed()).await.ok(),
+            None => Some(changes.changed().await),
+        };
+        match changed {
+            Some(Ok(())) => {}
+            // The service is shutting down: nothing will change any more.
+            Some(Err(_)) => {
+                let snapshot = current_snapshot(inner.clone(), &agent_id).await;
+                return error_response("Agent service stopped".to_owned(), snapshot);
+            }
+            None => {
+                let snapshot = current_snapshot(inner.clone(), &agent_id).await;
+                return match snapshot {
+                    Some(snapshot) => WaitForFinishResponsePayload {
+                        request_id: request.request_id.clone(),
+                        status: WaitForFinishStatus::Timeout,
+                        final_agent: RequiredNullable::value(Box::new(snapshot)),
+                        error: RequiredNullable::null(),
+                        last_message: RequiredNullable::null(),
+                    },
+                    None => {
+                        error_response(format!("Agent {agent_id} disappeared while waiting"), None)
+                    }
+                };
+            }
+        }
+    }
+}
+
+/// `Some` once the agent no longer runs: a pending permission, `error`, or otherwise `idle`
+/// (upstream `waitForAgentEvent` for a live agent, `readSettledAgent` for a stored one).
+///
+/// `undispatched` holds the queue rows admitted when the wait began that may still be
+/// dispatched: until each has left the queue the agent is still to run them, unless a
+/// permission or a held queue stops it first (upstream `waitForDispatch` checkpoints). It is
+/// emptied once that settles, and the agent's state is read only after it, as upstream reads
+/// it after `waitForDispatch`: a dispatch records the agent running before its row leaves.
+async fn settled_wait(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    undispatched: &mut HashSet<String>,
+) -> Result<Option<SettledWait>, String> {
+    if !undispatched.is_empty() {
+        if !dispatch_settled(inner.clone(), agent_id, undispatched).await? {
+            return Ok(None);
+        }
+        undispatched.clear();
+    }
+    let (snapshot, live) = read_wait_state(inner.clone(), agent_id).await?;
+    let permission = waits_on_permission(&snapshot, live);
+    let status = if live {
+        if permission {
+            WaitForFinishStatus::Permission
+        } else if matches!(
+            snapshot.status,
+            AgentStatus::Running | AgentStatus::Initializing
+        ) {
+            return Ok(None);
+        } else if snapshot.status == AgentStatus::Error {
+            WaitForFinishStatus::Error
+        } else {
+            WaitForFinishStatus::Idle
+        }
+    } else if permission {
+        WaitForFinishStatus::Permission
+    } else if snapshot.status == AgentStatus::Error {
+        WaitForFinishStatus::Error
+    } else {
+        WaitForFinishStatus::Idle
+    };
+    Ok(Some(SettledWait { status, snapshot }))
+}
+
+/// Whether the wait no longer waits for the `undispatched` rows (upstream `waitForDispatch`):
+/// each left the queue, the agent asks for a permission, the queue is held, or nothing can
+/// dispatch them (rows an earlier daemon left, which no session or load of this one takes).
+async fn dispatch_settled(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    undispatched: &mut HashSet<String>,
+) -> Result<bool, String> {
+    let (snapshot, live) = read_wait_state(inner.clone(), agent_id).await?;
+    if waits_on_permission(&snapshot, live) {
+        return Ok(true);
+    }
+    #[cfg(test)]
+    super::SubscriptionTestHooks::run(&inner.subscription_hooks.wait_for_finish_before_queue_read)
+        .await;
+    if !agent_queue_can_dispatch(&inner, agent_id).await {
+        return Ok(true);
+    }
+    let items = list_agent_queue(inner.clone(), agent_id).await?;
+    // A queue whose every row is held waits for the next prompt (as the session's flush
+    // reads it): its rows are not dispatched by themselves.
+    let held = items.iter().all(|item| item.held);
+    let present = items
+        .iter()
+        .map(|item| item.id.lossy())
+        .collect::<HashSet<_>>();
+    undispatched.retain(|id| present.contains(id.as_str()));
+    Ok(held || undispatched.is_empty())
+}
+
+/// The agent's snapshot, and whether it has a session.
+///
+/// The session is looked up before the agent is read, as upstream reads `getAgent` before
+/// `readSettledAgent`: a session's teardown stores its terminal status (a failed turn's
+/// `error`) before it removes its handle, so once no session is found the stored agent is
+/// settled. Read the other way round, a snapshot taken just before the teardown would keep
+/// the session's `running` and settle as `idle`.
+async fn read_wait_state(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Result<(AgentSnapshot, bool), String> {
+    let live = !matches!(live_session(&inner, agent_id).await, LiveSession::Absent);
+    #[cfg(test)]
+    super::SubscriptionTestHooks::run(&inner.subscription_hooks.wait_for_finish_between_reads)
+        .await;
+    let snapshot = current_snapshot(inner.clone(), agent_id)
+        .await
+        .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+    Ok((snapshot, live))
+}
+
+/// A live agent's pending permission, or a stored agent's permission attention.
+fn waits_on_permission(snapshot: &AgentSnapshot, live: bool) -> bool {
+    if live {
+        !snapshot.pending_permissions.is_empty()
+    } else {
+        snapshot.attention_reason.as_value() == Some(&AttentionReason::Permission)
+    }
+}
+
+async fn current_snapshot(inner: Arc<AgentServiceInner>, agent_id: &str) -> Option<AgentSnapshot> {
+    let records = load_agent_records(inner.clone()).await.ok()?;
+    let record = records.into_iter().find(|record| record.id == agent_id)?;
+    Some(snapshot_from_record_live(inner, &record).await)
+}
+
+/// Upstream `getLastAssistantMessage`: the latest assistant message text in the timeline.
+async fn last_assistant_message(inner: Arc<AgentServiceInner>, agent_id: &str) -> Option<String> {
+    let scope = TimelineScope::root(agent_id.to_owned());
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        let backend = create_sqlite_timeline_backend(database);
+        if backend
+            .head(&scope)
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        backend
+            .last_assistant_message(&scope, None)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}

@@ -1,13 +1,23 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use paseo_core::registry::{ProjectRegistry, RegistryPaths, WorkspaceRegistry};
 
 use self::agent::AgentService;
+use self::events::EventSources;
+use self::git::GitRuntimeService;
 use self::plugin::PluginService;
+use self::usage::UsageService;
 use self::workspace::WorkspaceService;
+use crate::integrations::DaemonIntegrations;
 
 pub(crate) mod agent;
+pub(crate) mod events;
+pub(crate) mod git;
 pub(crate) mod plugin;
+pub(crate) mod process;
+pub(crate) mod upload;
+pub(crate) mod usage;
 pub(crate) mod workspace;
 
 /// Project/workspace registries shared by every service in one daemon.
@@ -34,12 +44,30 @@ pub(crate) struct DaemonServices {
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
     pub(crate) plugin: PluginService,
+    pub(crate) usage: UsageService,
+    /// Sessions with `session.events.set_subscription` subscriptions, for the
+    /// daemon-wide events (`checkout_status_update`, usage report changes).
+    pub(crate) events: Arc<EventSources>,
+    /// The daemon's state home (`PASEO_HOME`); uploads live under its `uploads` directory.
+    pub(crate) paseo_home: PathBuf,
 }
 
 impl DaemonServices {
-    pub(crate) fn new(paseo_home: PathBuf) -> Self {
+    pub(crate) fn new(paseo_home: PathBuf, integrations: DaemonIntegrations) -> Self {
         let registries = SharedRegistries::new(&paseo_home);
-        let workspace = WorkspaceService::new(paseo_home.clone(), &registries);
+        let events = Arc::new(EventSources::default());
+        let git = GitRuntimeService::new(
+            paseo_home.clone(),
+            integrations.gh_program.clone(),
+            integrations.git_poll_interval,
+            Arc::clone(&events),
+        );
+        let usage = UsageService::new(
+            paseo_home.clone(),
+            Arc::clone(&integrations.claude_usage),
+            Arc::clone(&events),
+        );
+        let workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
         let agent = AgentService::new(
             paseo_home.clone(),
             &registries,
@@ -48,7 +76,10 @@ impl DaemonServices {
         Self {
             workspace,
             agent,
-            plugin: PluginService::new(paseo_home),
+            plugin: PluginService::new(paseo_home.clone()),
+            usage,
+            events,
+            paseo_home,
         }
     }
 

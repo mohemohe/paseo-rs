@@ -1,0 +1,1130 @@
+//! Per-agent config changes (`set_agent_mode_request`, `set_agent_model_request`,
+//! `set_agent_thinking_request`, `set_agent_feature_request`, `agent.config.apply.request`) and
+//! the Claude model/mode/option state they and agent snapshots share.
+//!
+//! Upstream: `session/agent-config/agent-config-session.ts` (the request envelope and the
+//! bundle order), `agent/agent-manager.ts` `setAgentMode` / `setAgentModel` /
+//! `setAgentThinkingOption` / `setAgentOptions`, and the Claude provider's `setMode`,
+//! `setModel`, `setThinkingOption` and `applyOptions` (`providers/claude/agent.ts`). A live
+//! Claude session takes each change through its control requests; a change Claude cannot take
+//! while running (thinking off, the default or legacy Ultracode) relaunches the session, resuming
+//! its conversation, before the next prompt. An agent without a live session only has its stored
+//! config updated, which its next launch applies.
+
+use super::*;
+use paseo_agent::{
+    CLAUDE_ULTRACODE_THINKING_OPTION_ID, ClaudeCommandSpec, ClaudeFlagSettings,
+    ClaudeModelSettings, claude_model_supports_fast_mode, claude_option_controls,
+    resolve_claude_disabled_thinking_for_model, supports_independent_claude_ultracode,
+};
+use paseo_protocol::{
+    AgentActionAck, AgentConfigApply, AgentFeature, AgentMode, AgentOptionControl,
+    AgentProviderNotice, ProviderOptions,
+};
+
+/// Upstream `THINKING_APPLIES_NEXT_TURN_NOTICE` (warning).
+pub(super) const THINKING_APPLIES_NEXT_TURN: &str = "Thinking level applies next turn";
+
+/// The Claude modes paseo-rs offers: upstream's `CLAUDE_MODES` manifest (with its icons and
+/// color tiers) without `bypassPermissions`, which paseo-rs never enables.
+pub(super) fn claude_modes() -> Vec<AgentMode> {
+    let mode = |id: &str, label: &str, description: &str, icon: &str, tier: &str| AgentMode {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        description: Some(description.to_owned()),
+        icon: Some(icon.to_owned()),
+        color_tier: Some(tier.to_owned()),
+        is_unattended: None,
+    };
+    vec![
+        mode(
+            "plan",
+            "Plan Mode",
+            "Analyze the codebase without executing tools or edits",
+            "ShieldEllipsis",
+            "planning",
+        ),
+        mode(
+            "default",
+            "Always Ask",
+            "Prompts for permission the first time a tool is used",
+            "Shield",
+            "safe",
+        ),
+        mode(
+            "acceptEdits",
+            "Accept File Edits",
+            "Automatically approves edit-focused tools without prompting",
+            "ShieldPlus",
+            "moderate",
+        ),
+        mode(
+            "auto",
+            "Auto mode",
+            "Uses a model classifier to review permission prompts automatically",
+            "ShieldCheck",
+            "moderate",
+        ),
+    ]
+}
+
+/// Upstream `isTruthyEnvValue`.
+fn is_truthy_env_value(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let normalized = value.trim().to_ascii_lowercase();
+        !normalized.is_empty() && !matches!(normalized.as_str(), "0" | "false" | "no" | "off")
+    })
+}
+
+/// Upstream `claudeDefaultMode`: `default` when Claude runs on Bedrock or Vertex, else `auto`.
+pub(super) fn claude_default_mode_id(provider_env: &BTreeMap<String, String>) -> &'static str {
+    let lookup = |key: &str| {
+        provider_env
+            .get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok())
+    };
+    if is_truthy_env_value(lookup("CLAUDE_CODE_USE_BEDROCK").as_deref())
+        || is_truthy_env_value(lookup("CLAUDE_CODE_USE_VERTEX").as_deref())
+    {
+        "default"
+    } else {
+        "auto"
+    }
+}
+
+/// Validates a Claude mode change: upstream's `VALID_CLAUDE_MODES`, with `bypassPermissions`
+/// refused by paseo-rs policy.
+fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
+    match mode_id {
+        "plan" | "default" | "acceptEdits" | "auto" => parse_claude_permission_mode(mode_id),
+        "bypassPermissions" => parse_claude_permission_mode(mode_id),
+        other => Err(format!(
+            "Invalid mode '{other}' for Claude provider. Valid modes: plan, default, acceptEdits, auto"
+        )),
+    }
+}
+
+/// Checks a Claude options object (or patch, where `null` removes a key): paseo-rs applies
+/// the composer's `fast_mode` and `ultracode` booleans and nothing else.
+pub(super) fn validate_claude_options(
+    options: &ProviderOptions,
+    patch: bool,
+) -> Result<(), String> {
+    for (key, value) in options {
+        match key.as_str() {
+            "fast_mode" | "ultracode" => {
+                if !(value.is_boolean() || patch && value.is_null()) {
+                    return Err(format!(
+                        "Invalid Claude provider option '{key}': expected a boolean"
+                    ));
+                }
+            }
+            "allowedTools" | "disallowedTools" | "additionalDirectories" | "extraArgs" => {
+                return Err(format!(
+                    "Claude provider option '{key}' is not supported by paseo-rs MVP"
+                ));
+            }
+            other => return Err(format!("Unknown Claude provider option '{other}'")),
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `foldFeatureValues` (COMPAT(featureValues)): an explicit `providerOptions` key wins
+/// over a `featureValues` key of the same name.
+pub(super) fn fold_feature_values(
+    feature_values: Option<&ProviderOptions>,
+    provider_options: Option<&ProviderOptions>,
+) -> Option<ProviderOptions> {
+    match feature_values.filter(|values| !values.is_empty()) {
+        None => provider_options.cloned(),
+        Some(values) => {
+            let mut folded = values.clone();
+            for (key, value) in provider_options.into_iter().flatten() {
+                folded.insert(key.clone(), value.clone());
+            }
+            Some(folded)
+        }
+    }
+}
+
+/// Upstream `applyProviderOptionsPatch`: `null` removes a key.
+fn apply_options_patch(options: &ProviderOptions, patch: &ProviderOptions) -> ProviderOptions {
+    let mut next = options.clone();
+    for (key, value) in patch {
+        if value.is_null() {
+            next.remove(key);
+        } else {
+            next.insert(key.clone(), value.clone());
+        }
+    }
+    next
+}
+
+fn option_bool(options: &ProviderOptions, key: &str) -> Option<bool> {
+    options.get(key).and_then(Value::as_bool)
+}
+
+pub(super) fn model_settings(
+    model: Option<&str>,
+    thinking_option_id: Option<&str>,
+    options: &ProviderOptions,
+    independent_ultracode: bool,
+) -> ClaudeModelSettings {
+    ClaudeModelSettings {
+        model: model.map(ToOwned::to_owned),
+        thinking_option_id: thinking_option_id.map(ToOwned::to_owned),
+        fast_mode: option_bool(options, "fast_mode"),
+        ultracode: option_bool(options, "ultracode"),
+        independent_ultracode,
+    }
+}
+
+/// The stored provider options of a record's config.
+pub(super) fn stored_provider_options(record: &StoredAgentRecord) -> ProviderOptions {
+    record
+        .config
+        .as_option()
+        .and_then(|config| config.provider_options.as_option())
+        .map(|options| options.clone().into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// The model settings a stored Claude agent launches with.
+pub(super) fn record_model_settings(
+    record: &StoredAgentRecord,
+    independent_ultracode: bool,
+) -> ClaudeModelSettings {
+    let config = record.config.as_option();
+    model_settings(
+        config
+            .and_then(|config| config.model.as_option())
+            .map(String::as_str),
+        config
+            .and_then(|config| config.thinking_option_id.as_option())
+            .map(String::as_str),
+        &stored_provider_options(record),
+        independent_ultracode,
+    )
+}
+
+/// The `claude --version` of the executable this agent (or, without launch env, the daemon)
+/// launches, probed once per executable. `None` when it cannot be probed or prints no version.
+pub(super) async fn claude_cli_version(
+    inner: Arc<AgentServiceInner>,
+    launch_env: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
+    let launch = resolve_claude_launch(inner.clone(), launch_env)
+        .await
+        .ok()?;
+    if let Some(version) = inner
+        .claude_versions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&launch.executable)
+    {
+        return version.clone();
+    }
+    let probe = ClaudeCliLocator::with_executable(launch.executable.clone())
+        .probe_version()
+        .await
+        .ok()?;
+    remember_claude_version(&inner, &launch.executable, probe.version.clone());
+    probe.version
+}
+
+pub(super) fn remember_claude_version(
+    inner: &AgentServiceInner,
+    executable: &Path,
+    version: Option<String>,
+) {
+    inner
+        .claude_versions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(executable.to_path_buf(), version);
+}
+
+/// Protocol controls in the stored record's form.
+pub(super) fn stored_controls(
+    controls: &[AgentOptionControl],
+) -> Option<Vec<paseo_core::agent_storage::AgentOptionControl>> {
+    serde_json::to_value(controls)
+        .ok()
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+/// A record's controls: the stored ones, or Claude's for its model.
+pub(super) fn record_controls(record: &StoredAgentRecord) -> Option<Vec<AgentOptionControl>> {
+    if let Some(controls) = record.controls.as_ref() {
+        return serde_json::to_value(controls)
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok());
+    }
+    if record.provider != "claude" {
+        return None;
+    }
+    let model = record
+        .config
+        .as_option()
+        .and_then(|config| config.model.as_option())
+        .map(String::as_str);
+    // Unknown Claude Code versions count as new (upstream `supportsIndependentClaudeUltracode`).
+    Some(claude_option_controls(model, true))
+}
+
+/// Upstream `featuresFromControls` (COMPAT(featureValues)): controls with their values, for apps
+/// that predate controls.
+pub(super) fn features_from_controls(
+    controls: &[AgentOptionControl],
+    options: Option<&ProviderOptions>,
+) -> Vec<AgentFeature> {
+    let empty = ProviderOptions::new();
+    let options = options.unwrap_or(&empty);
+    controls
+        .iter()
+        .map(|control| match control {
+            AgentOptionControl::Toggle {
+                key,
+                label,
+                description,
+                tooltip,
+                icon,
+                default_value,
+            } => AgentFeature::Toggle {
+                id: key.clone(),
+                label: label.clone(),
+                description: description.clone(),
+                tooltip: tooltip.clone(),
+                icon: icon.clone(),
+                value: option_bool(options, key).unwrap_or(default_value.unwrap_or(false)),
+            },
+            AgentOptionControl::Select {
+                key,
+                label,
+                description,
+                tooltip,
+                icon,
+                desktop_trigger,
+                default_value,
+                choices,
+            } => {
+                let selected = options
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|value| choices.iter().any(|choice| choice.value == *value))
+                    .map(ToOwned::to_owned)
+                    .or_else(|| default_value.clone());
+                AgentFeature::Select {
+                    id: key.clone(),
+                    label: label.clone(),
+                    description: description.clone(),
+                    tooltip: tooltip.clone(),
+                    icon: icon.clone(),
+                    desktop_trigger: *desktop_trigger,
+                    value: RequiredNullable::from(selected),
+                    options: choices
+                        .iter()
+                        .map(|choice| paseo_protocol::AgentSelectOption {
+                            id: choice.value.clone(),
+                            label: choice.label.clone(),
+                            description: choice.description.clone(),
+                            is_default: (default_value.as_deref() == Some(choice.value.as_str()))
+                                .then_some(true),
+                            metadata: None,
+                        })
+                        .collect(),
+                }
+            }
+        })
+        .collect()
+}
+
+/// The Claude settings of a new agent's config (upstream's Claude agent constructor): fast mode
+/// on a model without it opens off, and legacy `ultracode` thinking turns the independent
+/// Ultracode option on.
+pub(super) fn normalize_create_options(
+    model: Option<&str>,
+    thinking_option_id: Option<&str>,
+    options: Option<ProviderOptions>,
+    independent_ultracode: bool,
+) -> Option<ProviderOptions> {
+    let mut options = options;
+    if options
+        .as_ref()
+        .is_some_and(|options| option_bool(options, "fast_mode") == Some(true))
+        && !claude_model_supports_fast_mode(model)
+    {
+        options
+            .get_or_insert_default()
+            .insert("fast_mode".to_owned(), Value::Bool(false));
+    }
+    if independent_ultracode
+        && thinking_option_id == Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID)
+        && options
+            .as_ref()
+            .is_none_or(|options| !options.contains_key("ultracode"))
+    {
+        options
+            .get_or_insert_default()
+            .insert("ultracode".to_owned(), Value::Bool(true));
+    }
+    options
+}
+
+/// One change a live Claude session applies, in order.
+pub(super) enum LiveConfigAction {
+    SetMode(ClaudePermissionMode),
+    SetModel(Option<String>),
+    ApplyFlags(ClaudeFlagSettings),
+    /// Upstream `applyEffortToRunningQuery`: a rejected live effort change relaunches instead.
+    ApplyFlagsOrRestart(ClaudeFlagSettings),
+    RequireRestart,
+}
+
+/// Runs `actions` on the session actor's live session; `true` when the change needs the
+/// process relaunched. The caller marks that only after it stored the new config, so a
+/// relaunch never reads a record older than the change it is for.
+pub(super) async fn apply_live_config(
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    actions: Vec<LiveConfigAction>,
+) -> Result<bool, String> {
+    let mut restart_needed = false;
+    for action in actions {
+        match action {
+            LiveConfigAction::SetMode(mode) => session
+                .set_permission_mode(mode)
+                .await
+                .map_err(|error| error.to_string())?,
+            LiveConfigAction::SetModel(model) => session
+                .set_model(model.as_deref())
+                .await
+                .map_err(|error| error.to_string())?,
+            LiveConfigAction::ApplyFlags(settings) => session
+                .apply_flag_settings(&settings)
+                .await
+                .map_err(|error| error.to_string())?,
+            LiveConfigAction::ApplyFlagsOrRestart(settings) => {
+                if let Err(error) = session.apply_flag_settings(&settings).await {
+                    eprintln!(
+                        "agent config: Claude did not take a live effort change: agent_id={agent_id} error={error}"
+                    );
+                    restart_needed = true;
+                }
+            }
+            LiveConfigAction::RequireRestart => restart_needed = true,
+        }
+    }
+    Ok(restart_needed)
+}
+
+/// One config step on the session actor: the live change, then the stored change, then the
+/// relaunch mark. The mark follows the store because a relaunch reads the record; the actor
+/// takes no prompt in between, so none is dispatched on a process the step marked stale, and an
+/// aborted request cannot leave a live change unstored.
+pub(super) async fn configure_live_session(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    actions: Vec<LiveConfigAction>,
+    change: RecordChange,
+) -> Result<(), String> {
+    let restart_needed = apply_live_config(agent_id, session, actions).await?;
+    persist_record_change(inner.clone(), agent_id, change).await?;
+    if restart_needed {
+        mark_restart_needed(&inner, agent_id).await;
+    }
+    Ok(())
+}
+
+async fn mark_restart_needed(inner: &Arc<AgentServiceInner>, agent_id: &str) {
+    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.restart_needed = true;
+    }
+}
+
+/// Builds the launch command of a stored Claude agent: its cwd, launch env, mode (the last
+/// live mode wins over the configured one, persistence-hooks.ts:73), model, thinking and
+/// options. Returns the command and the model settings it was built with.
+pub(super) async fn claude_launch_for_record(
+    inner: Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+    session: ClaudeSessionSelection,
+) -> Result<(ClaudeCommandSpec, ClaudeModelSettings), (AgentResumeFailureReason, String)> {
+    use AgentResumeFailureReason as Reason;
+    let config = record.config.as_option();
+    let mode_id = record
+        .last_mode_id
+        .as_option()
+        .or_else(|| config.and_then(|config| config.mode_id.as_option()))
+        .cloned();
+    let permission_mode = mode_id
+        .as_deref()
+        .map(parse_claude_permission_mode)
+        .transpose()
+        .map_err(|error| (Reason::InvalidConfiguration, error))?;
+    let launch = resolve_claude_launch(inner.clone(), record.launch_env.as_ref())
+        .await
+        .map_err(|error| (Reason::InvalidConfiguration, error))?;
+    let probe = ClaudeCliLocator::with_executable(launch.executable.clone())
+        .probe_version()
+        .await
+        .map_err(|error| {
+            (
+                Reason::ClaudeCliUnavailable,
+                format!("Claude Code CLI is not available: {error}"),
+            )
+        })?;
+    remember_claude_version(&inner, &launch.executable, probe.version.clone());
+    let settings = record_model_settings(
+        record,
+        supports_independent_claude_ultracode(probe.version.as_deref()),
+    );
+    let mut options = ClaudeSessionOptions {
+        cwd: PathBuf::from(&record.cwd),
+        permission_mode,
+        include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
+        session,
+        env: launch.env,
+        ..ClaudeSessionOptions::default()
+    };
+    settings
+        .apply_to_launch(&mut options)
+        .map_err(|error| (Reason::InvalidConfiguration, error.to_string()))?;
+    let spec = ClaudeCliLauncher::new(probe.executable)
+        .build_spec(&options)
+        .map_err(|error| {
+            (
+                Reason::ClaudeLaunchFailed,
+                format!("Failed to build Claude launch command: {error}"),
+            )
+        })?;
+    Ok((spec, settings))
+}
+
+/// Upstream sends the launch's fast mode / Ultracode flag settings again right after a query
+/// starts (`applyFlagSettings` after `query()`).
+pub(super) async fn apply_post_launch_settings(
+    session: &mut ClaudeAgentSession,
+    settings: &ClaudeModelSettings,
+) -> Result<(), String> {
+    match settings.post_launch_flag_settings() {
+        Some(flags) => session
+            .apply_flag_settings(&flags)
+            .await
+            .map_err(|error| format!("Failed to apply Claude settings: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// Whether a config change marked the agent's Claude process for a relaunch (upstream
+/// `queryRestartNeeded`).
+pub(super) async fn restart_needed(inner: &AgentServiceInner, agent_id: &str) -> bool {
+    inner
+        .state
+        .lock()
+        .await
+        .live
+        .get(agent_id)
+        .is_some_and(|live| live.restart_needed)
+}
+
+/// Relaunches the session actor's Claude process when a config change needs it (upstream
+/// `queryRestartNeeded`), resuming its conversation, before the next prompt starts a turn.
+pub(super) async fn relaunch_if_needed(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+) -> Result<(), String> {
+    if matches!(session.process_state(), ClaudeProcessState::InTurn { .. })
+        || !restart_needed(&inner, agent_id).await
+    {
+        return Ok(());
+    }
+    relaunch(inner, agent_id, session).await
+}
+
+/// Replaces the session's Claude process with one launched from the stored record, resuming
+/// its conversation (upstream `retireQuery` + `launchQuery`). The retiring process's events
+/// already received (a turn that just ended: its last rows, its completion) are handled
+/// before it is dropped, so the relaunch loses none of them.
+pub(super) async fn relaunch(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+) -> Result<(), String> {
+    let storage = inner.storage.clone();
+    let lookup_id = agent_id.to_owned();
+    let record = tokio::task::spawn_blocking(move || storage.get(&lookup_id))
+        .await
+        .map_err(|error| format!("agent storage task failed: {error}"))?
+        .map_err(io_error_message)?
+        .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+    let selection = match session
+        .session_id()
+        .or_else(|| stored_resume_session_id(&record))
+    {
+        Some(session_id) => ClaudeSessionSelection::Resume(session_id),
+        None => ClaudeSessionSelection::New,
+    };
+    let (spec, settings) = claude_launch_for_record(inner.clone(), &record, selection)
+        .await
+        .map_err(|(_, error)| error)?;
+    let _ = session.close().await;
+    // Closing stops the process's output, so nothing arrives after this drain.
+    while let Some(event) = session.try_next_event() {
+        handle_session_event(inner.clone(), agent_id, event, false).await;
+    }
+    let mut relaunched = ClaudeAgentSession::start(spec)
+        .await
+        .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
+    apply_post_launch_settings(&mut relaunched, &settings).await?;
+    *session = relaunched;
+    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.restart_needed = false;
+        // Queued successors dispatched to the retired process died with it: no terminal event
+        // will ever name them, so they must not keep the agent running.
+        live.queued_successor_turns.clear();
+    }
+    eprintln!("agent config: relaunched Claude session with new settings: agent_id={agent_id}");
+    Ok(())
+}
+
+/// Which request a config change answers.
+#[derive(Clone, Copy)]
+pub(super) enum ConfigRequestKind {
+    Mode,
+    Model,
+    Thinking,
+    Feature,
+    Apply,
+}
+
+impl ConfigRequestKind {
+    fn failure_text(self) -> &'static str {
+        match self {
+            Self::Mode => "Failed to set agent mode",
+            Self::Model => "Failed to set agent model",
+            Self::Thinking => "Failed to set agent thinking option",
+            Self::Feature => "Failed to set agent feature",
+            Self::Apply => "Failed to apply agent config",
+        }
+    }
+
+    fn response(self, payload: AgentActionAck) -> SessionOutboundMessage {
+        let payload = Box::new(payload);
+        match self {
+            Self::Mode => SessionOutboundMessage::SetAgentModeResponse { payload },
+            Self::Model => SessionOutboundMessage::SetAgentModelResponse { payload },
+            Self::Thinking => SessionOutboundMessage::SetAgentThinkingResponse { payload },
+            Self::Feature => SessionOutboundMessage::SetAgentFeatureResponse { payload },
+            Self::Apply => SessionOutboundMessage::AgentConfigApplyResponse { payload },
+        }
+    }
+}
+
+/// The changes of one request, applied model, mode, thinking, then options (upstream
+/// `applyBundle`). `Some(None)` clears the model or thinking option.
+#[derive(Default)]
+pub(super) struct ConfigBundle {
+    pub(super) model: Option<Option<String>>,
+    pub(super) mode: Option<String>,
+    pub(super) thinking: Option<Option<String>>,
+    pub(super) options: ProviderOptions,
+}
+
+impl ConfigBundle {
+    pub(super) fn from_apply(config: AgentConfigApply) -> Self {
+        // COMPAT(featureValues): `featureValues` is an options patch; `options` wins.
+        let mut options = config.feature_values.unwrap_or_default();
+        options.extend(config.options.unwrap_or_default());
+        Self {
+            model: match config.model_id {
+                OptionalNullable::Missing => None,
+                OptionalNullable::Null => Some(None),
+                OptionalNullable::Value(model) => Some(Some(model)),
+            },
+            mode: config.mode_id,
+            thinking: match config.thinking_option_id {
+                OptionalNullable::Missing => None,
+                OptionalNullable::Null => Some(None),
+                OptionalNullable::Value(thinking) => Some(Some(thinking)),
+            },
+            options,
+        }
+    }
+}
+
+pub(super) struct ConfigRequest {
+    pub(super) kind: ConfigRequestKind,
+    pub(super) request_id: String,
+    pub(super) agent_id: String,
+    pub(super) expected_provider: Option<String>,
+    pub(super) bundle: ConfigBundle,
+}
+
+impl AgentService {
+    /// Upstream `AgentConfigSession.applyConfigChange`: the accepted response, or an
+    /// `activity_log` error followed by the rejected response.
+    pub(super) async fn handle_config(&self, ctx: &SessionContext, request: ConfigRequest) {
+        let ConfigRequest {
+            kind,
+            request_id,
+            agent_id,
+            expected_provider,
+            bundle,
+        } = request;
+        // The bundle is daemon work, as upstream's un-aborted `applyBundle` promise is: a
+        // requester that disconnects stops waiting for the answer, never the bundle between
+        // its steps.
+        let inner = self.inner.clone();
+        let target = agent_id.clone();
+        let result = tokio::spawn(async move {
+            apply_agent_config(inner, &target, expected_provider, bundle).await
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("agent config task failed: {error}")));
+        let ack = match result {
+            Ok(notice) => AgentActionAck {
+                request_id,
+                agent_id,
+                accepted: true,
+                error: RequiredNullable::null(),
+                notice: match notice {
+                    Some(notice) => OptionalNullable::Value(notice),
+                    None => OptionalNullable::Null,
+                },
+            },
+            Err(error) => {
+                ctx.send_activity_log_error(format!("{}: {error}", kind.failure_text()))
+                    .await;
+                AgentActionAck {
+                    request_id,
+                    agent_id,
+                    accepted: false,
+                    error: RequiredNullable::value(error),
+                    notice: OptionalNullable::Missing,
+                }
+            }
+        };
+        ctx.send_session(kind.response(ack)).await;
+    }
+}
+
+/// The agent's config as the request's steps change it.
+struct WorkingConfig {
+    model: Option<String>,
+    thinking: Option<String>,
+    options: ProviderOptions,
+    independent_ultracode: bool,
+}
+
+impl WorkingConfig {
+    fn settings(&self) -> ClaudeModelSettings {
+        model_settings(
+            self.model.as_deref(),
+            self.thinking.as_deref(),
+            &self.options,
+            self.independent_ultracode,
+        )
+    }
+}
+
+/// What one step changes in the stored record.
+#[derive(Clone, Default)]
+pub(super) struct RecordChange {
+    model: Option<Option<String>>,
+    mode: Option<String>,
+    thinking: Option<Option<String>>,
+    options: Option<ProviderOptions>,
+    controls: Option<Vec<AgentOptionControl>>,
+}
+
+struct ConfigTarget {
+    inner: Arc<AgentServiceInner>,
+    agent_id: String,
+    commands: Option<mpsc::Sender<SessionCommand>>,
+}
+
+impl ConfigTarget {
+    /// Runs one step: its live actions, then its stored change and the agent upsert. With a
+    /// live session the actor runs the whole step (see [`configure_live_session`]).
+    async fn apply(
+        &mut self,
+        actions: Vec<LiveConfigAction>,
+        change: RecordChange,
+    ) -> Result<(), String> {
+        if !actions.is_empty()
+            && let Some(commands) = self.commands.clone()
+        {
+            let (respond, response) = oneshot::channel();
+            let command = SessionCommand::Configure {
+                actions,
+                change: change.clone(),
+                respond,
+            };
+            if commands.send(command).await.is_ok()
+                && let Ok(result) = response.await
+            {
+                return result;
+            }
+            // The session stopped before it took the step: its next launch reads the stored
+            // config.
+            self.commands = None;
+        }
+        persist_record_change(self.inner.clone(), &self.agent_id, change).await
+    }
+}
+
+async fn persist_record_change(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    change: RecordChange,
+) -> Result<(), String> {
+    let storage = inner.storage.clone();
+    let update_id = agent_id.to_owned();
+    let now = iso8601_utc_now();
+    let updated = tokio::task::spawn_blocking(move || {
+        storage.update_with(&update_id, |record| {
+            let config = match &mut record.config {
+                StoredOptionalNullable::Value(config) => config,
+                slot => {
+                    *slot = StoredOptionalNullable::Value(SerializableAgentConfig::default());
+                    match slot {
+                        StoredOptionalNullable::Value(config) => config,
+                        _ => unreachable!("the config was just set"),
+                    }
+                }
+            };
+            if let Some(model) = change.model {
+                config.model = match model {
+                    Some(model) => StoredOptionalNullable::Value(model),
+                    None => StoredOptionalNullable::Missing,
+                };
+            }
+            if let Some(mode) = change.mode {
+                config.mode_id = StoredOptionalNullable::Value(mode.clone());
+                record.last_mode_id = StoredOptionalNullable::Value(mode);
+            }
+            if let Some(thinking) = change.thinking {
+                config.thinking_option_id = match thinking {
+                    Some(thinking) => StoredOptionalNullable::Value(thinking),
+                    None => StoredOptionalNullable::Missing,
+                };
+            }
+            if let Some(options) = change.options {
+                config.provider_options = if options.is_empty() {
+                    StoredOptionalNullable::Missing
+                } else {
+                    StoredOptionalNullable::Value(options.into_iter().collect())
+                };
+            }
+            if let Some(controls) = change.controls {
+                record.controls = stored_controls(&controls);
+            }
+            record.updated_at = now.clone();
+        })
+    })
+    .await
+    .map_err(|error| format!("agent storage task failed: {error}"))?
+    .map_err(io_error_message)?;
+    if let Some(record) = updated {
+        broadcast_agent_upsert(inner, record, None).await;
+    }
+    Ok(())
+}
+
+/// Upstream `applyBundle` over the manager's setters. Steps that already applied stay applied
+/// when a later one fails.
+async fn apply_agent_config(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    expected_provider: Option<String>,
+    bundle: ConfigBundle,
+) -> Result<Option<AgentProviderNotice>, String> {
+    let records = load_agent_records(inner.clone()).await?;
+    let resolution = resolve_agent_identifier(&records, agent_id);
+    let Some(resolved_id) = resolution.resolved else {
+        return Err(resolution.error);
+    };
+    let lifecycle = agent_lifecycle_lock(inner.clone(), &resolved_id).await;
+    let guard = lifecycle.lock().await;
+    let result = apply_agent_config_locked(
+        inner.clone(),
+        &resolved_id,
+        expected_provider.as_deref(),
+        bundle,
+    )
+    .await;
+    drop(guard);
+    release_agent_lifecycle_lock(inner, &resolved_id, &lifecycle).await;
+    result
+}
+
+async fn apply_agent_config_locked(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    expected_provider: Option<&str>,
+    bundle: ConfigBundle,
+) -> Result<Option<AgentProviderNotice>, String> {
+    let storage = inner.storage.clone();
+    let lookup_id = agent_id.to_owned();
+    let record = tokio::task::spawn_blocking(move || storage.get(&lookup_id))
+        .await
+        .map_err(|error| format!("agent storage task failed: {error}"))?
+        .map_err(io_error_message)?
+        .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+    if let Some(expected) = expected_provider
+        && record.provider != expected
+    {
+        return Err(format!(
+            "Cannot update settings for provider '{expected}' because agent {agent_id} is now using '{}'",
+            record.provider
+        ));
+    }
+    if record.provider != "claude" {
+        return Err(format!(
+            "Agent {agent_id} references unavailable provider '{}'",
+            record.provider
+        ));
+    }
+    let version = claude_cli_version(inner.clone(), record.launch_env.as_ref()).await;
+    let independent_ultracode = supports_independent_claude_ultracode(version.as_deref());
+    let config = record.config.as_option();
+    let mut working = WorkingConfig {
+        model: config.and_then(|config| config.model.as_option()).cloned(),
+        thinking: config
+            .and_then(|config| config.thinking_option_id.as_option())
+            .cloned(),
+        options: stored_provider_options(&record),
+        independent_ultracode,
+    };
+    let commands = inner
+        .sessions
+        .lock()
+        .await
+        .get(agent_id)
+        .map(|handle| handle.commands.clone());
+    // Upstream checks `activeForegroundTurnId`, which is set when a turn is dispatched; the
+    // record turns `running` at that point, before Claude reports the turn started.
+    let in_turn = record.last_status == paseo_core::agent_storage::AgentStatus::Running
+        || inner
+            .state
+            .lock()
+            .await
+            .live
+            .get(agent_id)
+            .is_some_and(|live| live.active_turn.is_some());
+    let mut target = ConfigTarget {
+        inner: inner.clone(),
+        agent_id: agent_id.to_owned(),
+        commands,
+    };
+
+    let mut notice = None;
+    if let Some(model) = bundle.model {
+        set_model(&mut target, &mut working, model).await?;
+    }
+    if let Some(mode) = bundle.mode {
+        set_mode(&mut target, mode).await?;
+    }
+    if let Some(thinking) = bundle.thinking {
+        let thinking_notice = set_thinking(&mut target, &mut working, thinking, in_turn).await?;
+        notice = notice.or(thinking_notice);
+    }
+    if !bundle.options.is_empty() {
+        set_options(&mut target, &mut working, bundle.options).await?;
+    }
+    Ok(notice)
+}
+
+/// Upstream Claude `setModel` with `reconcileThinkingOptionForModel`.
+async fn set_model(
+    target: &mut ConfigTarget,
+    working: &mut WorkingConfig,
+    model: Option<String>,
+) -> Result<(), String> {
+    let model = model
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty());
+    let previous_ultracode = working.settings().ultracode_setting();
+    let mut actions = vec![LiveConfigAction::SetModel(model.clone())];
+    let mut change = RecordChange {
+        model: Some(model.clone()),
+        ..RecordChange::default()
+    };
+    working.model = model;
+    if working.thinking.as_deref() == Some(paseo_agent::CLAUDE_DISABLED_THINKING_OPTION_ID) {
+        let (supported, fallback) =
+            resolve_claude_disabled_thinking_for_model(working.model.as_deref());
+        if !supported {
+            working.thinking = fallback.map(|level| level.as_str().to_owned());
+            change.thinking = Some(working.thinking.clone());
+            actions.push(LiveConfigAction::RequireRestart);
+        }
+    }
+    let ultracode = working.settings().ultracode_setting();
+    if previous_ultracode != ultracode && working.options.contains_key("ultracode") {
+        actions.push(LiveConfigAction::ApplyFlags(ClaudeFlagSettings {
+            ultracode: Some(ultracode.unwrap_or(false)),
+            ..ClaudeFlagSettings::default()
+        }));
+    }
+    if option_bool(&working.options, "fast_mode") == Some(true) {
+        let supported = claude_model_supports_fast_mode(working.model.as_deref());
+        actions.push(LiveConfigAction::ApplyFlags(ClaudeFlagSettings {
+            fast_mode: Some(supported),
+            ..ClaudeFlagSettings::default()
+        }));
+        if !supported {
+            // Off rather than removed, so a stored default cannot turn it back on.
+            working
+                .options
+                .insert("fast_mode".to_owned(), Value::Bool(false));
+            change.options = Some(working.options.clone());
+        }
+    }
+    change.controls = Some(claude_option_controls(
+        working.model.as_deref(),
+        working.independent_ultracode,
+    ));
+    target.apply(actions, change).await
+}
+
+/// Upstream Claude `setMode`.
+async fn set_mode(target: &mut ConfigTarget, mode: String) -> Result<(), String> {
+    let permission_mode = validate_claude_mode(&mode)?;
+    target
+        .apply(
+            vec![LiveConfigAction::SetMode(permission_mode)],
+            RecordChange {
+                mode: Some(mode),
+                ..RecordChange::default()
+            },
+        )
+        .await
+}
+
+/// Upstream Claude `setThinkingOption` with the manager's stored thinking option (the runtime
+/// one where the two differ).
+async fn set_thinking(
+    target: &mut ConfigTarget,
+    working: &mut WorkingConfig,
+    thinking: Option<String>,
+    in_turn: bool,
+) -> Result<Option<AgentProviderNotice>, String> {
+    let thinking = thinking.filter(|thinking| !thinking.trim().is_empty());
+    let previous = working.thinking.clone();
+    let mut actions = Vec::new();
+    let mut options_changed = false;
+    match thinking.as_deref() {
+        None | Some("default") => working.thinking = None,
+        Some(option) => {
+            let candidate = model_settings(
+                working.model.as_deref(),
+                Some(option),
+                &working.options,
+                working.independent_ultracode,
+            );
+            candidate
+                .validate_thinking_option()
+                .map_err(|error| match error {
+                    ClaudeError::Unsupported { reason, .. } => reason,
+                    ClaudeError::InvalidState { actual, .. } => actual,
+                    other => other.to_string(),
+                })?;
+            working.thinking = Some(option.to_owned());
+            if option == CLAUDE_ULTRACODE_THINKING_OPTION_ID
+                && option_bool(&working.options, "ultracode") != Some(true)
+            {
+                working
+                    .options
+                    .insert("ultracode".to_owned(), Value::Bool(true));
+                options_changed = true;
+            }
+        }
+    }
+    if !working.independent_ultracode
+        && thinking.as_deref() != Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID)
+        && option_bool(&working.options, "ultracode") == Some(true)
+    {
+        working
+            .options
+            .insert("ultracode".to_owned(), Value::Bool(false));
+        options_changed = true;
+        actions.push(LiveConfigAction::RequireRestart);
+    }
+    match working
+        .settings()
+        .live_effort_flag_settings(previous.as_deref())
+    {
+        Some(flags) => actions.push(LiveConfigAction::ApplyFlagsOrRestart(flags)),
+        None => actions.push(LiveConfigAction::RequireRestart),
+    }
+    // The manager stores what the runtime reports (upstream `getRuntimeInfo`).
+    let stored = match working.thinking.as_deref() {
+        Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID) if working.independent_ultracode => {
+            Some("xhigh".to_owned())
+        }
+        Some("xhigh")
+            if !working.independent_ultracode
+                && option_bool(&working.options, "ultracode") == Some(true) =>
+        {
+            Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID.to_owned())
+        }
+        other => other.map(ToOwned::to_owned),
+    };
+    working.thinking = stored.clone();
+    target
+        .apply(
+            actions,
+            RecordChange {
+                thinking: Some(stored),
+                options: options_changed.then(|| working.options.clone()),
+                ..RecordChange::default()
+            },
+        )
+        .await?;
+    Ok(in_turn.then(|| AgentProviderNotice::Warning {
+        message: THINKING_APPLIES_NEXT_TURN.to_owned(),
+    }))
+}
+
+/// Upstream `setAgentOptions` over Claude `applyOptions`: only `fast_mode` and `ultracode`
+/// change, through flag settings when the session runs.
+async fn set_options(
+    target: &mut ConfigTarget,
+    working: &mut WorkingConfig,
+    patch: ProviderOptions,
+) -> Result<(), String> {
+    validate_claude_options(&patch, true)?;
+    let next = apply_options_patch(&working.options, &patch);
+    let running = target.commands.is_some();
+    let flags = working
+        .settings()
+        .live_option_flag_settings(
+            option_bool(&next, "fast_mode"),
+            option_bool(&next, "ultracode"),
+            running,
+        )
+        .map_err(|error| match error {
+            ClaudeError::Unsupported { reason, .. } => reason,
+            other => other.to_string(),
+        })?;
+    working.options = next;
+    let actions = match flags {
+        Some(flags) if running => vec![LiveConfigAction::ApplyFlags(flags)],
+        _ => Vec::new(),
+    };
+    target
+        .apply(
+            actions,
+            RecordChange {
+                options: Some(working.options.clone()),
+                ..RecordChange::default()
+            },
+        )
+        .await
+}

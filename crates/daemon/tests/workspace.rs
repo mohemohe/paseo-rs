@@ -802,3 +802,195 @@ async fn malformed_workspace_registry_surfaces_error_and_stays_untouched() {
 
     shutdown_cleanly(handle).await;
 }
+
+/// A source that advertises the `owned_subscriptions` capability, as the
+/// upstream modern client and the Rust client do.
+async fn connect_modern(handle: &DaemonHandle) -> ClientWebSocket {
+    let url = format!("ws://{}/ws", handle.local_addr());
+    let (mut client, _) = bounded(connect_async(url.as_str()))
+        .await
+        .expect("/ws handshake should succeed");
+    send_json(
+        &mut client,
+        json!({
+            "type": "hello",
+            "clientId": "workspace-modern-test",
+            "clientType": "browser",
+            "protocolVersion": 1,
+            "capabilities": { "owned_subscriptions": true },
+        }),
+    )
+    .await;
+    match receive_outbound(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::Status { payload },
+        } => {
+            assert_eq!(
+                payload
+                    .features
+                    .as_ref()
+                    .and_then(|features| features.get("ownedSubscriptions")),
+                Some(&json!(true)),
+                "server_info must advertise host-owned subscriptions"
+            );
+        }
+        other => panic!("expected server_info status first, received {other:?}"),
+    }
+    client
+}
+
+/// The next `rpc_error`, skipping the activity log upstream also emits.
+async fn receive_rpc_error(client: &mut ClientWebSocket) -> paseo_protocol::RpcErrorPayload {
+    loop {
+        match receive_outbound(client).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::RpcError { payload },
+            } => return *payload,
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::ActivityLog { .. },
+            } => {}
+            other => panic!("expected rpc_error, received {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modern_sources_cannot_choose_subscription_ids() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_modern(&handle).await;
+
+    send_json(
+        &mut client,
+        fetch_workspaces_message_with_subscription("fetch-chosen", "client-chosen"),
+    )
+    .await;
+    let rejected = receive_rpc_error(&mut client).await;
+    assert_eq!(rejected.request_id, "fetch-chosen");
+    assert_eq!(
+        rejected.request_type.as_deref(),
+        Some("fetch_workspaces_request")
+    );
+    assert_eq!(
+        rejected.error,
+        "Request failed: Subscription IDs are assigned by the host"
+    );
+    assert_eq!(rejected.code.as_deref(), Some("handler_error"));
+
+    send_json(
+        &mut client,
+        json!({
+            "type": "session",
+            "message": {
+                "type": "fetch_agents_request",
+                "requestId": "agents-chosen",
+                "subscribe": { "subscriptionId": "client-chosen" },
+            },
+        }),
+    )
+    .await;
+    let rejected = receive_rpc_error(&mut client).await;
+    assert_eq!(rejected.request_id, "agents-chosen");
+    assert_eq!(
+        rejected.request_type.as_deref(),
+        Some("fetch_agents_request")
+    );
+    assert_eq!(
+        rejected.error,
+        "Request failed: Subscription IDs are assigned by the host"
+    );
+
+    send_json(&mut client, fetch_workspaces_message("", true)).await;
+    let rejected = receive_rpc_error(&mut client).await;
+    assert_eq!(rejected.request_id, "");
+    assert_eq!(
+        rejected.error,
+        "Request failed: Owned subscriptions require a requestId"
+    );
+
+    // The rejections leave the connection usable.
+    send_json(&mut client, fetch_workspaces_message("fetch-after", false)).await;
+    loop {
+        match receive_outbound(&mut client).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::FetchWorkspacesResponse { payload },
+            } => {
+                assert_eq!(payload.request_id, "fetch-after");
+                break;
+            }
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::ActivityLog { .. },
+            } => {}
+            other => panic!("expected fetch_workspaces_response, received {other:?}"),
+        }
+    }
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modern_sources_receive_updates_under_the_host_assigned_id() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
+    let handle = start_test_daemon(&home).await;
+
+    let mut subscriber = connect_modern(&handle).await;
+    send_json(
+        &mut subscriber,
+        fetch_workspaces_message("fetch-owned", true),
+    )
+    .await;
+    let subscription_id = match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::FetchWorkspacesResponse { payload },
+        } => {
+            assert_eq!(payload.request_id, "fetch-owned");
+            payload
+                .subscription_id
+                .as_value()
+                .cloned()
+                .expect("the host assigns a subscription id")
+        }
+        other => panic!("expected fetch_workspaces_response, received {other:?}"),
+    };
+    assert!(
+        uuid::Uuid::parse_str(&subscription_id).is_ok(),
+        "host-assigned subscription ids are UUIDs: {subscription_id}"
+    );
+
+    let mut creator = connect_with_hello(&handle).await;
+    create_workspace_and_wait(
+        &mut creator,
+        "create-owned",
+        &workspace_dir.path().to_string_lossy(),
+    )
+    .await;
+    match receive_outbound(&mut subscriber).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceUpdate { payload },
+        } => match &*payload {
+            WorkspaceUpdateKind::Upsert {
+                subscription_id: update_subscription,
+                ..
+            } => assert_eq!(update_subscription.as_ref(), Some(&subscription_id)),
+            other => panic!("expected an upsert update, received {other:?}"),
+        },
+        other => panic!("expected workspace_update, received {other:?}"),
+    }
+
+    release_subscription(&mut subscriber, "release-owned", &subscription_id).await;
+    let second_dir = tempfile::tempdir().expect("second temp workspace directory");
+    create_workspace_and_wait(
+        &mut creator,
+        "create-after-owned-release",
+        &second_dir.path().to_string_lossy(),
+    )
+    .await;
+    let unexpected = timeout(NEGATIVE_TIMEOUT, receive_outbound(&mut subscriber)).await;
+    assert!(
+        unexpected.is_err(),
+        "a released owned subscription must not receive updates: {unexpected:?}"
+    );
+
+    shutdown_cleanly(handle).await;
+}

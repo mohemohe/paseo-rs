@@ -6,8 +6,10 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use paseo_core::acquire_pid_lock;
 use paseo_daemon::{
-    DaemonConfig, DaemonHandle, start_daemon, start_daemon_with_hello_timeout,
-    start_daemon_with_pid_lock_heartbeat_interval, start_daemon_with_websocket_size_limit,
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
+    DaemonIntegrations, start_daemon, start_daemon_with_hello_timeout,
+    start_daemon_with_integrations, start_daemon_with_pid_lock_heartbeat_interval,
+    start_daemon_with_websocket_size_limit,
 };
 use paseo_protocol::{
     DaemonPermission, IsoDateTimeString, SessionOutboundMessage, UuidString, WSOutboundMessage,
@@ -1146,4 +1148,130 @@ async fn shutdown_releases_pid_lock_and_closes_clients_with_1001() {
         !home.path().join("paseo.pid").exists(),
         "shutdown must release the pid lock"
     );
+}
+
+/// A Claude usage backend without a login: no credentials, no network.
+struct NoClaudeLogin;
+
+impl ClaudeUsageBackend for NoClaudeLogin {
+    fn read_credentials(&self) -> Option<ClaudeCredentials> {
+        None
+    }
+
+    fn fetch(&self, _path: &str, _access_token: &str) -> Result<ClaudeHttpResponse, String> {
+        Err("no network in tests".to_owned())
+    }
+}
+
+/// External integrations that never reach the real `gh`, Keychain or network.
+fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
+    DaemonIntegrations {
+        gh_program: home.path().join("missing-gh"),
+        git_poll_interval: Duration::from_secs(60),
+        claude_usage: std::sync::Arc::new(NoClaudeLogin),
+    }
+}
+
+fn sidebar_git_requests(cwd: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "workspace.pin.set.request",
+            json!({"workspaceId": "ws-1", "pinned": true}),
+        ),
+        ("project.list.request", json!({})),
+        ("usage.list_reports.request", json!({"forceRefresh": true})),
+        ("checkout_status_request", json!({"cwd": cwd})),
+        ("checkout_pr_status_request", json!({"cwd": cwd})),
+        (
+            "checkout_commit_request",
+            json!({"cwd": cwd, "addAll": true}),
+        ),
+        ("checkout_pull_request", json!({"cwd": cwd})),
+        ("checkout_push_request", json!({"cwd": cwd})),
+    ]
+}
+
+fn session_request(request_type: &str, request_id: &str, fields: &Value) -> Value {
+    let mut message = fields.clone();
+    let object = message.as_object_mut().expect("request fields object");
+    object.insert("type".to_owned(), json!(request_type));
+    object.insert("requestId".to_owned(), json!(request_id));
+    json!({ "type": "session", "message": message })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidebar_git_requests_decode_and_route_with_upstream_permissions() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let checkout = tempfile::tempdir().expect("non-git directory");
+    let cwd = checkout.path().to_string_lossy().into_owned();
+    let handle = bounded(start_daemon_with_integrations(
+        daemon_config(&home),
+        offline_integrations(&home),
+    ))
+    .await
+    .expect("daemon should start");
+
+    // An owner session reaches the router for every request (no
+    // unknown_schema), and each request settles with a correlated answer.
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let _server_info = receive_outbound(&mut client).await;
+    for (request_type, fields) in sidebar_git_requests(&cwd) {
+        let request_id = format!("owner-{request_type}");
+        send_json(
+            &mut client,
+            session_request(request_type, &request_id, &fields),
+        )
+        .await;
+        match receive_outbound_skipping_activity_logs(&mut client).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::RpcError { payload },
+            } => {
+                assert_eq!(payload.request_id, request_id);
+                assert_eq!(payload.request_type.as_deref(), Some(request_type));
+                assert!(
+                    !matches!(
+                        payload.code.as_deref(),
+                        Some("unknown_schema" | "invalid_message" | "access_denied")
+                    ),
+                    "{request_type} was not routed: {payload:?}"
+                );
+            }
+            WSOutboundMessage::Session { .. } => {}
+            other => panic!("expected {request_type} to be routed, received {other:?}"),
+        }
+    }
+
+    // Upstream operation permissions: a workspace.read session may read
+    // checkout status but may not pin, commit, push or read usage.
+    let mut reader = connect_with_hello_message(
+        handle.local_addr(),
+        hello_with_session_permissions(json!(["workspace.read"])),
+    )
+    .await;
+    let _server_info = receive_outbound(&mut reader).await;
+    for (request_type, fields) in sidebar_git_requests(&cwd) {
+        let request_id = format!("reader-{request_type}");
+        send_json(
+            &mut reader,
+            session_request(request_type, &request_id, &fields),
+        )
+        .await;
+        let denied = match receive_outbound_skipping_activity_logs(&mut reader).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::RpcError { payload },
+            } => {
+                assert_eq!(payload.request_id, request_id);
+                payload.code.as_deref() == Some("access_denied")
+            }
+            WSOutboundMessage::Session { .. } => false,
+            other => panic!("expected an answer to {request_type}, received {other:?}"),
+        };
+        let readable = matches!(
+            request_type,
+            "project.list.request" | "checkout_status_request" | "checkout_pr_status_request"
+        );
+        assert_eq!(denied, !readable, "{request_type}");
+    }
+
+    shutdown_cleanly(handle).await;
 }

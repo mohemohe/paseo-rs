@@ -11,11 +11,17 @@
 //! remain off the desktop UI thread.
 #![forbid(unsafe_code)]
 
+pub mod integrations;
 mod router;
 mod services;
 mod transport;
 
+pub use integrations::{
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations,
+    SystemClaudeUsageBackend,
+};
 pub use transport::{
     DaemonConfig, DaemonError, DaemonHandle, start_daemon, start_daemon_with_hello_timeout,
-    start_daemon_with_pid_lock_heartbeat_interval, start_daemon_with_websocket_size_limit,
+    start_daemon_with_integrations, start_daemon_with_pid_lock_heartbeat_interval,
+    start_daemon_with_websocket_size_limit,
 };

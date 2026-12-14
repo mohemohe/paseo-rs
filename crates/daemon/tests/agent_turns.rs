@@ -418,7 +418,12 @@ fn recorded_user_frames(record_dir: &std::path::Path) -> Vec<Value> {
 fn recorded_user_prompts(record_dir: &std::path::Path, text: &str) -> usize {
     recorded_user_frames(record_dir)
         .into_iter()
-        .filter(|frame| frame.pointer("/message/content").and_then(Value::as_str) == Some(text))
+        .filter(|frame| {
+            frame
+                .pointer("/message/content/0/text")
+                .and_then(Value::as_str)
+                == Some(text)
+        })
         .count()
 }
 
@@ -1652,7 +1657,7 @@ async fn cancel_holds_queued_follow_up_until_next_direct_prompt() {
         .iter()
         .filter_map(|frame| {
             frame
-                .pointer("/message/content")
+                .pointer("/message/content/0/text")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         })

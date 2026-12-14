@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,15 +6,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use paseo_protocol::{
-    DaemonPermission, IsoDateTimeString, RpcErrorPayload, SessionInboundMessage,
-    SessionOutboundMessage, SessionPongPayload, SubscriptionReleaseResponsePayload, UuidString,
-    WSOutboundMessage, encode_ws_outbound,
+    DaemonPermission, IsoDateTimeString, RequiredNullable, RpcErrorPayload,
+    SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, SessionPongPayload,
+    SubscriptionReleaseResponsePayload, UsageListReportsRequestPayload,
+    UsageListReportsResponsePayload, UsageListReportsUpdatePayload, UuidString, WSOutboundMessage,
+    encode_ws_outbound,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time;
 
 use crate::services::DaemonServices;
 use crate::services::agent::AgentRequest;
+use crate::services::git::requests::CheckoutMutation;
 use crate::services::plugin::PluginRequest;
 use crate::services::workspace::WorkspaceRequest;
 
@@ -96,29 +99,129 @@ pub(crate) type SubscriptionReleaseFuture = Pin<Box<dyn Future<Output = ()> + Se
 pub(crate) type SubscriptionReleaseHandle =
     Box<dyn FnOnce() -> SubscriptionReleaseFuture + Send + 'static>;
 
+/// Upstream `SessionDelivery.begin` rejection for a modern source whose request
+/// carries no request id (`owned-subscriptions/index.ts`).
+pub(crate) const OWNED_SUBSCRIPTION_REQUIRES_REQUEST_ID: &str =
+    "Owned subscriptions require a requestId";
+/// Upstream `SessionDelivery.begin` rejection for a modern source that chose its
+/// own subscription id (`owned-subscriptions/index.ts`).
+pub(crate) const SUBSCRIPTION_IDS_ARE_HOST_ASSIGNED: &str =
+    "Subscription IDs are assigned by the host";
+
+/// Identity of one subscription owned by a session source.
+///
+/// `id` is always host-assigned. `response_id` is the id the client sees in the
+/// response and in every update; it equals `id` for modern sources, while
+/// legacy sources keep the id they requested (upstream `responseId`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedSubscriptionIds {
+    pub(crate) id: String,
+    pub(crate) response_id: String,
+}
+
+struct SubscriptionEntry {
+    family: &'static str,
+    response_id: String,
+    release: SubscriptionReleaseHandle,
+}
+
 #[derive(Default)]
 pub(crate) struct SubscriptionRegistry {
-    releases: Mutex<HashMap<String, SubscriptionReleaseHandle>>,
+    releases: Mutex<HashMap<String, SubscriptionEntry>>,
 }
 
 impl SubscriptionRegistry {
+    /// Registers a subscription under its host-assigned id. For a legacy source
+    /// every earlier subscription of the same family (upstream legacy slot) is
+    /// unregistered and returned so the caller can release it.
     fn register(
         &self,
-        subscription_id: String,
+        family: &'static str,
+        ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
-    ) -> Option<SubscriptionReleaseHandle> {
-        self.releases
+        legacy: bool,
+    ) -> Vec<SubscriptionReleaseHandle> {
+        let mut releases = self
+            .releases
             .lock()
-            .expect("subscription registry mutex poisoned")
-            .insert(subscription_id, release)
+            .expect("subscription registry mutex poisoned");
+        let mut displaced = Vec::new();
+        if legacy {
+            let same_slot: Vec<String> = releases
+                .iter()
+                .filter(|(_, entry)| entry.family == family)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in same_slot {
+                if let Some(entry) = releases.remove(&id) {
+                    displaced.push(entry.release);
+                }
+            }
+        }
+        if let Some(previous) = releases.insert(
+            ids.id,
+            SubscriptionEntry {
+                family,
+                response_id: ids.response_id,
+                release,
+            },
+        ) {
+            displaced.push(previous.release);
+        }
+        displaced
     }
 
-    fn take(&self, subscription_id: &str) -> Option<SubscriptionReleaseHandle> {
-        self.releases
+    /// Upstream `SessionDelivery.release`: the host-assigned id, or for legacy
+    /// sources also the id the client requested.
+    fn take(&self, subscription_id: &str, legacy: bool) -> Option<SubscriptionReleaseHandle> {
+        let mut releases = self
+            .releases
             .lock()
-            .expect("subscription registry mutex poisoned")
-            .remove(subscription_id)
+            .expect("subscription registry mutex poisoned");
+        if let Some(entry) = releases.remove(subscription_id) {
+            return Some(entry.release);
+        }
+        if !legacy {
+            return None;
+        }
+        let id = releases
+            .iter()
+            .find(|(_, entry)| entry.response_id == subscription_id)
+            .map(|(id, _)| id.clone())?;
+        releases.remove(&id).map(|entry| entry.release)
     }
+}
+
+/// Hello capabilities that change what agent events and timeline pages a
+/// source receives (upstream `CLIENT_CAPS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeliveryCapabilities {
+    pub(crate) selective_agent_timeline: bool,
+    pub(crate) explicit_event_subscriptions: bool,
+    pub(crate) timeline_rewind_operations: bool,
+    pub(crate) reasoning_merge_enum: bool,
+}
+
+/// One `agent.timeline.set_subscription` owned by a source.
+struct TimelineSubscriptionEntry {
+    id: String,
+    response_id: String,
+    agent_ids: BTreeSet<String>,
+}
+
+/// One `session.events.set_subscription` owned by a source.
+struct EventSubscriptionEntry {
+    id: String,
+    response_id: String,
+    events: HashSet<SessionEventSubscription>,
+}
+
+/// The timeline and event subscriptions a source owns, in creation order
+/// (upstream `timelineSubscriptions` / `eventSubscriptions` maps).
+#[derive(Default)]
+struct OwnedStreams {
+    timelines: Vec<TimelineSubscriptionEntry>,
+    events: Vec<EventSubscriptionEntry>,
 }
 
 #[derive(Clone)]
@@ -128,6 +231,11 @@ pub(crate) struct SessionContext {
     subscriptions: Arc<SubscriptionRegistry>,
     disconnect: watch::Receiver<bool>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
+    /// Set from the hello `owned_subscriptions` capability (upstream
+    /// `SessionDelivery.attach(source, modern)`).
+    owned_subscriptions: Arc<OnceLock<bool>>,
+    delivery_capabilities: Arc<OnceLock<DeliveryCapabilities>>,
+    owned_streams: Arc<Mutex<OwnedStreams>>,
 }
 
 impl SessionContext {
@@ -142,11 +250,196 @@ impl SessionContext {
             subscriptions: Arc::new(SubscriptionRegistry::default()),
             disconnect,
             effective_permissions: Arc::new(OnceLock::new()),
+            owned_subscriptions: Arc::new(OnceLock::new()),
+            delivery_capabilities: Arc::new(OnceLock::new()),
+            owned_streams: Arc::new(Mutex::new(OwnedStreams::default())),
         }
+    }
+
+    /// Records the hello capabilities that shape legacy agent-event delivery.
+    pub(crate) fn set_delivery_capabilities(&self, capabilities: DeliveryCapabilities) {
+        let _ = self.delivery_capabilities.set(capabilities);
+    }
+
+    fn delivery_capabilities(&self) -> DeliveryCapabilities {
+        self.delivery_capabilities
+            .get()
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Upstream implicit timeline delivery (`forwardAgentStream`): only legacy
+    /// sources without `selective_agent_timeline` receive agent streams they
+    /// did not subscribe to.
+    pub(crate) fn receives_implicit_agent_streams(&self) -> bool {
+        !self.owned_subscriptions() && !self.delivery_capabilities().selective_agent_timeline
+    }
+
+    /// Upstream `legacyWantsEvent` for the agent permission/attention events:
+    /// only legacy sources without `explicit_event_subscriptions` receive them
+    /// without an event subscription.
+    pub(crate) fn receives_implicit_agent_events(&self) -> bool {
+        !self.owned_subscriptions() && !self.delivery_capabilities().explicit_event_subscriptions
+    }
+
+    /// Upstream skips `attention_required` stream events for modern and
+    /// `selective_agent_timeline` sources; they get `agent_attention_required`.
+    pub(crate) fn receives_attention_stream_events(&self) -> bool {
+        !self.owned_subscriptions() && !self.delivery_capabilities().selective_agent_timeline
+    }
+
+    /// Upstream `appliesRewinds`: timeline pages carry `retirements` only for
+    /// sources with `timeline_rewind_operations`.
+    pub(crate) fn applies_timeline_rewinds(&self) -> bool {
+        self.delivery_capabilities().timeline_rewind_operations
+    }
+
+    /// Upstream `CLIENT_CAPS.reasoningMergeEnum`: without it `reasoning_merge`
+    /// is filtered out of timeline entries' `collapsed`.
+    pub(crate) fn supports_reasoning_merge_enum(&self) -> bool {
+        self.delivery_capabilities().reasoning_merge_enum
+    }
+
+    /// The `subscriptionId` an owned frame carries for this source: modern
+    /// sources see the host id, legacy sources get untagged frames
+    /// (upstream `tagForSource` / `legacyMessage`).
+    pub(crate) fn owned_frame_tag(&self, response_id: &str) -> Option<String> {
+        self.owned_subscriptions().then(|| response_id.to_owned())
+    }
+
+    pub(crate) fn add_timeline_subscription(
+        &self,
+        ids: &OwnedSubscriptionIds,
+        agent_ids: BTreeSet<String>,
+    ) {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .timelines
+            .push(TimelineSubscriptionEntry {
+                id: ids.id.clone(),
+                response_id: ids.response_id.clone(),
+                agent_ids,
+            });
+    }
+
+    /// The release of a timeline subscription added with
+    /// [`Self::add_timeline_subscription`]. It holds only the source's stream
+    /// table, never the context (whose registry stores the release).
+    pub(crate) fn timeline_subscription_release(&self, id: String) -> SubscriptionReleaseHandle {
+        let streams = Arc::clone(&self.owned_streams);
+        Box::new(move || -> SubscriptionReleaseFuture {
+            Box::pin(async move {
+                streams
+                    .lock()
+                    .expect("owned streams mutex poisoned")
+                    .timelines
+                    .retain(|entry| entry.id != id);
+            })
+        })
+    }
+
+    /// Response ids of this source's timeline subscriptions that contain
+    /// `agent_id`, one per subscription.
+    pub(crate) fn timeline_subscriptions_for(&self, agent_id: &str) -> Vec<String> {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .timelines
+            .iter()
+            .filter(|entry| entry.agent_ids.contains(agent_id))
+            .map(|entry| entry.response_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn add_event_subscription(
+        &self,
+        ids: &OwnedSubscriptionIds,
+        events: HashSet<SessionEventSubscription>,
+    ) {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .events
+            .push(EventSubscriptionEntry {
+                id: ids.id.clone(),
+                response_id: ids.response_id.clone(),
+                events,
+            });
+    }
+
+    /// The release of an event subscription added with
+    /// [`Self::add_event_subscription`].
+    pub(crate) fn event_subscription_release(&self, id: String) -> SubscriptionReleaseHandle {
+        let streams = Arc::clone(&self.owned_streams);
+        Box::new(move || -> SubscriptionReleaseFuture {
+            Box::pin(async move {
+                streams
+                    .lock()
+                    .expect("owned streams mutex poisoned")
+                    .events
+                    .retain(|entry| entry.id != id);
+            })
+        })
+    }
+
+    /// Response ids of this source's event subscriptions selecting `event`,
+    /// one per subscription.
+    pub(crate) fn event_subscriptions_for(&self, event: SessionEventSubscription) -> Vec<String> {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .events
+            .iter()
+            .filter(|entry| entry.events.contains(&event))
+            .map(|entry| entry.response_id.clone())
+            .collect()
     }
 
     pub(crate) fn set_effective_permissions(&self, permissions: Vec<DaemonPermission>) {
         let _ = self.effective_permissions.set(permissions);
+    }
+
+    /// Records whether the hello advertised the `owned_subscriptions`
+    /// capability; ownership cannot be renegotiated on an active source.
+    pub(crate) fn set_owned_subscriptions(&self, modern: bool) {
+        let _ = self.owned_subscriptions.set(modern);
+    }
+
+    /// Whether this source uses host-owned subscriptions (a "modern" source).
+    pub(crate) fn owned_subscriptions(&self) -> bool {
+        self.owned_subscriptions.get().copied().unwrap_or(false)
+    }
+
+    /// Upstream `SessionDelivery.begin` id assignment. A modern source must send a
+    /// request id and must not choose a subscription id; a legacy source keeps a
+    /// non-blank requested id as its response id.
+    pub(crate) fn begin_subscription(
+        &self,
+        request_id: &str,
+        requested_id: Option<&str>,
+    ) -> Result<OwnedSubscriptionIds, &'static str> {
+        let modern = self.owned_subscriptions();
+        if modern && request_id.is_empty() {
+            return Err(OWNED_SUBSCRIPTION_REQUIRES_REQUEST_ID);
+        }
+        if modern && requested_id.is_some() {
+            return Err(SUBSCRIPTION_IDS_ARE_HOST_ASSIGNED);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let response_id = match requested_id.map(str::trim) {
+            Some(requested) if !modern && !requested.is_empty() => requested.to_owned(),
+            _ => id.clone(),
+        };
+        Ok(OwnedSubscriptionIds { id, response_id })
+    }
+
+    /// Whether this source holds at least one of `required` (upstream
+    /// `requiredPermissionForOutbound` checks before an event is emitted).
+    pub(crate) fn has_any_permission(&self, required: &[DaemonPermission]) -> bool {
+        self.effective_permissions
+            .get()
+            .is_some_and(|permissions| required.iter().any(|p| permissions.contains(p)))
     }
 
     pub(crate) fn allows_inbound(&self, message: &SessionInboundMessage) -> bool {
@@ -173,19 +466,45 @@ impl SessionContext {
         self.disconnect.clone()
     }
 
+    /// Registers a begun subscription and returns the releases of the
+    /// subscriptions it displaced (the same id, or a legacy source's earlier
+    /// subscription of the same family); callers run them.
     pub(crate) fn register_subscription(
         &self,
-        subscription_id: String,
+        family: &'static str,
+        ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
-    ) -> Option<SubscriptionReleaseHandle> {
-        self.subscriptions.register(subscription_id, release)
+    ) -> Vec<SubscriptionReleaseHandle> {
+        self.subscriptions
+            .register(family, ids, release, !self.owned_subscriptions())
     }
 
     pub(crate) fn take_subscription_release(
         &self,
         subscription_id: &str,
     ) -> Option<SubscriptionReleaseHandle> {
-        self.subscriptions.take(subscription_id)
+        self.subscriptions
+            .take(subscription_id, !self.owned_subscriptions())
+    }
+
+    /// Upstream session dispatch failure: a handler that throws answers its
+    /// request with `Request failed: <message>` (`handler_error`) and logs an
+    /// activity error.
+    pub(crate) async fn send_handler_error(
+        &self,
+        request_id: impl Into<String>,
+        request_type: &str,
+        message: &str,
+    ) {
+        self.send_rpc_error(
+            request_id,
+            Some(request_type.to_owned()),
+            format!("Request failed: {message}"),
+            Some("handler_error".to_owned()),
+        )
+        .await;
+        self.send_activity_log_error(format!("Error: {message}"))
+            .await;
     }
 
     pub(crate) async fn send_session(&self, message: SessionOutboundMessage) -> bool {
@@ -212,25 +531,47 @@ impl SessionContext {
         .await
     }
 
+    /// Upstream `emit(activity_log)`: `activity_log` is a session event, so a
+    /// modern source receives it only through its event subscriptions that
+    /// select it (one tagged copy each); a legacy source receives it once.
     pub(crate) async fn send_activity_log_error(&self, content: impl Into<String>) -> bool {
         let content: String = content.into();
         let id = UuidString::new(uuid::Uuid::new_v4().to_string())
             .expect("generated activity ids are UUIDs");
         let timestamp = IsoDateTimeString::new(iso8601_utc_now())
             .expect("generated activity timestamps are ISO datetimes");
-        let response = serde_json::json!({
-            "type": "session",
-            "message": {
-                "type": "activity_log",
-                "payload": {
-                    "id": id,
-                    "timestamp": timestamp,
-                    "type": "error",
-                    "content": content,
-                },
-            },
+        let mut payload = serde_json::json!({
+            "id": id,
+            "timestamp": timestamp,
+            "type": "error",
+            "content": content,
         });
-        self.outbound.send_text(response.to_string()).await
+        let tags: Vec<Option<String>> = if self.owned_subscriptions() {
+            self.event_subscriptions_for(SessionEventSubscription::ActivityLog)
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            vec![None]
+        };
+        let mut sent = true;
+        for tag in tags {
+            if let (Some(subscription_id), Some(fields)) = (tag, payload.as_object_mut()) {
+                fields.insert(
+                    "subscriptionId".to_owned(),
+                    serde_json::Value::String(subscription_id),
+                );
+            }
+            let response = serde_json::json!({
+                "type": "session",
+                "message": {
+                    "type": "activity_log",
+                    "payload": payload,
+                },
+            });
+            sent &= self.outbound.send_text(response.to_string()).await;
+        }
+        sent
     }
 }
 
@@ -238,10 +579,18 @@ const DAEMON_READ_PERMISSION: &[DaemonPermission] = &[DaemonPermission::DaemonRe
 const DAEMON_MANAGE_PERMISSION: &[DaemonPermission] = &[DaemonPermission::DaemonManage];
 const WORKSPACE_MANAGE_PERMISSION: &[DaemonPermission] = &[DaemonPermission::WorkspaceManage];
 const WORKSPACE_WRITE_PERMISSION: &[DaemonPermission] = &[DaemonPermission::WorkspaceWrite];
+const WORKSPACE_READ_PERMISSION: &[DaemonPermission] = &[DaemonPermission::WorkspaceRead];
+const WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
+    DaemonPermission::WorkspaceRead,
+    DaemonPermission::DaemonRead,
+    DaemonPermission::HubExecute,
+];
 const WORKSPACE_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceRead,
     DaemonPermission::HubExecute,
 ];
+const DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] =
+    &[DaemonPermission::DaemonRead, DaemonPermission::HubExecute];
 const WORKSPACE_WRITE_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceWrite,
     DaemonPermission::HubExecute,
@@ -268,8 +617,16 @@ fn required_permission_for_inbound(
         }
         SessionInboundMessage::FetchAgents(_)
         | SessionInboundMessage::FetchAgent { .. }
-        | SessionInboundMessage::FetchWorkspaces(_) => {
+        | SessionInboundMessage::FetchWorkspaces(_)
+        | SessionInboundMessage::AgentTimelineSetSubscription(_)
+        | SessionInboundMessage::FetchAgentTimeline(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_HUB_EXECUTE)
+        }
+        SessionInboundMessage::SessionEventsSetSubscription(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE)
+        }
+        SessionInboundMessage::WaitForFinish(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::AgentPermissionResponse { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
@@ -291,6 +648,40 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginRemove(_) => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
         }
+        SessionInboundMessage::WorkspacePinSet { .. } => {
+            InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
+        }
+        SessionInboundMessage::ProjectList { .. } => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_OR_HUB_EXECUTE)
+        }
+        SessionInboundMessage::UsageListReports(_) => {
+            InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
+        }
+        SessionInboundMessage::CheckoutStatus { .. }
+        | SessionInboundMessage::CheckoutPrStatus { .. } => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
+        }
+        SessionInboundMessage::CheckoutCommit(_)
+        | SessionInboundMessage::CheckoutPull { .. }
+        | SessionInboundMessage::CheckoutPush { .. }
+        | SessionInboundMessage::SetAgentMode(_)
+        | SessionInboundMessage::SetAgentModel(_)
+        | SessionInboundMessage::SetAgentThinking(_)
+        | SessionInboundMessage::SetAgentFeature(_)
+        | SessionInboundMessage::FileUpload(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
+        }
+        SessionInboundMessage::AgentConfigApply(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
+        }
+        SessionInboundMessage::GetProvidersSnapshot(_)
+        | SessionInboundMessage::ProviderControlsList(_) => {
+            InboundPermissionRequirement::Any(DAEMON_READ_OR_HUB_EXECUTE)
+        }
+        SessionInboundMessage::ListProviderModels(_)
+        | SessionInboundMessage::ListProviderModes(_) => {
+            InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
+        }
     }
 }
 
@@ -307,6 +698,14 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::CancelAgent { .. } => "cancel_agent_request",
         SessionInboundMessage::AgentPermissionResponse { .. } => "agent_permission_response",
+        SessionInboundMessage::AgentTimelineSetSubscription(_) => {
+            "agent.timeline.set_subscription.request"
+        }
+        SessionInboundMessage::SessionEventsSetSubscription(_) => {
+            "session.events.set_subscription.request"
+        }
+        SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
+        SessionInboundMessage::WaitForFinish(_) => "wait_for_finish_request",
         SessionInboundMessage::PluginCatalogGet(_) => "plugin.catalog.get.request",
         SessionInboundMessage::PluginList(_) => "plugin.list.request",
         SessionInboundMessage::PluginLogsGet(_) => "plugin.logs.get.request",
@@ -319,6 +718,24 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PluginEnable(_) => "plugin.enable.request",
         SessionInboundMessage::PluginDisable(_) => "plugin.disable.request",
         SessionInboundMessage::PluginRemove(_) => "plugin.remove.request",
+        SessionInboundMessage::WorkspacePinSet { .. } => "workspace.pin.set.request",
+        SessionInboundMessage::ProjectList { .. } => "project.list.request",
+        SessionInboundMessage::UsageListReports(_) => "usage.list_reports.request",
+        SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
+        SessionInboundMessage::CheckoutPrStatus { .. } => "checkout_pr_status_request",
+        SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
+        SessionInboundMessage::CheckoutPull { .. } => "checkout_pull_request",
+        SessionInboundMessage::CheckoutPush { .. } => "checkout_push_request",
+        SessionInboundMessage::SetAgentMode(_) => "set_agent_mode_request",
+        SessionInboundMessage::SetAgentModel(_) => "set_agent_model_request",
+        SessionInboundMessage::SetAgentThinking(_) => "set_agent_thinking_request",
+        SessionInboundMessage::SetAgentFeature(_) => "set_agent_feature_request",
+        SessionInboundMessage::AgentConfigApply(_) => "agent.config.apply.request",
+        SessionInboundMessage::GetProvidersSnapshot(_) => "get_providers_snapshot_request",
+        SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
+        SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
+        SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
+        SessionInboundMessage::FileUpload(_) => "file.upload.request",
     }
 }
 
@@ -337,6 +754,14 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::FetchWorkspaces(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
+        SessionInboundMessage::AgentTimelineSetSubscription(payload) => {
+            Some(payload.request_id.as_str())
+        }
+        SessionInboundMessage::SessionEventsSetSubscription(payload) => {
+            Some(payload.request_id.as_str())
+        }
+        SessionInboundMessage::FetchAgentTimeline(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::WaitForFinish(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginList(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginLogsGet(payload) => Some(payload.request_id.as_str()),
@@ -349,6 +774,15 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::PluginEnable(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginDisable(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginRemove(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::WorkspacePinSet { request_id, .. }
+        | SessionInboundMessage::ProjectList { request_id, .. }
+        | SessionInboundMessage::CheckoutStatus { request_id, .. }
+        | SessionInboundMessage::CheckoutPrStatus { request_id, .. }
+        | SessionInboundMessage::CheckoutPull { request_id, .. }
+        | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id.as_str()),
+        SessionInboundMessage::UsageListReports(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::CheckoutCommit(payload) => Some(payload.request_id.as_str()),
+        other => paseo_protocol::request_id(other),
     }
 }
 
@@ -569,7 +1003,191 @@ pub(crate) async fn dispatch(
                 .handle(&ctx, PluginRequest::Remove(payload))
                 .await;
         }
+        SessionInboundMessage::AgentTimelineSetSubscription(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SetTimelineSubscription(payload))
+                .await;
+        }
+        SessionInboundMessage::SessionEventsSetSubscription(payload) => {
+            let wants_checkout = payload
+                .events
+                .contains(&SessionEventSubscription::CheckoutStatusUpdate);
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SetEventsSubscription(payload))
+                .await;
+            services.events.register(&ctx);
+            if wants_checkout {
+                services
+                    .workspace
+                    .git()
+                    .reset_status_fingerprints(ctx.connection_id());
+                services.workspace.kick_observer();
+            }
+        }
+        SessionInboundMessage::FetchAgentTimeline(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::FetchTimeline(payload))
+                .await;
+        }
+        SessionInboundMessage::WaitForFinish(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::WaitForFinish(payload))
+                .await;
+        }
+        SessionInboundMessage::WorkspacePinSet {
+            workspace_id,
+            pinned,
+            request_id,
+        } => {
+            services
+                .workspace
+                .handle_pin_set(&ctx, workspace_id, pinned, request_id)
+                .await;
+        }
+        SessionInboundMessage::ProjectList { request_id, .. } => {
+            services
+                .workspace
+                .handle_project_list(&ctx, request_id)
+                .await;
+        }
+        SessionInboundMessage::UsageListReports(payload) => {
+            handle_usage_list_reports(&services, &ctx, *payload).await;
+        }
+        SessionInboundMessage::CheckoutStatus { cwd, request_id } => {
+            services
+                .workspace
+                .git()
+                .handle_status_request(&ctx, cwd, request_id)
+                .await;
+        }
+        SessionInboundMessage::CheckoutPrStatus { cwd, request_id } => {
+            services
+                .workspace
+                .git()
+                .handle_pr_status_request(&ctx, cwd, request_id)
+                .await;
+        }
+        SessionInboundMessage::CheckoutCommit(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::Commit(payload))
+                .await;
+        }
+        SessionInboundMessage::CheckoutPull { cwd, request_id } => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::Pull { cwd, request_id })
+                .await;
+        }
+        SessionInboundMessage::CheckoutPush { cwd, request_id } => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::Push { cwd, request_id })
+                .await;
+        }
+        SessionInboundMessage::SetAgentMode(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SetMode(payload))
+                .await;
+        }
+        SessionInboundMessage::SetAgentModel(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SetModel(payload))
+                .await;
+        }
+        SessionInboundMessage::SetAgentThinking(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SetThinking(payload))
+                .await;
+        }
+        SessionInboundMessage::SetAgentFeature(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SetFeature(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentConfigApply(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ConfigApply(payload))
+                .await;
+        }
+        SessionInboundMessage::GetProvidersSnapshot(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ProvidersSnapshot(payload))
+                .await;
+        }
+        SessionInboundMessage::ProviderControlsList(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ProviderControls(payload))
+                .await;
+        }
+        SessionInboundMessage::ListProviderModels(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListModels(payload))
+                .await;
+        }
+        SessionInboundMessage::ListProviderModes(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListModes(payload))
+                .await;
+        }
+        // An authorized upload is begun by the connection's read loop, ahead of its frames.
+        SessionInboundMessage::FileUpload(_) => {}
     }
+}
+
+/// Upstream `UsageSession.handleListReports`: one `usage.list_reports.update`
+/// per report, then the response (with the failure as `error`).
+async fn handle_usage_list_reports(
+    services: &DaemonServices,
+    ctx: &SessionContext,
+    payload: UsageListReportsRequestPayload,
+) {
+    let mut reports = Vec::new();
+    let agent = match payload.agent_id.as_deref() {
+        Some(agent_id) => Some((agent_id, services.agent.has_live_agent(agent_id).await)),
+        None => None,
+    };
+    let outcome = services
+        .usage
+        .list_reports(
+            payload.report_ids.as_deref(),
+            agent,
+            payload.force_refresh == Some(true),
+            |report| reports.push(report),
+        )
+        .await;
+    for report in reports {
+        ctx.send_session(SessionOutboundMessage::UsageListReportsUpdate {
+            payload: Box::new(UsageListReportsUpdatePayload {
+                request_id: payload.request_id.clone(),
+                report: Box::new(report),
+            }),
+        })
+        .await;
+    }
+    ctx.send_session(SessionOutboundMessage::UsageListReportsResponse {
+        payload: Box::new(UsageListReportsResponsePayload {
+            request_id: payload.request_id,
+            error: RequiredNullable::from(outcome.err()),
+        }),
+    })
+    .await;
 }
 
 pub(crate) fn unix_time_ms() -> i64 {
@@ -611,4 +1229,93 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
     let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
     (year + if month <= 2 { 1 } else { 0 }, month, day)
+}
+
+#[cfg(test)]
+mod subscription_ownership_tests {
+    use super::*;
+
+    fn test_context(modern: bool) -> SessionContext {
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, _frames) = outbound_channel(4, disconnect_rx.clone());
+        let ctx = SessionContext::new(1, outbound, disconnect_rx);
+        ctx.set_owned_subscriptions(modern);
+        ctx
+    }
+
+    fn noop_release() -> SubscriptionReleaseHandle {
+        Box::new(|| -> SubscriptionReleaseFuture { Box::pin(async {}) })
+    }
+
+    #[test]
+    fn modern_sources_get_host_assigned_ids_only() {
+        let ctx = test_context(true);
+        assert_eq!(
+            ctx.begin_subscription("req-1", Some("chosen")),
+            Err(SUBSCRIPTION_IDS_ARE_HOST_ASSIGNED)
+        );
+        assert_eq!(
+            ctx.begin_subscription("", None),
+            Err(OWNED_SUBSCRIPTION_REQUIRES_REQUEST_ID)
+        );
+        let ids = ctx
+            .begin_subscription("req-1", None)
+            .expect("modern subscription begins");
+        assert_eq!(ids.id, ids.response_id);
+        assert!(uuid::Uuid::parse_str(&ids.id).is_ok());
+    }
+
+    #[test]
+    fn legacy_sources_keep_requested_ids_and_one_subscription_per_slot() {
+        let ctx = test_context(false);
+        let first = ctx
+            .begin_subscription("req-1", Some(" legacy:a "))
+            .expect("legacy subscription begins");
+        assert_eq!(first.response_id, "legacy:a");
+        assert_ne!(first.id, first.response_id);
+        let blank = ctx
+            .begin_subscription("", Some("  "))
+            .expect("legacy sources need no request id");
+        assert_eq!(blank.id, blank.response_id);
+
+        assert!(
+            ctx.register_subscription("workspaces", first.clone(), noop_release())
+                .is_empty()
+        );
+        assert!(
+            ctx.register_subscription("agents", blank, noop_release())
+                .is_empty()
+        );
+        let second = ctx
+            .begin_subscription("req-2", Some("legacy:b"))
+            .expect("legacy subscription begins");
+        assert_eq!(
+            ctx.register_subscription("workspaces", second, noop_release())
+                .len(),
+            1,
+            "a legacy source's earlier subscription in the same slot is displaced"
+        );
+        assert!(ctx.take_subscription_release(&first.id).is_none());
+        assert!(
+            ctx.take_subscription_release("legacy:b").is_some(),
+            "legacy sources release by the id they requested"
+        );
+    }
+
+    #[test]
+    fn modern_sources_keep_concurrent_subscriptions_and_release_by_host_id() {
+        let ctx = test_context(true);
+        let first = ctx.begin_subscription("req-1", None).expect("begins");
+        let second = ctx.begin_subscription("req-2", None).expect("begins");
+        assert!(
+            ctx.register_subscription("workspaces", first.clone(), noop_release())
+                .is_empty()
+        );
+        assert!(
+            ctx.register_subscription("workspaces", second.clone(), noop_release())
+                .is_empty()
+        );
+        assert!(ctx.take_subscription_release(&first.id).is_some());
+        assert!(ctx.take_subscription_release(&second.response_id).is_some());
+    }
 }

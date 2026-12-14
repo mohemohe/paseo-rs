@@ -335,17 +335,26 @@ fn recorded_user_prompts(record_dir: &Path) -> Vec<String> {
         .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("user"))
         .filter_map(|frame| {
             frame
-                .pointer("/message/content")
+                .pointer("/message/content/0/text")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         })
         .collect()
 }
 
+/// A flag's value in the SDK's joined `--flag=value` form (or the
+/// two-argument form).
 fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
-    argv.windows(2)
-        .find(|window| window[0] == flag)
-        .map(|window| window[1].as_str())
+    let joined = format!("{flag}=");
+    argv.iter().enumerate().find_map(|(index, arg)| {
+        if let Some(value) = arg.strip_prefix(&joined) {
+            Some(value)
+        } else if arg == flag {
+            argv.get(index + 1).map(String::as_str)
+        } else {
+            None
+        }
+    })
 }
 
 fn find_agent_record(dir: &Path, agent_id: &str) -> Option<PathBuf> {

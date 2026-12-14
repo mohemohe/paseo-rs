@@ -1,0 +1,973 @@
+//! GitHub pull-request and CI status through the `gh` CLI.
+//!
+//! Ported from upstream v0.20.3 `services/github-service.ts`
+//! (`isAuthenticated`, `loadCurrentPullRequestView`,
+//! `resolveCurrentPullRequestView`, `toCurrentPullRequestStatus`,
+//! `parseStatusCheckRollup`), `services/forge-service.ts`
+//! (`computeChecksStatus`, `isOnDefaultBranch`) and
+//! `server/workspace-git-service.ts` (`loadForgeSnapshot`). Every function here
+//! blocks and must run on the blocking pool.
+//!
+//! Only github.com remotes resolve to the GitHub forge; other hosts read as an
+//! unresolved forge (`authState: "unauthenticated"`, `forge: <host>`), as
+//! upstream reports a host no registered forge claims.
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use paseo_protocol::json::{JsonObject, OptionalNullable, RequiredNullable};
+use paseo_protocol::{
+    PullRequestCheck, PullRequestCheckStatus, PullRequestChecksStatus, PullRequestMergeable,
+    PullRequestReviewDecision, PullRequestState, WorkspacePullRequest,
+};
+use serde_json::Value;
+
+use super::snapshot::GitFacts;
+use crate::services::process::{CommandOutput, run_bounded};
+use crate::services::workspace::remote::parse_git_remote_location;
+
+/// Upstream `CURRENT_PR_STATUS_BASE_FIELDS`.
+const CURRENT_PR_STATUS_BASE_FIELDS: &str = "number,url,title,state,isDraft,baseRefName,headRefName,headRefOid,updatedAt,mergedAt,reviewDecision,mergeable,headRepositoryOwner";
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upstream `FORK_PR_VIEW_LIMIT`.
+const FORK_PR_VIEW_LIMIT: usize = 3;
+/// Upstream `FORK_PR_PAGE_SIZE`.
+const FORK_PR_PAGE_SIZE: &str = "100";
+const GH_ENV: [(&str, &str); 3] = [
+    ("GH_PROMPT_DISABLED", "1"),
+    ("GH_NO_UPDATE_NOTIFIER", "1"),
+    ("NO_COLOR", "1"),
+];
+/// Upstream `forge-manifest.ts` GitHub `cloudHosts`.
+const GITHUB_CLOUD_HOSTS: [&str; 2] = ["github.com", "ssh.github.com"];
+
+/// Upstream `ForgeAuthState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForgeAuthState {
+    Authenticated,
+    Unauthenticated,
+    CliMissing,
+    NoRemote,
+}
+
+impl ForgeAuthState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Authenticated => "authenticated",
+            Self::Unauthenticated => "unauthenticated",
+            Self::CliMissing => "cli_missing",
+            Self::NoRemote => "no_remote",
+        }
+    }
+}
+
+/// The forge half of upstream's `WorkspaceGitRuntimeSnapshot`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ForgeSnapshot {
+    pub(crate) auth_state: ForgeAuthState,
+    /// The forge id (`github`) or, for an unresolved remote, its host.
+    pub(crate) forge: Option<String>,
+    pub(crate) pull_request: Option<WorkspacePullRequest>,
+    pub(crate) error: Option<String>,
+}
+
+impl ForgeSnapshot {
+    pub(crate) fn new(auth_state: ForgeAuthState, forge: Option<String>) -> Self {
+        Self {
+            auth_state,
+            forge,
+            pull_request: None,
+            error: None,
+        }
+    }
+
+    /// Upstream `featuresEnabled`: only an authenticated forge CLI.
+    pub(crate) fn features_enabled(&self) -> bool {
+        self.auth_state == ForgeAuthState::Authenticated
+    }
+
+    /// No forge for this checkout.
+    pub(crate) fn unavailable() -> Self {
+        Self::new(ForgeAuthState::NoRemote, None)
+    }
+}
+
+/// How a checkout's origin remote maps to a forge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ForgeTarget {
+    /// No origin remote, or one the remote parser rejects.
+    None,
+    /// A host no supported forge claims.
+    Unresolved {
+        host: String,
+    },
+    GitHub {
+        web_host: String,
+    },
+}
+
+/// Upstream forge resolution for a remote URL.
+pub(crate) fn forge_target(remote_url: Option<&str>) -> ForgeTarget {
+    let Some(location) = remote_url.and_then(parse_git_remote_location) else {
+        return ForgeTarget::None;
+    };
+    if GITHUB_CLOUD_HOSTS.contains(&location.host.as_str()) {
+        // Upstream `forgeWebHost`: a cloud SSH alias maps to the web host.
+        ForgeTarget::GitHub {
+            web_host: GITHUB_CLOUD_HOSTS[0].to_owned(),
+        }
+    } else {
+        ForgeTarget::Unresolved {
+            host: location.host,
+        }
+    }
+}
+
+/// A failed `gh` invocation.
+enum GhError {
+    Missing,
+    Command { stderr: String, message: String },
+}
+
+impl GhError {
+    fn message(&self) -> String {
+        match self {
+            Self::Missing => "GitHub CLI (gh) is not installed".to_owned(),
+            Self::Command { message, .. } => message.clone(),
+        }
+    }
+
+    fn stderr_contains(&self, needle: &str) -> bool {
+        matches!(self, Self::Command { stderr, .. } if stderr.to_lowercase().contains(needle))
+    }
+}
+
+/// Runs `gh` in one checkout.
+pub(crate) struct GhCli<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) cwd: &'a Path,
+}
+
+impl GhCli<'_> {
+    fn run(&self, args: &[&str]) -> Result<String, GhError> {
+        let output = run_bounded(self.program, args, self.cwd, &GH_ENV, None, GH_TIMEOUT).map_err(
+            |error| match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => GhError::Missing,
+                _ => GhError::Command {
+                    stderr: String::new(),
+                    message: format!("gh {} failed: {error}", args.join(" ")),
+                },
+            },
+        )?;
+        command_result(args, output)
+    }
+
+    /// Upstream `isAuthenticated`: `gh api --hostname <host> --silent user`.
+    pub(crate) fn auth_state(&self, host: &str) -> ForgeAuthState {
+        match self.run(&["api", "--hostname", host, "--silent", "user"]) {
+            Ok(_) => ForgeAuthState::Authenticated,
+            Err(GhError::Missing) => ForgeAuthState::CliMissing,
+            // Upstream maps every non-missing auth probe failure to a login problem.
+            Err(GhError::Command { .. }) => ForgeAuthState::Unauthenticated,
+        }
+    }
+}
+
+fn command_result(args: &[&str], output: CommandOutput) -> Result<String, GhError> {
+    if output.success {
+        return Ok(output.stdout);
+    }
+    let stderr = output.stderr.trim().to_owned();
+    Err(GhError::Command {
+        message: format!(
+            "gh {} failed (exit code: {}): {}",
+            args.join(" "),
+            output
+                .code
+                .map_or_else(|| "none".to_owned(), |code| code.to_string()),
+            if stderr.is_empty() {
+                "(no stderr)"
+            } else {
+                &stderr
+            }
+        ),
+        stderr,
+    })
+}
+
+/// Upstream `loadForgeSnapshot` for a checkout whose origin is on GitHub, after
+/// a successful auth probe.
+pub(crate) fn load_github_pull_request(
+    gh: &GhCli<'_>,
+    facts: &GitFacts,
+    now_ms: i64,
+) -> ForgeSnapshot {
+    let forge = Some("github".to_owned());
+    let Some(current_branch) = facts.current_branch.clone() else {
+        // Upstream `getPullRequestStatusUncached`: no branch, nothing to look up.
+        return ForgeSnapshot::new(ForgeAuthState::NoRemote, forge);
+    };
+    let lookup = Lookup {
+        head_ref: facts
+            .pull_request_head_ref
+            .clone()
+            .unwrap_or_else(|| current_branch.clone()),
+        current_branch,
+        head_sha: facts.head_sha.clone(),
+    };
+    match current_pull_request(gh, &lookup, now_ms) {
+        Ok(pull_request) => ForgeSnapshot {
+            auth_state: ForgeAuthState::Authenticated,
+            forge,
+            pull_request,
+            error: None,
+        },
+        Err(error) => ForgeSnapshot {
+            auth_state: ForgeAuthState::Authenticated,
+            forge,
+            pull_request: None,
+            error: Some(error.message()),
+        },
+    }
+}
+
+struct Lookup {
+    head_ref: String,
+    current_branch: String,
+    head_sha: Option<String>,
+}
+
+struct Candidate {
+    status: WorkspacePullRequest,
+    updated_at: String,
+    head_sha: Option<String>,
+    head_repository_owner: Option<String>,
+}
+
+#[derive(Default)]
+struct RepoView {
+    owner: Option<String>,
+    parent: Option<String>,
+    default_branch: Option<String>,
+}
+
+/// Upstream `loadCurrentPullRequestView`.
+fn current_pull_request(
+    gh: &GhCli<'_>,
+    lookup: &Lookup,
+    now_ms: i64,
+) -> Result<Option<WorkspacePullRequest>, GhError> {
+    let mut repo: Option<RepoView> = None;
+    let status = resolve_current_pull_request(gh, lookup, now_ms, &mut repo)?;
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    if status.state == PullRequestState::Open {
+        return Ok(Some(status));
+    }
+    let repo = match repo {
+        Some(repo) => repo,
+        None => read_repo_view(gh, None)?,
+    };
+    // A closed or merged pull request of the default branch is stale history.
+    if repo.default_branch.as_deref() == Some(lookup.current_branch.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(status))
+}
+
+/// Upstream `resolveCurrentPullRequestView`.
+fn resolve_current_pull_request(
+    gh: &GhCli<'_>,
+    lookup: &Lookup,
+    now_ms: i64,
+    repo: &mut Option<RepoView>,
+) -> Result<Option<WorkspacePullRequest>, GhError> {
+    let view = match run_status_command(gh, &["pr", "view"]) {
+        Ok(stdout) => parse_candidate(&stdout, &lookup.head_ref, now_ms),
+        Err(error) if error.stderr_contains("no pull requests found") => None,
+        Err(error) => return Err(error),
+    };
+    let view_match = view.and_then(|candidate| {
+        pick_candidate(
+            vec![candidate],
+            &lookup.head_ref,
+            lookup.head_sha.as_deref(),
+            None,
+        )
+    });
+    if view_match
+        .as_ref()
+        .is_some_and(|candidate| candidate.status.state == PullRequestState::Open)
+    {
+        return Ok(view_match.map(|candidate| candidate.status));
+    }
+
+    let view_repo = read_repo_view(gh, None)?;
+    let Some(fork_owner) = view_repo.owner.clone() else {
+        *repo = Some(view_repo);
+        return Ok(view_match.map(|candidate| candidate.status));
+    };
+    let parent = view_repo.parent.clone();
+    *repo = Some(view_repo);
+    if let Some(parent) = parent {
+        return resolve_fork_pull_request(gh, lookup, &fork_owner, &parent, view_match, now_ms);
+    }
+    let mut candidates = list_candidates(gh, lookup, now_ms)?;
+    if let Some(view_match) = view_match {
+        candidates.push(view_match);
+    }
+    Ok(pick_candidate(
+        candidates,
+        &lookup.head_ref,
+        lookup.head_sha.as_deref(),
+        Some(&fork_owner),
+    )
+    .map(|candidate| candidate.status))
+}
+
+/// Upstream `resolveForkPullRequestView`: a fork's pull request lives in its
+/// parent repository, where `gh pr list --head <branch>` cannot tell it apart
+/// from other forks' pull requests on the same branch name (cli/cli#10945).
+/// The REST pulls endpoint takes the head repository, so it names the
+/// candidates and `gh pr view <number> --repo <parent>` reads each one.
+fn resolve_fork_pull_request(
+    gh: &GhCli<'_>,
+    lookup: &Lookup,
+    fork_owner: &str,
+    parent: &str,
+    view_match: Option<Candidate>,
+    now_ms: i64,
+) -> Result<Option<WorkspacePullRequest>, GhError> {
+    let numbers = list_fork_pull_request_numbers(gh, lookup, fork_owner, parent)?;
+    let mut candidates = Vec::new();
+    for number in numbers {
+        let number = number.to_string();
+        let view = match run_status_command(gh, &["pr", "view", &number, "--repo", parent]) {
+            Ok(stdout) => parse_candidate(&stdout, &lookup.head_ref, now_ms),
+            Err(error) if error.stderr_contains("no pull requests found") => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(candidate) = view
+            && candidate.head_repository_owner.as_deref() == Some(fork_owner)
+        {
+            candidates.push(candidate);
+        }
+    }
+    candidates.extend(view_match);
+    Ok(pick_candidate(
+        candidates,
+        &lookup.head_ref,
+        lookup.head_sha.as_deref(),
+        None,
+    )
+    .map(|candidate| candidate.status))
+}
+
+/// Upstream `listForkPullRequestNumbers`: the fork branch's pull requests,
+/// those carrying the checkout's head commit first, at most
+/// [`FORK_PR_VIEW_LIMIT`].
+fn list_fork_pull_request_numbers(
+    gh: &GhCli<'_>,
+    lookup: &Lookup,
+    fork_owner: &str,
+    parent: &str,
+) -> Result<Vec<u64>, GhError> {
+    let query = form_urlencode(&[
+        ("state", "all"),
+        ("per_page", FORK_PR_PAGE_SIZE),
+        ("head", &format!("{fork_owner}:{}", lookup.head_ref)),
+    ]);
+    let endpoint = format!("repos/{parent}/pulls?{query}");
+    let stdout = gh.run(&["api", &endpoint])?;
+    let refs = match serde_json::from_str::<Value>(if stdout.trim().is_empty() {
+        "[]"
+    } else {
+        &stdout
+    }) {
+        Ok(Value::Array(refs)) => refs,
+        Ok(_) => Vec::new(),
+        Err(error) => {
+            return Err(GhError::Command {
+                stderr: String::new(),
+                message: format!("gh api {endpoint} returned invalid JSON: {error}"),
+            });
+        }
+    };
+    let refs: Vec<(u64, bool)> = refs
+        .iter()
+        .filter_map(|item| {
+            let number = item.get("number").and_then(Value::as_u64)?;
+            let sha = item
+                .get("head")
+                .and_then(|head| head.get("sha"))
+                .and_then(Value::as_str);
+            let carries_head = lookup.head_sha.is_some() && sha == lookup.head_sha.as_deref();
+            Some((number, carries_head))
+        })
+        .collect();
+    Ok(refs
+        .iter()
+        .filter(|(_, carries_head)| *carries_head)
+        .chain(refs.iter().filter(|(_, carries_head)| !*carries_head))
+        .take(FORK_PR_VIEW_LIMIT)
+        .map(|(number, _)| *number)
+        .collect())
+}
+
+/// `URLSearchParams.toString()`: `application/x-www-form-urlencoded`.
+fn form_urlencode(pairs: &[(&str, &str)]) -> String {
+    fn encode(value: &str) -> String {
+        let mut encoded = String::new();
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                    encoded.push(char::from(byte));
+                }
+                b' ' => encoded.push('+'),
+                _ => encoded.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        encoded
+    }
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Upstream `runCurrentPullRequestStatusCommand`: with `statusCheckRollup`,
+/// retried without it when the token may not read checks.
+fn run_status_command(gh: &GhCli<'_>, args: &[&str]) -> Result<String, GhError> {
+    let fields = format!("{CURRENT_PR_STATUS_BASE_FIELDS},statusCheckRollup");
+    let mut full: Vec<&str> = args.to_vec();
+    full.extend(["--json", fields.as_str()]);
+    match gh.run(&full) {
+        Err(error) if error.stderr_contains("statuscheckrollup") => {
+            let mut base: Vec<&str> = args.to_vec();
+            base.extend(["--json", CURRENT_PR_STATUS_BASE_FIELDS]);
+            gh.run(&base)
+        }
+        result => result,
+    }
+}
+
+/// Upstream `listCurrentPullRequestCandidates`.
+fn list_candidates(
+    gh: &GhCli<'_>,
+    lookup: &Lookup,
+    now_ms: i64,
+) -> Result<Vec<Candidate>, GhError> {
+    let args = [
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--head",
+        lookup.head_ref.as_str(),
+        "--limit",
+        "10",
+    ];
+    let stdout = match run_status_command(gh, &args) {
+        Ok(stdout) => stdout,
+        Err(error) if error.stderr_contains("no pull requests found") => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let items = match serde_json::from_str::<Value>(if stdout.trim().is_empty() {
+        "[]"
+    } else {
+        &stdout
+    }) {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => Vec::new(),
+        Err(error) => {
+            return Err(GhError::Command {
+                stderr: String::new(),
+                message: format!("gh pr list returned invalid JSON: {error}"),
+            });
+        }
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| to_candidate(item, &lookup.head_ref, now_ms))
+        .collect())
+}
+
+/// Upstream `readGitHubRepoView` / `getGitHubRepoView`: a failure that is not a
+/// missing CLI degrades to an empty view.
+fn read_repo_view(gh: &GhCli<'_>, repo: Option<&str>) -> Result<RepoView, GhError> {
+    let mut args = vec!["repo", "view"];
+    if let Some(repo) = repo {
+        args.push(repo);
+    }
+    args.extend(["--json", "owner,name,parent,defaultBranchRef"]);
+    let stdout = match gh.run(&args) {
+        Ok(stdout) => stdout,
+        Err(GhError::Missing) => return Err(GhError::Missing),
+        Err(GhError::Command { .. }) => return Ok(RepoView::default()),
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&stdout) else {
+        return Ok(RepoView::default());
+    };
+    let login = |value: Option<&Value>| {
+        value
+            .and_then(|owner| owner.get("login"))
+            .and_then(Value::as_str)
+            .filter(|login| !login.is_empty())
+            .map(str::to_owned)
+    };
+    let parent = value.get("parent").filter(|parent| !parent.is_null());
+    let parent = parent.and_then(|parent| {
+        let owner = login(parent.get("owner"))?;
+        let name = parent.get("name").and_then(Value::as_str)?;
+        Some(format!("{owner}/{name}"))
+    });
+    Ok(RepoView {
+        owner: login(value.get("owner")),
+        parent,
+        default_branch: value
+            .get("defaultBranchRef")
+            .and_then(|branch| branch.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn parse_candidate(stdout: &str, fallback_head_ref: &str, now_ms: i64) -> Option<Candidate> {
+    let value: Value = serde_json::from_str(if stdout.trim().is_empty() {
+        "{}"
+    } else {
+        stdout
+    })
+    .ok()?;
+    to_candidate(&value, fallback_head_ref, now_ms)
+}
+
+/// Upstream `toCurrentPullRequestCandidate`.
+fn to_candidate(item: &Value, fallback_head_ref: &str, now_ms: i64) -> Option<Candidate> {
+    let status = to_pull_request_status(item, fallback_head_ref, now_ms)?;
+    Some(Candidate {
+        updated_at: string_field(item, "updatedAt").unwrap_or_default(),
+        head_sha: string_field(item, "headRefOid").filter(|sha| !sha.is_empty()),
+        head_repository_owner: item
+            .get("headRepositoryOwner")
+            .and_then(|owner| owner.get("login"))
+            .and_then(Value::as_str)
+            .filter(|login| !login.is_empty())
+            .map(str::to_owned),
+        status,
+    })
+}
+
+fn string_field(item: &Value, key: &str) -> Option<String> {
+    item.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Upstream `toCurrentPullRequestStatus`.
+pub(crate) fn to_pull_request_status(
+    item: &Value,
+    fallback_head_ref: &str,
+    now_ms: i64,
+) -> Option<WorkspacePullRequest> {
+    let url = string_field(item, "url").unwrap_or_default();
+    let title = string_field(item, "title").unwrap_or_default();
+    if url.is_empty() || title.is_empty() {
+        return None;
+    }
+    let merged_at = string_field(item, "mergedAt").filter(|value| !value.trim().is_empty());
+    let raw_state = string_field(item, "state").unwrap_or_default();
+    let state = if merged_at.is_some() {
+        "merged".to_owned()
+    } else {
+        raw_state.trim().to_lowercase()
+    };
+    let repo = parse_pull_request_repo(&url);
+    let checks = parse_status_check_rollup(item.get("statusCheckRollup"), now_ms);
+    let checks_status = compute_checks_status(&checks);
+    let head_ref_name = string_field(item, "headRefName")
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback_head_ref.to_owned());
+    let mut extra = JsonObject::new();
+    if let Some(sha) = string_field(item, "headRefOid").filter(|sha| !sha.is_empty()) {
+        extra.insert("headSha".to_owned(), Value::String(sha));
+    }
+    Some(WorkspacePullRequest {
+        number: item.get("number").and_then(Value::as_u64),
+        url,
+        title,
+        state: PullRequestState::from_wire(&state),
+        base_ref_name: string_field(item, "baseRefName").unwrap_or_default(),
+        head_ref_name,
+        is_merged: merged_at.is_some(),
+        is_draft: Some(
+            item.get("isDraft")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
+        mergeable: Some(match item.get("mergeable").and_then(Value::as_str) {
+            Some("MERGEABLE") => PullRequestMergeable::Mergeable,
+            Some("CONFLICTING") => PullRequestMergeable::Conflicting,
+            _ => PullRequestMergeable::Unknown,
+        }),
+        checks: Some(checks),
+        checks_status: Some(checks_status),
+        review_decision: match item.get("reviewDecision").and_then(Value::as_str) {
+            Some("APPROVED") => OptionalNullable::Value(PullRequestReviewDecision::Approved),
+            Some("CHANGES_REQUESTED") => {
+                OptionalNullable::Value(PullRequestReviewDecision::ChangesRequested)
+            }
+            Some("REVIEW_REQUIRED") => OptionalNullable::Value(PullRequestReviewDecision::Pending),
+            _ => OptionalNullable::Null,
+        },
+        repo_owner: repo.as_ref().map(|(owner, _)| owner.clone()),
+        repo_name: repo.map(|(_, name)| name),
+        github: OptionalNullable::Missing,
+        extra,
+    })
+}
+
+/// Upstream `parseGitHubPullRequestRepo`: `owner/name` of `/owner/name/pull/N`.
+fn parse_pull_request_repo(url: &str) -> Option<(String, String)> {
+    let rest = url.split_once("://")?.1;
+    let path = rest.split_once('/')?.1;
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let owner = segments.next()?;
+    let name = segments.next()?;
+    (segments.next()? == "pull").then(|| (owner.to_owned(), name.to_owned()))
+}
+
+/// Upstream `pickPullRequestCandidate`.
+fn pick_candidate(
+    candidates: Vec<Candidate>,
+    head_ref: &str,
+    head_sha: Option<&str>,
+    head_repository_owner: Option<&str>,
+) -> Option<Candidate> {
+    let mut matching: Vec<Candidate> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            candidate.status.head_ref_name == head_ref
+                && candidate.status.repo_owner.is_some()
+                && candidate.status.repo_name.is_some()
+                && head_repository_owner
+                    .is_none_or(|owner| candidate.head_repository_owner.as_deref() == Some(owner))
+        })
+        .collect();
+    matching.sort_by(|left, right| {
+        let rank =
+            |candidate: &Candidate| u8::from(candidate.status.state != PullRequestState::Open);
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| {
+                let exact = |candidate: &Candidate| {
+                    head_sha.is_some() && candidate.head_sha.as_deref() == head_sha
+                };
+                exact(right).cmp(&exact(left))
+            })
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| {
+                right
+                    .status
+                    .number
+                    .unwrap_or(0)
+                    .cmp(&left.status.number.unwrap_or(0))
+            })
+    });
+    matching.into_iter().next()
+}
+
+/// Upstream `computeChecksStatus`.
+pub(crate) fn compute_checks_status(checks: &[PullRequestCheck]) -> PullRequestChecksStatus {
+    if checks.is_empty() {
+        return PullRequestChecksStatus::None;
+    }
+    if checks
+        .iter()
+        .any(|check| check.status == PullRequestCheckStatus::Failure)
+    {
+        return PullRequestChecksStatus::Failure;
+    }
+    if checks
+        .iter()
+        .any(|check| check.status == PullRequestCheckStatus::Pending)
+    {
+        return PullRequestChecksStatus::Pending;
+    }
+    PullRequestChecksStatus::Success
+}
+
+/// Upstream `parseStatusCheckRollup`: checks de-duplicated by name, keeping
+/// the most recent.
+pub(crate) fn parse_status_check_rollup(
+    value: Option<&Value>,
+    now_ms: i64,
+) -> Vec<PullRequestCheck> {
+    let contexts = match value {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::Object(object)) => match object.get("contexts") {
+            Some(Value::Array(items)) => items.as_slice(),
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let mut checks: Vec<(PullRequestCheck, i64)> = Vec::new();
+    for context in contexts {
+        let Some((check, recency)) = build_check(context, now_ms) else {
+            continue;
+        };
+        match checks
+            .iter_mut()
+            .find(|(existing, _)| existing.name == check.name)
+        {
+            Some(existing) if recency > existing.1 => *existing = (check, recency),
+            Some(_) => {}
+            None => checks.push((check, recency)),
+        }
+    }
+    checks.into_iter().map(|(check, _)| check).collect()
+}
+
+fn optional_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn build_check(context: &Value, now_ms: i64) -> Option<(PullRequestCheck, i64)> {
+    match optional_str(context, "__typename")? {
+        "CheckRun" => {
+            let name = optional_str(context, "name")?.to_owned();
+            let workflow_run_id = context
+                .get("checkSuite")
+                .and_then(|suite| suite.get("workflowRun"))
+                .and_then(|run| run.get("databaseId"))
+                .and_then(Value::as_u64);
+            let started = parse_time(optional_str(context, "startedAt"));
+            let completed = parse_time(optional_str(context, "completedAt"));
+            let recency = match workflow_run_id {
+                Some(id) => i64::try_from(id).unwrap_or(i64::MAX),
+                None => {
+                    if completed > 0 {
+                        completed
+                    } else {
+                        started
+                    }
+                }
+            };
+            let duration = (started > 0)
+                .then_some(if completed > 0 { completed } else { now_ms })
+                .filter(|ended| *ended >= started)
+                .map(|ended| format_duration_seconds((ended - started) / 1_000));
+            Some((
+                PullRequestCheck {
+                    name,
+                    status: map_check_run_status(
+                        optional_str(context, "status"),
+                        optional_str(context, "conclusion"),
+                    ),
+                    url: RequiredNullable::from(
+                        optional_str(context, "detailsUrl").map(str::to_owned),
+                    ),
+                    workflow: optional_str(context, "workflowName")
+                        .filter(|workflow| !workflow.trim().is_empty())
+                        .map(str::to_owned),
+                    duration,
+                    check_run_id: context.get("databaseId").and_then(Value::as_u64),
+                    workflow_run_id,
+                    traits: None,
+                    extra: JsonObject::new(),
+                },
+                recency,
+            ))
+        }
+        "StatusContext" => {
+            let name = optional_str(context, "context")?.to_owned();
+            let status = match optional_str(context, "state") {
+                Some("SUCCESS") => PullRequestCheckStatus::Success,
+                Some("FAILURE" | "ERROR") => PullRequestCheckStatus::Failure,
+                _ => PullRequestCheckStatus::Pending,
+            };
+            Some((
+                PullRequestCheck {
+                    name,
+                    status,
+                    url: RequiredNullable::from(
+                        optional_str(context, "targetUrl").map(str::to_owned),
+                    ),
+                    workflow: None,
+                    duration: None,
+                    check_run_id: None,
+                    workflow_run_id: None,
+                    traits: None,
+                    extra: JsonObject::new(),
+                },
+                parse_time(optional_str(context, "createdAt")),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Upstream `mapCheckRunStatus`.
+fn map_check_run_status(status: Option<&str>, conclusion: Option<&str>) -> PullRequestCheckStatus {
+    if status != Some("COMPLETED") {
+        return PullRequestCheckStatus::Pending;
+    }
+    match conclusion {
+        Some("SUCCESS") => PullRequestCheckStatus::Success,
+        Some("FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED") => PullRequestCheckStatus::Failure,
+        Some("CANCELLED") => PullRequestCheckStatus::Cancelled,
+        Some("SKIPPED" | "NEUTRAL") => PullRequestCheckStatus::Skipped,
+        _ => PullRequestCheckStatus::Pending,
+    }
+}
+
+/// Milliseconds since the epoch, 0 when absent or unparseable (upstream
+/// `parseOptionalTime`). gh reports an unset time as `0001-01-01T00:00:00Z`.
+fn parse_time(value: Option<&str>) -> i64 {
+    value
+        .and_then(crate::services::workspace::iso8601_to_unix_ms)
+        .filter(|ms| *ms > 0)
+        .unwrap_or(0)
+}
+
+/// Upstream `formatDurationSeconds`.
+pub(crate) fn format_duration_seconds(total_seconds: i64) -> String {
+    let hours = total_seconds / 3_600;
+    let minutes = total_seconds % 3_600 / 60;
+    let seconds = total_seconds % 60;
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format!("{seconds}s"));
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn forge_targets_follow_upstream_hosts() {
+        assert_eq!(
+            forge_target(Some("git@github.com:org/repo.git")),
+            ForgeTarget::GitHub {
+                web_host: "github.com".to_owned()
+            }
+        );
+        assert_eq!(
+            forge_target(Some("ssh://git@ssh.github.com:443/org/repo.git")),
+            ForgeTarget::GitHub {
+                web_host: "github.com".to_owned()
+            }
+        );
+        assert_eq!(
+            forge_target(Some("https://gitlab.example/org/repo.git")),
+            ForgeTarget::Unresolved {
+                host: "gitlab.example".to_owned()
+            }
+        );
+        assert_eq!(forge_target(None), ForgeTarget::None);
+    }
+
+    #[test]
+    fn pull_request_status_maps_gh_json() {
+        let item = json!({
+            "number": 366,
+            "url": "https://github.com/org/repo/pull/366",
+            "title": "Implement it",
+            "state": "MERGED",
+            "isDraft": false,
+            "baseRefName": "main",
+            "headRefName": "feature/x",
+            "headRefOid": "abc123",
+            "mergedAt": "2026-12-01T00:00:00Z",
+            "reviewDecision": "APPROVED",
+            "mergeable": "UNKNOWN",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "detailsUrl": "https://example/1", "workflowName": "CI",
+                 "startedAt": "2026-12-01T00:00:00Z", "completedAt": "2026-12-01T00:03:12Z"},
+                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE",
+                 "detailsUrl": "https://example/0", "startedAt": "2026-11-30T00:00:00Z",
+                 "completedAt": "2026-11-30T00:01:00Z"},
+                {"__typename": "StatusContext", "context": "ci/legacy", "state": "PENDING", "targetUrl": null}
+            ]
+        });
+        let status = to_pull_request_status(&item, "fallback", 0).expect("status");
+        assert_eq!(status.number, Some(366));
+        assert_eq!(status.state, PullRequestState::Merged);
+        assert!(status.is_merged);
+        assert_eq!(status.repo_owner.as_deref(), Some("org"));
+        assert_eq!(status.repo_name.as_deref(), Some("repo"));
+        assert_eq!(
+            status.review_decision,
+            OptionalNullable::Value(PullRequestReviewDecision::Approved)
+        );
+        let checks = status.checks.expect("checks");
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].status, PullRequestCheckStatus::Success);
+        assert_eq!(checks[0].duration.as_deref(), Some("3m 12s"));
+        assert_eq!(checks[0].workflow.as_deref(), Some("CI"));
+        assert_eq!(checks[1].status, PullRequestCheckStatus::Pending);
+        assert_eq!(status.checks_status, Some(PullRequestChecksStatus::Pending));
+        assert_eq!(status.extra.get("headSha"), Some(&json!("abc123")));
+    }
+
+    #[test]
+    fn checks_status_aggregates_like_upstream() {
+        let check = |status| PullRequestCheck {
+            name: "x".to_owned(),
+            status,
+            url: RequiredNullable::null(),
+            workflow: None,
+            duration: None,
+            check_run_id: None,
+            workflow_run_id: None,
+            traits: None,
+            extra: JsonObject::new(),
+        };
+        assert_eq!(compute_checks_status(&[]), PullRequestChecksStatus::None);
+        assert_eq!(
+            compute_checks_status(&[
+                check(PullRequestCheckStatus::Skipped),
+                check(PullRequestCheckStatus::Cancelled)
+            ]),
+            PullRequestChecksStatus::Success
+        );
+        assert_eq!(
+            compute_checks_status(&[
+                check(PullRequestCheckStatus::Pending),
+                check(PullRequestCheckStatus::Failure)
+            ]),
+            PullRequestChecksStatus::Failure
+        );
+    }
+
+    #[test]
+    fn fork_pull_request_query_encodes_like_url_search_params() {
+        assert_eq!(
+            form_urlencode(&[
+                ("state", "all"),
+                ("per_page", FORK_PR_PAGE_SIZE),
+                ("head", "octo:feature/x y"),
+            ]),
+            "state=all&per_page=100&head=octo%3Afeature%2Fx+y"
+        );
+    }
+
+    #[test]
+    fn durations_format_like_upstream() {
+        assert_eq!(format_duration_seconds(0), "0s");
+        assert_eq!(format_duration_seconds(3_723), "1h 2m 3s");
+        assert_eq!(format_duration_seconds(120), "2m");
+    }
+}
