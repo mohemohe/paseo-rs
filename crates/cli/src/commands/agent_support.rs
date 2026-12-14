@@ -383,10 +383,20 @@ fn tool_line(name: &str, detail: &ToolCallDetail) -> String {
 }
 
 pub fn format_recent_activity(entries: &[AgentTimelineEntry]) -> Option<String> {
+    format_activity(
+        entries[entries.len().saturating_sub(5)..]
+            .iter()
+            .map(|entry| &entry.item),
+    )
+}
+
+pub fn format_activity<'a>(
+    items: impl IntoIterator<Item = &'a AgentTimelineItem>,
+) -> Option<String> {
     use AgentTimelineItem::*;
     let mut lines = Vec::new();
-    for entry in &entries[entries.len().saturating_sub(5)..] {
-        match &entry.item {
+    for item in items {
+        match item {
             UserMessage { text, .. } if !text.trim().is_empty() => {
                 lines.push(format!("[User] {}", text.trim()))
             }

@@ -30,6 +30,8 @@ use crate::output::{CliError, QuietId, print_output, print_table};
 
 #[path = "agent_manage.rs"]
 pub mod agent_manage;
+#[path = "agent_stream.rs"]
+mod agent_stream;
 
 const SEND_DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -47,6 +49,8 @@ pub fn command() -> Command {
 pub fn shortcut_commands() -> Vec<Command> {
     vec![
         agent_manage::inspect_command(),
+        agent_stream::logs_command(),
+        agent_stream::attach_command(),
         ls_command(),
         run_command(),
         send_command(),
@@ -484,7 +488,7 @@ pub async fn run_shortcut(
         "stop" => stop_agent(submatches, global).await,
         "wait" => wait_agent(submatches, global).await,
         "inspect" | "mode" | "update" => agent_manage::run(name, submatches, global).await,
-        "logs" | "attach" => Err(CliError::unknown("not implemented")),
+        "logs" | "attach" => agent_stream::run(name, submatches, global).await,
         _ => Err(CliError::unknown("unknown agent subcommand")),
     }
 }
@@ -1876,30 +1880,46 @@ async fn wait_agent_inner(
 }
 
 async fn recent_activity(client: &mut DaemonClient, id: &str) -> Option<String> {
+    let page = projected_page(client, id, None, 0, Duration::from_secs(2))
+        .await
+        .ok()?;
+    format_recent_activity(&page.entries)
+}
+
+async fn projected_page(
+    client: &mut DaemonClient,
+    id: &str,
+    cursor: Option<paseo_protocol::AgentTimelineCursor>,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Box<paseo_protocol::FetchAgentTimelineResponsePayload>, CliError> {
     let request_id = new_request_id();
     let request =
         SessionInboundMessage::FetchAgentTimeline(Box::new(FetchAgentTimelineRequestPayload {
             request_id: request_id.clone(),
             agent_id: id.to_owned(),
-            direction: Some(AgentTimelineDirection::Tail),
+            direction: Some(if cursor.is_some() {
+                AgentTimelineDirection::Before
+            } else {
+                AgentTimelineDirection::Tail
+            }),
             projection: Some(AgentTimelineProjection::Projected),
-            limit: Some(0),
-            cursor: None,
+            limit: Some(limit),
+            cursor,
             merge_window: None,
             whole_turns: None,
         }));
-    match client
-        .request_with_timeout(request, &request_id, Duration::from_secs(2))
+    let response = client
+        .request_with_timeout(request, &request_id, timeout)
         .await
-        .ok()?
-    {
-        SessionOutboundMessage::FetchAgentTimelineResponse { payload }
-            if payload.error.as_option().is_none() =>
-        {
-            format_recent_activity(&payload.entries)
-        }
-        _ => None,
+        .map_err(crate::client::ClientError::into_cli_error)?;
+    let SessionOutboundMessage::FetchAgentTimelineResponse { payload } = response else {
+        return Err(unexpected_response("fetch_agent_timeline_response"));
+    };
+    if let Some(error) = payload.error.as_option() {
+        return Err(CliError::unknown(error.clone()));
     }
+    Ok(payload)
 }
 
 fn permission_kind_name(request: &AgentPermissionRequest) -> String {
