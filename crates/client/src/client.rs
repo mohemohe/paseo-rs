@@ -1360,6 +1360,8 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
         SessionInboundMessage::ArchiveWorkspace { .. } => None,
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
         SessionInboundMessage::DaemonUpdate { .. } => Some(Duration::from_secs(300)),
+        // Parallel gh lists can take 30s, plus checkout resolution and transport.
+        SessionInboundMessage::ForgeSearch(_) => Some(default.max(Duration::from_secs(60))),
         _ => Some(default),
     }
 }
@@ -2791,6 +2793,24 @@ mod tests {
         client.close().await;
         let requests = server.await.expect("fake daemon task");
         assert_eq!(ack.request_id, request_message(&requests[3]).1);
+    }
+
+    #[test]
+    fn forge_search_deadline_covers_parallel_lists_and_preserves_longer_timeouts() {
+        let message =
+            SessionInboundMessage::ForgeSearch(Box::new(paseo_protocol::ForgeSearchRequest {
+                cwd: "/repo".into(),
+                query: String::new(),
+                kinds: None,
+                limit: None,
+                request_id: "search".into(),
+            }));
+        for (default, expected) in [(30, 60), (90, 90)] {
+            assert_eq!(
+                response_timeout(&message, Duration::from_secs(default)),
+                Some(Duration::from_secs(expected))
+            );
+        }
     }
 
     #[tokio::test]

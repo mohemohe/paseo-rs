@@ -148,9 +148,19 @@ pub(super) async fn resolve_prompt(
     text: String,
     images: Vec<ImageAttachment>,
     attachments: Vec<AgentAttachment>,
+    store_inline: bool,
 ) -> Result<AgentPrompt, String> {
     tokio::task::spawn_blocking(move || {
-        let resolved = resolve_uploaded_images(&paseo_home, images, &attachments)?;
+        let mut resolved = resolve_uploaded_images(&paseo_home, &images, &attachments)?;
+        // Validate all attachments first. Queue admission stores originals in queued_attachments.
+        if store_inline && !images.is_empty() {
+            let mut originals = images
+                .iter()
+                .map(|image| crate::services::upload::store_inline_image(&paseo_home, image))
+                .collect::<Result<Vec<_>, _>>()?;
+            originals.append(&mut resolved.uploaded);
+            resolved.uploaded = originals;
+        }
         Ok(AgentPrompt {
             text,
             images: resolved.images,
@@ -208,6 +218,7 @@ pub(super) async fn queued_prompt(
         item.text.lossy().to_owned(),
         Vec::new(),
         attachments,
+        false,
     )
     .await?;
     // A row admitted with a client message id carries its fingerprint, and its id is that id.

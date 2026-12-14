@@ -1091,6 +1091,7 @@ impl AgentService {
                     request.fields.initial_prompt.clone().unwrap_or_default(),
                     request.fields.images.clone().unwrap_or_default(),
                     request.attachments.clone().unwrap_or_default(),
+                    true,
                 )
                 .await?,
                 None,
@@ -1912,26 +1913,10 @@ async fn send_request_prompt(
             .as_ref()
             .map(|attachments| attachments.0.clone())
             .unwrap_or_default(),
+        store_inline,
     )
     .await
     .map_err(SendAgentError::Rejected)?;
-    // Queue admission only validates here. queued_attachments stores its own originals.
-    if store_inline
-        && let Some(images) = request.images.as_ref().filter(|images| !images.is_empty())
-    {
-        let home = inner.paseo_home.clone();
-        let images = images.clone();
-        let mut originals = tokio::task::spawn_blocking(move || {
-            images
-                .iter()
-                .map(|image| super::upload::store_inline_image(&home, image))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        originals.append(&mut prompt.uploaded_images);
-        prompt.uploaded_images = originals;
-    }
     prompt.client_message_id = request.message_id.clone();
     Ok(prompt)
 }

@@ -208,7 +208,10 @@ fn search_query(query: &str) -> &str {
 }
 
 impl GhCli<'_> {
-    pub(crate) fn search(&self, request: &ForgeSearchRequest) -> Vec<ForgeSearchItem> {
+    pub(crate) fn search(
+        &self,
+        request: &ForgeSearchRequest,
+    ) -> (ForgeAuthState, Vec<ForgeSearchItem>) {
         use ForgeSearchKind as K;
         let kinds = request
             .kinds
@@ -217,31 +220,72 @@ impl GhCli<'_> {
         let query = search_query(&request.query);
         let limit = request.limit.unwrap_or(20).to_string();
         let mut items = Vec::new();
-        for kind in [
-            ForgeSearchItemKind::Issue,
-            ForgeSearchItemKind::ChangeRequest,
-        ] {
-            let issue = kind == ForgeSearchItemKind::Issue;
-            if !kinds
-                .iter()
-                .any(|k| matches!(k, K::Issue | K::GithubIssue) == issue)
-            {
-                continue;
+        let results = std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for kind in [
+                ForgeSearchItemKind::Issue,
+                ForgeSearchItemKind::ChangeRequest,
+            ] {
+                let issue = kind == ForgeSearchItemKind::Issue;
+                if !kinds
+                    .iter()
+                    .any(|k| matches!(k, K::Issue | K::GithubIssue) == issue)
+                {
+                    continue;
+                }
+                let (command, fields) = if issue {
+                    ("issue", "number,title,url,state,body,labels,updatedAt")
+                } else {
+                    (
+                        "pr",
+                        "number,title,url,state,body,labels,baseRefName,headRefName,updatedAt",
+                    )
+                };
+                let limit = limit.as_str();
+                tasks.push((
+                    kind,
+                    scope.spawn(move || {
+                        self.run(&[
+                            command, "list", "--search", query, "--json", fields, "--limit", limit,
+                        ])
+                    }),
+                ));
             }
-            let (command, fields) = if issue {
-                ("issue", "number,title,url,state,body,labels,updatedAt")
+            tasks
+                .into_iter()
+                .map(|(kind, task)| (kind, task.join().expect("gh list worker")))
+                .collect::<Vec<_>>()
+        });
+        // Only unanimous auth/CLI failures disable search, including for enterprise checkouts.
+        if !results.is_empty()
+            && results.iter().all(|(_, result)| match result {
+                Err(GhError::Missing) => true,
+                Err(error) => [
+                    "gh auth login",
+                    "not logged into any github hosts",
+                    "authentication failed",
+                    "authentication required",
+                    "bad credentials",
+                    "http 401",
+                ]
+                .iter()
+                .any(|s| error.stderr_contains(s)),
+                Ok(_) => false,
+            })
+        {
+            let auth = if results
+                .iter()
+                .any(|(_, result)| matches!(result, Err(GhError::Missing)))
+            {
+                ForgeAuthState::CliMissing
             } else {
-                (
-                    "pr",
-                    "number,title,url,state,body,labels,baseRefName,headRefName,updatedAt",
-                )
+                ForgeAuthState::Unauthenticated
             };
-            // Like Promise.allSettled upstream, retain the other list on failure.
-            let Ok(stdout) = self.run(&[
-                command, "list", "--search", query, "--json", fields, "--limit", &limit,
-            ]) else {
-                continue;
-            };
+            return (auth, items);
+        }
+        for (kind, result) in results {
+            let issue = kind == ForgeSearchItemKind::Issue;
+            let Ok(stdout) = result else { continue };
             let Ok(rows) = serde_json::from_str::<Vec<Value>>(&stdout) else {
                 continue;
             };
@@ -280,7 +324,7 @@ impl GhCli<'_> {
             }
         }
         items.sort_by_cached_key(|item| std::cmp::Reverse(parse_time(item.updated_at.as_deref())));
-        items
+        (ForgeAuthState::Authenticated, items)
     }
 }
 

@@ -53,6 +53,7 @@ pub(super) fn process(mut input: ImageAttachment) -> Result<ImageAttachment, Str
     };
     let mut decoder = match reader.into_decoder() {
         Ok(decoder) => decoder,
+        Err(e) if wide => return Err(format!("Cannot transcode {mime} image attachment: {e}")),
         Err(_) if !over && declared.is_none_or(|(w, h)| w.max(h) <= MAX_SIDE) => return Ok(input),
         Err(e) => return Err(format!("Cannot resize over-budget image: {e}")),
     };
@@ -161,6 +162,14 @@ mod tests {
         assert!(output.data.len() <= 20_000);
     }
 
+    #[test]
+    fn truncated_bmp_and_tiff_require_transcoding() {
+        for format in [ImageFormat::Bmp, ImageFormat::Tiff] {
+            let mut input = sample(format, 16);
+            input.data = base64_encode(&base64_decode_lenient(&input.data)[..8]);
+            assert!(process(input).unwrap_err().contains("Cannot transcode"));
+        }
+    }
     #[test]
     fn bmp_and_tiff_become_png() {
         for format in [ImageFormat::Bmp, ImageFormat::Tiff] {

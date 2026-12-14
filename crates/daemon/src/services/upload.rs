@@ -376,7 +376,7 @@ pub(crate) struct ResolvedImages {
 /// `resolveAgentPrompt`).
 pub(crate) fn resolve_uploaded_images(
     paseo_home: &Path,
-    images: Vec<ImageAttachment>,
+    images: &[ImageAttachment],
     attachments: &[AgentAttachment],
 ) -> Result<ResolvedImages, String> {
     let count = images.len()
@@ -400,7 +400,7 @@ pub(crate) fn resolve_uploaded_images(
     }
     let mut resolved = ResolvedImages::default();
     for image in images {
-        resolved.images.push(preprocess::process(image)?);
+        resolved.images.push(preprocess::process(image.clone())?);
     }
     for attachment in attachments {
         match attachment {

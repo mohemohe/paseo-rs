@@ -168,12 +168,7 @@ impl GitRuntimeService {
                     program: &service.inner.gh_program,
                     cwd: std::path::Path::new(&cwd),
                 };
-                let auth = service.cached_auth_state(&gh);
-                let items = if auth == ForgeAuthState::Authenticated {
-                    gh.search(&request)
-                } else {
-                    Vec::new()
-                };
+                let (auth, items) = gh.search(&request);
                 (auth, items, None)
             })
             .await

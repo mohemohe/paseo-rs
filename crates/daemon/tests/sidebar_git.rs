@@ -138,7 +138,7 @@ fn fake_gh(dir: &Path, auth_ok: bool) -> (PathBuf, PathBuf) {
         "echo 'HTTP 401: Bad credentials' >&2; exit 1"
     };
     let body = format!(
-        "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1 $2\" in\n  \"api --hostname\") {auth} ;;\n  \"pr view\") cat <<'JSON'\n{pr}\nJSON\n  exit 0 ;;\n  \"repo view\") echo '{{\"owner\":{{\"login\":\"acme\"}},\"name\":\"widgets\",\"parent\":null,\"defaultBranchRef\":{{\"name\":\"main\"}}}}'; exit 0 ;;\n  *) echo \"unexpected gh $*\" >&2; exit 1 ;;\nesac\n",
+        "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1 $2\" in\n  \"api --hostname\"|\"issue list\"|\"pr list\") {auth} ;;\n  \"pr view\") cat <<'JSON'\n{pr}\nJSON\n  exit 0 ;;\n  \"repo view\") echo '{{\"owner\":{{\"login\":\"acme\"}},\"name\":\"widgets\",\"parent\":null,\"defaultBranchRef\":{{\"name\":\"main\"}}}}'; exit 0 ;;\n  *) echo \"unexpected gh $*\" >&2; exit 1 ;;\nesac\n",
         log = log.display(),
     );
     fs::write(&script, body).expect("write fake gh");
@@ -1332,6 +1332,68 @@ esac
         "issue list --search  --json number,title,url,state,body,labels,updatedAt --limit 20"
     ));
     assert!(calls.contains("pr list --search 2 --json number,title,url,state,body,labels,baseRefName,headRefName,updatedAt --limit 1"));
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn forge_search_uses_checkout_list_auth_and_keeps_partial_results() {
+    let home = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let (gh, log) = fake_gh(tools.path(), false);
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+echo "$@" >> "$0.log"
+case "$1 $4" in
+  "issue partial") echo '[{"number":42}]'; exit 0 ;;
+  "issue network") echo "network unavailable" >&2; exit 1 ;;
+esac
+echo "Authentication required" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    let handle = start(&home, integrations(gh, no_claude())).await;
+    let mut client = connect(&handle).await;
+    for (query, count) in [("partial", 1), ("network", 0)] {
+        request(&mut client,json!({"type":"github_search_request","cwd":tools.path(),"query":query,"requestId":query})).await;
+        let result = wait_for_response(&mut client, "github_search_response", query).await;
+        assert_eq!(result["authState"], "authenticated");
+        assert_eq!(result["items"].as_array().unwrap().len(), count);
+    }
+    assert!(!fs::read_to_string(log).unwrap().contains("api --hostname"));
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn forge_search_starts_both_lists_concurrently() {
+    let home = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let (gh, _) = fake_gh(tools.path(), true);
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$1" in
+  issue) other=pr ;;
+  pr) other=issue ;;
+  *) exit 0 ;;
+esac
+touch "$0.$1"
+i=0
+while [ ! -f "$0.$other" ]; do
+  i=$((i+1))
+  [ "$i" -lt 100 ] || exit 1
+  sleep 0.02
+done
+echo '[{"number":1}]'
+"#,
+    )
+    .unwrap();
+    let handle = start(&home, integrations(gh, no_claude())).await;
+    let mut client = connect(&handle).await;
+    request(&mut client,json!({"type":"github_search_request","cwd":tools.path(),"query":"","requestId":"parallel"})).await;
+    let result = wait_for_response(&mut client, "github_search_response", "parallel").await;
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
     shutdown(handle).await;
 }
 

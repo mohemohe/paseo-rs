@@ -31,6 +31,7 @@ impl AgentService {
                 .to_owned(),
             agent.fields.images.clone().unwrap_or_default(),
             agent.attachments.clone().unwrap_or_default(),
+            true,
         )
         .await?;
         Ok(WorkspacePrompt { prompt, receipt })

@@ -2111,30 +2111,46 @@ exec "$@"
 
 #[tokio::test]
 async fn direct_inline_image_keeps_original_and_resizes_for_claude() {
+    check_inline_image(false).await;
+}
+
+#[tokio::test]
+async fn initial_inline_image_keeps_original_and_resizes_for_claude() {
+    check_inline_image(true).await;
+}
+
+async fn check_inline_image(initial: bool) {
     let fake = fake_claude::find().expect("fake Claude required");
     let mut fixture = Fixture::start(&fake).await;
     let cwd = fixture.cwd();
-    let agent = fixture
-        .create_agent(json!({
-            "type":"agent.create.request","requestId":"create-inline",
-            "config":{"provider":"claude","cwd":cwd},
-        }))
-        .await;
     let mut original = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(4000, 32)
         .write_to(&mut original, image::ImageFormat::Png)
         .unwrap();
-    fixture
-        .send(json!({
-            "type":"send_agent_message_request","agentId":agent["id"],"requestId":"inline",
-            "messageId":"msg-inline","text":"look","activeTurnBehavior":"interrupt",
-            "images":[{"mimeType":"image/png","data":base64::base64_encode(original.get_ref())}]
-        }))
-        .await;
-    let sent = fixture
-        .response("send_agent_message_response", "inline")
-        .await;
-    assert_eq!(sent["accepted"], true, "{sent}");
+    let images = json!([{"mimeType":"image/png","data":base64::base64_encode(original.get_ref())}]);
+    let mut create = json!({
+        "type":"agent.create.request","requestId":"create-inline",
+        "config":{"provider":"claude","cwd":cwd},
+    });
+    if initial {
+        create["initialPrompt"] = json!("look");
+        create["clientMessageId"] = json!("msg-inline");
+        create["images"] = images.clone();
+    }
+    let agent = fixture.create_agent(create).await;
+    if !initial {
+        fixture
+            .send(json!({
+                "type":"send_agent_message_request","agentId":agent["id"],"requestId":"inline",
+                "messageId":"msg-inline","text":"look","activeTurnBehavior":"interrupt",
+                "images":images,
+            }))
+            .await;
+        let sent = fixture
+            .response("send_agent_message_response", "inline")
+            .await;
+        assert_eq!(sent["accepted"], true, "{sent}");
+    }
     let frames = wait_for_user_frames(&fixture.record_dir(), 1).await;
     let source = &frames[0]["message"]["content"][1]["source"];
     assert_eq!(source["media_type"], "image/png");
