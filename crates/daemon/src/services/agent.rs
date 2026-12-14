@@ -5929,25 +5929,18 @@ fn queue_release(
 ) -> (
     Vec<PersistedQueuedMessage>,
     Option<QueuedMessageUrgency>,
-    bool,
+    Vec<Utf16Text>,
 ) {
     items.retain(|item| item.state == QueuedMessageState::Queued && !item.held);
     if !running {
         items.truncate(1);
-        return (items, None, false);
+        return (items, None, Vec::new());
     }
     let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
-        return (Vec::new(), None, false);
+        return (Vec::new(), None, Vec::new());
     };
     items.truncate(last + 1);
     items.retain(|item| item.source.is_some() || item.urgency.is_some());
-    // An unset mode inherits the group mode. An explicit switch starts the next group.
-    let split = items
-        .iter()
-        .position(|item| item.session_mode.is_some() && item.session_mode != items[0].session_mode);
-    if let Some(split) = split {
-        items.truncate(split);
-    }
     let urgency = if items
         .iter()
         .any(|item| item.urgency == Some(QueuedMessageUrgency::Interrupt))
@@ -5956,7 +5949,34 @@ fn queue_release(
     } else {
         QueuedMessageUrgency::Steer
     };
-    (items, Some(urgency), split.is_some())
+    // An unset mode inherits the group mode. An explicit switch starts the next group.
+    let split = items
+        .iter()
+        .position(|item| item.session_mode.is_some() && item.session_mode != items[0].session_mode);
+    // Consume the entire prefix's urgency so later flushes wait for turn completion.
+    let deferred = items
+        .drain(split.unwrap_or(items.len())..)
+        .filter(|item| item.urgency.is_some())
+        .map(|item| item.id)
+        .collect();
+    (items, Some(urgency), deferred)
+}
+
+async fn defer_queue_urgency(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let recipient_id = agent_id.to_owned();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .clear_urgency(&recipient_id, ids)
+            .map_err(|error| error.to_string())
+    })
+    .await
 }
 
 /// A background flush has no hand-off caller to settle a storage failure. If the
@@ -6001,7 +6021,7 @@ async fn flush_agent_queue(
             Err(error) => return queue_storage_failure(inner, agent_id, Vec::new(), error).await,
         };
         let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-        let (items, urgency, more_groups) = queue_release(items, running);
+        let (items, urgency, deferred) = queue_release(items, running);
         if items.is_empty() {
             return QueueFlushOutcome::Owned;
         }
@@ -6017,6 +6037,9 @@ async fn flush_agent_queue(
             }
         }
         let ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        if let Err(error) = defer_queue_urgency(&inner, agent_id, deferred).await {
+            return queue_storage_failure(inner, agent_id, ids, error).await;
+        }
         match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
             Ok(marked)
                 if marked.len() != ids.len()
@@ -6123,9 +6146,6 @@ async fn flush_agent_queue(
                 // receipt persistence or removal failed. Never revert a submitted row.
                 record_user_message(inner.clone(), agent_id).await;
                 finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
-                if more_groups {
-                    continue;
-                }
                 QueueFlushOutcome::Owned
             }
             Err(error) if ack.is_some() && !provider_session_live(session) => {
@@ -7137,14 +7157,62 @@ mod tests {
             assert_eq!(batch, rows[1..=2]);
         }
         rows[2].session_mode = Some(Utf16Text::from("plan"));
-        let (batch, urgency, more) = queue_release(rows.clone(), true);
+        let (batch, urgency, deferred) = queue_release(rows.clone(), true);
         assert_eq!(batch, rows[1..2]);
-        assert_eq!(urgency, Some(QueuedMessageUrgency::Steer));
-        assert!(more);
+        assert_eq!(urgency, Some(QueuedMessageUrgency::Interrupt));
+        assert_eq!(deferred, [rows[2].id.clone()]);
         rows[1].session_mode = Some(Utf16Text::from("default"));
         assert_eq!(queue_release(rows.clone(), true).0, rows[1..2]);
         rows[2].session_mode = None;
         assert_eq!(queue_release(rows.clone(), true).0, rows[1..=2]);
+    }
+
+    #[tokio::test]
+    async fn conflicting_interrupt_replaces_with_first_group_and_defers_mode_until_idle() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(
+            home.path(),
+            counting_failed_resumer(Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+        );
+        enqueue_test_message(&inner, "first").await;
+        let mut request = queued_request("second");
+        request.session_mode = Some("plan".into());
+        enqueue_agent_message(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            &request,
+            "second",
+            &QueuedDelivery {
+                behavior: AgentActiveTurnBehavior::Interrupt,
+                requested: AgentActiveTurnBehavior::Interrupt,
+                title: None,
+                requester: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut rows = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
+            .await
+            .unwrap();
+        rows[0].source = Some(LosslessJson::from_value(
+            json!({"kind":"agent-message","agentId":"peer"}),
+        ));
+        let (batch, urgency, deferred) = queue_release(rows, true);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id.lossy(), "first");
+        assert_eq!(urgency, Some(QueuedMessageUrgency::Interrupt));
+        defer_queue_urgency(&inner, LIFECYCLE_AGENT, deferred)
+            .await
+            .unwrap();
+        remove_agent_queue_items(inner.clone(), LIFECYCLE_AGENT, vec![batch[0].id.clone()])
+            .await
+            .unwrap();
+        let remaining = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
+        assert!(queue_release(remaining.clone(), true).0.is_empty());
+        let (next, urgency, _) = queue_release(remaining, false);
+        assert_eq!(next[0].id.lossy(), "second");
+        assert_eq!(next[0].session_mode, Some(Utf16Text::from("plan")));
+        assert_eq!(urgency, None);
     }
 
     async fn queued_message_ids(inner: &Arc<AgentServiceInner>) -> Vec<String> {
