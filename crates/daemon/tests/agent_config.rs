@@ -190,6 +190,7 @@ async fn connect(addr: SocketAddr) -> ClientWebSocket {
                 "clientId": "agent-config-test",
                 "clientType": "cli",
                 "protocolVersion": 1,
+                "capabilities": {"agent_active_turn_behaviors": true},
             })
             .to_string(),
         )),
