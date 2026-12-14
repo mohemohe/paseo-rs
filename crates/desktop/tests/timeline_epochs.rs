@@ -35,6 +35,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 #[path = "support/offline_daemon.rs"]
 mod offline_daemon;
 
@@ -573,16 +575,6 @@ fn relay_daemon_to_client(
 // Daemon, bridge and agent
 // ---------------------------------------------------------------------------
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
-
 /// The daemon's provider is the fake Claude, so nothing can start the real CLI.
 fn write_fake_claude_config(home: &TempDir, fake_claude: &Path) {
     let config = json!({
@@ -858,7 +850,7 @@ fn is_reset(event: &BridgeEvent, agent_id: &str) -> bool {
 }
 
 fn require_fake_claude(test: &str) -> Option<PathBuf> {
-    let path = fake_claude_path();
+    let path = fake_claude::find().ok();
     if path.is_none() {
         eprintln!(
             "skipping {test}: paseo-agent-fake-claude is not present next to the test target directory"
@@ -1923,6 +1915,186 @@ async fn archiving_the_selected_agent_does_not_list_it_again() {
         }
     }
 
+    harness.shutdown().await;
+}
+
+fn set_host_end(harness: &Harness, last: u64) {
+    harness.relay.edit(|script| {
+        script.host = Some(HostTimeline {
+            epoch: "epoch-a".to_owned(),
+            first: 1,
+            last,
+        });
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_read_after_a_live_gap_recovers_the_missing_rows() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let harness = Harness::start(&fake, false, Duration::from_secs(5)).await;
+    let agent_id = harness.create_agent().await;
+    let select = || {
+        harness.command(BridgeCommand::SelectAgent {
+            agent_id: agent_id.clone(),
+        })
+    };
+    set_host_end(&harness, 3);
+    select();
+    harness.wait_for("first history", |event| {
+        history_ids(event, &agent_id).is_some()
+    });
+
+    // A live delivery jumps over 4 and 5 before the next read can pin a cursor.
+    harness
+        .relay
+        .inject_event(live_timeline_row(&agent_id, 6, assistant_item("live 6")));
+    harness.wait_for("live 6", |event| live_entry(event, &agent_id).is_some());
+    harness.command(BridgeCommand::DeselectAgent);
+    set_host_end(&harness, 7);
+    harness.relay.edit(|script| {
+        script.hold_containing = vec!["fetch_agent_timeline_response".to_owned()];
+    });
+    select();
+    harness.relay.wait_held();
+    harness.relay.edit(|script| {
+        script.held.clear();
+        script.hold_containing.clear();
+    });
+    harness.relay.sever();
+    harness.wait_reconnected();
+    let history = harness.wait_for("reconnect history", |event| {
+        history_ids(event, &agent_id).is_some()
+    });
+    assert_eq!(history_seqs(&history, &agent_id), Some(vec![4, 5, 6, 7]));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_same_epoch_rollback_replays_only_fresh_live_rows() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let harness = Harness::start(&fake, false, Duration::from_secs(5)).await;
+    let agent_id = harness.create_agent().await;
+    let select = || {
+        harness.command(BridgeCommand::SelectAgent {
+            agent_id: agent_id.clone(),
+        })
+    };
+    set_host_end(&harness, 6);
+    select();
+    let BridgeEvent::AgentTimelineHistory { entries, .. } = harness
+        .wait_for("first history", |event| {
+            history_ids(event, &agent_id).is_some()
+        })
+    else {
+        unreachable!()
+    };
+    let mut rows = Vec::new();
+    timeline::merge_history(&mut rows, entries);
+
+    harness.command(BridgeCommand::DeselectAgent);
+    set_host_end(&harness, 3);
+    harness.relay.edit(|script| {
+        script.hold_containing = vec!["fetch_agent_timeline_response".to_owned()];
+    });
+    select();
+    harness.relay.wait_held();
+    let send = |seq| {
+        harness.relay.inject_event(live_timeline_row(
+            &agent_id,
+            seq,
+            assistant_item(&format!("fresh {seq}")),
+        ))
+    };
+    send(4); // Reuses a cached position.
+    send(7); // Also serves as a barrier on the events connection.
+    loop {
+        let event = harness.wait_for("live row during rollback", |event| {
+            live_entry(event, &agent_id).is_some()
+        });
+        let row = live_entry(&event, &agent_id).unwrap().clone();
+        let done = row.body == "fresh 7";
+        timeline::apply_live_row(&mut rows, row);
+        if done {
+            break;
+        }
+    }
+    harness.relay.release_held();
+    let reset = harness.wait_for("rollback reset", |event| is_reset(event, &agent_id));
+    let BridgeEvent::AgentTimelineReset {
+        keep_epoch,
+        keep_after,
+        ..
+    } = reset
+    else {
+        unreachable!()
+    };
+    timeline::retain_after(&mut rows, keep_epoch.as_deref(), keep_after);
+    let BridgeEvent::AgentTimelineHistory { entries, .. } = harness
+        .wait_for("replacement history", |event| {
+            history_ids(event, &agent_id).is_some()
+        })
+    else {
+        unreachable!()
+    };
+    timeline::merge_history(&mut rows, entries);
+    send(4); // Replay must already be remembered.
+    send(5); // The old position must be free.
+    send(8);
+    let mut delivered = Vec::new();
+    loop {
+        let event = harness.wait_for("live rows after rollback", |event| {
+            live_entry(event, &agent_id).is_some()
+        });
+        let row = live_entry(&event, &agent_id).unwrap().clone();
+        delivered.push(row.body.clone());
+        let done = row.body == "fresh 8";
+        timeline::apply_live_row(&mut rows, row);
+        if done {
+            break;
+        }
+    }
+    let text = rows.iter().map(|row| row.body.as_str()).collect::<String>();
+    assert!(
+        text.contains("fresh 4") && text.contains("fresh 7"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("host row 4") && !text.contains("host row 6"),
+        "{text}"
+    );
+    assert_eq!(delivered, ["fresh 4", "fresh 7", "fresh 5", "fresh 8"]);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmatched_subscribe_reply_reconnects_and_loads_history() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let harness = Harness::start(&fake, false, Duration::from_secs(5)).await;
+    let agent_id = harness.create_agent().await;
+    set_host_end(&harness, 3);
+    harness.relay.edit(|script| {
+        script.hold_containing = vec!["agent.timeline.set_subscription.response".to_owned()];
+    });
+    harness.command(BridgeCommand::SelectAgent {
+        agent_id: agent_id.clone(),
+    });
+    harness
+        .relay
+        .wait_held_count(1, "the timeline subscription response");
+    harness.relay.edit(|script| {
+        script.held.clear();
+        script.hold_containing.clear();
+    });
+    harness.relay.inject_event(json!({
+        "type": "agent.timeline.set_subscription.response",
+        "payload": {"requestId":"wrong", "subscriptionId":"unknown", "agentIds":[agent_id]}
+    }));
+    harness.wait_for_within(Duration::from_secs(70), "the subscription timeout", |event| {
+        matches!(event, BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason }) if reason.contains("subscription timed out"))
+    });
+    harness.wait_for("reconnect history", |event| {
+        history_ids(event, &agent_id).is_some()
+    });
     harness.shutdown().await;
 }
 
