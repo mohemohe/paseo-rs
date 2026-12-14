@@ -8,9 +8,9 @@ This is not a drop-in replacement for upstream Paseo. Compatibility is limited t
 
 The MVP vertical slice for macOS contains:
 
-- a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state;
+- a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login (see [External tools and accounts](#external-tools-and-accounts));
 - the `paseo-rs` CLI for daemon, workspace, agent, and plugin operations;
-- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with workspace/agent navigation, a simplified timeline, a text composer, interrupt, permission responses, plugin enable/disable/reload controls, plugin logs, and plugin workspace panels;
+- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, pin/unpin, and usage meters in the footer), header split buttons for open-in-editor and commit/pull/push, a timeline with Markdown replies, folded tool-call rows and turn footers, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin workspace panels opened as workspace tabs;
 - a Claude Code CLI provider that spawns the native `claude` executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
 - an in-memory Oxc plugin compiler plus dedicated-thread Boa runtimes for the server and client parts of the pinned upstream `plugin-examples/local-plugin` fixture.
 
@@ -91,7 +91,7 @@ target/debug/paseo-rs agent wait <agent-id>
 target/debug/paseo-rs agent stop <agent-id>
 ```
 
-The daemon launches Claude with `--include-partial-messages`, so assistant text streams as it is generated. Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, mode, and launch environment, and then delivers the message. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id so the next message starts a new session.
+The daemon launches Claude with `--include-partial-messages`, so assistant text streams as it is generated. Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, effort, permission mode, Fast/Ultracode options and launch environment, and then delivers the message. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id so the next message starts a new session.
 
 Install the pinned local plugin fixture and inspect it:
 
@@ -109,7 +109,32 @@ Only local directory sources are accepted; write relative paths with a leading `
 PASEO_HOME=/tmp/paseo-rs-demo target/debug/paseo-desktop
 ```
 
-The desktop has no `--home` flag; it uses `PASEO_HOME`, or `~/.paseo` when that is unset. If a daemon is already running for that home, the desktop connects to it. Otherwise it starts an in-process daemon for that home, which stops when the desktop quits; like upstream's managed launch, that daemon ignores `PASEO_LISTEN` and `PORT` and listens on `config.json` `daemon.listen`, or `127.0.0.1:6767`. When the connection fails, the connection status gives the reason, for example `Disconnected · daemon unreachable: ...`; frames from the daemon that the client cannot use show as `Disconnected · daemon protocol error: ...`. The desktop cannot create workspaces or agents; create them with the CLI, then select them in the desktop. With a workspace selected and the fixture plugin running, the plugin's workspace panel is rendered and its counter button calls the plugin's server RPC through the daemon.
+The desktop has no `--home` flag; it uses `PASEO_HOME`, or `~/.paseo` when that is unset. If a daemon is already running for that home, the desktop connects to it. Otherwise it starts an in-process daemon for that home, which stops when the desktop quits; like upstream's managed launch, that daemon ignores `PASEO_LISTEN` and `PORT` and listens on `config.json` `daemon.listen`, or `127.0.0.1:6767`. When the connection fails, the reason appears in the tooltip of the server icon in the sidebar footer and under Settings → ホスト → デーモン, for example `Disconnected · daemon unreachable: ...`; frames from the daemon that the client cannot use show as `Disconnected · daemon protocol error: ...`. The desktop creates local directory workspaces (新しいワークスペース, a project's "+", or 検索) and Claude agents: type into the composer of a draft 新しいエージェント tab (the tab bar's "+") or of a workspace without agents, pick the model, effort and permission mode below it, and send. With a workspace selected and the fixture plugin running, the tab bar's "+" menu opens the plugin's workspace panel as a tab, and its counter button calls the plugin's server RPC through the daemon. Plugins are managed in Settings (the gear at the bottom of the sidebar) under ホスト → プラグイン.
+
+### External tools and accounts
+
+The daemon, including the in-process daemon the desktop starts, uses tools and logins already on your machine:
+
+- `git` reads each workspace's branch, diff and ahead/behind counts, and runs commit, pull and push when you ask for them.
+- For GitHub checkouts it runs the `gh` CLI (`gh api user`, `gh pr view`, `gh pr list`, `gh api repos/.../pulls`) with your `gh` login to show the PR and its CI checks. Without `gh`, or without a login, workspaces simply show no PR.
+- For the usage meters it reads the Claude Code login, from the macOS Keychain item `Claude Code-credentials` or from `~/.claude/.credentials.json`, and sends that token with `curl` to `https://api.anthropic.com/api/oauth/usage`. The Keychain read can raise a macOS permission prompt. To turn usage off, set `daemon.usage.enabled` to `false` in `config.json`.
+
+See [`docs/compatibility.md`](docs/compatibility.md) for the details.
+
+### 6. Optional: build a macOS app bundle
+
+```sh
+scripts/build_macos.sh        # release → dist/macos/release/Paseo.rs.app
+scripts/build_macos_debug.sh  # debug   → dist/macos/debug/Paseo.rs.app ("Paseo.rs Debug")
+```
+
+Each script builds `paseo-desktop` and `paseo-rs`, assembles an ad-hoc signed `Paseo.rs.app` (replacing only the previous bundle of the same profile), and prints an `open` command for it. They work from any directory, package the binaries Cargo reports for that build (custom target directories work; a non-host `CARGO_BUILD_TARGET`/`build.target` is rejected), and refuse to run if `dist/`, `dist/macos/`, `dist/macos/<profile>/` or the bundle is a symlink. The bundle also contains the CLI at `Paseo.rs.app/Contents/MacOS/paseo-rs`.
+
+- An app opened from Finder has no `PASEO_HOME`, so it uses `~/.paseo`, the same home as upstream Paseo, and connects to a daemon already running there. To keep it isolated, start it from a terminal instead: `PASEO_HOME=/tmp/paseo-rs-demo dist/macos/release/Paseo.rs.app/Contents/MacOS/Paseo.rs`.
+- Finder gives apps only `/usr/bin:/bin:/usr/sbin:/sbin` as `PATH`. Like upstream's desktop app, the bundle's launcher asks your login shell for its `PATH` before it starts `paseo-desktop`, so `claude` in `~/.local/bin`, Homebrew, or an npm global prefix is found. If that fails, set `agents.providers.claude.command` in `config.json` to the absolute path of `claude`.
+- Rune's headless flags (`--scene`, `--tree`, `--snap`, ...) exist only in the debug bundle.
+
+See [`docs/development.md`](docs/development.md#macos-app-bundles) for details.
 
 ## CLI command map
 
@@ -156,7 +181,7 @@ The CLI binary is named `paseo-rs` and the desktop binary is named `paseo-deskto
 - [`docs/architecture.md`](docs/architecture.md): crate responsibilities and the process/thread model
 - [`docs/compatibility.md`](docs/compatibility.md): pinned references and per-surface host-API status
 - [`docs/known-limitations.md`](docs/known-limitations.md): accepted deviations and user-facing limits
-- [`docs/development.md`](docs/development.md): verification gates, the fake Claude CLI, headless desktop scenes, and test-home rules
+- [`docs/development.md`](docs/development.md): verification gates, the fake Claude CLI, headless desktop scenes, test-home rules, and macOS app bundles
 
 ## License and attribution
 
@@ -164,8 +189,9 @@ This project is licensed under Apache-2.0 (`license = "Apache-2.0"` in the works
 
 Third-party dependencies keep their own licenses:
 
-- Rune (`rune`, from the pinned git revision): MIT, `Copyright (c) 2026 Anomaly`, per the checkout's `LICENSE`. The Rune repository also vendors the patched crates listed above; see the Rune repository and its `THIRD_PARTY_NOTICES.md` for their licenses.
+- Rune (`rune` and `rune-kit`, from the pinned git revision): MIT, `Copyright (c) 2026 Anomaly`, per the checkout's `LICENSE`. The Rune repository also vendors the patched crates listed above; see the Rune repository and its `THIRD_PARTY_NOTICES.md` for their licenses.
 - Boa (`boa_engine` 0.22.0): `Unlicense OR MIT`, as declared in its crate metadata.
 - Oxc (the `oxc_*` 0.161.0 crates listed above): MIT, as declared in their crate metadata.
+- Lucide icons (SVG bodies embedded in `crates/desktop/src/icons.rs`): ISC, with the Feather-derived icons also under MIT; the notice is in [`docs/third-party-notices.md`](docs/third-party-notices.md).
 
 For license texts not shipped in those packages, and for all other transitive dependencies, see the corresponding upstream project.

@@ -26,6 +26,7 @@ Tests must never read or write the developer's real `~/.paseo`.
 - Worktree tests (`crates/daemon/tests/worktree_sessions.rs`, `crates/cli/tests/worktree_cli.rs`) run `git init` in a temporary directory, so worktrees are created only under the temporary home.
 - Never write to `tests/fixtures/upstream/**`. Tests that install the plugin fixture copy `tests/fixtures/upstream/plugin-examples/local-plugin` into a temporary directory first.
 - Tests never use the real `claude` binary or a paid API, and never allow a permission request automatically; an allow sent by a test stands in for a user action.
+- Tests that start a daemon or a desktop bridge pass offline integrations, so they never reach the developer's `gh` login, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_integrations`) with a nonexistent or fake `gh` program and a `ClaudeUsageBackend` without a login, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/sidebar_git.rs` do. `start_daemon` and `BridgeOptions::default` (and `for_home`) use the real integrations. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
 
 When adding an integration test, create the temporary home explicitly; do not rely on ambient environment variables.
 
@@ -58,8 +59,9 @@ How tests find and use it:
 }
 ```
 
-- `PASEO_FAKE_CLAUDE_SCRIPT` selects a scripted scenario (for example `stream`, `permission-allow`, `interrupt`, `early-eof`, `malformed`, `nonzero-exit`).
-- `PASEO_FAKE_CLAUDE_RECORD_DIR` makes the fake write what it received (`argv.json`, `cwd.txt`, `env.json`, `stdin.jsonl`) for assertions.
+- `PASEO_FAKE_CLAUDE_SCRIPT` selects a scripted scenario (for example `stream`, `permission-allow`, `interrupt`, `early-eof`, `malformed`, `nonzero-exit`, or `controls-unsupported` / `controls-silent`, which reject or never answer `set_model`, `set_permission_mode` and `apply_flag_settings`).
+- `PASEO_FAKE_CLAUDE_RECORD_DIR` makes the fake write what it received (`argv.json`, `cwd.txt`, `env.json`, `stdin.jsonl`, and `controls.jsonl` with each session-configuration request and the resulting model, permission mode and flag settings) for assertions.
+- `PASEO_FAKE_CLAUDE_REPLY` replaces the streamed reply's text ("Hello world" by default; an empty value keeps it). It is streamed as two `text_delta` chunks split after its first line, so a test can stream a Markdown reply.
 - `PASEO_FAKE_CLAUDE_CANCEL_SYNC_DIR`, `PASEO_FAKE_CLAUDE_CHUNK_MODE`, `PASEO_FAKE_CLAUDE_HOLD_MS`, `PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS`, `PASEO_FAKE_CLAUDE_INITIALIZE_ID`, and `PASEO_FAKE_CLAUDE_PARTIAL` control timing, output chunking, cancellation synchronization, and initialization edge cases. The fake's source is the authoritative reference.
 
 The fake emits partial `stream_event` frames according to the script and `PASEO_FAKE_CLAUDE_PARTIAL`, whether or not `--include-partial-messages` was passed, so streaming output alone does not prove a launch flag. Tests that check launch arguments read the recorded `argv.json`; `crates/daemon/tests/agent_resume.rs` does this for `--include-partial-messages` and for `--resume <saved session id>` after a daemon restart on the same temporary home. The fake cannot produce Claude's `No conversation found with session ID` result, so that path has unit tests only.
@@ -71,12 +73,19 @@ The fake implements only the scripted cases the tests need. Running against a re
 `paseo-desktop` registers these deterministic scenes with Rune's headless tooling (`crates/desktop/src/scenes.rs`):
 
 - `default`
-- `session-streaming`
+- `session-streaming` (a reply streaming, with the composer's Fast and Ultracode toggles on)
+- `timeline-tools` (the top of the default turn, a tool-call summary expanded with an edit's diff open)
 - `pending-permission`
 - `plugin-counter`
 - `live-plugin-panel`
 - `disconnected`
 - `visible-error`
+- `settings` (Settings on 一般)
+- `settings-plugins` (Settings → プラグイン, with a failed plugin and a log tail)
+- `history` (履歴 beside the sidebar)
+- `command-center` (the 検索 overlay, ⌘K)
+- `composer-attachments` (the composer with a typed prompt, an image thumbnail and an uploaded file)
+- `model-menu` (the composer's model selector open above it)
 
 List them:
 
@@ -105,13 +114,141 @@ Headless runs use the mock scene state only: the live bridge is not installed, s
 `cargo test -p paseo-desktop --locked` drives the same Rune tooling in-process through `rune::App::args(..).try_run()`, so no manual step is needed:
 
 - **Element tree and accessibility**: unit tests in `crates/desktop/src/tests.rs` render every scene with `rune::Runtime` and check keys, roles, labels, and accessibility state.
-- **Scripted input** (`tests::script_replay` in `crates/desktop/src/tests.rs`): Rune's `--script` runner replays the JSON fixtures in `crates/desktop/tests/fixtures/scripts/` and `tests/fixtures/ui/primary_flow.json` against a scene. Rune does the hit testing, focus, and key routing; the tests do not call handlers directly. Each test checks the `--tree` and `--tree-at mark:NAME` element dumps, plus a copy of the final state taken by an observing `AppSpec::poll` hook that wraps the real `live::poll`. The scripts cover typing and pressing Enter in the composer, approving and denying a permission card, the primary navigation → prompt → interrupt → counter flow, pressing the `live-plugin-panel` counter, and reloading a plugin from the plugin settings pane. For the live-mode scripts, an in-memory channel stands in for the bridge, so no thread or daemon is started. For the counter, a later panel render (revision 2, handler 2) is delivered mid-script. The test then asserts that each press sends `DispatchPluginUiEvent` with the revision and handler id of the tree on screen at that moment. For the reload (`plugin_settings_reload.json`), the script selects `local-example` in the settings pane and taps its Reload control. The test asserts that the UI sends one `ReloadPlugin` for that id and shows the reload as in progress with the plugin's controls disabled. It then feeds the bridge's reload result, a refreshed plugin list, and the restarted runtime's panel through the channel. The final tree must show `Reload succeeded`, the refreshed version, and the panel's first render. The settings pane does not show whether the previous runtime's cleanup ran, so that is not checked in the tree.
-- **PNG snapshots** (`crates/desktop/tests/headless_snapshots.rs`): every registered scene is rendered offscreen with `--snap --scale 1` (1280×800). The test checks the PNG signature and IHDR by hand, decodes the image, and checks that it is not blank. It then compares the image against `crates/desktop/tests/golden/<scene>.png`. A pixel counts as different when a channel differs by more than 16; at most 0.02% of pixels may differ. A failing render is written to `$CARGO_TARGET_TMPDIR/paseo-desktop-snapshots/`.
+- **Scripted input** (`tests::script_replay` in `crates/desktop/src/tests.rs`): Rune's `--script` runner replays the JSON fixtures in `crates/desktop/tests/fixtures/scripts/` and `tests/fixtures/ui/primary_flow.json` against a scene. Rune does the hit testing, focus, and key routing; the tests do not call handlers directly. Each test checks the `--tree` and `--tree-at mark:NAME` element dumps, plus a copy of the final state taken by an observing `AppSpec::poll` hook that wraps the real `live::poll`. The scripts cover typing and pressing Enter in the composer, approving and denying a permission card, the primary navigation → prompt → interrupt → counter flow, pressing the `live-plugin-panel` counter, and reloading a plugin from the Settings page. For the live-mode scripts, an in-memory channel stands in for the bridge, so no thread or daemon is started. For the counter, a later panel render (revision 2, handler 2) is delivered mid-script. The test then asserts that each press sends `DispatchPluginUiEvent` with the revision and handler id of the tree on screen at that moment. For the reload (`plugin_settings_reload.json`), the script opens Settings from the sidebar footer, goes to ホスト → プラグイン, selects `local-example` and taps its Reload control. The test asserts that the UI sends one `ReloadPlugin` for that id and shows the reload as in progress with the plugin's controls disabled. It then feeds the bridge's reload result, a refreshed plugin list, and the restarted runtime's panel through the channel. At the `reloaded` mark the Settings page must show `Local example を再読み込みしました` and the refreshed version; the script then taps 戻る, and the plugin panel tab, still open, must show the restarted runtime's first render. The Settings page does not show whether the previous runtime's cleanup ran, so that is not checked in the tree.
+- **Live end to end** (`crates/desktop/src/live_e2e_tests.rs`): starts the paseo-rs daemon in a temporary `PASEO_HOME` on a free port with the fake Claude (script `interrupt`, a Markdown `PASEO_FAKE_CLAUDE_REPLY`), creates a workspace for a git checkout on a feature branch with uncommitted changes, and drives the real view, `live::poll` and the bridge with Rune's hit testing: the sidebar row's branch and diff stat, selecting the workspace, a new 新しいエージェント tab whose model, effort, mode and Fast choices create an agent (checked in the fake's `argv.json` and `controls.jsonl`), the prompt's user row, interrupt, live effort, mode, Ultracode, Fast and model changes (the exact `controls.jsonl` sequence), a dropped PNG sent with a message (an image block in `stdin.jsonl`), and the streamed Markdown reply drawn as heading, list, table and code. It needs `git` and the fake binary and skips without the fake.
+- **PNG snapshots** (`crates/desktop/tests/headless_snapshots.rs`): every registered scene is rendered offscreen with `--snap --scale 1` (1280×800) in the dark theme (Rune's headless default), with the app's titlebar and `--chrome` drawing the macOS traffic lights; `default`, `timeline-tools` and `settings-plugins` are also rendered with `--theme light` as `<scene>-light.png`. The test checks the PNG signature and IHDR by hand, decodes the image, and checks that it is not blank. It then compares the image against `crates/desktop/tests/golden/<scene>.png`. A pixel counts as different when a channel differs by more than 16; at most 0.02% of pixels may differ. A failing render is written to `$CARGO_TARGET_TMPDIR/paseo-desktop-snapshots/`.
 
-Rune renders headless frames on a virtual clock with its bundled Inter font, and on the machine that produced the goldens repeated runs are byte-identical. Another GPU or driver may anti-alias differently. After an intentional UI change, or on a machine whose GPU renders outside the tolerance, regenerate the goldens and look at every changed PNG before committing it:
+Rune renders headless frames on a virtual clock. The scenes use the app's own font setup (`paseo_desktop::spec()` and `paseo_desktop::app()`): Inter for Latin text, Hiragino Kaku Gothic ProN for Japanese, and on macOS CoreText with font smoothing off (upstream's `-webkit-font-smoothing: antialiased`). On the machine that produced the goldens repeated runs are byte-identical. Another GPU or driver may anti-alias differently. After an intentional UI change, or on a machine whose GPU renders outside the tolerance, regenerate the goldens and look at every changed PNG before committing it:
 
 ```sh
 PASEO_UPDATE_GOLDEN=1 cargo test -p paseo-desktop --locked --test headless_snapshots
 ```
 
 These tests need a GPU adapter for Rune's offscreen renderer (Metal on macOS). When Rune's `try_run` fails because the host has no wgpu adapter at all (its error starts with `no GPU adapter:`), the scripted-input and PNG snapshot tests print a `skipping ...: Rune found no GPU adapter ...` line and pass, like the daemon tests that skip without the fake Claude binary. Any other Rune error, including a `WGPU_ADAPTER_NAME` that matches no adapter, still fails. On a machine or CI runner that has a GPU, set `PASEO_REQUIRE_GPU_TESTS=1` to turn that skip into a failure. They also need Rune's tooling, which only debug-assertion builds have here, so they fail under `cargo test --release`.
+
+## Upstream daemon interop check (opt-in)
+
+The automated suite runs the desktop and CLI only against the Rust daemon. `crates/desktop/tests/upstream_interop.rs` runs the desktop bridge against a real upstream (TypeScript) Paseo daemon; it was last run against upstream `0.20.3` (the `Paseo.app` release). It is skipped unless `PASEO_RS_UPSTREAM_PASEO_HOME` is set. When it runs, it checks that:
+
+- the bridge connects and receives the bootstrap workspace/agent directory and the plugin list, and at no point reports a disconnect or an error;
+- a `workspace_update` for a workspace the test creates reaches the bridge under the subscription id the daemon assigned (a client-chosen subscription id fails with upstream's `Subscription IDs are assigned by the host`);
+- the daemon accepts an `agent.timeline.set_subscription.request` (for an agent id that does not exist) and a `session.events.set_subscription.request`, answers each with its own subscription id, echoes their `subscription.release.request`, and sends no frame the client cannot decode;
+- when the daemon's `config.json` points the Claude provider at `paseo-agent-fake-claude` (see below), a `stream` agent's assistant text reaches the bridge for the selected agent, and a `permission-allow` agent's permission request reaches the bridge, is approved through it, and resolves. A modern daemon delivers these only through the bridge's owned timeline and session-event subscriptions. Without that config this part is skipped, so the real Claude CLI is never started.
+
+The test creates workspaces and agents on that daemon, so use a disposable daemon with its own temporary home and a free loopback port. Never use the default home or port 6767. The test refuses `~/.paseo`.
+
+To run agents without the real Claude CLI or an account, write the temporary home's `config.json` before starting the daemon. Upstream starts the configured command through the Claude Agent SDK, and the fake answers that launch, but two upstream behaviours need a setting:
+
+- `daemon.tools.enabled: false`: otherwise upstream passes its own MCP tools in the `initialize` request, and the SDK ends the session because the fake's `initialize` reply has no `mcp_servers_applied` field (`This Claude Code (version 2.1.326) is too old to read MCP servers ...`).
+- `PASEO_FAKE_CLAUDE_ALLOW_BYPASS_LAUNCH_FLAG=1` in the provider `env`: upstream launches every Claude query with `--allow-dangerously-skip-permissions`, which the fake otherwise rejects because paseo-rs must never pass it.
+
+The other providers are disabled so that upstream does not start their CLIs, and `HOME`/`CLAUDE_CONFIG_DIR` keep the fake away from the real home. The fake binary lives in Cargo's target directory, which is not necessarily `./target` (see `target_directory` in `cargo metadata --format-version 1 --no-deps`). With upstream's app bundle installed:
+
+```sh
+cargo build -p paseo-agent --bins --locked
+target_dir=$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+home=$(mktemp -d); mkdir -p "$home/fakehome/claude"
+cat > "$home/config.json" <<EOF
+{
+  "daemon": { "tools": { "enabled": false } },
+  "agents": { "providers": {
+    "claude": {
+      "command": ["$target_dir/debug/paseo-agent-fake-claude"],
+      "env": { "PASEO_FAKE_CLAUDE_SCRIPT": "stream", "PASEO_FAKE_CLAUDE_ALLOW_BYPASS_LAUNCH_FLAG": "1",
+               "HOME": "$home/fakehome", "CLAUDE_CONFIG_DIR": "$home/fakehome/claude" }
+    },
+    "codex": { "enabled": false }, "copilot": { "enabled": false }, "opencode": { "enabled": false },
+    "pi": { "enabled": false }, "omp": { "enabled": false }
+  } }
+}
+EOF
+HOME=$home/fakehome PASEO_HOME=$home PASEO_LISTEN=127.0.0.1:<free port> PASEO_RELAY_ENABLED=false \
+  PASEO_WEB_UI_ENABLED=false PASEO_DICTATION_ENABLED=false PASEO_VOICE_MODE_ENABLED=false \
+  /Applications/Paseo.app/Contents/Resources/bin/paseo daemon run --home "$home"
+# in another terminal
+PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-desktop --locked --test upstream_interop
+PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-cli --locked --test composer_interop
+PASEO_RS_UPSTREAM_PASEO_HOME=$home cargo test -p paseo-desktop --locked --lib live_e2e_tests::live_desktop_drives_an_upstream_daemon
+```
+
+`live_desktop_drives_an_upstream_daemon` runs the desktop's live end-to-end scenario (see [Automated headless tests](#automated-headless-tests)) against that daemon; it skips unless the provider command is the fake. To check everything it checks against our daemon, add these to the Claude provider's `env`: `"PASEO_FAKE_CLAUDE_SCRIPT": "interrupt"` (the first turn stays open until the desktop interrupts it), `"PASEO_FAKE_CLAUDE_RECORD_DIR": "$home/record"` (the recorded argv, controls and prompts) and `"PASEO_FAKE_CLAUDE_REPLY"` set to the test's `MARKDOWN_REPLY` text (the Markdown checks); without them those parts are skipped. Agents of the other two tests set their own script and reply through `agent.create`'s `env`. Upstream reports the Claude provider as `loading` for a few seconds after it starts; the desktop asks for the snapshot again until it is ready.
+
+`composer_interop` runs the composer flow (provider snapshot and model list, option controls, a file upload, an agent created with a model, mode, thinking option and an uploaded image, then `set_agent_mode`/`set_agent_model`/`set_agent_thinking` and `agent.config.apply`) against that daemon and the paseo-rs daemon, and checks the fake's recorded argv, content blocks and `controls.jsonl` are the same for both. Upstream's Claude model discovery fails against the fake, so it lists the same models as paseo-rs (no Mythos).
+
+The test sets `PASEO_FAKE_CLAUDE_SCRIPT` per agent through `agent.create`'s `env`, which upstream layers over the provider `env`. Agents the CLI creates get the provider's script, so to see the CLI's permission path, restart the daemon with `"PASEO_FAKE_CLAUDE_SCRIPT": "permission-allow"`.
+
+The bridge finds the daemon through `$home/paseo.pid`, like the desktop app does with `~/.paseo`, and does not start a daemon itself. Check the CLI against the same daemon with its own temporary home, for example:
+
+```sh
+export PASEO_HOME=$(mktemp -d)
+paseo-rs --host 127.0.0.1:<free port> daemon status
+paseo-rs --host 127.0.0.1:<free port> workspace create && paseo-rs --host 127.0.0.1:<free port> workspace ls
+paseo-rs --host 127.0.0.1:<free port> agent run --timeout 30 "say hello"   # prints the fake's "Hello world"
+paseo-rs --host 127.0.0.1:<free port> agent send --timeout 30 <id> "again"
+paseo-rs --host 127.0.0.1:<free port> agent wait --timeout 30 <id>
+paseo-rs --host 127.0.0.1:<free port> agent ls
+```
+
+With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 1) and print the pending request, and `agent stop` interrupts the agent. Expected warnings in the upstream daemon log, all caused by the fake: `Claude model discovery failed` (model discovery starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
+
+## macOS app bundles
+
+To try the desktop app like a normal Mac app, build a bundle:
+
+```sh
+scripts/build_macos.sh        # release
+scripts/build_macos_debug.sh  # debug
+```
+
+Both scripts are thin wrappers around `scripts/lib/macos_app.sh`. They run only on macOS, can be started from any directory, and take no arguments. Each one:
+
+1. refuses to run if `dist/`, `dist/macos/`, `dist/macos/<profile>/` or the bundle path is a symlink, so it never creates or deletes a bundle outside the repository;
+2. reads Cargo's target directory and the workspace version with `cargo metadata --format-version 1 --no-deps --locked` (parsed with the stock `plutil`);
+3. runs `cargo build --locked --message-format=json-render-diagnostics -p paseo-desktop -p paseo-cli` (plus `--release` for the release script) from the workspace root and takes the `paseo-desktop` and `paseo-rs` paths from Cargo's `compiler-artifact` messages (each candidate line parsed with `plutil`), so a custom `build.target-dir` or `CARGO_TARGET_DIR` works and only binaries of this build are packaged. An explicit target (`CARGO_BUILD_TARGET` or `build.target`) must be the host triple from `rustc -vV`; any other target is rejected;
+4. deletes the previous bundle of the same profile only, then assembles `dist/macos/<profile>/Paseo.rs.app` (`dist/` is git-ignored);
+5. ad-hoc signs the bundle, or signs it with `PASEO_RS_CODESIGN_IDENTITY` when set, and checks it with `codesign --verify --deep --strict`;
+6. prints the bundle path and an `open` command.
+
+Bundle contents:
+
+| Path | Content |
+| --- | --- |
+| `Contents/Info.plist` | `CFBundleIdentifier` `dev.paseo-rs.desktop` (debug: `dev.paseo-rs.desktop.debug`), distinct from upstream Paseo's `sh.paseo.desktop`; name `Paseo.rs` (debug: `Paseo.rs Debug`); version from the workspace version; `LSMinimumSystemVersion` `13.0` (the value Rune's own bundler uses); `NSHighResolutionCapable` |
+| `Contents/MacOS/Paseo.rs` | launcher script (`CFBundleExecutable`), copied from `scripts/lib/macos_app_launcher.sh` |
+| `Contents/MacOS/paseo-desktop` | the Rune desktop binary |
+| `Contents/MacOS/paseo-rs` | the CLI, usable as `Paseo.rs.app/Contents/MacOS/paseo-rs ...` |
+| `Contents/PkgInfo`, `Contents/Resources/` | standard bundle files; there is no app icon yet |
+
+The bundles are for local use: built for the host architecture, not notarized, and without the hardened runtime.
+
+### State home
+
+An app opened from Finder or the Dock gets no `PASEO_HOME`, so it uses `~/.paseo`, the same state home as upstream Paseo. If a daemon (upstream's or paseo-rs's) is already running for that home, the desktop connects to it; otherwise it starts an in-process daemon there. To try the app against a throwaway home, run the launcher from a terminal:
+
+```sh
+PASEO_HOME=/tmp/paseo-rs-demo dist/macos/debug/Paseo.rs.app/Contents/MacOS/Paseo.rs
+```
+
+### Claude CLI and `PATH`
+
+Apps started by Finder inherit launchd's `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so a `claude` installed in `~/.local/bin`, `/opt/homebrew/bin`, or an npm global prefix would not be found. Upstream's desktop app copies the login shell's environment at startup (`packages/desktop/src/login-shell-env.ts`). The bundle's launcher does the same for `PATH` only, without changes to the Rust code:
+
+- The shell is `$SHELL`, else the account's login shell from `dscl`, else `/bin/zsh`.
+- It runs the shell as an interactive login shell (`-i -l -c`), so `PATH` set in `~/.zshrc` or `~/.bashrc` is seen, and if that fails, as a non-interactive login shell (`-l -c`). This is the same order as upstream. csh/tcsh and PowerShell get upstream's argument forms.
+- stdin is `/dev/null`, and the shell's stdout and stderr are discarded, so output from shell startup files is never stored. The probe command run by the shell writes `PATH` between random markers into a per-attempt file in a private temporary directory; only the file of an attempt that exited successfully is read.
+- The whole lookup is bounded by `PASEO_SHELL_ENV_TIMEOUT_MS` (default `30000`, the same variable and default as upstream); the first attempt gets half of it.
+- Each attempt runs in a new session (the stock `/usr/bin/perl` calls `setsid` and then execs the shell; without it, Bash job control still gives the attempt its own process group). On timeout the whole process group gets `SIGTERM` and then `SIGKILL`, so commands started by startup files do not outlive the attempt.
+- On any failure the inherited `PATH` is kept and a `[paseo-rs launcher]` warning goes to stderr. The launcher then `exec`s `paseo-desktop` with all arguments unchanged.
+- The resolved `PATH` only reaches the in-process daemon the app starts itself. If the app connects to a daemon that was already running for the same home, that daemon keeps its own `PATH`.
+
+If `claude` is still not found, set `agents.providers.claude.command` in `$PASEO_HOME/config.json` to a single-element array with the absolute path of `claude` (see [Fake Claude CLI](#fake-claude-cli) for the format).
+
+### Headless flags
+
+Rune's headless tooling (`--list-scenes`, `--scene`, `--tree`, `--snap`, `--script`, ...) only exists in debug-assertion builds, so only the debug bundle has it. It works through the launcher too, for example:
+
+```sh
+dist/macos/debug/Paseo.rs.app/Contents/MacOS/Paseo.rs --scene default --snap /tmp/paseo-default.png
+```
+
+The release bundle is built without Rune's tooling, so use the debug bundle for headless scenes.

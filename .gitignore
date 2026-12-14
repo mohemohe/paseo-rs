@@ -3,6 +3,9 @@
 **/*.rs.bk
 *.pdb
 
+# macOS app bundles from scripts/build_macos*.sh
+/dist/
+
 # macOS metadata
 .DS_Store
 ._*
