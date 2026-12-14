@@ -5715,3 +5715,34 @@ fn malformed_activity_log_frames_are_rejected() {
         assert!(!error.unknown_variant, "{label}: {}", error.message);
     }
 }
+
+#[test]
+fn workspace_creation_key_is_optional_and_counts_utf16_units() {
+    let mut frame = fixture_value("workspace_create_request.json");
+    assert!(decode_ws_inbound(&frame.to_string()).is_ok());
+    for key in [
+        Value::Null,
+        json!(""),
+        json!("a".repeat(513)),
+        json!("😀".repeat(257)),
+    ] {
+        frame["message"]["idempotencyKey"] = key;
+        assert!(decode_ws_inbound(&frame.to_string()).is_err());
+    }
+    for key in ["x".to_owned(), "  ".to_owned(), "😀".repeat(256)] {
+        frame["message"]["idempotencyKey"] = json!(key);
+        let decoded = decode_ws_inbound(&frame.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), frame);
+    }
+}
+
+#[test]
+fn agent_directory_search_fields_are_optional_nonnull_strings() {
+    let wire =
+        json!({"query":" model ", "workspaceId":"ws", "cwd":"~/src", "thinkingOptionId":null});
+    let filter: AgentDirectoryFilter = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(filter).unwrap(), wire);
+    for field in ["query", "workspaceId", "cwd"] {
+        assert!(serde_json::from_value::<AgentDirectoryFilter>(json!({(field):null})).is_err());
+    }
+}

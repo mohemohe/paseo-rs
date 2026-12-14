@@ -23,6 +23,7 @@ pub(crate) mod worktree;
 
 use super::SharedRegistries;
 use super::agent::{AgentService, derive_initial_agent_title};
+use super::text_match::{MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -143,6 +144,7 @@ pub(crate) struct EntrySortValues {
     pub id: String,
     pub status_priority: Value,
     pub activity_at: Value,
+    pub match_rank: Option<u8>,
     pub name: Value,
     pub project_id: Value,
 }
@@ -650,13 +652,9 @@ async fn fan_out_upsert(
         if Some(subscriber.connection_id) == creator_connection {
             creator_has_subscription = true;
         }
-        let matches = matches_workspace_filter(
-            &descriptor.id,
-            &descriptor.project_id,
-            descriptor.background == Some(true),
-            &descriptor.name,
-            subscriber.filter.as_ref(),
-        );
+        let matches = WorkspaceFilter::new(subscriber.filter.as_ref())
+            .evaluate(descriptor)
+            .is_some();
         // Upstream `emitWorkspaceUpdateBatch`: a workspace that stops matching
         // is removed from a subscriber that was shown it, and skipped otherwise.
         let payload = if matches {
@@ -678,11 +676,17 @@ async fn fan_out_upsert(
         } else {
             continue;
         };
+        let frame = paseo_protocol::WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceUpdate {
+                payload: Box::new(payload),
+            },
+        };
         let sent = subscriber
             .ctx
-            .send_session(SessionOutboundMessage::WorkspaceUpdate {
-                payload: Box::new(payload),
-            })
+            .subscription_outbound(&subscriber.registration_id)
+            .send_text(
+                paseo_protocol::encode_ws_outbound(&frame).expect("workspace update serializes"),
+            )
             .await;
         if sent {
             visibility.push((subscriber.registration_id.clone(), matches));
@@ -815,8 +819,8 @@ impl WorkspaceUpdatePublisher {
                 return None;
             }
             let project = inner.projects.get(&workspace.project_id).ok().flatten();
-            let statuses = crate::services::agent::workspace_statuses(&inner.agents).ok()?;
-            Some(inner.describe_active(&workspace, project.as_ref(), &statuses))
+            let activity = WorkspaceActivity::load(&inner.agents, [&workspace]).ok()?;
+            Some(inner.describe_active(&workspace, project.as_ref(), &activity))
         })
         .await
         .ok()
@@ -865,6 +869,7 @@ fn merged_subscription_filter(
     if payload.include_background == Some(true) {
         let mut merged = filter.unwrap_or(WorkspaceDirectoryFilter {
             query: None,
+            cwd: None,
             project_id: None,
             id_prefix: None,
             include_internal: None,
@@ -888,41 +893,94 @@ fn creation_intent(payload: &WorkspaceCreateRequestPayload) -> Result<Value, Cre
     Ok(value)
 }
 
-fn matches_workspace_filter(
-    id: &str,
-    project_id: &str,
-    background: bool,
-    name: &str,
-    filter: Option<&WorkspaceDirectoryFilter>,
-) -> bool {
-    if background {
-        let include = filter.and_then(|filter| filter.include_background) == Some(true);
-        let exact_query = filter.and_then(|filter| filter.query.as_deref()) == Some(id);
-        if !include && !exact_query {
-            return false;
+struct WorkspaceFilter<'a> {
+    query: Option<TextQuery>,
+    exact_id: &'a str,
+    cwd: Option<PathBuf>,
+    project_id: Option<&'a str>,
+    include_background: bool,
+}
+
+impl<'a> WorkspaceFilter<'a> {
+    fn new(filter: Option<&'a WorkspaceDirectoryFilter>) -> Self {
+        let exact_id = filter
+            .and_then(|f| f.query.as_deref())
+            .unwrap_or_default()
+            .trim();
+        Self {
+            query: TextQuery::parse(exact_id),
+            exact_id,
+            cwd: filter
+                .and_then(|f| f.cwd.as_deref())
+                .and_then(parse_cwd_filter),
+            project_id: filter
+                .and_then(|f| f.project_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty()),
+            include_background: filter.and_then(|f| f.include_background) == Some(true),
         }
     }
-    let Some(filter) = filter else {
-        return true;
-    };
-    if let Some(project_filter) = filter.project_id.as_deref().map(str::trim)
-        && !project_filter.is_empty()
-        && project_id != project_filter
-    {
-        return false;
-    }
-    if let Some(query) = filter.query.as_deref().map(str::trim)
-        && !query.is_empty()
-    {
-        let query = query.to_lowercase();
-        let matches = id.to_lowercase().contains(&query)
-            || project_id.to_lowercase().contains(&query)
-            || name.to_lowercase().contains(&query);
-        if !matches {
-            return false;
+
+    // A visible row has no match class when the request has no search text.
+    fn evaluate(&self, row: &WorkspaceDescriptor) -> Option<Option<MatchClass>> {
+        if (row.background == Some(true) && !self.include_background && self.exact_id != row.id)
+            || self.project_id.is_some_and(|id| id != row.project_id)
+            || self
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| !path_matches_cwd_filter(cwd, &row.workspace_directory))
+        {
+            return None;
         }
+        let Some(query) = &self.query else {
+            return Some(None);
+        };
+        let mut metadata = Vec::new();
+        if let Some(map) = &row.metadata {
+            if let Some(issues) = map.get("issues") {
+                collect_metadata(issues, 0, &mut metadata);
+            }
+            for (key, value) in map {
+                if key != "issues" {
+                    collect_metadata(value, 0, &mut metadata);
+                }
+            }
+        }
+        let fields = [
+            &row.name,
+            &row.project_display_name,
+            &row.project_id,
+            &row.workspace_directory,
+            &row.id,
+        ]
+        .into_iter()
+        .chain(row.title.as_value())
+        .chain(row.branch.as_value())
+        .chain(row.labels.iter().flatten())
+        .chain(&metadata);
+        query.match_fields(fields.map(String::as_str)).map(Some)
     }
-    true
+}
+
+fn collect_metadata(value: &Value, depth: u8, fields: &mut Vec<String>) {
+    if fields.len() >= 64 {
+        return;
+    }
+    match value {
+        Value::String(s) if !s.trim().is_empty() => fields.push(s.trim().to_owned()),
+        Value::Bool(_) | Value::Number(_) => fields.push(value.to_string()),
+        Value::Array(items) if depth < 2 => {
+            for item in items {
+                collect_metadata(item, depth + 1, fields);
+            }
+        }
+        Value::Object(map) if depth < 2 => {
+            for item in map.values() {
+                collect_metadata(item, depth + 1, fields);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct CreationOutcome {
@@ -1574,16 +1632,37 @@ fn derive_project_key_for_checkout(
     ))
 }
 
+#[derive(Default)]
+struct WorkspaceActivity {
+    statuses: HashMap<String, (paseo_protocol::WorkspaceStatus, String)>,
+    messages: HashMap<String, String>,
+}
+
+impl WorkspaceActivity {
+    fn load<'a>(
+        storage: &AgentStorage,
+        workspaces: impl IntoIterator<Item = &'a WorkspaceRecord>,
+    ) -> std::io::Result<Self> {
+        // Live actors write through to this shared, id-keyed store before publication.
+        let messages = storage.last_user_message_at_by_workspace(
+            workspaces.into_iter().map(|row| &row.workspace_id),
+            std::iter::empty::<&str>(),
+        )?;
+        let statuses = crate::services::agent::workspace_statuses(storage)?;
+        Ok(Self { statuses, messages })
+    }
+}
+
 impl WorkspaceServiceInner {
     fn describe_active(
         &self,
         workspace: &WorkspaceRecord,
         project: Option<&ProjectRecord>,
-        statuses: &HashMap<String, (paseo_protocol::WorkspaceStatus, String)>,
+        activity: &WorkspaceActivity,
     ) -> WorkspaceDescriptor {
         let mut descriptor = describe_workspace_record(workspace, project);
         descriptor.archiving_at = self.archives.archiving_at(&workspace.workspace_id);
-        let contribution = statuses.get(&workspace.workspace_id);
+        let contribution = activity.statuses.get(&workspace.workspace_id);
         if let Some((status, _)) = contribution {
             descriptor.status = *status;
         }
@@ -1604,7 +1683,11 @@ impl WorkspaceServiceInner {
             *previous = (descriptor.status, iso8601_utc_now());
         }
         descriptor.status_entered_at = Some(previous.1.clone());
-        descriptor.last_user_message_at = OptionalNullable::Null;
+        descriptor.last_user_message_at = activity
+            .messages
+            .get(&workspace.workspace_id)
+            .cloned()
+            .map_or(OptionalNullable::Null, OptionalNullable::Value);
         descriptor
     }
 }
@@ -1668,53 +1751,53 @@ fn list_workspaces_blocking(
     // Upstream merges a truthy top-level includeBackground into the listing
     // filter before matching, exactly like the subscription filter.
     let merged_filter = merged_subscription_filter(payload);
-    let filter = merged_filter.as_ref();
+    let filter = WorkspaceFilter::new(merged_filter.as_ref());
+    let mut sort_values = Vec::new();
     let mut entries: Vec<WorkspaceDescriptor> = Vec::new();
-    let statuses = crate::services::agent::workspace_statuses(&inner.agents).map_err(|error| {
-        ListingError::internal(format!("failed to read agent storage: {error}"))
-    })?;
+    let activity =
+        WorkspaceActivity::load(&inner.agents, active.iter().copied()).map_err(|error| {
+            ListingError::internal(format!("failed to read agent storage: {error}"))
+        })?;
     for workspace in &active {
         let project = projects_by_id.get(workspace.project_id.as_str()).copied();
-        let mut descriptor = inner.describe_active(workspace, project, &statuses);
+        let mut descriptor = inner.describe_active(workspace, project, &activity);
         if let Some(snapshot) = inner.git.cached(&workspace.cwd) {
             apply_git_snapshot(&mut descriptor, &snapshot);
         }
-        if matches_workspace_filter(
-            &descriptor.id,
-            &descriptor.project_id,
-            descriptor.background == Some(true),
-            &descriptor.name,
-            filter,
-        ) {
-            entries.push(descriptor);
-        }
+        let Some(class) = filter.evaluate(&descriptor) else {
+            continue;
+        };
+        let recency = [
+            descriptor.last_user_message_at.as_value(),
+            descriptor.updated_at.as_ref(),
+            descriptor.created_at.as_ref(),
+        ]
+        .into_iter()
+        .map(|at| {
+            at.and_then(|value| iso8601_to_unix_ms(value))
+                .unwrap_or_default()
+        })
+        .max()
+        .unwrap_or_default();
+        sort_values.push(EntrySortValues {
+            id: descriptor.id.clone(),
+            match_rank: class.map(MatchClass::rank),
+            status_priority: Value::from(status_priority(descriptor.status)),
+            activity_at: Value::from(recency),
+            name: Value::from(descriptor.name.to_lowercase()),
+            project_id: Value::from(descriptor.project_id.to_lowercase()),
+        });
+        entries.push(descriptor);
     }
 
     let sort = cursor::normalize_sort(payload.sort.clone());
-    let sort_values: Vec<EntrySortValues> = entries
-        .iter()
-        .map(|entry| EntrySortValues {
-            id: entry.id.clone(),
-            status_priority: Value::from(status_priority(entry.status)),
-            // Upstream sorts on Date.parse(activityAt): milliseconds or null.
-            activity_at: entry
-                .activity_at
-                .as_option()
-                .and_then(|value| iso8601_to_unix_ms(value))
-                .map(Value::from)
-                .unwrap_or(Value::Null),
-            name: Value::from(entry.name.to_lowercase()),
-            project_id: Value::from(entry.project_id.to_lowercase()),
-        })
-        .collect();
-
     let mut ordering: Vec<usize> = (0..entries.len()).collect();
     ordering.sort_by(|left, right| {
         cursor::compare_entries(&sort_values[*left], &sort_values[*right], &sort)
     });
 
     if let Some(cursor_token) = payload.page.as_ref().and_then(|page| page.cursor.as_ref()) {
-        let decoded = cursor::decode_cursor(cursor_token.as_str(), &sort)
+        let decoded = cursor::decode_cursor(cursor_token.as_str(), &sort, filter.query.is_some())
             .map_err(|error| ListingError::cursor(error.0))?;
         ordering.retain(|index| {
             cursor::compare_with_cursor(&sort_values[*index], &decoded, &sort)
@@ -1740,10 +1823,8 @@ fn list_workspaces_blocking(
         .map(|index| entries[*index].clone())
         .collect();
 
-    let project_id_filter = filter
-        .and_then(|filter| filter.project_id.as_deref())
-        .map(str::trim);
-    let include_background = filter.and_then(|filter| filter.include_background) == Some(true);
+    let project_id_filter = filter.project_id;
+    let include_background = filter.include_background;
     let empty_projects = if payload
         .page
         .as_ref()

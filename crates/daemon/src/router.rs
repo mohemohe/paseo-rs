@@ -42,6 +42,8 @@ pub(crate) struct OutboundSender {
     frames: mpsc::Sender<OutboundFrame>,
     cancellation: watch::Receiver<bool>,
     close_queued: Arc<AtomicBool>,
+    // Host IDs are unique even when a legacy response ID is reused.
+    owner: Option<(std::sync::Weak<SubscriptionRegistry>, String)>,
 }
 
 impl OutboundSender {
@@ -68,7 +70,7 @@ impl OutboundSender {
             return false;
         }
         let mut cancellation = self.cancellation.clone();
-        let send = self.frames.send(frame);
+        let send = self.frames.reserve();
         let result = time::timeout(OUTBOUND_SEND_TIMEOUT, async {
             tokio::select! {
                 result = send => result.ok(),
@@ -76,7 +78,27 @@ impl OutboundSender {
             }
         })
         .await;
-        matches!(result, Ok(Some(())))
+        let Ok(Some(permit)) = result else {
+            return false;
+        };
+        // Never hold the registry lock while waiting for capacity. Removal
+        // and enqueue share this lock, so release cannot acknowledge first.
+        if let Some((registry, id)) = &self.owner {
+            let Some(registry) = registry.upgrade() else {
+                return false;
+            };
+            let state = registry
+                .state
+                .lock()
+                .expect("subscription registry mutex poisoned");
+            if !state.releases.contains_key(id) {
+                return false;
+            }
+            permit.send(frame);
+        } else {
+            permit.send(frame);
+        }
+        true
     }
 }
 
@@ -89,6 +111,7 @@ pub(crate) fn outbound_channel(
         OutboundSender {
             frames,
             cancellation,
+            owner: None,
             close_queued: Arc::new(AtomicBool::new(false)),
         },
         receiver,
@@ -127,7 +150,14 @@ struct SubscriptionEntry {
 
 #[derive(Default)]
 pub(crate) struct SubscriptionRegistry {
-    releases: Mutex<HashMap<String, SubscriptionEntry>>,
+    state: Mutex<SubscriptionState>,
+}
+
+#[derive(Default)]
+struct SubscriptionState {
+    releases: HashMap<String, SubscriptionEntry>,
+    // Keep the watermark even after release: an older dispatch can still arrive.
+    latest: HashMap<&'static str, u64>,
 }
 
 impl SubscriptionRegistry {
@@ -140,13 +170,21 @@ impl SubscriptionRegistry {
         ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
         legacy: bool,
+        receipt: u64,
+        publish: impl FnOnce(),
     ) -> Vec<SubscriptionReleaseHandle> {
-        let mut releases = self
-            .releases
+        let mut state = self
+            .state
             .lock()
             .expect("subscription registry mutex poisoned");
+        let SubscriptionState { releases, latest } = &mut *state;
         let mut displaced = Vec::new();
         if legacy {
+            let watermark = latest.entry(family).or_default();
+            if receipt < *watermark {
+                return vec![release];
+            }
+            *watermark = receipt;
             let same_slot: Vec<String> = releases
                 .iter()
                 .filter(|(_, entry)| entry.family == family)
@@ -168,16 +206,19 @@ impl SubscriptionRegistry {
         ) {
             displaced.push(previous.release);
         }
+        // Publish only accepted owners, before a concurrent release can remove them.
+        publish();
         displaced
     }
 
     /// Upstream `SessionDelivery.release`: the host-assigned id, or for legacy
     /// sources also the id the client requested.
     fn take(&self, subscription_id: &str, legacy: bool) -> Option<SubscriptionReleaseHandle> {
-        let mut releases = self
-            .releases
+        let mut state = self
+            .state
             .lock()
             .expect("subscription registry mutex poisoned");
+        let releases = &mut state.releases;
         if let Some(entry) = releases.remove(subscription_id) {
             return Some(entry.release);
         }
@@ -196,6 +237,7 @@ impl SubscriptionRegistry {
 /// source receives (upstream `CLIENT_CAPS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliveryCapabilities {
+    pub(crate) background_agents: bool,
     pub(crate) selective_agent_timeline: bool,
     pub(crate) explicit_event_subscriptions: bool,
     pub(crate) timeline_rewind_operations: bool,
@@ -226,6 +268,7 @@ struct OwnedStreams {
 
 #[derive(Clone)]
 pub(crate) struct SessionContext {
+    receipt: u64,
     connection_id: u64,
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
@@ -245,6 +288,7 @@ impl SessionContext {
         disconnect: watch::Receiver<bool>,
     ) -> Self {
         Self {
+            receipt: 0,
             connection_id,
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
@@ -256,9 +300,26 @@ impl SessionContext {
         }
     }
 
+    pub(crate) fn for_request(&self, receipt: u64) -> Self {
+        Self {
+            receipt,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn subscription_outbound(&self, id: &str) -> OutboundSender {
+        let mut outbound = self.outbound();
+        outbound.owner = Some((Arc::downgrade(&self.subscriptions), id.to_owned()));
+        outbound
+    }
+
     /// Records the hello capabilities that shape legacy agent-event delivery.
     pub(crate) fn set_delivery_capabilities(&self, capabilities: DeliveryCapabilities) {
         let _ = self.delivery_capabilities.set(capabilities);
+    }
+
+    pub(crate) fn supports_background_agents(&self) -> bool {
+        self.delivery_capabilities().background_agents
     }
 
     fn delivery_capabilities(&self) -> DeliveryCapabilities {
@@ -339,16 +400,24 @@ impl SessionContext {
         })
     }
 
-    /// Response ids of this source's timeline subscriptions that contain
+    /// Guarded senders and response ids of this source's timeline subscriptions that contain
     /// `agent_id`, one per subscription.
-    pub(crate) fn timeline_subscriptions_for(&self, agent_id: &str) -> Vec<String> {
+    pub(crate) fn timeline_subscriptions_for(
+        &self,
+        agent_id: &str,
+    ) -> Vec<(OutboundSender, String)> {
         self.owned_streams
             .lock()
             .expect("owned streams mutex poisoned")
             .timelines
             .iter()
             .filter(|entry| entry.agent_ids.contains(agent_id))
-            .map(|entry| entry.response_id.clone())
+            .map(|entry| {
+                (
+                    self.subscription_outbound(&entry.id),
+                    entry.response_id.clone(),
+                )
+            })
             .collect()
     }
 
@@ -386,13 +455,28 @@ impl SessionContext {
     /// Response ids of this source's event subscriptions selecting `event`,
     /// one per subscription.
     pub(crate) fn event_subscriptions_for(&self, event: SessionEventSubscription) -> Vec<String> {
+        self.event_deliveries(event)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    pub(crate) fn event_deliveries(
+        &self,
+        event: SessionEventSubscription,
+    ) -> Vec<(OutboundSender, String)> {
         self.owned_streams
             .lock()
             .expect("owned streams mutex poisoned")
             .events
             .iter()
             .filter(|entry| entry.events.contains(&event))
-            .map(|entry| entry.response_id.clone())
+            .map(|entry| {
+                (
+                    self.subscription_outbound(&entry.id),
+                    entry.response_id.clone(),
+                )
+            })
             .collect()
     }
 
@@ -475,8 +559,25 @@ impl SessionContext {
         ids: OwnedSubscriptionIds,
         release: SubscriptionReleaseHandle,
     ) -> Vec<SubscriptionReleaseHandle> {
-        self.subscriptions
-            .register(family, ids, release, !self.owned_subscriptions())
+        self.register_subscription_with_publish(family, ids, release, || {})
+    }
+
+    /// Publication runs synchronously under the registry lock. Only touch the stream table.
+    pub(crate) fn register_subscription_with_publish(
+        &self,
+        family: &'static str,
+        ids: OwnedSubscriptionIds,
+        release: SubscriptionReleaseHandle,
+        publish: impl FnOnce(),
+    ) -> Vec<SubscriptionReleaseHandle> {
+        self.subscriptions.register(
+            family,
+            ids,
+            release,
+            !self.owned_subscriptions(),
+            self.receipt,
+            publish,
+        )
     }
 
     pub(crate) fn take_subscription_release(
@@ -485,6 +586,19 @@ impl SessionContext {
     ) -> Option<SubscriptionReleaseHandle> {
         self.subscriptions
             .take(subscription_id, !self.owned_subscriptions())
+    }
+
+    async fn release_subscription(&self, request_id: String, subscription_id: String) {
+        if let Some(release) = self.take_subscription_release(&subscription_id) {
+            release().await;
+        }
+        self.send_session(SessionOutboundMessage::SubscriptionReleaseResponse {
+            payload: Box::new(SubscriptionReleaseResponsePayload {
+                request_id,
+                subscription_id,
+            }),
+        })
+        .await;
     }
 
     /// Upstream session dispatch failure: a handler that throws answers its
@@ -546,16 +660,16 @@ impl SessionContext {
             "type": "error",
             "content": content,
         });
-        let tags: Vec<Option<String>> = if self.owned_subscriptions() {
-            self.event_subscriptions_for(SessionEventSubscription::ActivityLog)
+        let tags: Vec<_> = if self.owned_subscriptions() {
+            self.event_deliveries(SessionEventSubscription::ActivityLog)
                 .into_iter()
-                .map(Some)
+                .map(|(sender, id)| (sender, Some(id)))
                 .collect()
         } else {
-            vec![None]
+            vec![(self.outbound(), None)]
         };
         let mut sent = true;
-        for tag in tags {
+        for (sender, tag) in tags {
             if let (Some(subscription_id), Some(fields)) = (tag, payload.as_object_mut()) {
                 fields.insert(
                     "subscriptionId".to_owned(),
@@ -569,7 +683,7 @@ impl SessionContext {
                     "payload": payload,
                 },
             });
-            sent &= self.outbound.send_text(response.to_string()).await;
+            sent &= sender.send_text(response.to_string()).await;
         }
         sent
     }
@@ -870,16 +984,7 @@ pub(crate) async fn dispatch(
             request_id,
             subscription_id,
         } => {
-            if let Some(release) = ctx.take_subscription_release(&subscription_id) {
-                release().await;
-            }
-            ctx.send_session(SessionOutboundMessage::SubscriptionReleaseResponse {
-                payload: Box::new(SubscriptionReleaseResponsePayload {
-                    request_id,
-                    subscription_id,
-                }),
-            })
-            .await;
+            ctx.release_subscription(request_id, subscription_id).await;
         }
         SessionInboundMessage::LegacyAgentCreate(payload) => {
             services
@@ -1396,6 +1501,85 @@ mod subscription_ownership_tests {
 
     fn noop_release() -> SubscriptionReleaseHandle {
         Box::new(|| -> SubscriptionReleaseFuture { Box::pin(async {}) })
+    }
+
+    #[tokio::test]
+    async fn reversed_legacy_registration_cleans_up_only_the_older_request() {
+        let ctx = test_context(false);
+        for family in ["agents", "workspaces"] {
+            let earlier = ctx.for_request(1);
+            let later = ctx.for_request(2);
+            let new = later.begin_subscription("new", None).unwrap();
+            assert!(
+                later
+                    .register_subscription(family, new.clone(), noop_release())
+                    .is_empty()
+            );
+            let old = earlier.begin_subscription("old", None).unwrap();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let cleanup: SubscriptionReleaseHandle = Box::new(move || {
+                Box::pin(async move {
+                    tx.send(()).unwrap();
+                })
+            });
+            for release in
+                earlier.register_subscription_with_publish(family, old.clone(), cleanup, || {
+                    panic!("published stale subscription")
+                })
+            {
+                release().await;
+            }
+            rx.try_recv().expect("the stale owner was cleaned up");
+            assert!(ctx.take_subscription_release(&old.id).is_none());
+            assert!(ctx.take_subscription_release(&new.id).is_some());
+            assert_eq!(
+                earlier
+                    .register_subscription(family, old, noop_release())
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_recipient_cannot_delay_a_tagged_frame_past_release_ack() {
+        let (_tx, disconnect) = watch::channel(false);
+        let (slow, mut blocked) = outbound_channel(1, disconnect.clone());
+        assert!(slow.send_text("full".into()).await);
+        let (outbound, mut frames) = outbound_channel(4, disconnect.clone());
+        let ctx = SessionContext::new(2, outbound, disconnect);
+        ctx.set_owned_subscriptions(true);
+        let ids = ctx.begin_subscription("subscribe", None).unwrap();
+        let release = ctx.timeline_subscription_release(ids.id.clone());
+        assert!(
+            ctx.register_subscription_with_publish("timelines", ids.clone(), release, || ctx
+                .add_timeline_subscription(&ids, BTreeSet::from(["agent".into()])))
+                .is_empty()
+        );
+        let deliveries = ctx.timeline_subscriptions_for("agent");
+        assert_eq!(deliveries.len(), 1);
+        let delivery = async {
+            assert!(slow.send_text("first".into()).await);
+            for (sender, tag) in deliveries {
+                sender
+                    .send_text(serde_json::json!({"subscriptionId": tag}).to_string())
+                    .await;
+            }
+        };
+        tokio::pin!(delivery);
+        assert!(futures_util::poll!(&mut delivery).is_pending());
+        ctx.release_subscription("release".into(), ids.id.clone())
+            .await;
+        let Ok(OutboundFrame::Text(ack)) = frames.try_recv() else {
+            panic!("missing ack")
+        };
+        assert!(ack.contains("release") && ack.contains(&ids.id));
+        blocked.recv().await.unwrap();
+        delivery.await;
+        assert!(matches!(
+            frames.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]

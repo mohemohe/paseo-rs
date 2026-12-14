@@ -359,7 +359,8 @@ pub enum BridgeEvent {
     /// The daemon replaced a selected agent's timeline: drop its rows before the refetched
     /// history arrives. Rows of `keep_epoch` are still current and stay, except those at or
     /// below `keep_after` when it is set: they are cached rows a catch-up could not resume from,
-    /// which the refetched contiguous tail replaces.
+    /// which the refetched contiguous tail replaces. On a same-epoch rollback no cached row
+    /// is safe to keep. Live rows past the new end are replayed after the tail.
     AgentTimelineReset {
         agent_id: String,
         keep_epoch: Option<String>,
@@ -751,6 +752,38 @@ impl DirectoryRetry {
     }
 }
 
+/// Live rows received while a resume read is outstanding. A restored database can reuse
+/// positions still in the dedup set, so keep these separately until the reply rules that out.
+#[derive(Default)]
+struct TimelineRead {
+    resume_epoch: Option<String>,
+    live: BTreeMap<u64, Arc<TimelineEntry>>,
+}
+
+impl TimelineRead {
+    /// A restored timeline can reuse the ids of cached rows. Invalidate the old positions
+    /// and queue only live rows received during this read, in sequence order, after its tail.
+    fn rollback(self, directory: &mut DirectoryState, agent_id: &str, epoch: &str, end: u64) {
+        directory.seen_stream_positions.remove(agent_id);
+        directory
+            .shown
+            .catch_up
+            .insert(agent_id.to_owned(), Some(end));
+        directory.shown.note_history_seq(agent_id, epoch, end);
+        for (seq, entry) in self.live {
+            if seq > end {
+                remember_stream_position(directory, agent_id, Some(epoch), Some(seq));
+                directory.shown.note_live_seq(agent_id, epoch, seq);
+                directory
+                    .pending_timeline
+                    .entry(agent_id.to_owned())
+                    .or_default()
+                    .push(Arc::unwrap_or_clone(entry));
+            }
+        }
+    }
+}
+
 struct DirectoryState {
     checkouts: BTreeMap<String, CheckoutFacts>,
     workspaces: BTreeMap<String, WorkspaceDescriptor>,
@@ -765,7 +798,7 @@ struct DirectoryState {
     seen_stream_positions: HashMap<String, BTreeSet<(String, u64)>>,
     next_local_timeline_seq: u64,
     /// Agent reads (`FetchAgent`) sent on this connection whose reply has not been handled yet.
-    reads_in_flight: HashMap<String, usize>,
+    reads_in_flight: HashMap<String, VecDeque<TimelineRead>>,
     /// Lent by the bridge for the connection's lifetime.
     shown: ShownTimelines,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
@@ -830,21 +863,60 @@ impl DirectoryState {
         changed
     }
 
-    fn note_read_sent(&mut self, agent_id: &str) {
-        *self.reads_in_flight.entry(agent_id.to_owned()).or_default() += 1;
+    fn note_read_sent(&mut self, agent_id: &str, resume: Option<AgentTimelineCursor>) {
+        self.shown
+            .pin_catch_up(agent_id, resume.as_ref().map(|cursor| cursor.seq));
+        self.reads_in_flight
+            .entry(agent_id.to_owned())
+            .or_default()
+            .push_back(TimelineRead {
+                resume_epoch: resume.map(|cursor| cursor.epoch),
+                ..Default::default()
+            });
     }
 
-    /// The reply (or failure) of one read of the agent was handled. Returns true when no other
-    /// read of the agent is still in flight on this connection.
-    fn note_read_done(&mut self, agent_id: &str) -> bool {
-        match self.reads_in_flight.get_mut(agent_id) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                false
-            }
-            _ => {
-                self.reads_in_flight.remove(agent_id);
-                true
+    /// The control loop answers reads in request order, including failures.
+    fn note_read_done(&mut self, agent_id: &str) -> TimelineRead {
+        let Some(reads) = self.reads_in_flight.get_mut(agent_id) else {
+            return TimelineRead::default();
+        };
+        let read = reads.pop_front().unwrap_or_default();
+        if reads.is_empty() {
+            self.reads_in_flight.remove(agent_id);
+        }
+        read
+    }
+
+    fn remember_during_read(
+        &mut self,
+        agent_id: &str,
+        epoch: &str,
+        seq: u64,
+        entry: &TimelineEntry,
+    ) {
+        let Some(reads) = self.reads_in_flight.get_mut(agent_id) else {
+            return;
+        };
+        // Overlapping reselections share the row, but each read has its own start boundary.
+        let mut shared = None;
+        for read in reads {
+            if read.resume_epoch.as_deref() == Some(epoch) {
+                // Completion metrics reuse the final assistant position with an empty delta.
+                if entry.kind == TimelineKind::Assistant
+                    && entry.body.is_empty()
+                    && !entry.turn_metrics.is_empty()
+                    && let Some(chunk) = read.live.get_mut(&seq)
+                {
+                    Arc::make_mut(chunk)
+                        .turn_metrics
+                        .clone_from(&entry.turn_metrics);
+                    continue;
+                }
+                let row = shared.get_or_insert_with(|| Arc::new(entry.clone()));
+                read.live.insert(seq, Arc::clone(row));
+                if read.live.len() > MAX_REMEMBERED_STREAM_POSITIONS {
+                    read.live.pop_first();
+                }
             }
         }
     }
@@ -929,7 +1001,27 @@ impl DirectoryState {
     }
 }
 
-/// One owned subscription requested on the events connection.
+/// Upstream's default session RPC timeout, also applied when no reply can be correlated.
+const LIVE_SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct PendingSubscription {
+    request_id: String,
+    agent_ids: Vec<String>,
+    deadline: time::Instant,
+}
+
+impl PendingSubscription {
+    fn new(request_id: String, agent_ids: Vec<String>) -> Self {
+        Self {
+            request_id,
+            agent_ids,
+            deadline: time::Instant::now() + LIVE_SUBSCRIPTION_TIMEOUT,
+        }
+    }
+}
+
+/// One accepted subscription on the events connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveSubscription {
     request_id: String,
@@ -963,14 +1055,21 @@ struct LiveSubscriptions {
     timeline_enabled: bool,
     events_enabled: bool,
     timeline_current: Option<LiveSubscription>,
-    timeline_pending: Option<LiveSubscription>,
-    events_pending: Option<String>,
+    timeline_pending: Option<PendingSubscription>,
+    events_pending: Option<PendingSubscription>,
     events_current: Option<LiveSubscription>,
     /// Request ids of `subscription.release.request`s awaiting their echo.
     releases: BTreeSet<String>,
 }
 
 impl LiveSubscriptions {
+    fn expired(&self, now: time::Instant) -> bool {
+        self.timeline_pending
+            .iter()
+            .chain(&self.events_pending)
+            .any(|request| now >= request.deadline)
+    }
+
     fn for_client(client: &DaemonClient) -> Self {
         Self {
             owned: client.owned_subscriptions(),
@@ -992,19 +1091,20 @@ impl LiveSubscriptions {
         let target = self
             .timeline_pending
             .as_ref()
-            .or(self.timeline_current.as_ref());
+            .map(|pending| &pending.agent_ids)
+            .or_else(|| {
+                self.timeline_current
+                    .as_ref()
+                    .map(|current| &current.agent_ids)
+            });
         match target {
-            Some(target) if target.agent_ids == agent_ids => return None,
+            Some(target) if *target == agent_ids => return None,
             None if agent_ids.is_empty() => return None,
             _ => {}
         }
         let request_id = new_request_id();
         let message = paseo_client::timeline_subscription_request(&request_id, agent_ids.clone());
-        self.timeline_pending = Some(LiveSubscription {
-            request_id,
-            agent_ids,
-            subscription_id: None,
-        });
+        self.timeline_pending = Some(PendingSubscription::new(request_id, agent_ids));
         Some(message)
     }
 
@@ -1019,7 +1119,7 @@ impl LiveSubscriptions {
             &DESKTOP_SESSION_EVENTS,
             Some(false),
         )?;
-        self.events_pending = Some(request_id);
+        self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
         Some(message)
     }
 
@@ -1091,9 +1191,12 @@ impl LiveSubscriptions {
                     .is_some_and(|pending| pending.request_id == payload.request_id);
                 if matches_pending {
                     let subscription_id = self.accepted_id(payload.subscription_id.as_ref())?;
-                    if let Some(mut accepted) = self.timeline_pending.take() {
-                        accepted.subscription_id = subscription_id;
-                        let previous = self.timeline_current.replace(accepted);
+                    if let Some(pending) = self.timeline_pending.take() {
+                        let previous = self.timeline_current.replace(LiveSubscription {
+                            request_id: pending.request_id,
+                            agent_ids: pending.agent_ids,
+                            subscription_id,
+                        });
                         if self.owned
                             && let Some(previous_id) =
                                 previous.and_then(|previous| previous.subscription_id)
@@ -1114,7 +1217,11 @@ impl LiveSubscriptions {
                 }
             }
             SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload } => {
-                if self.events_pending.as_deref() == Some(payload.request_id.as_str()) {
+                if self
+                    .events_pending
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == payload.request_id)
+                {
                     let subscription_id = self.accepted_id(payload.subscription_id.as_ref())?;
                     self.events_pending = None;
                     self.events_current = Some(LiveSubscription {
@@ -1157,7 +1264,11 @@ impl LiveSubscriptions {
             self.timeline_enabled = false;
             return Some(LiveRejection::Fallback);
         }
-        if self.events_pending.as_deref() == Some(request_id) {
+        if self
+            .events_pending
+            .as_ref()
+            .is_some_and(|p| p.request_id == request_id)
+        {
             self.events_pending = None;
             self.events_enabled = false;
             return Some(LiveRejection::Fallback);
@@ -1173,7 +1284,10 @@ impl LiveSubscriptions {
         self.timeline_pending
             .as_ref()
             .is_some_and(|pending| pending.request_id == request_id)
-            || self.events_pending.as_deref() == Some(request_id)
+            || self
+                .events_pending
+                .as_ref()
+                .is_some_and(|p| p.request_id == request_id)
             || self.releases.contains(request_id)
     }
 }
@@ -1202,17 +1316,21 @@ struct HistoricalTimelineRow {
     turn_id: Option<String>,
 }
 
+enum HistoryReplacement {
+    /// The newest tail replaces a gap after the old cursor.
+    Gap(u64),
+    /// The host went backwards in the same epoch. Positions past this new end can be reused.
+    Rollback(u64),
+}
+
 /// The tail of an agent's timeline and the wire epoch it was read in. An empty page still
 /// carries its epoch, so a timeline whose rows were all retired is noticed.
 #[derive(Default)]
 struct TimelineHistory {
     epoch: Option<String>,
     rows: Vec<HistoricalTimelineRow>,
-    /// Set when a catch-up could not resume from the shown rows' cursor in this epoch (the host
-    /// rejected it, or more rows followed it than the timeline keeps): `rows` are the newest
-    /// contiguous tail instead, and the shown rows of the epoch up to this seq are dropped so
-    /// no gap is shown between them.
-    replaces_through: Option<u64>,
+    /// Set when a catch-up could not resume from the shown rows' cursor in this epoch.
+    replacement: Option<HistoryReplacement>,
     /// The seq of the read's end cursor in `epoch`: every stream row of the epoch up to it is
     /// accounted for by the read, including rows the host left out of the page.
     end: Option<u64>,
@@ -1254,10 +1372,9 @@ struct ShownTimelines {
     /// The newest stream seq the shown rows of an agent's epoch cover, contiguously from a
     /// history read; a later read resumes after it. Absent until history of the epoch is shown.
     ends: HashMap<String, u64>,
-    /// The end of an agent's shown rows when the bridge last lost its connection, kept until a
-    /// history read bridges the rows the host wrote meanwhile. Live rows that arrive before that
-    /// read advance [`Self::ends`] but must not move the catch-up past the missed rows.
-    catch_up: HashMap<String, u64>,
+    /// Resume point pinned until the last outstanding read succeeds, even across disconnects.
+    /// A pinned `None` means a tail read is still owed, even if an older read has since landed.
+    catch_up: HashMap<String, Option<u64>>,
     /// The workspace each agent was listed under in the directory last sent to the UI. The UI
     /// drops the timeline of an agent that leaves the list (or moves to another workspace), so
     /// the bridge forgets its shown rows too.
@@ -1327,10 +1444,11 @@ impl ShownTimelines {
     fn resume_cursor(&self, agent_id: &str) -> Option<AgentTimelineCursor> {
         Some(AgentTimelineCursor {
             epoch: self.epochs.get(agent_id)?.clone(),
-            seq: *self
+            seq: self
                 .catch_up
                 .get(agent_id)
-                .or_else(|| self.ends.get(agent_id))?,
+                .copied()
+                .unwrap_or_else(|| self.ends.get(agent_id).copied())?,
         })
     }
 
@@ -1339,13 +1457,13 @@ impl ShownTimelines {
     /// agent still waiting for its catch-up keeps the older snapshot.
     fn begin_catch_up(&mut self) {
         for (agent_id, end) in &self.ends {
-            self.catch_up.entry(agent_id.clone()).or_insert(*end);
+            self.catch_up.entry(agent_id.clone()).or_insert(Some(*end));
         }
     }
 
     /// A history read resuming after `seq` was sent: until a read is shown, later reads resume
     /// there too, even after live rows advance the end or the connection drops meanwhile.
-    fn pin_catch_up(&mut self, agent_id: &str, seq: u64) {
+    fn pin_catch_up(&mut self, agent_id: &str, seq: Option<u64>) {
         self.catch_up.entry(agent_id.to_owned()).or_insert(seq);
     }
 
@@ -1373,15 +1491,17 @@ impl ShownTimelines {
         }
     }
 
-    /// Records the seq of a live row shown in `epoch` after history of that epoch was shown.
+    /// Only the next contiguous live row can advance the resume point. History will bridge
+    /// any gap, including when the next read is interrupted by another disconnect.
     fn note_live_seq(&mut self, agent_id: &str, epoch: &str, seq: u64) {
         if self
             .epochs
             .get(agent_id)
             .is_some_and(|shown| shown == epoch)
             && let Some(end) = self.ends.get_mut(agent_id)
+            && seq == end.saturating_add(1)
         {
-            *end = (*end).max(seq);
+            *end = seq;
         }
     }
 
@@ -2231,6 +2351,7 @@ async fn send_subscription(
                 scope: None,
                 include_background: None,
                 filter: None,
+                order: None,
                 sort: None,
                 page: None,
                 subscribe: Some(subscribe),
@@ -2588,10 +2709,9 @@ async fn run_connected(
                             history,
                             history_error,
                         } = *fetch;
-                        // Only the reply of the agent's last read in flight may end its catch-up:
-                        // a newer read may resume from the pinned cursor, and live rows can move
-                        // the end past rows only that read brings.
-                        let last_read = directory.note_read_done(&agent_id);
+                        // Keep the pinned cursor until the last overlapping read succeeds.
+                        let read = directory.note_read_done(&agent_id);
+                        let last_read = !directory.reads_in_flight.contains_key(&agent_id);
                         if generation != directory.shown.generation(&agent_id) {
                             // Read before the agent's timeline was replaced; the refetch that
                             // followed the replacement answers instead.
@@ -2635,19 +2755,23 @@ async fn run_connected(
                             ) {
                                 break 'connected LoopExit::Shutdown;
                             }
-                        } else if let (Some(epoch), Some(through)) =
-                            (history.epoch.clone(), history.replaces_through)
+                        } else if let (Some(epoch), Some(replacement)) =
+                            (history.epoch.as_deref(), history.replacement.as_ref())
                         {
-                            // The catch-up could not resume from the shown rows and read the
-                            // newest tail: drop the cached rows it does not continue, so no gap
-                            // is shown. Live rows that arrived after the cursor stay.
                             directory.shown.restart_end(&agent_id);
+                            let (keep_epoch, through) = match *replacement {
+                                HistoryReplacement::Gap(cursor) => (Some(epoch.to_owned()), cursor),
+                                HistoryReplacement::Rollback(end) => {
+                                    read.rollback(&mut directory, &agent_id, epoch, end);
+                                    (None, end)
+                                }
+                            };
                             if !emit(
                                 events,
                                 waker,
                                 BridgeEvent::AgentTimelineReset {
                                     agent_id: agent_id.clone(),
-                                    keep_epoch: Some(epoch),
+                                    keep_epoch,
                                     keep_after: Some(through),
                                 },
                             ) {
@@ -2657,26 +2781,18 @@ async fn run_connected(
                         if history_error.is_none() && last_read {
                             directory.shown.finish_catch_up(&agent_id);
                         }
-                        if let Some(epoch) = history.epoch.as_deref() {
-                            // History of the epoch is shown from here on; later reads resume.
-                            directory.shown.note_history_seq(&agent_id, epoch, 0);
-                        }
                         let covered = history
                             .covered_through()
                             .map(|(epoch, through)| (epoch.to_owned(), through));
+                        if let Some(epoch) = history.epoch.as_deref() {
+                            directory.shown.note_history_seq(
+                                &agent_id, epoch, covered.as_ref().map_or(0, |(_, end)| *end),
+                            );
+                        }
                         let history: Vec<TimelineEntry> = history
                             .rows
                             .into_iter()
-                            .map(|row| {
-                                for &(start, end) in &row.covered {
-                                    directory.shown.note_history_seq(
-                                        &agent_id,
-                                        &row.epoch,
-                                        start.max(end),
-                                    );
-                                }
-                                historical_timeline_entry(&mut directory, &agent_id, row)
-                            })
+                            .map(|row| historical_timeline_entry(&mut directory, &agent_id, row))
                             .collect();
                         // The agent is listed (checked above), so the directory subscription has
                         // delivered every update since: the snapshot read before this history is
@@ -2878,6 +2994,9 @@ async fn run_connected(
                 }
             }
             _ = command_tick.tick() => {
+                if live.expired(time::Instant::now()) {
+                    break 'connected LoopExit::Disconnected("Daemon subscription timed out".to_owned());
+                }
                 if let Some(message) = sidebar.labels.as_mut().and_then(LabelSubscription::retry)
                     && let Err(error) = events_client.send(message).await
                 {
@@ -3442,7 +3561,7 @@ fn refetch_replaced_timeline(
         })
         .is_ok()
     {
-        directory.note_read_sent(&agent_id);
+        directory.note_read_sent(&agent_id, None);
         // This read answers the selection's request too; no second read of the generation.
         if requested_agent
             .as_ref()
@@ -3484,21 +3603,15 @@ fn request_agent_fetch(
         return;
     }
     let resume = directory.shown.resume_cursor(&agent_id);
-    let resume_seq = resume.as_ref().map(|cursor| cursor.seq);
     if control_commands
         .try_send(ControlCommand::FetchAgent {
             generation,
-            resume,
+            resume: resume.clone(),
             agent_id: agent_id.clone(),
         })
         .is_ok()
     {
-        // Rows after the cursor are missing until this read is shown; a live row that arrives
-        // first must not move a later read (e.g. after a reconnect) past them.
-        if let Some(seq) = resume_seq {
-            directory.shown.pin_catch_up(&agent_id, seq);
-        }
-        directory.note_read_sent(&agent_id);
+        directory.note_read_sent(&agent_id, resume);
         *requested_agent = Some((agent_id, generation));
     }
 }
@@ -4304,7 +4417,12 @@ async fn fetch_timeline_history(
     };
     let replaced = |mut history: TimelineHistory| {
         if history.epoch.as_deref() == Some(resume.epoch.as_str()) {
-            history.replaces_through = Some(resume.seq);
+            let end = history.covered_through().map_or(0, |(_, end)| end);
+            history.replacement = Some(if end < resume.seq {
+                HistoryReplacement::Rollback(end)
+            } else {
+                HistoryReplacement::Gap(resume.seq)
+            });
         }
         history
     };
@@ -4330,6 +4448,16 @@ async fn fetch_timeline_history(
             // The host could not resume from the cursor and answered with its newest tail.
             return Ok(replaced(timeline_page_history(page, Vec::new())));
         }
+        // Some hosts report the shorter window without setting reset. An empty forward
+        // page alone is normal at the head and must not discard the shown rows.
+        if page.window.max_seq < resume.seq
+            || page
+                .end_cursor
+                .as_option()
+                .is_some_and(|end| end.seq < resume.seq)
+        {
+            break;
+        }
         let has_newer = page.has_newer;
         let next = page.end_cursor.as_option().cloned();
         let history = timeline_page_history(page, rows);
@@ -4341,7 +4469,7 @@ async fn fetch_timeline_history(
             _ => return Ok(history),
         }
     }
-    // More rows followed the shown ones than the desktop keeps: show the newest tail instead.
+    // The forward read went backwards or exceeded the page budget. Read a fresh tail.
     match fetch_timeline_page(client, agent_id, AgentTimelineDirection::Tail, None).await? {
         Some(page) => Ok(replaced(timeline_page_history(page, Vec::new()))),
         None => fetch_agent_history(home.to_path_buf(), agent_id.to_owned())
@@ -4442,7 +4570,7 @@ fn timeline_page_history(
     TimelineHistory {
         epoch: Some(epoch).filter(|epoch| !epoch.is_empty()),
         rows,
-        replaces_through: None,
+        replacement: None,
         end,
     }
 }
@@ -4734,7 +4862,7 @@ fn read_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory
     Ok(TimelineHistory {
         epoch: Some(page.epoch.clone()).filter(|epoch| !epoch.is_empty()),
         rows,
-        replaces_through: None,
+        replacement: None,
         end: None,
     })
 }
@@ -5096,20 +5224,14 @@ fn process_session_message(
                     turn_metrics,
                 } => {
                     let turn_metrics = turn_metrics.unwrap_or_default();
-                    if !remember_stream_position(
+                    let duplicate = !remember_stream_position(
                         directory,
                         &payload.agent_id,
                         payload.epoch.as_deref(),
                         payload.seq,
-                    ) && turn_metrics.is_empty()
-                    {
+                    ) && turn_metrics.is_empty();
+                    if duplicate && !directory.reads_in_flight.contains_key(&payload.agent_id) {
                         return true;
-                    }
-                    if let Some(epoch) = payload.epoch.as_deref() {
-                        directory.shown.note_live_epoch(&payload.agent_id, epoch);
-                        if let Some(seq) = payload.seq {
-                            directory.shown.note_live_seq(&payload.agent_id, epoch, seq);
-                        }
                     }
                     let mut entry = timeline_entry(
                         directory,
@@ -5124,6 +5246,18 @@ fn process_session_message(
                         },
                     );
                     entry.turn_metrics = turn_metrics;
+                    if let Some(epoch) = payload.epoch.as_deref() {
+                        if let Some(seq) = payload.seq {
+                            directory.remember_during_read(&payload.agent_id, epoch, seq, &entry);
+                        }
+                        if duplicate {
+                            return true;
+                        }
+                        directory.shown.note_live_epoch(&payload.agent_id, epoch);
+                        if let Some(seq) = payload.seq {
+                            directory.shown.note_live_seq(&payload.agent_id, epoch, seq);
+                        }
+                    }
                     if directory.ready() && directory.agents.contains_key(&payload.agent_id) {
                         return emit(
                             events,
@@ -6824,6 +6958,45 @@ mod live_subscription_tests {
     }
 
     #[test]
+    fn unmatched_replies_leave_both_subscription_deadlines_running() {
+        let mut live = owned();
+        let (request, _) = timeline_request(&mut live, Some("agent-a"));
+        let deadline = live.timeline_pending.as_ref().unwrap().deadline;
+        live.observe(&timeline_response("wrong", Some("other")))
+            .unwrap();
+        assert!(!live.expired(deadline - Duration::from_millis(1)));
+        assert!(live.expired(deadline));
+        live.observe(&timeline_response(&request, Some("sub-a")))
+            .unwrap();
+        assert!(!live.expired(deadline));
+
+        live.events_pending = Some(PendingSubscription::new(id("events-1"), Vec::new()));
+        let deadline = live.events_pending.as_ref().unwrap().deadline;
+        live.observe(&decode(serde_json::json!({
+            "type": "session.events.set_subscription.response",
+            "payload": { "requestId": "wrong", "subscriptionId": "other" },
+        })))
+        .unwrap();
+        assert!(!live.expired(deadline - Duration::from_millis(1)));
+        assert!(live.expired(deadline));
+        assert_eq!(live.reject("events-1"), Some(LiveRejection::Fallback));
+        assert!(!live.expired(deadline));
+    }
+
+    #[test]
+    fn an_interrupted_initial_tail_stays_pinned_across_an_older_reply() {
+        let mut shown = ShownTimelines::default();
+        shown.pin_catch_up("a", None);
+        shown.accept_history_epoch("a", "epoch");
+        shown.note_history_seq("a", "epoch", 3);
+        shown.note_live_seq("a", "epoch", 6);
+        shown.begin_catch_up();
+        assert!(shown.resume_cursor("a").is_none());
+        shown.finish_catch_up("a");
+        assert_eq!(shown.resume_cursor("a").unwrap().seq, 3);
+    }
+
+    #[test]
     fn an_owned_subscribe_response_without_an_id_is_a_protocol_failure() {
         let mut live = owned();
         let (request, _) = timeline_request(&mut live, Some("agent-a"));
@@ -6832,7 +7005,7 @@ mod live_subscription_tests {
             Err(paseo_client::OMITTED_SUBSCRIPTION_ID.to_owned())
         );
 
-        live.events_pending = Some(id("events-1"));
+        live.events_pending = Some(PendingSubscription::new(id("events-1"), Vec::new()));
         let response = decode(serde_json::json!({
             "type": "session.events.set_subscription.response",
             "payload": { "requestId": "events-1" },
@@ -6872,7 +7045,7 @@ mod live_subscription_tests {
         assert!(live.timeline_ready_for("agent-a"));
         assert!(live.timeline_request(Some("agent-b")).is_none());
 
-        live.events_pending = Some(id("events-1"));
+        live.events_pending = Some(PendingSubscription::new(id("events-1"), Vec::new()));
         assert_eq!(live.reject("events-1"), Some(LiveRejection::Fallback));
         assert!(!live.events_enabled);
         assert_eq!(live.reject("unrelated"), None);
@@ -6984,7 +7157,7 @@ mod live_subscription_tests {
     #[test]
     fn session_events_are_routed_by_the_events_subscription_id() {
         let mut live = owned();
-        live.events_pending = Some(id("events-1"));
+        live.events_pending = Some(PendingSubscription::new(id("events-1"), Vec::new()));
         let response = decode(serde_json::json!({
             "type": "session.events.set_subscription.response",
             "payload": { "requestId": "events-1", "subscriptionId": "sub-events" },

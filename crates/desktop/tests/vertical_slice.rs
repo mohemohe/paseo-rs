@@ -336,6 +336,7 @@ async fn subscribe_agent_directory(
             scope: None,
             include_background: None,
             filter: None,
+            order: None,
             sort: None,
             page: Some(PageRequest {
                 limit: PageLimit::new(1).expect("positive page limit"),

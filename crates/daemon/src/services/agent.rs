@@ -1,5 +1,6 @@
 mod catalog;
 mod config;
+mod directory;
 mod fork_context;
 mod history;
 mod prompt;
@@ -8,6 +9,7 @@ mod turn_metrics;
 mod workspace_actions;
 mod workspace_create;
 
+use directory::{DirectoryFilter, effective_thinking, subscriber_accepts};
 pub(crate) use workspace_actions::workspace_statuses;
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 
@@ -49,18 +51,18 @@ use paseo_core::{LosslessJson, Utf16Text};
 use paseo_protocol::{
     AgentActiveTurn, AgentActiveTurnBehavior, AgentCapabilityFlags, AgentCreateFailedStatusLiteral,
     AgentCreateFailedStatusPayload, AgentCreateRequest, AgentCreateResponsePayload,
-    AgentCreatedStatusLiteral, AgentCreatedStatusPayload, AgentDirectoryFilter,
-    AgentDirectoryResponseEntry, AgentMetricTone as WireMetricTone, AgentPermissionRequestPayload,
+    AgentCreatedStatusLiteral, AgentCreatedStatusPayload, AgentDirectoryResponseEntry,
+    AgentMetricTone as WireMetricTone, AgentPageInfo, AgentPermissionRequestPayload,
     AgentPermissionResolvedPayload, AgentPermissionResponse as AgentPermissionResponsePayload,
     AgentSnapshot, AgentStatus, AgentStatusPayload, AgentStreamEvent, AgentStreamPayload,
     AgentTimelineItem, AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
     FetchAgentResponsePayload, FetchAgentTimelineRequestPayload, FetchAgentsRequestPayload,
-    FetchAgentsResponsePayload, NonEmptyString, OptionalNullable, PageInfo, QueuedDeliveryStatus,
+    FetchAgentsResponsePayload, NonEmptyString, OptionalNullable, QueuedDeliveryStatus,
     RequiredNullable, SendAgentMessageRequestPayload, SendAgentMessageResponsePayload,
     SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload,
     SessionEventsSetSubscriptionResponsePayload, SessionInboundMessage, SessionOutboundMessage,
     SetAgentTimelineSubscriptionRequestPayload, SetAgentTimelineSubscriptionResponsePayload,
-    SortDirection, WaitForFinishRequestPayload, WorktreeAction,
+    WaitForFinishRequestPayload, WorktreeAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -346,6 +348,7 @@ struct AgentPermissionEventAccess {
 }
 
 struct AgentSubscriber {
+    updates: OutboundSender,
     connection_id: u64,
     /// Subscription id the client sees on every `agent_update`.
     response_id: String,
@@ -353,8 +356,7 @@ struct AgentSubscriber {
     permission_access: AgentPermissionEventAccess,
     /// Whether the directory subscriber also stands in for upstream's implicit delivery.
     implicit: ImplicitAgentDelivery,
-    filter: Option<AgentDirectoryFilter>,
-    include_background: bool,
+    filter: Arc<DirectoryFilter>,
     /// A paginated snapshot may omit agents the client already holds.
     delivered: Option<HashSet<String>>,
     /// `Some` until the subscription's `fetch_agents_response` is sent: the `agent_update`s
@@ -1187,7 +1189,7 @@ impl AgentService {
         };
         let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
         let placement = match placement_for_record(inner, &record).await {
-            Ok(placement) => placement,
+            Ok(placement) => placement.map(|(project, _)| project),
             Err(error) => {
                 ctx.send_rpc_error(
                     request_id,
@@ -1231,11 +1233,16 @@ impl AgentService {
         // Internal registry key used for release; the client sees `response_id`.
         let subscription_id = subscription.as_ref().map(|ids| ids.id.clone());
         let response_subscription_id = subscription.as_ref().map(|ids| ids.response_id.clone());
+        let filter = Arc::new(DirectoryFilter::new(
+            &request,
+            ctx.supports_background_agents(),
+        ));
         if let Some(ids) = subscription {
-            self.register_agent_subscriber(ctx, ids, &request).await;
+            self.register_agent_subscriber(ctx, ids, filter.clone())
+                .await;
         }
 
-        match self.fetch_agent_entries(&request).await {
+        match self.fetch_agent_entries(&request, &filter).await {
             Ok((entries, page_info)) => {
                 let complete = !page_info.has_more
                     && request
@@ -1285,8 +1292,8 @@ impl AgentService {
                 ctx.send_rpc_error(
                     request.request_id,
                     Some("fetch_agents_request".to_owned()),
-                    error,
-                    Some("fetch_agents_failed".to_owned()),
+                    error.message(),
+                    Some(error.code().to_owned()),
                 )
                 .await;
             }
@@ -1487,10 +1494,16 @@ impl AgentService {
         };
         let agent_ids: BTreeSet<String> = request.agent_ids.into_iter().collect();
         register_delivery_connection(self.inner.clone(), ctx).await;
-        ctx.add_timeline_subscription(&ids, agent_ids.clone());
         let release = ctx.timeline_subscription_release(ids.id.clone());
         let subscription_id = ctx.owned_frame_tag(&ids.response_id);
-        for displaced in ctx.register_subscription(TIMELINES_SUBSCRIPTION_FAMILY, ids, release) {
+        for displaced in ctx.register_subscription_with_publish(
+            TIMELINES_SUBSCRIPTION_FAMILY,
+            ids.clone(),
+            release,
+            || {
+                ctx.add_timeline_subscription(&ids, agent_ids.clone());
+            },
+        ) {
             displaced().await;
         }
         ctx.send_session(
@@ -1529,10 +1542,16 @@ impl AgentService {
             }
         };
         register_delivery_connection(self.inner.clone(), ctx).await;
-        ctx.add_event_subscription(&ids, request.events.into_iter().collect());
         let release = ctx.event_subscription_release(ids.id.clone());
         let subscription_id = ctx.owned_frame_tag(&ids.response_id);
-        for displaced in ctx.register_subscription(EVENTS_SUBSCRIPTION_FAMILY, ids, release) {
+        for displaced in ctx.register_subscription_with_publish(
+            EVENTS_SUBSCRIPTION_FAMILY,
+            ids.clone(),
+            release,
+            || {
+                ctx.add_event_subscription(&ids, request.events.into_iter().collect());
+            },
+        ) {
             displaced().await;
         }
         ctx.send_session(
@@ -1587,18 +1606,17 @@ impl AgentService {
         &self,
         ctx: &SessionContext,
         ids: OwnedSubscriptionIds,
-        request: &FetchAgentsRequestPayload,
+        filter: Arc<DirectoryFilter>,
     ) {
-        let include_background = effective_include_background(request);
         let subscription_id = ids.id.clone();
         let subscriber = AgentSubscriber {
+            updates: ctx.subscription_outbound(&ids.id),
             connection_id: ctx.connection_id(),
             response_id: ids.response_id.clone(),
             outbound: ctx.outbound(),
             permission_access: agent_permission_event_access(ctx),
             implicit: implicit_agent_delivery(ctx),
-            filter: request.filter.clone(),
-            include_background,
+            filter,
             delivered: None,
             bootstrap: Some(Vec::new()),
         };
@@ -1655,70 +1673,9 @@ impl AgentService {
     async fn fetch_agent_entries(
         &self,
         request: &FetchAgentsRequestPayload,
-    ) -> Result<(Vec<AgentDirectoryResponseEntry>, PageInfo), String> {
-        let inner = self.inner.clone();
-        let directory = load_directory(inner.clone()).await?;
-        let mut rows = directory_rows(
-            &directory,
-            request.filter.as_ref(),
-            effective_include_background(request),
-        );
-
-        let default_sort = [(paseo_protocol::AgentSortKey::UpdatedAt, SortDirection::Desc)];
-        let sort_specs: Vec<(paseo_protocol::AgentSortKey, SortDirection)> = request
-            .sort
-            .as_ref()
-            .filter(|sort| !sort.is_empty())
-            .map(|sort| sort.iter().map(|item| (item.key, item.direction)).collect())
-            .unwrap_or_else(|| default_sort.into_iter().collect());
-        rows.sort_by(|left, right| compare_directory_rows(left, right, &sort_specs));
-
-        if let Some(cursor) = request.page.as_ref().and_then(|page| page.cursor.as_ref()) {
-            let cursor = cursor.as_str();
-            let Some(position) = rows.iter().position(|row| row.record.id == cursor) else {
-                return Err(format!("invalid cursor: {cursor}"));
-            };
-            rows.drain(..=position);
-        }
-
-        let limit = request
-            .page
-            .as_ref()
-            .map(|page| page.limit.get() as usize)
-            .unwrap_or(200);
-        let has_more = rows.len() > limit;
-        let mut entries = Vec::new();
-        for row in rows.iter().take(limit) {
-            entries.push(AgentDirectoryResponseEntry {
-                agent: snapshot_from_record_live(inner.clone(), &row.record).await,
-                project: row.project.clone(),
-                search_score: None,
-                search_matches: None,
-                sync_seq: None,
-            });
-        }
-        let next_cursor = if has_more {
-            entries
-                .last()
-                .map(|entry| RequiredNullable::value(entry.agent.id.clone()))
-                .unwrap_or_else(RequiredNullable::null)
-        } else {
-            RequiredNullable::null()
-        };
-        Ok((
-            entries,
-            PageInfo {
-                next_cursor,
-                prev_cursor: RequiredNullable::from(
-                    request
-                        .page
-                        .as_ref()
-                        .and_then(|page| page.cursor.as_ref())
-                        .map(|cursor| cursor.as_str().to_owned()),
-                ),
-                has_more,
-            },
-        ))
+        filter: &DirectoryFilter,
+    ) -> Result<(Vec<AgentDirectoryResponseEntry>, AgentPageInfo), directory::ListingError> {
+        directory::list(self.inner.clone(), request, filter).await
     }
 }
 
@@ -3654,6 +3611,13 @@ async fn snapshot_from_record_live(
     record: &StoredAgentRecord,
 ) -> AgentSnapshot {
     let live = inner.state.lock().await.live.get(&record.id).cloned();
+    snapshot_from_captured_live(record, live)
+}
+
+fn snapshot_from_captured_live(
+    record: &StoredAgentRecord,
+    live: Option<LiveAgentState>,
+) -> AgentSnapshot {
     let mut snapshot = if live.is_some() {
         snapshot_from_record_with_live(record, Some(claude_live_capabilities()), None)
     } else {
@@ -3680,17 +3644,6 @@ struct CreateResolution {
 struct ClaudeLaunch {
     executable: PathBuf,
     env: BTreeMap<String, String>,
-}
-
-struct DirectoryData {
-    records: Vec<StoredAgentRecord>,
-    workspaces: HashMap<String, WorkspaceRecord>,
-    projects: HashMap<String, ProjectRecord>,
-}
-
-struct DirectoryRow {
-    record: StoredAgentRecord,
-    project: paseo_protocol::ProjectPlacement,
 }
 
 fn parse_claude_permission_mode(mode: &str) -> Result<ClaudePermissionMode, String> {
@@ -4150,37 +4103,10 @@ async fn load_agent_records(
         .map_err(|error| format!("agent storage task failed: {error}"))?
 }
 
-async fn load_directory(inner: Arc<AgentServiceInner>) -> Result<DirectoryData, String> {
-    tokio::task::spawn_blocking(move || {
-        let records = inner.storage.list_all().map_err(io_error_message)?;
-        let workspaces = inner
-            .workspaces
-            .list_all()
-            .map_err(io_error_message)?
-            .into_iter()
-            .map(|workspace| (workspace.workspace_id.clone(), workspace))
-            .collect();
-        let projects = inner
-            .projects
-            .list_all()
-            .map_err(io_error_message)?
-            .into_iter()
-            .map(|project| (project.project_id.clone(), project))
-            .collect();
-        Ok(DirectoryData {
-            records,
-            workspaces,
-            projects,
-        })
-    })
-    .await
-    .map_err(|error| format!("agent directory task failed: {error}"))?
-}
-
 async fn placement_for_record(
     inner: Arc<AgentServiceInner>,
     record: &StoredAgentRecord,
-) -> Result<Option<paseo_protocol::ProjectPlacement>, String> {
+) -> Result<Option<(paseo_protocol::ProjectPlacement, bool)>, String> {
     let Some(workspace_id) = record.workspace_id.clone() else {
         return Ok(None);
     };
@@ -4199,7 +4125,10 @@ async fn placement_for_record(
         else {
             return Ok(None);
         };
-        Ok(Some(project_placement(&workspace, &project)))
+        Ok(Some((
+            project_placement(&workspace, &project),
+            workspace.background,
+        )))
     })
     .await
     .map_err(|error| format!("workspace registry task failed: {error}"))?
@@ -4400,141 +4329,6 @@ async fn send_fetch_agent_response(
     .await;
 }
 
-fn effective_include_background(request: &FetchAgentsRequestPayload) -> bool {
-    request
-        .include_background
-        .or(request
-            .filter
-            .as_ref()
-            .and_then(|filter| filter.include_background))
-        .unwrap_or_default()
-}
-
-fn directory_rows(
-    directory: &DirectoryData,
-    filter: Option<&AgentDirectoryFilter>,
-    include_background: bool,
-) -> Vec<DirectoryRow> {
-    let include_archived = filter
-        .and_then(|filter| filter.include_archived)
-        .unwrap_or_default();
-    let include_internal = filter
-        .and_then(|filter| filter.include_internal)
-        .unwrap_or_default();
-    let mut rows = Vec::new();
-    for record in &directory.records {
-        if record.internal == Some(true) && !include_internal {
-            continue;
-        }
-        if record.background == Some(true) && !include_background {
-            continue;
-        }
-        if record.archived_at.as_option().is_some() && !include_archived {
-            continue;
-        }
-        if let Some(statuses) = filter.and_then(|filter| filter.statuses.as_ref())
-            && !statuses.contains(&wire_status(record.last_status))
-        {
-            continue;
-        }
-        if let Some(required) = filter.and_then(|filter| filter.requires_attention)
-            && record.requires_attention.unwrap_or_default() != required
-        {
-            continue;
-        }
-        if let Some(labels) = filter.and_then(|filter| filter.labels.as_ref())
-            && !labels.iter().all(|(key, value)| {
-                record
-                    .labels
-                    .get(key)
-                    .is_some_and(|existing| existing == value)
-            })
-        {
-            continue;
-        }
-        if let Some(thinking) = filter.and_then(|filter| filter.thinking_option_id.as_value()) {
-            let configured = record
-                .config
-                .as_option()
-                .and_then(|config| config.thinking_option_id.as_option());
-            if configured != Some(thinking) {
-                continue;
-            }
-        }
-        let Some(workspace_id) = record.workspace_id.as_ref() else {
-            continue;
-        };
-        let Some(workspace) = directory.workspaces.get(workspace_id) else {
-            continue;
-        };
-        let Some(project) = directory.projects.get(&workspace.project_id) else {
-            continue;
-        };
-        let placement = project_placement(workspace, project);
-        if let Some(project_keys) = filter.and_then(|filter| filter.project_keys.as_ref())
-            && !project_keys.contains(&placement.project_key)
-        {
-            continue;
-        }
-        rows.push(DirectoryRow {
-            record: record.clone(),
-            project: placement,
-        });
-    }
-    rows
-}
-
-fn status_priority(status: AgentStatus) -> u8 {
-    match status {
-        AgentStatus::Running => 0,
-        AgentStatus::Initializing => 1,
-        AgentStatus::Idle => 2,
-        AgentStatus::Error => 3,
-        AgentStatus::Closed => 4,
-    }
-}
-
-fn compare_directory_rows(
-    left: &DirectoryRow,
-    right: &DirectoryRow,
-    sort: &[(paseo_protocol::AgentSortKey, SortDirection)],
-) -> std::cmp::Ordering {
-    for (key, direction) in sort {
-        let ordering = match key {
-            paseo_protocol::AgentSortKey::StatusPriority => {
-                status_priority(wire_status(left.record.last_status))
-                    .cmp(&status_priority(wire_status(right.record.last_status)))
-            }
-            paseo_protocol::AgentSortKey::CreatedAt => {
-                left.record.created_at.cmp(&right.record.created_at)
-            }
-            paseo_protocol::AgentSortKey::UpdatedAt => {
-                left.record.updated_at.cmp(&right.record.updated_at)
-            }
-            paseo_protocol::AgentSortKey::Title => left
-                .record
-                .title
-                .as_option()
-                .map(|title| title.to_lowercase())
-                .cmp(
-                    &right
-                        .record
-                        .title
-                        .as_option()
-                        .map(|title| title.to_lowercase()),
-                ),
-        };
-        let ordering = match direction {
-            SortDirection::Asc => ordering,
-            SortDirection::Desc => ordering.reverse(),
-        };
-        if ordering != std::cmp::Ordering::Equal {
-            return ordering;
-        }
-    }
-    left.record.id.cmp(&right.record.id)
-}
-
 fn wire_status(status: paseo_core::agent_storage::AgentStatus) -> AgentStatus {
     match status {
         paseo_core::agent_storage::AgentStatus::Initializing => AgentStatus::Initializing,
@@ -4649,10 +4443,8 @@ fn snapshot_from_record_with_live(
                     .clone()
                     .map(|extra| extra.into_iter().collect()),
             });
-    let effective_thinking = runtime_info
-        .as_ref()
-        .and_then(|runtime| runtime.thinking_option_id.as_value().cloned())
-        .or_else(|| thinking.clone());
+    let effective_thinking =
+        effective_thinking(None, runtime_info.as_ref(), thinking.as_ref()).map(str::to_owned);
     let options: Option<paseo_protocol::ProviderOptions> = config
         .and_then(|config| config.provider_options.as_option())
         .map(|options| options.clone().into_iter().collect());
@@ -5646,8 +5438,8 @@ async fn deliver_agent_stream(
             if attention && !ctx.receives_attention_stream_events() {
                 continue;
             }
-            for response_id in subscriptions {
-                owned.push((ctx.outbound(), ctx.owned_frame_tag(&response_id)));
+            for (sender, response_id) in subscriptions {
+                owned.push((sender, ctx.owned_frame_tag(&response_id)));
             }
         }
         let implicit = implicit_agent_stream_recipients(&state, agent_id, &delivered);
@@ -5700,13 +5492,13 @@ async fn deliver_agent_permission_event(
             if !agent_permission_event_allowed(agent_permission_event_access(ctx), &message) {
                 continue;
             }
-            let subscriptions = ctx.event_subscriptions_for(category);
+            let subscriptions = ctx.event_deliveries(category);
             if subscriptions.is_empty() {
                 continue;
             }
             delivered.insert(*connection_id);
-            for response_id in subscriptions {
-                owned.push((ctx.outbound(), ctx.owned_frame_tag(&response_id)));
+            for (sender, response_id) in subscriptions {
+                owned.push((sender, ctx.owned_frame_tag(&response_id)));
             }
         }
         let implicit = agent_permission_event_recipients(&state, agent_id, &message, &delivered);
@@ -6255,17 +6047,12 @@ async fn broadcast_agent_upsert(
             {
                 continue;
             }
-            let payload = if subscriber_accepts(
-                subscriber.filter.as_ref(),
-                subscriber.include_background,
-                &record,
-                placement.as_ref(),
-            ) {
+            let payload = if subscriber_accepts(&subscriber.filter, &snapshot, placement.as_ref()) {
                 AgentUpdatePayload::Upsert {
                     subscription_id: Some(subscriber.response_id.clone()),
                     agent: Box::new(snapshot.clone()),
                     project: match placement.clone() {
-                        Some(project) => OptionalNullable::Value(project),
+                        Some((project, _)) => OptionalNullable::Value(project),
                         None => OptionalNullable::Null,
                     },
                     generation: None,
@@ -6297,7 +6084,7 @@ async fn broadcast_agent_upsert(
                     }
                 }
                 None if update.track(&mut subscriber.delivered) => {
-                    deliveries.push((subscriber.outbound.clone(), update.frame))
+                    deliveries.push((subscriber.updates.clone(), update.frame))
                 }
                 None => {}
             }
@@ -6344,7 +6131,7 @@ async fn flush_agent_subscriber_bootstrap(
                 subscriber.delivered = delivered;
                 return;
             }
-            (subscriber.outbound.clone(), std::mem::take(pending))
+            (subscriber.updates.clone(), std::mem::take(pending))
         };
         for update in pending {
             // Upstream compares `Date.parse` values; both sides are the agent record's own
@@ -6361,63 +6148,6 @@ async fn flush_agent_subscriber_bootstrap(
             }
         }
     }
-}
-
-fn subscriber_accepts(
-    filter: Option<&AgentDirectoryFilter>,
-    include_background: bool,
-    record: &StoredAgentRecord,
-    placement: Option<&paseo_protocol::ProjectPlacement>,
-) -> bool {
-    if record.internal == Some(true)
-        && !filter
-            .and_then(|filter| filter.include_internal)
-            .unwrap_or_default()
-    {
-        return false;
-    }
-    if record.background == Some(true) && !include_background {
-        return false;
-    }
-    if record.archived_at.as_option().is_some()
-        && !filter
-            .and_then(|filter| filter.include_archived)
-            .unwrap_or_default()
-    {
-        return false;
-    }
-    let Some(filter) = filter else {
-        return true;
-    };
-    if let Some(statuses) = filter.statuses.as_ref()
-        && !statuses.contains(&wire_status(record.last_status))
-    {
-        return false;
-    }
-    if let Some(required) = filter.requires_attention
-        && record.requires_attention.unwrap_or_default() != required
-    {
-        return false;
-    }
-    if let Some(labels) = filter.labels.as_ref()
-        && !labels.iter().all(|(key, value)| {
-            record
-                .labels
-                .get(key)
-                .is_some_and(|existing| existing == value)
-        })
-    {
-        return false;
-    }
-    if let Some(project_keys) = filter.project_keys.as_ref() {
-        let Some(placement) = placement else {
-            return false;
-        };
-        if !project_keys.contains(&placement.project_key) {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -7730,6 +7460,73 @@ mod tests {
             messages.push(frame["message"].clone());
         }
         messages
+    }
+
+    #[tokio::test]
+    async fn invalid_agent_cursor_releases_subscription_and_returns_rpc_code() {
+        let home = tempfile::tempdir().unwrap();
+        let service = AgentService {
+            inner: test_inner(home.path(), default_agent_resumer()),
+        };
+        let mut connection = test_connection(1);
+        let request = serde_json::from_value(json!({
+            "requestId":"r", "subscribe":{}, "page":{"limit":1,"cursor":"!"}
+        }))
+        .unwrap();
+        service.handle_fetch_list(&connection.ctx, request).await;
+        let messages = drain_session_messages(&mut connection.frames);
+        assert_eq!(messages[0]["type"], "rpc_error");
+        assert_eq!(messages[0]["payload"]["code"], "invalid_cursor");
+        assert!(service.inner.state.lock().await.subscribers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_listing_prioritizes_live_permissions_then_unread_errors() {
+        use paseo_core::agent_storage::{AgentStatus, AttentionReason};
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let cwd = home.path().to_str().unwrap();
+        for (id, status) in [
+            ("a", AgentStatus::Running),
+            ("b", AgentStatus::Error),
+            ("c", AgentStatus::Idle),
+        ] {
+            let mut record = placed_agent_record(&inner, id, cwd, "2026-01-02T00:00:00.000Z");
+            record.last_status = status;
+            if id == "b" {
+                record.requires_attention = Some(true);
+                record.attention_reason = StoredOptionalNullable::Value(AttentionReason::Error);
+            }
+            inner.storage.upsert(record).unwrap();
+        }
+        let permission = serde_json::from_value(json!({
+            "id":"p", "name":"Read", "kind":"tool", "provider":"claude"
+        }))
+        .unwrap();
+        inner
+            .state
+            .lock()
+            .await
+            .live
+            .entry("c".into())
+            .or_default()
+            .pending_permissions
+            .insert("p".into(), permission);
+        let service = AgentService { inner };
+        let request = serde_json::from_value(json!({
+            "requestId":"r", "sort":[{"key":"status_priority","direction":"asc"}],
+            "page":{"limit":2}
+        }))
+        .unwrap();
+        let filter = DirectoryFilter::new(&request, false);
+        let (entries, info) = service
+            .fetch_agent_entries(&request, &filter)
+            .await
+            .unwrap();
+        assert_eq!(entries[0].agent.id, "c");
+        assert_eq!(entries[0].agent.pending_permissions.len(), 1);
+        assert_eq!(entries[1].agent.id, "b");
+        assert!(info.has_more);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -261,6 +261,9 @@ impl SidebarRequests {
             scope: None,
             include_background: None,
             filter: Some(AgentDirectoryFilter {
+                query: None,
+                workspace_id: None,
+                cwd: None,
                 labels: None,
                 project_keys: None,
                 statuses: None,
@@ -270,6 +273,7 @@ impl SidebarRequests {
                 include_internal: None,
                 include_background: None,
             }),
+            order: None,
             sort: Some(vec![AgentSort {
                 key: AgentSortKey::UpdatedAt,
                 direction: SortDirection::Desc,

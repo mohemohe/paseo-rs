@@ -17,6 +17,7 @@ pub(crate) mod file_explorer;
 pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;
+pub(crate) mod text_match;
 pub(crate) mod upload;
 pub(crate) mod usage;
 pub(crate) mod workspace;

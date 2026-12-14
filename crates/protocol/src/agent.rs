@@ -3435,6 +3435,24 @@ pub struct AgentDirectoryFilter {
         deserialize_with = "crate::json::deserialize_optional_nonnull",
         skip_serializing_if = "Option::is_none"
     )]
+    pub query: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub labels: Option<BTreeMap<String, String>>,
     #[serde(
         default,
@@ -3537,6 +3555,13 @@ pub struct DirectorySyncRequest {
     pub after_seq: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentListOrder {
+    UpdatedAt,
+    Attention,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchAgentsRequestPayload {
@@ -3559,6 +3584,12 @@ pub struct FetchAgentsRequestPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub filter: Option<AgentDirectoryFilter>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub order: Option<AgentListOrder>,
     #[serde(
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull",
@@ -3779,6 +3810,20 @@ pub struct PageInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentPageInfo {
+    pub next_cursor: RequiredNullable<String>,
+    pub prev_cursor: RequiredNullable<String>,
+    pub has_more: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_count: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct DirectorySyncRemoval {
     pub id: String,
     pub seq: u64,
@@ -3822,7 +3867,7 @@ pub struct FetchAgentsResponsePayload {
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub subscription_id: OptionalNullable<String>,
     pub entries: Vec<AgentDirectoryResponseEntry>,
-    pub page_info: PageInfo,
+    pub page_info: AgentPageInfo,
     #[serde(
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull",

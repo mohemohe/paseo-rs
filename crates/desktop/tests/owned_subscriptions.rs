@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -197,10 +197,6 @@ async fn bridge_receives_directory_updates_under_host_assigned_subscription_ids(
         .expect("test daemon should shut down");
 }
 
-fn fake_claude_path() -> Option<PathBuf> {
-    fake_claude::find().ok()
-}
-
 fn write_fake_claude_config(home: &TempDir, fake_claude: &Path) {
     let config = serde_json::json!({
         "agents": { "providers": { "claude": { "command": [fake_claude.to_string_lossy()] } } },
@@ -314,7 +310,7 @@ fn shows_timeline_entry(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bridge_shows_the_selected_agents_live_timeline_and_permission_requests() {
-    let Some(fake_claude) = fake_claude_path() else {
+    let Ok(fake_claude) = fake_claude::find() else {
         eprintln!(
             "skipping owned live delivery test: paseo-agent-fake-claude is not present next to the test target directory"
         );

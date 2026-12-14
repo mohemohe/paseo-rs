@@ -29,18 +29,11 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 
 fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
-    let path = fake_claude_path();
+    let path = fake_claude::find().ok();
     if path.is_none() {
         eprintln!(
             "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
@@ -394,7 +387,9 @@ fn owned_id(reply: &Value) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn modern_sources_receive_agent_streams_only_through_timeline_subscriptions() {
-    let Some(fake) = require_fake_claude("modern timeline delivery") else {
+    let Some(fake) = require_fake_claude(
+        "modern_sources_receive_agent_streams_only_through_timeline_subscriptions",
+    ) else {
         return;
     };
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
@@ -512,7 +507,8 @@ async fn modern_sources_receive_agent_streams_only_through_timeline_subscription
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_event_subscriptions_deliver_permission_events() {
-    let Some(fake) = require_fake_claude("session event delivery") else {
+    let Some(fake) = require_fake_claude("session_event_subscriptions_deliver_permission_events")
+    else {
         return;
     };
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
@@ -679,7 +675,7 @@ async fn session_event_subscriptions_deliver_permission_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fetch_agent_timeline_pages_the_stored_timeline() {
-    let Some(fake) = require_fake_claude("timeline fetch") else {
+    let Some(fake) = require_fake_claude("fetch_agent_timeline_pages_the_stored_timeline") else {
         return;
     };
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
