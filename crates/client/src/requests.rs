@@ -2,12 +2,12 @@
 //! messages upstream's `DaemonClient` sends (`packages/client/src/daemon-client-core.ts`).
 
 use paseo_protocol::{
-    AgentConfigApply, AgentConfigApplyRequestPayload, AgentTimelineCursor,
+    AgentConfigApply, AgentConfigApplyRequestPayload, AgentPersistenceHandle, AgentTimelineCursor,
     CheckoutCommitRequestPayload, DirectorySyncRequest, GetProvidersSnapshotRequestPayload,
     ListProviderCatalogRequestPayload, ProviderControlsListRequestPayload, ProviderDraftConfig,
-    RequiredNullable, SessionInboundMessage, SetAgentModeRequestPayload,
-    SetAgentModelRequestPayload, SetAgentThinkingRequestPayload, SubscribeRequest,
-    UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelDefinition,
+    RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
+    SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
+    SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelDefinition,
     WorkspaceLabelSyncCursor,
 };
 
@@ -92,6 +92,26 @@ pub fn workspace_archive_undo_request(
         workspace_id: workspace_id.to_owned(),
         request_id: request_id.to_owned(),
     }
+}
+
+/// Restart an agent's underlying process.
+pub fn refresh_agent_request(request_id: &str, agent_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::RefreshAgent(Box::new(RefreshAgentRequestPayload {
+        agent_id: agent_id.to_owned(),
+        request_id: request_id.to_owned(),
+    }))
+}
+
+/// Resume a stored session without configuration overrides.
+pub fn resume_agent_request(
+    request_id: &str,
+    handle: &AgentPersistenceHandle,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ResumeAgent(Box::new(ResumeAgentRequestPayload {
+        handle: Some(handle.clone()),
+        overrides: None,
+        request_id: request_id.to_owned(),
+    }))
 }
 
 /// Omit both boundaries to fork an in-flight turn.
@@ -400,6 +420,24 @@ mod tests {
         assert_eq!(
             wire(agent_fork_context_request("r", "a", None, None)),
             json!({"type":"agent.fork_context.request","agentId":"a","requestId":"r"})
+        );
+    }
+
+    #[test]
+    fn reload_and_resume_wire_shapes() {
+        assert_eq!(
+            wire(refresh_agent_request("r", "a")),
+            json!({"type":"refresh_agent_request","agentId":"a","requestId":"r"})
+        );
+        let handle = AgentPersistenceHandle {
+            provider: "claude".into(),
+            session_id: "s".into(),
+            native_handle: Some("native".into()),
+            metadata: None,
+        };
+        assert_eq!(
+            wire(resume_agent_request("r", &handle)),
+            json!({"type":"resume_agent_request","handle":{"provider":"claude","sessionId":"s","nativeHandle":"native"},"requestId":"r"})
         );
     }
 

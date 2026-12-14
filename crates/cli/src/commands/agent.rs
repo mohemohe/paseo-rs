@@ -5,12 +5,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Arg, ArgAction, Command};
 use paseo_core::paths::resolve_path_string;
 use paseo_protocol::{
-    ActiveScope, AgentCreateFields, AgentCreateRequest, AgentPermissionRequest, AgentSessionConfig,
-    AgentSnapshot, AgentStatus, AgentStreamEvent, AgentTimelineItem, FetchAgentsRequestPayload,
-    OptionalNullable, PageLimit, PageRequest, SendAgentMessageRequestPayload,
-    SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, UuidString,
-    WaitForFinishRequestPayload, WaitForFinishResponsePayload, WaitForFinishStatus,
-    WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
+    ActiveScope, AgentCreateFields, AgentCreateRequest, AgentPermissionRequest,
+    AgentRefreshedStatusPayload, AgentSessionConfig, AgentSnapshot, AgentStatus, AgentStreamEvent,
+    AgentTimelineItem, FetchAgentsRequestPayload, OptionalNullable, PageLimit, PageRequest,
+    SendAgentMessageRequestPayload, SessionEventSubscription, SessionInboundMessage,
+    SessionOutboundMessage, UuidString, WaitForFinishRequestPayload, WaitForFinishResponsePayload,
+    WaitForFinishStatus, WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
 };
 
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
@@ -116,6 +116,16 @@ pub fn command() -> Command {
                         .help("Maximum time to wait for the agent to finish (default: 600)")
                         .num_args(1)
                         .action(ArgAction::Set),
+                ),
+        )
+        .subcommand(
+            Command::new("reload")
+                .about("Reload an agent (restarts the underlying process)")
+                .arg(
+                    Arg::new("id")
+                        .index(1)
+                        .required(true)
+                        .help("Agent ID, prefix, or name"),
                 ),
         )
         .subcommand(
@@ -258,6 +268,7 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
         Some(("ls", submatches)) => list(submatches, global).await,
         Some(("run", submatches)) => run_agent(submatches, global).await,
         Some(("send", submatches)) => send_message(submatches, global).await,
+        Some(("reload", submatches)) => reload_agent(submatches, global).await,
         Some(("stop", submatches)) => stop_agent(submatches, global).await,
         Some(("wait", submatches)) => wait_agent(submatches, global).await,
         _ => Err(CliError::unknown("unknown agent subcommand")),
@@ -265,15 +276,18 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
 }
 
 async fn connect(global: &GlobalOptions) -> Result<DaemonClient, CliError> {
+    connect_with_timeout(global, DEFAULT_REQUEST_TIMEOUT).await
+}
+
+async fn connect_with_timeout(
+    global: &GlobalOptions,
+    timeout: Duration,
+) -> Result<DaemonClient, CliError> {
     let target = select_daemon_target(global, false)?;
     let connection = resolve_connection_target(&target)?;
-    DaemonClient::connect(
-        &connection.listen,
-        &connection.client_home,
-        DEFAULT_REQUEST_TIMEOUT,
-    )
-    .await
-    .map_err(crate::client::ClientError::into_cli_error)
+    DaemonClient::connect(&connection.listen, &connection.client_home, timeout)
+        .await
+        .map_err(crate::client::ClientError::into_cli_error)
 }
 
 fn unexpected_response(expected: &str) -> CliError {
@@ -408,8 +422,8 @@ const AGENT_RESUME_FAILED_PREFIX: &str = "Failed to resume agent:";
 
 /// A rejected send. A failed resume of a stopped agent is reported apart from other send
 /// failures so it can be told from, e.g., a full queue.
-fn send_failure(error: &str) -> CliError {
-    if error.starts_with(AGENT_RESUME_FAILED_PREFIX) {
+fn send_failure(error: &str, error_code: Option<&str>) -> CliError {
+    if error_code == Some("agent_resume_failed") || error.starts_with(AGENT_RESUME_FAILED_PREFIX) {
         CliError::new("AGENT_RESUME_FAILED", error)
     } else {
         CliError::new("SEND_FAILED", error)
@@ -1442,7 +1456,7 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     };
     if let Some(error) = payload.error.as_option() {
         client.close().await;
-        return Err(send_failure(error));
+        return Err(send_failure(error, payload.error_code.as_deref()));
     }
     if !payload.accepted {
         client.close().await;
@@ -1518,6 +1532,86 @@ fn print_status_result(json: bool, agent_id: &str, status: &str, message: &str) 
             ]],
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// agent reload
+// ---------------------------------------------------------------------------
+
+async fn reload_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let identifier = matches
+        .get_one::<String>("id")
+        .map(String::as_str)
+        .unwrap_or_default();
+    if identifier.trim().is_empty() {
+        return Err(CliError::new("MISSING_AGENT_ID", "Agent ID is required"));
+    }
+
+    let mut client = connect_with_timeout(global, Duration::from_secs(60))
+        .await
+        .map_err(reload_failed)?;
+    let result = async {
+        let agent = resolve_agent(&mut client, identifier)
+            .await
+            .map_err(|error| {
+                if error.code == "AGENT_NOT_FOUND" {
+                    error
+                } else {
+                    reload_failed(error)
+                }
+            })?;
+        let request_id = new_request_id();
+        let request = paseo_client::refresh_agent_request(&request_id, &agent.id);
+        let response = client
+            .request(request, &request_id)
+            .await
+            .map_err(|error| reload_failed(error.into_cli_error()))?;
+        let SessionOutboundMessage::OtherStatus { payload } = response else {
+            return Err(reload_failed(unexpected_response("agent_refreshed")));
+        };
+        parse_reload(&payload.to_value(), &agent.id).map_err(reload_failed)
+    }
+    .await;
+    client.close().await;
+    let refreshed = result?;
+    if global.json {
+        print_json(&reload_json(&refreshed))
+    } else {
+        print_table(
+            &[("AGENT ID", 12), ("STATUS", 12), ("TIMELINE", 10)],
+            &[reload_row(&refreshed)],
+        );
+        Ok(())
+    }
+}
+
+fn reload_failed(error: CliError) -> CliError {
+    CliError::new("RELOAD_FAILED", format!("Failed to reload agent: {error}"))
+}
+
+fn parse_reload(
+    value: &serde_json::Value,
+    agent_id: &str,
+) -> Result<AgentRefreshedStatusPayload, CliError> {
+    AgentRefreshedStatusPayload::from_status_value(value)
+        .filter(|result| result.agent_id == agent_id)
+        .ok_or_else(|| unexpected_response("agent_refreshed"))
+}
+
+fn reload_json(result: &AgentRefreshedStatusPayload) -> serde_json::Value {
+    serde_json::json!({
+        "agentId": result.agent_id,
+        "status": "reloaded",
+        "timelineSize": result.timeline_size.unwrap_or_default(),
+    })
+}
+
+fn reload_row(result: &AgentRefreshedStatusPayload) -> Vec<String> {
+    vec![
+        result.agent_id.chars().take(7).collect(),
+        "reloaded".to_owned(),
+        result.timeline_size.unwrap_or_default().to_string(),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -1700,15 +1794,51 @@ fn permission_kind_name(request: &AgentPermissionRequest) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn reload_rejects_blank_ids_before_connecting() {
+        for id in ["", "   "] {
+            let matches = command()
+                .try_get_matches_from(["agent", "reload", id])
+                .unwrap();
+            let error = run(&matches, &GlobalOptions::default()).await.unwrap_err();
+            assert_eq!(
+                error,
+                CliError::new("MISSING_AGENT_ID", "Agent ID is required")
+            );
+        }
+    }
+
+    #[test]
+    fn reload_parses_and_renders_status() {
+        use serde_json::json;
+        let mut value = json!({"status":"agent_refreshed","agentId":"abcdefgh","requestId":"r"});
+        let result = parse_reload(&value, "abcdefgh").unwrap();
+        assert_eq!(reload_row(&result), ["abcdefg", "reloaded", "0"]);
+        value["timelineSize"] = json!(42);
+        let result = parse_reload(&value, "abcdefgh").unwrap();
+        assert_eq!(
+            reload_json(&result),
+            json!({"agentId":"abcdefgh","status":"reloaded","timelineSize":42})
+        );
+        assert!(parse_reload(&value, "other").is_err());
+        value["status"] = json!("agent_resumed");
+        let error = reload_failed(parse_reload(&value, "abcdefgh").unwrap_err());
+        assert_eq!(error.code, "RELOAD_FAILED");
+        assert!(error.message.starts_with("Failed to reload agent: "));
+    }
+
     #[test]
     fn send_failure_classifies_resume_failures() {
+        let coded = send_failure("provider unavailable", Some("agent_resume_failed"));
+        assert_eq!(coded.code, "AGENT_RESUME_FAILED");
         let resume = send_failure(
             "Failed to resume agent: Claude Code CLI is not available: Claude executable `claude` was not found",
+            None,
         );
         assert_eq!(resume.code, "AGENT_RESUME_FAILED");
         assert!(resume.message.starts_with("Failed to resume agent:"));
 
-        let other = send_failure("Agent message queue is full (limit 10)");
+        let other = send_failure("Agent message queue is full (limit 10)", None);
         assert_eq!(other.code, "SEND_FAILED");
     }
 }
