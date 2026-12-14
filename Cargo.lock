@@ -3548,6 +3548,7 @@ dependencies = [
  "rfd",
  "rune",
  "rune-kit",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

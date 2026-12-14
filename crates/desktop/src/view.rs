@@ -15,6 +15,9 @@ mod settings;
 mod sidebar;
 mod workspace;
 
+#[cfg(test)]
+pub(crate) use workspace::RING_TURN;
+
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
 pub(crate) use composer::COMPOSER_INPUT_KEY;
@@ -36,11 +39,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     let body = match state.page {
         Page::Workspace | Page::History => {
-            let sidebar = state
-                .sidebar_open
+            let sidebar = (state.sidebar_open && !state.focus_mode())
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
             let content = if state.page == Page::History {
-                history::history_pane(state, t, chrome)
+                let history = history::history_pane(state, t, chrome);
+                if state.focus_mode() {
+                    col()
+                        .w_full()
+                        .h_full()
+                        .child(workspace::focus_bar(t))
+                        .child(history)
+                } else {
+                    history
+                }
             } else {
                 workspace::main_pane(state, t, &kit, chrome, &mut layer)
             };
@@ -57,6 +68,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         command_center::command_center(state, t, &kit, &mut layer);
     }
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
+    layer.extend(crate::workspace_switcher::hud(state, t));
     let root = col()
         .key("paseo-root")
         .role("main")

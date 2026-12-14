@@ -1,0 +1,608 @@
+//! Tab actions keep identities across reordering and directory updates.
+use crate::state::{
+    ActiveTab, AgentSession, ComposerDraftKey, State, WorkspaceTab, WorkspaceTabSlot as Slot,
+    close_workspace_tab, select_agent, select_workspace_tab,
+};
+use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
+use rune::{Color, El, Key, PointerPress, TextEdit, Tx, row, text};
+use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
+
+#[derive(Default)]
+pub(crate) struct TabActions {
+    menu: Option<(String, Slot, PointerPress)>,
+    confirm: Option<(String, Vec<Slot>, CloseWarning)>,
+    rename: Option<(String, String)>,
+    input: TextEdit,
+}
+
+pub(crate) fn resume_command(provider: &str, session_id: &str) -> Option<String> {
+    let id = session_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let prefix = match provider.to_ascii_lowercase().as_str() {
+        "claude" | "claude code" => "claude --resume",
+        "codex" => "codex resume",
+        "hermes" => "hermes --resume",
+        "pi" => "pi --session",
+        "omp" => "omp --session",
+        "opencode" => "opencode --session",
+        _ => return None,
+    };
+    Some(format!("{prefix} {id}"))
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Left,
+    Right,
+    Others,
+    Single,
+}
+
+fn targets(tabs: &[Slot], anchor: &Slot, scope: Scope) -> Vec<Slot> {
+    let Some(index) = tabs.iter().position(|tab| tab == anchor) else {
+        return vec![];
+    };
+    tabs.iter()
+        .enumerate()
+        .filter(|(i, tab)| {
+            !matches!(tab, Slot::PendingAgent(_))
+                && match scope {
+                    Scope::Left => *i < index,
+                    Scope::Right => *i > index,
+                    Scope::Others => *i != index,
+                    Scope::Single => *i == index,
+                }
+        })
+        .map(|(_, tab)| tab.clone())
+        .collect()
+}
+
+fn agent<'a>(s: &'a State, id: &str) -> Option<&'a AgentSession> {
+    s.selected_workspace()?.agents.iter().find(|a| a.id == id)
+}
+
+fn send(s: &mut State, command: BridgeCommand) -> bool {
+    if !s.live_mode
+        || (s.is_connected()
+            && s.bridge_commands
+                .as_ref()
+                .is_some_and(|tx| tx.send(command).is_ok()))
+    {
+        return true;
+    }
+    toast(s, "ホストが接続されていません");
+    false
+}
+
+pub(crate) fn close(s: &mut State, tab: Slot) -> bool {
+    request_close(s, targets(s.selected_workspace_tabs(), &tab, Scope::Single))
+}
+
+struct CloseWarning {
+    title: &'static str,
+    message: String,
+    action: &'static str,
+}
+
+fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
+    let modified = tabs
+        .iter()
+        .filter(|tab| {
+            let Slot::Other(WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id }) =
+                tab
+            else {
+                return false;
+            };
+            let key = ComposerDraftKey::draft_tab(&s.selected_workspace, *id);
+            !s.compose.creating.contains_key(&key)
+                && (!s.composer_is_empty(&key)
+                    || s.compose
+                        .drafts
+                        .get(&key)
+                        .and_then(|draft| draft.fork.as_ref())
+                        .is_some_and(|fork| fork.history.is_some()))
+        })
+        .count();
+    let running = tabs.iter().any(|tab| {
+        tab.agent_id()
+            .and_then(|id| agent(s, id))
+            .is_some_and(AgentSession::turn_running)
+    });
+    if modified == 0 && !running {
+        return None;
+    }
+    let agents = tabs
+        .iter()
+        .filter(|tab| matches!(tab, Slot::Agent(_)))
+        .count();
+    let mut message = String::new();
+    if agents > 0 {
+        message.push_str(&format!("{agents}件のエージェントをアーカイブします。"));
+        if running {
+            message.push_str("実行中のエージェントは停止します。");
+        }
+    }
+    if modified > 0 {
+        if tabs.len() == 1 {
+            message.push_str("このタブには未保存の変更があります。閉じると下書きの本文と添付ファイルが破棄されます。");
+        } else {
+            message.push_str(&format!(
+                "{modified} 個のタブに未保存の変更があります。閉じると下書きの本文と添付ファイルが破棄されます。"
+            ));
+        }
+    }
+    Some(CloseWarning {
+        title: if running {
+            "実行中のエージェントをアーカイブしますか？"
+        } else {
+            "未保存の変更"
+        },
+        message,
+        action: if modified > 0 {
+            "保存せずに閉じる"
+        } else {
+            "アーカイブ"
+        },
+    })
+}
+
+fn request_close(s: &mut State, tabs: Vec<Slot>) -> bool {
+    if tabs.is_empty() || s.tab_actions.confirm.is_some() {
+        return false;
+    }
+    if let Some(warning) = close_warning(s, &tabs) {
+        s.tab_actions.confirm = Some((s.selected_workspace.clone(), tabs, warning));
+    } else {
+        commit_close(s, tabs);
+    }
+    true
+}
+
+fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
+    let ws = s.selected_workspace.clone();
+    let order = s.selected_workspace_tabs().to_vec();
+    tabs.retain(|tab| order.contains(tab) && !matches!(tab, Slot::PendingAgent(_)));
+    let agents: Vec<_> = tabs
+        .iter()
+        .filter_map(Slot::agent_id)
+        .map(str::to_owned)
+        .collect();
+    if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents)) {
+        tabs.retain(|tab| matches!(tab, Slot::Other(_)));
+    }
+    let active = match &s.active_tab {
+        ActiveTab::Other(tab) => Slot::Other(tab.clone()),
+        ActiveTab::Agent => s.compose.pending_selection.as_ref().map_or_else(
+            || Slot::Agent(s.selected_agent.clone()),
+            |(_, id)| Slot::PendingAgent(id.clone()),
+        ),
+    };
+    let survivor = |tab: &&Slot| !tabs.contains(tab) && !matches!(tab, Slot::PendingAgent(_));
+    let fallback = order
+        .iter()
+        .position(|slot| slot == &active)
+        .filter(|_| tabs.contains(&active))
+        .and_then(|i| {
+            // Unparented tabs follow upstream's close policy: right, then left.
+            order[i + 1..]
+                .iter()
+                .chain(order[..i].iter().rev())
+                .find(survivor)
+        });
+    for tab in &tabs {
+        if let Slot::Other(other) = tab {
+            close_workspace_tab(s, other);
+        }
+    }
+    for (index, slot) in order.iter().enumerate() {
+        if let Slot::Agent(id) = slot
+            && tabs.contains(slot)
+        {
+            s.pending_archives.insert(id.clone(), (ws.clone(), index));
+            if !s.live_mode {
+                s.finish_tab_archive(id, None);
+            }
+        }
+    }
+    if tabs.iter().any(|tab| matches!(tab, Slot::Agent(_))) {
+        s.reconcile_workspace_tabs();
+    }
+    let lost_agent = tabs.contains(&Slot::Agent(s.selected_agent.clone()));
+    if lost_agent {
+        s.selected_agent = s
+            .selected_workspace_tabs()
+            .iter()
+            .find_map(|tab| match tab {
+                Slot::Agent(id) => Some(id.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+    }
+    match fallback {
+        Some(Slot::Agent(id)) => select_agent(s, &ws, id),
+        other => {
+            if let Some(Slot::Other(tab)) = other {
+                select_workspace_tab(s, tab);
+            }
+            if lost_agent {
+                s.notify_selected_agent();
+            }
+        }
+    }
+    s.sync_composer_owner();
+}
+
+pub(crate) fn open(s: &mut State, slot: Slot, point: PointerPress) {
+    s.open_menu = None;
+    s.tab_actions.menu = Some((s.selected_workspace.clone(), slot, point));
+}
+
+fn save(s: &mut State, tx: &mut Tx) {
+    let Some((ws, id)) = s.tab_actions.rename.take() else {
+        return;
+    };
+    tx.blur();
+    let name = s.tab_actions.input.text.trim().to_owned();
+    if ws != s.selected_workspace
+        || name.is_empty()
+        || agent(s, &id).is_none_or(|a| a.title == name)
+    {
+        return;
+    }
+    if s.live_mode {
+        send(s, BridgeCommand::RenameAgent { agent_id: id, name });
+    } else if let Some(a) = s
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == ws)
+        .and_then(|w| w.agents.iter_mut().find(|a| a.id == id))
+    {
+        a.title = name;
+    }
+}
+
+pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    if let Some((ws, _, warning)) = &s.tab_actions.confirm
+        && ws == &s.selected_workspace
+    {
+        Dialog::new("tab-confirm", warning.title)
+            .open(true)
+            .width(480.)
+            .fit()
+            .child(
+                text(warning.message.clone())
+                    .w_full()
+                    .wrap()
+                    .color(t.foreground),
+            )
+            .footer(
+                row()
+                    .gap(8.)
+                    .child(action_button(
+                        "tab-cancel",
+                        "キャンセル",
+                        "キャンセル",
+                        true,
+                        t.surface3,
+                        t.foreground,
+                        |s, _| s.tab_actions.confirm = None,
+                    ))
+                    .child(action_button(
+                        "tab-archive",
+                        warning.action,
+                        warning.action,
+                        true,
+                        t.destructive,
+                        Color::WHITE,
+                        |s, _| {
+                            if let Some((ws, tabs, _)) = s.tab_actions.confirm.take()
+                                && ws == s.selected_workspace
+                            {
+                                commit_close(s, tabs);
+                            }
+                        },
+                    )),
+            )
+            .on_close(|s: &mut State| s.tab_actions.confirm = None)
+            .build(kit, layer);
+    }
+    if let Some((ws, _)) = &s.tab_actions.rename
+        && ws == &s.selected_workspace
+    {
+        Dialog::new("tab-rename-dialog", "エージェントの名前を変更")
+            .open(true)
+            .width(400.)
+            .fit()
+            .child(
+                TextInput::new(&s.tab_actions.input)
+                    .autofocus()
+                    .label("エージェントの名前を変更")
+                    .on_edit(|s: &mut State| &mut s.tab_actions.input)
+                    .on_key(|s: &mut State, e, _| {
+                        if e.key == Key::Escape {
+                            s.tab_actions.rename = None;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .on_submit(save)
+                    .build(kit)
+                    .key("tab-name"),
+            )
+            .footer(action_button(
+                "tab-save",
+                "名前を変更",
+                "名前を変更",
+                true,
+                t.surface_selected,
+                t.foreground,
+                save,
+            ))
+            .on_close(|s: &mut State| s.tab_actions.rename = None)
+            .build(kit, layer);
+    }
+}
+
+pub(crate) fn wrap(s: &State, rail: El, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    dialogs(s, t, kit, layer);
+    let target = s.tab_actions.menu.as_ref().filter(|(ws, slot, _)| {
+        ws == &s.selected_workspace && s.selected_workspace_tabs().contains(slot)
+    });
+    let mut menu = context_menu("tab-menu", rail, target.map(|v| v.2)).label("タブアクション");
+    if let Some((ws, slot, _)) = target {
+        if let Slot::Agent(id) = slot {
+            for (key, label) in [
+                ("resume", "再開コマンドをコピー"),
+                ("id", "エージェントIDをコピー"),
+                ("rename", "名前を変更"),
+            ] {
+                let id = id.clone();
+                let ws = ws.clone();
+                menu = menu.item(
+                    MenuItem::new(label)
+                        .key(format!("tab-menu-{key}"))
+                        .on_select_tx(move |s: &mut State, tx| {
+                            s.tab_actions.menu = None;
+                            if ws != s.selected_workspace {
+                                return;
+                            }
+                            let Some(a) = agent(s, &id) else { return };
+                            match key {
+                                "id" => {
+                                    tx.copy(id.clone());
+                                    toast(s, "エージェントIDをコピーしました");
+                                }
+                                "resume" => {
+                                    if let Some(cmd) = a
+                                        .provider_session_id
+                                        .as_deref()
+                                        .and_then(|sid| resume_command(&a.provider, sid))
+                                    {
+                                        tx.copy(cmd);
+                                        toast(s, "再開コマンドをコピーしました");
+                                    } else {
+                                        toast(s, "再開コマンドを取得できません");
+                                    }
+                                }
+                                _ => {
+                                    let mut input = TextEdit::new(&a.title);
+                                    input.set_selection(0, a.title.len());
+                                    s.tab_actions.input = input;
+                                    s.tab_actions.rename = Some((ws.clone(), id.clone()));
+                                }
+                            }
+                        }),
+                );
+            }
+            menu = menu.separator();
+        }
+        for (key, label, scope) in [
+            ("left", "左のタブを閉じる", Scope::Left),
+            ("right", "右のタブを閉じる", Scope::Right),
+            ("others", "他のタブを閉じる", Scope::Others),
+            ("close", "閉じる", Scope::Single),
+        ] {
+            if matches!(scope, Scope::Single) {
+                menu = menu.separator();
+            }
+            let slot = slot.clone();
+            let ws = ws.clone();
+            menu = menu.item(
+                MenuItem::new(label)
+                    .key(format!("tab-menu-{key}"))
+                    .disabled(targets(s.selected_workspace_tabs(), &slot, scope).is_empty())
+                    .on_select(move |s: &mut State| {
+                        s.tab_actions.menu = None;
+                        if ws == s.selected_workspace {
+                            request_close(s, targets(s.selected_workspace_tabs(), &slot, scope));
+                        }
+                    }),
+            );
+        }
+    }
+    menu.on_close(|s: &mut State| s.tab_actions.menu = None)
+        .build(kit, layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn draft_close_checks_visible_text_and_preserves_in_flight_creation() {
+        let mut s = State::default();
+        crate::state::open_new_agent_tab(&mut s);
+        let key = s.selected_composer_key().unwrap();
+        s.set_composer_text(&key, "unsent".into());
+        assert!(s.close_active_tab());
+        let (_, tabs, warning) = s.tab_actions.confirm.take().unwrap();
+        assert_eq!(warning.action, "保存せずに閉じる");
+        assert_eq!(s.composer_text(&key), "unsent");
+        assert!(s.selected_workspace_tabs().contains(&tabs[0]));
+        s.set_composer_text(&key, String::new());
+        s.compose.creating.insert(key.clone(), Default::default());
+        assert!(s.close_active_tab());
+        assert!(s.tab_actions.confirm.is_none());
+        assert!(s.compose.creating[&key].tab_closed);
+    }
+
+    #[test]
+    fn fork_history_alone_warns_unless_creation_is_in_flight() {
+        use crate::composer::{Creation, mock_agent_config, open_fork_draft};
+        let mut s = State::default();
+        let history = serde_json::from_value(serde_json::json!({
+            "type": "text", "mimeType": "text/plain", "contextKind": "chat_history",
+            "title": "Chat history", "text": "history"
+        }))
+        .unwrap();
+        open_fork_draft(
+            &mut s,
+            "ws-paseo",
+            mock_agent_config("high", false, false),
+            history,
+            false,
+        );
+        let key = s.selected_composer_key().unwrap();
+        assert!(s.composer_is_empty(&key));
+        assert!(s.close_active_tab());
+        let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
+        s.compose.creating.insert(
+            key,
+            Creation {
+                prompt: String::new(),
+                tab_closed: false,
+                attachments: vec![],
+            },
+        );
+        assert!(close_warning(&s, &tabs).is_none());
+    }
+
+    #[test]
+    fn attachment_only_draft_and_running_agent_share_one_warning() {
+        use crate::composer::{AttachmentKind, ComposerAttachment, UploadStatus};
+        let mut s = State::default();
+        crate::state::open_new_agent_tab(&mut s);
+        let key = s.selected_composer_key().unwrap();
+        s.compose.attachments.insert(
+            key.clone(),
+            vec![ComposerAttachment {
+                id: 1,
+                name: "a.txt".into(),
+                size: 1,
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::File {
+                    path: "a.txt".into(),
+                    status: UploadStatus::Uploading,
+                },
+            }],
+        );
+        assert!(s.close_active_tab());
+        assert!(s.tab_actions.confirm.take().is_some());
+        crate::state::open_new_agent_tab(&mut s);
+        let anchor = s.selected_workspace_tabs().last().unwrap().clone();
+        let tabs = targets(s.selected_workspace_tabs(), &anchor, Scope::Left);
+        assert!(close_warning(&s, &tabs).unwrap().message.contains("下書き"));
+        s.workspaces[0].agents[0].turn_open = true;
+        assert!(request_close(&mut s, tabs.clone()));
+        let (_, confirmed, warning) = s.tab_actions.confirm.take().unwrap();
+        assert_eq!(confirmed, tabs);
+        assert!(warning.message.contains("停止"));
+        assert!(warning.message.contains("1 個のタブ"));
+        assert!(s.compose.attachments.contains_key(&key));
+        commit_close(&mut s, confirmed);
+        assert!(!s.compose.attachments.contains_key(&key));
+        assert_eq!(s.selected_workspace_tabs(), &[anchor]);
+    }
+
+    #[test]
+    fn archive_batch_larger_than_control_capacity_is_one_command() {
+        let mut s = State::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.live_mode = true;
+        s.bridge_commands = Some(tx);
+        let ids: Vec<_> = (0..40).map(|i| format!("batch-{i}")).collect();
+        s.workspaces[0]
+            .agents
+            .extend(ids.iter().map(|id| AgentSession {
+                id: id.clone(),
+                ..Default::default()
+            }));
+        s.reconcile_workspace_tabs();
+        let tabs = targets(
+            s.selected_workspace_tabs(),
+            &Slot::Agent("agent-review".into()),
+            Scope::Right,
+        );
+        assert!(request_close(&mut s, tabs));
+        assert_eq!(rx.try_recv().unwrap(), BridgeCommand::ArchiveAgents(ids));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(s.pending_archives.len(), 40);
+        s.fail_tab_archives("disconnected");
+        assert_eq!(s.selected_workspace_tabs().len(), 42);
+    }
+
+    #[test]
+    fn archive_results_preserve_pending_timeline_and_restore_only_failed_tab() {
+        let mut s = State::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        crate::state::open_new_agent_tab(&mut s);
+        crate::state::open_new_agent_tab(&mut s);
+        s.live_mode = true;
+        s.bridge_commands = Some(tx);
+        let original = s.selected_workspace_tabs().to_vec();
+        let history = agent(&s, "agent-review").unwrap().timeline.clone();
+        let mut directory = s.workspaces.clone();
+        directory[0].agents[1].timeline.clear();
+        commit_close(&mut s, original[..2].to_vec());
+        s.finish_tab_archive("agent-claude", None);
+        s.replace_live_workspaces(directory.clone());
+        assert_eq!(s.selected_workspace_tabs(), &original[2..]);
+        assert!(agent(&s, "agent-claude").is_none());
+        directory[0].agents.clear();
+        s.replace_live_workspaces(directory);
+        assert_eq!(s.selected_workspace_tabs(), &original[2..]);
+        s.finish_tab_archive("agent-review", Some("rejected".into()));
+        assert_eq!(agent(&s, "agent-review").unwrap().timeline, history);
+        assert_eq!(
+            s.selected_workspace_tabs(),
+            &[
+                original[2].clone(),
+                original[1].clone(),
+                original[3].clone()
+            ]
+        );
+        assert!(s.pending_archives.is_empty());
+    }
+
+    #[test]
+    fn commands() {
+        for (provider, prefix) in [
+            ("claude", "claude --resume"),
+            ("codex", "codex resume"),
+            ("pi", "pi --session"),
+            ("omp", "omp --session"),
+            ("hermes", "hermes --resume"),
+            ("opencode", "opencode --session"),
+        ] {
+            assert_eq!(
+                resume_command(provider, "abc"),
+                Some(format!("{prefix} abc"))
+            );
+        }
+        assert_eq!(resume_command("unknown", "abc"), None);
+        assert_eq!(resume_command("codex", " "), None);
+    }
+    #[test]
+    fn mixed_targets() {
+        let a = Slot::Agent("a".into());
+        let b = Slot::Other(crate::state::WorkspaceTab::NewAgent { id: 42 });
+        let c = Slot::Agent("c".into());
+        let tabs = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(targets(&tabs, &b, Scope::Left), std::slice::from_ref(&a));
+        assert_eq!(targets(&tabs, &b, Scope::Right), std::slice::from_ref(&c));
+        assert_eq!(targets(&tabs, &b, Scope::Others), [a, c]);
+        assert!(targets(&tabs[..1], &b, Scope::Others).is_empty());
+    }
+}

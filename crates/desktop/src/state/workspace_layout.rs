@@ -1,0 +1,629 @@
+//! Workspace navigation and the durable subset of the desktop tab strip.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct Layout {
+    pub(super) selections: BTreeMap<String, WorkspaceTabSlot>,
+    pub(super) visits: Vec<String>,
+    pub(super) explicit: bool,
+    pub(super) dirty: bool,
+    focus: Option<bool>,
+    pending_path: Option<PathBuf>,
+    store: Option<Store>,
+}
+
+struct Store {
+    path: PathBuf,
+    server: String,
+    restored: bool,
+    saved: Document,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Document {
+    version: u32,
+    workspaces: BTreeMap<String, Tabs>,
+    last_workspace: Option<Selection>,
+    focus_mode: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Selection {
+    server_key: String,
+    workspace_id: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Tabs {
+    order: Vec<TabId>,
+    selected: Option<TabId>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum TabId {
+    Agent(String),
+    Panel { plugin_id: String, panel_id: String },
+}
+
+impl TabId {
+    fn from_slot(slot: &WorkspaceTabSlot) -> Option<Self> {
+        match slot {
+            WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
+            WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
+                plugin_id,
+                panel_id,
+            }) => Some(Self::Panel {
+                plugin_id: plugin_id.clone(),
+                panel_id: panel_id.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn slot(&self) -> WorkspaceTabSlot {
+        match self {
+            Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
+            Self::Panel {
+                plugin_id,
+                panel_id,
+            } => WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
+                plugin_id: plugin_id.clone(),
+                panel_id: panel_id.clone(),
+            }),
+        }
+    }
+}
+
+impl Document {
+    fn load(path: &Path) -> Self {
+        match fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(doc) if doc.version == 1 => return doc,
+                Ok(doc) => eprintln!("Ignoring desktop layout version {}", doc.version),
+                Err(err) => eprintln!("Ignoring invalid desktop layout: {err}"),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => eprintln!("Cannot read desktop layout: {err}"),
+        }
+        Self {
+            version: 1,
+            workspaces: BTreeMap::new(),
+            last_workspace: None,
+            focus_mode: false,
+        }
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = (|| {
+            file.write_all(&serde_json::to_vec(self)?)?;
+            drop(file);
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+}
+
+impl State {
+    pub(crate) fn set_layout_store_path(&mut self, path: impl Into<PathBuf>) {
+        self.layout.focus = None;
+        self.layout.pending_path = Some(path.into());
+        self.layout.store = None;
+    }
+
+    pub(crate) fn connect_layout(&mut self, server_id: &str, endpoint: &str) {
+        let server = if server_id.is_empty() {
+            endpoint
+        } else {
+            server_id
+        };
+        if let Some(path) = self.layout.pending_path.take() {
+            let saved = Document::load(&path);
+            // A shortcut used while connecting takes precedence over the saved mode.
+            self.layout.focus.get_or_insert(saved.focus_mode);
+            self.layout.store = Some(Store {
+                path,
+                server: server.to_owned(),
+                restored: false,
+                saved,
+            });
+        } else if let Some(store) = &mut self.layout.store
+            && store.server != server
+        {
+            store.server = server.to_owned();
+            store.restored = false;
+            self.layout.selections.clear();
+            self.layout.visits.clear();
+            self.workspace_tabs.clear();
+        }
+    }
+
+    // The bridge gates Directory on both lists being loaded. Do not consume
+    // startup state on an empty placeholder or before connection.
+    pub(super) fn restore_layout(&mut self) -> bool {
+        let Some(store) = &mut self.layout.store else {
+            return false;
+        };
+        if store.restored || self.workspaces.is_empty() {
+            return false;
+        }
+        let server = &store.server;
+        for ws in &self.workspaces {
+            let Some(saved) = store.saved.workspaces.get(&format!("{server}:{}", ws.id)) else {
+                continue;
+            };
+            let tabs = self.workspace_tabs.entry(ws.id.clone()).or_default();
+            let mut ordered = Vec::new();
+            for id in &saved.order {
+                let slot = id.slot();
+                if ordered.contains(&slot) {
+                    continue;
+                }
+                if let Some(index) = tabs.iter().position(|tab| tab == &slot) {
+                    ordered.push(tabs.remove(index));
+                } else if matches!(id, TabId::Panel { .. })
+                    || ws
+                        .agents
+                        .iter()
+                        .any(|a| Some(a.id.as_str()) == slot.agent_id())
+                {
+                    // Panels render after selection. Explicitly opened background
+                    // agents are also absent from the default strip.
+                    ordered.push(slot);
+                }
+            }
+            ordered.append(tabs);
+            *tabs = ordered;
+            if let Some(tab) = saved.selected.as_ref().map(TabId::slot)
+                && tabs.contains(&tab)
+            {
+                self.layout.selections.insert(ws.id.clone(), tab);
+            }
+        }
+        store.restored = true;
+        if !self.layout.explicit
+            && let Some(last) = &store.saved.last_workspace
+            && last.server_key == *server
+            && self.workspace_tabs.contains_key(&last.workspace_id)
+        {
+            self.selected_workspace = last.workspace_id.clone();
+        }
+        !self.layout.explicit
+    }
+
+    pub(crate) fn flush_layout(&mut self) {
+        if !self.layout.dirty || self.layout.store.is_none() {
+            return;
+        }
+        self.layout.dirty = false;
+        self.remember_workspace_tab();
+        let Some(store) = &mut self.layout.store else {
+            return;
+        };
+        let mut doc = store.saved.clone();
+        doc.focus_mode = self.layout.focus.unwrap_or_default();
+        if store.restored {
+            let server = &store.server;
+            let prefix = format!("{server}:");
+            doc.workspaces.retain(|key, _| !key.starts_with(&prefix));
+            for ws in &self.workspaces {
+                let tabs = self
+                    .workspace_tabs
+                    .get(&ws.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let order = tabs.iter().filter_map(TabId::from_slot).collect();
+                let selected = self
+                    .layout
+                    .selections
+                    .get(&ws.id)
+                    .filter(|slot| tabs.contains(slot))
+                    .and_then(TabId::from_slot);
+                doc.workspaces
+                    .insert(format!("{prefix}{}", ws.id), Tabs { order, selected });
+            }
+            doc.last_workspace = (!self.selected_workspace.is_empty()).then(|| Selection {
+                server_key: server.clone(),
+                workspace_id: self.selected_workspace.clone(),
+            });
+        }
+        if doc != store.saved {
+            match doc.save(&store.path) {
+                Ok(()) => store.saved = doc,
+                Err(err) => eprintln!("Cannot save desktop layout: {err}"),
+            }
+        }
+    }
+
+    fn active_slot(&self) -> Option<WorkspaceTabSlot> {
+        match &self.active_tab {
+            ActiveTab::Agent => self
+                .selected_agent()
+                .map(|a| WorkspaceTabSlot::Agent(a.id.clone())),
+            ActiveTab::Other(tab) => Some(WorkspaceTabSlot::Other(tab.clone())),
+        }
+    }
+
+    pub(super) fn remember_workspace_tab(&mut self) {
+        if let Some(slot) = self.active_slot() {
+            self.layout
+                .selections
+                .insert(self.selected_workspace.clone(), slot);
+        } else {
+            self.layout.selections.remove(&self.selected_workspace);
+        }
+    }
+
+    pub(super) fn restore_workspace_tab(&mut self) {
+        if let Some(slot) = self.layout.selections.get(&self.selected_workspace)
+            && self.selected_workspace_tabs().contains(slot)
+        {
+            match slot {
+                WorkspaceTabSlot::Agent(id) => self.selected_agent = id.clone(),
+                WorkspaceTabSlot::Other(tab) => self.active_tab = ActiveTab::Other(tab.clone()),
+                WorkspaceTabSlot::PendingAgent(_) => (),
+            }
+        }
+    }
+
+    pub(super) fn visit_workspace(&mut self) {
+        self.layout.dirty = true;
+        if !self.selected_workspace.is_empty() {
+            self.layout
+                .visits
+                .retain(|id| id != &self.selected_workspace);
+            self.layout
+                .visits
+                .insert(0, self.selected_workspace.clone());
+        }
+    }
+}
+
+// These entry points are consumed by the tab rail and shortcut dispatch.
+#[allow(dead_code)]
+impl State {
+    pub(crate) fn workspace_visits(&self) -> &[String] {
+        &self.layout.visits
+    }
+
+    pub(crate) fn move_workspace_tab(
+        &mut self,
+        workspace_id: &str,
+        from: usize,
+        to: usize,
+    ) -> bool {
+        let Some(tabs) = self.workspace_tabs.get_mut(workspace_id) else {
+            return false;
+        };
+        if from == to || from >= tabs.len() || to >= tabs.len() {
+            return false;
+        }
+        let slot = tabs.remove(from);
+        tabs.insert(to, slot);
+        self.layout.dirty = true;
+        true
+    }
+
+    fn focusable_tabs(&self) -> impl Iterator<Item = &WorkspaceTabSlot> {
+        self.selected_workspace_tabs()
+            .iter()
+            .filter(|s| !matches!(s, WorkspaceTabSlot::PendingAgent(_)))
+    }
+
+    pub(crate) fn select_workspace_tab_at(&mut self, index: usize) -> bool {
+        self.select_slot(self.selected_workspace_tabs().get(index).cloned())
+    }
+
+    fn select_slot(&mut self, slot: Option<WorkspaceTabSlot>) -> bool {
+        match slot {
+            Some(WorkspaceTabSlot::Agent(id)) => {
+                select_agent(self, &self.selected_workspace.clone(), &id)
+            }
+            Some(WorkspaceTabSlot::Other(tab)) => select_workspace_tab(self, &tab),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn select_adjacent_workspace_tab(&mut self, delta: isize) -> bool {
+        let count = self.focusable_tabs().count();
+        if count == 0 {
+            return false;
+        }
+        let active = self.active_slot();
+        let current = self
+            .focusable_tabs()
+            .position(|slot| Some(slot) == active.as_ref())
+            .unwrap_or(0);
+        let index = (current + delta.rem_euclid(count as isize) as usize) % count;
+        let slot = self.focusable_tabs().nth(index).cloned();
+        self.select_slot(slot)
+    }
+
+    pub(crate) fn close_active_tab(&mut self) -> bool {
+        self.active_slot()
+            .is_some_and(|tab| crate::tab_menu::close(self, tab))
+    }
+
+    pub(crate) fn toggle_settings(&mut self) {
+        if self.page == Page::Settings {
+            close_settings(self)
+        } else {
+            open_settings(self)
+        }
+    }
+
+    pub(crate) fn cycle_theme_preference(&mut self) {
+        set_theme_preference(
+            self,
+            match self.theme_preference {
+                ThemePreference::Light => ThemePreference::Dark,
+                ThemePreference::Dark => ThemePreference::System,
+                ThemePreference::System => ThemePreference::Light,
+            },
+        );
+    }
+
+    pub(crate) fn focus_mode(&self) -> bool {
+        self.layout.focus.unwrap_or_default()
+    }
+    pub(crate) fn toggle_focus_mode(&mut self) {
+        if !self.focus_mode()
+            && matches!(
+                self.open_menu,
+                Some(ShellMenu::Workspace | ShellMenu::Editor | ShellMenu::Git)
+            )
+        {
+            set_open_menu(self, None);
+        }
+        self.layout.focus = Some(!self.focus_mode());
+        self.layout.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use WorkspaceTabSlot::{Agent, PendingAgent};
+
+    const A: &str = "ws-paseo";
+    const B: &str = "ws-plugins";
+
+    #[test]
+    fn reorder_and_reconcile_keep_identity_and_pending_position() {
+        let mut s = State::default();
+        assert!(!s.move_workspace_tab(A, 0, 0));
+        assert!(!s.move_workspace_tab(A, 2, 0));
+        assert!(!s.move_workspace_tab(A, 1, 2));
+        assert!(s.move_workspace_tab(A, 0, 1));
+        s.workspace_tabs
+            .get_mut(A)
+            .unwrap()
+            .insert(1, PendingAgent("new".into()));
+        assert!(s.move_workspace_tab(A, 1, 0));
+        s.reconcile_workspace_tabs();
+        s.workspaces[0].agents.push(AgentSession {
+            id: "new".into(),
+            ..Default::default()
+        });
+        s.reconcile_workspace_tabs();
+        assert_eq!(
+            s.selected_workspace_tabs(),
+            [
+                Agent("new".into()),
+                Agent("agent-review".into()),
+                Agent("agent-claude".into())
+            ]
+        );
+        assert_eq!(s.selected_agent, "agent-claude");
+    }
+
+    #[test]
+    fn remembers_agents_and_drafts_and_prunes_visits() {
+        let mut s = State::default();
+        select_agent(&mut s, A, "agent-review");
+        select_workspace(&mut s, B);
+        open_new_agent_tab(&mut s);
+        let draft = s.active_tab.clone();
+        select_workspace(&mut s, A);
+        assert_eq!(s.selected_agent, "agent-review");
+        assert_eq!(s.workspace_visits(), [A, B]);
+        select_workspace(&mut s, B);
+        assert_eq!(s.active_tab, draft);
+        assert_eq!(s.workspace_visits(), [B, A]);
+        let mut rows = s.workspaces.clone();
+        rows.retain(|ws| ws.id != B);
+        s.replace_live_workspaces(rows);
+        assert_eq!(s.workspace_visits(), [A]);
+        assert_eq!(s.selected_agent, "agent-review");
+    }
+
+    #[test]
+    fn navigation_skips_pending_wraps_and_closes_other_tabs() {
+        let mut s = State::default();
+        s.workspace_tabs
+            .get_mut(A)
+            .unwrap()
+            .insert(1, PendingAgent("pending".into()));
+        assert!(s.select_adjacent_workspace_tab(-1));
+        assert_eq!(s.selected_agent, "agent-review");
+        assert!(s.select_adjacent_workspace_tab(1));
+        assert_eq!(s.selected_agent, "agent-claude");
+        assert!(!s.select_workspace_tab_at(1));
+        assert_eq!(s.selected_agent, "agent-claude");
+        assert!(s.select_workspace_tab_at(2));
+        assert_eq!(s.selected_agent, "agent-review");
+        assert!(!s.select_workspace_tab_at(3));
+        assert!(s.close_active_tab());
+        open_new_agent_tab(&mut s);
+        open_plugin_panel_tab(&mut s, "plugin", "panel");
+        assert!(s.close_active_tab());
+        assert!(s.close_active_tab());
+        assert!(s.close_active_tab());
+        assert!(!s.close_active_tab());
+        s.toggle_settings();
+        assert_eq!(s.page, Page::Settings);
+        s.toggle_settings();
+        assert_eq!(s.page, Page::Workspace);
+        set_theme_preference(&mut s, ThemePreference::Light);
+        for theme in [
+            ThemePreference::Dark,
+            ThemePreference::System,
+            ThemePreference::Light,
+        ] {
+            s.cycle_theme_preference();
+            assert_eq!(s.theme_preference, theme);
+        }
+    }
+
+    fn seed(path: &Path) {
+        let mut s = State::default();
+        s.set_layout_store_path(path);
+        s.connect_layout("", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        s.move_workspace_tab(A, 0, 1);
+        select_agent(&mut s, A, "agent-review");
+        select_workspace(&mut s, B);
+        open_new_agent_tab(&mut s);
+        open_plugin_panel_tab(&mut s, "p", "panel");
+        s.workspace_tabs
+            .get_mut(B)
+            .unwrap()
+            .push(PendingAgent("pending".into()));
+        s.toggle_focus_mode();
+        s.flush_layout();
+        let json = fs::read_to_string(path).unwrap();
+        assert!(!json.contains("pending"));
+        assert!(!json.contains("NewAgent"));
+        assert!(json.contains("local mock endpoint:ws-paseo"));
+    }
+
+    #[test]
+    fn layout_waits_for_handshake_and_prefers_server_id_across_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        seed(&path);
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        let original = fs::read(&path).unwrap();
+        s.replace_live_workspaces(s.workspaces.clone());
+        s.flush_layout();
+        assert_eq!(s.selected_workspace, A);
+        assert!(!s.focus_mode());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        // The endpoint has a saved layout, but this server has none yet.
+        s.connect_layout("srv-1", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        assert_eq!(s.selected_workspace, A);
+        assert!(s.focus_mode());
+        select_agent(&mut s, A, "agent-review");
+        s.flush_layout();
+        let saved = Document::load(&path);
+        assert!(
+            saved
+                .workspaces
+                .contains_key("local mock endpoint:ws-paseo")
+        );
+        assert!(saved.workspaces.contains_key("srv-1:ws-paseo"));
+
+        let mut restarted = State::default();
+        restarted.set_layout_store_path(&path);
+        restarted.connect_layout("srv-1", "new endpoint");
+        restarted.replace_live_workspaces(restarted.workspaces.clone());
+        assert_eq!(restarted.selected_agent, "agent-review");
+    }
+
+    #[test]
+    fn round_trip_after_empty_startup_and_prune_stale_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        seed(&path);
+        let mut s = State::default();
+        let mut rows = s.workspaces.clone();
+        s.set_layout_store_path(&path);
+        s.connect_layout("", "local mock endpoint");
+        assert!(s.focus_mode());
+        s.replace_live_workspaces(vec![]);
+        s.flush_layout();
+        s.replace_live_workspaces(rows.clone());
+        assert_eq!(s.selected_workspace, B);
+        assert!(matches!(
+            s.active_tab,
+            ActiveTab::Other(WorkspaceTab::PluginPanel { .. })
+        ));
+        assert!(
+            !s.selected_workspace_tabs()
+                .iter()
+                .any(|t| matches!(t, WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { .. })))
+        );
+        select_workspace(&mut s, A);
+        assert_eq!(s.selected_agent, "agent-review");
+        assert_eq!(s.selected_workspace_tabs()[0], Agent("agent-review".into()));
+        rows[0].agents.retain(|a| a.id != "agent-review");
+        let mut restarted = State::default();
+        restarted.set_layout_store_path(&path);
+        restarted.connect_layout("", "local mock endpoint");
+        restarted.replace_live_workspaces(rows);
+        select_workspace(&mut restarted, A);
+        assert_eq!(restarted.selected_agent, "agent-claude");
+        restarted.flush_layout();
+        assert!(!fs::read_to_string(path).unwrap().contains("agent-review"));
+    }
+
+    #[test]
+    fn unchanged_snapshot_does_not_rewrite_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        s.flush_layout();
+        let original = fs::read_to_string(&path).unwrap();
+        let formatted = format!("{original}\n");
+        fs::write(&path, &formatted).unwrap();
+        s.replace_live_workspaces(s.workspaces.clone());
+        s.flush_layout();
+        assert_eq!(fs::read_to_string(path).unwrap(), formatted);
+    }
+
+    #[test]
+    fn explicit_choice_beats_startup_and_invalid_files_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        seed(&path);
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        select_workspace(&mut s, A);
+        s.toggle_focus_mode();
+        s.toggle_focus_mode();
+        s.connect_layout("", "local mock endpoint");
+        assert!(!s.focus_mode());
+        s.replace_live_workspaces(s.workspaces.clone());
+        assert_eq!(s.selected_workspace, A);
+        let mut future = Document::load(&path);
+        future.version = 2;
+        future.save(&path).unwrap();
+        s.set_layout_store_path(&path);
+        s.connect_layout("", "local mock endpoint");
+        assert!(!s.focus_mode());
+        fs::write(&path, "{").unwrap();
+        s.set_layout_store_path(&path);
+        s.connect_layout("", "local mock endpoint");
+        assert!(!s.focus_mode());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+}

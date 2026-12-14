@@ -24,7 +24,9 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.compose.set_waker(waker.clone());
     state.editors = editors::detect_editors();
     state.preferred_editor = state.editors.first().map(|editor| editor.id.clone());
-    match bridge::spawn(BridgeOptions::default(), waker) {
+    let options = BridgeOptions::default();
+    state.set_layout_store_path(options.home.join("desktop-layout.json"));
+    match bridge::spawn(options, waker) {
         Ok(handle) => {
             state.bridge_commands = Some(handle.commands);
             state.bridge_events = Some(handle.events);
@@ -70,6 +72,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     reason: STOPPED.to_owned(),
                 };
                 state.fail_pending_fork();
+                state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
                 state.permission_responses.clear();
                 state.bridge_events = None;
@@ -84,6 +87,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         };
         changed = true;
         match event {
+            BridgeEvent::ServerIdentity {
+                server_id,
+                endpoint,
+            } => {
+                state.connect_layout(&server_id, &endpoint);
+            }
             BridgeEvent::ConnectionChanged(status) => {
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 let disconnected_reason = match &status {
@@ -104,8 +113,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         "The daemon connection was lost before a response arrived: {reason}"
                     ));
                     state.plugin_runtime_snapshots.clear();
+                    state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
                 }
+            }
+            BridgeEvent::AgentArchiveFinished { agent_id, error } => {
+                state.finish_tab_archive(&agent_id, error);
             }
             BridgeEvent::WorkspaceAction(event) => crate::sidebar_rows::handle(state, event, tx),
             BridgeEvent::Directory { mut workspaces } => {
@@ -339,6 +352,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::sidebar_archive::tick(state, tx);
+    state.flush_layout();
     changed
 }
 
@@ -375,6 +389,7 @@ fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
 /// Bounded application-quit cleanup. The wait itself happens on a short-lived waiter thread, not
 /// the Rune UI thread; Rune also enforces the outer cleanup deadline.
 pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, _tx: &mut Tx) {
+    state.flush_layout();
     if let Some(commands) = state.bridge_commands.take() {
         let _ = commands.send(BridgeCommand::Shutdown);
     }

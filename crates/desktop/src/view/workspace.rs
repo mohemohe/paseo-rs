@@ -14,8 +14,8 @@ use crate::icons;
 use crate::plugin_view::{PluginPalette, plugin_panel_tab};
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, ShellMenu, State, Workspace,
-    WorkspaceTab, WorkspaceTabSlot, close_workspace_tab, open_new_agent_tab, open_plugin_panel_tab,
-    select_agent, select_workspace_tab, set_open_menu,
+    WorkspaceTab, WorkspaceTabSlot, open_new_agent_tab, open_plugin_panel_tab, select_agent,
+    select_workspace_tab, set_open_menu,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
@@ -32,8 +32,17 @@ pub(super) fn main_pane(
         .shrink()
         .min_w(0.0)
         .h_full()
-        .fill(t.surface0)
-        .child(header(state, t, kit, chrome, layer));
+        .fill(t.surface0);
+    let show_tabs = state.selected_workspace().is_some()
+        && !matches!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+        );
+    if !state.focus_mode() {
+        pane.push_child(header(state, t, kit, chrome, layer));
+    } else if !show_tabs {
+        pane.push_child(focus_bar(t));
+    }
     let Some(workspace) = state.selected_workspace() else {
         if let Some(error) = &state.visible_error {
             pane.push_child(error_banner(error, t));
@@ -44,11 +53,11 @@ pub(super) fn main_pane(
             t,
         ));
     };
-    if !matches!(
-        state.active_tab,
-        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
-    ) {
-        pane.push_child(tab_rail(state, workspace, t, kit, layer));
+    if show_tabs {
+        pane.push_child(tab_rail(state, workspace, t, kit, chrome, layer));
+    } else {
+        // The new-workspace form hides the tab rail but can still discard a draft.
+        crate::tab_menu::dialogs(state, t, kit, layer);
     }
     if let Some(error) = &state.visible_error {
         pane.push_child(error_banner(error, t));
@@ -356,7 +365,9 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
                 t.foreground_muted,
                 t,
             )
-            .on_press(move |state: &mut State| close_workspace_tab(state, &tab)),
+            .on_press(move |state: &mut State| {
+                crate::tab_menu::close(state, WorkspaceTabSlot::Other(tab.clone()));
+            }),
         );
     }
     if let Some(workspace) = state.selected_workspace() {
@@ -413,7 +424,7 @@ fn workspace_menu(
     )
     .expanded(open)
     .on_press(move |state: &mut State| toggle_menu(state, ShellMenu::Workspace));
-    Menu::new("workspace-menu")
+    let mut menu = Menu::new("workspace-menu")
         .label("ワークスペースアクション")
         .trigger(trigger)
         .open(open)
@@ -426,9 +437,28 @@ fn workspace_menu(
                     tx.copy(path.clone());
                     set_open_menu(state, None);
                 }),
-        )
-        .on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+        );
+    if let Some(branch) = crate::sidebar_rows::copyable_branch(workspace).map(str::to_owned) {
+        menu = menu.item(
+            MenuItem::new("ブランチ名をコピー")
+                .key("workspace-menu-copy-branch")
+                .icon(&icons::COPY)
+                .on_select_tx(move |s: &mut State, tx| {
+                    set_open_menu(s, None);
+                    crate::sidebar_rows::copy_branch(s, tx, &branch);
+                }),
+        );
+    }
+    menu.item(
+        MenuItem::new("フォーカスモードを切り替え")
+            .key("workspace-menu-focus")
+            .on_select(|s: &mut State| {
+                set_open_menu(s, None);
+                s.toggle_focus_mode();
+            }),
+    )
+    .on_close(|state: &mut State| set_open_menu(state, None))
+    .build(kit, layer)
 }
 
 fn toggle_menu(state: &mut State, menu: ShellMenu) {
@@ -436,8 +466,40 @@ fn toggle_menu(state: &mut State, menu: ShellMenu) {
     set_open_menu(state, next);
 }
 
+pub(super) fn focus_bar(t: &Theme) -> El {
+    row()
+        .w_full()
+        .h(metrics::HEADER_HEIGHT)
+        .center_y()
+        .window_drag()
+        .child(spacer())
+        .child(exit_focus(t))
+}
+
+fn exit_focus(t: &Theme) -> El {
+    let label = "フォーカスモードを終了";
+    el().key("focus-mode-exit")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(metrics::HEADER_BUTTON)
+        .px(8.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(t.interaction_highlight)
+        .child(text(label).font(type_scale::BASE).color(t.foreground_muted))
+        .on_press(State::toggle_focus_mode)
+}
+
 /// Agents, drafts and panels share the same scrolling strip. The "+" menu stays in view.
-fn tab_rail(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+fn tab_rail(
+    state: &State,
+    workspace: &Workspace,
+    t: &Theme,
+    kit: &Kit,
+    chrome: Chrome,
+    layer: &mut Vec<El>,
+) -> El {
     let mut tabs = row()
         .key("workspace-tab-strip")
         .h_full()
@@ -481,13 +543,20 @@ fn tab_rail(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit, layer: &
             }
         }
     }
-    row()
+    let tabs = reorderable_strip(state, tabs, t);
+    let tabs = crate::tab_menu::wrap(state, tabs, t, kit, layer);
+    let mut rail = row()
         .key("workspace-tabs")
         .role("tablist")
         .label("Workspace tabs")
         .w_full()
         .h(metrics::HEADER_HEIGHT)
-        .px(4.0)
+        .pl(if state.focus_mode() {
+            chrome.content_start()
+        } else {
+            4.0
+        })
+        .pr(4.0)
         .gap(4.0)
         .center_y()
         .fill(t.surface0)
@@ -505,12 +574,88 @@ fn tab_rail(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit, layer: &
                 .child(tabs),
         )
         .child(new_tab_menu(state, t, kit, layer))
-        .child(spacer())
+        .child(spacer());
+    if state.focus_mode() {
+        rail.push_child(exit_focus(t));
+    }
+    rail
+}
+
+// Layout reads and Drag coordinates are both relative to the unscrolled strip once
+// its origin is removed. Keep identities across updates, resolving indices only at drop.
+fn reorderable_strip(state: &State, mut strip: El, t: &Theme) -> El {
+    let origin = rune::memo::layout("workspace-tab-strip").map_or(0.0, |r| r[0]);
+    let slots: Vec<_> = state
+        .selected_workspace_tabs()
+        .iter()
+        .filter_map(|slot| {
+            let key = match slot {
+                WorkspaceTabSlot::Agent(id) | WorkspaceTabSlot::PendingAgent(id) => {
+                    format!("tab-{id}")
+                }
+                WorkspaceTabSlot::Other(tab) => tab.key(),
+            };
+            let [x, _, w, _] = rune::memo::layout(&key)?;
+            Some((slot.clone(), x - origin, w))
+        })
+        .collect();
+    if let Some((ws, source, target)) = &state.tab_drag
+        && ws == &state.selected_workspace
+        && source != target
+        && let Some(from) = slots.iter().position(|s| &s.0 == source)
+        && let Some(to) = slots.iter().position(|s| &s.0 == target)
+    {
+        let (_, x, w) = slots[to];
+        let edge = if to > from { x + w - 2.0 } else { x };
+        strip.push_child(
+            el().key("tab-drop-indicator")
+                .absolute(edge, 4.0)
+                .size(2.0, metrics::TAB_HEIGHT)
+                .fill(t.accent),
+        );
+    }
+    let workspace = state.selected_workspace.clone();
+    strip
+        .claims_drag_axis(true)
+        .on_drag(move |s: &mut State, drag, _| {
+            let slot_at = |x: f32| {
+                slots
+                    .iter()
+                    .find(|(_, left, w)| x < left + w + 2.0)
+                    .or_else(|| slots.last())
+            };
+            match drag.phase {
+                rune::Phase::Down => {
+                    s.tab_drag = slot_at(drag.start_x)
+                        .map(|(slot, _, _)| (workspace.clone(), slot.clone(), slot.clone()));
+                }
+                rune::Phase::Move => {
+                    if let Some((_, _, target)) = &mut s.tab_drag
+                        && let Some(slot) = slot_at(drag.x)
+                    {
+                        *target = slot.0.clone();
+                    }
+                }
+                rune::Phase::Up => {
+                    let Some((ws, source, target)) = s.tab_drag.take() else {
+                        return;
+                    };
+                    let tabs = s.selected_workspace_tabs();
+                    if !drag.cancelled()
+                        && ws == s.selected_workspace
+                        && let Some(from) = tabs.iter().position(|slot| slot == &source)
+                        && let Some(to) = tabs.iter().position(|slot| slot == &target)
+                    {
+                        s.move_workspace_tab(&ws, from, to);
+                    }
+                }
+            }
+        })
 }
 
 pub(super) fn provider_icon(provider: &str) -> &'static Icon {
     if provider.eq_ignore_ascii_case("claude code") || provider.eq_ignore_ascii_case("claude") {
-        &icons::ASTERISK
+        &icons::CLAUDE
     } else {
         &icons::BOT
     }
@@ -526,6 +671,14 @@ fn status_text(status: AgentStatus) -> Option<&'static str> {
         AgentStatus::Error => Some("失敗"),
     }
 }
+
+// The timer controls redraws. Step the angle too, including on intervening UI frames.
+pub(crate) const RING_TURN: &[rune::Beat] = &[
+    rune::Beat::new(0.0),
+    rune::Beat::new(0.9)
+        .rotate(std::f32::consts::TAU)
+        .easing(rune::Easing::Steps(27, rune::StepPosition::End)),
+];
 
 /// Upstream `StatusIcon`'s corner mark on a 14 pt tab glyph: a running ring, the amber
 /// needs-input alert, or the red failed dot, each knocked out of the chip's surface.
@@ -543,7 +696,14 @@ fn status_mark(key: &str, status: AgentStatus, backdrop: Color, t: &Theme) -> Op
                     .center()
                     .radius(6.0)
                     .border(1.5, t.status_dot_running.alpha(0.3))
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_running)),
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_running))
+                    .child(
+                        icon(&icons::RUNNING_ARC, 12.0)
+                            .key(format!("{key}-running-arc"))
+                            .absolute(0.0, 0.0)
+                            .color(t.status_dot_running.alpha(0.9))
+                            .sequence(rune::Sequence::new(RING_TURN).repeating().fps(30.0)),
+                    ),
             ),
         AgentStatus::WaitingForPermission => el()
             .pin(None, None, Some(-3.0), Some(-3.0))
@@ -567,7 +727,7 @@ struct ChipParts {
     glyph: &'static Icon,
     status: AgentStatus,
     /// The tab the close control closes, and the control's label, for tabs that can be closed.
-    close: Option<(WorkspaceTab, String)>,
+    close: Option<(WorkspaceTabSlot, String)>,
 }
 
 /// A 28 pt tab chip: 14 pt glyph (with the agent's status mark), truncated title,
@@ -591,7 +751,11 @@ fn tab_chip(key: String, label: String, parts: ChipParts, active: bool, t: &Them
     let mut glyph = el()
         .size(metrics::ICON_SM, metrics::ICON_SM)
         .center()
-        .child(icon(parts.glyph, metrics::ICON_SM).color(ink));
+        .child(
+            icon(parts.glyph, metrics::ICON_SM)
+                .key(format!("{key}-{}", parts.glyph.name))
+                .color(ink),
+        );
     if let Some(mark) = status_mark(&key, parts.status, rest, t) {
         glyph.push_child(mark);
     }
@@ -633,40 +797,47 @@ fn tab_chip(key: String, label: String, parts: ChipParts, active: bool, t: &Them
         } else {
             t.surface_hover
         };
-        chip = chip.hover_group().child(
-            el().key(format!("{key}-close-overlay"))
-                .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                .w(48.0)
-                .radius(6.0)
-                .linear_gradient(
-                    FRAC_PI_2,
-                    [
-                        (0.0, backdrop.alpha(0.0)),
-                        (0.55, backdrop),
-                        (1.0, backdrop),
-                    ],
-                )
-                .group_opacity(0.0, 1.0)
-                .child(
-                    el().key(format!("{key}-close"))
-                        .role("button")
-                        .label(close_label)
-                        .focusable(true)
-                        .pin(None, Some(5.0), Some(4.0), None)
-                        .size(18.0, 18.0)
-                        .center()
-                        .radius(4.0)
-                        .hover_fill(t.interaction_highlight)
-                        .child(icon(&icons::X, metrics::ICON_XS).color(t.foreground_muted))
-                        .on_press(move |state: &mut State| close_workspace_tab(state, &tab)),
-                ),
-        );
+        let target = tab.clone();
+        chip = chip
+            .on_secondary_press(move |s: &mut State, point, _| {
+                crate::tab_menu::open(s, target.clone(), point)
+            })
+            .hover_group()
+            .child(
+                el().key(format!("{key}-close-overlay"))
+                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                    .w(48.0)
+                    .radius(6.0)
+                    .linear_gradient(
+                        FRAC_PI_2,
+                        [
+                            (0.0, backdrop.alpha(0.0)),
+                            (0.55, backdrop),
+                            (1.0, backdrop),
+                        ],
+                    )
+                    .group_opacity(0.0, 1.0)
+                    .child(
+                        el().key(format!("{key}-close"))
+                            .role("button")
+                            .label(close_label)
+                            .focusable(true)
+                            .pin(None, Some(5.0), Some(4.0), None)
+                            .size(18.0, 18.0)
+                            .center()
+                            .radius(4.0)
+                            .hover_fill(t.interaction_highlight)
+                            .child(icon(&icons::X, metrics::ICON_XS).color(t.foreground_muted))
+                            .on_press(move |state: &mut State| {
+                                crate::tab_menu::close(state, tab.clone());
+                            }),
+                    ),
+            );
     }
     chip
 }
 
-/// An agent's tab. Closing an agent tab archives the agent upstream, which the desktop cannot
-/// do yet, so agent tabs have no close control.
+/// Closing an agent tab archives its session.
 fn agent_tab(workspace: &Workspace, agent: &AgentSession, active: bool, t: &Theme) -> El {
     let workspace_id = workspace.id.clone();
     let agent_id = agent.id.clone();
@@ -680,7 +851,10 @@ fn agent_tab(workspace: &Workspace, agent: &AgentSession, active: bool, t: &Them
         ChipParts {
             glyph: provider_icon(&agent.provider),
             status: agent.status,
-            close: None,
+            close: Some((
+                WorkspaceTabSlot::Agent(agent.id.clone()),
+                format!("{}を閉じる", agent.title),
+            )),
         },
         active,
         t,
@@ -733,7 +907,10 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
         ChipParts {
             glyph,
             status,
-            close: Some((tab.clone(), format!("{title}を閉じる"))),
+            close: Some((
+                WorkspaceTabSlot::Other(tab.clone()),
+                format!("{title}を閉じる"),
+            )),
         },
         active,
         t,

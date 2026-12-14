@@ -108,6 +108,11 @@ pub type BridgeWaker = Arc<dyn Fn() + Send + Sync>;
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq, Eq)]
 pub enum BridgeCommand {
+    ArchiveAgents(Vec<String>),
+    RenameAgent {
+        agent_id: String,
+        name: String,
+    },
     /// Make the selected agent current on the daemon connection and refresh its snapshot.
     SelectAgent { agent_id: String },
     /// No agent is selected any more; its timeline subscription is dropped.
@@ -269,6 +274,8 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("plugin_id", plugin_id)
                 .field("pill_key", pill_key)
                 .finish(),
+            Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
+            Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WorkspaceAction(_) => formatter.write_str("WorkspaceAction(..)"),
             Self::SetWorkspacePinned {
                 workspace_id,
@@ -349,8 +356,17 @@ impl std::fmt::Debug for BridgeCommand {
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    AgentArchiveFinished {
+        agent_id: String,
+        error: Option<String>,
+    },
     WorkspaceAction(WorkspaceActionEvent),
     ConnectionChanged(ConnectionStatus),
+    /// Handshake identity, emitted before the first directory on every connection.
+    ServerIdentity {
+        server_id: String,
+        endpoint: String,
+    },
     /// Full workspace/agent directory projection. Consumers replace, rather than patch, their
     /// navigation model so bootstrap and upsert ordering cannot diverge.
     Directory {
@@ -1500,6 +1516,8 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 }
 
 pub(crate) enum ControlCommand {
+    ArchiveAgents(Vec<String>),
+    RenameAgent(String, String),
     FetchPluginCatalog {
         cached_client_bundles: Vec<PluginCatalogCachedClientBundle>,
     },
@@ -1997,6 +2015,25 @@ fn drain_disconnected_commands(
                     let _ = emit(events, waker, event);
                 }
             }
+            Ok(BridgeCommand::ArchiveAgents(ids)) => {
+                for agent_id in ids {
+                    let _ = emit(
+                        events,
+                        waker,
+                        BridgeEvent::AgentArchiveFinished {
+                            agent_id,
+                            error: Some("ホストが接続されていません".into()),
+                        },
+                    );
+                }
+            }
+            Ok(BridgeCommand::RenameAgent { .. }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    tab_error("ホストが接続されていません".into()),
+                );
+            }
             Ok(BridgeCommand::WorkspaceAction(action)) => {
                 let _ = emit(
                     events,
@@ -2342,6 +2379,14 @@ async fn run_connected(
     let _ = emit(
         events,
         waker,
+        BridgeEvent::ServerIdentity {
+            server_id: directory.server_id.clone(),
+            endpoint: endpoint.clone(),
+        },
+    );
+    let _ = emit(
+        events,
+        waker,
         workspace_actions::features(&events_client, &endpoint),
     );
     if events_client.supports_workspace_labels() {
@@ -2386,6 +2431,8 @@ async fn run_connected(
 
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    // Wait for capacity without blocking delivery of control replies or directory updates.
+    let mut archive_batches = VecDeque::new();
     let mut control_events_open = true;
     let exit = 'connected: loop {
         // request() consumes unrelated frames. Give each concurrent scan its own
@@ -2408,6 +2455,12 @@ async fn run_connected(
             });
         }
         tokio::select! {
+            permit = control_commands.reserve(), if !archive_batches.is_empty() => {
+                let Ok(permit) = permit else {
+                    break 'connected LoopExit::Disconnected("archive control channel closed".into());
+                };
+                permit.send(ControlCommand::ArchiveAgents(archive_batches.pop_front().unwrap()));
+            }
             message = events_client.next_session_message() => {
                 match message {
                     Ok(message) => {
@@ -3022,6 +3075,12 @@ async fn run_connected(
                                 events,
                                 waker,
                             );
+                        }
+                        Ok(BridgeCommand::ArchiveAgents(ids)) => archive_batches.push_back(ids),
+                        Ok(BridgeCommand::RenameAgent { agent_id, name }) => {
+                            if control_commands.try_send(ControlCommand::RenameAgent(agent_id, name)).is_err() {
+                                let _ = emit(events, waker, tab_error("名前の変更要求を送信できません".into()));
+                            }
                         }
                         Ok(BridgeCommand::InterruptAgent { agent_id }) => {
                             if control_commands
@@ -3802,6 +3861,35 @@ async fn control_loop(
             ControlCommand::FetchDraftControls(query) => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_draft_controls(&mut client, query).await,
             ))],
+            ControlCommand::ArchiveAgents(ids) => {
+                for agent_id in ids {
+                    let error = client
+                        .archive_agent(&agent_id)
+                        .await
+                        .err()
+                        .map(|e| e.to_string());
+                    let event = BridgeEvent::AgentArchiveFinished { agent_id, error };
+                    if events
+                        .send(ControlEvent::Emit(Box::new(event)))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                continue;
+            }
+            ControlCommand::RenameAgent(id, name) => {
+                tab_result(match client.update_agent(&id, &name).await {
+                    Ok(ack) if ack.accepted => Ok(()),
+                    Ok(ack) => Err(ack
+                        .error
+                        .as_option()
+                        .cloned()
+                        .unwrap_or_else(|| "名前の変更が拒否されました".into())),
+                    Err(e) => Err(e.to_string()),
+                })
+            }
             ControlCommand::InterruptAgent { agent_id } => {
                 interrupt_agent_control_event(&mut client, agent_id)
                     .await
@@ -3842,6 +3930,18 @@ async fn control_loop(
             }
         }
     }
+}
+
+fn tab_error(message: String) -> BridgeEvent {
+    BridgeEvent::WorkspaceAction(WorkspaceActionEvent::Toast(message))
+}
+
+fn tab_result(result: Result<(), String>) -> Vec<ControlEvent> {
+    result
+        .err()
+        .map(|message| ControlEvent::Emit(Box::new(tab_error(message))))
+        .into_iter()
+        .collect()
 }
 
 /// Code and message for a control-connection request failure. Protocol errors
@@ -5488,6 +5588,12 @@ fn agent_workspace_id(
 fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
     AgentSession {
         id: snapshot.id.clone(),
+        provider_session_id: snapshot
+            .runtime_info
+            .as_ref()
+            .and_then(|r| r.session_id.as_option())
+            .or_else(|| snapshot.persistence.as_option().map(|p| &p.session_id))
+            .cloned(),
         title: snapshot
             .title
             .as_option()
@@ -7624,6 +7730,27 @@ mod sidebar_projection_tests {
         parent.workspace_id = Some("wks_b".into());
         upsert_agent(&mut directory, parent, None);
         assert!(!projected(&directory));
+    }
+
+    #[test]
+    fn tab_menu_session_id_prefers_runtime_and_falls_back_on_null() {
+        let mut snapshot = projection_agent();
+        snapshot.persistence = serde_json::from_value(serde_json::json!({
+            "provider": "claude", "sessionId": "persisted"
+        }))
+        .unwrap();
+        for (runtime, expected) in [(Some("running"), "running"), (None, "persisted")] {
+            snapshot.runtime_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "provider": "claude", "sessionId": runtime
+                }))
+                .unwrap(),
+            );
+            assert_eq!(
+                agent_session(&snapshot).provider_session_id.as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
