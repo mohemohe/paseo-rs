@@ -14,24 +14,13 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 
 fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
-    let path = fake_claude_path();
-    if path.is_none() {
-        eprintln!(
-            "skipping {test_name}: paseo-agent-fake-claude is not present next to the test target directory"
-        );
-    }
-    path
+    fake_claude::find()
+        .map_err(|error| eprintln!("skipping {test_name}: {error}"))
+        .ok()
 }
 
 fn write_fake_claude_config(home: &TempDir, fake_claude: &Path, script: Option<&str>) {
@@ -814,6 +803,7 @@ mod upstream_wait_for_finish {
     async fn serve_one(
         listener: TcpListener,
         received: Received,
+        provenance: Option<bool>,
         mut respond: impl FnMut(&Value) -> Vec<Message> + Send + 'static,
     ) {
         let (stream, _) = listener.accept().await.expect("accept the CLI connection");
@@ -830,13 +820,16 @@ mod upstream_wait_for_finish {
             if !helloed {
                 assert_eq!(frame["type"], json!("hello"), "the CLI says hello first");
                 helloed = true;
-                let server_info = json!({
+                let mut server_info = json!({
                     "type": "status",
                     "payload": {
                         "status": "server_info", "serverId": "fake-upstream",
                         "hostname": "fake-upstream", "version": "0.20.3"
                     }
                 });
+                if let Some(enabled) = provenance {
+                    server_info["payload"]["features"] = json!({"agentMessageProvenance": enabled});
+                }
                 if socket.send(session(server_info)).await.is_err() {
                     return;
                 }
@@ -860,6 +853,14 @@ mod upstream_wait_for_finish {
         home: &TempDir,
         respond: impl FnMut(&Value) -> Vec<Message> + Send + 'static,
     ) -> (Received, tokio::task::JoinHandle<()>) {
+        start_host_with_provenance(home, None, respond).await
+    }
+
+    async fn start_host_with_provenance(
+        home: &TempDir,
+        provenance: Option<bool>,
+        respond: impl FnMut(&Value) -> Vec<Message> + Send + 'static,
+    ) -> (Received, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the fake host");
@@ -874,7 +875,7 @@ mod upstream_wait_for_finish {
         )
         .expect("publish the fake host as the home's daemon");
         let received = Received::default();
-        let task = tokio::spawn(serve_one(listener, received.clone(), respond));
+        let task = tokio::spawn(serve_one(listener, received.clone(), provenance, respond));
         (received, task)
     }
 
@@ -925,49 +926,112 @@ mod upstream_wait_for_finish {
             .collect()
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_send_checks_host_provenance_before_sending() {
+        for (feature, sender) in [
+            (None, "caller"),
+            (Some(false), "caller"),
+            (Some(true), " caller "),
+            (None, "  "),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let (received, host) = start_host_with_provenance(&home, feature, |request| {
+                match request["type"].as_str() {
+                    Some("fetch_agent_request") => vec![session(json!({
+                        "type": "fetch_agent_response",
+                        "payload": {"requestId": request_id(request),
+                            "agent": snapshot(AGENT_ID, "running", json!([])), "error": null}
+                    }))],
+                    Some("send_agent_message_request") => vec![session(json!({
+                        "type": "send_agent_message_response",
+                        "payload": {"requestId": request_id(request), "agentId": AGENT_ID,
+                            "accepted": true, "error": null}
+                    }))],
+                    _ => Vec::new(),
+                }
+            })
+            .await;
+            let output = run_cli(
+                &home,
+                &["agent", "send", AGENT_ID, "hello", "--no-wait"],
+                &[("PASEO_AGENT_ID", sender)],
+            )
+            .await;
+            host.await.unwrap();
+            let requests = received.lock().unwrap();
+            if feature != Some(true) && !sender.trim().is_empty() {
+                assert!(!output.status.success());
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr
+                        .contains("Update the Paseo host to send messages with agent provenance."),
+                    "{stderr}"
+                );
+                assert!(requests.is_empty(), "{requests:?}");
+            } else {
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let send = requests
+                    .iter()
+                    .find(|r| r["type"] == "send_agent_message_request")
+                    .unwrap();
+                assert_eq!(
+                    send["sourceAgentId"].as_str(),
+                    (!sender.trim().is_empty()).then_some("caller")
+                );
+            }
+        }
+    }
+
     /// Upstream 0.20.3 can steer an agent-sourced message into the running Claude turn: the turn
     /// goes on without a second `turn_started` (`providers/claude/agent.test.ts:1707-1737`) and
     /// ends when that turn does. The send still finishes, because the daemon's wait reply says so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_steered_into_the_running_turn_finishes_with_that_turn() {
         let home = tempfile::tempdir().expect("temporary CLI home");
-        let (received, host) = start_host(&home, |request| match request["type"].as_str() {
-            Some("fetch_agent_request") => vec![session(json!({
-                "type": "fetch_agent_response",
-                "payload": {
-                    "requestId": request_id(request),
-                    "agent": snapshot(AGENT_ID, "running", json!([])),
-                    "error": null
+        let (received, host) =
+            start_host_with_provenance(&home, Some(true), |request| {
+                match request["type"].as_str() {
+                    Some("fetch_agent_request") => vec![session(json!({
+                        "type": "fetch_agent_response",
+                        "payload": {
+                            "requestId": request_id(request),
+                            "agent": snapshot(AGENT_ID, "running", json!([])),
+                            "error": null
+                        }
+                    }))],
+                    Some("send_agent_message_request") => vec![
+                        session(json!({
+                            "type": "send_agent_message_response",
+                            "payload": {
+                                "requestId": request_id(request), "agentId": AGENT_ID,
+                                "accepted": true, "error": null
+                            }
+                        })),
+                        // The running turn takes the message: no `turn_started`, only its text and end.
+                        session(assistant_text(AGENT_ID, "steered reply")),
+                        session(json!({
+                            "type": "agent_stream",
+                            "payload": {
+                                "agentId": AGENT_ID, "timestamp": "2026-01-01T00:00:02.000Z",
+                                "event": { "type": "turn_completed", "provider": "claude" }
+                            }
+                        })),
+                        session(agent_upsert(snapshot(AGENT_ID, "idle", json!([])))),
+                    ],
+                    Some("wait_for_finish_request") => vec![session(wait_response(
+                        &request_id(request),
+                        "idle",
+                        snapshot(AGENT_ID, "idle", json!([])),
+                        json!("steered reply"),
+                    ))],
+                    _ => Vec::new(),
                 }
-            }))],
-            Some("send_agent_message_request") => vec![
-                session(json!({
-                    "type": "send_agent_message_response",
-                    "payload": {
-                        "requestId": request_id(request), "agentId": AGENT_ID,
-                        "accepted": true, "error": null
-                    }
-                })),
-                // The running turn takes the message: no `turn_started`, only its text and end.
-                session(assistant_text(AGENT_ID, "steered reply")),
-                session(json!({
-                    "type": "agent_stream",
-                    "payload": {
-                        "agentId": AGENT_ID, "timestamp": "2026-01-01T00:00:02.000Z",
-                        "event": { "type": "turn_completed", "provider": "claude" }
-                    }
-                })),
-                session(agent_upsert(snapshot(AGENT_ID, "idle", json!([])))),
-            ],
-            Some("wait_for_finish_request") => vec![session(wait_response(
-                &request_id(request),
-                "idle",
-                snapshot(AGENT_ID, "idle", json!([])),
-                json!("steered reply"),
-            ))],
-            _ => Vec::new(),
-        })
-        .await;
+            })
+            .await;
 
         let output = run_cli(
             &home,
