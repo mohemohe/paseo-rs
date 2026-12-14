@@ -13,20 +13,23 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use paseo_client::{
-    ClientIdentity, DaemonClient, agent_config_apply_request, list_provider_models_request,
-    new_request_id, provider_controls_list_request, providers_snapshot_request,
-    running_daemon_listen, set_agent_mode_request, set_agent_model_request,
+    ClientIdentity, DaemonClient, agent_config_apply_request, agent_fork_context_request,
+    list_provider_models_request, new_request_id, provider_controls_list_request,
+    providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
     set_agent_thinking_request,
 };
-use paseo_daemon::{DaemonConfig, start_daemon};
+use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
 use paseo_protocol::{
-    AgentConfigApply, ClientType, ProviderDraftConfig, ProviderStatus, SessionInboundMessage,
-    SessionOutboundMessage,
+    AgentConfigApply, AgentTimelineCursor, ClientType, ProviderDraftConfig, ProviderStatus,
+    SessionInboundMessage, SessionOutboundMessage,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-const UPSTREAM_HOME_ENV: &str = "PASEO_RS_UPSTREAM_PASEO_HOME";
+#[path = "../../desktop/tests/support/interop.rs"]
+mod interop;
+#[path = "../../desktop/tests/support/offline_daemon.rs"]
+mod offline_daemon;
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A 1x1 PNG.
@@ -39,31 +42,6 @@ const PNG: &[u8] = &[
 ];
 const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let binary = executable.parent()?.parent()?.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
-
-fn upstream_home() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os(UPSTREAM_HOME_ENV)?);
-    let home = home
-        .canonicalize()
-        .unwrap_or_else(|error| panic!("{UPSTREAM_HOME_ENV}={} : {error}", home.display()));
-    if let Some(user_home) = std::env::var_os("HOME") {
-        let default_home = Path::new(&user_home).join(".paseo");
-        assert_ne!(
-            default_home.canonicalize().ok().as_deref(),
-            Some(home.as_path()),
-            "{UPSTREAM_HOME_ENV} must name a disposable daemon home"
-        );
-    }
-    Some(home)
-}
-
 async fn connect(listen: &str, client_home: &Path) -> DaemonClient {
     DaemonClient::connect(
         listen,
@@ -73,7 +51,7 @@ async fn connect(listen: &str, client_home: &Path) -> DaemonClient {
             ClientType::Cli,
             "composer-interop-test",
             "0",
-            "composer-interop-test-client-id",
+            new_request_id(),
         ),
     )
     .await
@@ -237,9 +215,22 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
 
     let mut image = serde_json::to_value(&file).expect("attachment");
     image["role"] = json!("image");
+    // Subscribe before creation. The prompt can finish before the create response,
+    // and request() discards unrelated messages on the requesting connection.
+    let source_id = new_request_id();
+    let mut observer = connect(listen, client_home.path()).await;
+    let subscription = timeout(
+        TEST_TIMEOUT,
+        observer.observe_timeline(vec![source_id.clone()]),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("timeline subscription");
     let create = |request_id: &str| {
         serde_json::from_value::<SessionInboundMessage>(json!({
             "type": "agent.create.request",
+            "agentId": source_id,
             "requestId": request_id,
             "config": {
                 "provider": "claude",
@@ -249,10 +240,13 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
                 "thinkingOptionId": "high",
             },
             "env": {
-                "PASEO_FAKE_CLAUDE_SCRIPT": "stream",
+                "PASEO_FAKE_CLAUDE_SCRIPT": "metrics",
+                "PASEO_FAKE_CLAUDE_REPLY": "",
                 "PASEO_FAKE_CLAUDE_PARTIAL": "0",
                 "PASEO_FAKE_CLAUDE_RECORD_DIR": record_dir.to_string_lossy(),
             },
+            // As in a desktop draft, let the host record the prompt immediately.
+            "clientMessageId": format!("{source_id}:initial-message"),
             "initialPrompt": "describe the image",
             "attachments": [image],
         }))
@@ -298,6 +292,27 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
             "argv lacks {flag}: {argv:?}"
         );
     }
+    assert_eq!(agent_id, source_id);
+    let completion = timeout(TEST_TIMEOUT, async {
+        loop {
+            let event = observer.next_session_message().await.unwrap();
+            if let SessionOutboundMessage::AgentStream { payload } = event
+                && payload.agent_id == agent_id
+                && matches!(
+                    payload.event,
+                    paseo_protocol::AgentStreamEvent::TurnCompleted { .. }
+                )
+            {
+                assert_eq!(payload.subscription_id, subscription.subscription_id);
+                break serde_json::to_value(payload.event).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("live turn_completed");
+    observer.close().await;
+    fork_into_workspace(&mut client, &agent_id, &completion, workdir.path()).await;
+
     let launched = read_json_lines(&record_dir.join("controls.jsonl")).len();
 
     let ack = |message: &SessionOutboundMessage| {
@@ -357,7 +372,7 @@ fn expected_live_controls() -> Vec<Value> {
 
 #[tokio::test]
 async fn composer_flow_against_the_paseo_rs_daemon() {
-    let Some(fake) = fake_claude_path() else {
+    let Some(fake) = interop::fake_claude_path() else {
         eprintln!("skipping composer flow: paseo-agent-fake-claude is not built");
         return;
     };
@@ -369,10 +384,13 @@ async fn composer_flow_against_the_paseo_rs_daemon() {
         .expect("write daemon config");
     let handle = timeout(
         TEST_TIMEOUT,
-        start_daemon(DaemonConfig {
-            paseo_home: home.path().to_path_buf(),
-            listen: "0".to_owned(),
-        }),
+        start_daemon_with_integrations(
+            DaemonConfig {
+                paseo_home: home.path().to_path_buf(),
+                listen: "0".to_owned(),
+            },
+            offline_daemon::integrations(),
+        ),
     )
     .await
     .expect("daemon start timed out")
@@ -389,11 +407,129 @@ async fn composer_flow_against_the_paseo_rs_daemon() {
 
 #[tokio::test]
 async fn composer_flow_against_an_upstream_daemon() {
-    let Some(home) = upstream_home() else {
-        eprintln!("skipping upstream composer interop: {UPSTREAM_HOME_ENV} is not set");
+    let Some((home, listen, _)) = interop::upstream() else {
         return;
     };
-    let (_, listen) = running_daemon_listen(&home).expect("a running upstream daemon");
     let controls = composer_scenario(&listen, &home).await;
     assert_eq!(controls, expected_live_controls());
+}
+
+/// Replay the exact projected footer boundary, then submit the resulting attachment
+/// through the same workspace creation request the desktop uses for a fork.
+async fn fork_into_workspace(
+    client: &mut DaemonClient,
+    source: &str,
+    completion: &Value,
+    cwd: &Path,
+) {
+    assert!(client.supports_agent_fork_context() && client.supports_agent_fork_context_cursor());
+    assert_eq!(
+        completion["metrics"],
+        json!([
+            {"label":"Model","value":"claude-opus-5-5"},
+            {"label":"Elapsed","value":"9.0s"},
+            {"label":"Model time","value":"6.0s"},
+            {"label":"TTFT","value":"0.8s"},
+            {"label":"Steps","value":"3"},
+            {"label":"Tokens","value":"1.0K ↑ · 600 ↓"},
+            {"label":"Cache","value":"60%","tone":"ok"}
+        ])
+    );
+    let history = payload(
+        &request(client, |id| {
+            serde_json::from_value(json!({
+                "type":"fetch_agent_timeline_request", "requestId": id, "agentId":source,
+                "direction":"tail","projection":"projected","limit":0
+            }))
+            .unwrap()
+        })
+        .await,
+    );
+    let rows = history["entries"].as_array().expect("timeline entries");
+    assert!(
+        rows.iter()
+            .any(|row| row["item"]["type"] == "reasoning"
+                && row["item"]["text"] == "short reasoning"),
+        "{rows:?}"
+    );
+    let prompt = &rows[0]["item"];
+    assert_eq!(prompt["type"], "user_message");
+    assert_eq!(prompt["text"], "describe the image");
+    assert!(prompt["messageId"].is_string());
+    assert_eq!(
+        prompt["clientMessageId"],
+        format!("{source}:initial-message")
+    );
+    let reply = rows
+        .iter()
+        .rfind(|row| row["item"]["type"] == "assistant_message")
+        .expect("assistant reply");
+    assert_eq!(reply["item"]["text"], "Hello world");
+    assert_eq!(reply["turnMetrics"], completion["metrics"]);
+    assert_eq!(reply["turnId"], completion["turnId"]);
+    let boundary = AgentTimelineCursor {
+        epoch: history["epoch"].as_str().unwrap().to_owned(),
+        seq: reply["seqEnd"].as_u64().unwrap(),
+    };
+    let fork = payload(
+        &request(client, |id| {
+            agent_fork_context_request(
+                id,
+                source,
+                Some(boundary.clone()),
+                reply["item"]["messageId"].as_str().map(str::to_owned),
+            )
+        })
+        .await,
+    );
+    assert!(fork["error"].is_null(), "{fork}");
+    assert_eq!(fork["agentId"], source);
+    assert_eq!(fork["boundaryCursor"], json!(boundary));
+    assert_eq!(fork["itemCount"], 2);
+    let attachment = &fork["attachment"];
+    assert_eq!(attachment["contextKind"], "chat_history");
+    let text = attachment["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("<chat-history-summary>") && text.ends_with("</chat-history-summary>")
+    );
+    assert!(
+        text.contains("describe the image") && text.contains("[Assistant] Hello world"),
+        "{text}"
+    );
+    assert!(!text.contains("short reasoning"));
+
+    let record = cwd.join("fork-record");
+    let target = new_request_id();
+    let created = payload(
+        &request(client, |id| {
+            serde_json::from_value(json!({
+                "type":"workspace.create.request", "requestId":id,
+                "source":{"kind":"directory","path":cwd},
+                "agent":{
+                    "agentId":target,
+                    "config":{"provider":"claude","cwd":cwd,"model":"claude-opus-5-5"},
+                    "initialPrompt":"Continue", "attachments":[attachment],
+                    "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"stream","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
+                }
+            })).unwrap()
+        })
+        .await,
+    );
+    assert!(created["error"].is_null(), "{created}");
+    assert_eq!(created["agent"]["id"], target);
+    assert!(created["workspace"]["id"].is_string());
+    assert_eq!(created["agent"]["workspaceId"], created["workspace"]["id"]);
+    assert_eq!(created["creation"]["phase"], "completed");
+    let user = wait_until("the fork's initial prompt", || {
+        read_json_lines(&record.join("stdin.jsonl"))
+            .into_iter()
+            .find(|frame| frame["type"] == "user")
+    })
+    .await;
+    assert_eq!(
+        user["message"]["content"],
+        json!([
+            {"type":"text","text":text}, {"type":"text","text":"Continue"}
+        ])
+    );
 }
