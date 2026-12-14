@@ -10,14 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use paseo_client::{
     checkout_commit_request, checkout_pull_request, checkout_push_request, new_request_id,
-    usage_list_reports_request, workspace_pin_set_request,
+    provider_usage_list_request, usage_list_reports_request, workspace_pin_set_request,
 };
 use paseo_protocol::checkout::{CheckoutStatusPayload, CheckoutUpstreamState};
 use paseo_protocol::forge::{
     PullRequestCheckStatus, PullRequestChecksStatus, PullRequestState, WorkspacePullRequest,
 };
 use paseo_protocol::usage::{
-    UsageEntryReport, UsageProblem, UsageReportEntry, UsageTone as WireTone,
+    AvailableUsageReport, ProviderUsage, ProviderUsageStatus, UsageAccount, UsageEntryReport,
+    UsageErrorReport, UsageProblem, UsageReportEntry, UsageTone as WireTone,
 };
 use paseo_protocol::workspace::{
     WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
@@ -33,7 +34,8 @@ use crate::bridge::{BridgeEvent, LabelSubscription, WorkspaceAction};
 use crate::sidebar_actions::display_timestamp;
 use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
-    UsageGlyph, UsageReportView, UsageTone, UsageWindowView, check_summary, pr_number_from_url,
+    UsageBalanceView, UsageDetailView, UsageGlyph, UsageReportView, UsageTone, UsageWindowView,
+    check_summary, pr_number_from_url,
 };
 use crate::state::{
     GitAction, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry, WorkspaceKind,
@@ -144,6 +146,7 @@ pub(crate) struct SidebarRequests {
     checkout_reads: BTreeMap<String, String>,
     selected_checkout: Option<(String, String)>,
     refresh_checkout: Option<String>,
+    pub(crate) legacy_usage: bool,
     /// Usage reports by id, in the order they first arrived.
     usage: Vec<UsageReportEntry>,
     /// The report ids each usage read in flight has streamed so far.
@@ -293,7 +296,12 @@ impl SidebarRequests {
 
     pub(crate) fn usage_request(&mut self, force_refresh: bool) -> SessionInboundMessage {
         let request_id = new_request_id();
-        let message = usage_list_reports_request(&request_id, force_refresh.then_some(true));
+        let message = if self.legacy_usage {
+            // Released hosts serve a cached list with no force-refresh option.
+            provider_usage_list_request(&request_id)
+        } else {
+            usage_list_reports_request(&request_id, force_refresh.then_some(true))
+        };
         self.track(request_id, Pending::Usage);
         message
     }
@@ -379,7 +387,18 @@ impl SidebarRequests {
                     entries: history_entries(&payload.entries),
                 });
             }
-            SessionOutboundMessage::UsageListReportsUpdate { payload } => {
+            SessionOutboundMessage::ProviderUsageListResponse { payload } if self.legacy_usage => {
+                if self.pending.remove(&payload.request_id) != Some(Pending::Usage) {
+                    return None;
+                }
+                let mut listed = BTreeSet::new();
+                for provider in &payload.providers {
+                    listed.insert(provider.provider_id.clone());
+                    self.upsert_usage(legacy_usage_report(provider, &payload.fetched_at));
+                }
+                observed.events.push(self.settle_usage(listed));
+            }
+            SessionOutboundMessage::UsageListReportsUpdate { payload } if !self.legacy_usage => {
                 if self.pending.get(&payload.request_id) != Some(&Pending::Usage) {
                     return None;
                 }
@@ -390,7 +409,7 @@ impl SidebarRequests {
                 self.upsert_usage((*payload.report).clone());
                 observed.events.push(self.usage_event());
             }
-            SessionOutboundMessage::UsageListReportsResponse { payload } => {
+            SessionOutboundMessage::UsageListReportsResponse { payload } if !self.legacy_usage => {
                 if self.pending.remove(&payload.request_id) != Some(Pending::Usage) {
                     return None;
                 }
@@ -402,12 +421,7 @@ impl SidebarRequests {
                     Some(error) => BridgeEvent::UsageFailed {
                         message: error.clone(),
                     },
-                    None => {
-                        // Upstream `settleReports`: the finished list replaces the shown one,
-                        // dropping reports the host no longer has (a logout, another account).
-                        self.usage.retain(|report| listed.contains(&report.id));
-                        self.usage_event()
-                    }
+                    None => self.settle_usage(listed),
                 });
             }
             SessionOutboundMessage::OtherStatus { payload } => {
@@ -505,6 +519,12 @@ impl SidebarRequests {
                 }
             }
         })
+    }
+
+    /// A completed list drops reports the host no longer has (logout or account change).
+    fn settle_usage(&mut self, listed: BTreeSet<String>) -> BridgeEvent {
+        self.usage.retain(|report| listed.contains(&report.id));
+        self.usage_event()
     }
 
     /// Upstream `upsertReport`: a streamed report replaces its shown copy unless that copy
@@ -647,6 +667,45 @@ fn problem_text(problem: &UsageProblem) -> String {
     }
 }
 
+fn legacy_usage_report(provider: &ProviderUsage, fetched_at: &str) -> UsageReportEntry {
+    let error = || provider.error.as_value().cloned().unwrap_or_default();
+    let report = match provider.status {
+        ProviderUsageStatus::Available => UsageEntryReport::Available(AvailableUsageReport {
+            plan_label: provider.plan_label.as_option().cloned(),
+            observed_at: None,
+            windows: provider.windows.clone(),
+            balances: provider.balances.clone(),
+            details: provider.details.clone(),
+        }),
+        ProviderUsageStatus::Error => UsageEntryReport::Error(UsageErrorReport {
+            error: error(),
+            retry_at: None,
+        }),
+        ProviderUsageStatus::Unavailable => UsageEntryReport::Unavailable {
+            problem: UsageProblem::NoQuota { detail: error() },
+        },
+    };
+    UsageReportEntry {
+        id: provider.provider_id.clone(),
+        source_id: provider.provider_id.clone(),
+        source_label: provider.display_name.clone(),
+        account: UsageAccount { label: None },
+        fetched_at: provider
+            .fetched_at
+            .as_value()
+            .cloned()
+            .unwrap_or_else(|| fetched_at.to_owned()),
+        icon: None, // Desktop selects the glyph by source id.
+        default_enabled: None,
+        refresh: None,
+        report,
+        successful_at: None,
+        refresh_deferred: None,
+        last_successful: None,
+        login_errors: None,
+    }
+}
+
 /// The UI's view of one usage report: the latest available windows, or those of the last
 /// successful read when the latest failed (upstream `resolveUsageSnapshot`).
 pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
@@ -676,6 +735,8 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
                 .windows
                 .iter()
                 .map(|window| UsageWindowView {
+                    source_id: entry.source_id.clone(),
+                    remaining_pct: window.remaining_pct.as_value().copied(),
                     id: window.id.clone(),
                     label: window.label.clone(),
                     short_label: window.short_label.clone(),
@@ -693,6 +754,7 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
         })
         .unwrap_or_default();
     UsageReportView {
+        default_enabled: entry.default_enabled,
         id: entry.id.clone(),
         source_id: entry.source_id.clone(),
         source_label: entry.source_label.clone(),
@@ -704,6 +766,33 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
             UsageGlyph::Generic
         },
         windows,
+        balances: report
+            .and_then(|r| r.balances.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|b| UsageBalanceView {
+                id: b.id.clone(),
+                label: b.label.clone(),
+                short_label: b.short_label.clone(),
+                used: b.used.as_value().copied(),
+                remaining: b.remaining.as_value().copied(),
+                limit: b.limit.as_value().copied(),
+                unit: b.unit.clone(),
+                resets_at: b.resets_at.as_value().cloned(),
+                tone: b.tone.as_ref().and_then(wire_tone),
+            })
+            .collect(),
+        details: report
+            .and_then(|r| r.details.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|d| UsageDetailView {
+                id: d.id.clone(),
+                label: d.label.clone(),
+                value: d.value.clone(),
+                tone: d.tone.as_ref().and_then(wire_tone),
+            })
+            .collect(),
         problem,
         has_error,
     }
@@ -1241,6 +1330,113 @@ mod tests {
     }
 
     #[test]
+    fn legacy_usage_available_preserves_meter_data() {
+        let provider: ProviderUsage = serde_json::from_value(json!({
+            "providerId":"claude","displayName":"Claude","sourceLabel":"ignored",
+            "status":"available","planLabel":"Max","fetchedAt":"2026-12-15T01:00:00Z",
+            "windows":[{"id":"a","label":"A","remainingPct":75}],
+            "balances":[{"id":"b","label":"Budget","remaining":7.66,"limit":20,"unit":"usd"}],
+            "details":[{"id":"d","label":"Plan","value":"Max"}]
+        }))
+        .unwrap();
+        let entry = legacy_usage_report(&provider, "2026-12-15T02:00:00Z");
+        assert_eq!(entry.id, "claude");
+        assert_eq!(entry.source_id, entry.id);
+        assert_eq!(entry.source_label, "Claude");
+        assert_eq!(entry.account.label, None);
+        assert_eq!(entry.fetched_at, "2026-12-15T01:00:00Z");
+        let UsageEntryReport::Available(report) = entry.report else {
+            panic!("expected available")
+        };
+        assert_eq!(report.plan_label.as_deref(), Some("Max"));
+        assert_eq!(report.windows, provider.windows);
+        assert_eq!(report.balances, provider.balances);
+        assert_eq!(report.details, provider.details);
+    }
+
+    #[test]
+    fn legacy_usage_failures_keep_text_and_list_timestamp() {
+        let mut provider: ProviderUsage = serde_json::from_value(json!({
+            "providerId":"codex","displayName":"Codex","status":"error","planLabel":null,
+            "windows":[],"error":"offline","fetchedAt":null
+        }))
+        .unwrap();
+        let timestamp = "2026-12-15T02:00:00Z";
+        let entry = legacy_usage_report(&provider, timestamp);
+        assert_eq!(entry.fetched_at, timestamp);
+        assert!(matches!(entry.report, UsageEntryReport::Error(e) if e.error == "offline"));
+        provider.status = ProviderUsageStatus::Unavailable;
+        assert!(matches!(legacy_usage_report(&provider, timestamp).report,
+            UsageEntryReport::Unavailable { problem: UsageProblem::NoQuota { detail } } if detail == "offline"));
+    }
+
+    #[test]
+    fn legacy_usage_refresh_settles_and_removes_missing_providers() {
+        let mut sidebar = SidebarRequests {
+            legacy_usage: true,
+            ..Default::default()
+        };
+        let mut providers = vec![json!({
+            "providerId":"claude","displayName":"Claude","status":"available",
+            "planLabel":null,"windows":[{"id":"a","label":"A","remainingPct":75}]
+        })];
+        for force in [false, true] {
+            let SessionInboundMessage::ProviderUsageList { request_id } =
+                sidebar.usage_request(force)
+            else {
+                panic!("expected legacy list");
+            };
+            assert!(sidebar.usage_pending());
+            let response = SessionOutboundMessage::ProviderUsageListResponse {
+                payload: serde_json::from_value(json!({
+                    "requestId":request_id,"fetchedAt":"2026-12-15T02:00:00Z","providers":providers
+                }))
+                .unwrap(),
+            };
+            let observed = sidebar.observe(&response).unwrap();
+            let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+                panic!("expected usage reports");
+            };
+            assert_eq!(reports.len(), providers.len());
+            if !force {
+                assert_eq!(reports[0].glyph, UsageGlyph::Claude);
+                assert_eq!(reports[0].windows.len(), 1);
+            }
+            assert!(!sidebar.usage_pending());
+            assert!(sidebar.observe(&response).is_none());
+            providers.clear();
+        }
+    }
+
+    #[test]
+    fn usage_balance_detail_and_remaining() {
+        let frame: Value =
+            serde_json::from_str(&fixture("usage_list_reports_update.json")).unwrap();
+        let mut entry: UsageReportEntry =
+            serde_json::from_value(frame["message"]["payload"]["report"].clone()).unwrap();
+        let available = json!({
+            "windows":[{"id":"a","label":"A","remainingPct":75}],
+            "balances":[{"id":"b","label":"Budget","remaining":7.66,"limit":20,"unit":"usd","tone":"warning"}],
+            "details":[{"id":"d","label":"Plan","value":"Max","tone":"danger"}]
+        });
+        entry.report = UsageEntryReport::Available(serde_json::from_value(available).unwrap());
+        let report = usage_report_view(&entry);
+        let w = &report.windows[0];
+        assert_eq!(w.source_id, entry.source_id);
+        assert_eq!(w.used_pct, Some(25.));
+        assert_eq!(
+            w.display_percent(crate::preferences::UsageDisplay::Remaining),
+            Some(75.)
+        );
+        let b = &report.balances[0];
+        assert_eq!(b.amount(false).as_deref(), Some("$12.34 / $20.00"));
+        assert!((b.used_pct().unwrap() - 61.7).abs() < 1e-6);
+        assert_eq!(b.tone, Some(UsageTone::Warning));
+        assert_eq!(report.details[0].value, "Max");
+        assert_eq!(report.details[0].tone, Some(UsageTone::Danger));
+    }
+
+    #[test]
     fn usage_updates_accumulate_and_pushes_replace_reports() {
         let mut sidebar = SidebarRequests::default();
         let request = sidebar.usage_request(true);
@@ -1370,6 +1566,25 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn usage_host_visibility_is_overridden_by_card_preference() {
+        let mut sidebar = SidebarRequests::default();
+        let id = request_id(&sidebar.usage_request(false));
+        sidebar
+            .observe(&usage_frame(
+                "usage_list_reports_update.json",
+                Some(&id),
+                "2026-12-12T04:00:00.000Z",
+                Some(false),
+            ))
+            .expect("streamed");
+        let report = usage_report_view(&sidebar.usage[0]);
+        let mut prefs = crate::preferences::UsagePrefs::default();
+        assert!(!report.is_visible(&prefs));
+        prefs.card_visibility.insert(report.id.clone(), true);
+        assert!(report.is_visible(&prefs));
     }
 
     #[test]

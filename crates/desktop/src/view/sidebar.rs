@@ -9,6 +9,7 @@ use rune::{
 use rune_kit::{Kit, Menu, MenuItem, Placement, Popover, context_menu};
 
 use super::{Chrome, icon_button};
+use crate::preferences::{UsageDisplay, UsagePin};
 use crate::sidebar_actions::{
     self, PINNED_GROUP, create_workspace_in_project, open_history, open_hosts, open_row_menu,
     open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
@@ -20,6 +21,8 @@ use crate::sidebar_model::{
     format_pct, group_visibility, identity_color_index, pinned_usage, project_initial,
     sidebar_groups, usage_reset_label,
 };
+use crate::sidebar_model::{UsageLayout, compact_period, effective_pins, usage_layout};
+use crate::state::update_settings;
 use crate::state::{
     ConnectionStatus, Page, ShellMenu, State, Workspace, WorkspaceKind, open_settings,
     set_open_menu, toggle_sidebar,
@@ -130,7 +133,7 @@ fn nav_row(key: &str, glyph: &'static Icon, label: &str, active: bool, t: &Theme
         )
         .child(
             text(label.to_owned())
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(ink)
                 .group_color(t.foreground)
                 .grow(1.0)
@@ -228,7 +231,7 @@ fn shortcut_chord(chord: &str, t: &Theme) -> El {
         .group_opacity(0.0, 1.0)
         .child(
             text(chord.to_owned())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted),
         )
 }
@@ -245,7 +248,7 @@ fn section_header(key: &str, title: &str, t: &Theme) -> El {
         .center_y()
         .child(
             text(title.to_owned())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted),
         )
 }
@@ -355,7 +358,7 @@ fn push_group_rows(
                 )
                 .child(
                     text(label)
-                        .font(type_scale::BASE)
+                        .font(type_scale::base())
                         .color(t.foreground_muted)
                         .group_color(t.foreground)
                         .shrink()
@@ -452,7 +455,7 @@ fn project_block(
         )
         .child(
             text(group.name.clone())
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground_muted)
                 .grow(1.0)
                 .shrink()
@@ -507,7 +510,7 @@ fn ghost_row(group: &ProjectGroup<'_>, t: &Theme) -> El {
         )
         .child(
             text("新しいワークスペース")
-                .font(type_scale::BASE)
+                .font(type_scale::base())
                 .color(t.foreground_muted)
                 .group_color(t.foreground),
         )
@@ -590,12 +593,12 @@ fn avatar_badge(bucket: StatusBucket, backdrop: Color, t: &Theme) -> Option<El> 
 }
 
 fn meta_text(value: String, color: Color) -> El {
-    text(value).font(type_scale::SM).color(color)
+    text(value).font(type_scale::sm()).color(color)
 }
 
 fn meta_separator(t: &Theme) -> El {
     text("·")
-        .font(type_scale::SM)
+        .font(type_scale::sm())
         .color(t.foreground_extra_muted)
 }
 
@@ -682,7 +685,7 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
         .key(format!("workspace-{}-meta", workspace.id))
         .w_full()
         .min_w(0.0)
-        .h(16.0)
+        .h(16.0_f32.max(type_scale::sm().line_height))
         .gap(6.0)
         .center_y();
     for (index, item) in items.into_iter().enumerate() {
@@ -783,7 +786,7 @@ fn workspace_row(
     let mut title_row = row().w_full().gap(8.0).child(rename.unwrap_or_else(|| {
         text(title)
             .key(format!("workspace-{}-title", workspace.id))
-            .font(type_scale::BASE)
+            .font(type_scale::base())
             .color(title_ink)
             .group_color(t.foreground)
             .grow(1.0)
@@ -800,17 +803,17 @@ fn workspace_row(
                     "追加 {} 行、削除 {} 行",
                     diff.additions, diff.deletions
                 ))
-                .h(20.0)
+                .h(20.0_f32.max(type_scale::sm().line_height))
                 .gap(4.0)
                 .center_y()
                 .child(
                     text(format!("+{}", compact_count(diff.additions)))
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.status_success),
                 )
                 .child(
                     text(format!("-{}", compact_count(diff.deletions)))
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.status_danger),
                 )
                 .opacity(if busy { 0.0 } else { 1.0 }),
@@ -823,7 +826,7 @@ fn workspace_row(
             text(error.to_owned())
                 .key(format!("workspace-{}-rename-error", workspace.id))
                 .role("alert")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.status_danger)
                 .w_full()
                 .wrap(),
@@ -1004,9 +1007,41 @@ fn meter(percent: f64, fill: Color, t: &Theme) -> El {
 const MIN_METER_WIDTH: f32 = 16.0;
 const METER_GAP: f32 = 4.0;
 
-/// One source's items on the footer line (upstream `PinnedUsageLine`, meters layout). The items
-/// are direct children of the line, so every meter takes an equal share of the leftover width.
-fn push_usage_source(line: &mut El, first: bool, source: &PinnedUsageSource, t: &Theme) {
+fn usage_width(value: &str) -> f32 {
+    rune::text::measure(value, &[], type_scale::sm(), None).0
+}
+
+fn footer_layout(sources: &[PinnedUsageSource], available: f32) -> UsageLayout {
+    let (mut values, mut labels, mut compact, mut meters) = (0., 0., 0., 0);
+    for (i, source) in sources.iter().enumerate() {
+        values += metrics::ICON_SM + if i == 0 { 0. } else { 12. };
+        if source.has_error {
+            values += 4. + metrics::ICON_XS
+        }
+        for (j, v) in source.values.iter().enumerate() {
+            values += usage_width(&v.value_text) + if j == 0 { 6. } else { 8. };
+            let extra = |label: &str| {
+                if label.is_empty() {
+                    0.
+                } else {
+                    usage_width(&format!(" {label}"))
+                }
+            };
+            labels += extra(&v.short_label);
+            compact += extra(&compact_period(&v.short_label));
+            meters += usize::from(v.percent.is_some());
+        }
+    }
+    usage_layout(available, values + labels, values + compact, values, meters)
+}
+
+fn push_usage_source(
+    line: &mut El,
+    first: bool,
+    source: &PinnedUsageSource,
+    layout: UsageLayout,
+    t: &Theme,
+) {
     let mut lead = row()
         .key(format!("usage-source-{}", source.key))
         .gap(4.0)
@@ -1021,23 +1056,35 @@ fn push_usage_source(line: &mut El, first: bool, source: &PinnedUsageSource, t: 
     line.push_child(lead);
     for (index, value) in source.values.iter().enumerate() {
         // Quiet meters: a row of coloured bars would be noise (upstream `quiet`).
-        line.push_child(
-            meter(value.percent, t.surface4, t)
-                .key(format!("usage-value-{}", value.key))
-                .grow(1.0)
-                .min_w(MIN_METER_WIDTH)
-                .ml(if index == 0 { 6.0 } else { 8.0 })
-                .mr(METER_GAP),
-        );
+        let gap = if index == 0 { 6. } else { 8. };
+        let meter_percent = value.percent.filter(|_| layout == UsageLayout::Meters);
+        if let Some(percent) = meter_percent {
+            line.push_child(
+                meter(percent, t.surface4, t)
+                    .key(format!("usage-value-{}", value.key))
+                    .grow(1.0)
+                    .min_w(MIN_METER_WIDTH)
+                    .ml(gap)
+                    .mr(METER_GAP),
+            );
+        }
         let mut label = row().gap(0.0).center_y().child(
             text(value.value_text.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground),
         );
-        if !value.short_label.is_empty() {
+        if meter_percent.is_none() {
+            label = label.ml(gap).key(format!("usage-value-{}", value.key));
+        }
+        let suffix = match layout {
+            UsageLayout::Meters | UsageLayout::Labels => value.short_label.clone(),
+            UsageLayout::Compact => compact_period(&value.short_label),
+            _ => String::new(),
+        };
+        if !suffix.is_empty() {
             label.push_child(
-                text(format!(" {}", value.short_label))
-                    .font(type_scale::SM)
+                text(format!(" {suffix}"))
+                    .font(type_scale::sm())
                     .color(t.foreground_muted),
             );
         }
@@ -1047,7 +1094,10 @@ fn push_usage_source(line: &mut El, first: bool, source: &PinnedUsageSource, t: 
 
 /// The footer's usage row (upstream `UsageSidebarItem`). Hidden when no report has a window.
 fn usage_row(state: &State, t: &Theme) -> Option<El> {
-    let sources = pinned_usage(&state.usage_reports);
+    if !state.settings.usage_in_sidebar() {
+        return None;
+    }
+    let sources = pinned_usage(&state.usage_reports, &state.settings.usage);
     if sources.is_empty() {
         return None;
     }
@@ -1075,34 +1125,165 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         .clip_rounded(8.0)
         .hover_fill(t.surface_sidebar_hover)
         .on_press(toggle_usage_popover);
+    // The footer and row each have 8 pt horizontal padding.
+    let available =
+        rune::memo::layout_with("sidebar-footer", |r| r[2]).unwrap_or(metrics::SIDEBAR_WIDTH) - 32.;
+    let layout = footer_layout(&sources, available);
+    if layout == UsageLayout::Wrapped {
+        let mut rows = col().w_full().gap(2.);
+        let mut current = row().w_full().center_y().clip_rounded(0.);
+        let mut width = 0.;
+        let mut wrapped = false;
+        for source in &sources {
+            for (index, value) in source.values.iter().enumerate() {
+                let lead = metrics::ICON_SM
+                    + 6.
+                    + if source.has_error {
+                        metrics::ICON_XS + 4.
+                    } else {
+                        0.
+                    };
+                let item = usage_width(&value.value_text);
+                let gap = if index == 0 { lead + 12. } else { 8. };
+                if !wrapped && width > 0. && width + gap + item > available {
+                    rows.push_child(current);
+                    current = row().w_full().center_y().clip_rounded(0.);
+                    width = 0.;
+                    wrapped = true;
+                }
+                if index == 0 || width == 0. {
+                    let mut glyph =
+                        icon(usage_glyph(source.glyph), metrics::ICON_SM).color(t.foreground_muted);
+                    if width > 0. {
+                        glyph = glyph.ml(12.)
+                    }
+                    current.push_child(glyph);
+                    if source.has_error {
+                        current.push_child(
+                            icon(&icons::TRIANGLE_ALERT, metrics::ICON_XS)
+                                .ml(4.)
+                                .color(t.status_danger),
+                        );
+                    }
+                }
+                let first = index == 0 || width == 0.;
+                current.push_child(
+                    text(value.value_text.clone())
+                        .key(format!("usage-value-{}", value.key))
+                        .ml(if first { 6. } else { 8. })
+                        .font(type_scale::sm())
+                        .color(t.foreground),
+                );
+                width += item + if width == 0. { lead } else { gap };
+            }
+        }
+        return Some(line.child(rows.child(current)));
+    }
     for (index, source) in sources.iter().enumerate() {
-        push_usage_source(&mut line, index == 0, source, t);
+        push_usage_source(&mut line, index == 0, source, layout, t);
     }
     Some(line)
 }
 
-/// One report in the usage popover: its source, plan and every window with its meter.
-fn usage_report_detail(report: &UsageReportView, now_ms: i64, t: &Theme) -> El {
+fn usage_pin_button(key: String, pin: UsagePin, pins: &[UsagePin], t: &Theme) -> El {
+    let pinned = pins.contains(&pin);
+    icon_button(
+        key,
+        if pinned { &icons::PIN_OFF } else { &icons::PIN },
+        if pinned {
+            "ピン留めを解除"
+        } else {
+            "ピン留め"
+        },
+        22.,
+        metrics::ICON_XS,
+        if pinned { t.accent } else { t.foreground_muted },
+        t,
+    )
+    .on_press(move |state: &mut State| {
+        let mut current = effective_pins(&state.usage_reports, &state.settings.usage);
+        if current.contains(&pin) {
+            current.retain(|p| p != &pin)
+        } else {
+            current.push(pin.clone())
+        }
+        update_settings(state, |s| s.usage.pins = Some(current));
+    })
+}
+
+fn usage_pair(label: String, value: String, color: Color, t: &Theme) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(4.)
+        .child(
+            text(label)
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .truncate(),
+        )
+        .child(
+            text(value)
+                .font(type_scale::sm())
+                .color(color)
+                .shrink()
+                .min_w(0.)
+                .truncate(),
+        )
+}
+
+fn usage_metric(
+    header: El,
+    percent: Option<f64>,
+    tone: UsageTone,
+    reset: Option<&str>,
+    now: i64,
+    t: &Theme,
+) -> El {
+    let mut item = col().w_full().gap(4.).child(header);
+    if let Some(pct) = percent {
+        item.push_child(meter(pct, tone_color(tone, t), t).w_full());
+    }
+    if let Some(label) = reset.and_then(|r| usage_reset_label(r, now)) {
+        item.push_child(
+            text(label)
+                .font(type_scale::sm())
+                .color(t.foreground_extra_muted),
+        );
+    }
+    item
+}
+
+fn usage_report_detail(
+    report: &UsageReportView,
+    display: UsageDisplay,
+    pins: &[UsagePin],
+    now_ms: i64,
+    t: &Theme,
+) -> El {
     let mut title = row()
         .gap(6.0)
         .center_y()
         .child(icon(usage_glyph(report.glyph), metrics::ICON_SM).color(t.foreground_muted))
         .child(
             text(report.source_label.clone())
-                .font(type_scale::BASE_MEDIUM)
+                .font(type_scale::base_medium())
                 .color(t.foreground),
         );
     if let Some(plan) = &report.plan_label {
         title.push_child(
             text(plan.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted),
         );
     }
     if let Some(account) = &report.account_label {
         title.push_child(
             text(account.clone())
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .shrink()
                 .min_w(0.0)
@@ -1122,7 +1303,7 @@ fn usage_report_detail(report: &UsageReportView, now_ms: i64, t: &Theme) -> El {
                 .child(icon(&icons::TRIANGLE_ALERT, metrics::ICON_XS).color(t.status_danger))
                 .child(
                     text(problem.clone())
-                        .font(type_scale::SM)
+                        .font(type_scale::sm())
                         .color(t.foreground_muted)
                         .shrink()
                         .min_w(0.0)
@@ -1131,95 +1312,196 @@ fn usage_report_detail(report: &UsageReportView, now_ms: i64, t: &Theme) -> El {
         );
     }
     for window in &report.windows {
-        let percent = window
-            .used_pct
-            .map(format_pct)
-            .unwrap_or_else(|| "—".to_owned());
-        let mut window_col = col()
-            .w_full()
-            .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(
-                        text(window.display_label())
-                            .font(type_scale::SM)
-                            .color(t.foreground_muted)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(
-                        text(format!("{percent} 使用済み"))
-                            .font(type_scale::SM)
-                            .color(t.foreground),
-                    ),
-            )
-            .child(
-                meter(
-                    window.used_pct.unwrap_or(0.0),
-                    tone_color(window.effective_tone(), t),
-                    t,
-                )
-                .w_full(),
-            );
-        if let Some(reset) = window
-            .resets_at
-            .as_deref()
-            .and_then(|resets_at| usage_reset_label(resets_at, now_ms))
-        {
-            window_col.push_child(
-                text(reset)
-                    .font(type_scale::SM)
-                    .color(t.foreground_extra_muted),
-            );
-        }
-        detail.push_child(window_col);
+        let pct = window.display_percent(display);
+        let value = pct
+            .map(|p| match display {
+                UsageDisplay::Used => format!("{} 使用済み", format_pct(p)),
+                UsageDisplay::Remaining => format!("残り {}", format_pct(p)),
+            })
+            .unwrap_or_else(|| "—".into());
+        let header =
+            usage_pair(window.display_label(), value, t.foreground, t).child(usage_pin_button(
+                format!("usage-pin-{}-{}", report.id, window.id),
+                report.window_pin(&window.id),
+                pins,
+                t,
+            ));
+        detail.push_child(usage_metric(
+            header,
+            pct,
+            window.effective_tone(),
+            window.resets_at.as_deref(),
+            now_ms,
+            t,
+        ));
+    }
+    for balance in &report.balances {
+        let header = usage_pair(
+            balance.display_label(),
+            balance.amount(false).unwrap_or_else(|| "—".into()),
+            t.foreground,
+            t,
+        )
+        .child(usage_pin_button(
+            format!("usage-balance-pin-{}-{}", report.id, balance.id),
+            report.balance_pin(&balance.id),
+            pins,
+            t,
+        ));
+        detail.push_child(usage_metric(
+            header,
+            balance.used_pct(),
+            balance.tone.unwrap_or_default(),
+            balance.resets_at.as_deref(),
+            now_ms,
+            t,
+        ));
+    }
+    for item in &report.details {
+        let color = match item.tone {
+            Some(UsageTone::Warning | UsageTone::Danger) => {
+                tone_color(item.tone.unwrap_or_default(), t)
+            }
+            _ => t.foreground,
+        };
+        detail.push_child(
+            usage_pair(item.label.clone(), item.value.clone(), color, t)
+                .key(format!("usage-detail-{}-{}", report.id, item.id)),
+        );
     }
     detail
 }
 
-fn usage_details(state: &State, t: &Theme) -> El {
-    let mut body = col().key("usage-details").w_full().gap(14.0).child(
+fn usage_options(state: &State, t: &Theme) -> El {
+    let mut options = row().w_full().center_y().gap(6.).child(
+        text("割合")
+            .font(type_scale::sm())
+            .color(t.foreground)
+            .grow(1.),
+    );
+    for (key, label, mode) in [
+        ("usage-used", "使用済み", UsageDisplay::Used),
+        ("usage-remaining", "残り", UsageDisplay::Remaining),
+    ] {
+        let selected = state.settings.usage.display_as == mode;
+        options.push_child(
+            row()
+                .key(key)
+                .role("radio")
+                .label(label)
+                .checked(selected)
+                .focusable(true)
+                .px(8.)
+                .py(4.)
+                .radius(6.)
+                .hover_fill(t.surface_sidebar_hover)
+                .child(
+                    text(label)
+                        .font(type_scale::sm_medium())
+                        .color(if selected {
+                            t.accent
+                        } else {
+                            t.foreground_muted
+                        }),
+                )
+                .on_press(move |state: &mut State| {
+                    update_settings(state, |s| s.usage.display_as = mode)
+                }),
+        );
+    }
+    let visible = state.settings.usage_in_sidebar();
+    let label = "サイドバーに概要を表示";
+    col().w_full().gap(6.).child(options).child(
         row()
+            .key("usage-show-sidebar")
+            .role("switch")
+            .label(label)
+            .checked(visible)
+            .focusable(true)
             .w_full()
             .center_y()
             .child(
-                text("使用状況")
-                    .font(type_scale::BASE_MEDIUM)
+                text(label)
+                    .font(type_scale::sm())
                     .color(t.foreground)
-                    .grow(1.0),
+                    .grow(1.),
             )
             .child(
-                icon_button(
-                    "usage-refresh",
-                    &icons::ROTATE_CW,
-                    "更新",
-                    24.0,
-                    metrics::ICON_SM,
-                    t.foreground_muted,
-                    t,
+                row()
+                    .w(36.)
+                    .h(20.)
+                    .padding(2.)
+                    .radius(10.)
+                    .fill(if visible { t.accent } else { t.surface3 })
+                    .child(
+                        el().size(16., 16.)
+                            .radius(8.)
+                            .fill(Color::WHITE)
+                            .ml(if visible { 16. } else { 0. }),
+                    ),
+            )
+            .on_press(|state: &mut State| {
+                update_settings(state, |s| s.set_usage_in_sidebar(!s.usage_in_sidebar()))
+            }),
+    )
+}
+
+fn usage_details(state: &State, t: &Theme) -> El {
+    // Leave room above the trigger for the surface padding, gutter and screen edge.
+    let available = rune::memo::layout_with("sidebar-footer-icons", |r| r[1]).unwrap_or(520.);
+    let mut body = col()
+        .max_h((available - 48.).max(0.))
+        .key("usage-details")
+        .w_full()
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("使用状況")
+                        .font(type_scale::base_medium())
+                        .color(t.foreground)
+                        .grow(1.0),
                 )
-                .on_press(sidebar_actions::refresh_usage),
-            ),
-    );
+                .child(
+                    icon_button(
+                        "usage-refresh",
+                        &icons::ROTATE_CW,
+                        "更新",
+                        24.0,
+                        metrics::ICON_SM,
+                        t.foreground_muted,
+                        t,
+                    )
+                    .on_press(sidebar_actions::refresh_usage),
+                ),
+        );
+    body.push_child(usage_options(state, t));
     if let Some(error) = &state.usage_error {
         body.push_child(
             text(format!("使用状況を更新できません: {error}"))
                 .key("usage-error")
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.status_danger)
                 .w_full()
                 .wrap(),
         );
     }
-    if state.usage_reports.is_empty() {
+    let mut reports = state
+        .usage_reports
+        .iter()
+        .filter(|report| report.is_visible(&state.settings.usage))
+        .peekable();
+    if reports.peek().is_none() {
         body.push_child(
-            text("使用状況データがありません")
-                .font(type_scale::SM)
-                .color(t.foreground_muted),
+            text(if state.usage_reports.is_empty() {
+                "使用状況データがありません"
+            } else {
+                "表示中の使用量ソースはありません"
+            })
+            .font(type_scale::sm())
+            .color(t.foreground_muted),
         );
     }
     let now_ms = std::time::SystemTime::now()
@@ -1227,10 +1509,26 @@ fn usage_details(state: &State, t: &Theme) -> El {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         });
-    for report in &state.usage_reports {
-        body.push_child(usage_report_detail(report, now_ms, t));
+    let pins = effective_pins(&state.usage_reports, &state.settings.usage);
+    let mut list = col().w_full().gap(14.);
+    for report in reports {
+        list.push_child(usage_report_detail(
+            report,
+            state.settings.usage.display_as,
+            &pins,
+            now_ms,
+            t,
+        ));
     }
-    body
+    body.child(
+        col()
+            .key("usage-report-scroll")
+            .w_full()
+            .shrink()
+            .min_h(0.)
+            .scroll(ScrollSpec::default())
+            .child(list),
+    )
 }
 
 /// A 28 pt footer icon button with upstream's round hover highlight.
@@ -1278,8 +1576,13 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .trigger(usage_button)
         .open(usage_open)
         .placement(Placement::TopStart)
-        .width(320.0)
-        .child(usage_details(state, t))
+        .width(320.0);
+    let usage = if usage_open {
+        usage.child(usage_details(state, t))
+    } else {
+        usage
+    };
+    let usage = usage
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer);
     let help = help_menu(state, t, kit, layer);
@@ -1346,11 +1649,15 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .py(4.0)
         .gap(8.0)
         .center_y()
-        .child(text("Paseo").font(type_scale::SM).color(t.foreground_muted))
+        .child(
+            text("Paseo")
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        )
         .child(spacer())
         .child(
             text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                .font(type_scale::SM)
+                .font(type_scale::sm())
                 .color(t.foreground_muted),
         );
     Menu::new("sidebar-help-menu")
@@ -1395,7 +1702,7 @@ fn connection_status(state: &State, t: &Theme) -> El {
     el().key("sidebar-hosts")
         .role("button")
         .label("ホスト")
-        .help(label.clone())
+        .help(crate::state::host_display_label(state))
         .focusable(true)
         .size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
         .center()
@@ -1423,4 +1730,21 @@ fn connection_status(state: &State, t: &Theme) -> El {
                 ),
         )
         .on_press(open_hosts)
+}
+
+#[test]
+fn usage_footer_layout_uses_rendered_text_width() {
+    let state = State::default();
+    let mut sources = pinned_usage(&state.usage_reports, &state.settings.usage);
+    sources.truncate(1);
+    sources[0].values.truncate(1);
+    let value = &mut sources[0].values[0];
+    value.short_label = "iiiiiiiiiiii".into();
+    let width = metrics::ICON_SM
+        + 6.
+        + rune::text::measure(&value.value_text, &[], type_scale::sm(), None).0
+        + rune::text::measure(" iiiiiiiiiiii", &[], type_scale::sm(), None).0
+        + 20.;
+    assert_eq!(footer_layout(&sources, width + 0.1), UsageLayout::Meters);
+    assert_eq!(footer_layout(&sources, width - 0.1), UsageLayout::Labels);
 }
