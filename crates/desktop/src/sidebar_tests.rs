@@ -685,6 +685,119 @@ fn primary_git_action_follows_upstream_policy() {
     );
 }
 
+fn git_primary_for(git: crate::state::GitSummary) -> Option<GitAction> {
+    sidebar_actions::primary_git_action(&crate::state::Workspace {
+        git: Some(git),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn git_sync_remotes_are_independent() {
+    use crate::sidebar_actions::git_action_unavailable;
+    use crate::state::{GitSummary, GitSyncRemotes, GitUpstreamState};
+
+    // Distinct pull and push remote names are both represented by presence, even without origin.
+    let tracked = GitSummary {
+        upstream_state: Some(GitUpstreamState::Tracked),
+        ahead: Some(1),
+        behind: Some(0),
+        sync_remotes: Some(GitSyncRemotes {
+            pull: true,
+            push: true,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(git_primary_for(tracked), Some(GitAction::Push));
+    let diverged = GitSummary {
+        behind: Some(1),
+        ..tracked
+    };
+    assert_eq!(
+        git_action_unavailable(&diverged, GitAction::PullAndPush),
+        None
+    );
+
+    for pull in [false, true] {
+        let ahead = GitSummary {
+            has_remote: true,
+            sync_remotes: Some(GitSyncRemotes { pull, push: !pull }),
+            ..tracked
+        };
+        let both = GitSummary {
+            behind: Some(1),
+            ..ahead
+        };
+        assert_eq!(git_primary_for(ahead), (!pull).then_some(GitAction::Push));
+        assert_eq!(git_primary_for(both), pull.then_some(GitAction::Pull));
+        assert_eq!(
+            git_action_unavailable(&ahead, GitAction::Push).is_some(),
+            pull
+        );
+        assert_eq!(
+            git_action_unavailable(&both, GitAction::Pull).is_none(),
+            pull
+        );
+        assert!(git_action_unavailable(&both, GitAction::PullAndPush).is_some());
+    }
+}
+
+#[test]
+fn git_deleted_upstream_only_republishes_owned_worktrees_ahead_of_base() {
+    use crate::state::{GitSummary, GitUpstreamState};
+
+    let gone = GitSummary {
+        upstream_state: Some(GitUpstreamState::Gone),
+        ahead: Some(1),
+        ahead_of_base: 1,
+        has_remote: true,
+        ..Default::default()
+    };
+    assert_eq!(git_primary_for(gone), None);
+    assert_eq!(
+        sidebar_actions::git_action_unavailable(&gone, GitAction::Push),
+        Some("このブランチが追跡しているブランチが存在しないため、プッシュは利用できません")
+    );
+    let owned = GitSummary {
+        is_paseo_owned_worktree: true,
+        ahead: None,
+        ..gone
+    };
+    assert_eq!(git_primary_for(owned), Some(GitAction::Push));
+    assert_eq!(
+        git_primary_for(GitSummary {
+            ahead_of_base: 0,
+            ..owned
+        }),
+        None
+    );
+}
+
+#[test]
+fn git_first_push_fallback_requires_remote_and_first_push_support() {
+    use crate::state::{GitSummary, GitUpstreamState};
+
+    let first = GitSummary {
+        upstream_state: Some(GitUpstreamState::None),
+        ahead_of_base: 1,
+        has_remote: true,
+        ..Default::default()
+    };
+    assert_eq!(git_primary_for(first), None);
+    let supported = GitSummary {
+        has_first_push_remote: true,
+        ..first
+    };
+    assert_eq!(git_primary_for(supported), Some(GitAction::Push));
+    assert_eq!(
+        git_primary_for(GitSummary {
+            has_remote: false,
+            ..supported
+        }),
+        None
+    );
+}
+
 #[test]
 fn git_split_button_is_hidden_without_git_data() {
     let mut state = State::default();
@@ -696,6 +809,23 @@ fn git_split_button_is_hidden_without_git_data() {
     }
     let rt = runtime(state);
     assert!(rt.find("changes-primary-cta").is_none());
+}
+
+#[test]
+fn open_in_editor_shows_async_failure_while_another_launch_is_pending() {
+    let mut state = State::default();
+    let (first, pending) = std::sync::mpsc::channel();
+    let (second, failed) = std::sync::mpsc::channel();
+    state.pending_editors.extend([pending, failed]);
+    second.send(Err("boom".to_owned())).unwrap();
+    assert!(sidebar_actions::poll_editor_launches(&mut state));
+    assert_eq!(state.pending_editors.len(), 1);
+    first.send(Ok(())).unwrap();
+    assert!(!sidebar_actions::poll_editor_launches(&mut state));
+    assert!(state.pending_editors.is_empty());
+    let error = state.visible_error.unwrap();
+    assert_eq!(error.title, "ワークスペースを開けませんでした");
+    assert_eq!(error.message, "boom");
 }
 
 #[test]

@@ -93,6 +93,9 @@ pub struct AgentSession {
     pub activity_at: String,
     /// A background agent, which does not drive its workspace's sidebar status.
     pub background: bool,
+    /// True for non-roots under upstream's workspace-root-policy. They do not drive
+    /// the workspace row's status. Defaults to false.
+    pub subagent: bool,
     /// The model, effort, permission mode and toggles the composer's controls show.
     pub config: AgentConfig,
 }
@@ -119,7 +122,7 @@ pub enum WorkspaceKind {
     Worktree,
 }
 
-/// The git facts the header's git actions read (`gitRuntime`).
+/// The git facts the header's git actions read from the descriptor and checkout status.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GitSummary {
     pub is_dirty: bool,
@@ -132,6 +135,28 @@ pub struct GitSummary {
     /// The checkout has an origin remote (`remoteUrl`).
     pub has_remote: bool,
     pub is_paseo_owned_worktree: bool,
+    /// `upstreamState` from the checkout status; `None` until a status is known (the policy then
+    /// infers it from the descriptor like upstream's compatibility path).
+    pub upstream_state: Option<GitUpstreamState>,
+    /// Whether `pullRemote`/`pushRemote` are non-null; `None` when the status omits either field
+    /// (or no status is known), so the policy falls back to `has_remote`.
+    pub sync_remotes: Option<GitSyncRemotes>,
+    /// The checkout status's `firstPushRemote` is non-null.
+    pub has_first_push_remote: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitUpstreamState {
+    Tracked,
+    None,
+    Gone,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GitSyncRemotes {
+    pub pull: bool,
+    pub push: bool,
 }
 
 /// A workspace and its agent sessions, with the descriptor data the sidebar shows.
@@ -821,6 +846,7 @@ pub struct State {
     pub expanded_groups: BTreeSet<String>,
     /// The open workspace row context menu.
     pub row_menu: Option<RowMenu>,
+    pub(crate) pending_editors: Vec<Receiver<Result<(), String>>>,
     pub(crate) row_actions: crate::sidebar_rows::RowActions,
     pub(crate) labels: crate::sidebar_labels::Labels,
     pub(crate) archive: crate::sidebar_archive::ArchiveState,
@@ -889,6 +915,7 @@ impl Default for State {
                         ahead_of_base: 3,
                         has_remote: true,
                         is_paseo_owned_worktree: false,
+                        ..GitSummary::default()
                     }),
                     created_at: Some("2026-12-11T09:00:00Z".to_owned()),
                     agents: vec![
@@ -1093,6 +1120,7 @@ impl Default for State {
             ],
             expanded_groups: BTreeSet::new(),
             row_menu: None,
+            pending_editors: Vec::new(),
             row_actions: crate::sidebar_rows::RowActions::mock(),
             labels: Default::default(),
             archive: Default::default(),

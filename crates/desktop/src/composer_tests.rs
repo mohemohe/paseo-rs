@@ -2494,6 +2494,7 @@ fn the_diff_pill_of_a_pushed_branch_opens_nothing() {
         ahead_of_base: 4,
         has_remote: true,
         is_paseo_owned_worktree: false,
+        ..Default::default()
     });
     assert!(crate::sidebar_actions::primary_git_action(workspace).is_none());
     let mut rt = runtime(state);

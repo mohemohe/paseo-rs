@@ -12,6 +12,7 @@ use paseo_client::{
     checkout_commit_request, checkout_pull_request, checkout_push_request, new_request_id,
     usage_list_reports_request, workspace_pin_set_request,
 };
+use paseo_protocol::checkout::{CheckoutStatusPayload, CheckoutUpstreamState};
 use paseo_protocol::forge::{
     PullRequestCheckStatus, PullRequestChecksStatus, PullRequestState, WorkspacePullRequest,
 };
@@ -34,7 +35,9 @@ use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
     UsageGlyph, UsageReportView, UsageTone, UsageWindowView, check_summary, pr_number_from_url,
 };
-use crate::state::{GitAction, GitSummary, HistoryEntry, WorkspaceKind};
+use crate::state::{
+    GitAction, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry, WorkspaceKind,
+};
 
 /// Upstream's history page size (`AGENT_HISTORY_PAGE_LIMIT`).
 const HISTORY_PAGE_LIMIT: u32 = 200;
@@ -68,11 +71,79 @@ pub(crate) struct SidebarObserved {
     pub(crate) follow_up: Option<SessionInboundMessage>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CheckoutFacts {
+    branch: Option<String>,
+    is_dirty: Option<bool>,
+    ahead: Option<u64>,
+    behind: Option<u64>,
+    ahead_of_base: u64,
+    has_remote: bool,
+    is_paseo_owned_worktree: bool,
+    upstream: Option<GitUpstreamState>,
+    remotes: Option<GitSyncRemotes>,
+    first_push: bool,
+}
+
+impl CheckoutFacts {
+    pub(crate) fn from_status(status: &CheckoutStatusPayload) -> Option<Self> {
+        if !status.is_git || !status.error.is_null() {
+            return None;
+        }
+        let upstream = status.upstream_state.as_ref().map(|state| match state {
+            CheckoutUpstreamState::Tracked => GitUpstreamState::Tracked,
+            CheckoutUpstreamState::None => GitUpstreamState::None,
+            CheckoutUpstreamState::Gone => GitUpstreamState::Gone,
+            _ => GitUpstreamState::Unknown,
+        });
+        let remotes = (!status.pull_remote.is_missing() && !status.push_remote.is_missing())
+            .then_some(GitSyncRemotes {
+                pull: status.pull_remote.as_value().is_some(),
+                push: status.push_remote.as_value().is_some(),
+            });
+        Some(Self {
+            branch: status.current_branch.as_option().cloned(),
+            is_dirty: status.is_dirty.as_option().copied(),
+            ahead: status.ahead_of_origin.as_option().copied().map(count),
+            behind: status.behind_of_origin.as_option().copied().map(count),
+            ahead_of_base: status
+                .ahead_behind
+                .as_option()
+                .map_or(0, |ab| count(ab.ahead)),
+            has_remote: status.has_remote,
+            is_paseo_owned_worktree: status.is_paseo_owned_worktree,
+            upstream,
+            remotes,
+            first_push: status.first_push_remote.as_value().is_some(),
+        })
+    }
+
+    pub(crate) fn apply(&self, workspace: &WorkspaceDescriptor, git: &mut GitSummary) {
+        if let Some(runtime) = workspace.git_runtime.as_value()
+            && runtime.current_branch.as_value() == self.branch.as_ref()
+        {
+            git.is_dirty = self.is_dirty.unwrap_or(git.is_dirty);
+            git.ahead = self.ahead;
+            git.behind = self.behind;
+            git.ahead_of_base = self.ahead_of_base;
+            git.has_remote = self.has_remote;
+            git.is_paseo_owned_worktree = self.is_paseo_owned_worktree;
+            git.upstream_state = self.upstream;
+            git.sync_remotes = self.remotes;
+            git.has_first_push_remote = self.first_push;
+        }
+    }
+}
+
 /// The sidebar requests in flight on one connection and the usage reports read on it.
 #[derive(Debug, Default)]
 pub(crate) struct SidebarRequests {
     pub(crate) labels: Option<LabelSubscription>,
     pending: BTreeMap<String, Pending>,
+    // Keep only the latest header read per cwd, separate from archive preflights.
+    checkout_reads: BTreeMap<String, String>,
+    selected_checkout: Option<(String, String)>,
+    refresh_checkout: Option<String>,
     /// Usage reports by id, in the order they first arrived.
     usage: Vec<UsageReportEntry>,
     /// The report ids each usage read in flight has streamed so far.
@@ -80,6 +151,53 @@ pub(crate) struct SidebarRequests {
 }
 
 impl SidebarRequests {
+    pub(crate) fn select_checkout(&mut self, workspace: Option<&WorkspaceDescriptor>) {
+        let selected = workspace
+            .filter(|ws| {
+                ws.workspace_kind != paseo_protocol::workspace::WorkspaceKind::Directory
+                    || ws.project_kind == paseo_protocol::workspace::ProjectKind::Git
+            })
+            .map(|ws| (ws.id.clone(), ws.workspace_directory.clone()));
+        if selected != self.selected_checkout {
+            self.selected_checkout = selected;
+            self.refresh_checkout = self.selected_checkout.as_ref().map(|(_, cwd)| cwd.clone());
+        }
+    }
+
+    pub(crate) fn checkout_request(&mut self) -> Option<(String, String)> {
+        // Keep a single trailing refresh while this cwd is being scanned.
+        if self
+            .checkout_reads
+            .contains_key(self.refresh_checkout.as_ref()?)
+        {
+            return None;
+        }
+        let cwd = self.refresh_checkout.take()?;
+        let id = new_request_id();
+        self.checkout_reads.insert(cwd.clone(), id.clone());
+        Some((cwd, id))
+    }
+
+    pub(crate) fn checkout_status<'a>(
+        &mut self,
+        message: &'a SessionOutboundMessage,
+    ) -> Option<&'a CheckoutStatusPayload> {
+        match message {
+            SessionOutboundMessage::CheckoutStatusResponse { payload }
+                if self.checkout_reads.get(&payload.cwd) == Some(&payload.request_id) =>
+            {
+                self.checkout_reads.remove(&payload.cwd);
+                (self.refresh_checkout.as_ref() != Some(&payload.cwd)).then_some(payload)
+            }
+            SessionOutboundMessage::CheckoutStatusUpdate { payload } => Some(&payload.status),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn checkout_rejected(&mut self, request_id: &str) {
+        self.checkout_reads.retain(|_, id| id != request_id);
+    }
+
     fn track(&mut self, request_id: String, pending: Pending) {
         self.pending.insert(request_id, pending);
     }
@@ -329,6 +447,7 @@ impl SidebarRequests {
                         .map(|error| error.message.clone())
                         .unwrap_or_else(|| format!("{} failed", action.label()))
                 });
+                self.refresh_checkout = Some(cwd);
                 observed.events.push(BridgeEvent::GitActionFinished {
                     workspace_id,
                     action,
@@ -371,12 +490,16 @@ impl SidebarRequests {
             Pending::Git {
                 workspace_id,
                 action,
+                cwd,
                 ..
-            } => BridgeEvent::GitActionFinished {
-                workspace_id,
-                action,
-                error: Some(message),
-            },
+            } => {
+                self.refresh_checkout = Some(cwd);
+                BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action,
+                    error: Some(message),
+                }
+            }
         })
     }
 
@@ -721,6 +844,9 @@ pub(crate) fn descriptor_facts(workspace: &WorkspaceDescriptor) -> DescriptorFac
                 .as_value()
                 .is_some_and(|url| !url.trim().is_empty()),
             is_paseo_owned_worktree: runtime.is_paseo_owned_worktree.unwrap_or(false),
+            upstream_state: None,
+            sync_remotes: None,
+            has_first_push_remote: false,
         }),
     }
 }
@@ -1358,6 +1484,7 @@ mod tests {
             ))
             .expect("pull reply");
         assert!(observed.events.is_empty(), "{:?}", observed.events);
+        assert!(sidebar.checkout_request().is_none());
         let push = observed.follow_up.expect("push follows the pull");
         assert!(matches!(push, SessionInboundMessage::CheckoutPush { .. }));
         let observed = sidebar
@@ -1367,6 +1494,10 @@ mod tests {
             ))
             .expect("push reply");
         assert!(observed.follow_up.is_none());
+        assert!(matches!(
+            sidebar.checkout_request(),
+            Some((cwd, _)) if cwd == "/repo"
+        ));
         assert!(matches!(
             observed.events.as_slice(),
             [BridgeEvent::GitActionFinished {

@@ -318,3 +318,93 @@ async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn selected_checkout_projects_remote_availability() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "Initial commit"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(&cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+    let cwd = cwd.to_string_lossy().into_owned();
+    let daemon = time::timeout(
+        TIMEOUT,
+        start_daemon_with_integrations(
+            DaemonConfig {
+                paseo_home: home.path().into(),
+                listen: "0".into(),
+            },
+            offline_daemon::integrations(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let bridge = spawn(
+        BridgeOptions {
+            home: home.path().into(),
+            auto_start_daemon: false,
+            usage_reports: false,
+            daemon_integrations: offline_daemon::integrations(),
+            connect_timeout: Duration::from_secs(3),
+            reconnect_initial: Duration::from_millis(50),
+            reconnect_max: Duration::from_millis(200),
+            daemon_shutdown_timeout: Duration::from_secs(1),
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    wait_for(&bridge, |event| {
+        matches!(event, BridgeEvent::Directory { .. }).then_some(())
+    });
+    let send = |cmd| bridge.commands.send(cmd).unwrap();
+    send(BridgeCommand::CreateWorkspace {
+        project_id: None,
+        path: cwd.clone(),
+    });
+    // A live status can precede WorkspaceCreated. An identical header reply
+    // won't emit another directory, so retain the latest snapshot like the UI.
+    let mut latest = Vec::new();
+    let id = wait_for(&bridge, |event| match event {
+        BridgeEvent::Directory { workspaces } => {
+            latest = workspaces;
+            None
+        }
+        BridgeEvent::WorkspaceCreated { workspace_id } => Some(workspace_id),
+        _ => None,
+    });
+    send(BridgeCommand::PluginWorkspaceInput {
+        workspace_id: id.clone(),
+        workspace_name: "workspace".into(),
+    });
+    let remotes_for = |rows: &[Workspace]| rows.iter().find(|row| row.id == id)?.git?.sync_remotes;
+    let remotes = remotes_for(&latest).unwrap_or_else(|| {
+        wait_for(&bridge, |event| match event {
+            BridgeEvent::Directory { workspaces } => remotes_for(&workspaces),
+            _ => None,
+        })
+    });
+    assert!(!remotes.pull && !remotes.push);
+    assert!(bridge.shutdown(Duration::from_secs(4)));
+    time::timeout(TIMEOUT, daemon.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}

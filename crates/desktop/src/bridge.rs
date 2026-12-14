@@ -45,7 +45,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 
 use crate::bridge_composer;
-use crate::bridge_sidebar::{SidebarRequests, descriptor_facts, project_infos};
+use crate::bridge_sidebar::{CheckoutFacts, SidebarRequests, descriptor_facts, project_infos};
 use crate::composer::{
     ConfigChange, DraftControlsQuery, ForkSetup, NewAgentRequest, OutgoingMessage, ProviderCatalog,
     ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
@@ -87,10 +87,11 @@ const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
 /// Session events the desktop renders, owned through
 /// `session.events.set_subscription.request` (a subset of upstream's
 /// `session-context.tsx` set). A modern daemon delivers them only through it.
-const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 5] = [
+const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 6] = [
     // Upstream's directory sync observes `project.update` (renames, adds and removals of
     // projects, including those without workspaces).
     SessionEventSubscription::ProjectUpdate,
+    SessionEventSubscription::CheckoutStatusUpdate,
     SessionEventSubscription::AgentPermissionRequest,
     SessionEventSubscription::AgentPermissionResolved,
     SessionEventSubscription::AgentAttentionRequired,
@@ -751,6 +752,7 @@ impl DirectoryRetry {
 }
 
 struct DirectoryState {
+    checkouts: BTreeMap<String, CheckoutFacts>,
     workspaces: BTreeMap<String, WorkspaceDescriptor>,
     agents: BTreeMap<String, BridgeAgentRecord>,
     workspace_subscription: DirectorySubscription,
@@ -782,6 +784,7 @@ impl DirectoryState {
         agent_subscription: DirectorySubscription,
     ) -> Self {
         Self {
+            checkouts: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             agents: BTreeMap::new(),
             workspace_subscription,
@@ -800,6 +803,31 @@ impl DirectoryState {
             project_list_request: None,
             shown_projects: None,
         }
+    }
+
+    fn update_checkout(
+        &mut self,
+        status: &paseo_protocol::checkout::CheckoutStatusPayload,
+    ) -> bool {
+        let next = CheckoutFacts::from_status(status);
+        let previous = self.checkouts.get(&status.cwd);
+        if previous == next.as_ref() {
+            return false;
+        }
+        let changed = self.workspaces.values().any(|workspace| {
+            if workspace.workspace_directory != status.cwd {
+                return false;
+            }
+            let base = descriptor_facts(workspace).git;
+            projected_git(workspace, base, previous)
+                != projected_git(workspace, base, next.as_ref())
+        });
+        if let Some(facts) = next {
+            self.checkouts.insert(status.cwd.clone(), facts);
+        } else {
+            self.checkouts.remove(&status.cwd);
+        }
+        changed
     }
 
     fn note_read_sent(&mut self, agent_id: &str) {
@@ -2248,6 +2276,8 @@ async fn run_connected(
     let (control_commands, control_command_receiver) = tokio_mpsc::channel(16);
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
+    let checkout_connector = composer_connector.clone();
+    let mut checkout_tasks = JoinSet::new();
     let composer_task = tokio::spawn(composer_loop(
         composer_client,
         composer_connector,
@@ -2358,6 +2388,25 @@ async fn run_connected(
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut control_events_open = true;
     let exit = 'connected: loop {
+        // request() consumes unrelated frames. Give each concurrent scan its own
+        // socket, leaving control reads and the events socket's archive preflight alone.
+        if let Some((cwd, request_id)) = sidebar.checkout_request() {
+            let connector = checkout_connector.clone();
+            checkout_tasks.spawn(async move {
+                let Ok(mut client) = connector.connect().await else {
+                    return Err(request_id);
+                };
+                let request = paseo_client::checkout_status_request(&request_id, &cwd);
+                match client.request(request, &request_id).await {
+                    Ok(SessionOutboundMessage::CheckoutStatusResponse { payload })
+                        if payload.cwd == cwd =>
+                    {
+                        Ok(payload)
+                    }
+                    _ => Err(request_id),
+                }
+            });
+        }
         tokio::select! {
             message = events_client.next_session_message() => {
                 match message {
@@ -2390,6 +2439,19 @@ async fn run_connected(
                             )
                         {
                             break 'connected LoopExit::Shutdown;
+                        }
+                        if let SessionOutboundMessage::CheckoutStatusUpdate { payload } = &message
+                            && !live.routes_event(payload.subscription_id.as_ref())
+                        {
+                            continue 'connected;
+                        }
+                        if let Some(status) = sidebar.checkout_status(&message) {
+                            if directory.update_checkout(status) && directory.ready()
+                                && !emit_directory(&mut directory, events, waker)
+                            {
+                                break 'connected LoopExit::Shutdown;
+                            }
+                            continue 'connected;
                         }
                         if let Some(observed) = sidebar.observe(&message) {
                             if let Some(follow_up) = observed.follow_up
@@ -2489,6 +2551,21 @@ async fn run_connected(
                     && let Err(error) = events_client.send(sidebar.usage_request(false)).await
                 {
                     break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                }
+            }
+            Some(finished) = checkout_tasks.join_next() => {
+                match finished {
+                    Ok(Ok(payload)) => {
+                        let reply = SessionOutboundMessage::CheckoutStatusResponse { payload };
+                        if let Some(status) = sidebar.checkout_status(&reply)
+                            && directory.update_checkout(status) && directory.ready()
+                            && !emit_directory(&mut directory, events, waker)
+                        {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    Ok(Err(id)) => sidebar.checkout_rejected(&id),
+                    Err(error) => break 'connected LoopExit::Disconnected(format!("checkout task failed: {error}")),
                 }
             }
             control_event = async {
@@ -3032,6 +3109,9 @@ async fn run_connected(
                             workspace_id,
                             workspace_name,
                         }) => {
+                            // The UI replays this selection on reconnect and directory changes,
+                            // including workspaces without a selected agent or plugin panel.
+                            sidebar.select_checkout(directory.workspaces.get(&workspace_id));
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::WorkspaceChanged {
                                     workspace_id,
@@ -5246,6 +5326,17 @@ fn emit_directory(
     emit(events, waker, BridgeEvent::Directory { workspaces })
 }
 
+fn projected_git(
+    workspace: &WorkspaceDescriptor,
+    mut git: Option<crate::state::GitSummary>,
+    checkout: Option<&CheckoutFacts>,
+) -> Option<crate::state::GitSummary> {
+    if let (Some(git), Some(checkout)) = (&mut git, checkout) {
+        checkout.apply(workspace, git);
+    }
+    git
+}
+
 fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
     let mut grouped: BTreeMap<String, Vec<&AgentSnapshot>> = BTreeMap::new();
     for record in directory.agents.values() {
@@ -5270,15 +5361,19 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 grouped.remove(&workspace.id).unwrap_or_default(),
             );
             for agent in &mut agents {
-                if let Some(project) = directory
-                    .agents
-                    .get(&agent.id)
-                    .and_then(|record| record.project.as_ref())
-                {
-                    agent.config.project = Some(crate::composer::ForkProject::from(project));
-                }
+                let record = &directory.agents[&agent.id];
+                agent.subagent = is_workspace_subagent(directory, &record.snapshot);
+                agent.config.project = record
+                    .project
+                    .as_ref()
+                    .map(crate::composer::ForkProject::from);
             }
-            let facts = descriptor_facts(workspace);
+            let mut facts = descriptor_facts(workspace);
+            facts.git = projected_git(
+                workspace,
+                facts.git,
+                directory.checkouts.get(&workspace.workspace_directory),
+            );
             Workspace {
                 id: workspace.id.clone(),
                 name: workspace.name.clone(),
@@ -5329,14 +5424,53 @@ pub(crate) fn workspace_agents(
         .collect()
 }
 
+fn is_workspace_subagent(directory: &DirectoryState, snapshot: &AgentSnapshot) -> bool {
+    fn workspace_id(snapshot: &AgentSnapshot) -> Option<&str> {
+        snapshot
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    let label = |key: &str| {
+        snapshot
+            .labels
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let Some(parent_id) = label("paseo.parent-agent-id") else {
+        return false;
+    };
+    // Missing/blank means local. An explicit server must match the connected
+    // server, so it cannot match while directory.server_id is still empty.
+    if label("paseo.parent-server-id").is_some_and(|id| id != directory.server_id) {
+        return false;
+    }
+    // Include archived parents. Only a known different workspace makes a local child a root.
+    directory
+        .agents
+        .get(parent_id)
+        .and_then(|parent| workspace_id(&parent.snapshot))
+        .zip(workspace_id(snapshot))
+        .is_none_or(|(parent, child)| parent == child)
+}
+
 fn agent_workspace_id(
     record: &BridgeAgentRecord,
     workspaces: &BTreeMap<String, WorkspaceDescriptor>,
 ) -> Option<String> {
-    if let Some(workspace_id) = record.snapshot.workspace_id.clone()
-        && workspaces.contains_key(&workspace_id)
+    // Archive undo can restore an agent before its workspace. Never redirect
+    // it to a sibling checkout while waiting for the directory update.
+    if let Some(id) = record
+        .snapshot
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
     {
-        return Some(workspace_id);
+        return workspaces.contains_key(id).then(|| id.to_owned());
     }
     if let Some(project) = record.project.as_ref()
         && let Some(workspace) = workspaces
@@ -5388,6 +5522,7 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
             .cloned()
             .unwrap_or_else(|| snapshot.updated_at.clone()),
         background: snapshot.background.unwrap_or(false),
+        subagent: false,
         config: bridge_composer::agent_config(snapshot),
     }
 }
@@ -5665,7 +5800,7 @@ fn timeline_entry(
             error,
             ..
         } => {
-            let view = tool_call_view(
+            let (view, source) = tool_call_view(
                 ToolCallInput {
                     call_id,
                     name,
@@ -5676,6 +5811,7 @@ fn timeline_entry(
                 *status,
                 error,
             );
+            entry.tool_source = Some(source.into());
             entry.streaming = view.status == ToolStatus::Running;
             let body = timeline::tool_body(view.status);
             entry.tool = Some(Box::new(view));
@@ -5813,14 +5949,48 @@ fn strip_cwd_prefix(path: &str, cwd: Option<&str>) -> String {
 
 /// What a tool call row shows (upstream `buildToolCallDisplayModel` and
 /// `getToolCallIconName`'s kinds).
-fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Value) -> ToolCallView {
-    let ToolCallInput {
-        call_id,
-        name,
-        detail,
-        metadata,
-        cwd,
-    } = input;
+fn tool_call_view(
+    input: ToolCallInput<'_>,
+    status: ToolCallStatus,
+    error: &Value,
+) -> (ToolCallView, timeline::ToolSource) {
+    let mut source = timeline::ToolSource {
+        json_previews: [None, None],
+        detail: input.detail.clone(),
+        cwd: input.cwd.map(str::to_owned),
+        metadata: input
+            .metadata
+            .and_then(|metadata| metadata.get_key_value("subAgentActivity"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .into_iter()
+            .collect(),
+    };
+    source.bound_detail();
+    let status = match status {
+        ToolCallStatus::Running => ToolStatus::Running,
+        ToolCallStatus::Completed => ToolStatus::Completed,
+        ToolCallStatus::Failed => ToolStatus::Failed,
+        ToolCallStatus::Canceled => ToolStatus::Canceled,
+    };
+    let error = match error {
+        Value::Null => None,
+        Value::String(message) => Some(message.trim().to_owned()).filter(|s| !s.is_empty()),
+        other => compact_permission_json_value(other),
+    };
+    let view = tool_display(input.call_id, input.name, &source, status, error);
+    source.bound_labels(&view);
+    (view, source)
+}
+
+pub(crate) fn tool_display(
+    call_id: &str,
+    name: &str,
+    source: &timeline::ToolSource,
+    status: ToolStatus,
+    error: Option<String>,
+) -> ToolCallView {
+    let detail = &source.detail;
+    let cwd = source.cwd.as_deref();
     let text = |value: &str| Some(value.trim().to_owned()).filter(|value| !value.is_empty());
     let shown_path = |value: &str| text(value).map(|path| strip_cwd_prefix(&path, cwd));
     let optional = |value: &Option<String>| value.as_deref().and_then(text);
@@ -5947,16 +6117,18 @@ fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Valu
     // its own (upstream `mergeUnknownValue`); the row shows them joined.
     let unknown = match detail {
         ToolCallDetail::Unknown { input, output } => {
-            let value = |value: &Value| {
+            let value = |value: &Value, preview: &Option<String>| {
                 (!value.is_null()).then(|| UnknownValue {
-                    text: compact_permission_json_value(value)
-                        .and_then(|value| timeline::bounded_detail(&value)),
+                    text: preview.clone().or_else(|| {
+                        compact_permission_json_value(value)
+                            .and_then(|value| timeline::bounded_detail(&value))
+                    }),
                     object: value.as_object().is_some_and(|object| !object.is_empty()),
                 })
             };
             Some(UnknownDetail {
-                input: value(input),
-                output: value(output),
+                input: value(input, &source.json_previews[0]),
+                output: value(output, &source.json_previews[1]),
             })
         }
         _ => None,
@@ -5971,8 +6143,9 @@ fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Valu
     // activity, and a `Terminal` call is named so whatever its detail.
     let lower_name = name.trim().to_ascii_lowercase();
     let (kind, display_name, summary) = if kind == ToolKind::Unknown && lower_name == "task" {
-        let activity = metadata
-            .and_then(|metadata| metadata.get("subAgentActivity"))
+        let activity = source
+            .metadata
+            .get("subAgentActivity")
             .and_then(Value::as_str)
             .and_then(text);
         (ToolKind::SubAgent, "Task".to_owned(), activity)
@@ -5980,17 +6153,6 @@ fn tool_call_view(input: ToolCallInput<'_>, status: ToolCallStatus, error: &Valu
         (kind, "Terminal".to_owned(), summary)
     } else {
         (kind, display_name, summary)
-    };
-    let status = match status {
-        ToolCallStatus::Running => ToolStatus::Running,
-        ToolCallStatus::Completed => ToolStatus::Completed,
-        ToolCallStatus::Failed => ToolStatus::Failed,
-        ToolCallStatus::Canceled => ToolStatus::Canceled,
-    };
-    let error = match error {
-        Value::Null => None,
-        Value::String(message) => text(message),
-        other => compact_permission_json_value(other),
     };
     ToolCallView {
         call_id: call_id.to_owned(),
@@ -6034,6 +6196,68 @@ mod tool_display_tests {
             ToolCallStatus::Completed,
             &Value::Null,
         )
+        .0
+    }
+
+    #[test]
+    fn tool_metadata_keeps_only_present_activity_including_null() {
+        let detail = ToolCallDetail::Unknown {
+            input: Value::Null,
+            output: Value::Null,
+        };
+        let retained = |metadata| {
+            tool_call_view(
+                ToolCallInput {
+                    call_id: "call-1",
+                    name: "Task",
+                    detail: &detail,
+                    metadata: Some(&metadata),
+                    cwd: None,
+                },
+                ToolCallStatus::Running,
+                &Value::Null,
+            )
+            .1
+            .metadata
+        };
+        let mut metadata =
+            BTreeMap::from([("paseoStructuredOutput".into(), serde_json::json!({}))]);
+        assert!(retained(metadata.clone()).is_empty());
+        metadata.insert("subAgentActivity".into(), Value::Null);
+        assert_eq!(
+            retained(metadata),
+            BTreeMap::from([("subAgentActivity".into(), Value::Null)])
+        );
+    }
+
+    #[test]
+    fn tool_shell_retains_only_a_bounded_output_with_the_same_preview() {
+        let output = "あ".repeat(350_000);
+        let expected = timeline::bounded_detail(&output);
+        let detail = serde_json::from_value(
+            serde_json::json!({"type":"shell","command":"cat","output":output}),
+        )
+        .expect("shell");
+        let (view, source) = tool_call_view(
+            ToolCallInput {
+                call_id: "id",
+                name: "Shell",
+                detail: &detail,
+                metadata: None,
+                cwd: None,
+            },
+            ToolCallStatus::Completed,
+            &Value::Null,
+        );
+        let ToolCallDetail::Shell {
+            output: Some(output),
+            ..
+        } = source.detail
+        else {
+            panic!("missing output")
+        };
+        assert!(output.capacity() <= timeline::TOOL_FIELD_BYTES);
+        assert_eq!(view.detail, expected);
     }
 
     #[test]
@@ -7058,6 +7282,143 @@ mod sidebar_projection_tests {
     }
 
     #[test]
+    fn checkout_refresh_coalesces_per_directory() {
+        let mut sidebar = SidebarRequests::default();
+        let mut workspace: WorkspaceDescriptor =
+            serde_json::from_value(git_runtime_descriptor()).unwrap();
+        sidebar.select_checkout(Some(&workspace));
+        let (cwd, first) = sidebar.checkout_request().unwrap();
+        let original = workspace.clone();
+        workspace.workspace_directory.push_str("/other");
+        sidebar.select_checkout(Some(&workspace));
+        assert_eq!(
+            sidebar.checkout_request().unwrap().0,
+            workspace.workspace_directory
+        );
+        for _ in 0..2 {
+            sidebar.select_checkout(None);
+            sidebar.select_checkout(Some(&original));
+            assert!(sidebar.checkout_request().is_none());
+        }
+        sidebar.checkout_rejected(&first);
+        let (path, second) = sidebar.checkout_request().unwrap();
+        assert_eq!(path, cwd);
+        assert_ne!(first, second);
+        assert!(sidebar.checkout_request().is_none());
+    }
+
+    #[test]
+    fn unlisted_checkout_push_is_cached_without_a_directory_update() {
+        let mut directory = directory();
+        let frame: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/protocol/checkout_status_response_git.json"
+        ))
+        .unwrap();
+        let mut message = frame["message"].clone();
+        message["type"] = json!("checkout_status_update");
+        let update = session(message);
+        let mut sidebar = SidebarRequests::default();
+        let status = sidebar.checkout_status(&update).unwrap();
+        assert!(!directory.update_checkout(status));
+        assert!(directory.checkouts.contains_key(&status.cwd));
+    }
+
+    #[test]
+    fn git_checkout_reads_and_updates_project_only_for_the_matching_branch() {
+        use crate::state::{GitSyncRemotes, GitUpstreamState};
+        let mut directory = directory();
+        let mut descriptor = git_runtime_descriptor();
+        descriptor["gitRuntime"]["behindOfOrigin"] = json!(2);
+        descriptor["gitRuntime"]["aheadBehind"] = Value::Null;
+        let workspace: WorkspaceDescriptor = serde_json::from_value(descriptor).unwrap();
+        let mut sidebar = SidebarRequests::default();
+        sidebar.select_checkout(Some(&workspace));
+        let Some((cwd, request_id)) = sidebar.checkout_request() else {
+            panic!("expected checkout read");
+        };
+        sidebar.select_checkout(Some(&workspace));
+        assert!(sidebar.checkout_request().is_none());
+        assert_eq!(cwd, workspace.workspace_directory);
+        directory.workspaces.insert(workspace.id.clone(), workspace);
+        let git = |directory: &DirectoryState| directory_snapshot(directory)[0].git.unwrap();
+        let original = git(&directory);
+        let frame: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/protocol/checkout_status_response_git.json"
+        ))
+        .unwrap();
+        let mut message = frame["message"].clone();
+        message["payload"]["pullRemote"] = Value::Null;
+        message["payload"]["pushRemote"] = json!("fork");
+        message["payload"]["upstreamState"] = json!("gone");
+        message["payload"]["behindOfOrigin"] = Value::Null;
+        message["payload"]["aheadOfOrigin"] = Value::Null;
+        message["payload"]["isDirty"] = json!(false);
+        message["payload"]["isPaseoOwnedWorktree"] = json!(true);
+        message["payload"]["mainRepoRoot"] = json!("/Users/dev/src/main");
+        assert!(sidebar.checkout_status(&session(message.clone())).is_none());
+        message["payload"]["requestId"] = json!(request_id);
+        let reply = session(message.clone());
+        assert!(directory.update_checkout(sidebar.checkout_status(&reply).unwrap()));
+        let summary = git(&directory);
+        assert_eq!(
+            summary.sync_remotes,
+            Some(GitSyncRemotes {
+                pull: false,
+                push: true
+            })
+        );
+        assert_eq!(summary.upstream_state, Some(GitUpstreamState::Gone));
+        assert!(summary.has_first_push_remote);
+        assert_eq!(original.behind, Some(2));
+        assert_eq!(summary.behind, None);
+        assert_eq!(summary.ahead, None);
+        assert_eq!(summary.ahead_of_base, 3);
+        assert_eq!(
+            crate::sidebar_actions::primary_git_action(&directory_snapshot(&directory)[0]),
+            Some(GitAction::Push)
+        );
+
+        message["type"] = json!("checkout_status_update");
+        message["payload"]["aheadBehind"] = Value::Null;
+        message["payload"]["hasRemote"] = json!(false);
+        message["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pushRemote");
+        let update = session(message.clone());
+        assert!(directory.update_checkout(sidebar.checkout_status(&update).unwrap()));
+        assert_eq!(git(&directory).sync_remotes, None);
+        assert_eq!(git(&directory).ahead_of_base, 0);
+        assert!(!git(&directory).has_remote);
+        assert_eq!(git(&directory).upstream_state, Some(GitUpstreamState::Gone));
+        message["payload"]["currentBranch"] = json!("other");
+        let update = session(message.clone());
+        assert!(directory.update_checkout(sidebar.checkout_status(&update).unwrap()));
+        assert_eq!(git(&directory), original);
+
+        message["payload"]["hasRemote"] = json!(true);
+        let mismatch = session(message.clone());
+        assert!(!directory.update_checkout(sidebar.checkout_status(&mismatch).unwrap()));
+
+        let mut detached = git_runtime_descriptor();
+        detached["gitRuntime"]["currentBranch"] = Value::Null;
+        let workspace: WorkspaceDescriptor = serde_json::from_value(detached).unwrap();
+        directory.workspaces.insert(workspace.id.clone(), workspace);
+        message["payload"]["currentBranch"] = Value::Null;
+        let update = session(message);
+        assert!(directory.update_checkout(sidebar.checkout_status(&update).unwrap()));
+        assert_eq!(git(&directory).upstream_state, Some(GitUpstreamState::Gone));
+
+        let mut status = sidebar.checkout_status(&update).unwrap().clone();
+        status.is_dirty = paseo_protocol::RequiredNullable::null();
+        assert!(directory.update_checkout(&status));
+        assert!(git(&directory).is_dirty);
+        status.is_git = false;
+        assert!(directory.update_checkout(&status));
+        assert_eq!(git(&directory).upstream_state, None);
+    }
+
+    #[test]
     fn workspace_listing_projects_sidebar_fields_and_empty_projects() {
         let mut directory = directory();
         let mut entry = git_runtime_descriptor();
@@ -7135,9 +7496,8 @@ mod sidebar_projection_tests {
         assert!(!workspace.background);
     }
 
-    #[test]
-    fn agent_sessions_carry_what_the_status_bucket_reads() {
-        let mut snapshot: AgentSnapshot = serde_json::from_value(json!({
+    fn projection_agent() -> AgentSnapshot {
+        serde_json::from_value(json!({
             "id": "agt_1", "provider": "claude", "cwd": "/repo", "model": null,
             "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-02T00:00:00.000Z",
             "lastUserMessageAt": null, "status": "idle",
@@ -7152,7 +7512,123 @@ mod sidebar_projection_tests {
             "attentionTimestamp": "2026-01-03T00:00:00.000Z",
             "backgroundWork": { "count": 2, "runningCount": 1 }
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn shared_checkout_directory() -> DirectoryState {
+        let mut directory = directory();
+        for id in ["wks_a", "wks_b"] {
+            let mut descriptor: WorkspaceDescriptor =
+                serde_json::from_value(git_runtime_descriptor()).unwrap();
+            descriptor.id = id.to_owned();
+            descriptor.workspace_directory = "/repo".to_owned();
+            directory.workspaces.insert(id.to_owned(), descriptor);
+        }
+        directory
+    }
+
+    #[test]
+    fn explicit_workspace_waits_for_directory_before_projection() {
+        let mut directory = shared_checkout_directory();
+        let mut agent = projection_agent();
+        assert!(agent.workspace_id.is_none());
+        upsert_agent(&mut directory, agent.clone(), None);
+        assert_eq!(directory_snapshot(&directory)[0].agents.len(), 1);
+        agent.workspace_id = Some("wks_restored".to_owned());
+        upsert_agent(&mut directory, agent, None);
+        assert!(
+            directory_snapshot(&directory)
+                .iter()
+                .all(|row| row.agents.is_empty())
+        );
+        assert!(plugin_agents(&directory)[0].workspace_id.is_none());
+
+        let mut restored = directory.workspaces["wks_b"].clone();
+        restored.id = "wks_restored".to_owned();
+        directory.workspaces.insert(restored.id.clone(), restored);
+        let rows = directory_snapshot(&directory);
+        assert!(rows[0].agents.is_empty() && rows[1].agents.is_empty());
+        assert_eq!(rows[2].agents[0].id, "agt_1");
+    }
+
+    #[test]
+    fn shared_checkout_placement_does_not_supply_a_missing_workspace_id() {
+        let mut directory = shared_checkout_directory();
+        let mut parent = projection_agent();
+        let mut child = projection_agent();
+        child.id = "child".into();
+        child
+            .labels
+            .insert("paseo.parent-agent-id".into(), parent.id.clone());
+        child.workspace_id = Some("wks_b".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        upsert_agent(&mut directory, child.clone(), None);
+        let rows = directory_snapshot(&directory);
+        assert_eq!(rows[0].agents[0].id, parent.id);
+        assert!(rows[1].agents[0].subagent);
+
+        parent.workspace_id = Some("wks_b".into());
+        child.workspace_id = Some("  ".into());
+        upsert_agent(&mut directory, parent, None);
+        upsert_agent(&mut directory, child, None);
+        assert!(directory_snapshot(&directory)[0].agents[0].subagent);
+    }
+
+    #[test]
+    fn projection_resolves_workspace_roots_across_host_agents() {
+        let mut directory = shared_checkout_directory();
+        directory.server_id = "local".to_owned();
+        let mut child = projection_agent();
+        child.id = "child".to_owned();
+        child.workspace_id = Some("wks_a".to_owned());
+        let projected = |directory: &DirectoryState| {
+            directory_snapshot(directory)[0]
+                .agents
+                .iter()
+                .find(|agent| agent.id == "child")
+                .unwrap()
+                .subagent
+        };
+        upsert_agent(&mut directory, child.clone(), None);
+        assert!(!projected(&directory));
+        child
+            .labels
+            .insert("paseo.parent-agent-id".into(), " agt_1 ".into());
+        upsert_agent(&mut directory, child.clone(), None);
+        assert!(projected(&directory));
+
+        let mut parent = projection_agent();
+        upsert_agent(&mut directory, parent.clone(), None);
+        let rows = directory_snapshot(&directory);
+        assert_eq!(rows[0].agents.len(), 2);
+        assert!(!rows[0].agents[0].subagent);
+        assert!(projected(&directory));
+        parent.archived_at = paseo_protocol::OptionalNullable::Value("2026-01-04T00:00:00Z".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        assert!(projected(&directory));
+        child
+            .labels
+            .insert("paseo.parent-server-id".into(), "remote".into());
+        upsert_agent(&mut directory, child.clone(), None);
+        assert!(!projected(&directory));
+        child
+            .labels
+            .insert("paseo.parent-server-id".into(), " local ".into());
+        upsert_agent(&mut directory, child, None);
+        parent.workspace_id = Some(" wks_a ".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        assert!(projected(&directory));
+        parent.workspace_id = Some("missing".into());
+        upsert_agent(&mut directory, parent.clone(), None);
+        assert!(!projected(&directory));
+        parent.workspace_id = Some("wks_b".into());
+        upsert_agent(&mut directory, parent, None);
+        assert!(!projected(&directory));
+    }
+
+    #[test]
+    fn agent_sessions_carry_what_the_status_bucket_reads() {
+        let mut snapshot = projection_agent();
         let session = agent_session(&snapshot);
         assert!(session.requires_attention);
         assert_eq!(session.attention_reason.as_deref(), Some("finished"));
