@@ -315,8 +315,8 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) {
     let owned_cwd = cwd.to_owned();
     let descriptors = tokio::task::spawn_blocking(move || {
         let workspaces = registries.workspaces.list_active().unwrap_or_default();
-        let statuses =
-            crate::services::agent::workspace_statuses(&registries.agents).unwrap_or_default();
+        let activity =
+            super::WorkspaceActivity::load(&registries.agents, &workspaces).unwrap_or_default();
         workspaces
             .iter()
             .filter(|workspace| {
@@ -336,7 +336,7 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) {
                 {
                     return None;
                 }
-                Some(registries.describe_active(workspace, project.as_ref(), &statuses))
+                Some(registries.describe_active(workspace, project.as_ref(), &activity))
             })
             .collect::<Vec<_>>()
     })

@@ -1055,3 +1055,175 @@ async fn modern_sources_receive_updates_under_the_host_assigned_id() {
 
     shutdown_cleanly(handle).await;
 }
+
+async fn directory_page(
+    client: &mut ClientWebSocket,
+    options: Value,
+) -> Box<paseo_protocol::FetchWorkspacesResponsePayload> {
+    let mut request = fetch_workspaces_message("directory", false);
+    request["message"]
+        .as_object_mut()
+        .unwrap()
+        .extend(options.as_object().unwrap().clone());
+    send_json(client, request).await;
+    match receive_outbound(client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::FetchWorkspacesResponse { payload },
+        } => payload,
+        other => panic!("expected workspace page, got {other:?}"),
+    }
+}
+
+fn directory_fixture() -> TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let projects = home.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let rows: Vec<_> = [
+        ("a", "/repo", "2025", "needle"),
+        ("z", "/repo/sub", "2024", "pinneedle"),
+        ("hidden", "/repo-other", "2026", "needle"),
+    ].into_iter().map(|(id, cwd, year, label)| json!({
+        "workspaceId": id, "projectId": "project", "cwd": cwd, "kind": "directory",
+        "displayName": id, "background": id == "hidden", "labels": [label],
+        "metadata": {"issues": [{"summary": "roadmap"}]},
+        "createdAt": "2023-01-01T00:00:00.000Z", "updatedAt": format!("{year}-01-01T00:00:00.000Z"),
+        "archivedAt": null
+    })).collect();
+    fs::write(
+        projects.join("workspaces.json"),
+        serde_json::to_vec(&rows).unwrap(),
+    )
+    .unwrap();
+    home
+}
+
+#[tokio::test]
+async fn directory_filters_cwd_background_and_search_rank() {
+    let home = directory_fixture();
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+    let page = directory_page(
+        &mut client,
+        json!({"includeBackground": true, "filter":{"cwd":" /repo "}}),
+    )
+    .await;
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "z"]
+    );
+    for (query, count) in [("  hidden  ", 1), ("HIDDEN", 0), ("roadmap", 2)] {
+        let page = directory_page(&mut client, json!({"filter":{"query":query}})).await;
+        assert_eq!(page.entries.len(), count, "{query}");
+    }
+    let page = directory_page(
+        &mut client,
+        json!({"filter":{"query":"needle"}, "page":{"limit":1}, "sort":[]}),
+    )
+    .await;
+    assert_eq!(page.entries[0].id, "a");
+    let cursor = page.page_info.next_cursor.as_option().unwrap();
+    // The boundary row is no longer in the filtered set.
+    let next = directory_page(&mut client, json!({"filter":{"query":"needle roadmap","cwd":"/repo/sub"}, "page":{"limit":1,"cursor":cursor}})).await;
+    assert_eq!(next.entries[0].id, "z");
+    assert!(!next.page_info.has_more);
+    let mut request = fetch_workspaces_message("changed", false);
+    request["message"]["page"] = json!({"limit":1,"cursor":cursor});
+    request["message"]["filter"] = json!({"query":"   "});
+    send_json(&mut client, request).await;
+    let error = receive_rpc_error(&mut client).await;
+    assert_eq!(error.code.as_deref(), Some("invalid_cursor"));
+    assert_eq!(
+        error.error,
+        "fetch_workspaces cursor does not match current sort"
+    );
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn directory_pages_by_latest_human_message_including_archived_agents() {
+    use paseo_core::agent_storage::{AgentStorage, StoredAgentRecord};
+    use paseo_core::storage_json::OptionalNullable;
+
+    let home = directory_fixture();
+    let storage = AgentStorage::new(home.path().join("agents"));
+    let latest = "2026-02-01T00:00:00.000Z";
+    for (id, stamp) in [
+        ("active", "2024-01-01T00:00:00.000Z"),
+        ("archived", latest),
+        ("internal", "2027-01-01T00:00:00.000Z"),
+        ("background", "2028-01-01T00:00:00.000Z"),
+    ] {
+        let mut agent = StoredAgentRecord::minimal(id, "claude", "/repo/sub", stamp);
+        agent.workspace_id = Some("z".into());
+        agent.last_user_message_at = OptionalNullable::Value(stamp.into());
+        if id == "archived" {
+            agent.archived_at = OptionalNullable::Value(stamp.into());
+        }
+        agent.internal = Some(id == "internal");
+        agent.background = Some(id == "background");
+        storage.upsert(agent).unwrap();
+    }
+    storage.flush().unwrap();
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_with_hello(&handle).await;
+    for mut options in [
+        json!({}),
+        json!({"sort":[{"key":"activity_at","direction":"desc"}]}),
+    ] {
+        options["page"] = json!({"limit":1});
+        let page = directory_page(&mut client, options.clone()).await;
+        assert_eq!(page.entries[0].id, "z");
+        assert_eq!(
+            page.entries[0]
+                .last_user_message_at
+                .as_value()
+                .map(String::as_str),
+            Some(latest)
+        );
+        options["page"]["cursor"] = json!(page.page_info.next_cursor);
+        let next = directory_page(&mut client, options).await;
+        assert_eq!(next.entries[0].id, "a");
+        assert!(!next.page_info.has_more);
+    }
+    let ranked = directory_page(&mut client, json!({"filter":{"query":"needle"}})).await;
+    assert_eq!(ranked.entries[0].id, "a");
+
+    directory_page(
+        &mut client,
+        json!({"filter":{"cwd":"/repo/sub"},"subscribe":{}}),
+    )
+    .await;
+    // A sibling update must not appear before the matching upsert.
+    for id in ["a", "z"] {
+        send_json(&mut client, json!({"type":"session","message":{
+            "type":"workspace.title.set.request","workspaceId":id,"requestId":id,"title":"renamed"
+        }})).await;
+        assert!(matches!(
+            receive_outbound(&mut client).await,
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::WorkspaceTitleSetResponse { .. }
+            }
+        ));
+    }
+    let WSOutboundMessage::Session {
+        message: SessionOutboundMessage::WorkspaceUpdate { payload },
+    } = receive_outbound(&mut client).await
+    else {
+        panic!("expected workspace update")
+    };
+    let WorkspaceUpdateKind::Upsert { workspace, .. } = *payload else {
+        panic!("expected upsert")
+    };
+    assert_eq!(workspace.id, "z");
+    assert_eq!(
+        workspace
+            .last_user_message_at
+            .as_value()
+            .map(String::as_str),
+        Some(latest)
+    );
+    shutdown_cleanly(handle).await;
+}

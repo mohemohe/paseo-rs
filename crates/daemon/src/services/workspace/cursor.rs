@@ -13,27 +13,23 @@ const LABEL: &str = "fetch_workspaces";
 pub(crate) struct CursorError(pub String);
 
 pub(crate) fn normalize_sort(sort: Option<Vec<WorkspaceSort>>) -> Vec<WorkspaceSort> {
-    let default = || {
-        vec![WorkspaceSort {
-            key: WorkspaceSortKey::ActivityAt,
-            direction: SortDirection::Desc,
-        }]
-    };
-    let Some(sort) = sort else {
-        return default();
-    };
     let mut deduped: Vec<WorkspaceSort> = Vec::new();
-    for entry in sort {
+    for entry in sort.unwrap_or_default() {
         if deduped.iter().any(|existing| existing.key == entry.key) {
             continue;
         }
         deduped.push(entry);
     }
-    if deduped.is_empty() {
-        default()
-    } else {
-        deduped
-    }
+    deduped
+}
+
+// Empty sort selects discovery. Use the same tuple for sorting and seeking.
+fn discovery_key(entry: &EntrySortValues) -> (u8, std::cmp::Reverse<i64>, &str) {
+    (
+        entry.match_rank.unwrap_or(u8::MAX),
+        std::cmp::Reverse(entry.activity_at.as_i64().unwrap_or_default()),
+        &entry.id,
+    )
 }
 
 fn compare_values(left: &Value, right: &Value) -> Ordering {
@@ -68,6 +64,9 @@ pub(crate) fn compare_entries(
     right: &EntrySortValues,
     sort: &[WorkspaceSort],
 ) -> Ordering {
+    if sort.is_empty() {
+        return discovery_key(left).cmp(&discovery_key(right));
+    }
     for spec in sort {
         let base = compare_values(left.value_for(spec.key), right.value_for(spec.key));
         if base != Ordering::Equal {
@@ -77,9 +76,9 @@ pub(crate) fn compare_entries(
     left.id.cmp(&right.id)
 }
 
-pub(crate) struct DecodedCursor {
-    pub values: Vec<(WorkspaceSortKey, Value)>,
-    pub id: String,
+pub(crate) enum DecodedCursor {
+    Discovery { rank: u8, recency: i64, id: String },
+    Sorted { values: Vec<Value>, id: String },
 }
 
 pub(crate) fn compare_with_cursor(
@@ -87,22 +86,32 @@ pub(crate) fn compare_with_cursor(
     cursor: &DecodedCursor,
     sort: &[WorkspaceSort],
 ) -> Ordering {
-    for (index, spec) in sort.iter().enumerate() {
-        let cursor_value = cursor
-            .values
-            .get(index)
-            .map(|(_, value)| value)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let base = compare_values(entry.value_for(spec.key), &cursor_value);
+    let (values, id) = match cursor {
+        DecodedCursor::Discovery { rank, recency, id } => {
+            return discovery_key(entry).cmp(&(*rank, std::cmp::Reverse(*recency), id.as_str()));
+        }
+        DecodedCursor::Sorted { values, id } => (values, id),
+    };
+    for (spec, value) in sort.iter().zip(values) {
+        let base = compare_values(entry.value_for(spec.key), value);
         if base != Ordering::Equal {
             return directed(base, spec.direction);
         }
     }
-    entry.id.cmp(&cursor.id)
+    entry.id.cmp(id)
 }
 
 pub(crate) fn encode_cursor(entry: &EntrySortValues, sort: &[WorkspaceSort]) -> String {
+    if sort.is_empty() {
+        let payload = json!({
+            "mode": "workspace_discovery",
+            "hasQuery": entry.match_rank.is_some(),
+            "matchClassRank": entry.match_rank,
+            "recencyMs": entry.activity_at,
+            "id": entry.id,
+        });
+        return base64url_encode(payload.to_string().as_bytes());
+    }
     let sort_json: Vec<Value> = sort
         .iter()
         .map(|spec| {
@@ -156,20 +165,45 @@ fn invalid() -> CursorError {
 pub(crate) fn decode_cursor(
     token: &str,
     sort: &[WorkspaceSort],
+    has_query: bool,
 ) -> Result<DecodedCursor, CursorError> {
     let bytes = base64url_decode(token).ok_or_else(invalid)?;
     let text = String::from_utf8(bytes).map_err(|_| invalid())?;
     let payload: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
     let object = payload.as_object().ok_or_else(invalid)?;
-    let sort_entries = object
-        .get("sort")
-        .and_then(Value::as_array)
-        .ok_or_else(invalid)?;
     let id = object
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(invalid)?
         .to_owned();
+    if sort.is_empty() {
+        if payload["mode"] != "workspace_discovery" {
+            return Err(invalid());
+        }
+        let query = payload["hasQuery"].as_bool().ok_or_else(invalid)?;
+        let recency = payload["recencyMs"].as_i64().ok_or_else(invalid)?;
+        let rank = match object.get("matchClassRank").ok_or_else(invalid)? {
+            Value::Null => u8::MAX,
+            value => value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(invalid)?,
+        };
+        if query != has_query {
+            return Err(CursorError(format!(
+                "{LABEL} cursor does not match current sort"
+            )));
+        }
+        return Ok(DecodedCursor::Discovery {
+            rank: if query { rank } else { u8::MAX },
+            recency,
+            id,
+        });
+    }
+    let sort_entries = object
+        .get("sort")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
     let values = object
         .get("values")
         .and_then(Value::as_object)
@@ -207,14 +241,13 @@ pub(crate) fn decode_cursor(
     let values = sort
         .iter()
         .map(|spec| {
-            let value = values
+            values
                 .get(sort_key_name(spec.key))
                 .cloned()
-                .unwrap_or(Value::Null);
-            (spec.key, value)
+                .unwrap_or(Value::Null)
         })
         .collect();
-    Ok(DecodedCursor { values, id })
+    Ok(DecodedCursor::Sorted { values, id })
 }
 
 fn base64url_encode(data: &[u8]) -> String {

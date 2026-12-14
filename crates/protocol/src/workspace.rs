@@ -805,6 +805,12 @@ pub struct WorkspaceDirectoryFilter {
         deserialize_with = "opt",
         skip_serializing_if = "Option::is_none"
     )]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub query: Option<String>,
     #[serde(
         default,
