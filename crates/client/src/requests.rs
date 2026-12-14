@@ -4,7 +4,9 @@
 use paseo_protocol::{
     AgentConfigApply, AgentConfigApplyRequestPayload, AgentPersistenceHandle, AgentTimelineCursor,
     CheckoutCommitRequestPayload, DirectorySyncRequest, GetProvidersSnapshotRequestPayload,
-    ListProviderCatalogRequestPayload, ProviderControlsListRequestPayload, ProviderDraftConfig,
+    ListProviderCatalogRequestPayload, ProviderControlsListRequestPayload,
+    ProviderDiagnosticRequestPayload, ProviderDraftConfig,
+    ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
     RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
     SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
     SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelDefinition,
@@ -286,6 +288,46 @@ pub fn providers_snapshot_request(request_id: &str, cwd: Option<&str>) -> Sessio
         if_none_match: None,
         request_id: request_id.to_owned(),
     }))
+}
+
+impl crate::DaemonClient {
+    /// `provider_diagnostic_request` (upstream `getProviderDiagnostic`).
+    pub fn provider_diagnostic_request(request_id: &str, provider: &str) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderDiagnostic(Box::new(ProviderDiagnosticRequestPayload {
+            provider: provider.to_owned(),
+            request_id: request_id.to_owned(),
+        }))
+    }
+
+    /// `provider.installation.inspect.request` (upstream `inspectProviderInstallation`).
+    pub fn provider_installation_inspect_request(
+        request_id: &str,
+        provider: &str,
+        refresh: Option<bool>,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationInspect(Box::new(
+            ProviderInstallationInspectRequestPayload {
+                provider: provider.to_owned(),
+                refresh,
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
+
+    /// `provider.installation.check_updates.request` (upstream `checkProviderUpdates`).
+    pub fn provider_installation_check_updates_request(
+        request_id: &str,
+        provider: &str,
+        refresh: Option<bool>,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationCheckUpdates(Box::new(
+            ProviderInstallationCheckUpdatesRequestPayload {
+                provider: provider.to_owned(),
+                refresh,
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
 }
 
 /// `provider.controls.list.request` (upstream `listProviderControls`).

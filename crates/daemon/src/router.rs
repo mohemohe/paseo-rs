@@ -814,7 +814,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::AgentSkillsGetStatus { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::AgentSkillsReconcile { .. }
+        SessionInboundMessage::ProviderInstallationUpdate(_)
+        | SessionInboundMessage::AgentSkillsReconcile { .. }
         | SessionInboundMessage::AgentSkillsUninstall { .. }
         | SessionInboundMessage::AgentSkillsSaveSelection { .. }
         | SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
@@ -824,7 +825,11 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProviderControlsList(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ListProviderModels(_)
+        SessionInboundMessage::ProviderDiagnostic(_)
+        | SessionInboundMessage::ProviderInstallationInspect(_)
+        | SessionInboundMessage::ProviderInstallationCheckUpdates(_)
+        | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_)
+        | SessionInboundMessage::ListProviderModels(_)
         | SessionInboundMessage::ListProviderModes(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
@@ -904,6 +909,19 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         }
         SessionInboundMessage::GetProvidersSnapshot(_) => "get_providers_snapshot_request",
         SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
+        SessionInboundMessage::ProviderDiagnostic(_) => "provider_diagnostic_request",
+        SessionInboundMessage::ProviderInstallationInspect(_) => {
+            "provider.installation.inspect.request"
+        }
+        SessionInboundMessage::ProviderInstallationCheckUpdates(_) => {
+            "provider.installation.check_updates.request"
+        }
+        SessionInboundMessage::ProviderInstallationUpdate(_) => {
+            "provider.installation.update.request"
+        }
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(_) => {
+            "provider.installation.update.subscribe.request"
+        }
         SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
         SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
         SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
@@ -980,6 +998,15 @@ async fn send_authorization_denied(ctx: &SessionContext, message: &SessionInboun
         Some(code.to_owned()),
     )
     .await;
+}
+
+fn installation_result<T>(
+    result: Result<Option<T>, String>,
+) -> (RequiredNullable<T>, RequiredNullable<String>) {
+    match result {
+        Ok(value) => (value.into(), None.into()),
+        Err(error) => (None.into(), Some(error).into()),
+    }
 }
 
 pub(crate) async fn dispatch(
@@ -1453,6 +1480,92 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::ProviderControls(payload))
                 .await;
+        }
+        SessionInboundMessage::ProviderDiagnostic(request) => {
+            match services
+                .provider_installation
+                .diagnostic(&services.agent, &request.provider)
+                .await
+            {
+                Ok(diagnostic) => {
+                    ctx.send_session(SessionOutboundMessage::ProviderDiagnosticResponse {
+                        payload: Box::new(paseo_protocol::ProviderDiagnosticResponsePayload {
+                            provider: request.provider,
+                            request_id: request.request_id,
+                            diagnostic,
+                        }),
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    ctx.send_rpc_error(
+                        request.request_id,
+                        Some("provider_diagnostic_request".to_owned()),
+                        format!("Failed to get provider diagnostic: {error}"),
+                        Some("provider_diagnostic_failed".to_owned()),
+                    )
+                    .await;
+                }
+            }
+        }
+        SessionInboundMessage::ProviderInstallationInspect(request) => {
+            let result = services
+                .provider_installation
+                .inspect(
+                    &services.agent,
+                    &request.provider,
+                    request.refresh.unwrap_or_default(),
+                )
+                .await;
+            let (installation, error) = installation_result(result);
+            ctx.send_session(
+                SessionOutboundMessage::ProviderInstallationInspectResponse {
+                    payload: Box::new(paseo_protocol::ProviderInstallationInspectResponsePayload {
+                        provider: request.provider,
+                        request_id: request.request_id,
+                        installation,
+                        error,
+                    }),
+                },
+            )
+            .await;
+        }
+        SessionInboundMessage::ProviderInstallationCheckUpdates(request) => {
+            let result = services
+                .provider_installation
+                .check_updates(
+                    &services.agent,
+                    &request.provider,
+                    request.refresh.unwrap_or_default(),
+                )
+                .await;
+            let (update_check, error) = installation_result(result);
+            ctx.send_session(
+                SessionOutboundMessage::ProviderInstallationCheckUpdatesResponse {
+                    payload: Box::new(
+                        paseo_protocol::ProviderInstallationCheckUpdatesResponsePayload {
+                            provider: request.provider,
+                            request_id: request.request_id,
+                            update_check,
+                            error,
+                        },
+                    ),
+                },
+            )
+            .await;
+        }
+        // Only the wire types are supported until update execution and subscriptions land.
+        SessionInboundMessage::ProviderInstallationUpdate(_)
+        | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_) => {
+            if let Some(id) = inbound_request_id(&message) {
+                ctx.send_rpc_error(
+                    id,
+                    Some(inbound_message_type(&message).to_owned()),
+                    "Provider updates are not supported",
+                    Some("unsupported_request".to_owned()),
+                )
+                .await;
+            }
         }
         SessionInboundMessage::ListProviderModels(payload) => {
             services

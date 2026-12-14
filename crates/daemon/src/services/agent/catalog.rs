@@ -21,6 +21,7 @@ use paseo_protocol::{
 };
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
+use crate::services::provider_installation::ClaudeCommand;
 
 const CLAUDE_PROVIDER: &str = "claude";
 const CLAUDE_LABEL: &str = "Claude";
@@ -389,6 +390,32 @@ impl CatalogTarget {
 }
 
 impl AgentService {
+    pub(crate) async fn installation_launch(
+        &self,
+    ) -> Result<(ClaudeCommand, ProviderOverride), String> {
+        let provider = claude_provider(&self.inner).await?;
+        let launch = resolve_claude_launch(&self.inner, &provider, None)?;
+        Ok((
+            ClaudeCommand {
+                executable: launch.executable,
+                args: launch.args,
+                env: launch.env,
+            },
+            provider,
+        ))
+    }
+
+    pub(crate) async fn diagnostic_model_count(
+        &self,
+        executable: &Path,
+        provider: &ProviderOverride,
+        version: Option<&str>,
+    ) -> usize {
+        resolved_models(&self.inner, executable, provider, version)
+            .await
+            .len()
+    }
+
     pub(super) async fn handle_providers_snapshot(
         &self,
         ctx: &SessionContext,
