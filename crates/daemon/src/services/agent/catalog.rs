@@ -59,51 +59,29 @@ pub(super) fn claude_default_model_id(version: Option<&str>) -> Option<String> {
         .map(|model| model.id.clone())
 }
 
-/// What the catalogue knows about the configured Claude CLI.
-struct ClaudeCatalog {
-    available: Result<Option<String>, String>,
-    env: BTreeMap<String, String>,
+struct CatalogTarget {
+    cwd: Option<String>,
 }
 
-impl ClaudeCatalog {
-    async fn load(inner: Arc<AgentServiceInner>) -> Self {
-        let launch = match resolve_claude_launch(inner.clone(), None).await {
-            Ok(launch) => launch,
-            Err(error) => {
-                return Self {
-                    available: Err(error),
-                    env: BTreeMap::new(),
-                };
-            }
-        };
-        let available = match ClaudeCliLocator::with_executable(launch.executable.clone())
-            .probe_version()
-            .await
-        {
-            Ok(probe) => {
-                config::remember_claude_version(&inner, &launch.executable, probe.version.clone());
-                Ok(probe.version)
-            }
-            Err(error) => Err(format!("Claude Code CLI is not available: {error}")),
-        };
+impl CatalogTarget {
+    fn resolve(cwd: Option<&str>) -> Self {
         Self {
-            available,
-            env: launch.env,
+            cwd: cwd
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|path| normalize_path(&expand_tilde(path))),
         }
     }
 
-    fn version(&self) -> Option<&str> {
-        self.available.as_ref().ok().and_then(Option::as_deref)
-    }
-
-    fn models(&self) -> Vec<AgentModelDefinition> {
-        claude_manifest_models(self.version(), Some(&BTreeSet::new()))
-            .into_iter()
-            .map(wire_model)
-            .collect()
-    }
-
-    fn entry(&self, fetched_at: &str) -> ProviderSnapshotEntry {
+    // Claude's availability and manifest are host-wide, even for a workspace target.
+    async fn entry(&self, inner: &AgentServiceInner, fetched_at: &str) -> ProviderSnapshotEntry {
+        let provider = claude_provider(inner).await;
+        let env = provider
+            .as_ref()
+            .ok()
+            .and_then(|p| p.env.as_ref())
+            .cloned()
+            .unwrap_or_default();
         let mut entry = ProviderSnapshotEntry {
             provider: CLAUDE_PROVIDER.to_owned(),
             status: ProviderStatus::Ready,
@@ -117,21 +95,68 @@ impl ClaudeCatalog {
             description: Some(CLAUDE_DESCRIPTION.to_owned()),
             icon_svg: None,
             docs_url: Some(CLAUDE_DOCS_URL.to_owned()),
-            default_mode_id: OptionalNullable::Value(claude_default_mode_id(&self.env).to_owned()),
+            default_mode_id: OptionalNullable::Value(claude_default_mode_id(&env).to_owned()),
             launch_wrap: None,
             shown_models: None,
         };
-        match &self.available {
-            Ok(_) => {
-                entry.models = Some(self.models());
-                entry.modes = Some(claude_modes());
-            }
-            Err(error) => {
+        let launch = provider.and_then(|provider| {
+            if provider.enabled == Some(false) {
+                entry.enabled = Some(false);
                 entry.status = ProviderStatus::Unavailable;
-                entry.error = Some(error.clone());
+                return Ok(None);
             }
+            resolve_claude_launch(inner, &provider, None).map(Some)
+        });
+        let launch = match launch {
+            Ok(Some(launch)) => launch,
+            Ok(None) => return entry,
+            Err(error) => {
+                entry.status = ProviderStatus::Error;
+                entry.error = Some(error);
+                return entry;
+            }
+        };
+        let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
+        if locator.locate().is_err() {
+            entry.status = ProviderStatus::Unavailable;
+            return entry;
         }
+        // An in-place CLI upgrade keeps the same path. Refresh on every catalog request.
+        let version = locator.probe_version().await.ok().and_then(|probe| {
+            config::remember_claude_version(inner, &launch.executable, probe.version.clone());
+            probe.version
+        });
+        entry.models = Some(
+            claude_manifest_models(version.as_deref(), Some(&BTreeSet::new()))
+                .into_iter()
+                .map(wire_model)
+                .collect(),
+        );
+        entry.modes = Some(claude_modes());
         entry
+    }
+
+    async fn list(
+        &self,
+        inner: &AgentServiceInner,
+        provider: &str,
+        kind: &str,
+        fetched_at: &str,
+    ) -> Result<ProviderSnapshotEntry, String> {
+        if provider != CLAUDE_PROVIDER {
+            return Err(format!("Unknown provider: {provider}"));
+        }
+        let entry = self.entry(inner, fetched_at).await;
+        if entry.enabled == Some(false) {
+            return Err(format!("Provider {provider} is disabled"));
+        }
+        match entry.status {
+            ProviderStatus::Ready => Ok(entry),
+            ProviderStatus::Error => Err(entry
+                .error
+                .unwrap_or_else(|| format!("Failed to list {kind} for {provider}"))),
+            _ => Err(format!("Provider {provider} is not available")),
+        }
     }
 }
 
@@ -141,12 +166,12 @@ impl AgentService {
         ctx: &SessionContext,
         request: GetProvidersSnapshotRequestPayload,
     ) {
-        let catalog = ClaudeCatalog::load(self.inner.clone()).await;
+        let target = CatalogTarget::resolve(request.cwd.as_deref());
         let generated_at = iso8601_utc_now();
-        let entry = catalog.entry(&generated_at);
+        let entry = target.entry(&self.inner, &generated_at).await;
         ctx.send_session(SessionOutboundMessage::GetProvidersSnapshotResponse {
             payload: Box::new(GetProvidersSnapshotResponsePayload {
-                cwd: request.cwd,
+                cwd: target.cwd,
                 entries: vec![entry],
                 compact_snapshot: None,
                 snapshot_hash: None,
@@ -172,17 +197,22 @@ impl AgentService {
         let draft = request.draft_config;
         let fetched_at = iso8601_utc_now();
         let payload = if draft.provider == CLAUDE_PROVIDER {
-            let version = config::claude_cli_version(self.inner.clone(), None).await;
+            let provider = claude_provider(&self.inner).await.unwrap_or_default();
+            let version = match resolve_claude_launch(&self.inner, &provider, None) {
+                Ok(launch) if provider.enabled != Some(false) => {
+                    config::claude_cli_version(&self.inner, &launch).await
+                }
+                _ => None,
+            };
             let independent = supports_independent_claude_ultracode(version.as_deref());
             let options = fold_feature_values(
                 draft.feature_values.as_ref(),
                 draft.provider_options.as_ref(),
-            )
-            .unwrap_or_default();
+            );
             ProviderControlsListResponsePayload {
                 provider: draft.provider,
                 controls: Some(claude_option_controls(draft.model.as_deref(), independent)),
-                options: Some(options),
+                options: Some(config::effective_options(&provider, options.as_ref())),
                 error: OptionalNullable::Null,
                 fetched_at,
                 request_id: request.request_id,
@@ -211,26 +241,21 @@ impl AgentService {
         request: ListProviderCatalogRequestPayload,
     ) {
         let fetched_at = iso8601_utc_now();
-        let (models, error) = if request.provider == CLAUDE_PROVIDER {
-            let catalog = ClaudeCatalog::load(self.inner.clone()).await;
-            match &catalog.available {
-                Ok(_) => (
-                    Some(
-                        catalog
-                            .models()
-                            .into_iter()
-                            .filter(|model| model.is_selectable != Some(false))
-                            .collect(),
-                    ),
-                    OptionalNullable::Null,
-                ),
-                Err(error) => (None, OptionalNullable::Value(error.clone())),
-            }
-        } else {
-            (
-                None,
-                OptionalNullable::Value(unsupported_provider(&request.provider)),
-            )
+        let target = CatalogTarget::resolve(request.cwd.as_deref());
+        let (models, error) = match target
+            .list(&self.inner, &request.provider, "models", &fetched_at)
+            .await
+        {
+            Ok(entry) => (
+                entry.models.map(|models| {
+                    models
+                        .into_iter()
+                        .filter(|model| model.is_selectable != Some(false))
+                        .collect()
+                }),
+                OptionalNullable::Null,
+            ),
+            Err(error) => (None, OptionalNullable::Value(error)),
         };
         ctx.send_session(SessionOutboundMessage::ListProviderModelsResponse {
             payload: Box::new(ListProviderModelsResponsePayload {
@@ -251,13 +276,13 @@ impl AgentService {
         request: ListProviderCatalogRequestPayload,
     ) {
         let fetched_at = iso8601_utc_now();
-        let (modes, error) = if request.provider == CLAUDE_PROVIDER {
-            (Some(claude_modes()), OptionalNullable::Null)
-        } else {
-            (
-                None,
-                OptionalNullable::Value(unsupported_provider(&request.provider)),
-            )
+        let target = CatalogTarget::resolve(request.cwd.as_deref());
+        let (modes, error) = match target
+            .list(&self.inner, &request.provider, "modes", &fetched_at)
+            .await
+        {
+            Ok(entry) => (entry.modes, OptionalNullable::Null),
+            Err(error) => (None, OptionalNullable::Value(error)),
         };
         ctx.send_session(SessionOutboundMessage::ListProviderModesResponse {
             payload: Box::new(ListProviderModesResponsePayload {
@@ -269,5 +294,20 @@ impl AgentService {
             }),
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_target_expands_home_and_omits_global_cwd() {
+        assert_eq!(CatalogTarget::resolve(None).cwd, None);
+        assert_eq!(CatalogTarget::resolve(Some("  ")).cwd, None);
+        assert_eq!(
+            CatalogTarget::resolve(Some(" ~/a/../b ")).cwd,
+            Some(normalize_path(&expand_tilde("~/b")))
+        );
     }
 }

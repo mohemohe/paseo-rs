@@ -942,7 +942,11 @@ impl AgentService {
             return Err(format!("Agent already exists: {agent_id}"));
         }
 
-        let launch = resolve_claude_launch(inner.clone(), request.fields.env.as_ref()).await?;
+        let provider = claude_provider(&inner).await?;
+        if provider.enabled == Some(false) {
+            return Err("Provider 'claude' is disabled".into());
+        }
+        let launch = resolve_claude_launch(&inner, &provider, request.fields.env.as_ref())?;
         let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
         let probe = locator
             .probe_version()
@@ -984,7 +988,7 @@ impl AgentService {
         let settings = config::model_settings(
             agent_config.model.as_deref(),
             agent_config.thinking_option_id.as_deref(),
-            &agent_config.provider_options.clone().unwrap_or_default(),
+            &config::effective_options(&provider, agent_config.provider_options.as_ref()),
             independent_ultracode,
         );
         let mut launch_options = ClaudeSessionOptions {
@@ -1083,6 +1087,7 @@ impl AgentService {
         if let Some(receipt) = receipt {
             let ready = snapshot_from_record_with_live(
                 &record,
+                Some(&provider),
                 Some(capabilities.clone()),
                 request.fields.config.mode_id.clone(),
             );
@@ -1132,6 +1137,7 @@ impl AgentService {
 
         let snapshot = snapshot_from_record_with_live(
             &record,
+            Some(&provider),
             Some(capabilities),
             request.fields.config.mode_id.clone(),
         );
@@ -3654,11 +3660,17 @@ async fn snapshot_from_record_live(
     record: &StoredAgentRecord,
 ) -> AgentSnapshot {
     let live = inner.state.lock().await.live.get(&record.id).cloned();
-    let mut snapshot = if live.is_some() {
-        snapshot_from_record_with_live(record, Some(claude_live_capabilities()), None)
+    let provider = if record.provider == "claude" {
+        claude_provider(&inner).await.ok()
     } else {
-        snapshot_from_record(record)
+        None
     };
+    let mut snapshot = snapshot_from_record_with_live(
+        record,
+        provider.as_ref(),
+        live.as_ref().map(|_| claude_live_capabilities()),
+        None,
+    );
     if let Some(live) = live {
         snapshot.active_turn = match live.active_turn {
             Some(active_turn) => OptionalNullable::Value(active_turn),
@@ -4076,27 +4088,33 @@ async fn agent_exists(inner: Arc<AgentServiceInner>, agent_id: String) -> Result
     .map_err(|error| format!("agent storage task failed: {error}"))?
 }
 
-async fn resolve_claude_launch(
-    inner: Arc<AgentServiceInner>,
-    launch_env: Option<&BTreeMap<String, String>>,
-) -> Result<ClaudeLaunch, String> {
-    let inner_clone = inner.clone();
+async fn claude_provider(
+    inner: &AgentServiceInner,
+) -> Result<paseo_core::config::ProviderOverride, String> {
+    let home = inner.paseo_home.clone();
     let persisted = tokio::task::spawn_blocking(move || {
-        read_persisted_config(&inner_clone.paseo_home, true).map_err(|error| error.to_string())
+        read_persisted_config(&home, true).map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| format!("config read task failed: {error}"))??;
 
-    let provider_override = persisted
+    Ok(persisted
         .agents
-        .as_ref()
-        .and_then(|agents| agents.providers.as_ref())
-        .and_then(|providers| providers.get("claude"));
+        .and_then(|agents| agents.providers)
+        .and_then(|mut providers| providers.remove("claude"))
+        .unwrap_or_default())
+}
+
+fn resolve_claude_launch(
+    inner: &AgentServiceInner,
+    provider: &paseo_core::config::ProviderOverride,
+    launch_env: Option<&BTreeMap<String, String>>,
+) -> Result<ClaudeLaunch, String> {
     let mut executable = inner
         .claude_executable
         .clone()
         .unwrap_or_else(|| PathBuf::from("claude"));
-    if let Some(command) = provider_override.and_then(|provider| provider.command.as_ref()) {
+    if let Some(command) = provider.command.as_ref() {
         if command.len() > 1 {
             return Err(
                 "custom Claude command argv beyond the executable is not supported by paseo-rs MVP"
@@ -4107,9 +4125,7 @@ async fn resolve_claude_launch(
             executable = PathBuf::from(expand_tilde(custom));
         }
     }
-    let mut env = provider_override
-        .and_then(|provider| provider.env.clone())
-        .unwrap_or_default();
+    let mut env = provider.env.clone().unwrap_or_default();
     // Upstream `createProviderEnv` (providers/claude/agent.ts:1976) applies the provider's
     // configured env first and the agent's launch env as an overlay.
     if let Some(launch_env) = launch_env {
@@ -4603,12 +4619,9 @@ fn stored_required_string(value: &StoredOptionalNullable<String>) -> RequiredNul
     RequiredNullable::from(value.as_option().cloned())
 }
 
-fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
-    snapshot_from_record_with_live(record, None, None)
-}
-
 fn snapshot_from_record_with_live(
     record: &StoredAgentRecord,
+    provider: Option<&paseo_core::config::ProviderOverride>,
     capabilities: Option<AgentCapabilityFlags>,
     live_mode_id: Option<String>,
 ) -> AgentSnapshot {
@@ -4656,6 +4669,10 @@ fn snapshot_from_record_with_live(
     let options: Option<paseo_protocol::ProviderOptions> = config
         .and_then(|config| config.provider_options.as_option())
         .map(|options| options.clone().into_iter().collect());
+    let options = match provider {
+        Some(provider) => Some(config::effective_options(provider, options.as_ref())),
+        None => options,
+    };
     // Upstream `toAgentPayload`: the provider's controls, `features` built from them for apps
     // that predate controls, and the provider's modes.
     let controls = config::record_controls(record);

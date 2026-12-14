@@ -162,6 +162,34 @@ fn apply_options_patch(options: &ProviderOptions, patch: &ProviderOptions) -> Pr
     next
 }
 
+/// Merge only JSON objects recursively. Arrays, null and scalar overrides replace defaults.
+pub(super) fn effective_options(
+    provider: &paseo_core::config::ProviderOverride,
+    owned: Option<&ProviderOptions>,
+) -> ProviderOptions {
+    fn merge(base: &mut Value, value: &Value) {
+        if let (Value::Object(base), Value::Object(values)) = (&mut *base, value) {
+            for (key, value) in values {
+                merge(base.entry(key).or_insert(Value::Null), value);
+            }
+        } else {
+            *base = value.clone();
+        }
+    }
+    let mut options: ProviderOptions = provider
+        .options
+        .as_ref()
+        .or(provider.params.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (key, value) in owned.into_iter().flatten() {
+        merge(options.entry(key.clone()).or_default(), value);
+    }
+    options
+}
+
 fn option_bool(options: &ProviderOptions, key: &str) -> Option<bool> {
     options.get(key).and_then(Value::as_bool)
 }
@@ -175,7 +203,8 @@ pub(super) fn model_settings(
     ClaudeModelSettings {
         model: model.map(ToOwned::to_owned),
         thinking_option_id: thinking_option_id.map(ToOwned::to_owned),
-        fast_mode: option_bool(options, "fast_mode"),
+        fast_mode: option_bool(options, "fast_mode")
+            .map(|on| on && claude_model_supports_fast_mode(model)),
         ultracode: option_bool(options, "ultracode"),
         independent_ultracode,
     }
@@ -193,6 +222,7 @@ pub(super) fn stored_provider_options(record: &StoredAgentRecord) -> ProviderOpt
 
 /// The model settings a stored Claude agent launches with.
 pub(super) fn record_model_settings(
+    provider: &paseo_core::config::ProviderOverride,
     record: &StoredAgentRecord,
     independent_ultracode: bool,
 ) -> ClaudeModelSettings {
@@ -204,7 +234,7 @@ pub(super) fn record_model_settings(
         config
             .and_then(|config| config.thinking_option_id.as_option())
             .map(String::as_str),
-        &stored_provider_options(record),
+        &effective_options(provider, Some(&stored_provider_options(record))),
         independent_ultracode,
     )
 }
@@ -212,12 +242,9 @@ pub(super) fn record_model_settings(
 /// The `claude --version` of the executable this agent (or, without launch env, the daemon)
 /// launches, probed once per executable. `None` when it cannot be probed or prints no version.
 pub(super) async fn claude_cli_version(
-    inner: Arc<AgentServiceInner>,
-    launch_env: Option<&BTreeMap<String, String>>,
+    inner: &AgentServiceInner,
+    launch: &ClaudeLaunch,
 ) -> Option<String> {
-    let launch = resolve_claude_launch(inner.clone(), launch_env)
-        .await
-        .ok()?;
     if let Some(version) = inner
         .claude_versions
         .lock()
@@ -230,7 +257,7 @@ pub(super) async fn claude_cli_version(
         .probe_version()
         .await
         .ok()?;
-    remember_claude_version(&inner, &launch.executable, probe.version.clone());
+    remember_claude_version(inner, &launch.executable, probe.version.clone());
     probe.version
 }
 
@@ -465,8 +492,10 @@ pub(super) async fn claude_launch_for_record(
         .map(parse_claude_permission_mode)
         .transpose()
         .map_err(|error| (Reason::InvalidConfiguration, error))?;
-    let launch = resolve_claude_launch(inner.clone(), record.launch_env.as_ref())
+    let provider = claude_provider(&inner)
         .await
+        .map_err(|error| (Reason::InvalidConfiguration, error))?;
+    let launch = resolve_claude_launch(&inner, &provider, record.launch_env.as_ref())
         .map_err(|error| (Reason::InvalidConfiguration, error))?;
     let probe = ClaudeCliLocator::with_executable(launch.executable.clone())
         .probe_version()
@@ -479,6 +508,7 @@ pub(super) async fn claude_launch_for_record(
         })?;
     remember_claude_version(&inner, &launch.executable, probe.version.clone());
     let settings = record_model_settings(
+        &provider,
         record,
         supports_independent_claude_ultracode(probe.version.as_deref()),
     );
@@ -737,6 +767,7 @@ impl AgentService {
 
 /// The agent's config as the request's steps change it.
 struct WorkingConfig {
+    provider: paseo_core::config::ProviderOverride,
     model: Option<String>,
     thinking: Option<String>,
     options: ProviderOptions,
@@ -744,11 +775,15 @@ struct WorkingConfig {
 }
 
 impl WorkingConfig {
+    fn effective(&self) -> ProviderOptions {
+        effective_options(&self.provider, Some(&self.options))
+    }
+
     fn settings(&self) -> ClaudeModelSettings {
         model_settings(
             self.model.as_deref(),
             self.thinking.as_deref(),
-            &self.options,
+            &self.effective(),
             self.independent_ultracode,
         )
     }
@@ -912,10 +947,13 @@ async fn apply_agent_config_locked(
             record.provider
         ));
     }
-    let version = claude_cli_version(inner.clone(), record.launch_env.as_ref()).await;
+    let provider = claude_provider(&inner).await?;
+    let launch = resolve_claude_launch(&inner, &provider, record.launch_env.as_ref())?;
+    let version = claude_cli_version(&inner, &launch).await;
     let independent_ultracode = supports_independent_claude_ultracode(version.as_deref());
     let config = record.config.as_option();
     let mut working = WorkingConfig {
+        provider,
         model: config.and_then(|config| config.model.as_option()).cloned(),
         thinking: config
             .and_then(|config| config.thinking_option_id.as_option())
@@ -988,13 +1026,13 @@ async fn set_model(
         }
     }
     let ultracode = working.settings().ultracode_setting();
-    if previous_ultracode != ultracode && working.options.contains_key("ultracode") {
+    if previous_ultracode != ultracode && working.effective().contains_key("ultracode") {
         actions.push(LiveConfigAction::ApplyFlags(ClaudeFlagSettings {
             ultracode: Some(ultracode.unwrap_or(false)),
             ..ClaudeFlagSettings::default()
         }));
     }
-    if option_bool(&working.options, "fast_mode") == Some(true) {
+    if option_bool(&working.effective(), "fast_mode") == Some(true) {
         let supported = claude_model_supports_fast_mode(working.model.as_deref());
         actions.push(LiveConfigAction::ApplyFlags(ClaudeFlagSettings {
             fast_mode: Some(supported),
@@ -1047,7 +1085,7 @@ async fn set_thinking(
             let candidate = model_settings(
                 working.model.as_deref(),
                 Some(option),
-                &working.options,
+                &working.effective(),
                 working.independent_ultracode,
             );
             candidate
@@ -1059,7 +1097,7 @@ async fn set_thinking(
                 })?;
             working.thinking = Some(option.to_owned());
             if option == CLAUDE_ULTRACODE_THINKING_OPTION_ID
-                && option_bool(&working.options, "ultracode") != Some(true)
+                && option_bool(&working.effective(), "ultracode") != Some(true)
             {
                 working
                     .options
@@ -1070,7 +1108,7 @@ async fn set_thinking(
     }
     if !working.independent_ultracode
         && thinking.as_deref() != Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID)
-        && option_bool(&working.options, "ultracode") == Some(true)
+        && option_bool(&working.effective(), "ultracode") == Some(true)
     {
         working
             .options
@@ -1092,7 +1130,7 @@ async fn set_thinking(
         }
         Some("xhigh")
             if !working.independent_ultracode
-                && option_bool(&working.options, "ultracode") == Some(true) =>
+                && option_bool(&working.effective(), "ultracode") == Some(true) =>
         {
             Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID.to_owned())
         }
@@ -1123,14 +1161,26 @@ async fn set_options(
 ) -> Result<(), String> {
     validate_claude_options(&patch, true)?;
     let next = apply_options_patch(&working.options, &patch);
+    let effective = effective_options(&working.provider, Some(&next));
+    // An inherited fast mode must not invalidate an unrelated patch on an
+    // unsupported model. Still reject an explicit attempt to turn it on.
+    let fast_mode = option_bool(&next, "fast_mode").or_else(|| {
+        option_bool(&effective, "fast_mode")
+            .map(|on| on && claude_model_supports_fast_mode(working.model.as_deref()))
+    });
     let running = target.commands.is_some();
-    let flags = working
-        .settings()
-        .live_option_flag_settings(
-            option_bool(&next, "fast_mode"),
-            option_bool(&next, "ultracode"),
-            running,
-        )
+    let ultracode = option_bool(&effective, "ultracode");
+    let mut settings = working.settings();
+    // Fresh defaults may differ from the running process. Force explicit patches
+    // through Claude's change detection and validation, including resets.
+    if running && patch.contains_key("fast_mode") {
+        settings.fast_mode = Some(fast_mode != Some(true));
+    }
+    if running && patch.contains_key("ultracode") {
+        settings.ultracode = Some(ultracode != Some(true));
+    }
+    let flags = settings
+        .live_option_flag_settings(fast_mode, ultracode, running)
         .map_err(|error| match error {
             ClaudeError::Unsupported { reason, .. } => reason,
             other => other.to_string(),
@@ -1149,4 +1199,34 @@ async fn set_options(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_defaults_are_not_owned_and_resetting_an_override_restores_them() {
+        let provider = serde_json::from_value(serde_json::json!({
+            "params":{"ultracode":true}, "options":{"fast_mode":true}
+        }))
+        .unwrap();
+        let mut working = WorkingConfig {
+            provider,
+            model: Some("claude-opus-5-5".into()),
+            thinking: None,
+            options: ProviderOptions::from([("fast_mode".into(), Value::Bool(false))]),
+            independent_ultracode: true,
+        };
+        assert_eq!(working.settings().fast_mode, Some(false));
+        assert_eq!(working.settings().ultracode, None);
+        working.options = apply_options_patch(
+            &working.options,
+            &ProviderOptions::from([("fast_mode".into(), Value::Null)]),
+        );
+        assert_eq!(working.settings().fast_mode, Some(true));
+        working.model = Some("claude-haiku-4-5".into());
+        assert_eq!(working.settings().fast_mode, Some(false));
+        assert!(working.options.is_empty());
+    }
 }
