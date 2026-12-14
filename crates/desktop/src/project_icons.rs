@@ -80,7 +80,9 @@ impl Icons {
                             Err(_) => Entry::Missing,
                         }
                     }
-                    _ => *entry = Entry::Missing,
+                    // A null icon is a cache hit until the effective revision changes.
+                    Ok(Ok(None)) => *entry = Entry::Missing,
+                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => *entry = Entry::Missing,
                 }
             }
             if let Entry::Decoding(image) = entry {
@@ -189,11 +191,17 @@ mod tests {
         let mut cache = Icons::default();
         let images = ImageCache::new(std::sync::Arc::new(|| {}));
         let mut headers = ProjectHeaders::default();
-        for (host, revision) in [("a", "1"), ("a", "2"), ("b", "2")] {
+        for (host, revision, custom, data) in [
+            ("a", "automatic:none:v1", false, None),
+            ("a", "custom:none:1", true, None),
+            ("a", "custom:none:2", true, None),
+            ("b", "custom:none:2", true, None),
+            ("b", "custom:3", true, Some("invalid!")),
+        ] {
             headers.host = host.into();
             headers
                 .revisions
-                .insert("p".into(), (Some(revision.into()), false));
+                .insert("p".into(), (Some(revision.into()), custom));
             cache.update(&headers, Some(&tx));
             cache.update(&headers, Some(&tx));
             let BridgeCommand::ProjectAction {
@@ -206,8 +214,8 @@ mod tests {
             };
             assert_eq!(project_id, "p");
             assert!(cache.image("p").is_none());
-            reply.send(Ok(Some("invalid!".into())));
-            cache.poll(&images);
+            reply.send(Ok(data.map(String::from)));
+            assert_eq!(cache.poll(&images), (false, false));
             cache.update(&headers, Some(&tx));
             assert!(cache.image("p").is_none());
             assert!(rx.try_recv().is_err());

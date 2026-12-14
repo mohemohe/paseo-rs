@@ -524,13 +524,18 @@ mod tests {
 
     #[test]
     fn icon_actions_require_support_and_reset_requires_custom_revision() {
-        for custom in [false, true] {
+        for (revision, custom) in [
+            (None, false),
+            (None, true),
+            (Some("automatic:none:v1"), false),
+            (Some("custom:none:1"), true),
+        ] {
             let (mut rt, rx) = runtime();
             let headers = &mut rt.state.row_actions.project.headers;
             headers.icons = true;
             headers
                 .revisions
-                .insert("proj-awayuki".into(), (None, custom));
+                .insert("proj-awayuki".into(), (revision.map(String::from), custom));
             rt.click("project-proj-awayuki-menu-button");
             assert_eq!(
                 rt.find("project-menu-change-icon-proj-awayuki").is_some(),

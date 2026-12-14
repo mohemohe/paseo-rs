@@ -133,12 +133,20 @@ async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
             if let Some((revision, is_custom)) = snapshot.icon_state(&project_id)
                 && is_custom == custom
             {
-                assert_eq!(revision.is_some(), custom);
+                if custom {
+                    let revision = revision.unwrap();
+                    assert!(
+                        revision.starts_with("custom:") && !revision.starts_with("custom:none:")
+                    );
+                } else {
+                    assert_eq!(revision, Some("automatic:none:v1"));
+                }
                 break;
             }
         }
     };
     wait_icon(false);
+    assert_eq!(action(ProjectAction::GetIcon), None);
     // One black grayscale pixel.
     let png = BASE64_STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==").unwrap();
     action(ProjectAction::SetIcon(ProjectIconSource::Upload {
@@ -149,6 +157,7 @@ async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
     assert_eq!(BASE64_STANDARD.decode(fetched).unwrap(), png);
     action(ProjectAction::SetIcon(ProjectIconSource::Automatic));
     wait_icon(false);
+    assert_eq!(action(ProjectAction::GetIcon), None);
 
     let (reply, result) = ProjectReply::channel();
     send(BridgeCommand::RemoveProject { project_id, reply });
