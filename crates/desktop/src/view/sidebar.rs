@@ -9,11 +9,10 @@ use rune::{
 use rune_kit::{Kit, Menu, MenuItem, Placement, Popover, context_menu};
 
 use super::{Chrome, icon_button};
-use crate::icons;
 use crate::sidebar_actions::{
     self, PINNED_GROUP, create_workspace_in_project, open_history, open_hosts, open_row_menu,
-    open_workspace, set_workspace_pinned, toggle_command_center, toggle_group_expanded,
-    toggle_help_menu, toggle_usage_popover,
+    open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
+    toggle_usage_popover,
 };
 use crate::sidebar_model::{
     CheckSummary, GroupVisibility, IDENTITY_COLORS, PinnedUsageSource, PrState, ProjectGroup,
@@ -26,6 +25,7 @@ use crate::state::{
     set_open_menu, toggle_sidebar,
 };
 use crate::theme::{Theme, metrics, type_scale};
+use crate::{icons, sidebar_archive as archive, sidebar_labels, sidebar_rows};
 
 /// Upstream's avatar initial: 9 pt on a 16 pt square.
 const AVATAR_TEXT: TextStyle = TextStyle::new(9.0, 600.0).lh(12.0);
@@ -48,7 +48,11 @@ pub(super) fn sidebar(
         .child(chrome_row(state, t, chrome))
         .child(nav_rows(state, t))
         .child(separator(t))
-        .child(workspace_list(state, t, kit, layer))
+        .child(archive::stage(
+            state,
+            t,
+            workspace_list(state, t, kit, layer),
+        ))
         .child(footer(state, t, kit, layer))
 }
 
@@ -138,6 +142,25 @@ fn nav_row(key: &str, glyph: &'static Icon, label: &str, active: bool, t: &Theme
 
 fn nav_rows(state: &State, t: &Theme) -> El {
     let creating = state.creating_workspace.is_some();
+    // Worktrees already open the picker on the main action.
+    let checkout = state
+        .selected_workspace()
+        .filter(|ws| ws.kind != WorkspaceKind::Worktree && ws.supports_worktrees())
+        .map(|_| {
+            icon_button(
+                "sidebar-new-workspace-checkout",
+                &icons::GIT_BRANCH,
+                "分離方法",
+                20.0,
+                metrics::ICON_SM,
+                t.foreground_muted,
+                t,
+            )
+            .help("Choose the isolation level")
+            .disabled(creating)
+            .group_opacity(0.0, 1.0)
+            .on_press(crate::composer::open_workspace_form)
+        });
     let new_workspace = nav_row(
         "sidebar-new-workspace",
         &icons::PLUS,
@@ -152,6 +175,7 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     .disabled(creating)
     .help("新しいワークスペース")
     .help_keys(["⌘", "N"])
+    .children(checkout)
     .child(shortcut_chord("⌘N", t))
     .on_press(sidebar_actions::new_workspace);
     let history = nav_row(
@@ -253,7 +277,7 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         .row_menu
         .as_ref()
         .and_then(|menu| menu.point.map(|point| (menu.workspace_id.clone(), point)));
-    let list = row_context_menu(state, list, menu_target, kit, layer);
+    let list = row_context_menu(state, list, menu_target, t, kit, layer);
 
     col()
         .key("navigation-scroll")
@@ -348,42 +372,20 @@ fn row_context_menu(
     state: &State,
     list: El,
     target: Option<(String, PointerPress)>,
+    t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
     let point = target.as_ref().map(|(_, point)| *point);
     let menu =
         context_menu("workspace-context-menu", list, point).label("ワークスペースアクション");
-    let menu = match target {
-        Some((workspace_id, _)) => pin_item(state, menu, &workspace_id),
+    let menu = match target.and_then(|(id, _)| state.workspaces.iter().find(|w| w.id == id)) {
+        Some(workspace) => sidebar_rows::menu(state, menu, workspace, t, kit),
         None => menu,
     };
     menu.on_close(sidebar_actions::close_row_menu)
         .build(kit, layer)
         .w_full()
-}
-
-/// The pin or unpin item of a row's menu (upstream `sidebar.workspace.actions.pin/unpin`).
-fn pin_item(state: &State, menu: Menu, workspace_id: &str) -> Menu {
-    let Some(workspace) = state
-        .workspaces
-        .iter()
-        .find(|workspace| workspace.id == workspace_id)
-    else {
-        return menu;
-    };
-    let pinned = workspace.pinned_at.is_some();
-    let id = workspace_id.to_owned();
-    menu.item(
-        MenuItem::new(if pinned {
-            "固定解除"
-        } else {
-            "上部に固定"
-        })
-        .key(format!("workspace-menu-pin-{workspace_id}"))
-        .icon(if pinned { &icons::PIN_OFF } else { &icons::PIN })
-        .on_select(move |state: &mut State| set_workspace_pinned(state, &id, !pinned)),
-    )
 }
 
 fn identity_color(key: &str) -> Color {
@@ -599,7 +601,7 @@ fn meta_separator(t: &Theme) -> El {
 
 /// The meta line: branch, pull request and checks, separated by dots (upstream
 /// `WorkspaceMetaRow`). `None` when it has nothing to show.
-fn meta_row(workspace: &Workspace, t: &Theme) -> Option<El> {
+fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
     let mut items: Vec<El> = Vec::new();
     if let Some(branch) = &workspace.branch {
         items.push(
@@ -660,6 +662,19 @@ fn meta_row(workspace: &Workspace, t: &Theme) -> Option<El> {
             );
         }
     }
+    let chips = sidebar_labels::chips(state, workspace, t);
+    if !chips.is_empty() {
+        items.push(
+            row()
+                .gap(8.0)
+                .center_y()
+                .ml(if items.is_empty() { -6.0 } else { 0.0 })
+                .shrink()
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .children(chips),
+        );
+    }
     if items.is_empty() {
         return None;
     }
@@ -690,7 +705,13 @@ fn workspace_row(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let selected = workspace.id == state.selected_workspace;
+    let selecting = archive::selecting(state);
+    let selected = if selecting {
+        archive::selected(state, &workspace.id)
+    } else {
+        workspace.id == state.selected_workspace
+    };
+    let busy = archive::row_busy(state, workspace);
     let bucket = effective_status(workspace);
     let backdrop = if selected {
         t.surface_sidebar_selected
@@ -709,7 +730,31 @@ fn workspace_row(
     }
 
     let mut slot = el().size(16.0, 20.0).center();
-    if pinned {
+    if selecting {
+        let border = if selected {
+            "#20744a"
+        } else if t.dark {
+            "#2F3534"
+        } else {
+            "#ececf1"
+        };
+        let border = hex(border).unwrap_or(t.border);
+        let mut check = el()
+            .size(15.0, 15.0)
+            .radius(2.0)
+            .border(1.5, border)
+            .center()
+            .key(format!("workspace-{}-checkbox", workspace.id))
+            .role("checkbox")
+            .checked(selected)
+            .label(title.clone());
+        if selected {
+            check = check
+                .fill(border)
+                .child(icon(&icons::SELECTION_CHECK, 11.0).color(Color::WHITE));
+        }
+        slot.push_child(check);
+    } else if pinned {
         let key = crate::sidebar_model::project_avatar_key(
             &crate::sidebar_model::project_key(workspace),
             &state.projects,
@@ -729,11 +774,13 @@ fn workspace_row(
     } else {
         t.foreground.alpha(0.76)
     };
+    let rename = sidebar_rows::rename_field(state, workspace, t, kit);
+    let actions = !selecting && !busy && rename.is_none();
     let menu_open = state
         .row_menu
         .as_ref()
-        .is_some_and(|menu| menu.workspace_id == workspace.id && menu.point.is_none());
-    let mut title_row = row().w_full().gap(8.0).child(
+        .is_some_and(|m| m.workspace_id == workspace.id);
+    let mut title_row = row().w_full().gap(8.0).child(rename.unwrap_or_else(|| {
         text(title)
             .key(format!("workspace-{}-title", workspace.id))
             .font(type_scale::BASE)
@@ -742,11 +789,9 @@ fn workspace_row(
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .truncate(),
-    );
+            .truncate()
+    }));
     if let Some(diff) = workspace.diff_stat {
-        // The kebab takes the trailing slot while the row is hovered or its menu is open, as
-        // upstream's scrim fades the trailing content under it.
         title_row.push_child(
             row()
                 .key(format!("workspace-{}-diff", workspace.id))
@@ -768,18 +813,29 @@ fn workspace_row(
                         .font(type_scale::SM)
                         .color(t.status_danger),
                 )
-                .group_opacity(if menu_open { 0.0 } else { 1.0 }, 0.0),
+                .opacity(if busy { 0.0 } else { 1.0 }),
         );
     }
     // Upstream's content column: the title row with the meta line directly under it.
     let mut content = col().grow(1.0).shrink().min_w(0.0).child(title_row);
-    if let Some(meta) = meta_row(workspace, t) {
+    if let Some(error) = sidebar_rows::rename_error(state, &workspace.id) {
+        content.push_child(
+            text(error.to_owned())
+                .key(format!("workspace-{}-rename-error", workspace.id))
+                .role("alert")
+                .font(type_scale::SM)
+                .color(t.status_danger)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(meta) = meta_row(state, workspace, t) {
         content.push_child(meta);
     }
 
     let workspace_id = workspace.id.clone();
     let secondary_id = workspace.id.clone();
-    let entry = row()
+    let mut entry = row()
         .key(format!("workspace-{}", workspace.id))
         .role("option")
         .label(a11y)
@@ -794,17 +850,37 @@ fn workspace_row(
         .pr(12.0)
         .gap(8.0)
         .radius(8.0)
-        .fill(if selected {
-            t.surface_sidebar_selected
+        .fill(if selected || menu_open {
+            hovered
         } else {
             Color::TRANSPARENT
         })
         .hover_fill(hovered)
-        .child(slot)
-        .child(content)
-        .child(row_menu_button(state, workspace, hovered, t, kit, layer));
+        .child(if busy { slot.opacity(0.5) } else { slot })
+        .child(if busy { content.opacity(0.5) } else { content });
+    if busy {
+        return entry.child(
+            el().key(format!("workspace-{}-archiving", workspace.id))
+                .label("アーカイブ中...")
+                .pin(None, Some(8.0), Some(8.0), None)
+                .size(22.0, 20.0)
+                .center()
+                .fill(backdrop)
+                .child(rune_kit::Loader::new().size(14.0).build(kit)),
+        );
+    }
+    if actions {
+        entry.push_child(row_menu_button(state, workspace, hovered, t, kit, layer));
+    }
     entry
-        .on_press(move |state: &mut State| open_workspace(state, &workspace_id))
+        .on_press_tx(move |state: &mut State, tx| {
+            let mods = tx.mods();
+            let shift =
+                mods.shift && (archive::selecting(state) || !(mods.ctrl || mods.cmd || mods.logo));
+            if !archive::press(state, &workspace_id, shift) {
+                open_workspace(state, &workspace_id);
+            }
+        })
         .on_secondary_press(
             move |state: &mut State, point: PointerPress, _tx: &mut Tx| {
                 open_row_menu(state, &secondary_id, Some(point));
@@ -826,15 +902,26 @@ fn row_menu_button(
         .as_ref()
         .is_some_and(|menu| menu.workspace_id == workspace.id && menu.point.is_none());
     let workspace_id = workspace.id.clone();
+    let archive_id = workspace.id.clone();
+    let button = icon_button(
+        format!("workspace-{}-archive", workspace.id),
+        &icons::ARCHIVE,
+        "ワークスペースをアーカイブ",
+        18.0,
+        metrics::ICON_SM,
+        t.foreground_muted,
+        t,
+    )
+    .on_press(move |state: &mut State| archive::archive(state, &archive_id));
     let trigger = el()
         .key(format!("workspace-{}-menu-button", workspace.id))
         .role("button")
         .label("ワークスペースアクション")
         .focusable(true)
-        .size(20.0, 20.0)
+        .size(18.0, 18.0)
         .center()
         .radius(4.0)
-        .fill(backdrop)
+        .hover_fill(t.interaction_highlight)
         .expanded(open)
         .child(icon(&icons::ELLIPSIS_VERTICAL, metrics::ICON_SM).color(t.foreground_muted))
         .on_press(move |state: &mut State| {
@@ -852,12 +939,39 @@ fn row_menu_button(
         .label("ワークスペースアクション")
         .trigger(trigger)
         .open(open)
-        .min_width(220.0);
-    pin_item(state, menu, &workspace.id)
+        .placement(Placement::BottomEnd);
+    let menu = if open {
+        sidebar_rows::menu(state, menu, workspace, t, kit)
+    } else {
+        menu
+    };
+    let kebab = menu
         .on_close(sidebar_actions::close_row_menu)
-        .build(kit, layer)
-        .pin(None, Some(8.0), Some(10.0), None)
-        .group_opacity(if open { 1.0 } else { 0.0 }, 1.0)
+        .build(kit, layer);
+    let visible = state
+        .row_menu
+        .as_ref()
+        .is_some_and(|m| m.workspace_id == workspace.id);
+    // Upstream's 48 pt trailing scrim plus the archive button and its gap. Only
+    // the first 55% of the original width fades, keeping both controls opaque.
+    let fade = 48.0 * 0.55 / 74.0;
+    row()
+        .pin(None, Some(8.0), Some(6.0), None)
+        .h(20.0)
+        .center_y()
+        .gap(8.0)
+        .pl(30.0)
+        .linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [
+                (0.0, backdrop.alpha(0.0)),
+                (fade, backdrop),
+                (1.0, backdrop),
+            ],
+        )
+        .child(button)
+        .child(kebab)
+        .group_opacity(if visible { 1.0 } else { 0.0 }, 1.0)
 }
 
 /// Upstream `UsageMeter`'s tone fill: success until the window warns.

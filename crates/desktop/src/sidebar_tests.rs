@@ -13,7 +13,9 @@ use crate::state::{
 use crate::view;
 
 fn runtime(state: State) -> Runtime<State> {
-    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    let spec = crate::spec();
+    let mut rt = Runtime::new(state, spec.view, spec.size, Env::new(true, 1.0));
+    rt.on_key = spec.on_key;
     rt.frame(0.0);
     rt
 }
@@ -237,6 +239,36 @@ fn new_workspace_creates_in_the_selected_project_and_opens_a_draft() {
             .map(|workspace| workspace.project_name.as_str()),
         Some("saidebar")
     );
+}
+
+#[test]
+fn new_workspace_shortcut_and_button_open_the_same_worktree_form() {
+    let open = |shortcut| {
+        let (mut state, rx) = live_state();
+        state.workspaces[0].kind = crate::state::WorkspaceKind::Worktree;
+        state.workspaces[0].path = "/worktrees/source".into();
+        let mut rt = runtime(state);
+        if shortcut {
+            rt.click(view::COMPOSER_INPUT_KEY);
+            rt.key(command('n'));
+            rt.frame(0.0);
+        } else {
+            rt.click("sidebar-new-workspace");
+        }
+        assert!(rt.find("new-workspace-form").is_some());
+        assert!(rt.find("new-workspace-worktree").is_some());
+        assert!(rt.state.creating_workspace.is_none());
+        assert!(
+            !rx.try_iter()
+                .any(|cmd| matches!(cmd, BridgeCommand::CreateWorkspace { .. }))
+        );
+        let key = rt.state.selected_composer_key().unwrap();
+        let setup = rt.state.compose.drafts[&key].fork.as_ref().unwrap();
+        setup.new_workspace.clone().unwrap()
+    };
+    let button = open(false);
+    assert_eq!(button.project.checkout, "/workspaces/awayuki-desktop");
+    assert_eq!(open(true), button);
 }
 
 #[test]
@@ -663,4 +695,349 @@ fn schedules_row_is_disabled() {
         .expect("schedules row");
     assert!(!schedules.focusable);
     assert_eq!(rt.state.page, Page::Workspace);
+}
+
+#[test]
+fn row_actions_are_ordered_and_copy_the_target_not_the_selected_workspace() {
+    let mut rt = runtime(State::default());
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let title = rt.presented("workspace-ws-paseo-title").unwrap().0;
+    rt.click("workspace-ws-paseo-menu-button");
+    let keys = [
+        "copy-path",
+        "copy-branch",
+        "rename",
+        "mark-as-unread",
+        "pin",
+        "labels",
+        "open-folder",
+        "select",
+        "archive",
+    ];
+    let positions = keys.map(|action| {
+        rt.find(&format!("workspace-menu-{action}-ws-paseo"))
+            .expect(action)
+            .1
+    });
+    assert!(positions.windows(2).all(|p| p[0] < p[1]));
+    assert_eq!(rt.presented("workspace-ws-paseo-title").unwrap().0, title);
+    rt.click("workspace-menu-copy-branch-ws-paseo");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("main")
+    );
+    assert!(rt.find("sidebar-toast").is_some());
+    let (x, y) = rt.find("workspace-ws-plugins").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("workspace-menu-mark-as-unread-ws-plugins")
+            .is_none()
+    );
+    rt.click("workspace-menu-copy-path-ws-plugins");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("tests/fixtures/upstream/plugin-examples")
+    );
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+}
+
+#[test]
+fn row_actions_respect_status_and_host_capabilities() {
+    for (bucket, read, unread) in [
+        (StatusBucket::Attention, true, false),
+        (StatusBucket::Failed, true, false),
+        (StatusBucket::Done, false, true),
+        (StatusBucket::NeedsInput, false, false),
+        (StatusBucket::Running, false, false),
+    ] {
+        let mut state = State::default();
+        state.workspaces[0].server_status = bucket;
+        let mut rt = runtime(state);
+        rt.click("workspace-ws-paseo-menu-button");
+        assert_eq!(
+            rt.find("workspace-menu-mark-as-read-ws-paseo").is_some(),
+            read
+        );
+        assert_eq!(
+            rt.find("workspace-menu-mark-as-unread-ws-paseo").is_some(),
+            unread
+        );
+    }
+    let mut rt = runtime(State::default());
+    rt.update(|s, tx| {
+        crate::sidebar_rows::handle(
+            s,
+            crate::bridge::WorkspaceActionEvent::Features {
+                labels: false,
+                pinning: false,
+                mark_unread: false,
+                undo: false,
+                local: false,
+            },
+            tx,
+        );
+        s.workspaces[0].git_project = false;
+    });
+    rt.click("workspace-ws-paseo-menu-button");
+    for key in ["mark-as-unread", "copy-branch", "open-folder", "pin"] {
+        assert!(rt.find(&format!("workspace-menu-{key}-ws-paseo")).is_none());
+    }
+    rt.click("workspace-menu-archive-ws-paseo");
+    assert!(rt.find("workspace-ws-paseo").is_none());
+    assert_ne!(rt.state.selected_workspace, "ws-paseo");
+    assert!(rt.find("workspace-archived-toast-undo").is_none());
+}
+
+#[test]
+fn row_rename_enter_blur_and_descriptor_acknowledgement() {
+    use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+    let (state, rx) = live_state();
+    let mut rt = runtime(state);
+    let edit = "workspace-rename-ws-paseo";
+    rt.click("workspace-ws-paseo-menu-button");
+    rt.click("workspace-menu-rename-ws-paseo");
+    assert!(rt.find(edit).is_some());
+    type_text(&mut rt, "  new title  ");
+    press(&mut rt, Key::Enter);
+    assert!(
+        matches!(rx.try_recv(),Ok(BridgeCommand::WorkspaceAction(WorkspaceAction::Rename{workspace_id,title})) if workspace_id=="ws-paseo" && title=="new title")
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(rt.find(edit).is_some());
+    rt.update(|s, tx| {
+        crate::sidebar_rows::handle(
+            s,
+            WorkspaceActionEvent::Renamed {
+                workspace_id: "ws-paseo".into(),
+                error: None,
+            },
+            tx,
+        )
+    });
+    rt.frame(0.0);
+    assert!(rt.find(edit).is_some());
+    rt.update(|s, _| {
+        s.workspaces[0].title = Some("new title".into());
+        crate::sidebar_rows::reconcile(s);
+    });
+    rt.frame(0.0);
+    assert!(rt.find(edit).is_none());
+
+    rt.click("workspace-ws-paseo-menu-button");
+    rt.click("workspace-menu-rename-ws-paseo");
+    type_text(&mut rt, "another");
+    rt.click("workspace-ws-paseo-status");
+    assert!(
+        matches!(rx.try_recv(),Ok(BridgeCommand::WorkspaceAction(WorkspaceAction::Rename{title,..})) if title=="another")
+    );
+    assert!(rx.try_recv().is_err());
+    rt.update(|s, tx| {
+        crate::sidebar_rows::handle(
+            s,
+            WorkspaceActionEvent::Renamed {
+                workspace_id: "ws-paseo".into(),
+                error: Some("denied".into()),
+            },
+            tx,
+        )
+    });
+    rt.frame(0.0);
+    assert!(rt.find("workspace-ws-paseo-rename-error").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.find(edit).is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn row_rename_cancel_blank_and_unchanged_do_not_send() {
+    let (state, rx) = live_state();
+    let mut rt = runtime(state);
+    for (text, key) in [
+        ("canceled", Key::Escape),
+        ("   ", Key::Enter),
+        ("", Key::Enter),
+    ] {
+        rt.click("workspace-ws-paseo-menu-button");
+        rt.click("workspace-menu-rename-ws-paseo");
+        type_text(&mut rt, text);
+        press(&mut rt, key);
+        assert!(rt.find("workspace-rename-ws-paseo").is_none());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn row_selection_owns_clicks_and_escape_before_interrupt() {
+    let mut state = State::default();
+    crate::scenes::session_streaming_scene(&mut state);
+    let mut rt = runtime(state);
+    rt.click("workspace-ws-plugins-menu-button");
+    rt.click("workspace-menu-select-ws-plugins");
+    assert!(rt.find("workspace-selection-toast").is_some());
+    assert!(rt.find("workspace-ws-paseo-menu-button").is_none());
+    rt.click("workspace-ws-paseo");
+    assert!(crate::sidebar_archive::selected(&rt.state, "ws-paseo"));
+    rt.click("workspace-ws-plugins");
+    assert!(!crate::sidebar_archive::selected(&rt.state, "ws-plugins"));
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+    rt.click(view::COMPOSER_INPUT_KEY);
+    assert!(rt.state.composer.focused);
+    press(&mut rt, Key::Escape);
+    assert!(!crate::sidebar_archive::selecting(&rt.state));
+    assert!(rt.state.outgoing_actions.is_empty());
+    assert!(rt.state.composer.focused);
+
+    // The archive shortcut is disabled in text fields.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.0);
+    let mut shortcut = KeyEvent::from(Key::Backspace);
+    shortcut.mods.cmd = true;
+    shortcut.mods.shift = true;
+    rt.key(shortcut);
+    rt.frame(0.0);
+    assert!(rt.find("workspace-archived-toast-undo").is_some());
+    rt.click("workspace-archived-toast-undo");
+    assert!(rt.find("workspace-ws-paseo").is_some());
+}
+
+#[test]
+fn shift_click_enters_and_extends_selection_without_navigation() {
+    let mut rt = runtime(State::default());
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+        shift: true,
+        ..Default::default()
+    }));
+    rt.click("workspace-ws-plugins");
+    assert!(crate::sidebar_archive::selected(&rt.state, "ws-plugins"));
+    assert!(!crate::sidebar_archive::selected(&rt.state, "ws-paseo"));
+    rt.click("workspace-ws-awayuki-spec");
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+    for id in ["ws-plugins", "ws-paseo", "ws-awayuki-spec"] {
+        assert!(crate::sidebar_archive::selected(&rt.state, id));
+    }
+    rt.click("workspace-selection-exit");
+    assert!(!crate::sidebar_archive::selecting(&rt.state));
+    assert_eq!(rt.state.selected_workspace, "ws-paseo");
+}
+
+#[test]
+fn row_read_unread_and_archiving_indicator() {
+    let mut rt = runtime(State::default());
+    rt.click("workspace-ws-paseo-menu-button");
+    rt.click("workspace-menu-mark-as-unread-ws-paseo");
+    assert_eq!(
+        effective_status(&rt.state.workspaces[0]),
+        StatusBucket::Attention
+    );
+    rt.click("workspace-ws-paseo-menu-button");
+    rt.click("workspace-menu-mark-as-read-ws-paseo");
+    assert_eq!(
+        effective_status(&rt.state.workspaces[0]),
+        StatusBucket::Done
+    );
+    rt.update(|s, _| s.workspaces[0].archiving_at = Some("2026-12-14T00:00:00Z".into()));
+    rt.frame(0.0);
+    assert!(rt.find("workspace-ws-paseo-archiving").is_some());
+    assert!(rt.find("workspace-ws-paseo-menu-button").is_none());
+    assert!(rt.find("workspace-ws-paseo-archive").is_none());
+}
+
+#[test]
+fn escape_dismisses_menus_and_rename_before_pending_preflight() {
+    use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+    use crate::sidebar_archive as archive;
+
+    let (mut state, rx) = live_state();
+    state.workspaces[0].kind = crate::state::WorkspaceKind::Worktree;
+    let mut rt = runtime(state);
+    rt.click("workspace-ws-paseo-archive");
+    let BridgeCommand::WorkspaceAction(WorkspaceAction::Preflight { workspace_id, .. }) =
+        rx.try_recv().unwrap()
+    else {
+        panic!("expected checkout request")
+    };
+
+    rt.click("workspace-ws-plugins-menu-button");
+    assert!(rt.state.row_menu.is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.row_menu.is_none());
+    rt.click("workspace-ws-plugins-menu-button");
+    rt.click("workspace-menu-rename-ws-plugins");
+    assert!(rt.find("workspace-rename-ws-plugins").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("workspace-rename-ws-plugins").is_none());
+
+    // Neither Escape should have discarded the outstanding checkout request.
+    rt.update(|s, _| {
+        archive::handle(
+            s,
+            WorkspaceActionEvent::Preflight {
+                workspace_id,
+                result: Ok((true, 0)),
+            },
+        );
+    });
+    assert!(archive::confirming(&rt.state));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn archive_preflight_escape_cancels_single_and_bulk_before_interrupt() {
+    use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+    use crate::sidebar_archive as archive;
+
+    for bulk in [false, true] {
+        let (mut state, rx) = live_state();
+        state.workspaces[0].kind = crate::state::WorkspaceKind::Worktree;
+        let workspace = state.selected_workspace.clone();
+        let agent = state.selected_agent.clone();
+        state.set_agent_status(&workspace, &agent, crate::state::AgentStatus::Streaming);
+        if bulk {
+            archive::press(&mut state, &workspace, true);
+            archive::press(&mut state, "ws-plugins", false);
+        }
+        let mut rt = runtime(state);
+        let next_id = || {
+            let BridgeCommand::WorkspaceAction(WorkspaceAction::Preflight { workspace_id, .. }) =
+                rx.try_recv().unwrap()
+            else {
+                panic!("expected checkout request")
+            };
+            workspace_id
+        };
+        rt.click(if bulk {
+            "workspace-selection-archive"
+        } else {
+            "workspace-ws-paseo-archive"
+        });
+        let old = next_id();
+        rt.click(view::COMPOSER_INPUT_KEY);
+        assert!(rt.state.composer.focused);
+        press(&mut rt, Key::Escape);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(archive::selecting(&rt.state), bulk);
+        rt.update(|s, _| archive::shortcut(s));
+        let current = next_id();
+        assert_ne!(old, current);
+        rt.update(|s, _| {
+            for (workspace_id, dirty) in [(old, false), (current, true)] {
+                archive::handle(
+                    s,
+                    WorkspaceActionEvent::Preflight {
+                        workspace_id,
+                        result: Ok((dirty, 0)),
+                    },
+                );
+            }
+        });
+        assert!(archive::confirming(&rt.state));
+        rt.frame(0.0);
+        press(&mut rt, Key::Escape);
+        assert!(!archive::confirming(&rt.state));
+        assert_eq!(archive::selecting(&rt.state), bulk);
+        assert!(rx.try_recv().is_err());
+    }
 }

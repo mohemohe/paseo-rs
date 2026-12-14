@@ -4,7 +4,9 @@
 //! `components/message.tsx`): prompts in right-aligned bubbles, replies as unboxed Markdown in
 //! the centred 820 pt column, tool calls and thoughts as collapsed rows that fold into a
 //! summary row when several follow each other, notices as tinted rows, and a footer under each
-//! finished turn with a copy button and its working time.
+//! finished turn with copy, fork, statistics and working time.
+
+mod turn_actions;
 
 use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
@@ -31,6 +33,7 @@ const WORK_ROW_BLEED: f32 = 13.0;
 /// A sent message that holds only attachments the row does not list (upstream ja
 /// `composer.attachments` wording).
 const SENT_ATTACHMENT: &str = "添付ファイル";
+const THINKING: &str = "Thinking";
 
 pub(super) fn session_content(
     state: &State,
@@ -71,7 +74,7 @@ pub(super) fn session_content(
                 .key(format!("stream-{}", item_key(item)))
                 .w_full()
                 .pt(gap)
-                .child(stream_item(state, item, t)),
+                .child(stream_item(state, item, t, layer)),
         );
         above = Some(item);
     }
@@ -220,7 +223,7 @@ fn item_key(item: &StreamItem<'_>) -> String {
     }
 }
 
-fn stream_item(state: &State, item: &StreamItem<'_>, t: &Theme) -> El {
+fn stream_item(state: &State, item: &StreamItem<'_>, t: &Theme, layer: &mut Vec<El>) -> El {
     match item {
         StreamItem::User(entry) => user_message(state, entry, t),
         StreamItem::Assistant {
@@ -231,9 +234,9 @@ fn stream_item(state: &State, item: &StreamItem<'_>, t: &Theme) -> El {
         StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
         StreamItem::Marker(entry) => marker_row(entry, t),
-        StreamItem::Footer(footer) => turn_footer(footer, t),
+        StreamItem::Footer(footer) => turn_footer(state, footer, t, layer),
         StreamItem::Running { key, started_ms } => {
-            running_indicator(key, *started_ms, state.live_mode, t)
+            running_indicator(state, key, *started_ms, t, layer)
         }
     }
 }
@@ -434,7 +437,7 @@ fn tool_icon(entry: &TimelineEntry) -> &'static Icon {
 fn work_labels(entry: &TimelineEntry) -> (String, Option<String>) {
     match entry.tool.as_ref() {
         Some(tool) => (tool.display_name.clone(), tool.summary.clone()),
-        None if entry.kind == TimelineKind::Reasoning => ("Thinking".to_owned(), None),
+        None if entry.kind == TimelineKind::Reasoning => (THINKING.to_owned(), None),
         None => (entry.title.clone(), Some(entry.body.clone())),
     }
 }
@@ -533,6 +536,36 @@ struct WorkState {
 /// Upstream's chevron is `chevron-right` at 12 scaled by 1.3.
 const WORK_CHEVRON: f32 = metrics::ICON_XS * 1.3;
 
+/// Upstream's `LabelShimmer` over the literal "Thinking": a stepped white highlight
+/// crosses the label in 32 frames. Shape it as one run to retain the base text's kerning.
+fn thinking_label(base: El) -> El {
+    let run = rune::text::Run::new(THINKING);
+    let mut highlight = row().absolute(0.0, 0.0).a11y_hidden();
+    for (index, letter) in run.as_str().char_indices() {
+        highlight.push_child(
+            text(letter.to_string())
+                .font(type_scale::BASE)
+                .color(Color::WHITE)
+                .advance_in(&run, index)
+                .cycle(Cycle {
+                    period: 32.0 / 30.0,
+                    phase: index as f32 * 0.075,
+                    stops: &[
+                        (0.0, 0.0),
+                        (0.1, 0.45),
+                        (0.16, 1.0),
+                        (0.24, 1.0),
+                        (0.3, 0.45),
+                        (0.4, 0.0),
+                    ],
+                    still: 0.0,
+                    fps: 30.0,
+                }),
+        );
+    }
+    el().child(base).child(highlight)
+}
+
 /// Upstream `ExpandableBadge`'s pressable header: a 1 pt clear border and 8 pt of padding, a
 /// 22 pt icon slot (a chevron under the pointer and while expanded), the label and its
 /// secondary label, 14 pt muted (in the foreground colour under the pointer or expanded).
@@ -573,10 +606,18 @@ fn work_header(
     let toggle = key.to_owned();
     let header_key = format!("{key}-toggle");
     let hold = header_key.clone();
+    let thinking = work.running && label == THINKING;
+    let label = text(label)
+        .font(type_scale::BASE)
+        .color(label_ink)
+        .group_color(t.foreground)
+        .opacity(if work.running { 0.72 } else { 1.0 });
     let mut header = row()
         .key(header_key)
         .role("button")
         .label(a11y)
+        .expanded(work.expanded)
+        .busy(work.running)
         .focusable(true)
         .w_full()
         .px(9.0)
@@ -613,13 +654,11 @@ fn work_header(
                         .group_opacity(chevron_shown, 1.0),
                 ),
         )
-        .child(
-            text(label)
-                .font(type_scale::BASE)
-                .color(label_ink)
-                .group_color(t.foreground)
-                .opacity(if work.running { 0.72 } else { 1.0 }),
-        );
+        .child(if thinking {
+            thinking_label(label)
+        } else {
+            label
+        });
     if let Some(secondary) = secondary {
         header.push_child(
             text(secondary)
@@ -709,9 +748,27 @@ fn work_detail(entry: &TimelineEntry, max_height: f32, t: &Theme) -> El {
         .max_h(max_height)
         .scroll(ScrollSpec::default())
         .border_sides([0.0, 1.0, 1.0, 1.0], t.border)
-        .corners([0.0, 0.0, 8.0, 8.0])
-        .padding(12.0)
-        .gap(6.0);
+        .corners([0.0, 0.0, 8.0, 8.0]);
+    if entry.kind == TimelineKind::Reasoning {
+        // ScrollablePlainTextSection sits flush inside the attached detail wrapper.
+        return card.child(
+            col()
+                .w_full()
+                .fill(t.surface2)
+                .radius(4.0)
+                .border(1.0, t.border)
+                .padding(12.0)
+                .child(
+                    text(entry.body.trim_end().to_owned())
+                        .font(type_scale::BASE.lh(22.0))
+                        .color(t.foreground)
+                        .w_full()
+                        .wrap()
+                        .selectable(true),
+                ),
+        );
+    }
+    card = card.padding(12.0).gap(6.0);
     let mono = |value: String, color: Color| {
         text(value)
             .font(type_scale::CODE)
@@ -846,9 +903,8 @@ fn marker_row(entry: &TimelineEntry, t: &Theme) -> El {
         .child(rule())
 }
 
-/// Upstream `TurnFooter` under a finished turn: copy the turn's reply, and how long it worked.
-/// Upstream's fork menu is left out: forking a conversation is not supported here.
-fn turn_footer(footer: &TurnFooter, t: &Theme) -> El {
+/// Upstream `AssistantTurnFooter`: each action is independently optional.
+fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El>) -> El {
     let mut content = row()
         .key(footer.key.clone())
         .role("group")
@@ -872,6 +928,12 @@ fn turn_footer(footer: &TurnFooter, t: &Theme) -> El {
             .ml(-4.0)
             .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone())),
         );
+    }
+    if footer.boundary_cursor.is_some() || footer.boundary_message_id.is_some() {
+        content.push_child(turn_actions::fork_menu(state, &footer.key, t, layer));
+    }
+    if !footer.metrics.is_empty() {
+        content.push_child(turn_actions::stats_button(state, footer, t, layer));
     }
     if let Some(duration) = &footer.duration {
         content.push_child(
@@ -952,8 +1014,14 @@ fn synced_loader(size: f32, ink: Color) -> El {
 /// Upstream's working indicator under a turn still running (`WorkingIndicator` in the footer
 /// slot): the 14 pt synced loader and, live and when the prompt's time is known, how long the
 /// turn has run, ticking each second.
-fn running_indicator(key: &str, started_ms: Option<i64>, live_mode: bool, t: &Theme) -> El {
-    let label = if live_mode {
+fn running_indicator(
+    state: &State,
+    key: &str,
+    started_ms: Option<i64>,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let label = if state.live_mode {
         "Streaming live agent output"
     } else {
         "Streaming deterministic mock response"
@@ -965,9 +1033,10 @@ fn running_indicator(key: &str, started_ms: Option<i64>, live_mode: bool, t: &Th
         .h(24.0)
         .gap(12.0)
         .center_y()
-        .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0));
+        .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0))
+        .child(turn_actions::fork_menu(state, key, t, layer));
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
-    if let Some(started) = started_ms.filter(|_| live_mode) {
+    if let Some(started) = started_ms.filter(|_| state.live_mode) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -1055,4 +1124,71 @@ fn permission_card(request: &PermissionRequest, t: &Theme) -> El {
                     |state, _| respond_to_permission(state, true),
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn streaming_thought_stays_collapsed_with_an_active_header() {
+        let mut state = State::default();
+        let agent = state.agent_mut("ws-paseo", "agent-claude").expect("agent");
+        agent.turn_open = true;
+        agent.timeline = vec![TimelineEntry {
+            id: "streaming-thought".to_owned(),
+            kind: TimelineKind::Reasoning,
+            body: "A thought".to_owned(),
+            streaming: true,
+            ..TimelineEntry::default()
+        }];
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let header = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("streaming-thought-toggle"))
+            .expect("thought");
+        assert_eq!(header.label.as_deref(), Some("Thinking"));
+        assert_eq!(header.expanded, Some(false));
+        assert!(header.busy);
+        assert!(rt.find("streaming-thought-detail").is_none());
+    }
+
+    #[test]
+    fn grouped_and_standalone_thoughts_have_independent_expansion_and_scroll_limits() {
+        let mut state = State::default();
+        crate::scenes::timeline_thinking_scene(&mut state);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("entry-1-thought-detail").is_none());
+        assert!(rt.find("thought-check-detail").is_some());
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|el| el.role == "button" && el.label.as_deref() == Some("Thinking"))
+                .count(),
+            2
+        );
+        rt.click("entry-1-thought-toggle");
+        rt.update(|state, tx| {
+            let agent = state.agent_mut("ws-paseo", "agent-claude").expect("agent");
+            for row in &mut agent.timeline {
+                if row.kind == TimelineKind::Reasoning {
+                    row.body = "Reasoning\n".repeat(40);
+                }
+            }
+            tx.instant();
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        for (key, height) in [
+            ("entry-1-thought-detail", 200.0),
+            ("thought-check-detail", 400.0),
+        ] {
+            let (bounds, _) = rt.presented(key).expect(key);
+            assert!((bounds[3] - height).abs() < 1.0, "{key}: {bounds:?}");
+        }
+    }
 }

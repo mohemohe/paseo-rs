@@ -1,0 +1,590 @@
+//! Shared label picker for the sidebar context menu and the ⋮ dropdown.
+//! Workspace descriptors and the catalog are independent subscriptions. Resolve
+//! names when drawing so either stream can arrive first, including on reconnect.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use paseo_protocol::{
+    WORKSPACE_LABEL_COLORS, WorkspaceLabelColor, WorkspaceLabelDefinition,
+    normalize_workspace_label_name, workspace_label_key,
+};
+use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, color::hex, el, row, text};
+use rune_kit::{Kit, Loader, MenuEntry, MenuItem, TextInput};
+
+use crate::bridge::WorkspaceAction;
+use crate::sidebar_actions::send_workspace_action;
+use crate::state::{State, Workspace};
+use crate::theme::{Theme, type_scale};
+use crate::{icons, sidebar_archive};
+
+const CREATE: &str = "workspace-label-picker-create";
+const INPUT: &str = "workspace-label-picker-create-name";
+const SUBMIT: &str = "workspace-label-picker-create-submit";
+
+#[derive(Default)]
+pub(crate) struct Labels {
+    catalog: BTreeMap<String, WorkspaceLabelDefinition>,
+    // Per workspace and normalized name, even if the menu is dismissed mid-request.
+    pending: BTreeSet<(String, String)>,
+    picker: Picker,
+}
+
+#[derive(Default)]
+struct Picker {
+    open: bool,
+    creating: bool,
+    name: TextEdit,
+    color: Option<WorkspaceLabelColor>,
+    submitted: Option<String>,
+    error: Option<String>,
+}
+
+pub(crate) fn catalog(state: &mut State, labels: Vec<WorkspaceLabelDefinition>) {
+    state.labels.catalog = labels
+        .into_iter()
+        .map(|label| (workspace_label_key(&label.name), label))
+        .collect();
+}
+
+/// Preserve the colors of rows still shown while offline. The next connection
+/// supplies its own server-specific catalog, or resets it for an unsupported host.
+pub(crate) fn disconnect(state: &mut State) {
+    state.labels.pending.clear();
+}
+
+pub(crate) fn close(state: &mut State) {
+    state.labels.picker = Picker::default();
+}
+
+fn open(state: &mut State, creating: bool) {
+    state.labels.picker = Picker {
+        open: true,
+        creating,
+        ..Picker::default()
+    };
+}
+
+pub(crate) fn scene(state: &mut State, id: &str, create: bool) {
+    let label = WorkspaceLabelDefinition {
+        name: "test".into(),
+        color: WorkspaceLabelColor::Violet,
+    };
+    if let Some(workspace) = state.workspaces.iter_mut().find(|ws| ws.id == id) {
+        workspace.labels = vec![label.name.clone()];
+    }
+    catalog(state, vec![label]);
+    if create {
+        open(state, true);
+    }
+}
+
+fn online(state: &State) -> bool {
+    state.row_actions.labels && state.is_connected()
+}
+
+fn assign(state: &mut State, label: WorkspaceLabelDefinition, assigned: bool, creating: bool) {
+    let Some(menu) = &state.row_menu else { return };
+    let id = menu.workspace_id.clone();
+    let key = workspace_label_key(&label.name);
+    if key.is_empty() || !online(state) || !state.labels.pending.insert((id.clone(), key.clone())) {
+        return;
+    }
+    state.labels.picker.error = None;
+    if creating {
+        state.labels.picker.submitted = Some(key.clone());
+    }
+    if state.live_mode {
+        if !send_workspace_action(
+            state,
+            WorkspaceAction::Label {
+                workspace_id: id.clone(),
+                label,
+                assigned,
+            },
+        ) {
+            finish(state, &id, &key, Err("このホストはオフラインです。".into()));
+        }
+    } else {
+        // In scenes the two subscriptions are local, preserving an existing definition.
+        if let Some(ws) = state.workspaces.iter_mut().find(|ws| ws.id == id) {
+            if !assigned {
+                ws.labels.retain(|name| workspace_label_key(name) != key);
+            } else if !ws
+                .labels
+                .iter()
+                .any(|name| workspace_label_key(name) == key)
+            {
+                let canonical = state.labels.catalog.entry(key.clone()).or_insert(label);
+                ws.labels.push(canonical.name.clone());
+            }
+        }
+        finish(state, &id, &key, Ok(Vec::new()));
+    }
+}
+
+fn submit(state: &mut State, _: &mut Tx) {
+    let picker = &state.labels.picker;
+    if !picker.creating || picker.submitted.is_some() {
+        return;
+    }
+    let label = WorkspaceLabelDefinition {
+        name: normalize_workspace_label_name(&picker.name.text),
+        color: picker.color.unwrap_or(WorkspaceLabelColor::Violet),
+    };
+    assign(state, label, true, true);
+}
+
+/// Live assignments arrive on workspace_update. Avoid overwriting newer directory
+/// data with a delayed reply to an earlier toggle on the same workspace.
+pub(crate) fn finish(state: &mut State, id: &str, name: &str, result: Result<Vec<String>, String>) {
+    let key = workspace_label_key(name);
+    if !state.labels.pending.remove(&(id.to_owned(), key.clone())) {
+        return;
+    }
+    if state
+        .row_menu
+        .as_ref()
+        .is_none_or(|menu| menu.workspace_id != id)
+        || !state.labels.picker.open
+    {
+        if let Err(message) = result {
+            sidebar_archive::toast(state, message);
+        }
+        return;
+    }
+    let picker = &mut state.labels.picker;
+    let created = picker.submitted.as_ref() == Some(&key);
+    if created {
+        picker.submitted = None;
+    }
+    match result {
+        Ok(_) if created => open(state, false),
+        Ok(_) => {}
+        Err(message) => {
+            picker.error = Some(if message.trim().is_empty() {
+                "ラベルを更新できません".into()
+            } else {
+                message
+            });
+        }
+    }
+}
+
+/// Foreground pair from identity-colors.ts, in protocol order.
+fn swatch(color: WorkspaceLabelColor, dark: bool) -> (&'static str, &'static str, Color) {
+    use WorkspaceLabelColor::*;
+    let (slug, label, light, night) = match color {
+        Violet => ("violet", "紫", "#6d49b5", "#a392d5"),
+        Sky => ("sky", "空色", "#3d6985", "#6aa6ce"),
+        Emerald => ("emerald", "エメラルド", "#3e6e5d", "#6cae96"),
+        Orange => ("orange", "オレンジ", "#845838", "#cc8f64"),
+        Pink => ("pink", "ピンク", "#974168", "#d87da3"),
+        Indigo => ("indigo", "藍", "#5251c2", "#9299d5"),
+        Teal => ("teal", "青緑", "#3e6d6c", "#6cacab"),
+        Red => ("red", "赤", "#9c4243", "#d88381"),
+        Amber => ("amber", "琥珀", "#716239", "#b29d64"),
+        Blue => ("blue", "青", "#39649e", "#7ba1d5"),
+    };
+    (
+        slug,
+        label,
+        hex(if dark { night } else { light }).expect("identity color"),
+    )
+}
+
+pub(crate) fn chips(state: &State, workspace: &Workspace, t: &Theme) -> Vec<El> {
+    workspace
+        .labels
+        .iter()
+        .filter_map(|name| state.labels.catalog.get(&workspace_label_key(name)))
+        .map(|label| {
+            let (_, _, ink) = swatch(label.color, t.dark);
+            let tint = ink.alpha(if t.dark {
+                0x29 as f32 / 255.0
+            } else {
+                0x1f as f32 / 255.0
+            });
+            row()
+                .key(format!(
+                    "workspace-label-chip-{}-{}",
+                    workspace.id, label.name
+                ))
+                .h(16.0)
+                .px(6.0)
+                .radius(8.0)
+                .shrink()
+                .min_w(0.0)
+                .fill(tint)
+                .child(
+                    text(label.name.clone())
+                        .font(type_scale::SM)
+                        .color(ink)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate(),
+                )
+        })
+        .collect()
+}
+
+pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -> MenuItem {
+    let picker = &state.labels.picker;
+    let mut entries = Vec::new();
+    if picker.open
+        && state
+            .row_menu
+            .as_ref()
+            .is_some_and(|m| m.workspace_id == workspace.id)
+    {
+        for (key, label) in &state.labels.catalog {
+            let checked = workspace
+                .labels
+                .iter()
+                .any(|name| workspace_label_key(name) == *key);
+            let pending = state
+                .labels
+                .pending
+                .contains(&(workspace.id.clone(), key.clone()));
+            let lead = if pending {
+                Loader::new()
+                    .size(16.0)
+                    .color(t.foreground_muted)
+                    .build(kit)
+            } else {
+                let (_, _, ink) = swatch(label.color, t.dark);
+                el().size(14.0, 14.0)
+                    .center()
+                    .child(el().size(10.0, 10.0).radius(5.0).fill(ink))
+            };
+            let label = label.clone();
+            entries.push(MenuEntry::item(
+                MenuItem::new(label.name.clone())
+                    .key(format!("workspace-label-picker-row-{}", label.name))
+                    .lead(lead)
+                    .checked(checked)
+                    .disabled(!online(state) || pending)
+                    .on_select(move |state: &mut State| {
+                        if state.labels.picker.creating {
+                            open(state, false);
+                        }
+                        assign(state, label.clone(), !checked, false);
+                    }),
+            ));
+        }
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        // No on_submenu hover toggle on the create row: this page takes keyboard
+        // focus, so only an explicit press should open it.
+        let form = if picker.creating {
+            create_page(state, t, kit)
+        } else {
+            Vec::new()
+        };
+        entries.push(MenuEntry::item(
+            MenuItem::new("ラベルを作成")
+                .key(CREATE)
+                .icon(&icons::PLUS)
+                .disabled(!online(state))
+                .submenu(form, picker.creating)
+                .submenu_min_width(336.0)
+                .on_select_tx(|state: &mut State, tx| {
+                    open(state, true);
+                    tx.focus_when_shown(INPUT, false);
+                }),
+        ));
+        if !state.is_connected() {
+            entries.push(MenuEntry::Label("このホストはオフラインです。".into()));
+        } else if !state.row_actions.labels {
+            entries.push(MenuEntry::Label(
+                "ラベルを使用するにはホストを更新してください。".into(),
+            ));
+        } else if !picker.creating
+            && let Some(error) = &picker.error
+        {
+            entries.push(error_hint(error, t));
+        }
+    }
+    MenuItem::new("ラベル")
+        .key(format!("workspace-menu-labels-{}", workspace.id))
+        .icon(&icons::TAG)
+        .submenu(entries, picker.open)
+        .submenu_min_width(180.0)
+        .on_select(|state: &mut State| open(state, false))
+        .on_submenu(|state: &mut State, visible| {
+            if visible {
+                open(state, false);
+            } else if !state.labels.picker.creating {
+                close(state);
+            }
+        })
+}
+
+fn error_hint(message: &str, t: &Theme) -> MenuEntry {
+    MenuEntry::Custom(
+        text(message.to_owned())
+            .key("workspace-label-picker-error")
+            .role("alert")
+            .font(type_scale::SM)
+            .color(t.status_danger)
+            .max_w(320.0)
+            .padding(8.0)
+            .wrap(),
+    )
+}
+
+fn back(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key != Key::Escape {
+        return false;
+    }
+    open(state, false);
+    tx.focus(CREATE, true);
+    true
+}
+
+fn create_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
+    let picker = &state.labels.picker;
+    let pending = picker.submitted.is_some();
+    let disabled = pending || !online(state);
+    let field = TextInput::new(&picker.name)
+        .placeholder("ラベル名")
+        .width(None)
+        .height(28.0)
+        .autofocus()
+        .disabled(disabled)
+        .on_edit(|state: &mut State| &mut state.labels.picker.name)
+        .on_key(back)
+        .on_submit(submit)
+        .build(kit)
+        .key(INPUT);
+    let mut colors = row()
+        .key("workspace-label-picker-create-colors")
+        .gap(12.0)
+        .py(8.0)
+        .center();
+    for color in WORKSPACE_LABEL_COLORS {
+        let (slug, name, ink) = swatch(color, t.dark);
+        let selected = picker.color.unwrap_or(WorkspaceLabelColor::Violet) == color;
+        let dot = el()
+            .key(format!("workspace-label-swatch-{slug}"))
+            .role("radio")
+            .label(name)
+            .checked(selected)
+            .focusable(!disabled)
+            .size(20.0, 20.0)
+            .radius(10.0)
+            .fill(ink)
+            .disabled(disabled)
+            .on_key(back)
+            .on_press(move |state: &mut State| state.labels.picker.color = Some(color));
+        colors.push_child(if selected {
+            dot.border(2.0, t.foreground)
+        } else {
+            dot
+        });
+    }
+    let key = workspace_label_key(&picker.name.text);
+    let can_submit = !disabled
+        && !key.is_empty()
+        && state.row_menu.as_ref().is_some_and(|menu| {
+            !state
+                .labels
+                .pending
+                .contains(&(menu.workspace_id.clone(), key))
+        });
+    let label = if pending { "作成中…" } else { "作成" };
+    // Selecting a regular menu item closes ancestor submenus before the
+    // callback. Both Return and a click must preserve the draft through errors.
+    let button = row()
+        .key(SUBMIT)
+        .role("menuitem")
+        .label(label)
+        .disabled(!can_submit)
+        .focusable(can_submit)
+        .h(28.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(4.0)
+        .hover_fill(t.interaction_highlight)
+        .children(pending.then(|| {
+            Loader::new()
+                .size(16.0)
+                .color(t.foreground_muted)
+                .build(kit)
+        }))
+        .child(text(label).font(type_scale::BASE).color(if can_submit {
+            t.foreground
+        } else {
+            t.foreground_muted
+        }))
+        .on_key(back)
+        .on_press_tx(submit);
+    let mut entries = vec![
+        MenuEntry::Custom(field),
+        MenuEntry::Custom(colors),
+        MenuEntry::Separator,
+        MenuEntry::Custom(button),
+    ];
+    if let Some(error) = &picker.error {
+        entries.push(error_hint(error, t));
+    }
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::BridgeCommand;
+    use rune::{Env, Runtime};
+
+    const ID: &str = "ws-paseo";
+
+    fn picker() -> Runtime<State> {
+        let mut state = State::default();
+        scene(&mut state, ID, false);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("workspace-ws-paseo-menu-button");
+        rt.click("workspace-menu-labels-ws-paseo");
+        rt
+    }
+
+    fn key(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent::from(key));
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn checked_rows_stay_open_and_create_focuses_the_field() {
+        let mut rt = picker();
+        let chip = "workspace-label-chip-ws-paseo-test";
+        assert!(rt.find(chip).is_some());
+        rt.click("workspace-label-picker-row-test");
+        assert!(rt.find(chip).is_none());
+        rt.click("workspace-label-picker-row-test");
+        assert!(rt.find(chip).is_some());
+        rt.click(CREATE);
+        assert!(rt.state.labels.picker.name.focused);
+        key(&mut rt, Key::Enter);
+        assert!(rt.find(INPUT).is_some());
+        for color in WORKSPACE_LABEL_COLORS {
+            let (slug, _, _) = swatch(color, true);
+            assert!(rt.find(&format!("workspace-label-swatch-{slug}")).is_some());
+        }
+        key(&mut rt, Key::Text("  Urgent   fix ".into()));
+        key(&mut rt, Key::Enter);
+        assert!(rt.find(INPUT).is_none());
+        assert!(rt.find("workspace-label-picker-row-Urgent fix").is_some());
+        assert_eq!(
+            rt.state.labels.catalog["urgent fix"].color,
+            WorkspaceLabelColor::Violet
+        );
+        rt.click(CREATE);
+        key(&mut rt, Key::Text("QA".into()));
+        rt.click("workspace-label-swatch-teal");
+        rt.click(SUBMIT);
+        assert_eq!(
+            rt.state.labels.catalog["qa"].color,
+            WorkspaceLabelColor::Teal
+        );
+        assert_eq!(
+            rt.state.selected_workspace().unwrap().labels,
+            ["test", "Urgent fix", "QA"]
+        );
+        rt.click(CREATE);
+        key(&mut rt, Key::Escape);
+        assert!(rt.find(INPUT).is_none());
+        assert!(rt.find(CREATE).is_some());
+    }
+
+    #[test]
+    fn context_picker_targets_the_clicked_workspace() {
+        let mut state = State::default();
+        scene(&mut state, ID, false);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("workspace-ws-plugins").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.click("workspace-menu-labels-ws-plugins");
+        rt.click("workspace-label-picker-row-test");
+        assert!(rt.find("workspace-label-chip-ws-plugins-test").is_some());
+        assert!(rt.find("workspace-label-chip-ws-paseo-test").is_some());
+        assert_eq!(rt.state.selected_workspace, ID);
+    }
+
+    #[test]
+    fn pending_names_are_scoped_and_failures_preserve_the_draft() {
+        let mut rt = picker();
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.state.live_mode = true;
+        rt.state.bridge_commands = Some(tx);
+        let label = rt.state.labels.catalog["test"].clone();
+        assign(&mut rt.state, label.clone(), false, false);
+        assign(&mut rt.state, label.clone(), false, false);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::WorkspaceAction(WorkspaceAction::Label {
+                workspace_id: ID.into(),
+                label: label.clone(),
+                assigned: false,
+            })
+        );
+        assert!(rx.try_recv().is_err());
+        finish(&mut rt.state, ID, "TEST", Ok(vec![]));
+        assert!(rt.state.labels.pending.is_empty());
+        rt.click(CREATE);
+        key(&mut rt, Key::Text("Follow   up".into()));
+        key(&mut rt, Key::Enter);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::WorkspaceAction(WorkspaceAction::Label {
+                workspace_id: ID.into(),
+                label: WorkspaceLabelDefinition {
+                    name: "Follow up".into(),
+                    color: WorkspaceLabelColor::Violet
+                },
+                assigned: true,
+            })
+        );
+        finish(&mut rt.state, ID, "Follow up", Err("failed".into()));
+        assert_eq!(rt.state.labels.picker.name.text, "Follow   up");
+        assert_eq!(rt.state.labels.picker.error.as_deref(), Some("failed"));
+        rt.state.row_actions.labels = false;
+        assign(&mut rt.state, label, false, false);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn descriptor_names_join_canonical_catalog_by_key_in_either_order() {
+        let mut state = State::default();
+        state.workspaces[0].labels = vec![" unknown ".into(), "ReView  Me".into()];
+        let count =
+            |state: &State| chips(state, &state.workspaces[0], crate::theme::theme(true)).len();
+        assert_eq!(count(&state), 0);
+        let label = |name: &str| WorkspaceLabelDefinition {
+            name: name.into(),
+            color: WorkspaceLabelColor::Red,
+        };
+        catalog(
+            &mut state,
+            vec![label("Review Me"), label("z"), label("alpha")],
+        );
+        assert_eq!(
+            state
+                .labels
+                .catalog
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["alpha", "review me", "z"]
+        );
+        assert_eq!(count(&state), 1);
+        state.workspaces[0].labels.push("ALPHA".into());
+        assert_eq!(count(&state), 2);
+        catalog(&mut state, vec![]);
+        assert_eq!(count(&state), 0);
+    }
+}

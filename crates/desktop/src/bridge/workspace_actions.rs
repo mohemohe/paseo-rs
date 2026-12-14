@@ -1,0 +1,353 @@
+//! Workspace operations multiplexed on the directory connection. Sending never waits for a
+//! response, including preflights and archives in a selection. Archive has no client timeout.
+
+use paseo_client::{
+    DaemonClient, archive_workspace_request, checkout_status_request,
+    workspace_archive_undo_request, workspace_clear_attention_request,
+    workspace_label_assignment_set_request, workspace_mark_unread_request,
+    workspace_title_set_request,
+};
+use paseo_protocol::{
+    SessionInboundMessage, SessionOutboundMessage, WorkspaceIds, WorkspaceLabelDefinition,
+};
+
+use super::BridgeEvent;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceAction {
+    Rename {
+        workspace_id: String,
+        title: String,
+    },
+    Read {
+        workspace_id: String,
+        unread: bool,
+    },
+    Label {
+        workspace_id: String,
+        label: WorkspaceLabelDefinition,
+        assigned: bool,
+    },
+    Preflight {
+        /// Local correlation key echoed unchanged, never sent to the daemon.
+        workspace_id: String,
+        cwd: String,
+    },
+    Archive {
+        workspace_id: String,
+        force: bool,
+    },
+    Undo {
+        workspace_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceActionEvent {
+    Features {
+        labels: bool,
+        pinning: bool,
+        mark_unread: bool,
+        undo: bool,
+        local: bool,
+    },
+    Catalog(Vec<WorkspaceLabelDefinition>),
+    Renamed {
+        workspace_id: String,
+        error: Option<String>,
+    },
+    Read {
+        workspace_id: String,
+        unread: bool,
+        error: Option<String>,
+    },
+    Labelled {
+        workspace_id: String,
+        name: String,
+        result: Result<Vec<String>, String>,
+    },
+    /// Checkout status: dirty flag and number of unpushed commits.
+    Preflight {
+        /// Local correlation key echoed unchanged, never sent to the daemon.
+        workspace_id: String,
+        result: Result<(bool, u64), String>,
+    },
+    Archived {
+        workspace_id: String,
+        error: Option<String>,
+    },
+    Undone {
+        workspace_id: String,
+        error: Option<String>,
+    },
+}
+
+fn loopback(endpoint: &str) -> bool {
+    endpoint
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+        || endpoint.split_once(':').is_some_and(|(host, port)| {
+            host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok()
+        })
+}
+
+pub(super) fn supports_pinning(client: &DaemonClient) -> bool {
+    client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get("workspacePinning"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+pub(super) fn features(client: &DaemonClient, endpoint: &str) -> BridgeEvent {
+    BridgeEvent::WorkspaceAction(WorkspaceActionEvent::Features {
+        labels: client.supports_workspace_labels(),
+        pinning: supports_pinning(client),
+        mark_unread: client.supports_workspace_mark_unread(),
+        undo: client.supports_workspace_archive_undo(),
+        local: loopback(endpoint),
+    })
+}
+
+impl WorkspaceAction {
+    pub(super) fn supported(&self, client: &DaemonClient) -> bool {
+        match self {
+            Self::Label { .. } => client.supports_workspace_labels(),
+            Self::Read { unread: true, .. } => client.supports_workspace_mark_unread(),
+            Self::Undo { .. } => client.supports_workspace_archive_undo(),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn request(&self, id: &str) -> SessionInboundMessage {
+        match self {
+            Self::Rename {
+                workspace_id,
+                title,
+            } => workspace_title_set_request(id, workspace_id, Some(title.clone())),
+            Self::Read {
+                workspace_id,
+                unread: true,
+            } => workspace_mark_unread_request(id, workspace_id),
+            Self::Read {
+                workspace_id,
+                unread: false,
+            } => workspace_clear_attention_request(id, workspace_id.as_str()),
+            Self::Label {
+                workspace_id,
+                label,
+                assigned,
+            } => workspace_label_assignment_set_request(id, workspace_id, label.clone(), *assigned),
+            // 0.20.3 has no refresh flag. Issue a direct RPC for every check.
+            Self::Preflight { cwd, .. } => checkout_status_request(id, cwd),
+            Self::Archive {
+                workspace_id,
+                force,
+            } => archive_workspace_request(id, workspace_id, *force),
+            Self::Undo { workspace_id } => workspace_archive_undo_request(id, workspace_id),
+        }
+    }
+
+    pub(crate) fn response_id(message: &SessionOutboundMessage) -> Option<&str> {
+        use SessionOutboundMessage as M;
+        Some(match message {
+            M::WorkspaceTitleSetResponse { payload } => &payload.request_id,
+            M::WorkspaceMarkUnreadResponse { payload } => &payload.request_id,
+            M::WorkspaceClearAttentionResponse { payload } => &payload.request_id,
+            M::WorkspaceLabelAssignmentSetResponse { payload } => &payload.request_id,
+            M::CheckoutStatusResponse { payload } => &payload.request_id,
+            M::ArchiveWorkspaceResponse { payload } => &payload.request_id,
+            M::WorkspaceArchiveUndoResponse { payload } => &payload.request_id,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn reject(self, message: String) -> BridgeEvent {
+        self.finish(Err(message))
+    }
+
+    pub(crate) fn finish(self, response: Result<&SessionOutboundMessage, String>) -> BridgeEvent {
+        use SessionOutboundMessage as M;
+        use WorkspaceActionEvent as E;
+        let mismatch = || "Unexpected workspace action response".to_owned();
+        let check = |success: bool, error: Option<&String>, fallback: &str| {
+            if let Some(error) = error {
+                Err(error.clone())
+            } else if !success {
+                Err(fallback.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        BridgeEvent::WorkspaceAction(match self {
+            Self::Rename { workspace_id, .. } => {
+                let error = response
+                    .and_then(|msg| match msg {
+                        M::WorkspaceTitleSetResponse { payload }
+                            if payload.workspace_id == workspace_id =>
+                        {
+                            check(
+                                payload.accepted,
+                                payload.error.as_option(),
+                                "保存できません",
+                            )
+                        }
+                        _ => Err(mismatch()),
+                    })
+                    .err();
+                E::Renamed {
+                    workspace_id,
+                    error,
+                }
+            }
+            Self::Read {
+                workspace_id,
+                unread,
+            } => {
+                let error = response
+                    .and_then(|msg| match msg {
+                        M::WorkspaceMarkUnreadResponse { payload }
+                            if unread && payload.workspace_id == workspace_id =>
+                        {
+                            check(
+                                payload.success,
+                                payload.error.as_option(),
+                                "Failed to mark workspace as unread",
+                            )
+                        }
+                        M::WorkspaceClearAttentionResponse { payload } if !unread => {
+                            if !matches!(&payload.workspace_id, WorkspaceIds::One(id) if *id == workspace_id) {
+                                return Err(mismatch());
+                            }
+                            check(
+                                payload.success,
+                                payload.error.as_option(),
+                                "Failed to mark workspace as read",
+                            )
+                        }
+                        _ => Err(mismatch()),
+                    })
+                    .err();
+                E::Read {
+                    workspace_id,
+                    unread,
+                    error,
+                }
+            }
+            Self::Label {
+                workspace_id,
+                label,
+                ..
+            } => {
+                let result = response.and_then(|msg| match msg {
+                    M::WorkspaceLabelAssignmentSetResponse { payload } => {
+                        Ok(payload.workspace_labels.clone())
+                    }
+                    _ => Err(mismatch()),
+                });
+                E::Labelled {
+                    workspace_id,
+                    name: label.name,
+                    result,
+                }
+            }
+            Self::Preflight { workspace_id, cwd } => {
+                let result = response.and_then(|msg| match msg {
+                    M::CheckoutStatusResponse { payload } if payload.cwd == cwd => {
+                        if let Some(error) = payload.error.as_option() {
+                            return Err(error.message.clone());
+                        }
+                        Ok((
+                            payload.is_dirty.as_option().copied().ok_or_else(|| {
+                                "ワークスペースのアーカイブに失敗しました".to_owned()
+                            })?,
+                            payload
+                                .ahead_of_origin
+                                .as_option()
+                                .copied()
+                                .unwrap_or_default() as u64,
+                        ))
+                    }
+                    _ => Err(mismatch()),
+                });
+                E::Preflight {
+                    workspace_id,
+                    result,
+                }
+            }
+            Self::Archive { workspace_id, .. } => {
+                let error = response
+                    .and_then(|msg| match msg {
+                        M::ArchiveWorkspaceResponse { payload }
+                            if payload.workspace_id == workspace_id =>
+                        {
+                            check(
+                                payload.canceled != Some(true),
+                                payload.error.as_option(),
+                                "キャンセル",
+                            )
+                        }
+                        _ => Err(mismatch()),
+                    })
+                    .err();
+                E::Archived {
+                    workspace_id,
+                    error,
+                }
+            }
+            Self::Undo { workspace_id } => {
+                let error = response
+                    .and_then(|msg| match msg {
+                        M::WorkspaceArchiveUndoResponse { payload }
+                            if payload.workspace_id == workspace_id =>
+                        {
+                            check(
+                                payload.accepted,
+                                payload.error.as_option(),
+                                "アーカイブを元に戻せませんでした",
+                            )
+                        }
+                        _ => Err(mismatch()),
+                    })
+                    .err();
+                E::Undone {
+                    workspace_id,
+                    error,
+                }
+            }
+        })
+    }
+}
+
+#[test]
+fn file_manager_requires_a_loopback_endpoint() {
+    for host in ["127.0.0.1:1234", "[::1]:1234", "localhost:1234"] {
+        assert!(loopback(host));
+    }
+    for host in ["192.168.0.5:1234", "localhost.example:1234", "0.0.0.0:1234"] {
+        assert!(!loopback(host));
+    }
+}
+
+#[test]
+fn archive_preflight_rejects_unknown_dirty_state() {
+    let response: SessionOutboundMessage = serde_json::from_value(serde_json::json!({
+        "type":"checkout_status_response", "payload":{
+            "requestId":"r", "cwd":"/tree", "error":null, "isGit":false,
+            "isPaseoOwnedWorktree":false, "repoRoot":null, "currentBranch":null,
+            "isDirty":null, "baseRef":null, "aheadBehind":null, "aheadOfOrigin":null,
+            "behindOfOrigin":null, "hasRemote":false, "remoteUrl":null
+        }
+    }))
+    .unwrap();
+    let action = WorkspaceAction::Preflight {
+        workspace_id: "w".into(),
+        cwd: "/tree".into(),
+    };
+    assert!(matches!(
+        action.finish(Ok(&response)),
+        BridgeEvent::WorkspaceAction(WorkspaceActionEvent::Preflight { result: Err(_), .. })
+    ));
+}

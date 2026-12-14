@@ -20,7 +20,10 @@ mod plugin_panel;
 mod plugin_view;
 mod scenes;
 mod sidebar_actions;
+mod sidebar_archive;
+mod sidebar_labels;
 pub mod sidebar_model;
+mod sidebar_rows;
 pub mod state;
 pub mod theme;
 pub mod timeline;
@@ -28,10 +31,22 @@ mod view;
 
 use std::time::Duration;
 
-use rune::{App, AppSpec, Key, KeyEvent, Titlebar, Tx};
+use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx};
 
 pub use state::State;
-pub use view::view;
+
+/// Rune routes previews from the root down, stopping at modal boundaries. Give the
+/// sidebar first refusal before the focused composer can interrupt a running agent.
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    view::view(state, cx).on_key_preview(|state: &mut State, event, tx| {
+        if event.key != Key::Escape || !tx.focus_within(view::COMPOSER_INPUT_KEY) {
+            return false;
+        }
+        state.open_menu.take().is_some()
+            || state.command_center.take().is_some()
+            || sidebar_rows::on_key(state, event, tx)
+    })
+}
 
 /// The sans family stack: the bundled Inter for Latin text, then Hiragino Kaku Gothic ProN for
 /// Japanese. Upstream's web UI draws `system-ui`, where macOS's CoreText cascade sets Japanese
@@ -76,6 +91,12 @@ pub fn titlebar() -> Titlebar {
 /// focuses the composer (`paseo/message-input.focus`) and Escape interrupts the selected agent
 /// (`paseo/agent.interrupt`), as upstream's do.
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape && (state.open_menu.is_some() || state.command_center.is_some()) {
+        return false;
+    }
+    if sidebar_rows::on_key(state, event, tx) {
+        return true;
+    }
     if event.is_command('l')
         && !event.mods.shift
         && state.page == state::Page::Workspace
@@ -87,8 +108,6 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(event.key, Key::Escape)
         && state.page == state::Page::Workspace
-        && state.open_menu.is_none()
-        && state.command_center.is_none()
         && state.selected_agent().is_some_and(|agent| {
             matches!(
                 agent.status,

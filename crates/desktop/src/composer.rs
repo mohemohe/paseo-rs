@@ -13,12 +13,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
+use paseo_protocol::{
+    NonEmptyString, ProjectPlacement, ProviderOptions, TextAttachment, WorkspaceCreateSource,
+    WorktreeAction,
+};
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
 use crate::bridge::BridgeCommand;
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, State,
-    TimelineKind, VisibleError, WorkspaceTab, select_agent,
+    TimelineKind, VisibleError, WorkspaceTab, WorkspaceTabSlot, select_agent,
 };
 
 /// The permission mode paseo-rs never offers.
@@ -45,6 +49,10 @@ const MAX_MESSAGE_THUMBNAILS: usize = 64;
 pub struct AgentConfig {
     /// The wire provider id (`claude`).
     pub provider: String,
+    pub cwd: String,
+    pub project: Option<ForkProject>,
+    /// Keep all provider values, including those with no corresponding toggle.
+    pub options: ProviderOptions,
     pub model: Option<String>,
     /// `runtimeInfo.model`: what the running session reports, preferred over `model`.
     pub runtime_model: Option<String>,
@@ -55,6 +63,98 @@ pub struct AgentConfig {
     /// Toggle controls (`controls[]` of type `toggle`) with their values from `options`.
     pub toggles: Vec<ToggleControl>,
     pub usage: Option<ContextUsage>,
+}
+
+/// The source checkout, which may differ from both the project root and the agent's cwd.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ForkProject {
+    pub id: String,
+    pub name: String,
+    pub checkout: String,
+    pub is_git: bool,
+    pub branch: Option<String>,
+}
+
+impl From<&ProjectPlacement> for ForkProject {
+    fn from(project: &ProjectPlacement) -> Self {
+        Self {
+            id: project.project_key.clone(),
+            name: project.project_name.clone(),
+            checkout: project.checkout.cwd.trim().to_owned(),
+            is_git: project.checkout.is_git,
+            branch: project.checkout.current_branch.as_option().cloned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorkspaceIsolation {
+    #[default]
+    Directory,
+    Worktree,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NewWorkspaceForm {
+    pub project: ForkProject,
+    pub isolation: WorkspaceIsolation,
+}
+
+impl NewWorkspaceForm {
+    pub(crate) fn into_source(self) -> WorkspaceCreateSource {
+        let ForkProject {
+            id,
+            checkout,
+            branch,
+            ..
+        } = self.project;
+        let project_id = (!id.is_empty() && !id.starts_with('/')).then_some(id);
+        match self.isolation {
+            WorkspaceIsolation::Directory => WorkspaceCreateSource::Directory {
+                path: checkout,
+                project_id,
+            },
+            WorkspaceIsolation::Worktree => {
+                // A fork branches from the local ref, including commits not yet pushed.
+                // Detached HEAD and fresh drafts leave the default base to the daemon.
+                let ref_name = branch
+                    .filter(|name| !name.is_empty())
+                    .and_then(|name| NonEmptyString::new(format!("refs/heads/{name}")).ok());
+                WorkspaceCreateSource::Worktree {
+                    cwd: Some(checkout),
+                    project_id,
+                    action: ref_name.as_ref().map(|_| WorktreeAction::BranchOff),
+                    ref_name,
+                    base_branch: None,
+                    branch_name: None,
+                    checkout_source: None,
+                    github_pr_number: None,
+                    worktree_slug: None,
+                }
+            }
+        }
+    }
+}
+
+/// Submission data for a seeded draft. Removing history keeps the destination and settings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ForkSetup {
+    pub provider: String,
+    pub cwd: String,
+    pub options: ProviderOptions,
+    pub new_workspace: Option<NewWorkspaceForm>,
+    pub history: Option<TextAttachment>,
+}
+
+impl std::fmt::Debug for ForkSetup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ForkSetup")
+            .field("provider", &self.provider)
+            .field("new_workspace", &self.new_workspace.is_some())
+            .field("has_history", &self.history.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A permission mode (`AgentMode`).
@@ -337,6 +437,7 @@ pub struct ComposerNotice {
 /// A new agent's choices before it exists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftConfig {
+    pub fork: Option<Box<ForkSetup>>,
     pub model: Option<String>,
     pub thinking_option_id: Option<String>,
     pub mode_id: Option<String>,
@@ -348,6 +449,137 @@ pub struct DraftConfig {
     pub controls_model: Option<Option<String>>,
     /// The model `controls` were listed for: another model's controls are not shown or sent.
     pub controls_loaded: Option<Option<String>>,
+}
+
+/// Seed *before* activating the tab so its first controls query uses the source settings.
+pub(crate) fn open_fork_draft(
+    state: &mut State,
+    workspace_id: &str,
+    config: AgentConfig,
+    attachment: TextAttachment,
+    new_workspace: bool,
+) {
+    let Some(workspace) = state.workspaces.iter().find(|w| w.id == workspace_id) else {
+        return;
+    };
+    let cwd = if config.cwd.trim().is_empty() {
+        config
+            .project
+            .as_ref()
+            .map(|project| &project.checkout)
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or(&workspace.path)
+            .clone()
+    } else {
+        config.cwd
+    };
+    let form = new_workspace.then(|| {
+        let mut project = config.project.unwrap_or_else(|| ForkProject {
+            id: workspace.project_id.clone(),
+            name: workspace.project_name.clone(),
+            checkout: workspace.path.clone(),
+            is_git: workspace.supports_worktrees(),
+            branch: workspace.branch.clone(),
+        });
+        if project.checkout.trim().is_empty() {
+            project.checkout.clone_from(&cwd);
+        }
+        NewWorkspaceForm {
+            project,
+            isolation: WorkspaceIsolation::Directory,
+        }
+    });
+    let model = config.model.or(config.runtime_model);
+    let draft = DraftConfig {
+        model: model.clone(),
+        mode_id: config.mode_id.filter(|mode| mode != BYPASS_PERMISSIONS),
+        thinking_option_id: config
+            .thinking_option_id
+            .or(config.runtime_thinking_option_id),
+        controls: config.toggles,
+        controls_loaded: Some(model),
+        options: config
+            .options
+            .iter()
+            .filter_map(|(key, value)| value.as_bool().map(|v| (key.clone(), v)))
+            .collect(),
+        fork: Some(Box::new(ForkSetup {
+            provider: config.provider,
+            cwd,
+            options: config.options,
+            new_workspace: form,
+            history: Some(attachment),
+        })),
+        ..DraftConfig::default()
+    };
+    open_seeded_draft(state, workspace_id, draft);
+}
+
+/// The sidebar's checkout picker uses the same form without a source conversation.
+pub(crate) fn open_workspace_form(state: &mut State) {
+    let Some(workspace) = state.selected_workspace() else {
+        return;
+    };
+    let Some(project) = crate::sidebar_actions::current_project(state) else {
+        return;
+    };
+    let workspace_id = workspace.id.clone();
+    let draft = DraftConfig {
+        fork: Some(Box::new(ForkSetup {
+            provider: PROVIDER_CLAUDE.to_owned(),
+            cwd: project.root_path.clone(),
+            options: ProviderOptions::new(),
+            history: None,
+            new_workspace: Some(NewWorkspaceForm {
+                project: ForkProject {
+                    id: project.id,
+                    name: project.name,
+                    checkout: project.root_path,
+                    is_git: workspace.supports_worktrees(),
+                    branch: None,
+                },
+                isolation: WorkspaceIsolation::Directory,
+            }),
+        })),
+        ..DraftConfig::default()
+    };
+    open_seeded_draft(state, &workspace_id, draft);
+}
+
+fn open_seeded_draft(state: &mut State, workspace_id: &str, draft: DraftConfig) {
+    state.page = crate::state::Page::Workspace;
+    state.row_menu = None;
+    crate::state::select_workspace(state, workspace_id);
+    crate::state::open_draft_tab(state, Some(draft));
+}
+
+pub(crate) fn choose_workspace_isolation(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    isolation: WorkspaceIsolation,
+) {
+    if !state.compose.creating.contains_key(key)
+        && let Some(form) = state
+            .compose
+            .drafts
+            .get_mut(key)
+            .and_then(|draft| draft.fork.as_mut()?.new_workspace.as_mut())
+        && form.project.is_git
+    {
+        form.isolation = isolation;
+    }
+}
+
+pub(crate) fn remove_chat_history(state: &mut State, key: &ComposerDraftKey) {
+    if !state.compose.creating.contains_key(key)
+        && let Some(fork) = state
+            .compose
+            .drafts
+            .get_mut(key)
+            .and_then(|draft| draft.fork.as_mut())
+    {
+        fork.history = None;
+    }
 }
 
 /// Optimistic values of control changes the daemon has not answered yet, each with its
@@ -597,6 +829,19 @@ impl Default for ComposerStore {
 }
 
 impl ComposerStore {
+    pub(crate) fn draft_tab(&self, key: &ComposerDraftKey, id: u32) -> WorkspaceTab {
+        if self
+            .drafts
+            .get(key)
+            .and_then(|draft| draft.fork.as_ref())
+            .is_some_and(|setup| setup.new_workspace.is_some())
+        {
+            WorkspaceTab::NewWorkspace { id }
+        } else {
+            WorkspaceTab::NewAgent { id }
+        }
+    }
+
     /// The store the headless app and tests start with: the mock Claude catalogue.
     pub(crate) fn mock() -> Self {
         Self {
@@ -1003,14 +1248,35 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let key = state.selected_composer_key()?;
     let store = &state.compose;
     if key.is_draft() {
-        let draft = store.drafts.get(&key).cloned().unwrap_or_default();
+        let default = DraftConfig::default();
+        let draft = store.drafts.get(&key).unwrap_or(&default);
+        let provider = draft
+            .fork
+            .as_ref()
+            .map_or(PROVIDER_CLAUDE, |fork| fork.provider.as_str());
         let catalog = store
             .catalog
             .as_ref()
-            .filter(|catalog| catalog.provider == PROVIDER_CLAUDE);
-        let (model, model_id) = resolve_model(catalog, &[draft.model.as_deref()]);
-        let (thinking, thinking_id) =
+            .filter(|catalog| catalog.provider == provider);
+        let (model, mut model_id) = resolve_model(catalog, &[draft.model.as_deref()]);
+        let (mut thinking, mut thinking_id) =
             resolve_thinking(model, &[draft.thinking_option_id.as_deref()]);
+        // A fork may name an alias or an effort the current catalogue no longer lists.
+        // Keep the source choice until the user explicitly changes it.
+        if draft.fork.is_some() {
+            if draft.model.is_some() {
+                model_id.clone_from(&draft.model);
+            }
+            if let Some(id) = &draft.thinking_option_id {
+                thinking_id = Some(id.clone());
+                if !thinking.iter().any(|choice| choice.id == *id) {
+                    thinking.push(ThinkingChoice {
+                        id: id.clone(),
+                        label: String::new(),
+                    });
+                }
+            }
+        }
         let modes = offered_modes(
             catalog
                 .map(|catalog| catalog.modes.clone())
@@ -1038,7 +1304,11 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
             .collect();
         return Some(ControlsView {
             target: ControlTarget::Draft(key),
-            provider_label: provider_label(catalog),
+            provider_label: if provider == PROVIDER_CLAUDE {
+                provider_label(catalog)
+            } else {
+                provider.to_owned()
+            },
             models: catalog
                 .map(|catalog| catalog.models.clone())
                 .unwrap_or_default(),
@@ -1150,6 +1420,7 @@ fn commit_change(config: &mut AgentConfig, change: &ConfigChange) {
         }
         ConfigChange::Mode(mode) => config.mode_id = Some(mode.clone()),
         ConfigChange::Toggle { key, value } => {
+            config.options.insert(key.clone(), (*value).into());
             if let Some(toggle) = config.toggles.iter_mut().find(|toggle| &toggle.key == key) {
                 toggle.value = *value;
             }
@@ -1406,11 +1677,14 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
     let Some(view) = controls_view(state) else {
         return;
     };
-    let requested = state
-        .compose
-        .drafts
-        .get(&key)
-        .and_then(|draft| draft.controls_model.clone());
+    let draft = state.compose.drafts.get(&key);
+    let fork = draft.and_then(|draft| draft.fork.as_deref());
+    // This desktop's catalogue and draft-controls requests are Claude-only. Other
+    // providers keep their snapshot choices and opaque options.
+    if fork.is_some_and(|setup| setup.provider != PROVIDER_CLAUDE) {
+        return;
+    }
+    let requested = draft.and_then(|draft| draft.controls_model.clone());
     if requested.as_ref() == Some(&view.model_id) {
         return;
     }
@@ -1427,10 +1701,11 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
     {
         return;
     }
-    let Some(cwd) = state
-        .selected_workspace()
-        .map(|workspace| workspace.path.clone())
-    else {
+    let Some(cwd) = fork.map(|setup| setup.cwd.clone()).or_else(|| {
+        state
+            .selected_workspace()
+            .map(|workspace| workspace.path.clone())
+    }) else {
         return;
     };
     let query = DraftControlsQuery {
@@ -1591,6 +1866,7 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
         restore_creation(state, &key, creation);
     }
     if lost_any {
+        state.reconcile_workspace_tabs();
         state.visible_error = Some(VisibleError {
             title: FAILED_TO_CREATE_AGENT.to_owned(),
             message: format!("The daemon connection was lost: {reason}"),
@@ -2063,7 +2339,14 @@ pub(crate) fn can_send(state: &State) -> bool {
     }) {
         return false;
     }
-    !state.composer.text.trim().is_empty() || attachments.is_some_and(|list| !list.is_empty())
+    !state.composer.text.trim().is_empty()
+        || attachments.is_some_and(|list| !list.is_empty())
+        || state
+            .compose
+            .drafts
+            .get(&key)
+            .and_then(|draft| draft.fork.as_ref())
+            .is_some_and(|fork| fork.history.is_some())
 }
 
 /// Sends the selected composer: a message to its agent (steering a running turn, upstream's
@@ -2193,12 +2476,18 @@ fn create_agent(
     let Some(view) = controls_view(state) else {
         return;
     };
-    let Some(cwd) = state
-        .workspaces
-        .iter()
-        .find(|workspace| workspace.id == key.workspace_id)
-        .map(|workspace| workspace.path.clone())
-    else {
+    let fork = state
+        .compose
+        .drafts
+        .get(&key)
+        .and_then(|draft| draft.fork.clone());
+    let Some(cwd) = fork.as_ref().map(|fork| fork.cwd.clone()).or_else(|| {
+        state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == key.workspace_id)
+            .map(|workspace| workspace.path.clone())
+    }) else {
         return;
     };
     let options: BTreeMap<String, bool> = state
@@ -2209,7 +2498,9 @@ fn create_agent(
             draft
                 .options
                 .iter()
-                .filter(|(option, _)| view.toggles.iter().any(|toggle| &toggle.key == *option))
+                .filter(|(option, _)| {
+                    fork.is_some() || view.toggles.iter().any(|toggle| &toggle.key == *option)
+                })
                 .map(|(option, value)| (option.clone(), *value))
                 .collect()
         })
@@ -2234,7 +2525,7 @@ fn create_agent(
             .get(&key)
             .map(|list| list.iter().map(|attachment| attachment.id).collect())
             .unwrap_or_default();
-        let fingerprint = creation_fingerprint(&request, &attachment_ids);
+        let fingerprint = creation_fingerprint(&request, &attachment_ids, fork.as_deref());
         let earlier = state
             .compose
             .creation_ids
@@ -2259,9 +2550,11 @@ fn create_agent(
             .insert(key.clone(), (fingerprint, request.agent_id.clone()));
         let prompt = request.prompt.clone();
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
-            commands
-                .send(BridgeCommand::CreateAgent(Box::new(request)))
-                .is_ok()
+            let command = match fork {
+                Some(setup) => BridgeCommand::CreateForkAgent(Box::new(request), setup),
+                None => BridgeCommand::CreateAgent(Box::new(request)),
+            };
+            commands.send(command).is_ok()
         });
         if sent {
             // Upstream's draft tab clears on submit: the prompt shows as the pending message,
@@ -2285,12 +2578,44 @@ fn create_agent(
         }
         return;
     }
-    create_mock_agent(state, tx, key, request, &view);
+    if let Some(form) = fork.and_then(|setup| setup.new_workspace) {
+        // Use the sidebar's deterministic workspace creation, then fill its new draft.
+        let project = form.project;
+        if let ActiveTab::Other(tab) = state.active_tab.clone() {
+            crate::state::close_workspace_tab(state, &tab);
+        }
+        crate::sidebar_actions::create_workspace_in_project(state, &project.id, &project.checkout);
+        let Some(created) = state
+            .selected_composer_key()
+            .filter(|draft| draft.workspace_id != key.workspace_id)
+        else {
+            return;
+        };
+        request.workspace_id.clone_from(&created.workspace_id);
+        if form.isolation == WorkspaceIsolation::Worktree
+            && let Some(workspace) = state
+                .workspaces
+                .iter_mut()
+                .find(|ws| ws.id == created.workspace_id)
+        {
+            workspace.kind = crate::state::WorkspaceKind::Worktree;
+            workspace.path = format!("/worktrees/{}", workspace.id);
+            workspace.branch = Some(workspace.id.clone());
+            request.cwd.clone_from(&workspace.path);
+        }
+        create_mock_agent(state, tx, created, request, &view);
+    } else {
+        create_mock_agent(state, tx, key, request, &view);
+    }
 }
 
 /// What a draft's creation asks for: a draft sent again with the same fingerprint asks for the
 /// same agent; an edited one is a new creation (upstream `draftCreationKey`).
-fn creation_fingerprint(request: &NewAgentRequest, attachment_ids: &[u64]) -> u64 {
+fn creation_fingerprint(
+    request: &NewAgentRequest,
+    attachment_ids: &[u64],
+    fork: Option<&ForkSetup>,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     request.workspace_id.hash(&mut hasher);
@@ -2301,6 +2626,16 @@ fn creation_fingerprint(request: &NewAgentRequest, attachment_ids: &[u64]) -> u6
     request.options.hash(&mut hasher);
     request.prompt.hash(&mut hasher);
     attachment_ids.hash(&mut hasher);
+    if let Some(setup) = fork {
+        setup.provider.hash(&mut hasher);
+        setup.options.hash(&mut hasher);
+        setup.new_workspace.hash(&mut hasher);
+        // Include the complete wire attachment, including its metadata, without retaining
+        // another copy of the conversation in the retry cache.
+        serde_json::to_vec(&setup.history)
+            .expect("serializable chat history")
+            .hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -2338,6 +2673,7 @@ fn create_mock_agent(
         provider: "Claude Code".to_owned(),
         config: AgentConfig {
             provider: PROVIDER_CLAUDE.to_owned(),
+            cwd: request.cwd.clone(),
             model: request.model.clone(),
             runtime_model: None,
             thinking_option_id: request.thinking_option_id.clone(),
@@ -2346,6 +2682,7 @@ fn create_mock_agent(
             modes: view.modes.clone(),
             toggles: view.toggles.clone(),
             usage: None,
+            ..AgentConfig::default()
         },
         activity_at: "2026-12-11T10:00:00Z".to_owned(),
         ..AgentSession::default()
@@ -2371,10 +2708,35 @@ fn create_mock_agent(
     tx.scroll_to_bottom("timeline-scroll");
 }
 
-/// A draft's agent exists: the draft is cleared, its tab closed, and the agent selected once
-/// the directory lists it, unless the user closed the draft's tab or moved to another tab
-/// meanwhile.
+/// Replace a draft in place. Follow it to its agent only if the user is still on that tab.
 pub(crate) fn agent_created(state: &mut State, workspace_id: &str, draft_id: &str, agent_id: &str) {
+    finish_creation(state, workspace_id, draft_id, workspace_id, agent_id);
+}
+
+/// Close the source draft without adding the new workspace's agent to the source tab strip.
+pub(crate) fn fork_workspace_created(
+    state: &mut State,
+    workspace_id: &str,
+    draft_id: &str,
+    created_workspace_id: &str,
+    agent_id: &str,
+) {
+    finish_creation(
+        state,
+        workspace_id,
+        draft_id,
+        created_workspace_id,
+        agent_id,
+    );
+}
+
+fn finish_creation(
+    state: &mut State,
+    workspace_id: &str,
+    draft_id: &str,
+    destination: &str,
+    agent_id: &str,
+) {
     let key = ComposerDraftKey::new(workspace_id, draft_id);
     let creation = state.compose.creating.remove(&key);
     let tab_closed = creation
@@ -2383,10 +2745,13 @@ pub(crate) fn agent_created(state: &mut State, workspace_id: &str, draft_id: &st
     if let Some(creation) = &creation {
         state.compose.drop_thumbnails(&creation.attachments);
     }
+    let draft_tab = key
+        .draft_tab_id()
+        .map(|id| state.compose.draft_tab(&key, id));
     state.clear_composer_draft(&key);
     state.compose.forget_draft(&key);
     let mut select = !tab_closed;
-    match key.draft_tab_id() {
+    match draft_tab {
         // A workspace without agents shows its draft in the agent tab: the user stayed on it
         // unless they opened another tab (or an agent) there meanwhile.
         None => {
@@ -2394,14 +2759,22 @@ pub(crate) fn agent_created(state: &mut State, workspace_id: &str, draft_id: &st
                 && state.active_tab == ActiveTab::Agent
                 && state.selected_agent().is_none();
         }
-        Some(id) => {
+        Some(tab) => {
             let active = state.selected_workspace == workspace_id
-                && state.active_tab == ActiveTab::Other(WorkspaceTab::NewAgent { id });
+                && state.active_tab == ActiveTab::Other(tab.clone());
             select &= active;
-            if let Some(tabs) = state.workspace_tabs.get_mut(workspace_id) {
-                tabs.retain(|tab| *tab != WorkspaceTab::NewAgent { id });
-                if tabs.is_empty() {
-                    state.workspace_tabs.remove(workspace_id);
+            let draft = WorkspaceTabSlot::Other(tab);
+            if let Some(tabs) = state.workspace_tabs.get_mut(workspace_id)
+                && tabs.contains(&draft)
+            {
+                if destination != workspace_id {
+                    tabs.retain(|slot| slot != &draft);
+                } else {
+                    // A retry after a lost response can already have a tab for this agent.
+                    tabs.retain(|slot| slot.agent_id() != Some(agent_id));
+                    if let Some(slot) = tabs.iter_mut().find(|slot| **slot == draft) {
+                        *slot = WorkspaceTabSlot::PendingAgent(agent_id.to_owned());
+                    }
                 }
             }
             if active {
@@ -2409,22 +2782,20 @@ pub(crate) fn agent_created(state: &mut State, workspace_id: &str, draft_id: &st
             }
         }
     }
+    state.reconcile_workspace_tabs();
     if select {
-        state.compose.pending_selection = Some((workspace_id.to_owned(), agent_id.to_owned()));
+        state.compose.pending_selection = Some((destination.to_owned(), agent_id.to_owned()));
         select_pending_agent(state);
     }
     state.sync_composer_owner();
 }
 
-/// Selects the created agent once it is listed, if its workspace is still the selected one.
+/// A workspace fork may be waiting for both the workspace and the agent to be listed.
+/// An explicit workspace or tab selection cancels the pending selection.
 pub(crate) fn select_pending_agent(state: &mut State) {
     let Some((workspace_id, agent_id)) = state.compose.pending_selection.clone() else {
         return;
     };
-    if state.selected_workspace != workspace_id {
-        state.compose.pending_selection = None;
-        return;
-    }
     let listed = state
         .workspaces
         .iter()
@@ -2451,6 +2822,7 @@ pub(crate) fn agent_create_failed(
     }
     if let Some(creation) = creation {
         restore_creation(state, &key, creation);
+        state.reconcile_workspace_tabs();
     }
     state.visible_error = Some(VisibleError {
         title: FAILED_TO_CREATE_AGENT.to_owned(),
@@ -2487,7 +2859,7 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
             .workspace_tabs
             .entry(key.workspace_id.clone())
             .or_default();
-        let tab = WorkspaceTab::NewAgent { id };
+        let tab = WorkspaceTabSlot::Other(state.compose.draft_tab(key, id));
         if !tabs.contains(&tab) {
             tabs.push(tab);
         }
@@ -2736,6 +3108,10 @@ pub(crate) fn mock_agent_config(thinking: &str, fast: bool, ultracode: bool) -> 
     let model = "claude-opus-5-5";
     AgentConfig {
         provider: PROVIDER_CLAUDE.to_owned(),
+        options: BTreeMap::from([
+            ("fast_mode".to_owned(), fast.into()),
+            ("ultracode".to_owned(), ultracode.into()),
+        ]),
         model: Some(model.to_owned()),
         runtime_model: Some(model.to_owned()),
         thinking_option_id: Some(thinking.to_owned()),
@@ -2758,6 +3134,7 @@ pub(crate) fn mock_agent_config(thinking: &str, fast: bool, ultracode: bool) -> 
             max_tokens: 1_000_000,
             cost_micros: Some(3_420_000),
         }),
+        ..AgentConfig::default()
     }
 }
 

@@ -9,7 +9,7 @@ use rune::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Mods, Runtime};
 use super::*;
 use crate::state::{
     ConnectionStatus, PluginRuntimeSnapshot, close_workspace_tab, open_new_agent_tab,
-    select_workspace_tab,
+    open_plugin_panel_tab, select_workspace_tab,
 };
 use crate::view;
 
@@ -36,6 +36,405 @@ fn drain(received: &Receiver<BridgeCommand>) -> Vec<BridgeCommand> {
 
 fn view_of(state: &State) -> ControlsView {
     controls_view(state).expect("the selected composer has controls")
+}
+
+fn fork_history() -> TextAttachment {
+    serde_json::from_value(serde_json::json!({
+        "type": "text", "mimeType": "text/plain", "contextKind": "chat_history",
+        "title": "Chat history", "text": "<chat-history-summary>private</chat-history-summary>"
+    }))
+    .expect("fork attachment")
+}
+
+#[test]
+fn fork_tab_seeds_before_controls_and_keeps_its_history_on_retry() {
+    let (mut state, received) = live_state();
+    let source = state.selected_workspace.clone();
+    let before = state.selected_workspace_tabs().to_vec();
+    let mut config = mock_agent_config("high", true, false);
+    config.cwd = "/repo/subdirectory".to_owned();
+    config.mode_id = Some("plan".to_owned());
+    config.runtime_model = Some("runtime-override".to_owned());
+    config
+        .options
+        .insert("opaque".to_owned(), serde_json::json!({"key": "value"}));
+    open_fork_draft(&mut state, &source, config.clone(), fork_history(), false);
+    let key = state.selected_composer_key().unwrap();
+    let tabs = state.selected_workspace_tabs();
+    assert_eq!(&tabs[..before.len()], before);
+    assert_eq!(
+        tabs.last(),
+        Some(&WorkspaceTabSlot::Other(WorkspaceTab::NewAgent {
+            id: key.draft_tab_id().unwrap()
+        }))
+    );
+    assert!(
+        matches!(drain(&received).as_slice(), [BridgeCommand::FetchDraftControls(query)]
+        if query.cwd == config.cwd && query.model == config.model && query.mode_id == config.mode_id
+            && query.thinking_option_id == config.thinking_option_id)
+    );
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|element| element.key.as_deref()
+        == Some("composer-chat-history-attachment-pill")
+        && element.label.as_deref() == Some("Chat history")));
+    assert!(can_send(&rt.state));
+    rt.update(|state, _| {
+        toggle_option(state, "fast_mode");
+        state
+            .selected_composer_mut()
+            .replace_text("continue".to_owned());
+    });
+    let mut sent_id = None;
+    for attempt in 0..2 {
+        rt.update(submit);
+        let commands = drain(&received);
+        let [BridgeCommand::CreateForkAgent(request, setup)] = commands.as_slice() else {
+            panic!("expected fork command, got {commands:?}");
+        };
+        assert!(setup.new_workspace.is_none());
+        assert_eq!(setup.history, Some(fork_history()));
+        assert_eq!(setup.options["opaque"], config.options["opaque"]);
+        assert!(!request.options["fast_mode"]);
+        assert_eq!(request.prompt, "continue");
+        assert!(!format!("{commands:?}").contains("private"));
+        if let Some(ref id) = sent_id {
+            assert_eq!(&request.agent_id, id);
+        } else {
+            sent_id = Some(request.agent_id.clone());
+        }
+        if attempt == 0 {
+            rt.update(|state, _| {
+                agent_create_failed(
+                    state,
+                    &key.workspace_id,
+                    &key.agent_id,
+                    "offline".to_owned(),
+                    false,
+                )
+            });
+        }
+    }
+}
+
+#[test]
+fn fork_uses_runtime_fallbacks_without_a_catalogue() {
+    let (mut state, _received) = live_state();
+    state.compose.catalog = None;
+    let source = state.selected_workspace.clone();
+    let mut snapshot = snapshot_with_usage(serde_json::Value::Null);
+    snapshot.model = paseo_protocol::RequiredNullable::null();
+    snapshot.runtime_info = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider":"claude", "sessionId":null, "model":"runtime-model", "modeId":"plan",
+            "thinkingOptionId":"high"
+        }))
+        .unwrap(),
+    );
+    let config = crate::bridge_composer::agent_config(&snapshot);
+    open_fork_draft(&mut state, &source, config, fork_history(), false);
+    let view = view_of(&state);
+    assert_eq!(view.mode_id.as_deref(), Some("plan"));
+    assert_eq!(view.model_id.as_deref(), Some("runtime-model"));
+    assert_eq!(view.thinking_id.as_deref(), Some("high"));
+    snapshot.current_mode_id =
+        paseo_protocol::RequiredNullable::value(BYPASS_PERMISSIONS.to_owned());
+    let config = crate::bridge_composer::agent_config(&snapshot);
+    open_fork_draft(&mut state, &source, config, fork_history(), false);
+    assert_eq!(view_of(&state).mode_id, None);
+}
+
+#[test]
+fn fork_workspace_submits_source_checkout_and_selects_destination_in_either_order() {
+    for listed_first in [false, true] {
+        let (mut state, received) = live_state();
+        let source = state.selected_workspace.clone();
+        let before = state.selected_workspace_tabs().to_vec();
+        let config = AgentConfig {
+            provider: "codex".to_owned(),
+            cwd: "/checkout/nested".to_owned(),
+            project: Some(ForkProject {
+                id: "project".to_owned(),
+                name: "Project".to_owned(),
+                checkout: "/checkout".to_owned(),
+                is_git: true,
+                branch: Some("topic".to_owned()),
+            }),
+            runtime_model: Some("runtime".to_owned()),
+            runtime_thinking_option_id: Some("high".to_owned()),
+            ..AgentConfig::default()
+        };
+        open_fork_draft(&mut state, &source, config.clone(), fork_history(), true);
+        assert!(drain(&received).is_empty());
+        let key = state.selected_composer_key().unwrap();
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert!(rt.find("fork-workspace-source").is_some());
+        assert!(rt.find("new-workspace-form").is_some());
+        assert!(rt.find("workspace-tabs").is_none());
+        assert!(rt.find("composer-chat-history-attachment-pill").is_some());
+        if listed_first {
+            rt.click("new-workspace-worktree");
+        }
+        rt.update(|state, _| {
+            state
+                .selected_composer_mut()
+                .replace_text("new workspace".to_owned())
+        });
+        rt.update(submit);
+        let commands = drain(&received);
+        let [BridgeCommand::CreateForkAgent(request, setup)] = commands.as_slice() else {
+            panic!("expected one workspace submission, got {commands:?}");
+        };
+        assert_eq!(request.prompt, "new workspace");
+        assert_eq!(request.cwd, config.cwd);
+        assert_eq!(request.model, config.runtime_model);
+        assert_eq!(
+            request.thinking_option_id,
+            config.runtime_thinking_option_id
+        );
+        assert_eq!(setup.provider, config.provider);
+        assert_eq!(setup.history, Some(fork_history()));
+        let form = setup.new_workspace.as_ref().unwrap();
+        assert_eq!(Some(&form.project), config.project.as_ref());
+        assert_eq!(
+            form.isolation,
+            if listed_first {
+                WorkspaceIsolation::Worktree
+            } else {
+                WorkspaceIsolation::Directory
+            }
+        );
+        let list = |state: &mut State, _: &mut Tx| {
+            let mut directory = state.workspaces.clone();
+            directory.push(crate::state::Workspace {
+                id: "new-workspace".to_owned(),
+                agents: vec![AgentSession {
+                    id: "new-agent".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            state.replace_live_workspaces(directory);
+            select_pending_agent(state);
+        };
+        if listed_first {
+            rt.update(list);
+        }
+        rt.update(|state, _| {
+            fork_workspace_created(state, &source, &key.agent_id, "new-workspace", "new-agent")
+        });
+        if !listed_first {
+            rt.update(list);
+        }
+        assert_eq!(rt.state.workspace_tabs[&source], before);
+        assert_eq!(rt.state.selected_workspace, "new-workspace");
+        assert_eq!(rt.state.selected_agent, "new-agent");
+        assert!(!rt.state.compose.drafts.contains_key(&key));
+    }
+}
+
+#[test]
+fn fork_workspace_retry_tracks_the_source_settings_and_history() {
+    let (mut state, received) = live_state();
+    let source = state.selected_workspace.clone();
+    let mut config = mock_agent_config("high", true, false);
+    config
+        .options
+        .insert("opaque".to_owned(), serde_json::json!({"mode":"one"}));
+    open_fork_draft(&mut state, &source, config, fork_history(), true);
+    let key = state.selected_composer_key().unwrap();
+    state
+        .selected_composer_mut()
+        .replace_text("continue".to_owned());
+    drain(&received);
+    let mut rt = runtime(state);
+    let attempt = |rt: &mut Runtime<State>| {
+        rt.update(submit);
+        let commands = drain(&received);
+        let [BridgeCommand::CreateForkAgent(request, setup)] = commands.as_slice() else {
+            panic!("expected one workspace submission, got {commands:?}");
+        };
+        assert_eq!(request.prompt, "continue");
+        assert!(setup.new_workspace.is_some());
+        rt.update(|state, _| {
+            agent_create_failed(state, &source, &key.agent_id, "retry".to_owned(), false);
+        });
+        rt.frame(0.0);
+        request.agent_id.clone()
+    };
+    let initial = attempt(&mut rt);
+    assert_eq!(initial, attempt(&mut rt));
+    rt.click("new-workspace-worktree");
+    let worktree = attempt(&mut rt);
+    assert_ne!(worktree, initial);
+    assert_eq!(worktree, attempt(&mut rt));
+    rt.update(|state, _| {
+        let setup = state
+            .compose
+            .drafts
+            .get_mut(&key)
+            .unwrap()
+            .fork
+            .as_mut()
+            .unwrap();
+        setup
+            .options
+            .insert("opaque".to_owned(), serde_json::json!({"mode":"two"}));
+    });
+    let changed_options = attempt(&mut rt);
+    assert_ne!(changed_options, worktree);
+    rt.update(|state, _| {
+        let setup = state
+            .compose
+            .drafts
+            .get_mut(&key)
+            .unwrap()
+            .fork
+            .as_mut()
+            .unwrap();
+        setup.history.as_mut().unwrap().text.push('!');
+    });
+    let changed_history = attempt(&mut rt);
+    assert_ne!(changed_history, changed_options);
+    rt.click("composer-chat-history-remove");
+    let removed = attempt(&mut rt);
+    assert_ne!(removed, changed_history);
+    assert_eq!(removed, attempt(&mut rt));
+    let setup = rt.state.compose.drafts[&key].fork.as_ref().unwrap();
+    assert!(setup.history.is_none());
+    assert_eq!(
+        setup.new_workspace.as_ref().unwrap().isolation,
+        WorkspaceIsolation::Worktree
+    );
+}
+
+#[test]
+fn fork_workspace_form_is_shared_with_sidebar_and_limits_non_git_sources() {
+    let (state, received) = live_state();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("sidebar-new-workspace-checkout");
+    assert!(rt.find("new-workspace-form").is_some());
+    assert!(rt.find("new-workspace-worktree").is_some());
+    assert!(rt.find("composer-chat-history-attachment-pill").is_none());
+    assert!(
+        !drain(&received)
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::CreateWorkspace { .. }))
+    );
+    rt.click("new-workspace-close");
+    assert!(rt.find("workspace-tabs").is_some());
+    rt.update(|state, _| {
+        let source = state.selected_workspace.clone();
+        let mut config = mock_agent_config("high", false, false);
+        config.cwd = "/plain".to_owned();
+        config.project = Some(ForkProject {
+            id: "local".to_owned(),
+            name: "Plain".to_owned(),
+            checkout: String::new(),
+            is_git: false,
+            branch: None,
+        });
+        open_fork_draft(state, &source, config, fork_history(), true);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("new-workspace-form").is_some());
+    assert!(rt.find("new-workspace-worktree").is_none());
+    let key = rt.state.selected_composer_key().unwrap();
+    let setup = rt.state.compose.drafts[&key].fork.as_ref().unwrap();
+    assert_eq!(
+        setup.new_workspace.as_ref().unwrap().project.checkout,
+        "/plain"
+    );
+}
+
+#[test]
+fn fork_workspace_and_sidebar_worktree_drafts_leave_the_source_untouched() {
+    for fork in [false, true] {
+        let mut state = State::default();
+        let source = state.selected_workspace.clone();
+        let workspace = state
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == source)
+            .unwrap();
+        workspace.kind = crate::state::WorkspaceKind::Worktree;
+        workspace.path = "/worktrees/source".to_owned();
+        let before = workspace.clone();
+        if fork {
+            open_fork_draft(
+                &mut state,
+                &source,
+                mock_agent_config("high", false, false),
+                fork_history(),
+                true,
+            );
+        }
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        if !fork {
+            rt.click("sidebar-new-workspace");
+        }
+        let key = rt.state.selected_composer_key().unwrap();
+        let form = rt.state.compose.drafts[&key]
+            .fork
+            .as_ref()
+            .unwrap()
+            .new_workspace
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            form.project.checkout,
+            if fork {
+                &before.path
+            } else {
+                &before.project_root_path
+            }
+            .as_str()
+        );
+        rt.click("new-workspace-worktree");
+        rt.update(|state, _| {
+            state
+                .selected_composer_mut()
+                .replace_text("start".to_owned())
+        });
+        rt.update(submit);
+        let created = rt.state.selected_workspace().unwrap();
+        assert_eq!(created.kind, crate::state::WorkspaceKind::Worktree);
+        assert_ne!(created.path, before.path);
+        assert_eq!(created.agents.len(), 1);
+        assert!(rt.state.workspaces.contains(&before));
+        assert!(!rt.state.compose.drafts.contains_key(&key));
+    }
+}
+
+#[test]
+fn fork_history_can_be_removed_without_losing_the_workspace_destination() {
+    let (mut state, received) = live_state();
+    let source = state.selected_workspace.clone();
+    open_fork_draft(
+        &mut state,
+        &source,
+        mock_agent_config("high", false, false),
+        fork_history(),
+        true,
+    );
+    drain(&received);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("composer-chat-history-remove");
+    assert!(!can_send(&rt.state));
+    rt.update(|state, _| {
+        state
+            .selected_composer_mut()
+            .replace_text("fresh".to_owned())
+    });
+    rt.update(submit);
+    assert!(
+        matches!(drain(&received).as_slice(), [BridgeCommand::CreateForkAgent(_, setup)]
+        if setup.new_workspace.is_some() && setup.history.is_none())
+    );
 }
 
 #[test]
@@ -609,7 +1008,7 @@ fn a_draft_closed_while_creating_reopens_when_the_creation_fails() {
     assert!(
         !state
             .selected_workspace_tabs()
-            .contains(&WorkspaceTab::NewAgent { id })
+            .contains(&WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }))
     );
     assert!(state.compose.creating[&key].tab_closed);
 
@@ -624,7 +1023,7 @@ fn a_draft_closed_while_creating_reopens_when_the_creation_fails() {
     assert!(
         state
             .selected_workspace_tabs()
-            .contains(&WorkspaceTab::NewAgent { id })
+            .contains(&WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }))
     );
     assert_eq!(state.active_tab, ActiveTab::Agent);
     select_workspace_tab(&mut state, &WorkspaceTab::NewAgent { id });
@@ -651,7 +1050,7 @@ fn a_draft_closed_while_creating_reopens_when_the_connection_drops() {
     assert!(
         state
             .selected_workspace_tabs()
-            .contains(&WorkspaceTab::NewAgent { id })
+            .contains(&WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }))
     );
     select_workspace_tab(&mut state, &WorkspaceTab::NewAgent { id });
     assert_eq!(state.composer.text, "keep me");
@@ -696,8 +1095,177 @@ fn an_agent_created_from_a_closed_or_left_draft_is_not_selected() {
     assert!(
         !state
             .selected_workspace_tabs()
-            .contains(&WorkspaceTab::NewAgent { id: left_id })
+            .contains(&WorkspaceTabSlot::Other(WorkspaceTab::NewAgent {
+                id: left_id
+            }))
     );
+}
+
+#[test]
+fn workspace_tabs_seed_by_creation_time_then_id_and_ignore_completion_and_title() {
+    let mut first = snapshot_with_usage(serde_json::Value::Null);
+    first.id = "z".to_owned();
+    first.created_at = "2026-01-01T08:59:59+09:00".to_owned();
+    let mut second = snapshot_with_usage(serde_json::Value::Null);
+    second.id = "a".to_owned();
+    let mut third = second.clone();
+    third.id = "b".to_owned();
+    let mut workspace = crate::state::Workspace {
+        id: "ws".to_owned(),
+        agents: crate::bridge::workspace_agents("ws", vec![&third, &first, &second]),
+        ..Default::default()
+    };
+    workspace.agents[2].status = AgentStatus::Streaming;
+    workspace.agents[2].turn_open = true;
+    let (mut state, _received) = live_state();
+    state.replace_live_workspaces(vec![workspace.clone()]);
+    let expected = ["z", "a", "b"].map(|id| WorkspaceTabSlot::Agent(id.to_owned()));
+    assert_eq!(state.selected_workspace_tabs(), expected);
+    select_agent(&mut state, "ws", "b");
+
+    workspace.agents[2].title = "A generated title".to_owned();
+    workspace.agents[2].status = AgentStatus::Idle;
+    workspace.agents[2].turn_open = false;
+    workspace.agents.rotate_right(1);
+    state.replace_live_workspaces(vec![workspace]);
+    assert_eq!(state.selected_workspace_tabs(), expected);
+    assert_eq!(state.selected_agent().unwrap().title, "A generated title");
+}
+
+#[test]
+fn workspace_tabs_append_after_panels_and_prune_only_departed_agents() {
+    let (mut state, _received) = live_state();
+    open_new_agent_tab(&mut state);
+    open_plugin_panel_tab(&mut state, "local-example", "counter");
+    let active = state.active_tab.clone();
+    let mut expected = state.selected_workspace_tabs().to_vec();
+    let mut directory = state.workspaces.clone();
+    directory[0].agents.insert(
+        0,
+        AgentSession {
+            id: "earlier".to_owned(),
+            ..Default::default()
+        },
+    );
+    state.replace_live_workspaces(directory.clone());
+    expected.push(WorkspaceTabSlot::Agent("earlier".to_owned()));
+    assert_eq!(state.selected_workspace_tabs(), expected);
+    assert_eq!(state.active_tab, active);
+    directory[0]
+        .agents
+        .retain(|agent| agent.id != "agent-review");
+    state.replace_live_workspaces(directory);
+    expected.remove(1);
+    assert_eq!(state.selected_workspace_tabs(), expected);
+    assert_eq!(state.active_tab, active);
+    assert_eq!(state.selected_agent, "agent-claude");
+}
+
+#[test]
+fn workspace_tabs_replace_a_draft_in_place_in_either_event_order() {
+    use crate::bridge::BridgeEvent;
+
+    for upsert_first in [true, false] {
+        let (mut state, _received) = live_state();
+        let (feed, events) = channel();
+        state.bridge_events = Some(events);
+        open_plugin_panel_tab(&mut state, "local-example", "counter");
+        open_new_agent_tab(&mut state);
+        let key = state.selected_composer_key().unwrap();
+        let draft = WorkspaceTab::NewAgent {
+            id: key.draft_tab_id().unwrap(),
+        };
+        open_new_agent_tab(&mut state);
+        select_workspace_tab(&mut state, &draft);
+        state
+            .compose
+            .creating
+            .insert(key.clone(), Creation::default());
+        let mut expected = state.selected_workspace_tabs().to_vec();
+        let mut directory = state.workspaces.clone();
+        directory[0].agents.insert(
+            0,
+            AgentSession {
+                id: "created".to_owned(),
+                title: "A".to_owned(),
+                ..Default::default()
+            },
+        );
+        let upsert = BridgeEvent::Directory {
+            workspaces: directory.clone(),
+        };
+        let response = BridgeEvent::AgentCreated {
+            workspace_id: key.workspace_id,
+            draft_id: key.agent_id,
+            agent_id: "created".to_owned(),
+        };
+        let mut rt = runtime(state);
+        let poll = |rt: &mut Runtime<State>, event| {
+            feed.send(event).unwrap();
+            rt.update(|state, tx| {
+                crate::live::poll(state, 0.0, tx);
+            });
+        };
+        if upsert_first {
+            poll(&mut rt, upsert);
+            assert_eq!(
+                rt.state.selected_workspace_tabs(),
+                expected,
+                "no duplicate while creating"
+            );
+            poll(&mut rt, response);
+        } else {
+            poll(&mut rt, response);
+            let workspaces = rt.state.workspaces.clone();
+            poll(&mut rt, BridgeEvent::Directory { workspaces });
+            assert_eq!(
+                rt.state.selected_workspace_tabs()[3],
+                WorkspaceTabSlot::PendingAgent("created".to_owned())
+            );
+            rt.frame(0.0);
+            assert!(rt.find("tab-created").is_some());
+            assert!(rt.find("pending-agent").is_some());
+            assert!(rt.state.selected_composer_key().is_none());
+            poll(&mut rt, upsert);
+        }
+        poll(
+            &mut rt,
+            BridgeEvent::Directory {
+                workspaces: directory,
+            },
+        );
+        expected[3] = WorkspaceTabSlot::Agent("created".to_owned());
+        assert_eq!(rt.state.selected_workspace_tabs(), expected);
+        assert_eq!(rt.state.selected_agent, "created");
+        assert_eq!(rt.state.active_tab, ActiveTab::Agent);
+        rt.frame(0.0);
+        let x = |key| rt.presented(key).unwrap().0[0];
+        assert!(x("tab-plugin-local-example-counter") < x("tab-created"));
+        assert!(x("tab-created") < x("tab-new-agent-2"));
+    }
+}
+
+#[test]
+fn workspace_tabs_a_late_create_response_reuses_the_draft_without_stealing_focus() {
+    let (mut state, _received) = live_state();
+    open_new_agent_tab(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    open_plugin_panel_tab(&mut state, "local-example", "counter");
+    let active = state.active_tab.clone();
+    let mut expected = state.selected_workspace_tabs().to_vec();
+    // A lost response can leave the newly listed agent open after the request times out.
+    let mut directory = state.workspaces.clone();
+    directory[0].agents.push(AgentSession {
+        id: "retry".to_owned(),
+        ..Default::default()
+    });
+    state.replace_live_workspaces(directory);
+    assert_eq!(state.selected_workspace_tabs().len(), expected.len() + 1);
+    agent_created(&mut state, &key.workspace_id, &key.agent_id, "retry");
+    expected[2] = WorkspaceTabSlot::Agent("retry".to_owned());
+    assert_eq!(state.selected_workspace_tabs(), expected);
+    assert_eq!(state.active_tab, active);
+    assert_eq!(state.selected_agent, "agent-claude");
 }
 
 /// The live state with a workspace without agents selected, showing its draft composer.

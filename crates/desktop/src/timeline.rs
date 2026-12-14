@@ -13,6 +13,7 @@
 //! summary row (`tool-calls/detail-level/grouping.ts`) and the footer under a finished turn
 //! (`agent-stream/turn-footer.tsx`).
 
+use paseo_protocol::{AgentMetric, AgentTimelineCursor};
 use rune::LocalTime;
 
 use crate::sidebar_model::iso_millis;
@@ -348,6 +349,8 @@ pub(crate) fn humanize_tool_name(name: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextPart {
     pub covers: Vec<(u64, u64)>,
+    /// Keep a projected chunk's cursor intact if a history read later splits the reply.
+    pub seq_end: Option<u64>,
     pub len: usize,
 }
 
@@ -362,7 +365,10 @@ impl TextPart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelinePosition {
     pub epoch: String,
+    /// The stable row anchor (`seqStart`).
     pub seq: u64,
+    /// Latest update of the row (`seqEnd`), used for the inclusive fork cursor.
+    pub seq_end: u64,
     /// The inclusive stream seq ranges a row stands for (a projected history row or a folded
     /// live row can merge several); empty when the row stands for `seq` alone.
     pub covers: Vec<(u64, u64)>,
@@ -425,14 +431,16 @@ pub struct TimelineEntry {
     pub body: String,
     /// The time of day the row arrived, for display.
     pub time: String,
-    /// The row is still arriving (a running tool call, a mock reply).
+    /// The row is still arriving (a live thought, a running tool call, a mock reply).
     pub streaming: bool,
     /// Where a daemon row sits in the agent's timeline; `None` for local or unsequenced rows.
-    pub position: Option<TimelinePosition>,
+    pub position: Option<Box<TimelinePosition>>,
     /// The wire timestamp (ISO-8601) of the row's latest update, when known.
     pub timestamp: Option<String>,
     /// The turn the row belongs to (upstream `turnId`), when the daemon says.
     pub turn_id: Option<String>,
+    /// The provider's ordered, formatted rows on the turn's footer anchor.
+    pub turn_metrics: Vec<AgentMetric>,
     /// The provider's message id of an assistant chunk.
     pub message_id: Option<String>,
     /// A tool call row's call.
@@ -478,9 +486,10 @@ impl TimelineEntry {
     fn text_parts(&self) -> Vec<TextPart> {
         if self.parts.is_empty() {
             vec![TextPart {
+                seq_end: self.position.as_ref().map(|position| position.seq_end),
                 covers: self
                     .position
-                    .as_ref()
+                    .as_deref()
                     .map(TimelinePosition::ranges)
                     .unwrap_or_default(),
                 len: self.body.len(),
@@ -490,10 +499,53 @@ impl TimelineEntry {
         }
     }
 
+    /// A projected replacement or a replay can omit metadata already supplied by the other
+    /// source. Keep it on the same row, including an id learned only from the live stream.
+    fn keep_identity(&mut self, previous: &Self) {
+        if self.kind != previous.kind {
+            return;
+        }
+        if self.message_id.is_none() {
+            self.message_id.clone_from(&previous.message_id);
+        }
+        if self.turn_id.is_none() {
+            self.turn_id.clone_from(&previous.turn_id);
+        }
+    }
+
+    fn keep_metadata(&mut self, previous: &Self) {
+        if self.kind != previous.kind {
+            return;
+        }
+        self.keep_identity(previous);
+        if self.kind == TimelineKind::Reasoning
+            && let (Some(read), Some(shown)) = (&self.position, &previous.position)
+            && read.seq_end == shown.seq_end
+        {
+            self.streaming |= previous.streaming;
+        }
+        if self.turn_metrics.is_empty() {
+            self.turn_metrics.clone_from(&previous.turn_metrics);
+        }
+    }
+
+    /// Fold another update into the same row without moving the row's anchor.
+    fn advance(&mut self, update: &mut Self) {
+        if let (Some(current), Some(incoming)) = (&mut self.position, &update.position) {
+            current.seq_end = current.seq_end.max(incoming.seq_end);
+            let mut covers = current.ranges();
+            covers.extend(incoming.ranges());
+            current.covers = union_ranges(covers);
+        }
+        if !update.turn_metrics.is_empty() {
+            self.turn_metrics = std::mem::take(&mut update.turn_metrics);
+        }
+    }
+
     /// Every seq the row stands for.
     fn ranges(&self) -> Vec<(u64, u64)> {
         self.position
-            .as_ref()
+            .as_deref()
             .map(TimelinePosition::ranges)
             .unwrap_or_default()
     }
@@ -523,18 +575,13 @@ fn normalize_chunk(entry: &mut TimelineEntry) -> bool {
 
 /// Appends `chunk`'s text (and every seq it stands for) to `target`. The parts grow in place
 /// and the coverage joins only the chunk's seqs, so folding a long reply stays linear.
-fn join_text(target: &mut TimelineEntry, chunk: TimelineEntry) {
+fn join_text(target: &mut TimelineEntry, mut chunk: TimelineEntry) {
     if target.parts.is_empty() {
         target.parts = target.text_parts();
     }
     let added = chunk.text_parts();
     target.body.push_str(&chunk.body);
-    if let Some(position) = target.position.as_mut() {
-        // A row's coverage is always the union of its parts' (here, of its ranges).
-        let mut covers = position.ranges();
-        covers.extend(added.iter().flat_map(|part| part.covers.iter().copied()));
-        position.covers = union_ranges(covers);
-    }
+    target.advance(&mut chunk);
     target.parts.extend(added);
     if chunk.timestamp.is_some() {
         target.timestamp = chunk.timestamp;
@@ -553,18 +600,16 @@ fn join_text(target: &mut TimelineEntry, chunk: TimelineEntry) {
 
 /// Folds an earlier update of the same tool call under `target`: `target`'s fields win where
 /// it has them, and its id, position, title and times stay, gaining the earlier seqs.
-fn underlay_tool(target: &mut TimelineEntry, earlier: TimelineEntry) {
-    let ranges = earlier.ranges();
+fn underlay_tool(target: &mut TimelineEntry, mut earlier: TimelineEntry) {
+    if !target.turn_metrics.is_empty() {
+        earlier.turn_metrics.clear();
+    }
+    target.advance(&mut earlier);
     if let (Some(newer), Some(older)) = (target.tool.take(), earlier.tool) {
         let merged = older.merged(*newer);
         target.body = tool_body(merged.status);
         target.streaming = merged.status == ToolStatus::Running;
         target.tool = Some(Box::new(merged));
-    }
-    if let Some(position) = target.position.as_mut() {
-        let mut covers = position.ranges();
-        covers.extend(ranges);
-        position.covers = union_ranges(covers);
     }
     if target.timestamp.is_none() {
         target.timestamp = earlier.timestamp;
@@ -575,19 +620,14 @@ fn underlay_tool(target: &mut TimelineEntry, earlier: TimelineEntry) {
 }
 
 /// Folds a later update of the same tool call into `target`.
-fn join_tool(target: &mut TimelineEntry, update: TimelineEntry) {
-    let ranges = update.ranges();
+fn join_tool(target: &mut TimelineEntry, mut update: TimelineEntry) {
+    target.advance(&mut update);
     if let (Some(existing), Some(incoming)) = (target.tool.take(), update.tool) {
         let merged = existing.merged(*incoming);
         target.body = tool_body(merged.status);
         target.streaming = merged.status == ToolStatus::Running;
         target.title = update.title;
         target.tool = Some(Box::new(merged));
-    }
-    if let Some(position) = target.position.as_mut() {
-        let mut covers = position.ranges();
-        covers.extend(ranges);
-        position.covers = union_ranges(covers);
     }
     if update.timestamp.is_some() {
         target.timestamp = update.timestamp;
@@ -599,18 +639,13 @@ fn join_tool(target: &mut TimelineEntry, update: TimelineEntry) {
 
 /// Folds another row of the same compaction into the marker `target`: the marker is done once
 /// either says so, and `target` keeps its id, place and time, gaining `update`'s seqs.
-fn join_compaction(target: &mut TimelineEntry, update: TimelineEntry) {
+fn join_compaction(target: &mut TimelineEntry, mut update: TimelineEntry) {
     if let (Some(shown), Some(incoming)) = (target.compaction(), update.compaction()) {
         let merged = shown.merged(incoming);
         target.marker = Some(TimelineMarker::Compaction(merged));
         target.body = merged.label();
     }
-    let ranges = update.ranges();
-    if let Some(position) = target.position.as_mut() {
-        let mut covers = position.ranges();
-        covers.extend(ranges);
-        position.covers = union_ranges(covers);
-    }
+    target.advance(&mut update);
     if target.timestamp.is_none() {
         target.timestamp = update.timestamp;
     }
@@ -656,6 +691,7 @@ fn assistant_target(rows: &[TimelineEntry], chunk: &TimelineEntry, live: bool) -
     let last_row = &rows[last];
     if last_row.kind == TimelineKind::Assistant
         && last_row.tool.is_none()
+        && continues_turn(last_row, chunk)
         && (chunk.message_id.is_none() || last_row.message_id == chunk.message_id)
     {
         return Some(last);
@@ -692,6 +728,14 @@ fn assistant_target(rows: &[TimelineEntry], chunk: &TimelineEntry, live: bool) -
 /// continue a message a steering prompt interrupted.
 fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
     if let Some(existing) = rows.iter_mut().find(|existing| existing.id == entry.id) {
+        if live
+            && let (Some(shown), Some(incoming)) = (&existing.tool, &entry.tool)
+            && shown.call_id == incoming.call_id
+        {
+            join_tool(existing, entry);
+            return;
+        }
+        entry.keep_metadata(existing);
         *existing = entry;
         return;
     }
@@ -765,9 +809,50 @@ fn coalesce(rows: &mut Vec<TimelineEntry>) {
     }
 }
 
+/// Upstream `finalizeActiveThoughts`: a permission request, attention event or turn
+/// boundary can settle a trailing thought even before the agent stops running.
+pub(crate) fn finalize_active_thought(rows: &mut [TimelineEntry]) {
+    if let Some(last) = rows.last_mut()
+        && last.kind == TimelineKind::Reasoning
+    {
+        last.streaming = false;
+    }
+}
+
 /// Appends or folds one live row the daemon streamed.
-pub fn apply_live_row(rows: &mut Vec<TimelineEntry>, entry: TimelineEntry) {
-    fold(rows, entry, true);
+pub fn apply_live_row(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry) {
+    // A late live event can already be included in a projected history row. Never append the
+    // text twice or replace a whole projection with just one of its chunks.
+    if entry.is_text()
+        && let Some(at) = &entry.position
+        && let Some(shown) = rows.iter_mut().find(|row| {
+            row.kind == entry.kind
+                && row
+                    .position
+                    .as_ref()
+                    .is_some_and(|position| position.covers(&at.epoch, at.seq))
+        })
+    {
+        shown.keep_identity(&entry);
+        if !entry.turn_metrics.is_empty() {
+            shown.turn_metrics = entry.turn_metrics;
+        }
+        return;
+    }
+    if entry.kind == TimelineKind::Reasoning {
+        entry.streaming = true;
+    } else {
+        // A tool update can fold into an earlier row, leaving the thought at the tail.
+        finalize_active_thought(rows);
+    }
+    let metrics = std::mem::take(&mut entry.turn_metrics);
+    if metrics.is_empty() {
+        fold(rows, entry, true);
+    } else {
+        let turn_id = entry.turn_id.clone();
+        fold(rows, entry, true);
+        stamp_completed_turn_metrics(rows, turn_id.as_deref(), metrics);
+    }
     cap(rows);
 }
 
@@ -790,6 +875,13 @@ fn keep_parts(mut row: TimelineEntry, keep: &[bool]) -> Option<TimelineEntry> {
     }
     let anchor = parts.iter().filter_map(TextPart::anchor).min();
     if let (Some(position), Some(anchor)) = (row.position.as_mut(), anchor) {
+        if let Some(end) = parts.iter().filter_map(|part| part.seq_end).max()
+            && position.seq_end != end
+        {
+            position.seq_end = end;
+            // Only the run with the last chunk keeps the completed turn's metrics.
+            row.turn_metrics.clear();
+        }
         if anchor != position.seq {
             let suffix = format!("-{}", position.seq);
             row.id = match row.id.strip_suffix(&suffix) {
@@ -869,6 +961,14 @@ fn against_history(
         (&history, &existing.position),
         (Some(history), Some(shown)) if history.epoch == shown.epoch
     );
+    if let (Some(history), Some(shown)) = (&history, &existing.position) {
+        if history.covers(&shown.epoch, shown.seq_end) {
+            entry.keep_metadata(&existing);
+        } else if history.covers(&shown.epoch, shown.seq) {
+            // A new prefix without a message id must still rejoin the retained suffix.
+            entry.keep_identity(&existing);
+        }
+    }
     if let Some(history) = history.as_ref().filter(|_| same_epoch)
         && existing.is_text()
         && !existing.parts.is_empty()
@@ -901,6 +1001,9 @@ fn against_history(
         });
     if !replaced {
         return vec![existing];
+    }
+    if same_epoch {
+        entry.keep_metadata(&existing);
     }
     let beyond = history.as_ref().is_some_and(|history| {
         same_epoch && TimelinePosition::covers_beyond(&existing.ranges(), history)
@@ -969,9 +1072,12 @@ fn keep_settled_status(entry: &mut TimelineEntry, shown: &TimelineEntry) {
 /// afterwards, and the newest rows are kept when the merged timeline exceeds its cap.
 pub fn merge_history(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>) {
     let mut unique: Vec<TimelineEntry> = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for mut entry in entries {
         match unique.iter_mut().find(|read| read.id == entry.id) {
-            Some(read) => *read = entry,
+            Some(read) => {
+                entry.keep_metadata(read);
+                *read = entry;
+            }
             None => unique.push(entry),
         }
     }
@@ -1160,6 +1266,47 @@ fn continues_turn(previous: &TimelineEntry, next: &TimelineEntry) -> bool {
     }
 }
 
+/// Upstream `findTurnFooterSource`: the last assistant reply, or a trailing tool call.
+fn footer_anchor(turn: &[TimelineEntry]) -> Option<usize> {
+    turn.iter()
+        .rposition(|row| row.kind == TimelineKind::Assistant && row.tool.is_none())
+        .or_else(|| (turn.last()?.kind == TimelineKind::Tool).then(|| turn.len() - 1))
+}
+
+/// Upstream `stampCompletedTurnMetrics`. A completion can arrive after the next turn started.
+/// Match its canonical turn first, falling back to the tail only for untagged timelines.
+/// Returns whether a matching anchor is present, including an already stamped one.
+pub fn stamp_completed_turn_metrics(
+    rows: &mut [TimelineEntry],
+    turn_id: Option<&str>,
+    metrics: Vec<AgentMetric>,
+) -> bool {
+    if metrics.is_empty() || rows.is_empty() {
+        return false;
+    }
+    let tail = rows.len() - 1;
+    let end = match turn_id {
+        Some(id) => match rows
+            .iter()
+            .rposition(|row| row.turn_id.as_deref() == Some(id))
+        {
+            Some(index) => index,
+            None if rows[tail].turn_id.is_some() => return false,
+            None => tail,
+        },
+        None => tail,
+    };
+    let mut start = end;
+    while start > 0 && continues_turn(&rows[start - 1], &rows[start]) {
+        start -= 1;
+    }
+    let Some(index) = footer_anchor(&rows[start..=end]) else {
+        return false;
+    };
+    rows[start + index].turn_metrics = metrics;
+    true
+}
+
 /// Upstream `isGroupableToolCall`: tool calls and thoughts fold into runs, except plans and
 /// the speak tool.
 fn is_work(row: &TimelineEntry) -> bool {
@@ -1176,6 +1323,10 @@ fn is_work(row: &TimelineEntry) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TurnFooter {
     pub key: String,
+    /// Only a reply can supply a completed turn's fork boundary.
+    pub boundary_cursor: Option<AgentTimelineCursor>,
+    pub boundary_message_id: Option<String>,
+    pub metrics: Vec<AgentMetric>,
     /// The turn's assistant Markdown, which the copy button copies; `None` without a reply.
     pub copy_text: Option<String>,
     /// `作業時間` (from the prompt to the turn's last row), when both times are known.
@@ -1205,7 +1356,7 @@ pub(crate) enum StreamItem<'a> {
     /// A divider such as a context compaction or a provider switch.
     Marker(&'a TimelineEntry),
     Footer(TurnFooter),
-    /// The working indicator under the turn still running; the key names its last row.
+    /// The working indicator under the turn still running; its key survives incoming rows.
     Running {
         key: String,
         /// When the running turn's prompt was sent (Unix milliseconds), for its elapsed time.
@@ -1248,6 +1399,12 @@ pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem
     }
     let running = turn_open;
     let started_ms = turns.last().and_then(|turn| turn_started_ms(turn));
+    // Keep the in-flight fork menu anchored while the turn streams new rows.
+    let running_key = turns
+        .last()
+        .copied()
+        .and_then(|turn| turn.first())
+        .map_or("pending", |row| row.turn_id.as_deref().unwrap_or(&row.id));
     let mut items = Vec::new();
     let turn_count = turns.len();
     for (turn_index, turn) in turns.into_iter().enumerate() {
@@ -1288,11 +1445,11 @@ pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem
             });
         }
         if !work.is_empty() {
-            // Nothing follows the run's last row: a thought there is still being written.
+            // Only a live, unfinalized thought in the open turn is still being written.
             let thinking = open
                 && work
                     .last()
-                    .is_some_and(|row| row.kind == TimelineKind::Reasoning);
+                    .is_some_and(|row| row.kind == TimelineKind::Reasoning && row.streaming);
             items.push(StreamItem::Work {
                 run: work,
                 thinking,
@@ -1303,9 +1460,8 @@ pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem
         }
     }
     if running {
-        let key = rows.last().map_or("pending", |row| row.id.as_str());
         items.push(StreamItem::Running {
-            key: format!("stream-indicator-{key}"),
+            key: format!("stream-indicator-{running_key}"),
             started_ms,
         });
     }
@@ -1325,6 +1481,28 @@ fn turn_started_ms(turn: &[TimelineEntry]) -> Option<i64> {
 /// work, or nothing to show.
 fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
     let last = turn.last()?;
+    let anchor = &turn[footer_anchor(turn)?];
+    let reply = (anchor.kind == TimelineKind::Assistant).then_some(anchor);
+    let boundary_cursor =
+        reply
+            .and_then(|row| row.position.as_ref())
+            .map(|position| AgentTimelineCursor {
+                epoch: position.epoch.clone(),
+                seq: position.seq_end,
+            });
+    let boundary_message_id = reply
+        .and_then(|row| row.message_id.clone())
+        .filter(|id| !id.is_empty());
+    // A completion can land while a catch-up read still has the turn's final reply in flight.
+    // The reply moves the footer off its provisional tool anchor, but keeps the turn's stats.
+    let metrics = if anchor.turn_metrics.is_empty() {
+        turn.iter()
+            .rev()
+            .find(|row| !row.turn_metrics.is_empty())
+            .map_or(&anchor.turn_metrics, |row| &row.turn_metrics)
+    } else {
+        &anchor.turn_metrics
+    };
     // Upstream copies each reply's text as it is.
     let replies: Vec<&str> = turn
         .iter()
@@ -1332,21 +1510,25 @@ fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
         .map(|row| row.body.as_str())
         .filter(|body| !body.trim().is_empty())
         .collect();
-    let has_work = turn.iter().any(|row| row.kind == TimelineKind::Tool);
-    if replies.is_empty() && !has_work {
-        return None;
-    }
     let started = turn_started_ms(turn);
     let finished = last.timestamp.as_deref().and_then(iso_millis);
     let duration = started
         .zip(finished)
         .map(|(started, finished)| format_duration(finished - started));
     let copy_text = (!replies.is_empty()).then(|| replies.join("\n\n"));
-    if copy_text.is_none() && duration.is_none() {
+    if copy_text.is_none()
+        && duration.is_none()
+        && metrics.is_empty()
+        && boundary_message_id.is_none()
+        && boundary_cursor.is_none()
+    {
         return None;
     }
     Some(TurnFooter {
         key: format!("turn-footer-{}", last.id),
+        metrics: metrics.clone(),
+        boundary_cursor,
+        boundary_message_id,
         copy_text,
         duration,
     })
@@ -1421,11 +1603,12 @@ mod tests {
             id: format!("agent-epoch-a-{seq}"),
             kind,
             body: text.to_owned(),
-            position: Some(TimelinePosition {
+            position: Some(Box::new(TimelinePosition {
                 epoch: "epoch-a".to_owned(),
                 seq,
+                seq_end: seq,
                 covers: Vec::new(),
-            }),
+            })),
             message_id: message.map(str::to_owned),
             turn_id: Some("turn-1".to_owned()),
             ..TimelineEntry::default()
@@ -1455,6 +1638,181 @@ mod tests {
 
     fn bodies(rows: &[TimelineEntry]) -> Vec<&str> {
         rows.iter().map(|row| row.body.as_str()).collect()
+    }
+
+    fn metrics() -> Vec<AgentMetric> {
+        vec![AgentMetric {
+            label: "Cache".to_owned(),
+            value: "60%".to_owned(),
+            tone: Some(paseo_protocol::AgentMetricTone::Ok),
+        }]
+    }
+
+    #[test]
+    fn history_metrics_survive_live_replay_and_the_cursor_advances_without_moving_the_anchor() {
+        let mut projected = chunk(5, TimelineKind::Assistant, "Hello", Some("a"));
+        let at = projected.position.as_mut().expect("a sequenced row");
+        at.seq_end = 7;
+        at.covers = vec![(5, 5), (7, 7)];
+        projected.turn_metrics = metrics();
+        let mut rows = Vec::new();
+        merge_history(&mut rows, vec![projected]);
+        apply_live_row(
+            &mut rows,
+            chunk(7, TimelineKind::Assistant, "lo", Some("a")),
+        );
+        assert_eq!(bodies(&rows), ["Hello"]);
+        let footer = turn_footer(&rows).expect("a reply footer");
+        assert_eq!(footer.metrics, metrics());
+        assert_eq!(
+            footer.boundary_cursor,
+            Some(AgentTimelineCursor {
+                epoch: "epoch-a".to_owned(),
+                seq: 7,
+            })
+        );
+        assert_eq!(footer.boundary_message_id.as_deref(), Some("a"));
+
+        apply_live_row(&mut rows, chunk(8, TimelineKind::Assistant, "!", None));
+        assert_eq!(bodies(&rows), ["Hello!"]);
+        assert_eq!(rows[0].position.as_ref().expect("position").seq, 5);
+        let footer = turn_footer(&rows).expect("a reply footer");
+        assert_eq!(footer.metrics, metrics());
+        assert_eq!(footer.boundary_cursor.expect("a cursor").seq, 8);
+    }
+
+    #[test]
+    fn live_metrics_survive_partial_and_full_history_overlaps_on_reconnect() {
+        let mut rows = Vec::new();
+        for (seq, body) in [(1, "a"), (2, "b"), (3, "c")] {
+            apply_live_row(
+                &mut rows,
+                chunk(seq, TimelineKind::Assistant, body, Some("m")),
+            );
+        }
+        assert!(stamp_completed_turn_metrics(
+            &mut rows,
+            Some("turn-1"),
+            metrics()
+        ));
+        // A projected prefix can omit the message id needed to rejoin the live suffix.
+        merge_history(
+            &mut rows,
+            vec![chunk(1, TimelineKind::Assistant, "a", None)],
+        );
+        assert_eq!(bodies(&rows), ["abc"]);
+        // Replacing just the end chunk must move the stamp to the replacement.
+        merge_history(
+            &mut rows,
+            vec![chunk(3, TimelineKind::Assistant, "C", None)],
+        );
+        assert_eq!(bodies(&rows), ["abC"]);
+        assert_eq!(turn_footer(&rows).expect("a footer").metrics, metrics());
+        let mut read = chunk(1, TimelineKind::Assistant, "abC", None);
+        let at = read.position.as_mut().expect("a sequenced row");
+        at.seq_end = 3;
+        at.covers = vec![(1, 3)];
+        retain_after(&mut rows, Some("epoch-a"), None);
+        merge_history(&mut rows, vec![read]);
+        assert_eq!(bodies(&rows), ["abC"]);
+        let footer = turn_footer(&rows).expect("a reply footer");
+        assert_eq!(footer.metrics, metrics());
+        assert_eq!(footer.boundary_cursor.expect("a cursor").seq, 3);
+        assert_eq!(footer.boundary_message_id.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn a_replayed_live_timeline_item_can_supply_missing_metrics() {
+        let mut rows = vec![chunk(3, TimelineKind::Assistant, "Hello", None)];
+        let mut live = chunk(3, TimelineKind::Assistant, "Hello", Some("m"));
+        live.turn_metrics = metrics();
+        apply_live_row(&mut rows, live);
+        assert_eq!(bodies(&rows), ["Hello"]);
+        let footer = turn_footer(&rows).expect("a reply footer");
+        assert_eq!(footer.metrics, metrics());
+        assert_eq!(footer.boundary_message_id.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn in_flight_fork_menu_keeps_the_same_key_as_the_turn_grows() {
+        let rows = [
+            chunk(1, TimelineKind::User, "Question", None),
+            chunk(2, TimelineKind::Reasoning, "Thinking", None),
+            chunk(3, TimelineKind::Assistant, "Reply", Some("m")),
+        ];
+        for end in 1..=rows.len() {
+            assert!(matches!(
+                present(&rows[..end], true).last(),
+                Some(StreamItem::Running { key, .. }) if key == "stream-indicator-turn-1"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_delayed_completion_targets_its_own_last_reply_not_a_later_tool_or_turn() {
+        let mut next = chunk(4, TimelineKind::Assistant, "Next", None);
+        next.turn_id = Some("turn-2".to_owned());
+        let mut rows = vec![
+            chunk(1, TimelineKind::Assistant, "First", Some("m1")),
+            chunk(2, TimelineKind::Assistant, "Last", Some("m2")),
+            tool(3, "a", ToolStatus::Completed, None),
+            next,
+        ];
+        assert!(!stamp_completed_turn_metrics(
+            &mut rows,
+            Some("missing"),
+            metrics()
+        ));
+        assert!(stamp_completed_turn_metrics(
+            &mut rows,
+            Some("turn-1"),
+            metrics()
+        ));
+        assert_eq!(rows[1].turn_metrics, metrics());
+        assert!(rows[2].turn_metrics.is_empty());
+        assert!(rows[3].turn_metrics.is_empty());
+        let items = present(&rows, false);
+        let footers: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                StreamItem::Footer(footer) => Some(footer),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(footers.len(), 2);
+        assert_eq!(footers[0].metrics, metrics());
+        assert_eq!(footers[0].boundary_message_id.as_deref(), Some("m2"));
+        assert_eq!(
+            footers[0].boundary_cursor.as_ref().expect("a cursor").seq,
+            2
+        );
+        assert!(footers[1].metrics.is_empty());
+    }
+
+    #[test]
+    fn a_tool_only_turn_has_stats_without_a_fork_boundary_or_duration() {
+        let mut start = tool(1, "a", ToolStatus::Running, None);
+        start.turn_id = None;
+        let mut done = tool(2, "a", ToolStatus::Completed, None);
+        done.turn_id = None;
+        done.turn_metrics = metrics();
+        let mut rows = vec![start.clone()];
+        apply_live_row(&mut rows, done);
+        merge_history(&mut rows, vec![start]);
+        assert_eq!(rows.len(), 1);
+        let footer = turn_footer(&rows).expect("a stats-only footer");
+        assert_eq!(footer.metrics, metrics());
+        assert!(footer.boundary_cursor.is_none());
+        assert!(footer.boundary_message_id.is_none());
+        assert!(footer.duration.is_none());
+        assert!(footer.copy_text.is_none());
+
+        let mut reply = chunk(3, TimelineKind::Assistant, "Ready", Some("m"));
+        reply.turn_id = None;
+        merge_history(&mut rows, vec![reply]);
+        let footer = turn_footer(&rows).expect("the late reply now hosts the metrics");
+        assert_eq!(footer.boundary_message_id.as_deref(), Some("m"));
+        assert_eq!(footer.metrics, metrics());
     }
 
     #[test]
@@ -1509,6 +1867,33 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].body, "考え中");
         assert_eq!(rows[2].body, "次");
+        assert!(!rows[0].streaming);
+        assert!(rows[2].streaming);
+        // A permission event can arrive while the turn is open. A fresh chunk of the same
+        // thought restarts loading without losing the row's expansion key.
+        finalize_active_thought(&mut rows);
+        assert!(matches!(
+            present(&rows, true)[0],
+            StreamItem::Work {
+                thinking: false,
+                ..
+            }
+        ));
+        apply_live_row(&mut rows, chunk(5, TimelineKind::Reasoning, "の手順", None));
+        assert_eq!(rows[2].body, "次の手順");
+        assert_eq!(rows[2].id, "agent-epoch-a-4");
+        assert!(matches!(
+            present(&rows, true)[0],
+            StreamItem::Work { thinking: true, .. }
+        ));
+        apply_live_row(&mut rows, tool(6, "call-1", ToolStatus::Completed, None));
+        assert!(matches!(
+            present(&rows, true)[0],
+            StreamItem::Work {
+                thinking: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1649,7 +2034,10 @@ mod tests {
         reply.timestamp = Some("2026-12-11T09:42:00Z".to_owned());
         let rows = vec![
             user,
-            chunk(2, TimelineKind::Reasoning, "考え中", None),
+            TimelineEntry {
+                streaming: true,
+                ..chunk(2, TimelineKind::Reasoning, "考え中", None)
+            },
             edit_a,
             edit_b,
             tool(5, "call-c", ToolStatus::Completed, None),

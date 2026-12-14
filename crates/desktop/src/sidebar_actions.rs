@@ -4,12 +4,12 @@
 
 use rune::{PointerPress, TextEdit, Tx};
 
-use crate::bridge::BridgeCommand;
+use crate::bridge::{BridgeCommand, WorkspaceAction};
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
     AgentStatus, CommandCenter, GitAction, GitActionState, GitActionStatus, GitSummary,
     HistoryEntry, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection, ShellMenu,
-    State, VisibleError, Workspace, open_new_agent_tab, open_settings, select_agent,
+    State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings, select_agent,
     select_settings_section, select_workspace,
 };
 use crate::{editors, file_links};
@@ -22,6 +22,10 @@ fn send(state: &State, command: BridgeCommand) -> bool {
         .bridge_commands
         .as_ref()
         .is_some_and(|commands| commands.send(command).is_ok())
+}
+
+pub(crate) fn send_workspace_action(state: &State, action: WorkspaceAction) -> bool {
+    state.is_connected() && send(state, BridgeCommand::WorkspaceAction(action))
 }
 
 fn bridge_unavailable(state: &mut State, title: &str) {
@@ -58,6 +62,11 @@ pub(crate) fn toggle_group_expanded(state: &mut State, key: &str) {
 }
 
 pub(crate) fn open_row_menu(state: &mut State, workspace_id: &str, point: Option<PointerPress>) {
+    if crate::sidebar_archive::selecting(state) || crate::sidebar_archive::busy(state, workspace_id)
+    {
+        return;
+    }
+    crate::sidebar_labels::close(state);
     state.open_menu = None;
     state.row_menu = Some(RowMenu {
         workspace_id: workspace_id.to_owned(),
@@ -66,17 +75,19 @@ pub(crate) fn open_row_menu(state: &mut State, workspace_id: &str, point: Option
 }
 
 pub(crate) fn close_row_menu(state: &mut State) {
+    crate::sidebar_labels::close(state);
     state.row_menu = None;
 }
 
 /// Pins or unpins a workspace (`workspace.pin.set.request`). The pinned section moves once the
 /// daemon's `workspace_update` arrives.
 pub(crate) fn set_workspace_pinned(state: &mut State, workspace_id: &str, pinned: bool) {
-    state.row_menu = None;
-    if !state
-        .workspaces
-        .iter()
-        .any(|workspace| workspace.id == workspace_id)
+    close_row_menu(state);
+    if !state.row_actions.pinning
+        || !state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == workspace_id)
     {
         return;
     }
@@ -162,8 +173,19 @@ fn project_of(workspace: &Workspace) -> ProjectInfo {
     }
 }
 
-/// The top row's "新しいワークスペース". With no project yet, it adds one first.
+/// The sidebar and ⌘N share the checkout choice. In a worktree, let the user choose
+/// before creating a workspace at the project root.
 pub(crate) fn new_workspace(state: &mut State) {
+    if state.creating_workspace.is_some() {
+        return;
+    }
+    if state
+        .selected_workspace()
+        .is_some_and(|ws| ws.kind == WorkspaceKind::Worktree)
+    {
+        crate::composer::open_workspace_form(state);
+        return;
+    }
     match current_project(state) {
         Some(project) => create_workspace_in_project(state, &project.id, &project.root_path),
         None => add_project(state),

@@ -28,7 +28,7 @@ use paseo_protocol::{
     SessionOutboundMessage, SortDirection,
 };
 
-use crate::bridge::BridgeEvent;
+use crate::bridge::{BridgeEvent, LabelSubscription, WorkspaceAction};
 use crate::sidebar_actions::display_timestamp;
 use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
@@ -42,6 +42,7 @@ const HISTORY_PAGE_LIMIT: u32 = 200;
 /// What a request sent by [`SidebarRequests`] was for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pending {
+    Action(WorkspaceAction),
     Pin {
         workspace_id: String,
     },
@@ -70,6 +71,7 @@ pub(crate) struct SidebarObserved {
 /// The sidebar requests in flight on one connection and the usage reports read on it.
 #[derive(Debug, Default)]
 pub(crate) struct SidebarRequests {
+    pub(crate) labels: Option<LabelSubscription>,
     pending: BTreeMap<String, Pending>,
     /// Usage reports by id, in the order they first arrived.
     usage: Vec<UsageReportEntry>,
@@ -87,6 +89,13 @@ impl SidebarRequests {
         self.pending
             .values()
             .any(|pending| *pending == Pending::Usage)
+    }
+
+    pub(crate) fn action_request(&mut self, action: WorkspaceAction) -> SessionInboundMessage {
+        let request_id = new_request_id();
+        let message = action.request(&request_id);
+        self.track(request_id, Pending::Action(action));
+        message
     }
 
     pub(crate) fn pin_request(
@@ -194,7 +203,21 @@ impl SidebarRequests {
 
     /// Reads a frame. `None` when it is not a reply to a sidebar request or a usage push.
     pub(crate) fn observe(&mut self, message: &SessionOutboundMessage) -> Option<SidebarObserved> {
+        if let Some(observed) = self
+            .labels
+            .as_mut()
+            .and_then(|labels| labels.observe(message))
+        {
+            return Some(observed);
+        }
         let mut observed = SidebarObserved::default();
+        if let Some(id) = WorkspaceAction::response_id(message) {
+            let Some(Pending::Action(action)) = self.pending.remove(id) else {
+                return None;
+            };
+            observed.events.push(action.finish(Ok(message)));
+            return Some(observed);
+        }
         match message {
             SessionOutboundMessage::WorkspacePinSetResponse { payload } => {
                 let Some(Pending::Pin { workspace_id }) = self.pending.remove(&payload.request_id)
@@ -319,7 +342,22 @@ impl SidebarRequests {
 
     /// An `rpc_error` answering a sidebar request. `None` when the request is not one of them.
     pub(crate) fn reject(&mut self, request_id: &str, message: String) -> Option<BridgeEvent> {
+        if let Some(event) = self
+            .labels
+            .as_mut()
+            .and_then(|labels| labels.reject(request_id, &message))
+        {
+            return Some(event);
+        }
         Some(match self.pending.remove(request_id)? {
+            Pending::Action(action) => {
+                if matches!(action, WorkspaceAction::Label { .. })
+                    && let Some(labels) = &mut self.labels
+                {
+                    labels.refresh();
+                }
+                action.reject(message)
+            }
             Pending::Pin { workspace_id } => BridgeEvent::WorkspacePinFinished {
                 workspace_id,
                 error: Some(message),
@@ -870,6 +908,42 @@ mod tests {
         // The number comes from the URL first, as upstream's `parsePullRequestNumber`.
         assert_eq!(hint.number, Some(401));
         assert_eq!(hint.checks, Some(CheckSummary::Running));
+    }
+
+    #[test]
+    fn workspace_archives_are_independent_and_correlated_out_of_order() {
+        use crate::bridge::WorkspaceActionEvent::Archived;
+
+        let mut sidebar = SidebarRequests::default();
+        let archive = |id: &str| WorkspaceAction::Archive {
+            workspace_id: id.to_owned(),
+            force: false,
+        };
+        let first = request_id(&sidebar.action_request(archive("w1")));
+        let second = request_id(&sidebar.action_request(archive("w2")));
+        let canceled = session(json!({
+            "type":"archive_workspace_response",
+            "payload":{"requestId":second,"workspaceId":"w2","archivedAt":null,
+            "error":"Canceled by another client","canceled":true}
+        }));
+        assert!(matches!(
+            sidebar.observe(&canceled).unwrap().events.as_slice(),
+            [BridgeEvent::WorkspaceAction(Archived { workspace_id, error: Some(_) })]
+                if workspace_id == "w2"
+        ));
+        assert!(sidebar.observe(&canceled).is_none());
+        let response = fixture_for("archive_workspace_response.json", &first);
+        assert!(matches!(
+            sidebar.observe(&response).unwrap().events.as_slice(),
+            [BridgeEvent::WorkspaceAction(Archived { workspace_id, error: None })]
+                if workspace_id == "w1"
+        ));
+        let id = request_id(&sidebar.action_request(archive("w3")));
+        assert!(matches!(
+            sidebar.reject(&id, "Permission denied".to_owned()),
+            Some(BridgeEvent::WorkspaceAction(Archived { workspace_id, error: Some(message) }))
+                if workspace_id == "w3" && message == "Permission denied"
+        ));
     }
 
     #[test]

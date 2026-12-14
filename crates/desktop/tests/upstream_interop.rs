@@ -1,39 +1,33 @@
-//! Opt-in interop check of the desktop bridge against a real upstream (TypeScript) Paseo daemon.
-//!
-//! The test is skipped unless `PASEO_RS_UPSTREAM_PASEO_HOME` names the state home of a running,
-//! disposable upstream daemon. The bridge finds the daemon through that home's `paseo.pid`, like
-//! the desktop app does with `~/.paseo`, and never starts a daemon itself. The test creates one
-//! workspace on that daemon, so it refuses to run against the default `~/.paseo`. Every wait is
-//! bounded. See `docs/development.md` for how to start a disposable upstream daemon.
-//!
-//! When that home's `config.json` replaces the Claude provider command with this workspace's
-//! `paseo-agent-fake-claude` (spec: `agents.providers.claude.command`), the test also creates
-//! fake-Claude agents and checks that the bridge shows the selected agent's live timeline and a
-//! permission request, which a modern daemon delivers only through the bridge's owned timeline and
-//! session-event subscriptions. Without that config the agent part is skipped, so the real Claude
-//! CLI is never started.
+//! The same bridge flow runs against our offline daemon and an opt-in upstream daemon.
+//! Both must use fake Claude. See docs/development.md for the disposable upstream setup.
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
-use paseo_desktop::state::{ConnectionStatus, TimelineEntry, TimelineKind};
+use paseo_desktop::bridge::{WorkspaceAction as Action, WorkspaceActionEvent as Event};
+use paseo_desktop::state::{ConnectionStatus, TimelineEntry, TimelineKind, Workspace};
 use paseo_protocol::{
     AgentCreateFields, AgentCreateRequest, AgentSessionConfig, OptionalNullable,
     SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage,
     WorkspaceCreateRequestPayload, WorkspaceCreateSource,
+};
+use paseo_protocol::{
+    DirectorySyncMode, WorkspaceLabelColor, WorkspaceLabelDefinition, WorkspaceLabelSyncCursor,
+    WorkspaceLabelUpdateKind,
 };
 use tokio::time::timeout;
 
 #[path = "support/offline_daemon.rs"]
 mod offline_daemon;
 
-const UPSTREAM_HOME_ENV: &str = "PASEO_RS_UPSTREAM_PASEO_HOME";
+#[path = "support/interop.rs"]
+mod interop;
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -41,24 +35,6 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(TEST_TIMEOUT, future)
         .await
         .expect("test operation timed out")
-}
-
-/// Returns the upstream daemon home, or `None` when the opt-in variable is unset.
-fn upstream_home() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os(UPSTREAM_HOME_ENV)?);
-    let home = home
-        .canonicalize()
-        .unwrap_or_else(|error| panic!("{UPSTREAM_HOME_ENV}={} : {error}", home.display()));
-    if let Some(user_home) = std::env::var_os("HOME") {
-        let default_home = Path::new(&user_home).join(".paseo");
-        if default_home.canonicalize().ok().as_deref() == Some(home.as_path()) {
-            panic!(
-                "{UPSTREAM_HOME_ENV} must name a disposable daemon home, not {}",
-                default_home.display()
-            );
-        }
-    }
-    Some(home)
 }
 
 fn spawn_bridge(home: &Path) -> BridgeHandle {
@@ -126,23 +102,6 @@ fn workspace_create_request(request_id: String, path: &Path) -> SessionInboundMe
             project_id: None,
         },
     }))
-}
-
-/// Whether the daemon home's config replaces the Claude command with the fake Claude binary.
-fn uses_fake_claude(home: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(home.join("config.json")) else {
-        return false;
-    };
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    config["agents"]["providers"]["claude"]["command"][0]
-        .as_str()
-        .is_some_and(|command| {
-            Path::new(command)
-                .file_stem()
-                .is_some_and(|stem| stem == "paseo-agent-fake-claude")
-        })
 }
 
 fn agent_create_request(
@@ -284,6 +243,7 @@ async fn check_fake_claude_agents(
         "the stream agent in the directory",
         |event| directory_has_agent(event, &stream_agent),
     );
+    check_workspace_actions(bridge, client, workspace_id, &stream_agent).await;
     select_and_prompt(bridge, &stream_agent, "say hello");
     wait_for(
         &bridge.events,
@@ -380,12 +340,43 @@ fn directory_has_agent(event: &BridgeEvent, agent_id: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bridge_stays_connected_to_an_upstream_daemon() {
-    let Some(home) = upstream_home() else {
-        eprintln!("skipping upstream interop check: {UPSTREAM_HOME_ENV} is not set");
+    let Some((home, _, _)) = interop::upstream() else {
         return;
     };
+    bridge_scenario(&home).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_stays_connected_to_the_rust_daemon() {
+    let Some(fake) = interop::fake_claude_path() else {
+        eprintln!("skipping bridge interop: paseo-agent-fake-claude is not built");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "agents":{"providers":{"claude":{"command":[fake]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = bounded(paseo_daemon::start_daemon_with_integrations(
+        paseo_daemon::DaemonConfig {
+            paseo_home: home.path().into(),
+            listen: "0".into(),
+        },
+        offline_daemon::integrations(),
+    ))
+    .await
+    .unwrap();
+    bridge_scenario(home.path()).await;
+    bounded(daemon.shutdown()).await.unwrap();
+}
+
+async fn bridge_scenario(home: &Path) {
     let workspace_dir = tempfile::tempdir().expect("temporary workspace directory");
-    let bridge = spawn_bridge(&home);
+    let bridge = spawn_bridge(home);
 
     // Connected, then the bootstrap directory (both directory subscriptions accepted) and the
     // installed-plugin list, in whatever order the two connections deliver them.
@@ -412,7 +403,7 @@ async fn bridge_stays_connected_to_an_upstream_daemon() {
 
     let mut client = bounded(DaemonClient::connect(
         &endpoint,
-        &home,
+        home,
         Duration::from_secs(5),
         &ClientIdentity::new(
             paseo_protocol::ClientType::Cli,
@@ -459,18 +450,203 @@ async fn bridge_stays_connected_to_an_upstream_daemon() {
 
     check_owned_subscriptions(&mut client).await;
 
-    if uses_fake_claude(&home) {
-        check_fake_claude_agents(&bridge, &mut client, &workspace_id, workspace_dir.path()).await;
-    } else {
-        eprintln!(
-            "skipping the fake-Claude agent checks: {}/config.json does not use paseo-agent-fake-claude",
-            home.display()
-        );
-    }
+    check_fake_claude_agents(&bridge, &mut client, &workspace_id, workspace_dir.path()).await;
+    assert_eq!(client.unrecognized_frames(), 0);
 
     assert!(
         bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT),
         "bridge should shut down within its bounded timeout"
     );
     client.close().await;
+}
+
+/// A mutation can be acknowledged before or after the directory upsert/removal.
+fn change_row(
+    bridge: &BridgeHandle,
+    id: &str,
+    command: BridgeCommand,
+    expected: Option<Event>,
+    projected: impl Fn(Option<&Workspace>) -> bool,
+) {
+    bridge.commands.send(command).unwrap();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let (mut replied, mut updated) = (false, false);
+    while !(replied && updated) {
+        match next_event(
+            &bridge.events,
+            deadline,
+            "workspace action and directory change",
+        ) {
+            BridgeEvent::WorkspaceAction(Event::Catalog(_)) => {}
+            BridgeEvent::WorkspaceAction(reply) => {
+                assert_eq!(Some(&reply), expected.as_ref());
+                replied = true;
+            }
+            BridgeEvent::WorkspacePinFinished {
+                workspace_id,
+                error,
+            } => {
+                assert!(expected.is_none());
+                assert_eq!(workspace_id, id);
+                assert_eq!(error, None);
+                replied = true;
+            }
+            BridgeEvent::Directory { workspaces } => {
+                updated = projected(workspaces.iter().find(|row| row.id == id));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn check_workspace_actions(
+    bridge: &BridgeHandle,
+    client: &mut DaemonClient,
+    id: &str,
+    agent: &str,
+) {
+    assert!(client.supports_workspace_mark_unread() && client.supports_workspace_archive_undo());
+    change_row(
+        bridge,
+        id,
+        BridgeCommand::WorkspaceAction(Action::Rename {
+            workspace_id: id.into(),
+            title: "Interop".into(),
+        }),
+        Some(Event::Renamed {
+            workspace_id: id.into(),
+            error: None,
+        }),
+        |row| row.is_some_and(|w| w.title.as_deref() == Some("Interop")),
+    );
+    for pinned in [true, false] {
+        change_row(
+            bridge,
+            id,
+            BridgeCommand::SetWorkspacePinned {
+                workspace_id: id.into(),
+                pinned,
+            },
+            None,
+            |row| row.is_some_and(|w| w.pinned_at.is_some() == pinned),
+        );
+    }
+    // The independent observer sees the catalog event even if it precedes
+    // the assignment acknowledgement on the bridge connection.
+    let catalog = bounded(client.observe_workspace_labels(None))
+        .await
+        .unwrap();
+    assert_eq!(catalog.sync.mode, DirectorySyncMode::Snapshot);
+    let subscription = catalog.subscription_id.unwrap();
+    let label = WorkspaceLabelDefinition {
+        name: format!("QA-{id}"),
+        color: WorkspaceLabelColor::Teal,
+    };
+    assert!(!catalog.labels.contains(&label));
+    change_row(
+        bridge,
+        id,
+        BridgeCommand::WorkspaceAction(Action::Label {
+            workspace_id: id.into(),
+            label: label.clone(),
+            assigned: true,
+        }),
+        Some(Event::Labelled {
+            workspace_id: id.into(),
+            name: label.name.clone(),
+            result: Ok(vec![label.name.clone()]),
+        }),
+        |row| row.is_some_and(|w| w.labels == [label.name.as_str()]),
+    );
+    let update = bounded(async {
+        loop {
+            if let SessionOutboundMessage::WorkspaceLabelUpdate { payload } =
+                client.next_session_message().await.unwrap()
+            {
+                break *payload;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        update,
+        WorkspaceLabelUpdateKind::Upsert {
+            subscription_id: Some(subscription.clone()),
+            label: label.clone(),
+            previous_name: None,
+            generation: catalog.sync.generation.clone(),
+            seq: catalog.sync.head_seq + 1
+        }
+    );
+    bounded(client.release_subscription(&subscription))
+        .await
+        .unwrap();
+    let delta = bounded(
+        client.observe_workspace_labels(Some(WorkspaceLabelSyncCursor {
+            generation: catalog.sync.generation,
+            after_seq: catalog.sync.head_seq,
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delta.sync.mode, DirectorySyncMode::Changes);
+    assert_eq!(delta.sync.head_seq, catalog.sync.head_seq + 1);
+    assert_eq!(delta.labels, std::slice::from_ref(&label));
+    bounded(client.release_subscription(&delta.subscription_id.unwrap()))
+        .await
+        .unwrap();
+
+    for unread in [true, false] {
+        change_row(
+            bridge,
+            id,
+            BridgeCommand::WorkspaceAction(Action::Read {
+                workspace_id: id.into(),
+                unread,
+            }),
+            Some(Event::Read {
+                workspace_id: id.into(),
+                unread,
+                error: None,
+            }),
+            |row| {
+                row.is_some_and(|w| {
+                    w.agents
+                        .iter()
+                        .any(|a| a.id == agent && a.requires_attention == unread)
+                })
+            },
+        );
+    }
+    change_row(
+        bridge,
+        id,
+        BridgeCommand::WorkspaceAction(Action::Archive {
+            workspace_id: id.into(),
+            force: false,
+        }),
+        Some(Event::Archived {
+            workspace_id: id.into(),
+            error: None,
+        }),
+        |row| row.is_none(),
+    );
+    change_row(
+        bridge,
+        id,
+        BridgeCommand::WorkspaceAction(Action::Undo {
+            workspace_id: id.into(),
+        }),
+        Some(Event::Undone {
+            workspace_id: id.into(),
+            error: None,
+        }),
+        |row| {
+            row.is_some_and(|w| {
+                w.title.as_deref() == Some("Interop")
+                    && w.labels == [label.name.as_str()]
+                    && w.agents.iter().any(|a| a.id == agent)
+            })
+        },
+    );
 }

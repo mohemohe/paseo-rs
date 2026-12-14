@@ -343,11 +343,12 @@ fn daemon_row(epoch: &str, seq: u64) -> TimelineEntry {
         title: "Claude".to_owned(),
         body: format!("row {seq}"),
         time: "00:00:00".to_owned(),
-        position: Some(TimelinePosition {
+        position: Some(Box::new(TimelinePosition {
             epoch: epoch.to_owned(),
             seq,
+            seq_end: seq,
             covers: Vec::new(),
-        }),
+        })),
         message_id: Some(format!("m{seq}")),
         ..TimelineEntry::default()
     }
@@ -541,6 +542,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "default",
             "session-streaming",
             "timeline-tools",
+            "timeline-thinking",
+            "turn-stats",
             "pending-permission",
             "plugin-counter",
             "live-plugin-panel",
@@ -552,6 +555,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "command-center",
             "composer-attachments",
             "model-menu",
+            "sidebar-row-menu",
+            "sidebar-label-create",
+            "sidebar-selection",
+            "archive-confirm",
         ]
     );
 
@@ -2657,4 +2664,138 @@ fn a_running_turn_shows_its_elapsed_time_only_live() {
     };
     assert!(elapsed_shown(true));
     assert!(!elapsed_shown(false));
+}
+
+#[test]
+fn fork_menu_captures_the_reply_end_and_correlates_the_draft_response() {
+    let mut state = live_agent_state();
+    let (commands, received) = std::sync::mpsc::channel();
+    let (events, incoming) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(incoming);
+    state.live_mode = true;
+    for (seq, text) in [(5, "Hello"), (6, " world")] {
+        state.append_live_agent_entry("agent-claude", daemon_chunk("e", seq, "reply", text));
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let key = "turn-footer-agent-claude-e-5";
+    rt.click(&format!("{key}-fork"));
+    rt.click(&format!("{key}-fork-new-tab"));
+    let BridgeCommand::ForkContext {
+        request_id,
+        agent_id,
+        boundary_cursor,
+        boundary_message_id,
+    } = received.try_recv().expect("fork command")
+    else {
+        panic!("expected a context request");
+    };
+    assert_eq!(agent_id, "agent-claude");
+    assert_eq!(
+        boundary_cursor,
+        Some(paseo_protocol::AgentTimelineCursor {
+            epoch: "e".into(),
+            seq: 6
+        })
+    );
+    assert_eq!(boundary_message_id.as_deref(), Some("reply"));
+    events
+        .send(BridgeEvent::ForkContextFinished {
+            request_id: "another request".into(),
+            result: Err("stale".into()),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    assert!(rt.state.pending_fork.is_some());
+    assert!(rt.state.visible_error.is_none());
+    let attachment = serde_json::from_value(serde_json::json!({
+        "type":"text","mimeType":"text/plain","contextKind":"chat_history","title":"Chat history","text":"previous turn"
+    })).unwrap();
+    events
+        .send(BridgeEvent::ForkContextFinished {
+            request_id,
+            result: Ok(attachment),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.1, tx);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.pending_fork.is_none());
+    assert!(rt.find("composer-chat-history-attachment-pill").is_some());
+    let draft = rt.state.selected_composer_key().expect("selected draft");
+    let setup = rt.state.compose.drafts[&draft].fork.as_ref().unwrap();
+    assert!(setup.new_workspace.is_none());
+    assert_eq!(setup.history.as_ref().unwrap().text, "previous turn");
+}
+
+#[test]
+fn running_fork_omits_both_boundaries_and_unlocks_on_error() {
+    let mut state = live_agent_state();
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.append_live_agent_entry("agent-claude", daemon_row("e", 1));
+    state.agent_by_id_mut("agent-claude").unwrap().turn_open = true;
+    for _ in 0..2 {
+        crate::state::fork_turn(
+            &mut state,
+            "stream-indicator-agent-claude-e-1",
+            crate::state::ForkTarget::Workspace,
+        );
+    }
+    let BridgeCommand::ForkContext {
+        request_id,
+        boundary_cursor: None,
+        boundary_message_id: None,
+        ..
+    } = received.try_recv().unwrap()
+    else {
+        panic!("in-flight request should carry no boundary");
+    };
+    assert!(received.try_recv().is_err());
+    state.finish_fork(
+        &request_id,
+        Err("これを使用するにはホストを更新してください。".into()),
+    );
+    assert!(state.pending_fork.is_none());
+    let error = state.visible_error.unwrap();
+    assert_eq!(error.title, "チャットのフォークに失敗しました");
+    assert_eq!(
+        error.message,
+        "これを使用するにはホストを更新してください。"
+    );
+}
+
+#[test]
+fn completion_before_history_survives_a_same_epoch_resume_reset_only() {
+    let mut state = live_agent_state();
+    let metrics = vec![paseo_protocol::AgentMetric {
+        label: "Model".into(),
+        value: "source".into(),
+        tone: None,
+    }];
+    state.complete_turn_metrics("agent-claude".into(), Some("turn".into()), metrics.clone());
+    let mut row = daemon_row("e", 7);
+    row.turn_id = Some("turn".into());
+    state.merge_live_agent_history("agent-claude", vec![row.clone()]);
+    assert_eq!(
+        state.selected_agent().unwrap().timeline[0].turn_metrics,
+        metrics
+    );
+    state.clear_live_agent_timeline("agent-claude", Some("e"), Some(7));
+    state.merge_live_agent_history("agent-claude", vec![row]);
+    assert_eq!(
+        state.selected_agent().unwrap().timeline[0].turn_metrics,
+        metrics
+    );
+    state.clear_live_agent_timeline("agent-claude", Some("other"), None);
+    state.merge_live_agent_history("agent-claude", vec![daemon_row("other", 7)]);
+    assert!(
+        state.selected_agent().unwrap().timeline[0]
+            .turn_metrics
+            .is_empty()
+    );
 }

@@ -30,7 +30,8 @@ use crate::view;
 mod offline_daemon;
 
 const WAIT: Duration = Duration::from_secs(20);
-const UPSTREAM_HOME_ENV: &str = "PASEO_RS_UPSTREAM_PASEO_HOME";
+#[path = "../tests/support/interop.rs"]
+mod interop;
 
 /// A 1x1 PNG.
 const PNG: [u8; 70] = [
@@ -43,16 +44,6 @@ const PNG: [u8; 70] = [
 
 /// The reply our daemon's fake streams for every turn after the interrupted one.
 const MARKDOWN_REPLY: &str = "## 変更点\n\n- `author.acct` を**正規化**しました\n- テストを追加\n\n| 項目 | 結果 |\n| --- | --- |\n| build | ok |\n\n```rust\nfn main() {}\n```\n";
-
-fn fake_claude_path() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let target_profile = executable.parent()?.parent()?;
-    let binary = target_profile.join(format!(
-        "paseo-agent-fake-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    binary.is_file().then_some(binary)
-}
 
 fn git(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
@@ -718,6 +709,42 @@ fn run_scenario(backend: &Backend) {
         "the bridge stayed connected"
     );
 
+    // Use the rendered footer, including its real daemon cursor, to fork this turn.
+    let mut footer = String::new();
+    pump_until(
+        &mut rt,
+        started,
+        "Thinking and the latest reply's statistics",
+        |rt| {
+            let agent = rt.state.selected_agent().unwrap();
+            let Some(last) = agent.timeline.last() else {
+                return false;
+            };
+            footer = format!("turn-footer-{}", last.id);
+            rt.find(&format!("{footer}-stats")).is_some()
+                && rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.label.as_deref() == Some("Thinking"))
+        },
+    );
+    let tabs = rt.state.selected_workspace_tabs().to_vec();
+    click_scrolled(&mut rt, started, &format!("{footer}-fork"));
+    rt.click(&format!("{footer}-fork-new-tab"));
+    pump_until(&mut rt, started, "fork draft with chat history", |rt| {
+        rt.find("composer-chat-history-attachment-pill").is_some()
+    });
+    let draft = rt.state.selected_composer_key().unwrap();
+    assert!(draft.is_draft());
+    let fork = rt.state.compose.drafts[&draft].fork.as_ref().unwrap();
+    let history = &fork.history.as_ref().unwrap().text;
+    assert!(history.contains("describe the screenshot") && history.contains("[Assistant]"));
+    assert!(!history.contains("short reasoning"));
+    let after = rt.state.selected_workspace_tabs();
+    assert_eq!(after.len(), tabs.len() + 1);
+    assert_eq!(&after[..tabs.len()], tabs);
+    assert_eq!(rt.state.visible_error, None);
+
     let _ = commands.send(bridge::BridgeCommand::Shutdown);
     assert!(
         done.recv_timeout(Duration::from_secs(5)).is_ok(),
@@ -727,7 +754,7 @@ fn run_scenario(backend: &Backend) {
 
 #[test]
 fn live_desktop_drives_our_daemon_from_sidebar_to_markdown_reply() {
-    let Some(fake_claude) = fake_claude_path() else {
+    let Some(fake_claude) = interop::fake_claude_path() else {
         eprintln!("skipping live e2e test: paseo-agent-fake-claude is not built");
         return;
     };
@@ -738,50 +765,11 @@ fn live_desktop_drives_our_daemon_from_sidebar_to_markdown_reply() {
     daemon.shutdown();
 }
 
-/// The disposable upstream daemon home named by [`UPSTREAM_HOME_ENV`], never `~/.paseo`.
-fn upstream_home() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os(UPSTREAM_HOME_ENV)?);
-    let home = home
-        .canonicalize()
-        .unwrap_or_else(|error| panic!("{UPSTREAM_HOME_ENV}={}: {error}", home.display()));
-    if let Some(user_home) = std::env::var_os("HOME") {
-        let default_home = Path::new(&user_home).join(".paseo");
-        assert!(
-            default_home.canonicalize().ok().as_deref() != Some(home.as_path()),
-            "{UPSTREAM_HOME_ENV} must name a disposable daemon home, not {}",
-            default_home.display()
-        );
-    }
-    Some(home)
-}
-
 #[test]
 fn live_desktop_drives_an_upstream_daemon() {
-    let Some(home) = upstream_home() else {
-        eprintln!("skipping upstream live e2e test: {UPSTREAM_HOME_ENV} is not set");
+    let Some((home, endpoint, env)) = interop::upstream() else {
         return;
     };
-    let config: Value = std::fs::read_to_string(home.join("config.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(Value::Null);
-    let claude = &config["agents"]["providers"]["claude"];
-    let fake = claude["command"][0].as_str().is_some_and(|command| {
-        Path::new(command)
-            .file_stem()
-            .is_some_and(|stem| stem == "paseo-agent-fake-claude")
-    });
-    if !fake {
-        // The scenario creates agents: never start the real Claude CLI.
-        eprintln!("skipping upstream live e2e test: the daemon does not run the fake Claude");
-        return;
-    }
-    let env = &claude["env"];
-    let endpoint = std::fs::read_to_string(home.join("paseo.pid"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|pid| pid["listen"].as_str().map(str::to_owned))
-        .expect("the upstream daemon's paseo.pid names its listen address");
     let scratch = tempfile::tempdir().expect("temporary checkout directory");
     assert!(
         git_checkout(&scratch.path().join("checkout")),

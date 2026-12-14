@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
+use paseo_protocol::{AgentMetric, AgentMetricTone};
 use serde_json::{Value, json};
 
 use crate::composer::{self, AttachmentKind, ComposerAttachment, UploadStatus, UploadedFile};
@@ -13,8 +14,8 @@ use crate::state::{
     AgentStatus, ComposerDraftKey, ConnectionStatus, MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID,
     MockOutgoingAction, PluginCounterState, PluginEvent, PluginInstallation, PluginLogEntry,
     PluginLogStream, PluginRuntimeSnapshot, PluginStatus, PluginWorkspacePanelSnapshot,
-    SettingsSection, ShellMenu, State, TimelineKind, VisibleError, open_plugin_panel_tab,
-    open_settings, sample_permission, select_settings_section,
+    SettingsSection, ShellMenu, State, TimelineEntry, TimelineKind, VisibleError,
+    open_plugin_panel_tab, open_settings, sample_permission, select_settings_section,
 };
 
 pub(crate) type SceneMutator = fn(&mut State);
@@ -327,10 +328,102 @@ pub(crate) fn timeline_tools_scene(state: &mut State) {
     crate::state::toggle_timeline_row(state, "entry-1-edit-a");
 }
 
+/// A collapsed thought inside the open read group and a standalone thought
+/// expanded far enough to show plain text wrapping across lines.
+pub(crate) fn timeline_thinking_scene(state: &mut State) {
+    *state = State::default();
+    let workspace_id = state.selected_workspace.clone();
+    let agent_id = state.selected_agent.clone();
+    if let Some(agent) = state.agent_mut(&workspace_id, &agent_id) {
+        agent.timeline.retain(|entry| {
+            matches!(
+                entry.id.as_str(),
+                "entry-1" | "entry-1-thought" | "entry-1-read" | "entry-1-found"
+            )
+        });
+        agent.timeline.push(TimelineEntry {
+            id: "thought-check".to_owned(),
+            kind: TimelineKind::Reasoning,
+            body: "ローカルとリモートに同じユーザー名がある場合、名前だけで比較すると両方のブックマークが返る。\
+                   ドメインを含めた author.acct で絞り込む必要がある。\n\
+                   一致する投稿がない場合に空の一覧を返すこともテストしよう。"
+                .to_owned(),
+            ..TimelineEntry::default()
+        });
+        agent.timeline.push(TimelineEntry {
+            id: "reply-check".to_owned(),
+            kind: TimelineKind::Assistant,
+            body: "同じユーザー名を持つ別のドメインの投稿が混ざらないこともテストします。"
+                .to_owned(),
+            timestamp: Some("2026-12-11T09:15:12Z".to_owned()),
+            ..TimelineEntry::default()
+        });
+    }
+    crate::state::toggle_timeline_row(state, "work-entry-1-thought");
+    crate::state::toggle_timeline_row(state, "thought-check");
+}
+
+/// The default turn with its provider-reported metrics and the stats card open.
+pub(crate) fn turn_stats_scene(state: &mut State) {
+    *state = State::default();
+    let workspace_id = state.selected_workspace.clone();
+    let agent_id = state.selected_agent.clone();
+    if let Some(reply) = state
+        .agent_mut(&workspace_id, &agent_id)
+        .and_then(|agent| agent.timeline.last_mut())
+    {
+        reply.message_id = Some("msg-2".to_owned());
+        reply.turn_metrics = [
+            ("Model", "claude-opus-5-5", None),
+            ("Elapsed", "29m 37s", None),
+            ("Model time", "3m 12s", None),
+            ("TTFT", "0.8s", None),
+            ("Steps", "7", None),
+            ("Tokens", "1.2K ↑ · 856 ↓", None),
+            ("Cache", "60%", Some(AgentMetricTone::Ok)),
+            ("Cost", "$0.050", None),
+        ]
+        .into_iter()
+        .map(|(label, value, tone)| AgentMetric {
+            label: label.to_owned(),
+            value: value.to_owned(),
+            tone,
+        })
+        .collect();
+    }
+    state.turn_overlay.open_stats("turn-footer-entry-2");
+}
+
+fn sidebar_row_menu(state: &mut State) {
+    *state = State::default();
+    crate::sidebar_actions::open_row_menu(state, "ws-paseo", None);
+    crate::sidebar_labels::scene(state, "ws-paseo", false);
+}
+
+fn sidebar_label_create(state: &mut State) {
+    *state = State::default();
+    crate::sidebar_actions::open_row_menu(state, "ws-paseo", None);
+    crate::sidebar_labels::scene(state, "ws-paseo", true);
+}
+
+fn sidebar_selection(state: &mut State) {
+    *state = State::default();
+    crate::sidebar_labels::scene(state, "ws-paseo", false);
+    crate::sidebar_archive::press(state, "ws-paseo", true);
+    crate::sidebar_archive::press(state, "ws-plugins", false);
+}
+
+fn archive_confirm(state: &mut State) {
+    *state = State::default();
+    crate::sidebar_archive::scene(state);
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
     ("timeline-tools", timeline_tools_scene),
+    ("timeline-thinking", timeline_thinking_scene),
+    ("turn-stats", turn_stats_scene),
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
@@ -342,4 +435,8 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center", command_center_scene),
     ("composer-attachments", composer_attachments_scene),
     ("model-menu", model_menu_scene),
+    ("sidebar-row-menu", sidebar_row_menu),
+    ("sidebar-label-create", sidebar_label_create),
+    ("sidebar-selection", sidebar_selection),
+    ("archive-confirm", archive_confirm),
 ];

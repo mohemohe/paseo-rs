@@ -49,6 +49,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = composer::drain_picked_files(state);
+    changed |= crate::sidebar_rows::poll_finder(state, tx);
     let mut stick_timeline_to_bottom = false;
     loop {
         let next = state
@@ -63,6 +64,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.connection = ConnectionStatus::Disconnected {
                     reason: STOPPED.to_owned(),
                 };
+                state.fail_pending_fork();
+                state.fail_in_flight_sidebar_requests(STOPPED);
+                state.bridge_events = None;
                 composer::fail_in_flight(state, STOPPED);
                 state.fail_in_flight_plugin_requests(
                     "The daemon bridge stopped before a response arrived",
@@ -86,6 +90,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
                 } else if let Some(reason) = disconnected_reason {
+                    state.fail_pending_fork();
                     composer::fail_in_flight(state, &reason);
                     state.fail_in_flight_plugin_requests(&format!(
                         "The daemon connection was lost before a response arrived: {reason}"
@@ -94,10 +99,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_in_flight_sidebar_requests(&reason);
                 }
             }
-            BridgeEvent::Directory { workspaces } => {
+            BridgeEvent::WorkspaceAction(event) => crate::sidebar_rows::handle(state, event, tx),
+            BridgeEvent::Directory { mut workspaces } => {
+                crate::sidebar_archive::filter_directory(state, &mut workspaces);
                 if state.replace_live_workspaces(workspaces) {
                     state.notify_selected_agent();
                 }
+                crate::sidebar_rows::reconcile(state);
+                crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
                 composer::select_pending_agent(state);
                 composer::ensure_draft_controls(state);
@@ -166,13 +175,43 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     composer::forget_recorded_sends(state);
                 }
             }
+            BridgeEvent::AgentThoughtFinished { agent_id } => {
+                state.finish_thought(&agent_id);
+            }
+            BridgeEvent::AgentTurnMetrics {
+                agent_id,
+                turn_id,
+                metrics,
+            } => {
+                state.finish_thought(&agent_id);
+                state.complete_turn_metrics(agent_id, turn_id, metrics);
+            }
+            BridgeEvent::ForkContextFinished { request_id, result } => {
+                state.finish_fork(&request_id, result);
+            }
+            BridgeEvent::ForkWorkspaceCreated {
+                workspace_id,
+                draft_id,
+                created_workspace_id,
+                agent_id,
+            } => {
+                composer::fork_workspace_created(
+                    state,
+                    &workspace_id,
+                    &draft_id,
+                    &created_workspace_id,
+                    &agent_id,
+                );
+            }
             BridgeEvent::AgentPermissionRequested { agent_id, request } => {
+                state.finish_thought(&agent_id);
                 state.upsert_live_permission(&agent_id, &request);
             }
             BridgeEvent::AgentPermissionResolved {
                 agent_id,
                 permission_id,
             } => {
+                state.finish_thought(&agent_id);
                 state.resolve_live_permission(&agent_id, &permission_id);
             }
             BridgeEvent::PluginList { plugins } => {
@@ -273,9 +312,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if sidebar_actions::expire_git_successes(state, seconds, tx) {
         changed = true;
     }
+    if state.turn_overlay.expire(seconds) {
+        changed = true;
+    }
     if tick_running_elapsed(state, tx) {
         changed = true;
     }
+    changed |= crate::sidebar_archive::tick(state, tx);
     changed
 }
 

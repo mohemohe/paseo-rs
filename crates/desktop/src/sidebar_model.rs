@@ -56,8 +56,8 @@ impl StatusBucket {
             Self::NeedsInput => "入力待ち",
             Self::Failed => "失敗",
             Self::Running => "実行中",
-            Self::Attention => "完了",
-            Self::Done => "アイドル",
+            Self::Attention => "レビュー待ち",
+            Self::Done => "完了",
         }
     }
 }

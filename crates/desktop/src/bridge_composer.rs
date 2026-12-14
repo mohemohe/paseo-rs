@@ -12,6 +12,9 @@ use paseo_client::{
     providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
     set_agent_thinking_request,
 };
+use paseo_protocol::workspace::{
+    FirstAgentContext, WorkspaceCreateRequestPayload, WorkspaceInitialAgent,
+};
 use paseo_protocol::{
     AgentActiveTurnBehavior, AgentAttachment, AgentConfigApply, AgentCreateFields,
     AgentCreateRequest, AgentOptionControl, AgentSessionConfig, AgentSnapshot, ImageAttachment,
@@ -23,9 +26,9 @@ use serde_json::Value;
 
 use crate::bridge::BridgeEvent;
 use crate::composer::{
-    self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ImageSource,
-    ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE, ProviderCatalog,
-    ProviderNotice, SendBehavior, ThinkingChoice, ToggleControl, UploadedFile,
+    self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
+    ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE,
+    ProviderCatalog, ProviderNotice, SendBehavior, ThinkingChoice, ToggleControl, UploadedFile,
 };
 use crate::timeline::NoticeLevel;
 
@@ -260,8 +263,9 @@ pub(crate) async fn send_message_request(
 /// first.
 pub(crate) async fn create_agent(
     client: &mut DaemonClient,
-    request: NewAgentRequest,
+    mut request: NewAgentRequest,
     prepared: &Mutex<PreparedSends>,
+    setup: Option<Box<ForkSetup>>,
 ) -> BridgeEvent {
     let workspace_id = request.workspace_id.clone();
     let draft_id = request.draft_id.clone();
@@ -292,7 +296,7 @@ pub(crate) async fn create_agent(
     let earlier = take_prepared(&mut lock().by_creation, &requested_id);
     let images = match earlier {
         Some(images) => images,
-        None => match prepare_images(client, request.images).await {
+        None => match prepare_images(client, std::mem::take(&mut request.images)).await {
             Ok(prepared) => prepared,
             Err(message) => return failed(message),
         },
@@ -302,70 +306,39 @@ pub(crate) async fn create_agent(
         requested_id.clone(),
         images.clone(),
     );
-    let PreparedImages {
-        inline: images,
-        uploaded,
-    } = images;
-    // Upstream's order: the uploaded files, then the uploaded images.
-    let attachments: Vec<AgentAttachment> = request
-        .attachments
-        .into_iter()
-        .map(uploaded_attachment)
-        .chain(uploaded)
-        .collect();
-    let options: ProviderOptions = request
-        .options
-        .into_iter()
-        .map(|(key, value)| (key, Value::Bool(value)))
-        .collect();
     let request_id = new_request_id();
-    let message = SessionInboundMessage::AgentCreate(Box::new(AgentCreateRequest {
-        idempotency_key: lifecycle.then(|| requested_id.clone()),
-        fields: AgentCreateFields {
-            config: AgentSessionConfig {
-                provider: PROVIDER_CLAUDE.to_owned(),
-                cwd: request.cwd,
-                mode_id: request.mode_id,
-                model: request.model,
-                thinking_option_id: request.thinking_option_id,
-                feature_values: None,
-                title: OptionalNullable::Missing,
-                provider_options: (!options.is_empty()).then_some(options),
-                tool_policy: None,
-                system_prompt: None,
-                mcp_servers: None,
-            },
-            env: None,
-            caller_agent_id: None,
-            // Upstream gives every submission an id, so an image-only message is recorded too;
-            // a draft's is the same on every attempt (upstream `${draftId}:initial-message`).
-            client_message_id: (!request.prompt.is_empty()
-                || !images.is_empty()
-                || !attachments.is_empty())
-            .then(|| initial_message_id(&requested_id)),
-            initial_prompt: (!request.prompt.is_empty()).then_some(request.prompt),
-            output_schema: None,
-            images: (!images.is_empty()).then_some(images),
-            auto_archive: None,
-            internal: None,
-            background: None,
-            labels: BTreeMap::new(),
-            metadata: None,
-        },
-        workspace_id: Some(request.workspace_id),
-        worktree_name: None,
-        git: None,
-        worktree: None,
-        attachments: (!attachments.is_empty()).then_some(attachments),
+    let workspace_fork = setup
+        .as_ref()
+        .is_some_and(|setup| setup.new_workspace.is_some());
+    let message = creation_message(
+        request,
+        setup.map(|setup| *setup),
+        images,
         agent_id,
-        subscribe: None,
-        request_id: request_id.clone(),
-    }));
+        request_id.clone(),
+    );
     let outcome = match client
         .request_with_timeout(message, &request_id, COMPOSER_REQUEST_TIMEOUT)
         .await
     {
-        Ok(SessionOutboundMessage::AgentCreateResponse { payload }) => {
+        Ok(SessionOutboundMessage::WorkspaceCreateResponse { payload }) if workspace_fork => {
+            let payload = *payload;
+            match (
+                payload.workspace.into_option(),
+                payload.agent,
+                payload.error.into_option(),
+            ) {
+                (_, _, Some(error)) => failed(error),
+                (Some(workspace), Some(agent), None) => BridgeEvent::ForkWorkspaceCreated {
+                    workspace_id,
+                    draft_id,
+                    created_workspace_id: workspace.id,
+                    agent_id: agent.id,
+                },
+                _ => failed(composer::FAILED_TO_CREATE_AGENT.to_owned()),
+            }
+        }
+        Ok(SessionOutboundMessage::AgentCreateResponse { payload }) if !workspace_fork => {
             let payload = *payload;
             match (payload.agent.into_option(), payload.error.into_option()) {
                 (Some(agent), None) => BridgeEvent::AgentCreated {
@@ -399,12 +372,126 @@ pub(crate) async fn create_agent(
         Ok(_) => failed("unexpected daemon response to agent creation".to_owned()),
         Err(error) => failed(error.to_string()),
     };
-    if matches!(outcome, BridgeEvent::AgentCreated { .. }) {
+    if matches!(
+        outcome,
+        BridgeEvent::AgentCreated { .. } | BridgeEvent::ForkWorkspaceCreated { .. }
+    ) {
         lock()
             .by_creation
             .retain(|(creation_id, _)| *creation_id != requested_id);
     }
     outcome
+}
+
+/// Both destinations share the same agent config and attachments. Only workspace creation
+/// includes the checkout and the separate naming prompt, which excludes chat history.
+fn creation_message(
+    request: NewAgentRequest,
+    setup: Option<ForkSetup>,
+    images: PreparedImages,
+    agent_id: Option<UuidString>,
+    request_id: String,
+) -> SessionInboundMessage {
+    let PreparedImages {
+        inline: images,
+        uploaded,
+    } = images;
+    let (provider, mut options, history, destination) = match setup {
+        Some(setup) => (
+            setup.provider,
+            setup.options,
+            setup.history,
+            setup.new_workspace,
+        ),
+        None => (
+            PROVIDER_CLAUDE.to_owned(),
+            ProviderOptions::new(),
+            None,
+            None,
+        ),
+    };
+    options.extend(
+        request
+            .options
+            .into_iter()
+            .map(|(key, value)| (key, Value::Bool(value))),
+    );
+    let attachments: Vec<AgentAttachment> = history
+        .into_iter()
+        .map(AgentAttachment::from)
+        .chain(request.attachments.into_iter().map(uploaded_attachment))
+        .chain(uploaded)
+        .collect();
+    let fields = AgentCreateFields {
+        config: AgentSessionConfig {
+            provider,
+            cwd: request.cwd,
+            mode_id: request.mode_id,
+            model: request.model,
+            thinking_option_id: request.thinking_option_id,
+            feature_values: None,
+            title: OptionalNullable::Missing,
+            provider_options: (!options.is_empty()).then_some(options),
+            tool_policy: None,
+            system_prompt: None,
+            mcp_servers: None,
+        },
+        env: None,
+        caller_agent_id: None,
+        // A draft keeps its initial message id across retries, including attachment-only sends.
+        client_message_id: (!request.prompt.is_empty()
+            || !images.is_empty()
+            || !attachments.is_empty())
+        .then(|| initial_message_id(&request.agent_id)),
+        initial_prompt: (!request.prompt.is_empty()).then_some(request.prompt),
+        output_schema: None,
+        images: (!images.is_empty()).then_some(images),
+        auto_archive: None,
+        internal: None,
+        background: None,
+        labels: BTreeMap::new(),
+        metadata: None,
+    };
+    let attachments = (!attachments.is_empty()).then_some(attachments);
+    if let Some(form) = destination {
+        let first_agent_context = fields
+            .initial_prompt
+            .clone()
+            .map(|prompt| FirstAgentContext {
+                prompt: Some(prompt),
+                attachments: None,
+            });
+        return SessionInboundMessage::WorkspaceCreate(Box::new(WorkspaceCreateRequestPayload {
+            workspace_id: None,
+            agent: Some(WorkspaceInitialAgent {
+                fields,
+                attachments,
+                agent_id,
+            }),
+            subscribe: None,
+            request_id,
+            idempotency_key: Some(request.agent_id),
+            title: None,
+            metadata: None,
+            first_agent_context,
+            internal: None,
+            background: None,
+            caller_agent_id: None,
+            source: form.into_source(),
+        }));
+    }
+    SessionInboundMessage::AgentCreate(Box::new(AgentCreateRequest {
+        idempotency_key: agent_id.is_none().then_some(request.agent_id),
+        fields,
+        workspace_id: Some(request.workspace_id),
+        worktree_name: None,
+        git: None,
+        worktree: None,
+        attachments,
+        agent_id,
+        subscribe: None,
+        request_id,
+    }))
 }
 
 /// The client message id of a draft's first message: the same for every attempt of one
@@ -715,6 +802,9 @@ pub(crate) fn agent_config(snapshot: &AgentSnapshot) -> AgentConfig {
     let runtime = snapshot.runtime_info.as_ref();
     AgentConfig {
         provider: snapshot.provider.clone(),
+        cwd: snapshot.cwd.clone(),
+        project: None,
+        options: snapshot.options.clone().unwrap_or_default(),
         model: snapshot.model.as_option().cloned(),
         runtime_model: runtime.and_then(|info| info.model.as_value().cloned()),
         thinking_option_id: snapshot.thinking_option_id.as_value().cloned(),
@@ -744,5 +834,98 @@ pub(crate) fn agent_config(snapshot: &AgentSnapshot) -> AgentConfig {
                     .map(|cost| (cost.max(0.0) * 1_000_000.0).round() as u64),
             })
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composer::{ForkProject, NewWorkspaceForm, WorkspaceIsolation};
+    use serde_json::json;
+
+    #[test]
+    fn fork_creation_serializes_the_same_initial_agent_for_both_destinations() {
+        let history = json!({
+            "type": "text", "mimeType": "text/plain", "contextKind": "chat_history",
+            "title": "Chat history", "text": "<chat-history-summary>previous</chat-history-summary>"
+        });
+        for isolation in [
+            None,
+            Some(WorkspaceIsolation::Directory),
+            Some(WorkspaceIsolation::Worktree),
+        ] {
+            let request = NewAgentRequest {
+                workspace_id: "source".to_owned(),
+                draft_id: "draft:5".to_owned(),
+                agent_id: "creation-key".to_owned(),
+                cwd: "/repo/subdirectory".to_owned(),
+                model: Some("custom".to_owned()),
+                mode_id: Some("plan".to_owned()),
+                thinking_option_id: Some("high".to_owned()),
+                options: BTreeMap::from([("fast".to_owned(), false)]),
+                prompt: "continue".to_owned(),
+                images: vec![],
+                attachments: vec![],
+            };
+            let setup = ForkSetup {
+                provider: "codex".to_owned(),
+                cwd: request.cwd.clone(),
+                options: BTreeMap::from([
+                    ("fast".to_owned(), json!(true)),
+                    ("other".to_owned(), json!([1, 2])),
+                ]),
+                new_workspace: isolation.map(|isolation| NewWorkspaceForm {
+                    project: ForkProject {
+                        id: "prj_a".to_owned(),
+                        name: "Source".to_owned(),
+                        checkout: "/repo".to_owned(),
+                        is_git: true,
+                        branch: Some("topic/fork".to_owned()),
+                    },
+                    isolation,
+                }),
+                history: Some(serde_json::from_value(history.clone()).unwrap()),
+            };
+            let message = creation_message(
+                request,
+                Some(setup),
+                PreparedImages::default(),
+                None,
+                "request".to_owned(),
+            );
+            let json = serde_json::to_value(message).unwrap();
+            assert_eq!(json["idempotencyKey"], "creation-key");
+            let agent = if let Some(isolation) = isolation {
+                assert_eq!(json["type"], "workspace.create.request");
+                let source = match isolation {
+                    WorkspaceIsolation::Directory => {
+                        json!({"kind":"directory", "path":"/repo", "projectId":"prj_a"})
+                    }
+                    WorkspaceIsolation::Worktree => {
+                        json!({"kind":"worktree", "cwd":"/repo", "projectId":"prj_a",
+                        "action":"branch-off", "refName":"refs/heads/topic/fork"})
+                    }
+                };
+                assert_eq!(json["source"], source);
+                assert_eq!(json["firstAgentContext"], json!({"prompt": "continue"}));
+                assert!(json["agent"].get("workspaceId").is_none());
+                &json["agent"]
+            } else {
+                assert_eq!(json["type"], "agent.create.request");
+                assert_eq!(json["workspaceId"], "source");
+                &json
+            };
+            assert_eq!(agent["initialPrompt"], "continue");
+            assert_eq!(agent["attachments"], json!([history]));
+            assert_eq!(agent["config"]["provider"], "codex");
+            assert_eq!(agent["config"]["cwd"], "/repo/subdirectory");
+            assert_eq!(agent["config"]["model"], "custom");
+            assert_eq!(agent["config"]["modeId"], "plan");
+            assert_eq!(agent["config"]["thinkingOptionId"], "high");
+            assert_eq!(
+                agent["config"]["providerOptions"],
+                json!({"fast": false,"other":[1,2]})
+            );
+        }
     }
 }

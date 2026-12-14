@@ -186,6 +186,12 @@ pub static SPLIT: Icon = lucide(
     r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></g>"#,
 );
 
+/// Lucide `chart-no-axes-column`.
+pub static CHART_NO_AXES_COLUMN: Icon = lucide(
+    "lucide-chart-no-axes-column",
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21v-6"/><path d="M12 21V3"/><path d="M19 21V9"/></g>"#,
+);
+
 /// Lucide `brain`.
 pub static BRAIN: Icon = lucide(
     "lucide-brain",
@@ -508,4 +514,25 @@ pub static SCISSORS: Icon = lucide(
 pub static ARROW_RIGHT_LEFT: Icon = lucide(
     "lucide-arrow-right-left",
     r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></g>"#,
+);
+
+/// Lucide `tag`.
+pub static TAG: Icon = lucide(
+    "lucide-tag",
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></g>"#,
+);
+
+pub static CIRCLE: Icon = lucide(
+    "lucide-circle",
+    r#"<circle fill="none" stroke="currentColor" stroke-width="1.5" cx="12" cy="12" r="10"/>"#,
+);
+
+pub static SQUARE_CHECK_BIG: Icon = lucide(
+    "lucide-square-check-big",
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10.656V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12.344"/><path d="m9 11 3 3L22 4"/></g>"#,
+);
+
+pub static SELECTION_CHECK: Icon = lucide(
+    "sidebar-selection-check",
+    r#"<path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M20 6 9 17l-5-5"/>"#,
 );

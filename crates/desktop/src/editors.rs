@@ -86,12 +86,7 @@ pub(crate) fn launch(editor_id: &str, path: &str) -> Result<(), String> {
     if !Path::new(path).is_dir() {
         return Err(format!("The workspace directory does not exist: {path}"));
     }
-    let mut command = Command::new("open");
-    if let Some(application) = spec.application {
-        command.arg("-a").arg(application);
-    }
-    command.arg(path);
-    let mut child = command
+    let mut child = workspace_command(spec.application, Path::new(path))
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", spec.label))?;
     std::thread::Builder::new()
@@ -184,9 +179,47 @@ pub(crate) fn open_file(
     Ok(())
 }
 
+// Bare open can launch a workspace that happens to be an application bundle.
+fn workspace_command(application: Option<&str>, directory: &Path) -> Command {
+    let mut command = Command::new("open");
+    command
+        .args(["-a", application.unwrap_or("Finder")])
+        .arg(directory);
+    command
+}
+
+/// Finder's exit status matters for the row action. Keep both the directory check and
+/// waiting for macOS to handle the request off the Rune thread.
+pub(crate) fn open_folder(path: String) -> std::io::Result<std::sync::mpsc::Receiver<bool>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("paseo-desktop-open-folder".to_owned())
+        .spawn(move || {
+            let directory = Path::new(&path);
+            let opened = directory.is_absolute()
+                && directory.is_dir()
+                && workspace_command(None, directory)
+                    .status()
+                    .is_ok_and(|status| status.success());
+            let _ = send.send(opened);
+        })?;
+    Ok(receive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_opens_bundle_directories_explicitly() {
+        let path = "/Applications/Example Workspace.app";
+        let command = workspace_command(None, Path::new(path));
+        assert_eq!(command.get_program(), "open");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-a", "Finder", path]
+        );
+    }
 
     #[test]
     fn finder_is_always_detected_and_unknown_editors_are_refused() {

@@ -1,6 +1,7 @@
 //! The main pane: the workspace header, the tab rail and the active tab's content (upstream
 //! `screens/workspace/workspace-screen.tsx` and `workspace-desktop-tabs-row.tsx`).
 
+use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
@@ -8,12 +9,13 @@ use rune_kit::{Kit, Menu, MenuItem};
 
 use super::sidebar::sidebar_toggle;
 use super::{Chrome, error_banner, header_actions, icon_button, session};
+use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
 use crate::icons;
 use crate::plugin_view::{PluginPalette, plugin_panel_tab};
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, ShellMenu, State, Workspace,
-    WorkspaceTab, close_workspace_tab, open_new_agent_tab, open_plugin_panel_tab, select_agent,
-    select_workspace_tab, set_open_menu,
+    WorkspaceTab, WorkspaceTabSlot, close_workspace_tab, open_new_agent_tab, open_plugin_panel_tab,
+    select_agent, select_workspace_tab, set_open_menu,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
@@ -42,11 +44,19 @@ pub(super) fn main_pane(
             t,
         ));
     };
-    pane.push_child(tab_rail(state, workspace, t, kit, layer));
+    if !matches!(
+        state.active_tab,
+        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+    ) {
+        pane.push_child(tab_rail(state, workspace, t, kit, layer));
+    }
     if let Some(error) = &state.visible_error {
         pane.push_child(error_banner(error, t));
     }
     let content = match &state.active_tab {
+        ActiveTab::Agent if state.compose.pending_selection.is_some() => {
+            empty_state("pending-agent", CREATING_AGENT, t)
+        }
         ActiveTab::Agent => match state.selected_agent() {
             Some(agent) => session::session_content(state, agent, t, chrome, layer),
             None => draft_pane(
@@ -58,6 +68,9 @@ pub(super) fn main_pane(
                 layer,
             ),
         },
+        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. }) => {
+            draft_pane(state, "new-workspace-form", NEW_WORKSPACE, t, chrome, layer)
+        }
         ActiveTab::Other(WorkspaceTab::NewAgent { .. }) => draft_pane(
             state,
             "new-agent-title",
@@ -101,6 +114,10 @@ fn draft_pane(
     chrome: Chrome,
     layer: &mut Vec<El>,
 ) -> El {
+    let draft = state.selected_composer_key();
+    let fork = draft
+        .as_ref()
+        .and_then(|key| state.compose.drafts.get(key)?.fork.as_deref());
     let mut conversation = col()
         .key(key.to_owned())
         .label(title.to_owned())
@@ -109,12 +126,69 @@ fn draft_pane(
         .min_h(0.0)
         .items_center()
         .justify_end();
+    if let Some(key) = &draft
+        && let Some(form) = fork.and_then(|fork| fork.new_workspace.as_ref())
+    {
+        conversation.push_child(workspace_source(
+            form,
+            key,
+            state.compose.creating.contains_key(key),
+            t,
+        ));
+    }
     if let Some(creation) = state
         .selected_composer_key()
         .and_then(|key| state.compose.creating.get(&key))
         .filter(|creation| !creation.prompt.is_empty() || !creation.attachments.is_empty())
     {
         conversation.push_child(session::pending_prompt(state, creation, t));
+    }
+    if let Some(key) = draft
+        && let Some(history) = fork.and_then(|fork| fork.history.as_ref())
+    {
+        let locked = state.compose.creating.contains_key(&key);
+        let title = history
+            .title
+            .as_value()
+            .map_or("Chat history", String::as_str);
+        let mut pill = el()
+            .key("composer-chat-history-attachment-pill")
+            .label(title.to_owned())
+            .role("group")
+            .hover_group()
+            .child(super::composer::file_label(
+                title,
+                "Previous conversation".to_owned(),
+                t.foreground_muted,
+                t,
+            ));
+        if !locked {
+            pill.push_child(
+                el().key("composer-chat-history-remove")
+                    .role("button")
+                    .label("Remove chat history attachment")
+                    .focusable(true)
+                    .pin(Some(-8.0), Some(-8.0), None, None)
+                    .size(24.0, 24.0)
+                    .center()
+                    .radius(12.0)
+                    .fill(t.surface2)
+                    .border(1.0, t.border)
+                    .child(icon(&icons::X, 12.0).color(t.foreground_muted))
+                    .group_opacity(0.0, 1.0)
+                    .on_press(move |state: &mut State| {
+                        crate::composer::remove_chat_history(state, &key)
+                    }),
+            );
+        }
+        conversation.push_child(
+            row()
+                .w_full()
+                .max_w(metrics::CONTENT_MAX_WIDTH)
+                .px(12.0)
+                .pt(8.0)
+                .child(pill),
+        );
     }
     let pane = col()
         .key("session-pane")
@@ -136,6 +210,115 @@ fn draft_pane(
             layer,
         ));
     super::composer::file_drop_zone(pane, state, t)
+}
+
+fn workspace_source(
+    form: &NewWorkspaceForm,
+    key: &ComposerDraftKey,
+    locked: bool,
+    t: &Theme,
+) -> El {
+    let project = &form.project;
+    let mut fields = col()
+        .key("fork-workspace-source")
+        .w_full()
+        .max_w(metrics::CONTENT_MAX_WIDTH)
+        .gap(8.0)
+        .pb(16.0)
+        .child(
+            text(NEW_WORKSPACE)
+                .font(type_scale::PAGE_TITLE)
+                .color(t.foreground),
+        )
+        .child(
+            text("プロジェクト")
+                .font(type_scale::SM_MEDIUM)
+                .color(t.foreground_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(icon(&icons::FOLDER, metrics::ICON_MD).color(t.foreground_muted))
+                .child(
+                    text(project.name.clone())
+                        .font(type_scale::BASE_MEDIUM)
+                        .color(t.foreground)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    text(project.checkout.clone())
+                        .font(type_scale::SM)
+                        .color(t.foreground_muted)
+                        .shrink()
+                        .truncate()
+                        .help(project.checkout.clone()),
+                ),
+        );
+    if !project.is_git {
+        return fields;
+    }
+    let mut choices = row().role("radiogroup").label("分離方法").gap(8.0);
+    for (choice, id, label, glyph) in [
+        (
+            WorkspaceIsolation::Directory,
+            "new-workspace-local",
+            "プロジェクトディレクトリ",
+            &icons::FOLDER,
+        ),
+        (
+            WorkspaceIsolation::Worktree,
+            "new-workspace-worktree",
+            "新しいワークツリー",
+            &icons::GIT_BRANCH,
+        ),
+    ] {
+        let selected = form.isolation == choice;
+        let key = key.clone();
+        choices.push_child(
+            row()
+                .key(id)
+                .role("radio")
+                .label(label)
+                .checked(selected)
+                .disabled(locked)
+                .focusable(!locked)
+                .center_y()
+                .gap(6.0)
+                .px(10.0)
+                .h(32.0)
+                .radius(8.0)
+                .border(1.0, if selected { t.border_focus } else { t.border })
+                .fill(if selected {
+                    t.surface_selected
+                } else {
+                    t.surface1
+                })
+                .hover_fill(t.surface_hover)
+                .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted))
+                .child(text(label).font(type_scale::BASE).color(t.foreground))
+                .on_press(move |state: &mut State| choose_workspace_isolation(state, &key, choice)),
+        );
+    }
+    fields.push_child(
+        text("分離方法")
+            .font(type_scale::SM_MEDIUM)
+            .color(t.foreground_muted),
+    );
+    fields.push_child(choices);
+    if form.isolation == WorkspaceIsolation::Worktree
+        && let Some(branch) = &project.branch
+    {
+        fields.push_child(
+            text(format!("開始Ref  {branch}"))
+                .font(type_scale::SM)
+                .color(t.foreground_muted)
+                .truncate(),
+        );
+    }
+    fields
 }
 
 /// The 36 pt header: workspace name, its project in muted text, and the workspace menu.
@@ -160,6 +343,21 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
         .window_drag();
     if !state.sidebar_open {
         bar.push_child(sidebar_toggle(state, t));
+    }
+    if let ActiveTab::Other(tab @ WorkspaceTab::NewWorkspace { .. }) = &state.active_tab {
+        let tab = tab.clone();
+        return bar.child(spacer()).child(
+            icon_button(
+                "new-workspace-close",
+                &icons::X,
+                "閉じる",
+                metrics::HEADER_BUTTON,
+                metrics::ICON_MD,
+                t.foreground_muted,
+                t,
+            )
+            .on_press(move |state: &mut State| close_workspace_tab(state, &tab)),
+        );
     }
     if let Some(workspace) = state.selected_workspace() {
         bar.push_child(
@@ -238,22 +436,50 @@ fn toggle_menu(state: &mut State, menu: ShellMenu) {
     set_open_menu(state, next);
 }
 
-/// The tab rail: one tab per agent of the workspace, then its draft and plugin panel tabs, in a
-/// horizontally scrolling strip; the "+" new-tab menu follows the strip and stays in view when
-/// the tabs overflow it, as upstream's tabs row keeps its add button.
+/// Agents, drafts and panels share the same scrolling strip. The "+" menu stays in view.
 fn tab_rail(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let mut tabs = row()
         .key("workspace-tab-strip")
         .h_full()
         .gap(4.0)
         .center_y();
-    for agent in &workspace.agents {
-        let active = state.active_tab == ActiveTab::Agent && agent.id == state.selected_agent;
-        tabs.push_child(agent_tab(workspace, agent, active, t));
-    }
-    for tab in state.selected_workspace_tabs() {
-        let active = state.active_tab == ActiveTab::Other(tab.clone());
-        tabs.push_child(other_tab(state, tab, active, t));
+    let agents: HashMap<_, _> = workspace
+        .agents
+        .iter()
+        .map(|agent| (&agent.id, agent))
+        .collect();
+    let pending = state.compose.pending_selection.as_ref().map(|(_, id)| id);
+    for slot in state.selected_workspace_tabs() {
+        match slot {
+            WorkspaceTabSlot::Agent(id) => {
+                if let Some(agent) = agents.get(id) {
+                    let active = state.active_tab == ActiveTab::Agent
+                        && pending.is_none()
+                        && *id == state.selected_agent;
+                    tabs.push_child(agent_tab(workspace, agent, active, t));
+                }
+            }
+            WorkspaceTabSlot::PendingAgent(id) => {
+                tabs.push_child(
+                    tab_chip(
+                        format!("tab-{id}"),
+                        CREATING_AGENT.to_owned(),
+                        ChipParts {
+                            glyph: &icons::SQUARE_PEN,
+                            status: AgentStatus::Streaming,
+                            close: None,
+                        },
+                        pending == Some(id),
+                        t,
+                    )
+                    .focusable(false),
+                );
+            }
+            WorkspaceTabSlot::Other(tab) => {
+                let active = matches!(&state.active_tab, ActiveTab::Other(open) if open == tab);
+                tabs.push_child(other_tab(state, tab, active, t));
+            }
+        }
     }
     row()
         .key("workspace-tabs")
@@ -465,13 +691,14 @@ fn agent_tab(workspace: &Workspace, agent: &AgentSession, active: bool, t: &Them
 
 /// Upstream ja `panels.draft.newAgent` and `panels.draft.creatingAgent`.
 const NEW_AGENT: &str = "新しいエージェント";
+const NEW_WORKSPACE: &str = "新しいワークスペース";
 const CREATING_AGENT: &str = "エージェントを作成中";
 
 fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
     let mut status = AgentStatus::Idle;
     let mut help = None;
     let (title, glyph) = match tab {
-        WorkspaceTab::NewAgent { id } => {
+        WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id } => {
             // Upstream `buildDraftPanelDescriptor`: while its agent is being created the draft
             // is titled with its prompt and shows as running.
             let key = ComposerDraftKey::draft_tab(&state.selected_workspace, *id);
@@ -483,6 +710,9 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
                     let title = if prompt.is_empty() { NEW_AGENT } else { prompt };
                     help = Some(format!("{title} · {CREATING_AGENT}"));
                     title.to_owned()
+                }
+                None if matches!(tab, WorkspaceTab::NewWorkspace { .. }) => {
+                    NEW_WORKSPACE.to_owned()
                 }
                 None => NEW_AGENT.to_owned(),
             };

@@ -56,6 +56,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.page != Page::Settings {
         command_center::command_center(state, t, &kit, &mut layer);
     }
+    crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
     let root = col()
         .key("paseo-root")
         .role("main")
