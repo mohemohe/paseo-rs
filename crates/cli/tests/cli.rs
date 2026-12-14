@@ -314,42 +314,56 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     let plugin_copy = home.path().join("copied-local-plugin");
     copy_directory(&local_plugin_fixture(), &plugin_copy);
     let plugin_path = plugin_copy.to_string_lossy().into_owned();
-    let args = ["plugin", "install", plugin_path.as_str()];
+    let args = ["--json", "plugin", "install", plugin_path.as_str()];
     let install_output = run_cli_async(home.path(), &args).await;
     assert_success(&install_output, &args);
+
+    let installed: Value = serde_json::from_slice(&install_output.stdout).unwrap();
+    assert_eq!(installed["id"], "local-example");
+
+    let args = ["--json", "plugin", "disable", "local-example"];
+    let disabled = run_cli_async(home.path(), &args).await;
+    assert_success(&disabled, &args);
+    let disabled: Value = serde_json::from_slice(&disabled.stdout).unwrap();
+    assert_eq!(disabled["id"], "local-example");
+    assert_eq!(disabled["enabled"], false);
+
+    let args = ["--json", "plugin", "enable", "local-example"];
+    let enabled = run_cli_async(home.path(), &args).await;
+    assert_success(&enabled, &args);
+    let enabled: Value = serde_json::from_slice(&enabled.stdout).unwrap();
+    assert_eq!(enabled["id"], "local-example");
+    assert_eq!(enabled["enabled"], true);
 
     let args = ["--json", "plugin", "ls"];
     let list_output = run_cli_async(home.path(), &args).await;
     assert_success(&list_output, &args);
     let list_json: Value = serde_json::from_str(&stdout_text(&list_output))
         .expect("plugin ls --json should be valid JSON");
-    assert!(
-        list_json["plugins"]
-            .as_array()
-            .expect("plugin list should be an array")
-            .iter()
-            .any(|plugin| plugin["id"] == json!("local-example")),
-        "plugin list should contain local-example: {list_json}"
-    );
+    assert_eq!(list_json, json!([enabled]));
 
     let args = ["--json", "plugin", "logs", "local-example"];
     let logs_output = run_cli_async(home.path(), &args).await;
     assert_success(&logs_output, &args);
     let logs_json: Value = serde_json::from_str(&stdout_text(&logs_output))
         .expect("plugin logs --json should be valid JSON");
-    assert!(
-        logs_json["entries"].is_array(),
-        "plugin logs response should contain entries: {logs_json}"
-    );
+    assert!(logs_json.is_array(), "{logs_json}");
 
-    let args = ["plugin", "remove", "local-example"];
+    let args = ["--json", "plugin", "remove", "local-example"];
     let remove_output = run_cli_async(home.path(), &args).await;
     assert_success(&remove_output, &args);
-    assert!(
-        stdout_text(&remove_output).contains("removed local-example"),
-        "remove should print a concise confirmation: {}",
-        stdout_text(&remove_output)
-    );
+    let removed: Value = serde_json::from_slice(&remove_output.stdout).unwrap();
+    let mut expected = list_json[0].clone();
+    expected["enabled"] = json!(false);
+    expected["status"] = json!("disabled");
+    assert_eq!(removed, expected);
+
+    for action in ["ls", "remove"] {
+        let args = ["plugin", action, "local-example"];
+        let missing = run_cli_async(home.path(), &args).await;
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(stderr_text(&missing).contains("Plugin is not configured: local-example"));
+    }
 
     shutdown_test_daemon(handle).await;
 }
