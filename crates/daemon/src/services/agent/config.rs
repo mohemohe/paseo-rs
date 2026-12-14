@@ -95,7 +95,7 @@ pub(super) fn claude_default_mode_id(provider_env: &BTreeMap<String, String>) ->
 
 /// Validates a Claude mode change: upstream's `VALID_CLAUDE_MODES`, with `bypassPermissions`
 /// refused by paseo-rs policy.
-fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
+pub(super) fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
     match mode_id {
         "plan" | "default" | "acceptEdits" | "auto" => parse_claude_permission_mode(mode_id),
         "bypassPermissions" => parse_claude_permission_mode(mode_id),
@@ -1267,16 +1267,33 @@ async fn set_model(
 
 /// Upstream Claude `setMode`.
 async fn set_mode(target: &mut ConfigTarget, mode: String) -> Result<(), String> {
+    let (actions, change) = mode_change(mode)?;
+    target.apply(actions, change).await
+}
+
+fn mode_change(mode: String) -> Result<(Vec<LiveConfigAction>, RecordChange), String> {
     let permission_mode = validate_claude_mode(&mode)?;
-    target
-        .apply(
-            vec![LiveConfigAction::SetMode(permission_mode)],
-            RecordChange {
-                mode: Some(mode),
-                ..RecordChange::default()
-            },
-        )
-        .await
+    Ok((
+        vec![LiveConfigAction::SetMode(permission_mode)],
+        RecordChange {
+            mode: Some(mode),
+            ..RecordChange::default()
+        },
+    ))
+}
+
+/// Already on the session actor, so apply the same step without sending a command to ourselves.
+pub(super) async fn apply_message_mode(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    let Some(mode) = mode.filter(|mode| !mode.is_empty()) else {
+        return Ok(());
+    };
+    let (actions, change) = mode_change(mode.to_owned())?;
+    configure_live_session(inner.clone(), agent_id, session, actions, change).await
 }
 
 /// Upstream Claude `setThinkingOption` with the manager's stored thinking option (the runtime

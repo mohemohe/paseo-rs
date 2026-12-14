@@ -8,8 +8,10 @@ use crate::output::CliError;
 pub mod agent;
 pub mod agent_support;
 pub mod daemon;
+pub mod permit;
 pub mod plugin;
 pub mod project;
+pub mod provider;
 pub mod workspace;
 
 pub fn root_command() -> Command {
@@ -69,6 +71,8 @@ pub fn root_command() -> Command {
         .subcommand(agent::command())
         .subcommands(agent::shortcut_commands())
         .subcommand(daemon::command())
+        .subcommand(permit::command())
+        .subcommand(provider::command())
         .subcommand(plugin::command())
         .subcommand(project::command())
         .subcommand(workspace::command())

@@ -810,6 +810,20 @@ pub enum SessionInboundMessage {
     GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
     #[serde(rename = "provider.controls.list.request")]
     ProviderControlsList(Box<crate::provider::ProviderControlsListRequestPayload>),
+    #[serde(rename = "provider_diagnostic_request")]
+    ProviderDiagnostic(Box<crate::provider::ProviderDiagnosticRequestPayload>),
+    #[serde(rename = "provider.installation.inspect.request")]
+    ProviderInstallationInspect(Box<crate::provider::ProviderInstallationInspectRequestPayload>),
+    #[serde(rename = "provider.installation.check_updates.request")]
+    ProviderInstallationCheckUpdates(
+        Box<crate::provider::ProviderInstallationCheckUpdatesRequestPayload>,
+    ),
+    #[serde(rename = "provider.installation.update.request")]
+    ProviderInstallationUpdate(Box<crate::provider::ProviderInstallationUpdateRequestPayload>),
+    #[serde(rename = "provider.installation.update.subscribe.request")]
+    ProviderInstallationUpdateSubscribe(
+        Box<crate::provider::ProviderInstallationUpdateSubscribeRequestPayload>,
+    ),
     #[serde(rename = "list_provider_models_request")]
     ListProviderModels(Box<crate::provider::ListProviderCatalogRequestPayload>),
     #[serde(rename = "list_provider_modes_request")]
@@ -1160,6 +1174,34 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "provider.controls.list.response")]
     ProviderControlsListResponse {
         payload: Box<crate::provider::ProviderControlsListResponsePayload>,
+    },
+    #[serde(rename = "provider_diagnostic_response")]
+    ProviderDiagnosticResponse {
+        payload: Box<crate::provider::ProviderDiagnosticResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.inspect.response")]
+    ProviderInstallationInspectResponse {
+        payload: Box<crate::provider::ProviderInstallationInspectResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.check_updates.response")]
+    ProviderInstallationCheckUpdatesResponse {
+        payload: Box<crate::provider::ProviderInstallationCheckUpdatesResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.update.response")]
+    ProviderInstallationUpdateResponse {
+        payload: Box<crate::provider::ProviderInstallationUpdateResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.update.subscribe.response")]
+    ProviderInstallationUpdateSubscribeResponse {
+        payload: Box<crate::provider::ProviderInstallationUpdateSubscribeResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.update.progress")]
+    ProviderInstallationUpdateProgress {
+        payload: Box<crate::provider::ProviderInstallationUpdateProgressPayload>,
+    },
+    #[serde(rename = "provider.installation.update.cleared")]
+    ProviderInstallationUpdateCleared {
+        payload: Box<crate::provider::ProviderInstallationUpdateClearedPayload>,
     },
     #[serde(rename = "list_provider_models_response")]
     ListProviderModelsResponse {
@@ -3298,6 +3340,11 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent.skills.import_legacy_selection.request"
                         | "get_providers_snapshot_request"
                         | "provider.controls.list.request"
+                        | "provider_diagnostic_request"
+                        | "provider.installation.inspect.request"
+                        | "provider.installation.check_updates.request"
+                        | "provider.installation.update.request"
+                        | "provider.installation.update.subscribe.request"
                         | "list_provider_models_request"
                         | "list_provider_modes_request"
                         | "file_explorer_request"
@@ -3417,6 +3464,13 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "get_providers_snapshot_response"
                     | "providers_snapshot_update"
                     | "provider.controls.list.response"
+                    | "provider_diagnostic_response"
+                    | "provider.installation.inspect.response"
+                    | "provider.installation.check_updates.response"
+                    | "provider.installation.update.response"
+                    | "provider.installation.update.subscribe.response"
+                    | "provider.installation.update.progress"
+                    | "provider.installation.update.cleared"
                     | "list_provider_models_response"
                     | "list_provider_modes_response"
                     | "file_explorer_response"
@@ -3720,6 +3774,15 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderDiagnostic(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderInstallationInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderInstallationCheckUpdates(payload) => {
+            Some(&payload.request_id)
+        }
+        SessionInboundMessage::ProviderInstallationUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(payload) => {
+            Some(&payload.request_id)
+        }
         SessionInboundMessage::ListProviderModels(payload)
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),

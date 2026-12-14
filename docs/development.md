@@ -189,9 +189,11 @@ paseo-rs --host 127.0.0.1:<free port> agent run --wait-timeout 30s "say hello"  
 paseo-rs --host 127.0.0.1:<free port> agent send --timeout 30 <id> "again"
 paseo-rs --host 127.0.0.1:<free port> agent wait --timeout 30 <id>
 paseo-rs --host 127.0.0.1:<free port> agent ls
+paseo-rs --host 127.0.0.1:<free port> inspect <id>
+paseo-rs --host 127.0.0.1:<free port> logs <id> --tail 5 --json
 ```
 
-With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 0), and `agent stop` interrupts the agent. Expected warnings in the upstream 0.20.3 daemon log include `Claude model discovery failed` (upstream’s probe starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
+With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 0). On the same host, use `permit ls` and `permit allow <id> <request-id>` to continue, or `agent stop <id>` to interrupt. Expected warnings in the upstream 0.20.3 daemon log include `Claude model discovery failed` (upstream’s probe starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
 
 ## macOS app bundles
 

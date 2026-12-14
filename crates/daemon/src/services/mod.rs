@@ -20,6 +20,7 @@ pub(crate) mod file_explorer;
 pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;
+pub(crate) mod provider_installation;
 pub(crate) mod text_match;
 pub(crate) mod upload;
 pub(crate) mod usage;
@@ -48,6 +49,7 @@ impl SharedRegistries {
 pub(crate) struct DaemonServices {
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
+    pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     /// Plugin mutations share this gate and serialize internally. Skill config writes
     /// take exclusive access so both services read the latest config before saving.
@@ -66,6 +68,7 @@ impl DaemonServices {
         paseo_home: PathBuf,
         integrations: DaemonIntegrations,
         skills_home: Option<PathBuf>,
+        provider_installation: provider_installation::ProviderInstallationService,
     ) -> Self {
         let registries = SharedRegistries::new(&paseo_home);
         let events = Arc::new(EventSources::default());
@@ -96,6 +99,7 @@ impl DaemonServices {
             config_gate,
             workspace,
             agent,
+            provider_installation,
             plugin: PluginService::new(paseo_home.clone()),
             usage,
             events,

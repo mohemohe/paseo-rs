@@ -145,6 +145,16 @@ impl DaemonClient {
             .map_err(ClientError::from)
     }
 
+    pub fn takes_timeline_subscriptions(&self) -> bool {
+        self.inner.takes_timeline_subscriptions()
+    }
+
+    pub fn accept_subscription_id(&self, id: Option<&str>) -> Result<Option<String>, ClientError> {
+        self.inner
+            .accept_subscription_id(id)
+            .map_err(ClientError::from)
+    }
+
     pub fn server_info(&self) -> &ServerInfoStatusPayload {
         self.inner.server_info()
     }

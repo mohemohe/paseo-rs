@@ -7,7 +7,10 @@ use paseo_protocol::{
     EntityMetadata, FetchWorkspaceRequest, FetchWorkspacesRequestPayload,
     GetProvidersSnapshotRequestPayload, ListProviderCatalogRequestPayload, ProjectIconGetRequest,
     ProjectIconRequest, ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest,
-    ProjectRenameRequest, ProviderControlsListRequestPayload, ProviderDraftConfig,
+    ProjectRenameRequest, ProviderControlsListRequestPayload,
+    ProviderDiagnosticRequestPayload, ProviderDraftConfig,
+    ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
+    ProviderInstallationUpdateRequestPayload, ProviderInstallationUpdateSubscribeRequestPayload,
     RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
     SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
     SubscribeRequest, UsageListReportsRequestPayload, WorkspaceIds, WorkspaceLabelColor,
@@ -442,6 +445,72 @@ pub fn providers_snapshot_request(request_id: &str, cwd: Option<&str>) -> Sessio
         if_none_match: None,
         request_id: request_id.to_owned(),
     }))
+}
+
+impl crate::DaemonClient {
+    /// `provider_diagnostic_request` (upstream `getProviderDiagnostic`).
+    pub fn provider_diagnostic_request(request_id: &str, provider: &str) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderDiagnostic(Box::new(ProviderDiagnosticRequestPayload {
+            provider: provider.to_owned(),
+            request_id: request_id.to_owned(),
+        }))
+    }
+
+    /// `provider.installation.inspect.request` (upstream `inspectProviderInstallation`).
+    pub fn provider_installation_inspect_request(
+        request_id: &str,
+        provider: &str,
+        refresh: Option<bool>,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationInspect(Box::new(
+            ProviderInstallationInspectRequestPayload {
+                provider: provider.to_owned(),
+                refresh,
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
+
+    /// `provider.installation.check_updates.request` (upstream `checkProviderUpdates`).
+    pub fn provider_installation_check_updates_request(
+        request_id: &str,
+        provider: &str,
+        refresh: Option<bool>,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationCheckUpdates(Box::new(
+            ProviderInstallationCheckUpdatesRequestPayload {
+                provider: provider.to_owned(),
+                refresh,
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
+
+    /// `provider.installation.update.request` (upstream `updateProvider`).
+    pub fn provider_installation_update_request(
+        request_id: &str,
+        provider: &str,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationUpdate(Box::new(
+            ProviderInstallationUpdateRequestPayload {
+                provider: provider.to_owned(),
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
+
+    /// `provider.installation.update.subscribe.request` (upstream `observeProviderUpdates`).
+    pub fn provider_installation_update_subscribe_request(
+        request_id: &str,
+        provider: &str,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(Box::new(
+            ProviderInstallationUpdateSubscribeRequestPayload {
+                provider: provider.to_owned(),
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
 }
 
 /// `provider.controls.list.request` (upstream `listProviderControls`).
