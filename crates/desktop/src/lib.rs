@@ -23,6 +23,8 @@ mod explorer;
 mod file_links;
 mod find;
 pub mod icons;
+mod import_session;
+mod import_session_view;
 mod live;
 mod locale_time;
 mod model_browser;
@@ -68,8 +70,12 @@ pub use state::State;
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_icons.begin_frame(cx.env().scale);
     view::view(state, cx).on_key_preview(|state: &mut State, event, tx| {
+        state.attention.activity();
         if state.support.dialog.is_some() {
             return support_key(state, event, tx);
+        }
+        if state.import_session.is_some() {
+            return false;
         }
         if shortcuts::on_key(state, event, tx) {
             return true;
@@ -154,6 +160,13 @@ fn support_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.support.dialog.is_some() {
         return support_key(state, event, tx);
+    }
+    if state.import_session.is_some() {
+        if event.key == Key::Escape {
+            import_session::close(state);
+            return true;
+        }
+        return false;
     }
     if state.commit_dialog.is_some() {
         if event.key == Key::Escape {

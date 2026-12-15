@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
+use uuid::Uuid;
 
 const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
 const MODEL: &str = "claude-sonnet-4-5";
@@ -176,6 +177,9 @@ fn run() -> Result<(), String> {
     });
 
     let script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| "stream".to_string());
+    let mut transcript = (script == "rewind")
+        .then(|| RewindTranscript::open(&args))
+        .transpose()?;
     let preinit_script = script == "interrupt-rate-limit-queue-started-preinit";
     let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from);
     if let Some(directory) = &record_dir {
@@ -411,6 +415,10 @@ fn run() -> Result<(), String> {
                     .get("uuid")
                     .and_then(Value::as_str)
                     .unwrap_or("user-unknown");
+                if let Some(transcript) = &mut transcript {
+                    transcript.turn(user_uuid, &frame["message"])?;
+                    continue;
+                }
                 user_turn_sequence += 1;
                 if user_turn_sequence == 1
                     && let Some(id) = missing_resume.as_deref()
@@ -731,6 +739,16 @@ fn run() -> Result<(), String> {
                         subtype,
                         request_id,
                         frame.get("request").unwrap_or(&Value::Null),
+                    )?;
+                } else if subtype == "rewind_files"
+                    && let Some(transcript) = &transcript
+                {
+                    let response = transcript.rewind_files(&frame["request"]);
+                    emit(
+                        json!({"type":"control_response","response":{
+                            "subtype":"success","request_id":request_id,"response":response
+                        }}),
+                        false,
                     )?;
                 } else if subtype == "stop_task" && script == "subagents" {
                     emit_many_one_write(&[
@@ -1188,7 +1206,134 @@ fn validate_user_content(frame: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Only the rewind script writes transcripts, and only under an explicit test root.
+struct RewindTranscript {
+    id: String,
+    cwd: PathBuf,
+    path: PathBuf,
+    parent: Option<String>,
+    users: HashSet<String>,
+}
+
+impl RewindTranscript {
+    fn open(args: &[String]) -> Result<Self, String> {
+        let root = env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+            .ok_or("rewind requires CLAUDE_CONFIG_DIR")?;
+        let cwd = env::current_dir().map_err(|error| error.to_string())?;
+        let dir = paseo_agent::claude_project_dir(root.as_ref(), &cwd);
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let resume = flag_value(args, "--resume");
+        let id = resume
+            .clone()
+            .or_else(|| flag_value(args, "--session-id"))
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        if id.is_empty() || id.contains(['/', '\\']) {
+            return Err("invalid rewind session id".into());
+        }
+        let path = dir.join(format!("{id}.jsonl"));
+        let mut parent = None;
+        let mut users = HashSet::new();
+        if resume.is_some() {
+            let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+            for line in contents.lines() {
+                let Ok(row) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let Some(uuid) = row["uuid"].as_str() else {
+                    continue;
+                };
+                if row["isSidechain"] == true {
+                    continue;
+                }
+                match row["type"].as_str() {
+                    Some("user") => {
+                        if row["isMeta"] != true
+                            && row["toolUseResult"].is_null()
+                            && row["message"]["content"][0]["type"] != "tool_result"
+                        {
+                            users.insert(uuid.to_owned());
+                        }
+                    }
+                    Some("assistant" | "system" | "attachment") => {}
+                    _ => continue,
+                }
+                parent = Some(uuid.to_owned());
+            }
+        }
+        Ok(Self {
+            id,
+            cwd,
+            path,
+            parent,
+            users,
+        })
+    }
+
+    fn turn(&mut self, user_uuid: &str, message: &Value) -> Result<(), String> {
+        let reply = format!("prior turns: {}", self.users.len());
+        let assistant_uuid = Uuid::new_v4().to_string();
+        let answer = json!({
+            "id":format!("msg-{assistant_uuid}"),"role":"assistant","model":session_model(),
+            "content":[{"type":"text","text":reply}],"stop_reason":"end_turn"
+        });
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| error.to_string())?;
+        for (kind, uuid, body) in [
+            ("user", user_uuid, message),
+            ("assistant", assistant_uuid.as_str(), &answer),
+        ] {
+            let row = json!({
+                "type":kind,"uuid":uuid,"parentUuid":self.parent,"sessionId":self.id,
+                "cwd":self.cwd,"isSidechain":false,"message":body,
+                "timestamp":format!("2026-01-01T00:{:02}:{:02}.000Z",self.users.len() % 60, u8::from(kind == "assistant"))
+            });
+            writeln!(file, "{row}").map_err(|error| error.to_string())?;
+            self.parent = Some(uuid.to_owned());
+        }
+        self.users.insert(user_uuid.to_owned());
+        emit_system_init_for(&self.id, user_uuid, true)?;
+        emit_many_one_write(&[
+            json!({"type":"assistant","message":answer,"parent_tool_use_id":null,
+                "uuid":assistant_uuid,"session_id":self.id,"user_message_uuid":user_uuid}),
+            json!({"type":"result","subtype":"success","is_error":false,"result":reply,
+                "duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.0,
+                "usage":{"input_tokens":1,"output_tokens":1},"uuid":Uuid::new_v4().to_string(),
+                "session_id":self.id,"user_message_uuid":user_uuid}),
+        ])
+    }
+
+    fn rewind_files(&self, request: &Value) -> Value {
+        let behavior = env::var("PASEO_FAKE_CLAUDE_REWIND_FILES").unwrap_or_default();
+        if behavior == "malformed" {
+            return json!({});
+        }
+        if behavior != "reject"
+            && request["dry_run"] == false
+            && env::var("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING").as_deref() == Ok("true")
+            && request["user_message_id"]
+                .as_str()
+                .is_some_and(|id| self.users.contains(id))
+        {
+            json!({"canRewind":true})
+        } else {
+            json!({"canRewind":false,"error":"No file checkpoint found"})
+        }
+    }
+}
+
 fn emit_system_init(user_uuid: &str, capabilities: bool) -> Result<(), String> {
+    emit_system_init_for(SESSION_ID, user_uuid, capabilities)
+}
+
+fn emit_system_init_for(
+    session_id: &str,
+    user_uuid: &str,
+    capabilities: bool,
+) -> Result<(), String> {
     let capabilities = if capabilities {
         json!(["interrupt_receipt_v1", "interrupt_cancel_queued_v1"])
     } else {
@@ -1198,7 +1343,7 @@ fn emit_system_init(user_uuid: &str, capabilities: bool) -> Result<(), String> {
         with_session_config(|config| (config.model.clone(), config.permission_mode.clone()));
     emit(
         json!({
-            "type":"system","subtype":"init","uuid":"system-init","session_id":SESSION_ID,"claude_code_version":"2.1.326","model":model,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":["Bash","Read"],"mcp_servers":[],"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":permission_mode,"capabilities":capabilities,
+            "type":"system","subtype":"init","uuid":"system-init","session_id":session_id,"claude_code_version":"2.1.326","model":model,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":["Bash","Read"],"mcp_servers":[],"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":permission_mode,"capabilities":capabilities,
             "user_message_uuid":user_uuid
         }),
         false,

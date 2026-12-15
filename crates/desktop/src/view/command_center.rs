@@ -210,6 +210,7 @@ fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
                     WorkspaceAction::Archive => &icons::ARCHIVE,
                 },
                 ActionKind::NewWorkspace => &icons::PLUS,
+                ActionKind::ImportSession => &icons::DOWNLOAD,
                 ActionKind::AddProject => &icons::FOLDER_PLUS,
             };
             (glyph, action.label.as_str(), "", None)

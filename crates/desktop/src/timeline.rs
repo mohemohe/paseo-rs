@@ -613,6 +613,10 @@ pub struct TimelinePosition {
 }
 
 impl TimelinePosition {
+    pub(crate) fn retired_by(&self, epoch: &str, seq: u64, retire_from_seq: u64) -> bool {
+        self.epoch == epoch && (retire_from_seq..seq).contains(&self.seq)
+    }
+
     /// Whether this row stands for the stream row at `epoch`/`seq`.
     pub(crate) fn covers(&self, epoch: &str, seq: u64) -> bool {
         self.epoch == epoch
@@ -679,7 +683,7 @@ pub struct TimelineEntry {
     pub turn_id: Option<String>,
     /// The provider's ordered, formatted rows on the turn's footer anchor.
     pub turn_metrics: Vec<AgentMetric>,
-    /// The provider's message id of an assistant chunk.
+    /// The wire message id of a user prompt or assistant chunk.
     pub message_id: Option<String>,
     /// A tool call row's call.
     pub tool: Option<Box<ToolCallView>>,
@@ -1439,6 +1443,16 @@ fn merge_rows(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>) {
         floor = index + 1;
     }
     coalesce(rows);
+}
+
+/// Retire by stable anchor, even when a retained row received a later update.
+/// Optimistic rows have no stream position.
+pub fn apply_rewind(rows: &mut Vec<TimelineEntry>, epoch: &str, seq: u64, retire_from_seq: u64) {
+    rows.retain(|row| {
+        !row.position
+            .as_ref()
+            .is_some_and(|at| at.retired_by(epoch, seq, retire_from_seq))
+    });
 }
 
 /// Keeps only the rows of `keep_epoch` (none without one), and of those only what stands for

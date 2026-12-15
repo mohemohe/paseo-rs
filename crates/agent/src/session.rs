@@ -8,6 +8,7 @@ use crate::error::{ClaudeControlError, ClaudeError, ClaudeProtocolError};
 use crate::launch::{ClaudeCommandSpec, ClaudeFlagSettings, ClaudePermissionMode};
 use crate::process::spawn_child_serialized;
 use crate::prompt::ClaudePromptInput;
+use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome, Fork};
 use crate::stderr::BoundedStderrTail;
 use crate::translator::{
     ClaudeEventTranslator, InterruptionTarget, ObservedUsageWindow, PROVIDER,
@@ -18,7 +19,9 @@ use crate::wire::{
     ClaudeControlResponseSuccess, ClaudeInboundFrame, ClaudeOutboundFrame, ClaudeUserMessage,
     ClaudeWireCodec, btree_to_json_map,
 };
-use paseo_protocol::{AgentPermissionResponse, AgentStreamEvent, PermissionRequestKind};
+use paseo_protocol::{
+    AgentPermissionResponse, AgentRewindMode, AgentStreamEvent, PermissionRequestKind,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Stdio;
@@ -382,9 +385,17 @@ fn uses_daemon_login(
     })
 }
 
+struct Relaunch {
+    spec: ClaudeCommandSpec,
+    initialize_timeout: Duration,
+    flags: ClaudeFlagSettings,
+    pending: bool,
+}
+
 /// Owned native Claude CLI session. Public methods expose typed provider
 /// operations and `AgentStreamEvent`; raw child-process handles remain private.
 pub struct ClaudeAgentSession {
+    launch: Box<Relaunch>,
     control: ClaudeControlClient,
     shared: Arc<SharedSession>,
     events: UnboundedReceiver<AgentStreamEvent>,
@@ -409,7 +420,7 @@ impl ClaudeAgentSession {
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
         let program = spec.program.display().to_string();
-        let mut session = Self::spawn_uninitialized(spec).await?;
+        let mut session = Self::spawn_uninitialized(spec, initialize_timeout).await?;
         match timeout(initialize_timeout, session.control.initialize()).await {
             Ok(Ok(response)) => {
                 *session
@@ -434,7 +445,10 @@ impl ClaudeAgentSession {
         }
     }
 
-    async fn spawn_uninitialized(spec: ClaudeCommandSpec) -> Result<Self, ClaudeError> {
+    async fn spawn_uninitialized(
+        spec: ClaudeCommandSpec,
+        initialize_timeout: Duration,
+    ) -> Result<Self, ClaudeError> {
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -483,7 +497,7 @@ impl ClaudeAgentSession {
             process_state: Mutex::new(ClaudeProcessState::Starting),
             stdin: stdin.clone(),
             stderr_tail: Mutex::new(BoundedStderrTail::default()),
-            session_id: Mutex::new(None),
+            session_id: Mutex::new(spec.selected_session()),
             user_turns: Mutex::new(VecDeque::new()),
             interrupt_turn_boundaries: Mutex::new(BTreeMap::new()),
             capabilities: Mutex::new(Vec::new()),
@@ -526,12 +540,18 @@ impl ClaudeAgentSession {
         ];
 
         Ok(Self {
+            uses_daemon_login: stock_claude_launch(&spec.program.to_string_lossy(), &spec.args)
+                && uses_daemon_login(&spec.env, |key| std::env::var(key).ok()),
+            launch: Box::new(Relaunch {
+                spec,
+                initialize_timeout,
+                flags: ClaudeFlagSettings::default(),
+                pending: false,
+            }),
             control,
             shared,
             events: event_receiver,
             usage_observations: Some(usage_receiver),
-            uses_daemon_login: stock_claude_launch(&spec.program.to_string_lossy(), &spec.args)
-                && uses_daemon_login(&spec.env, |key| std::env::var(key).ok()),
             actor_input,
             process_command,
             tasks,
@@ -568,6 +588,11 @@ impl ClaudeAgentSession {
     }
 
     pub fn process_state(&self) -> ClaudeProcessState {
+        if self.launch.pending {
+            return ClaudeProcessState::Ready {
+                session_id: self.session_id(),
+            };
+        }
         self.shared.state()
     }
 
@@ -595,6 +620,11 @@ impl ClaudeAgentSession {
     }
 
     pub async fn next_event(&mut self) -> Option<AgentStreamEvent> {
+        // The daemon selects between events and incoming commands. EOF here
+        // would retire the monitor before it could dispatch the next prompt.
+        if self.launch.pending {
+            return std::future::pending().await;
+        }
         self.events.recv().await
     }
 
@@ -605,6 +635,8 @@ impl ClaudeAgentSession {
 
     /// Send a prompt. Text, base64 images and rendered attachments are sent
     /// as `message.content` blocks like upstream's `toSdkUserMessage`.
+    /// Store the returned provider user UUID with the submitted prompt for rewind.
+    /// This is the UUID sent on stdin even when the CLI does not echo a user event.
     pub async fn send_prompt(
         &mut self,
         prompt: impl Into<ClaudePromptInput>,
@@ -613,6 +645,7 @@ impl ClaudeAgentSession {
     }
 
     /// Send a next-turn steering prompt using the verified `priority:"next"` input form.
+    /// The returned UUID can also appear as a queued command's `source_uuid`.
     pub async fn steer(
         &mut self,
         prompt: impl Into<ClaudePromptInput>,
@@ -636,7 +669,7 @@ impl ClaudeAgentSession {
         &mut self,
         mode: ClaudePermissionMode,
     ) -> Result<(), ClaudeError> {
-        self.ensure_live()?;
+        self.ensure_running().await?;
         self.control
             .set_permission_mode(mode, self.control_request_timeout)
             .await
@@ -644,10 +677,14 @@ impl ClaudeAgentSession {
 
     /// Switch the live model (`set_model`); `None` restores Claude Code's default.
     pub async fn set_model(&mut self, model: Option<&str>) -> Result<(), ClaudeError> {
-        self.ensure_live()?;
+        self.ensure_running().await?;
         self.control
             .set_model(model, self.control_request_timeout)
-            .await
+            .await?;
+        self.launch
+            .spec
+            .replace_flag("--model", model.map(str::trim).filter(|id| !id.is_empty()));
+        Ok(())
     }
 
     /// Merge flag settings into the live session (`apply_flag_settings`).
@@ -655,10 +692,127 @@ impl ClaudeAgentSession {
         &mut self,
         settings: &ClaudeFlagSettings,
     ) -> Result<(), ClaudeError> {
-        self.ensure_live()?;
+        self.ensure_running().await?;
         self.control
             .apply_flag_settings(settings, self.control_request_timeout)
-            .await
+            .await?;
+        let flags = &mut self.launch.flags;
+        flags.effort_level = settings.effort_level.or(flags.effort_level);
+        flags.fast_mode = settings.fast_mode.or(flags.fast_mode);
+        flags.ultracode = settings.ultracode.or(flags.ultracode);
+        Ok(())
+    }
+
+    async fn ensure_running(&mut self) -> Result<(), ClaudeError> {
+        if self.launch.pending {
+            let mut next = Box::pin(Self::start_with_initialize_timeout(
+                self.launch.spec.clone(),
+                self.launch.initialize_timeout,
+            ))
+            .await?;
+            next.control_request_timeout = self.control_request_timeout;
+            if !self.launch.flags.is_empty() {
+                next.control
+                    .apply_flag_settings(&self.launch.flags, self.control_request_timeout)
+                    .await?;
+                next.launch.flags = self.launch.flags;
+            }
+            *self = next;
+        }
+        self.ensure_live()
+    }
+
+    /// Rewind an idle session before the user UUID returned by send_prompt or steer.
+    /// Cancel and settle any active turn first. On a conversation cut the old actor
+    /// is stopped; the next prompt or live configuration change starts a new one.
+    pub async fn rewind(&mut self, message_id: &str, mode: AgentRewindMode) -> ClaudeRewindOutcome {
+        use ClaudeRewindOutcome::{Applied, NotApplied, Unknown};
+
+        if !matches!(self.process_state(), ClaudeProcessState::Ready { .. }) {
+            return NotApplied("Claude session is not idle".into());
+        }
+        let Some(session_id) = self.session_id() else {
+            return NotApplied("Claude session is not ready for rewind".into());
+        };
+        let spec = self.launch.spec.clone();
+        let source = session_id.clone();
+        let target = message_id.to_owned();
+        let (target_uuid, fork) = match tokio::task::spawn_blocking(move || {
+            Fork::prepare(&spec, &source, &target, mode == AgentRewindMode::Files)
+        })
+        .await
+        {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) => return NotApplied(error.to_string()),
+            Err(error) => return NotApplied(error.to_string()),
+        };
+        if mode != AgentRewindMode::Conversation {
+            if let Err(error) = self.ensure_running().await {
+                return NotApplied(error.to_string());
+            }
+            let response = match self
+                .control
+                .rewind_files(&target_uuid, self.control_request_timeout)
+                .await
+            {
+                Ok(response) => Value::Object(response.response.unwrap_or_default()),
+                Err(ClaudeError::Control(ClaudeControlError::Remote { error, .. })) => {
+                    return NotApplied(error);
+                }
+                Err(error) => return Unknown(error.to_string()),
+            };
+            match response["canRewind"].as_bool() {
+                Some(true) => {}
+                Some(false) => {
+                    return NotApplied(
+                        response["error"]
+                            .as_str()
+                            .unwrap_or("No file checkpoint found")
+                            .to_owned(),
+                    );
+                }
+                None => return Unknown("Claude rewind_files response omitted canRewind".into()),
+            }
+        }
+        let Some(fork) = fork else {
+            return Applied {
+                cut: ClaudeRewindCut::AtTarget,
+                new_session_id: session_id,
+            };
+        };
+        let (fresh, new_session_id, cut) = match fork.persist().await {
+            Ok(result) => result,
+            Err(error) if mode == AgentRewindMode::Both => {
+                return NotApplied(format!("Files rewound, conversation unchanged: {error}"));
+            }
+            Err(error) => return NotApplied(error.to_string()),
+        };
+        // Only rebinding commits the conversation rewind. Retire the old actor
+        // and its queued events before exposing the new provider handle.
+        if !self.launch.pending {
+            self.force_close().await;
+            while self.events.try_recv().is_ok() {}
+        }
+        if let Some(mode) = self
+            .current_permission_mode_id()
+            .and_then(|s| ClaudePermissionMode::parse(&s).ok())
+        {
+            self.launch
+                .spec
+                .replace_flag("--permission-mode", Some(mode.as_str()));
+        }
+        self.launch
+            .spec
+            .replace_flag("--resume", (!fresh).then_some(&new_session_id));
+        self.launch
+            .spec
+            .replace_flag("--session-id", fresh.then_some(&new_session_id));
+        self.shared.set_session_id(&new_session_id);
+        self.launch.pending = true;
+        Applied {
+            cut,
+            new_session_id,
+        }
     }
 
     async fn send_user_message(
@@ -666,7 +820,7 @@ impl ClaudeAgentSession {
         prompt: ClaudePromptInput,
         priority: Option<&str>,
     ) -> Result<String, ClaudeError> {
-        self.ensure_live()?;
+        self.ensure_running().await?;
         let uuid = Uuid::new_v4().to_string();
         let mut message = ClaudeUserMessage::with_content(prompt.to_content(), uuid.clone());
         message.priority = priority.map(ToOwned::to_owned);
@@ -800,6 +954,7 @@ impl ClaudeAgentSession {
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
+        self.launch.pending = false;
         if self.closed {
             return Ok(());
         }
@@ -2160,7 +2315,7 @@ mod tests {
             assert!(!stock_claude_launch("claude", &[flag.into()]));
         }
         assert!(stock_claude_launch(
-            r"C:in\Claude.EXE",
+            r"C:\bin\Claude.EXE",
             &["--chrome".into(), "--".into(), "--bare".into()]
         ));
     }
@@ -2195,6 +2350,17 @@ mod tests {
             changed.insert(key.into(), value.into());
             assert!(!uses_daemon_login(&changed, inherited), "{key}");
         }
+    }
+
+    fn test_launch() -> Box<Relaunch> {
+        Box::new(Relaunch {
+            spec: crate::ClaudeCliLauncher::new("test")
+                .build_spec(&Default::default())
+                .unwrap(),
+            initialize_timeout: DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT,
+            flags: ClaudeFlagSettings::default(),
+            pending: false,
+        })
     }
 
     fn test_shared() -> Arc<SharedSession> {
@@ -2966,6 +3132,7 @@ mod tests {
             .await
             .expect("blocked task started marker");
         let mut session = ClaudeAgentSession {
+            launch: test_launch(),
             control,
             shared,
             events,
@@ -3011,6 +3178,7 @@ mod tests {
             .await
             .expect("blocked task started marker");
         let mut session = ClaudeAgentSession {
+            launch: test_launch(),
             control,
             shared,
             events,

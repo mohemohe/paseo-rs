@@ -35,6 +35,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
         return;
     }
     state.enter_live_mode();
+    state.attention.enable_os_notifications();
     state.compose.set_waker(waker.clone());
     state.editors.clear();
     state.preferred_editor = None;
@@ -77,6 +78,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         return changed | sidebar_actions::poll_history(state, tx);
     }
     state.sync_explorer_page();
+    changed |= crate::import_session::poll(state, tx);
     state.poll_composer_draft(tx);
     changed |= composer::drain_picked_files(state);
     changed |= composer::search::poll(state, tx);
@@ -96,6 +98,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => break,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 const STOPPED: &str = "daemon bridge stopped unexpectedly";
+                crate::import_session::disconnected(state);
+                state.attention.disconnected();
                 state.support.disconnected();
                 state.connection = ConnectionStatus::Disconnected {
                     reason: STOPPED.to_owned(),
@@ -106,6 +110,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.restart_deadline = None;
                 }
                 state.fail_pending_fork();
+                state.fail_pending_rewinds();
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
                 state.fail_explorer(STOPPED);
@@ -123,12 +128,6 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
         };
         changed = true;
-        let before = match &event {
-            BridgeEvent::Directory { .. } | BridgeEvent::AgentPermissionRequested { .. } => {
-                crate::notifications::snapshot(state)
-            }
-            _ => None,
-        };
         match event {
             BridgeEvent::Explorer {
                 workspace,
@@ -136,6 +135,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 generation,
                 result,
             } => state.apply_explorer(&workspace, &path, generation, result),
+            BridgeEvent::Attention(payload) => crate::notifications::deliver(state, &payload),
+            BridgeEvent::AttentionCleared { agent_id, result } => {
+                crate::notifications::cleared(state, &agent_id, result)
+            }
             BridgeEvent::ForgeSupported(supported) => {
                 state.forge_search = supported;
                 if !supported && state.open_menu == Some(crate::state::ShellMenu::ComposerResources)
@@ -172,6 +175,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
+                supports_rewind,
                 agent_history_search,
                 archived_agents_filter,
                 server_id,
@@ -179,6 +183,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 state.connect_drafts(&server_id, &endpoint);
                 state.connect_layout(&server_id, &endpoint);
+                state.supports_rewind = supports_rewind;
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
             }
@@ -252,6 +257,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
+                    crate::import_session::disconnected(state);
+                    state.attention.disconnected();
                     state.support.disconnected();
                     state.confirm_restart = false;
                 }
@@ -268,6 +275,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     composer::ensure_draft_controls(state);
                 } else if let Some(reason) = disconnected_reason {
                     state.fail_pending_fork();
+                    state.fail_pending_rewinds();
                     composer::fail_in_flight(state, &reason);
                     state.fail_in_flight_plugin_requests(&format!(
                         "The daemon connection was lost before a response arrived: {reason}"
@@ -278,6 +286,20 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_explorer(&reason);
                     state.schedules_disconnected(&reason);
                 }
+            }
+            BridgeEvent::ImportFeatures {
+                workspace_target,
+                search,
+            } => {
+                state.import_supported = workspace_target;
+                state.import_search = search;
+                crate::import_session::refresh(state, tx);
+            }
+            BridgeEvent::ImportSessionsListed { generation, result } => {
+                crate::import_session::listed(state, generation, result)
+            }
+            BridgeEvent::SessionImported { generation, result } => {
+                crate::import_session::imported(state, generation, result.map(|agent| agent.id))
             }
             BridgeEvent::InterruptFailed { agent_id } => {
                 state.compose.cancelling.remove(&agent_id);
@@ -296,6 +318,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
                 composer::select_pending_agent(state);
+                crate::import_session::focus_imported(state);
                 sidebar_actions::reconcile_history_open(state, None);
                 composer::ensure_draft_controls(state);
                 state.notify_plugin_workspace();
@@ -377,7 +400,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::AgentTimelineCurrent { agent_id } => {
-                state.timeline_pages.entry(agent_id).or_default().load = TimelineLoad::Idle;
+                let page = state.timeline_pages.entry(agent_id).or_default();
+                page.history_ready = true;
+                page.load = TimelineLoad::Idle;
             }
             BridgeEvent::AgentTimelineFailed {
                 agent_id,
@@ -389,7 +414,28 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     .or_default()
                     .failed(older_request);
             }
+            BridgeEvent::RewindFinished { agent_id, result } => {
+                state.finish_rewind(&agent_id, result, tx);
+            }
+            BridgeEvent::AgentTimelineRewind {
+                agent_id,
+                epoch,
+                seq,
+                retire_from_seq,
+            } => {
+                state.apply_timeline_retirements(
+                    &agent_id,
+                    &epoch,
+                    &[paseo_protocol::AgentTimelineRetirement {
+                        seq,
+                        retire_from_seq,
+                    }],
+                );
+            }
             BridgeEvent::AgentTimelineHistory {
+                epoch,
+                retirements,
+                active_segment_start_seq,
                 agent_id,
                 entries,
                 start_cursor,
@@ -401,6 +447,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if !page.finish(older_request, start_cursor, has_older) {
                     continue;
                 }
+                // A delayed older page must not reopen prompts from a previous segment.
+                page.active_segment_start_seq =
+                    page.active_segment_start_seq.max(active_segment_start_seq);
                 // Automatic anchoring skips both offset zero and active scrolling.
                 // A gap can be inside the timeline, so hold the first visible message.
                 if older_request.is_some()
@@ -414,6 +463,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     && state.child_timeline().is_none()
                 {
                     tx.keep_on_screen(key);
+                }
+                if let Some(epoch) = epoch {
+                    state.apply_timeline_retirements(&agent_id, &epoch, &retirements);
                 }
                 composer::load_message_thumbnails(state, &entries);
                 let prompts = entries.iter().any(|entry| entry.kind == TimelineKind::User);
@@ -629,9 +681,6 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 );
             }
         }
-        if let Some(before) = before {
-            before.notify(state);
-        }
     }
     if let Some(deadline) = state.restart_deadline {
         if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
@@ -675,6 +724,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::sidebar_archive::tick(state, tx);
+    crate::notifications::poll(state, tx);
     state.flush_layout();
     changed
 }

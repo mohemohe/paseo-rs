@@ -7,6 +7,7 @@ pub(crate) enum TurnOverlay {
     #[default]
     Closed,
     Fork(String),
+    Rewind(String),
     Stats {
         key: String,
         trigger: bool,

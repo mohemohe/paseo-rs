@@ -404,6 +404,10 @@ impl State {
         }
         page.record_window(&window);
         page.viewport.set(None);
+        page.active_segment_start_seq = page
+            .active_segment_start_seq
+            .max(window.active_segment_start_seq);
+        self.apply_timeline_retirements(agent_id, &target.epoch, &window.retirements);
         composer::load_message_thumbnails(self, &window.entries);
         self.merge_live_agent_history(agent_id, window.entries, true);
         composer::forget_recorded_sends(self);
@@ -501,6 +505,8 @@ mod tests {
         page.finish(None, Some(cursor(201)), true);
         for (first, last) in [(121, 160), (41, 80)] {
             page.record_window(&TimelineWindow {
+                retirements: vec![],
+                active_segment_start_seq: None,
                 entries: Vec::new(),
                 start_cursor: cursor(first),
                 end_cursor: cursor(last),

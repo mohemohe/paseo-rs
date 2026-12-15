@@ -17,14 +17,15 @@ mod services;
 mod transport;
 
 pub use integrations::{
-    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations,
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations, PushSender,
     SystemClaudeUsageBackend,
 };
 pub use transport::{
     DaemonConfig, DaemonError, DaemonHandle, DaemonLaunchOptions, start_daemon,
     start_daemon_with_hello_timeout, start_daemon_with_integrations,
     start_daemon_with_integrations_and_options, start_daemon_with_options,
-    start_daemon_with_pid_lock_heartbeat_interval, start_daemon_with_websocket_size_limit,
+    start_daemon_with_pid_lock_heartbeat_interval, start_daemon_with_push_sender,
+    start_daemon_with_websocket_size_limit,
 };
 
 #[cfg(test)]

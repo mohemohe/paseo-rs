@@ -17,6 +17,7 @@ mod canonical;
 mod creation;
 mod cursor;
 mod describe;
+pub(crate) mod import_workspace;
 mod labels;
 mod paseo_worktree;
 #[path = "project.rs"]
@@ -1307,6 +1308,7 @@ fn workspace_title(payload: &WorkspaceCreateRequestPayload) -> Option<String> {
 }
 
 struct WorkspaceInheritance {
+    inherit_worktree_project: bool,
     parent: Option<String>,
     background: bool,
 }
@@ -1331,6 +1333,7 @@ fn workspace_inheritance(
     live: bool,
 ) -> Result<WorkspaceInheritance, CreateError> {
     let mut inherited = WorkspaceInheritance {
+        inherit_worktree_project: false,
         parent: None,
         background: payload.background.unwrap_or_default(),
     };
@@ -1813,8 +1816,21 @@ fn provision_directory_workspace(
     let project_key = derive_project_key_for_checkout(cwd, checkout.as_ref(), server_id.as_deref());
     let project_kind = paseo_core::workspace_provisioning::project_kind_for_checkout(is_git);
 
-    let project = match project_id {
-        Some(project_id) => {
+    let inherited_root = placement_input
+        .main_repo_root
+        .as_deref()
+        .filter(|_| inheritance.inherit_worktree_project && is_paseo_owned);
+    let project = match (project_id, inherited_root) {
+        (None, Some(root)) => worktree::resolve_source_project(
+            &inner.paseo_home,
+            &inner.projects,
+            &inner.workspaces,
+            None,
+            cwd,
+            root,
+        )
+        .map_err(|error| CreateError::internal(error.message))?,
+        (Some(project_id), _) => {
             let existing = inner.projects.get(project_id).map_err(|error| {
                 CreateError::internal(format!("failed to read project registry: {error}"))
             })?;
@@ -1832,7 +1848,7 @@ fn provision_directory_workspace(
             }
             refresh_project_kind(inner, project, project_kind, project_key.clone(), &now)?
         }
-        None => get_or_create_active_project(
+        (None, None) => get_or_create_active_project(
             &inner.projects,
             ProjectAllocationInput {
                 root_path: cwd.to_owned(),
@@ -2199,10 +2215,7 @@ fn list_workspaces_blocking(
     })
 }
 
-/// Parse the fixed `YYYY-MM-DDTHH:MM:SS(.sss)?Z` shape the daemon itself
-/// writes into the upstream millisecond-since-epoch sort value. Anything else
-/// yields `None`, matching `Date.parse` failure to `null` in practice for the
-/// daemon's own timestamps.
+/// Parse daemon UTC timestamps and client timestamps with numeric offsets.
 pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
@@ -2240,9 +2253,19 @@ pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
             digits += 1;
         }
     }
-    if bytes.get(index) != Some(&b'Z') {
-        return None;
-    }
+    let offset_minutes = match &bytes[index..] {
+        b"Z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] | [sign @ (b'+' | b'-'), _, _, _, _] => {
+            let hours = number(index + 1, 2)?;
+            let minutes = number(bytes.len() - 2, 2)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let direction = if *sign == b'+' { 1 } else { -1 };
+            direction * (hours * 60 + minutes)
+        }
+        _ => return None,
+    };
     if month == 0 || month > 12 || day == 0 || day > 31 {
         return None;
     }
@@ -2254,7 +2277,13 @@ pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
     let day_of_year = (153 * era_month + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millisecond)
+    Some(
+        days * 86_400_000
+            + hour * 3_600_000
+            + (minute - offset_minutes) * 60_000
+            + second * 1_000
+            + millisecond,
+    )
 }
 
 fn empty_projects_from_records(

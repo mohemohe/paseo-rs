@@ -110,6 +110,7 @@ pub(crate) enum PendingControlKind {
     Interrupt,
     CancelAsyncMessage,
     StopTask,
+    RewindFiles,
     SetPermissionMode,
     SetModel,
     ApplyFlagSettings,
@@ -122,6 +123,7 @@ impl PendingControlKind {
             Self::Interrupt => "req-int",
             Self::CancelAsyncMessage => "req-cancel",
             Self::StopTask => "req-stop-task",
+            Self::RewindFiles => "req-rewind-files",
             Self::SetPermissionMode => "req-mode",
             Self::SetModel => "req-model",
             Self::ApplyFlagSettings => "req-flags",
@@ -754,6 +756,26 @@ impl ClaudeControlClient {
                 }))
             }
         }
+    }
+
+    /// SDK Query.rewindFiles(messageId, { dryRun: false }).
+    pub(crate) async fn rewind_files(
+        &self,
+        message_id: &str,
+        deadline: Duration,
+    ) -> Result<ClaudeControlResponseSuccess, ClaudeError> {
+        self.send_request_with_timeout(
+            PendingControlKind::RewindFiles,
+            ClaudeControlRequestInner::Unknown {
+                subtype: "rewind_files".into(),
+                raw: Map::from_iter([
+                    ("user_message_id".into(), Value::String(message_id.into())),
+                    ("dry_run".into(), Value::Bool(false)),
+                ]),
+            },
+            deadline,
+        )
+        .await
     }
 
     /// Wait for Claude to acknowledge a provider background task stop.

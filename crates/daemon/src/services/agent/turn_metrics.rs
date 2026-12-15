@@ -36,7 +36,7 @@ pub(super) async fn stamp(
     inner: &Arc<AgentServiceInner>,
     agent_id: &str,
     event: &mut AgentStreamEvent,
-) -> Option<AgentStreamPayload> {
+) -> Option<(AgentStreamPayload, i64)> {
     let AgentStreamEvent::TurnCompleted {
         provider,
         turn_id,
@@ -71,10 +71,10 @@ pub(super) async fn stamp(
         let footer = backend
             .stamp_turn_metrics(&scope, value, turn_id.as_deref())
             .map_err(|e| e.to_string())?;
-        Ok(footer.map(|row| (head.epoch, row)))
+        Ok(footer.map(|row| (head.epoch, head.retirement_count, row)))
     })
     .await;
-    let (epoch, row) = match result {
+    let (epoch, count, row) = match result {
         Ok(footer) => footer?,
         Err(error) => {
             eprintln!("Failed to stamp turn metrics for agent {agent_id}: {error}");
@@ -87,19 +87,22 @@ pub(super) async fn stamp(
     if let AgentTimelineItem::AssistantMessage { text, .. } = &mut item {
         text.clear();
     }
-    Some(AgentStreamPayload {
-        subscription_id: None,
-        agent_id: agent_id.to_owned(),
-        event: AgentStreamEvent::Timeline {
-            provider: row.row.provider.clone().unwrap_or_else(|| provider.clone()),
-            item: Box::new(item),
-            turn_id: row.row.turn_id.clone(),
-            turn_metrics: metrics.clone(),
+    Some((
+        AgentStreamPayload {
+            subscription_id: None,
+            agent_id: agent_id.to_owned(),
+            event: AgentStreamEvent::Timeline {
+                provider: row.row.provider.clone().unwrap_or_else(|| provider.clone()),
+                item: Box::new(item),
+                turn_id: row.row.turn_id.clone(),
+                turn_metrics: metrics.clone(),
+            },
+            timestamp: row.row.timestamp.clone(),
+            seq: Some(u64::try_from(row.seq_end).ok()?),
+            epoch: Some(epoch),
         },
-        timestamp: row.row.timestamp.clone(),
-        seq: Some(u64::try_from(row.seq_end).ok()?),
-        epoch: Some(epoch),
-    })
+        count,
+    ))
 }
 
 #[cfg(test)]

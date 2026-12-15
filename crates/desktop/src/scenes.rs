@@ -1055,6 +1055,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("schedules-list", schedules_list),
     ("schedules-form", schedules_form),
     ("command-center", command_center_scene),
+    ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
     ("composer-forge-picker", composer_forge_picker_scene),
     ("composer-autocomplete", composer_autocomplete_scene),

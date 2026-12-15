@@ -22,7 +22,14 @@ impl ClaudeUsageBackend for Offline {
 }
 
 pub async fn start(home: &Path) -> DaemonHandle {
-    start_daemon_with_integrations(
+    let (config, integrations) = offline(home);
+    start_daemon_with_integrations(config, integrations)
+        .await
+        .unwrap()
+}
+
+pub fn offline(home: &Path) -> (DaemonConfig, DaemonIntegrations) {
+    (
         DaemonConfig {
             paseo_home: home.into(),
             listen: "0".into(),
@@ -36,8 +43,6 @@ pub async fn start(home: &Path) -> DaemonHandle {
             claude_usage: Arc::new(Offline),
         },
     )
-    .await
-    .unwrap()
 }
 
 pub struct Client {
@@ -47,6 +52,25 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(daemon: &DaemonHandle, permissions: Option<Value>) -> Self {
+        Self::connect_with_options(daemon, permissions, true)
+            .await
+            .0
+    }
+
+    pub async fn connect_with_options(
+        daemon: &DaemonHandle,
+        permissions: Option<Value>,
+        owned: bool,
+    ) -> (Self, Value) {
+        let capabilities = owned.then(|| json!({"owned_subscriptions":true}));
+        Self::connect_with_capabilities(daemon, permissions, capabilities).await
+    }
+
+    pub async fn connect_with_capabilities(
+        daemon: &DaemonHandle,
+        permissions: Option<Value>,
+        capabilities: Option<Value>,
+    ) -> (Self, Value) {
         let (socket, _) = connect_async(format!("ws://{}/ws", daemon.local_addr()))
             .await
             .unwrap();
@@ -54,8 +78,10 @@ impl Client {
             socket,
             events: Vec::new(),
         };
-        let mut hello = json!({"type":"hello","protocolVersion":1,"clientType":"cli","clientId":uuid::Uuid::new_v4().to_string(),
-            "capabilities":{"owned_subscriptions":true}});
+        let mut hello = json!({"type":"hello","protocolVersion":1,"clientType":"cli","clientId":uuid::Uuid::new_v4().to_string()});
+        if let Some(capabilities) = capabilities {
+            hello["capabilities"] = capabilities;
+        }
         if let Some(permissions) = permissions {
             hello["sessionPermissions"] = permissions;
         }
@@ -70,7 +96,7 @@ impl Client {
         assert_eq!(features["daemonDiagnostics"], true);
         assert_eq!(features["creationLifecycle"], true);
         assert_eq!(features["entityMetadata"], true);
-        client
+        (client, info["payload"].clone())
     }
 
     async fn next(&mut self) -> Value {
@@ -86,6 +112,15 @@ impl Client {
         .expect("session frame")
     }
 
+    pub async fn send_session(&mut self, message: Value) {
+        self.socket
+            .send(Message::text(
+                json!({"type":"session","message":message}).to_string(),
+            ))
+            .await
+            .unwrap();
+    }
+
     pub async fn request(&mut self, mut message: Value, response: &str) -> Value {
         // Workspace creation receipts use the request ID across connections.
         let id = message["requestId"]
@@ -93,12 +128,7 @@ impl Client {
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         message["requestId"] = json!(id);
-        self.socket
-            .send(Message::text(
-                json!({"type":"session","message":message}).to_string(),
-            ))
-            .await
-            .unwrap();
+        self.send_session(message).await;
         loop {
             let next = self.next().await;
             if next["payload"]["requestId"] == id {

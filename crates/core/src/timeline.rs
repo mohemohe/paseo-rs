@@ -187,6 +187,12 @@ impl TimelineEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineImportOutcome {
+    Kept,
+    Imported { count: usize },
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TimelineSeed {
     pub entries: Vec<TimelineEntry>,
@@ -3188,9 +3194,6 @@ fn create_scope(
     scope: &TimelineScope,
     seed: &TimelineSeed,
 ) -> DatabaseResult<ScopeRecord> {
-    if let Some(existing) = find_scope(connection, scope)? {
-        connection.execute("DELETE FROM timeline_scopes WHERE id = ?", [existing.id])?;
-    }
     let timestamp = seed.timestamp.clone().unwrap_or_else(now_iso_timestamp);
     let start_seq = seed.next_seq.unwrap_or(1);
     let source_rows = if !seed.rows.is_empty() {
@@ -3378,12 +3381,34 @@ impl<'a> SqliteTimelineBackend<'a> {
         Self { database }
     }
 
+    pub fn import_if_absent(
+        &self,
+        scope: &TimelineScope,
+        entries: Vec<TimelineEntry>,
+    ) -> DatabaseResult<TimelineImportOutcome> {
+        self.database.write(|connection| {
+            if find_scope(connection, scope)?.is_some() {
+                return Ok(TimelineImportOutcome::Kept);
+            }
+            let seed = TimelineSeed {
+                entries,
+                ..TimelineSeed::default()
+            };
+            let record = create_scope(connection, scope, &seed)?;
+            let count = describe(&record)?.size as usize;
+            Ok(TimelineImportOutcome::Imported { count })
+        })
+    }
+
     pub fn create(
         &self,
         scope: &TimelineScope,
         seed: &TimelineSeed,
     ) -> DatabaseResult<TimelineHead> {
         self.database.write(|connection| {
+            if let Some(existing) = find_scope(connection, scope)? {
+                connection.execute("DELETE FROM timeline_scopes WHERE id = ?", [existing.id])?;
+            }
             let record = create_scope(connection, scope, seed)?;
             describe(&record)
         })

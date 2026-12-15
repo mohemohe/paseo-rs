@@ -1,0 +1,442 @@
+//! Agent attention is independent of timeline subscriptions and sequence numbers.
+use super::*;
+use crate::router::{WORKSPACE_READ_OR_HUB_EXECUTE, unix_time_ms};
+use crate::services::{push::PushService, workspace::iso8601_to_unix_ms};
+use paseo_protocol::{
+    AgentAttentionRequiredPayload, AttentionNotification, AttentionNotificationData,
+    AttentionReason, ClientHeartbeatPayload,
+};
+
+pub(super) struct Delivery {
+    server_id: String,
+    push: Arc<PushService>,
+    notified: std::sync::Mutex<HashMap<String, String>>,
+}
+
+impl AgentService {
+    pub(crate) fn configure_attention(&self, server_id: String, push: Arc<PushService>) {
+        self.inner.attention.get_or_init(|| Delivery {
+            server_id,
+            push,
+            notified: Default::default(),
+        });
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    Suppressed,
+    Client(u64),
+    Push,
+}
+
+fn plan<'a>(
+    now: i64,
+    agent: &str,
+    candidates: impl Iterator<Item = (u64, &'a ClientHeartbeatPayload)>,
+) -> Plan {
+    let mut best = None;
+    for (id, heartbeat) in candidates {
+        let Some(last) = iso8601_to_unix_ms(&heartbeat.last_activity_at) else {
+            continue;
+        };
+        let last = last.min(now);
+        if now.saturating_sub(last) > 180_000 {
+            continue;
+        }
+        if heartbeat.app_visible && heartbeat.focused_agent_id.0.as_deref() == Some(agent) {
+            return Plan::Suppressed;
+        }
+        if best.is_none_or(|(time, _)| last > time) {
+            best = Some((last, id));
+        }
+    }
+    best.map_or(Plan::Push, |(_, id)| Plan::Client(id))
+}
+
+fn once_per_finish(
+    notified: &mut HashMap<String, String>,
+    agent: &str,
+    timestamp: &str,
+    plan: Plan,
+) -> Plan {
+    if plan == Plan::Suppressed
+        || notified
+            .get(agent)
+            .is_some_and(|previous| previous == timestamp)
+    {
+        return Plan::Suppressed;
+    }
+    notified.insert(agent.to_owned(), timestamp.to_owned());
+    plan
+}
+
+struct Recipient {
+    heartbeat: Option<ClientHeartbeatPayload>,
+    stream: bool,
+    frames: Vec<(OutboundSender, Option<String>, bool)>,
+}
+
+async fn recipients(
+    inner: &Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+) -> BTreeMap<u64, Recipient> {
+    // Connection ids follow accept order, so equal activity times have a stable winner.
+    let mut recipients = BTreeMap::new();
+    let legacy = {
+        let state = inner.state.lock().await;
+        for (&id, source) in &state.delivery_connections {
+            if !source.owned_subscriptions()
+                || !source.has_any_permission(WORKSPACE_READ_OR_HUB_EXECUTE)
+            {
+                continue;
+            }
+            let frames = source.attention_deliveries();
+            if frames.is_empty() {
+                continue;
+            }
+            let heartbeat = frames
+                .iter()
+                .any(|frame| frame.2)
+                .then(|| source.heartbeat())
+                .flatten();
+            recipients.insert(
+                id,
+                Recipient {
+                    heartbeat,
+                    stream: false,
+                    frames,
+                },
+            );
+        }
+        state
+            .subscribers
+            .values()
+            .filter(|s| {
+                !s.source.owned_subscriptions()
+                    && s.source.has_any_permission(WORKSPACE_READ_OR_HUB_EXECUTE)
+            })
+            .map(|s| (s.source.clone(), s.filter.clone()))
+            .collect::<Vec<_>>()
+    };
+    if !legacy.is_empty() {
+        let placement = placement_for_record(inner.clone(), record)
+            .await
+            .unwrap_or_default();
+        let snapshot = snapshot_from_record_live(inner.clone(), record).await;
+        for (source, filter) in legacy {
+            if subscriber_accepts(
+                &filter,
+                &snapshot,
+                placement.as_ref().map(|(project, _)| project),
+            ) {
+                recipients.insert(
+                    source.connection_id(),
+                    Recipient {
+                        heartbeat: source.heartbeat(),
+                        stream: source.receives_attention_stream_events(),
+                        frames: vec![(source.outbound(), None, true)],
+                    },
+                );
+            }
+        }
+    }
+    recipients
+}
+
+pub(super) async fn broadcast(
+    inner: &Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+    event: Option<&AgentStreamEvent>,
+) {
+    let Some(delivery) = inner.attention.get() else {
+        return;
+    };
+    let Some(&reason) = record.attention_reason.as_option() else {
+        return;
+    };
+    if record.workspace_id.is_none()
+        || record.internal == Some(true)
+        || record.background == Some(true)
+        || record.archived_at.as_option().is_some()
+        || record
+            .labels
+            .get("paseo.parent-agent-id")
+            .is_some_and(|id| !id.trim().is_empty())
+        || !inner.state.lock().await.live.contains_key(&record.id)
+    {
+        return;
+    }
+    let reason = wire_attention_reason(reason);
+    let recipients = recipients(inner, record).await;
+    let notification = notification(inner, record, reason, event, &delivery.server_id).await;
+    let mut plan = plan(
+        unix_time_ms(),
+        &record.id,
+        recipients
+            .iter()
+            .filter_map(|(&id, r)| Some((id, r.heartbeat.as_ref()?))),
+    );
+    if reason == AttentionReason::Finished
+        && let Some(timestamp) = record.attention_timestamp.as_option()
+    {
+        plan = once_per_finish(
+            &mut delivery
+                .notified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &record.id,
+            timestamp,
+            plan,
+        );
+    }
+    if plan == Plan::Push {
+        delivery.push.send(&notification);
+    }
+    for (id, recipient) in recipients {
+        let mut selected = plan == Plan::Client(id);
+        let timestamp = iso8601_utc_now();
+        for (sender, subscription_id, opted_in) in recipient.frames {
+            let should_notify = opted_in && std::mem::take(&mut selected);
+            let notification = Some(notification.clone());
+            let message = if recipient.stream {
+                SessionOutboundMessage::AgentStream {
+                    payload: Box::new(AgentStreamPayload {
+                        subscription_id: None,
+                        agent_id: record.id.clone(),
+                        timestamp: timestamp.clone(),
+                        seq: None,
+                        epoch: None,
+                        event: AgentStreamEvent::AttentionRequired {
+                            provider: record.provider.clone(),
+                            reason,
+                            timestamp: timestamp.clone(),
+                            should_notify,
+                            notification,
+                        },
+                    }),
+                }
+            } else {
+                SessionOutboundMessage::AgentAttentionRequired {
+                    payload: Box::new(AgentAttentionRequiredPayload {
+                        subscription_id,
+                        agent_id: record.id.clone(),
+                        reason,
+                        timestamp: timestamp.clone(),
+                        should_notify,
+                        notification,
+                    }),
+                }
+            };
+            sender.send_text(encode_session_message(message)).await;
+        }
+    }
+}
+
+async fn notification(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    reason: AttentionReason,
+    event: Option<&AgentStreamEvent>,
+    server_id: &str,
+) -> AttentionNotification {
+    let (title, fallback) = match reason {
+        AttentionReason::Finished => ("Agent finished", "Finished working."),
+        AttentionReason::Permission => ("Agent needs permission", "Permission requested."),
+        AttentionReason::Error => ("Agent needs attention", "Encountered an error."),
+    };
+    let text = match event {
+        Some(
+            AgentStreamEvent::TurnCompleted {
+                turn_id: Some(turn),
+                ..
+            }
+            | AgentStreamEvent::TurnCanceled {
+                turn_id: Some(turn),
+                ..
+            },
+        ) => {
+            let scope = TimelineScope::root(record.id.clone());
+            let turn = turn.clone();
+            with_agent_database(inner.paseo_home.clone(), move |db| {
+                create_sqlite_timeline_backend(db)
+                    .last_assistant_message(&scope, Some(&turn))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        Some(AgentStreamEvent::PermissionRequested { request, .. }) => {
+            Some(permission_details(request))
+        }
+        _ => None,
+    };
+    AttentionNotification {
+        title: title.into(),
+        body: text
+            .as_deref()
+            .and_then(preview)
+            .unwrap_or_else(|| fallback.into()),
+        data: AttentionNotificationData {
+            server_id: server_id.into(),
+            workspace_id: record.workspace_id.clone(),
+            agent_id: record.id.clone(),
+            reason,
+        },
+    }
+}
+
+fn permission_details(request: &paseo_protocol::AgentPermissionRequest) -> String {
+    let title = request.title.as_deref().unwrap_or_default().trim();
+    let description = request.description.as_deref().unwrap_or_default().trim();
+    let input = || {
+        request
+            .input
+            .as_ref()
+            .and_then(|input| serde_json::to_string(input).ok())
+    };
+    let mut details = Vec::new();
+    if !title.is_empty() {
+        details.push(title.to_owned());
+    } else if let Some(input) = input() {
+        details.push(input);
+    }
+    if !description.is_empty() && description != title {
+        details.push(description.to_owned());
+    }
+    if !details.is_empty() {
+        return details.join(" - ");
+    }
+    if let Some(metadata) = &request.metadata {
+        return json!(metadata).to_string();
+    }
+    if !request.name.trim().is_empty() {
+        return request.name.trim().into();
+    }
+    json!(request.kind).as_str().unwrap_or_default().into()
+}
+
+fn preview(text: &str) -> Option<String> {
+    use std::sync::LazyLock;
+    static RULES: LazyLock<Vec<(regex::Regex, &str)>> = LazyLock::new(|| {
+        [
+            (r"(?m)^[ \t]*(?:```|~~~).*", ""),
+            (r"(?m)^ {0,3}(?:#{1,6}\s+|>+\s?|(?:[*+-]|\d+\.)\s+)", ""),
+            (r"(?m)^ {0,3}(?:[-*_][ \t]*){3,}$", ""),
+            (r"`([^`]+)`", "$1"),
+            (r"\*\*([^*]+)\*\*", "$1"),
+            (r"__([^_]+)__", "$1"),
+            (r"\*([^*\n]+)\*", "$1"),
+            (r"\b_([^\n]+?)_\b", "$1"),
+            (r"~~([^~]+)~~", "$1"),
+            (r"!?\[([^\]]*)\]\((?:[^()\\]|\\.)*\)", "$1"),
+            (r"<([^>\n]+)>", "$1"),
+        ]
+        .into_iter()
+        .map(|(pattern, replacement)| (regex::Regex::new(pattern).unwrap(), replacement))
+        .collect()
+    });
+    let mut text = text.replace("\r\n", "\n");
+    for (rule, replacement) in RULES.iter() {
+        if let std::borrow::Cow::Owned(stripped) = rule.replace_all(&text, *replacement) {
+            text = stripped;
+        }
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    if text.encode_utf16().count() <= 220 {
+        return Some(text);
+    }
+    let mut remaining = 217;
+    let prefix: String = text
+        .chars()
+        .take_while(|c| {
+            if remaining < c.len_utf16() {
+                return false;
+            }
+            remaining -= c.len_utf16();
+            true
+        })
+        .collect();
+    Some(format!("{}...", prefix.trim_end()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::iso8601_utc_from_unix_ms;
+
+    #[test]
+    fn attention_presence_accepts_offset_timestamps() {
+        let utc = iso8601_to_unix_ms("2026-12-15T00:00:00.123Z").unwrap();
+        for timestamp in [
+            "2026-12-15T09:00:00.123+09:00",
+            "2026-12-14T20:30:00.123-03:30",
+        ] {
+            assert_eq!(iso8601_to_unix_ms(timestamp), Some(utc));
+        }
+        assert_eq!(iso8601_to_unix_ms("2026-12-15T00:00:00+09:60"), None);
+    }
+
+    #[test]
+    fn attention_presence_policy() {
+        let now = 1_800_000_000_000;
+        let heartbeat = |offset: i64, visible: bool, focused: bool| ClientHeartbeatPayload {
+            device_type: paseo_protocol::ClientDeviceType::Web,
+            focused_agent_id: RequiredNullable::from(focused.then(|| "target".to_owned())),
+            focused_terminal_id: OptionalNullable::Missing,
+            app_visible: visible,
+            app_visibility_changed_at: None,
+            last_activity_at: iso8601_utc_from_unix_ms(now + offset),
+        };
+        let choose = |clients: &[ClientHeartbeatPayload]| {
+            plan(
+                now,
+                "target",
+                clients.iter().enumerate().map(|(i, h)| (i as u64, h)),
+            )
+        };
+        assert_eq!(choose(&[]), Plan::Push);
+        assert_eq!(choose(&[heartbeat(-180001, true, true)]), Plan::Push);
+        assert_eq!(choose(&[heartbeat(-180000, false, true)]), Plan::Client(0));
+        assert_eq!(
+            choose(&[heartbeat(-1, true, false), heartbeat(0, false, false)]),
+            Plan::Client(1)
+        );
+        assert_eq!(
+            choose(&[heartbeat(0, false, true), heartbeat(5000, true, false)]),
+            Plan::Client(0)
+        );
+        assert_eq!(
+            choose(&[heartbeat(0, true, false), heartbeat(-180000, true, true)]),
+            Plan::Suppressed
+        );
+    }
+
+    #[test]
+    fn attention_suppression_does_not_consume_unread_finish() {
+        let mut notified = HashMap::new();
+        let mut choose = |id, time, plan| once_per_finish(&mut notified, id, time, plan);
+        assert_eq!(choose("a", "t", Plan::Suppressed), Plan::Suppressed);
+        assert_eq!(choose("a", "t", Plan::Push), Plan::Push);
+        assert_eq!(choose("a", "t", Plan::Client(1)), Plan::Suppressed);
+        assert_eq!(choose("b", "t", Plan::Push), Plan::Push);
+        assert_eq!(choose("a", "t2", Plan::Client(2)), Plan::Client(2));
+    }
+
+    #[test]
+    fn attention_preview() {
+        assert_eq!(
+            preview("# **Hello**\n- [world](url) `test_case`").as_deref(),
+            Some("Hello world test_case")
+        );
+        assert_eq!(preview("   "), None);
+        assert_eq!(
+            preview(&"a".repeat(221)),
+            Some(format!("{}...", "a".repeat(217)))
+        );
+    }
+}

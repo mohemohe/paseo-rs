@@ -21,6 +21,7 @@ mod setup;
 mod sidebar;
 mod tracks;
 mod workspace;
+pub(crate) use workspace::provider_icon;
 
 #[cfg(test)]
 pub(crate) use workspace::RING_TURN;
@@ -133,6 +134,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         composer::lightbox(lightbox, cx.window_size(), t, &mut layer);
     }
     add_project::overlay(state, t, &kit, &mut layer);
+    crate::import_session_view::overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
     let root = col()
         .key("paseo-root")
@@ -153,12 +155,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.surface0)
         .child(body);
-    rune_kit::root(root, layer).on_window_focus(|_: &mut State, focused, tx| {
-        crate::notifications::set_focused(focused);
-        // Notification delivery reads this flag outside the view. Rebuilding here
-        // would repaint newly autofocused fields during the initial window focus.
-        tx.live_only();
-    })
+    rune_kit::root(root, layer)
+        .on_wheel(|state: &mut State, _, _| {
+            state.attention.activity();
+            false
+        })
+        .on_any_press(|state: &mut State, _, _, _| state.attention.activity())
+        .on_window_focus(|state: &mut State, focused, tx| {
+            crate::notifications::window_focus(state, focused, tx);
+            // Notification delivery reads this flag outside the view. Rebuilding here
+            // would repaint newly autofocused fields during the initial window focus.
+            tx.live_only();
+        })
 }
 
 /// What the window's own controls take of the titlebar band.

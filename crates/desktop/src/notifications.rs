@@ -1,118 +1,228 @@
-//! Desktop alerts for changes in the live directory and pending requests.
-use std::cell::Cell;
+//! Presence, per-agent read receipts and daemon-selected desktop alerts.
+use crate::bridge::{AttentionClear, BridgeCommand};
+use crate::locale_time::iso8601_now;
+use crate::state::{ActiveTab, Page, State};
+use paseo_protocol::{
+    AgentAttentionRequiredPayload, AttentionReason, ClientDeviceType, ClientHeartbeatPayload,
+    OptionalNullable,
+};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use crate::state::{AgentSession, AgentStatus, State};
+const INTERVAL: Duration = Duration::from_secs(15);
 
-thread_local! {
-    static FOCUSED: Cell<bool> = const { Cell::new(true) };
+pub(crate) struct Attention {
+    visible: bool,
+    visibility_changed: String,
+    last_activity: String,
+    focused: Option<String>,
+    input_focused: bool,
+    pending_focus: bool,
+
+    next: Option<Instant>,
+    clearing: HashSet<String>,
+    notified: HashMap<String, i64>,
+    sink: fn(&str, &str),
 }
 
-pub(crate) fn set_focused(focused: bool) {
-    FOCUSED.set(focused);
-}
-
-struct AgentSnapshot {
-    status: AgentStatus,
-    running: bool,
-    pending: HashSet<String>,
-}
-
-impl From<&AgentSession> for AgentSnapshot {
-    fn from(agent: &AgentSession) -> Self {
+impl Default for Attention {
+    fn default() -> Self {
+        let now = iso8601_now();
         Self {
-            status: agent.status,
-            running: agent.turn_running(),
-            pending: agent
-                .pending_permissions
-                .iter()
-                .map(|p| p.id.clone())
-                .collect(),
+            visible: true,
+            visibility_changed: now.clone(),
+            last_activity: now,
+            focused: None,
+            input_focused: false,
+            pending_focus: false,
+
+            next: None,
+            clearing: HashSet::new(),
+            notified: HashMap::new(),
+            sink: |_, _| {},
         }
     }
 }
 
-pub(crate) struct Snapshot(HashMap<String, AgentSnapshot>);
+impl Attention {
+    pub(crate) fn enable_os_notifications(&mut self) {
+        self.sink = post;
+    }
+    pub(crate) fn activity(&mut self) {
+        self.last_activity = iso8601_now();
+    }
+    pub(crate) fn request_focus(&mut self) {
+        self.pending_focus = true;
+    }
+    pub(crate) fn disconnected(&mut self) {
+        self.focused = None;
+        self.next = None;
+        self.clearing.clear();
+    }
+}
 
-pub(crate) fn snapshot(state: &State) -> Option<Snapshot> {
-    if !state.live_mode || FOCUSED.get() || !state.settings.notifications.enabled {
+fn shown(state: &State) -> Option<&str> {
+    if state.page != Page::Workspace || state.active_tab != ActiveTab::Agent {
         return None;
     }
-    Some(Snapshot(
-        state
-            .visible_workspaces()
-            .flat_map(|w| &w.agents)
-            .filter(|a| state.sidebar_layout.show_background || !a.background)
-            .map(|a| (a.id.clone(), AgentSnapshot::from(a)))
-            .collect(),
-    ))
+    state.selected_agent().map(|a| a.id.as_str())
 }
 
-#[derive(Debug, PartialEq)]
-enum Event {
-    Permission,
-    Error,
-    Finished,
-}
-
-fn transitions<'a>(
-    before: &'a AgentSnapshot,
-    after: &'a AgentSession,
-) -> impl Iterator<Item = Event> {
-    let status = if after.status == AgentStatus::Error && before.status != AgentStatus::Error {
-        Some(Event::Error)
-    } else if before.running
-        && before.status != AgentStatus::Error
-        && after.status == AgentStatus::Idle
-        && !after.turn_running()
-    {
-        // The desktop projection has no separate canceled lifecycle state.
-        Some(Event::Finished)
-    } else {
-        None
-    };
-    after
-        .pending_permissions
-        .iter()
-        .filter(|p| !before.pending.contains(&p.id))
-        .map(|_| Event::Permission)
-        .chain(status)
-}
-
-impl Snapshot {
-    pub(crate) fn notify(self, state: &State) {
-        self.deliver(state, post);
-    }
-
-    fn deliver(self, state: &State, mut sink: impl FnMut(&str, &str)) {
-        let flags = &state.settings.notifications.events;
-        let mut previous = self.0;
-        for workspace in state.visible_workspaces() {
-            for agent in &workspace.agents {
-                if agent.background && !state.sidebar_layout.show_background {
-                    continue;
-                }
-                // Initial directory hydration is not a transition.
-                let Some(before) = previous.remove(&agent.id) else {
-                    continue;
-                };
-                let title = if agent.title.trim().is_empty() {
-                    &workspace.name
-                } else {
-                    &agent.title
-                };
-                for event in transitions(&before, agent) {
-                    let body = match event {
-                        Event::Permission if flags.agent_permission => "権限を要求しています",
-                        Event::Error if flags.agent_error => "エラーが発生しました",
-                        Event::Finished if flags.agent_finished => "完了しました",
-                        _ => continue,
-                    };
-                    sink(title, body);
-                }
-            }
+pub(crate) fn window_focus(state: &mut State, visible: bool, tx: &mut rune::Tx) {
+    if state.attention.visible != visible {
+        state.attention.visible = visible;
+        if visible {
+            state.attention.activity();
+            state.attention.request_focus();
         }
+        state.attention.visibility_changed = iso8601_now();
+        state.attention.next = None;
+        poll(state, tx);
     }
+}
+
+pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
+    if !state.live_mode {
+        return;
+    }
+    let changed = shown(state) != state.attention.focused.as_deref();
+    if changed {
+        state.attention.focused = shown(state).map(str::to_owned);
+    }
+    let input = state.composer.focused;
+    let entered = input && !state.attention.input_focused;
+    state.attention.input_focused = input;
+    if changed || entered {
+        state.attention.request_focus();
+    }
+    if !state.attention.visible || state.attention.focused.is_none() {
+        state.attention.pending_focus = false;
+    }
+    if !state.is_connected() {
+        state.attention.next = None;
+        return;
+    }
+    let now = Instant::now();
+    let a = &mut state.attention;
+    if changed || a.next.is_none_or(|next| now >= next) {
+        let payload = ClientHeartbeatPayload {
+            device_type: ClientDeviceType::Web,
+            focused_agent_id: a.focused.clone().into(),
+            focused_terminal_id: OptionalNullable::Null,
+            last_activity_at: a.last_activity.clone(),
+            app_visible: a.visible,
+            app_visibility_changed_at: Some(a.visibility_changed.clone()),
+        };
+        if let Some(commands) = &state.bridge_commands {
+            let _ = commands.send(BridgeCommand::Heartbeat(payload));
+        }
+        a.next = Some(now + INTERVAL);
+    }
+    if let Some(next) = a.next {
+        tx.wake_after_key(
+            rune::WakeKey::new(0x68656172),
+            next.saturating_duration_since(now),
+        );
+    }
+    if a.pending_focus
+        && state
+            .timeline_pages
+            .get(&state.selected_agent)
+            .is_some_and(|page| page.history_ready && page.load == crate::state::TimelineLoad::Idle)
+    {
+        a.pending_focus = false;
+        acknowledge(state);
+    }
+}
+
+pub(crate) fn acknowledge(state: &mut State) {
+    if !state.live_mode
+        || !state.is_connected()
+        || !state.attention.visible
+        || shown(state).is_none()
+    {
+        return;
+    }
+    let Some(agent) = state.selected_agent() else {
+        return;
+    };
+    if !agent.requires_attention
+        || agent.attention_reason.as_deref() == Some("permission")
+        || state.attention.clearing.contains(&agent.id)
+    {
+        return;
+    }
+    let id = agent.id.clone();
+    if state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::ClearAgentAttention(id.clone()))
+            .is_ok()
+    }) {
+        state.attention.clearing.insert(id);
+    }
+}
+
+pub(crate) fn cleared(state: &mut State, id: &str, result: Result<AttentionClear, String>) {
+    if state.attention.clearing.remove(id)
+        && result == Ok(AttentionClear::Live)
+        && let Some(agent) = state
+            .workspaces
+            .iter_mut()
+            .flat_map(|w| &mut w.agents)
+            .find(|a| a.id == id)
+        && agent.attention_reason.as_deref() != Some("permission")
+    {
+        agent.requires_attention = false;
+        agent.attention_reason = None;
+    }
+}
+
+pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload) {
+    let prefs = &state.settings.notifications;
+    if !payload.should_notify
+        || !prefs.enabled
+        || (state.attention.visible && shown(state) == Some(&payload.agent_id))
+    {
+        return;
+    }
+    if !state.sidebar_layout.show_background
+        && state.workspaces.iter().any(|workspace| {
+            workspace.agents.iter().any(|agent| {
+                agent.id == payload.agent_id && (workspace.background || agent.background)
+            })
+        })
+    {
+        return;
+    }
+    let flags = &prefs.events;
+    let fallback = match payload.reason {
+        AttentionReason::Permission if flags.agent_permission => {
+            ("エージェントに権限が必要です", "権限を要求しています")
+        }
+        AttentionReason::Error if flags.agent_error => {
+            ("エージェントの確認が必要です", "エラーが発生しました")
+        }
+        AttentionReason::Finished if flags.agent_finished => {
+            ("エージェントが完了しました", "完了しました")
+        }
+        _ => return,
+    };
+    let Some(time) = crate::sidebar_model::iso_millis(&payload.timestamp) else {
+        return;
+    };
+    let a = &mut state.attention;
+    if a.notified
+        .get(&payload.agent_id)
+        .is_some_and(|last| *last >= time)
+    {
+        return;
+    }
+    a.notified.insert(payload.agent_id.clone(), time);
+    let (title, body) = payload
+        .notification
+        .as_ref()
+        .map_or(fallback, |n| (n.title.as_str(), n.body.as_str()));
+    (a.sink)(title, body);
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -144,6 +254,8 @@ fn post(_: &str, _: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ConnectionStatus;
+    use std::sync::mpsc::{Receiver, channel};
 
     #[test]
     fn root_receives_window_focus() {
@@ -158,73 +270,177 @@ mod tests {
         rt.frame(0.0);
         rt.window_focus(false);
         rt.frame(0.0);
-        assert!(!FOCUSED.get());
+        assert!(!rt.state.attention.visible);
         rt.window_focus(true);
         rt.frame(0.0);
-        assert!(FOCUSED.get());
+        assert!(rt.state.attention.visible);
     }
 
-    #[test]
-    fn running_transitions_exclude_errors_and_open_turns() {
-        let mut agent = AgentSession {
-            status: AgentStatus::Streaming,
-            ..Default::default()
+    fn live() -> (rune::Runtime<State>, Receiver<BridgeCommand>) {
+        let mut state = State::default();
+        let (tx, rx) = channel();
+        state.live_mode = true;
+        state.bridge_commands = Some(tx);
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "test".into(),
         };
-        let before = AgentSnapshot::from(&agent);
-        agent.status = AgentStatus::Idle;
-        agent.turn_open = true;
-        assert_eq!(transitions(&before, &agent).next(), None);
-        agent.turn_open = false;
-        assert!(transitions(&before, &agent).eq([Event::Finished]));
-        agent.status = AgentStatus::Error;
-        assert!(transitions(&before, &agent).eq([Event::Error]));
+        (
+            rune::Runtime::new(
+                state,
+                crate::view,
+                (1280.0, 800.0),
+                rune::Env::new(true, 1.0),
+            ),
+            rx,
+        )
+    }
+
+    fn unread(state: &mut State, reason: &str) -> String {
+        let workspace = state.selected_workspace.clone();
+        let id = state.selected_agent.clone();
+        let agent = state.agent_mut(&workspace, &id).unwrap();
+        agent.requires_attention = true;
+        agent.attention_reason = Some(reason.into());
+        id
+    }
+
+    fn heartbeat(rx: &Receiver<BridgeCommand>) -> ClientHeartbeatPayload {
+        let BridgeCommand::Heartbeat(payload) = rx.try_recv().unwrap() else {
+            panic!("expected heartbeat")
+        };
+        payload
+    }
+
+    #[test]
+    fn attention_heartbeat_tracks_tab_visibility_and_real_activity() {
+        let (mut rt, rx) = live();
+        rt.state.page = Page::History;
+        rt.update(poll);
+        assert_eq!(heartbeat(&rx).focused_agent_id.0, None);
+        rt.state.page = Page::Workspace;
+        rt.update(poll);
+        let first = heartbeat(&rx);
+        assert_eq!(first.device_type, ClientDeviceType::Web);
         assert_eq!(
-            transitions(&AgentSnapshot::from(&agent), &agent).next(),
-            None
+            first.focused_agent_id.0.as_ref(),
+            Some(&rt.state.selected_agent)
         );
+        assert!(first.app_visible);
+        rt.update(poll);
+        assert!(rx.try_recv().is_err());
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        assert_eq!(heartbeat(&rx), first);
+        rt.update(|s, tx| window_focus(s, false, tx));
+        let hidden = heartbeat(&rx);
+        assert!(!hidden.app_visible);
+        assert!(hidden.app_visibility_changed_at.is_some());
+        assert_eq!(hidden.last_activity_at, first.last_activity_at);
     }
 
     #[test]
-    fn background_workspaces_only_contribute_notifications_when_shown() {
-        let mut state = State::default();
-        state.live_mode = true;
-        state.settings.notifications.enabled = true;
-        state.workspaces[0].background = true;
-        let id = state.workspaces[0].agents[0].id.clone();
-        set_focused(false);
-        assert!(!snapshot(&state).unwrap().0.contains_key(&id));
-        state.sidebar_layout.show_background = true;
-        assert!(snapshot(&state).unwrap().0.contains_key(&id));
-        set_focused(true);
+    fn attention_clear_waits_for_ready_and_consumes_each_focus_once() {
+        let (mut rt, rx) = live();
+        let id = unread(&mut rt.state, "finished");
+        rt.state.connection = ConnectionStatus::Connecting {
+            endpoint: "test".into(),
+        };
+        rt.update(poll);
+        assert!(rx.try_recv().is_err());
+        rt.state.connection = ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        rt.update(poll);
+        heartbeat(&rx);
+        let clear = BridgeCommand::ClearAgentAttention(id.clone());
+        assert!(rx.try_recv().is_err());
+        let page = rt.state.timeline_pages.entry(id.clone()).or_default();
+        page.failed(None);
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        heartbeat(&rx);
+        assert!(rx.try_recv().is_err());
+        rt.state
+            .timeline_pages
+            .get_mut(&id)
+            .unwrap()
+            .finish(None, None, false);
+        rt.update(poll);
+        assert_eq!(rx.try_recv().unwrap(), clear);
+        acknowledge(&mut rt.state);
+        assert!(rx.try_recv().is_err());
+        cleared(&mut rt.state, &id, Ok(AttentionClear::Live));
+        assert!(!rt.state.selected_agent().unwrap().requires_attention);
+        unread(&mut rt.state, "error");
+        rt.update(poll);
+        assert!(rx.try_recv().is_err());
+        let workspace = rt.state.selected_workspace.clone();
+        crate::state::select_agent(&mut rt.state, &workspace, &id);
+        rt.update(poll);
+        assert!(rx.try_iter().any(|cmd| cmd == clear));
+        cleared(&mut rt.state, &id, Ok(AttentionClear::Stored));
+        assert!(rt.state.selected_agent().unwrap().requires_attention);
+        rt.state.composer.focused = true;
+        rt.update(poll);
+        assert_eq!(rx.try_recv().unwrap(), clear);
+        cleared(&mut rt.state, &id, Ok(AttentionClear::Live));
+        unread(&mut rt.state, "permission");
+        rt.update(|s, tx| window_focus(s, false, tx));
+        rt.update(|s, tx| window_focus(s, true, tx));
+        heartbeat(&rx);
+        heartbeat(&rx);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
-    fn background_live_only_and_pending_id_deduplication() {
+    fn attention_prompt_submission_clears_before_send() {
+        let (mut rt, rx) = live();
+        let id = unread(&mut rt.state, "finished");
+        rt.state.selected_composer_mut().replace_text("hello");
+        rt.update(crate::composer::submit);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::ClearAgentAttention(id)
+        );
+        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::SendMessage(_))));
+    }
+
+    #[test]
+    fn attention_delivery_checks_recipient_preferences_focus_and_timestamp() {
+        use std::sync::Mutex;
+        static MESSAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         let mut state = State::default();
-        set_focused(false);
-        assert!(snapshot(&state).is_none());
-        state.live_mode = true;
-        state.settings.notifications.enabled = false;
-        assert!(snapshot(&state).is_none());
         state.settings.notifications.enabled = true;
-        set_focused(true);
-        assert!(snapshot(&state).is_none());
-        set_focused(false);
-        let request = crate::state::sample_permission(&state);
-        let before = snapshot(&state).unwrap();
-        let muted = snapshot(&state).unwrap();
-        state.upsert_live_permission(&request.agent_id, &request);
-        let mut messages = Vec::new();
-        let mut sink = |_: &str, body: &str| messages.push(body.to_owned());
-        state.settings.notifications.events.agent_permission = false;
-        muted.deliver(&state, &mut sink);
-        // Replaying the same id must stay silent even after re-enabling.
-        let repeated = snapshot(&state).unwrap();
-        state.settings.notifications.events.agent_permission = true;
-        before.deliver(&state, &mut sink);
-        state.upsert_live_permission(&request.agent_id, &request);
-        repeated.deliver(&state, &mut sink);
-        set_focused(true);
-        assert_eq!(messages, ["権限を要求しています"]);
+        state.settings.notifications.events.agent_finished = true;
+        state.attention.sink =
+            |title, body| MESSAGES.lock().unwrap().push((title.into(), body.into()));
+        let mut event: AgentAttentionRequiredPayload = serde_json::from_value(serde_json::json!({
+            "agentId": state.selected_agent, "reason":"finished","timestamp":"2026-12-14T12:00:00Z","shouldNotify":true,
+            "notification":{"title":"title","body":"body","data":{"agentId":state.selected_agent,"serverId":"s","reason":"finished"}}
+        })).unwrap();
+        deliver(&mut state, &event);
+        state.attention.visible = false;
+        event.should_notify = false;
+        deliver(&mut state, &event);
+        event.should_notify = true;
+        state.settings.notifications.events.agent_finished = false;
+        deliver(&mut state, &event);
+        assert!(MESSAGES.lock().unwrap().is_empty());
+        state.settings.notifications.events.agent_finished = true;
+        deliver(&mut state, &event);
+        deliver(&mut state, &event);
+        event.timestamp = "2026-12-14T11:00:00Z".into();
+        deliver(&mut state, &event);
+        state.attention.visible = true;
+        event.agent_id = "other".into();
+        event.notification = None;
+        deliver(&mut state, &event);
+        assert_eq!(
+            *MESSAGES.lock().unwrap(),
+            [
+                ("title".into(), "body".into()),
+                ("エージェントが完了しました".into(), "完了しました".into())
+            ]
+        );
     }
 }

@@ -1,0 +1,171 @@
+//! Placement and rollback for an imported provider session.
+use super::{
+    SessionContext, WorkspaceInheritance, WorkspaceServiceInner, WorkspaceUpdatePublisher,
+    generate_workspace_id, iso8601_utc_now, project_add::find_workspace_for_directory,
+    provision_directory_workspace, resolve_directory_path,
+};
+use paseo_core::{paths::normalize_path_for_identity, registry::ProjectRecord};
+use std::{io, path::Path};
+use tokio::{
+    sync::{MutexGuard, watch},
+    task::spawn_blocking,
+};
+
+pub(crate) struct Target<'a> {
+    pub(crate) workspace_id: String,
+    pub(crate) cwd: String,
+    publisher: &'a WorkspaceUpdatePublisher,
+    _creation: watch::Sender<()>,
+    // Keep tentative allocations out of fetch+subscribe until registration or rollback.
+    _provisioning: Option<MutexGuard<'a, ()>>,
+    allocation: Option<Allocation>,
+}
+
+struct Allocation {
+    project_id: String,
+    previous: Option<ProjectRecord>,
+}
+
+pub(crate) async fn resolve<'a>(
+    publisher: &'a WorkspaceUpdatePublisher,
+    cwd: &str,
+    workspace_id: Option<&str>,
+    new_workspace: bool,
+) -> Result<Target<'a>, String> {
+    let provisioning = publisher.inner.operation_lock.lock().await;
+    let inner = publisher.inner.clone();
+    let cwd = cwd.to_owned();
+    let requested = workspace_id.map(str::to_owned);
+    let (workspace_id, cwd, creation, allocation, recovered) = spawn_blocking(move || {
+        let cwd = resolve_directory_path(&cwd);
+        let existing = if requested.is_none() {
+            find_workspace_for_directory(&inner, &cwd)?
+        } else {
+            None
+        };
+        let selected = requested.as_deref().or_else(|| {
+            existing
+                .as_ref()
+                .filter(|_| !new_workspace)
+                .map(|w| w.workspace_id.as_str())
+        });
+        if let Some(id) = selected {
+            let creation = inner.archives.track_creation(id);
+            let workspace = inner
+                .workspaces
+                .get(id)
+                .map_err(|e| e.to_string())?
+                .filter(|w| requested.is_none() || w.archived_at.as_option().is_none())
+                .ok_or_else(|| format!("Workspace not found: {id}"))?;
+            let project_id = &workspace.project_id;
+            inner
+                .projects
+                .get(project_id)
+                .map_err(|e| e.to_string())?
+                .filter(|p| p.archived_at.as_option().is_none())
+                .ok_or_else(|| format!("Project not found: {project_id}"))?;
+            if normalize_path_for_identity(&workspace.cwd) != normalize_path_for_identity(&cwd) {
+                return Err(format!("Import cwd does not match workspace: {id}"));
+            }
+            let recovered = workspace.archived_at.as_option().is_some();
+            if recovered {
+                inner
+                    .workspaces
+                    .update_with(id, |w| {
+                        w.archived_at = None.into();
+                        w.updated_at = iso8601_utc_now();
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok((workspace.workspace_id, cwd, creation, None, recovered));
+        }
+        if !Path::new(&cwd).is_dir() {
+            return Err(format!(
+                "Working directory does not exist or is not a directory: {cwd}"
+            ));
+        }
+        let projects = inner.projects.list_all().map_err(|e| e.to_string())?;
+        let id = generate_workspace_id();
+        let creation = inner.archives.track_creation(&id);
+        let (workspace, _) = provision_directory_workspace(
+            &inner,
+            &cwd,
+            existing.as_ref().map(|w| w.project_id.as_str()),
+            None,
+            None,
+            WorkspaceInheritance {
+                inherit_worktree_project: new_workspace,
+                parent: None,
+                background: false,
+            },
+            &id,
+        )
+        .map_err(|e| e.message)?;
+        let allocation = Allocation {
+            previous: projects
+                .into_iter()
+                .find(|p| p.project_id == workspace.project_id),
+            project_id: workspace.project_id,
+        };
+        Ok((id, cwd, creation, Some(allocation), false))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if recovered {
+        publisher.publish_upsert(&workspace_id).await;
+    }
+    Ok(Target {
+        workspace_id,
+        cwd,
+        publisher,
+        _creation: creation,
+        _provisioning: allocation.is_some().then_some(provisioning),
+        allocation,
+    })
+}
+
+impl Target<'_> {
+    pub(crate) async fn publish(self, ctx: &SessionContext) {
+        self.publisher
+            .publish_status(&self.workspace_id, self.allocation.is_some().then_some(ctx))
+            .await;
+    }
+
+    pub(crate) async fn rollback(self) {
+        let Some(allocation) = self.allocation else {
+            return;
+        };
+        let inner = self.publisher.inner.clone();
+        let id = self.workspace_id;
+        let result = spawn_blocking(move || allocation.rollback(&inner, &id)).await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("Failed to roll back import workspace: {error}"),
+            Err(error) => eprintln!("Import workspace rollback task failed: {error}"),
+        }
+    }
+}
+
+impl Allocation {
+    fn rollback(self, inner: &WorkspaceServiceInner, id: &str) -> io::Result<()> {
+        inner.workspaces.remove(id)?;
+        if inner
+            .workspaces
+            .list_active()?
+            .iter()
+            .any(|w| w.project_id == self.project_id)
+        {
+            return Ok(());
+        }
+        match self.previous {
+            Some(previous) if previous.archived_at.as_option().is_some() => {
+                inner.projects.upsert(previous)?
+            }
+            None => {
+                inner.projects.remove(&self.project_id)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

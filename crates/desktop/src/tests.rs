@@ -224,6 +224,10 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
         },
     );
     check_buttons(&mut rt, true);
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::Heartbeat(_))
+    ));
     rt.click("permission-deny-12:agent-claude-perm-001");
     assert!(matches!(
         received.try_recv(),
@@ -736,6 +740,9 @@ fn check_timeline_prepend(visible: u64) {
     let send_page = |first, last, request| {
         events
             .send(BridgeEvent::AgentTimelineHistory {
+                epoch: None,
+                retirements: vec![],
+                active_segment_start_seq: None,
                 agent_id: id.into(),
                 entries: daemon_rows("a", first..=last),
                 start_cursor: Some(paseo_protocol::AgentTimelineCursor {
@@ -853,6 +860,7 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
         older_request: None,
     });
     assert!(rt.find("agent-initial-fill").is_none());
+    assert!(matches!(sent.try_recv(), Ok(BridgeCommand::Heartbeat(_))));
     rt.click("agent-timeline-sync-retry");
     assert_eq!(
         sent.try_recv().unwrap(),
@@ -868,6 +876,9 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
     assert!(sent.try_recv().is_err());
     events
         .send(BridgeEvent::AgentTimelineHistory {
+            epoch: None,
+            retirements: vec![],
+            active_segment_start_seq: None,
             agent_id: id,
             entries: vec![],
             start_cursor: None,
@@ -883,6 +894,65 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
     assert!(rt.find("agent-timeline-sync-retry").is_none());
 }
 
+#[test]
+fn rewind_filters_late_history_and_live_rows_without_losing_local_or_updated_rows() {
+    let mut state = live_agent_state();
+    let agent = "agent-claude";
+    let mut rows = daemon_rows("a", 1..=3);
+    rows[0].position.as_mut().unwrap().seq_end = 4;
+    rows.push(TimelineEntry {
+        id: "local".into(),
+        kind: TimelineKind::User,
+        ..Default::default()
+    });
+    state.merge_live_agent_history(agent, rows, false);
+    let cut = paseo_protocol::AgentTimelineRetirement {
+        seq: 5,
+        retire_from_seq: 2,
+    };
+    state.apply_timeline_retirements(agent, "a", &[cut]);
+    state.merge_live_agent_history(agent, daemon_rows("a", 2..=3), true);
+    state.append_live_agent_entry(agent, daemon_row("a", 4));
+    assert_eq!(agent_timeline_ids(&state), ["agent-claude-a-1", "local"]);
+    state.clear_live_agent_timeline(agent, Some("b"), None);
+    state.append_live_agent_entry(agent, daemon_row("b", 2));
+    assert_eq!(agent_timeline_seqs(&state), [2]);
+}
+
+#[test]
+fn rewind_history_event_applies_retirements_and_segment_boundary() {
+    let mut state = live_agent_state();
+    state.live_mode = true;
+    let agent = "agent-claude";
+    state.merge_live_agent_history(agent, daemon_rows("a", 1..=3), false);
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    events
+        .send(BridgeEvent::AgentTimelineHistory {
+            agent_id: agent.into(),
+            epoch: Some("a".into()),
+            retirements: vec![paseo_protocol::AgentTimelineRetirement {
+                seq: 4,
+                retire_from_seq: 2,
+            }],
+            active_segment_start_seq: Some(1),
+            start_cursor: None,
+            has_older: false,
+            older_request: None,
+            entries: daemon_rows("a", 5..=6),
+        })
+        .unwrap();
+    let mut rt = runtime(state);
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    assert_eq!(agent_timeline_seqs(&rt.state), [1, 5, 6]);
+    assert_eq!(
+        rt.state.timeline_pages[agent].active_segment_start_seq,
+        Some(1)
+    );
+}
+
 /// A reset that retires an old epoch keeps the live rows of the new epoch, which the history read
 /// of that epoch does not contain; the history then merges before them.
 #[test]
@@ -893,6 +963,9 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
     state.bridge_events = Some(received);
     for event in [
         BridgeEvent::AgentTimelineHistory {
+            epoch: None,
+            retirements: vec![],
+            active_segment_start_seq: None,
             agent_id: "agent-claude".to_owned(),
             start_cursor: None,
             has_older: false,
@@ -909,6 +982,9 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
             keep_after: None,
         },
         BridgeEvent::AgentTimelineHistory {
+            epoch: None,
+            retirements: vec![],
+            active_segment_start_seq: None,
             agent_id: "agent-claude".to_owned(),
             start_cursor: None,
             has_older: false,
@@ -966,6 +1042,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "schedules-list",
             "schedules-form",
             "command-center",
+            "import-session",
             "composer-attachments",
             "composer-forge-picker",
             "composer-autocomplete",
@@ -4204,6 +4281,7 @@ mod permission_cards {
             crate::live::poll(s, 0., tx);
         });
         rt.frame(0.);
+        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Heartbeat(_))));
         assert!(rt.find("permission-error-12:agent-claude-a").is_some());
         assert!(rt.find("permission-error-12:agent-claude-b").is_none());
         rt.click("permission-action-1-12:agent-claude-a");
@@ -4326,6 +4404,8 @@ fn timeline_jump_reuses_loaded_ranges_and_rejects_superseded_windows() {
         seq,
     };
     let window = |first, last| TimelineWindow {
+        retirements: vec![],
+        active_segment_start_seq: None,
         entries: daemon_rows("a", first..=last),
         start_cursor: cursor(first),
         end_cursor: cursor(last),
@@ -4429,4 +4509,137 @@ fn timeline_jump_expands_reasoning_inside_folded_work() {
     rt.update(|state, tx| state.reveal_timeline_seq(2, tx));
     rt.frame(0.);
     assert!(rt.find("agent-claude-a-2-detail").is_some());
+}
+
+fn rewind_state() -> State {
+    let mut state = live_agent_state();
+    state.supports_rewind = true;
+    let agent = state.agent_by_id_mut("agent-claude").unwrap();
+    agent.supports_rewind_conversation = true;
+    agent.supports_rewind_files = true;
+    agent.supports_rewind_both = true;
+    state.append_live_agent_entry(
+        "agent-claude",
+        TimelineEntry {
+            kind: TimelineKind::User,
+            client_message_id: Some("client".to_owned()),
+            ..daemon_row("e", 5)
+        },
+    );
+    state
+}
+
+#[test]
+fn rewind_eligibility_checks_host_modes_segment_and_message() {
+    use paseo_protocol::AgentRewindMode::*;
+    let mut state = rewind_state();
+    let mut row = state.selected_agent().unwrap().timeline[0].clone();
+    assert_eq!(state.rewind_modes(&row), [Conversation, Files, Both]);
+    state.supports_rewind = false;
+    assert!(state.rewind_modes(&row).is_empty());
+    state.supports_rewind = true;
+    let agent = state.agent_by_id_mut("agent-claude").unwrap();
+    agent.supports_rewind_conversation = false;
+    agent.supports_rewind_files = false;
+    assert_eq!(state.rewind_modes(&row), [Both]);
+    state
+        .timeline_pages
+        .get_mut("agent-claude")
+        .unwrap()
+        .active_segment_start_seq = Some(5);
+    assert!(state.rewind_modes(&row).is_empty());
+    row.position = None;
+    assert_eq!(state.rewind_modes(&row), [Both]);
+    row.body = "  ".to_owned();
+    assert!(state.rewind_modes(&row).is_empty());
+    row.body = "prompt".to_owned();
+    row.message_id = None;
+    assert!(state.rewind_modes(&row).is_empty());
+}
+
+#[test]
+fn rewind_menu_sends_wire_message_id_once_and_unlocks_on_error() {
+    use paseo_protocol::AgentRewindMode;
+    let mut state = rewind_state();
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("timeline-entry-agent-claude-e-5-rewind");
+    for label in [
+        "この操作は元に戻せません",
+        "会話を巻き戻す",
+        "ファイルを巻き戻す",
+        "会話とファイルを巻き戻す",
+    ] {
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some(label)),
+            "{label}"
+        );
+    }
+    rt.click("timeline-entry-agent-claude-e-5-rewind-both");
+    rt.state
+        .rewind_prompt("agent-claude-e-5", AgentRewindMode::Files);
+    assert!(
+        matches!(received.try_recv().unwrap(), BridgeCommand::Rewind {
+        agent_id, message_id, mode: AgentRewindMode::Both,
+    } if agent_id == "agent-claude" && message_id == "m5")
+    );
+    assert!(received.try_recv().is_err());
+    assert!(rt.state.pending_rewinds.contains_key("agent-claude"));
+    rt.update(|state, tx| state.finish_rewind("agent-claude", Err("failed".into()), tx));
+    assert!(rt.state.pending_rewinds.is_empty());
+    assert_eq!(rt.state.visible_error.as_ref().unwrap().message, "failed");
+    assert!(rt.state.composer.text.is_empty());
+}
+
+#[test]
+fn rewind_restores_only_empty_conversation_composers_after_retirement() {
+    use paseo_protocol::AgentRewindMode::*;
+    for (mode, draft, attached, expected) in [
+        (Conversation, "", false, "row 5"),
+        (Both, "", false, "row 5"),
+        (Both, " ", false, " "),
+        (Both, "", true, ""),
+        (Files, "", false, ""),
+    ] {
+        let mut state = rewind_state();
+        let (commands, _received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        state.rewind_prompt("agent-claude-e-5", mode);
+        state.composer.replace_text(draft.to_owned());
+        let key = state.selected_composer_key().unwrap();
+        if attached {
+            use crate::composer::{AttachmentKind, ComposerAttachment, UploadStatus};
+            state.compose.attachments.insert(
+                key.clone(),
+                vec![ComposerAttachment {
+                    id: 1,
+                    name: "draft.txt".into(),
+                    size: 1,
+                    mime_type: "text/plain".into(),
+                    kind: AttachmentKind::File {
+                        path: "draft.txt".into(),
+                        status: UploadStatus::Uploading(1),
+                    },
+                }],
+            );
+        }
+        state
+            .agent_by_id_mut("agent-claude")
+            .unwrap()
+            .timeline
+            .clear();
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.update(|state, tx| state.finish_rewind("agent-claude", Ok(()), tx));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.text, expected);
+        assert_eq!(rt.state.composer.focused, expected == "row 5");
+        if attached {
+            assert_eq!(rt.state.compose.attachments[&key][0].name, "draft.txt");
+        }
+    }
 }

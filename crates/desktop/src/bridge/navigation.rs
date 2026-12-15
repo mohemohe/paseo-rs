@@ -58,7 +58,7 @@ pub(super) async fn fetch_window(
     if page.epoch != request.cursor.epoch || page.reset || page.stale_cursor || page.gap {
         return Err("History changed; search again".into());
     }
-    Ok(timeline_page_history(page, Vec::new()))
+    Ok(timeline_page_history(page, TimelineHistory::default()))
 }
 
 pub(super) fn window(
@@ -78,6 +78,8 @@ pub(super) fn window(
         .map(|row| projected_timeline_entry(directory, &request.agent_id, row))
         .collect();
     Ok(TimelineWindow {
+        retirements: history.retirements,
+        active_segment_start_seq: history.active_segment_start_seq,
         entries,
         start_cursor,
         end_cursor: AgentTimelineCursor {

@@ -1,17 +1,22 @@
+mod attention;
 mod background;
 mod catalog;
 mod children;
+mod clear_attention;
 mod config;
 mod directory;
 mod fork_context;
 mod history;
+mod import;
 mod peer_window;
 mod prompt;
 mod provider_snapshot;
 mod provider_work;
 mod queue_recovery;
 mod queue_sync;
+mod recent;
 mod resume;
+mod rewind;
 mod timeline_search;
 mod turn_metrics;
 mod workspace_actions;
@@ -41,7 +46,10 @@ use paseo_core::agent_message_queue::{
     QueuedMessageState, QueuedMessageUrgency, WithdrawStoreResult,
     create_sqlite_agent_message_queue_store,
 };
-use paseo_core::agent_storage::{AgentStorage, SerializableAgentConfig, StoredAgentRecord};
+use paseo_core::agent_storage::{
+    AgentPersistenceHandle as StoredHandle, AgentStorage, SerializableAgentConfig,
+    StoredAgentRecord,
+};
 use paseo_core::atomic_file::write_json_file_atomic;
 use paseo_core::config::read_persisted_config;
 use paseo_core::database::{DaemonDatabase, open_paseo_database};
@@ -53,7 +61,7 @@ use paseo_core::storage_json::{
     OptionalNullable as StoredOptionalNullable, RequiredNullable as StoredRequiredNullable,
 };
 use paseo_core::timeline::{
-    TIMELINE_SCHEMA, TimelineEntry, TimelineScope, TimelineSeed, create_sqlite_timeline_backend,
+    TIMELINE_SCHEMA, TimelineEntry, TimelineScope, create_sqlite_timeline_backend,
 };
 use paseo_core::workspace_provisioning::{GitClient, SystemProcessRunner, expand_tilde};
 use paseo_core::{LosslessJson, Utf16Text};
@@ -116,6 +124,8 @@ pub(crate) enum AgentRequest {
     QueueWithdraw(Box<paseo_protocol::AgentQueueWithdrawRequestPayload>),
     QueuePromote(Box<paseo_protocol::AgentQueuePromoteRequestPayload>),
     Send(Box<SendAgentMessageRequestPayload>),
+    Recent(Box<paseo_protocol::FetchRecentProviderSessionsRequestPayload>),
+    Import(Box<paseo_protocol::ImportAgentRequestPayload>),
     Resume(Box<paseo_protocol::ResumeAgentRequestPayload>),
     Refresh(Box<paseo_protocol::RefreshAgentRequestPayload>),
     Cancel {
@@ -132,6 +142,12 @@ pub(crate) enum AgentRequest {
     FetchTimeline(Box<FetchAgentTimelineRequestPayload>),
     SearchTimeline(Box<AgentTimelineSearchRequestPayload>),
     ListTimelinePrompts(Box<AgentTimelineListPromptsRequestPayload>),
+    Rewind {
+        request_id: String,
+        agent_id: String,
+        message_id: String,
+        mode: paseo_protocol::AgentRewindMode,
+    },
     ForkContext {
         request_id: String,
         agent_id: String,
@@ -199,6 +215,7 @@ impl From<String> for AgentLaunchError {
 
 struct AgentServiceInner {
     usage: Option<super::usage::UsageService>,
+    attention: std::sync::OnceLock<attention::Delivery>,
     paseo_home: PathBuf,
     claude_executable: Option<PathBuf>,
     storage: AgentStorage,
@@ -316,6 +333,11 @@ enum DirectDelivery {
 }
 
 enum SessionCommand {
+    Rewind {
+        message_id: String,
+        mode: paseo_protocol::AgentRewindMode,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
     StopTask {
         item_id: String,
         stop_token: String,
@@ -420,6 +442,7 @@ struct AgentPermissionEventAccess {
 }
 
 struct AgentSubscriber {
+    source: SessionContext,
     updates: OutboundSender,
     connection_id: u64,
     /// Subscription id the client sees on every `agent_update`.
@@ -571,6 +594,7 @@ impl AgentService {
         Self {
             inner: Arc::new(AgentServiceInner {
                 usage: Some(usage),
+                attention: Default::default(),
                 storage,
                 projects: registries.projects.clone(),
                 workspaces: registries.workspaces.clone(),
@@ -670,6 +694,8 @@ impl AgentService {
             AgentRequest::QueueWithdraw(payload) => self.handle_queue_withdraw(ctx, *payload).await,
             AgentRequest::QueuePromote(payload) => self.handle_queue_promote(ctx, *payload).await,
             AgentRequest::Send(payload) => self.handle_send(ctx, *payload).await,
+            AgentRequest::Recent(payload) => self.handle_recent(ctx, *payload).await,
+            AgentRequest::Import(payload) => self.handle_import(ctx, *payload).await,
             AgentRequest::Resume(payload) => self.handle_resume(ctx, *payload).await,
             AgentRequest::Refresh(payload) => self.handle_refresh(ctx, *payload).await,
             AgentRequest::Cancel {
@@ -698,6 +724,15 @@ impl AgentService {
             }
             AgentRequest::FetchTimeline(payload) => {
                 self.handle_fetch_timeline(ctx, *payload).await;
+            }
+            AgentRequest::Rewind {
+                request_id,
+                agent_id,
+                message_id,
+                mode,
+            } => {
+                self.handle_rewind(ctx, request_id, agent_id, message_id, mode)
+                    .await;
             }
             AgentRequest::ForkContext {
                 request_id,
@@ -1517,6 +1552,7 @@ impl AgentService {
                 .await?;
         }
         let mut initial_turn = None;
+        let mut notify_failure = false;
         if !initial_prompt.is_empty() {
             match session.send_prompt(initial_prompt.to_claude()).await {
                 Ok(turn_id) => {
@@ -1543,7 +1579,7 @@ impl AgentService {
                     let prompt_error = format!("Failed to forward initial prompt: {error}");
                     record.last_error = StoredOptionalNullable::Value(prompt_error);
                     let failed_at = iso8601_utc_now();
-                    apply_status(
+                    notify_failure = apply_status(
                         &mut record,
                         paseo_core::agent_storage::AgentStatus::Error,
                         &failed_at,
@@ -1568,7 +1604,11 @@ impl AgentService {
         );
         let prompt_started = initial_turn.is_some();
         let (_, monitor) =
-            spawn_held_session_monitor(inner, agent_id, session, &record, initial_turn).await;
+            spawn_held_session_monitor(inner.clone(), agent_id, session, &record, initial_turn)
+                .await;
+        if notify_failure {
+            Box::pin(attention::broadcast(&inner, &record, None)).await;
+        }
         Ok((
             record,
             AgentLaunch {
@@ -2049,7 +2089,11 @@ impl AgentService {
             ids.clone(),
             release,
             || {
-                ctx.add_event_subscription(&ids, request.events.into_iter().collect());
+                ctx.add_event_subscription(
+                    &ids,
+                    request.events.into_iter().collect(),
+                    request.notifications == Some(true),
+                );
             },
         ) {
             displaced().await;
@@ -2111,6 +2155,7 @@ impl AgentService {
     ) {
         let subscription_id = ids.id.clone();
         let subscriber = AgentSubscriber {
+            source: ctx.clone(),
             updates: ctx.subscription_outbound(&ids.id),
             connection_id: ctx.connection_id(),
             response_id: ids.response_id.clone(),
@@ -2764,6 +2809,7 @@ fn agent_permission_event_access(ctx: &SessionContext) -> AgentPermissionEventAc
 struct ImplicitAgentDelivery {
     /// `agent_stream` / `agent_status` without a timeline subscription.
     streams: bool,
+    applies_rewinds: bool,
     /// `agent_permission_request` / `agent_permission_resolved` without an event subscription.
     events: bool,
 }
@@ -2771,6 +2817,7 @@ struct ImplicitAgentDelivery {
 fn implicit_agent_delivery(ctx: &SessionContext) -> ImplicitAgentDelivery {
     ImplicitAgentDelivery {
         streams: ctx.receives_implicit_agent_streams(),
+        applies_rewinds: ctx.applies_timeline_rewinds(),
         events: ctx.receives_implicit_agent_events(),
     }
 }
@@ -3925,6 +3972,7 @@ async fn resume_agent_session(
         config::claude_launch_for_record(inner.clone(), &record, session_selection)
             .await
             .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
+    let root = claude_root(&spec.env);
     let mut session = ClaudeAgentSession::start(spec).await.map_err(|error| {
         AgentResumeError::new(
             AgentResumeFailureReason::from_start_error(&error),
@@ -3938,6 +3986,11 @@ async fn resume_agent_session(
             AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
         })?;
 
+    if resuming {
+        resume::hydrate_from_root(&inner, &record, root)
+            .await
+            .map_err(|error| AgentResumeError::new(Reason::Storage, error).resuming(true))?;
+    }
     let commands = spawn_session_monitor(inner, agent_id.to_owned(), session, &record).await;
     eprintln!("agent resumed from persistence: agent_id={agent_id} resume_session={resuming}");
     if commands.is_closed() {
@@ -4728,17 +4781,27 @@ async fn claude_provider(
     inner: &AgentServiceInner,
 ) -> Result<paseo_core::config::ProviderOverride, String> {
     let home = inner.paseo_home.clone();
-    let persisted = tokio::task::spawn_blocking(move || {
-        read_persisted_config(&home, true).map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| format!("config read task failed: {error}"))??;
+    tokio::task::spawn_blocking(move || read_claude_provider(&home))
+        .await
+        .map_err(|error| format!("config read task failed: {error}"))?
+}
 
+fn read_claude_provider(
+    home: &std::path::Path,
+) -> Result<paseo_core::config::ProviderOverride, String> {
+    let persisted = read_persisted_config(home, true).map_err(|error| error.to_string())?;
     Ok(persisted
         .agents
         .and_then(|agents| agents.providers)
         .and_then(|mut providers| providers.remove("claude"))
         .unwrap_or_default())
+}
+
+fn claude_root(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+    match env.get("CLAUDE_CONFIG_DIR") {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => paseo_agent::claude_config_dir().map_err(io_error_message),
+    }
 }
 
 fn resolve_claude_launch(
@@ -4765,6 +4828,19 @@ fn resolve_claude_launch(
         for (key, value) in launch_env {
             env.insert(key.clone(), value.clone());
         }
+    }
+    // Keep offline fake sessions isolated even when a test supplies only the executable.
+    if executable
+        .file_stem()
+        .is_some_and(|name| name == "paseo-agent-fake-claude")
+    {
+        env.entry("CLAUDE_CONFIG_DIR".into()).or_insert_with(|| {
+            inner
+                .paseo_home
+                .join("fake-claude")
+                .to_string_lossy()
+                .into_owned()
+        });
     }
     Ok(ClaudeLaunch {
         executable,
@@ -5095,6 +5171,7 @@ fn wire_attention_reason(
 }
 
 fn claude_live_capabilities() -> AgentCapabilityFlags {
+    let rewind = paseo_agent::CLAUDE_REWIND_CAPABILITIES;
     AgentCapabilityFlags {
         supports_streaming: true,
         supports_session_persistence: true,
@@ -5103,14 +5180,18 @@ fn claude_live_capabilities() -> AgentCapabilityFlags {
         supports_mcp_servers: true,
         supports_reasoning_stream: true,
         supports_tool_invocations: true,
-        supports_rewind_conversation: true,
-        supports_rewind_files: true,
-        supports_rewind_both: true,
+        supports_rewind_conversation: rewind.supports_rewind_conversation,
+        supports_rewind_files: rewind.supports_rewind_files,
+        supports_rewind_both: rewind.supports_rewind_both,
         extra: BTreeMap::new(),
     }
 }
 
-fn default_stored_capabilities() -> AgentCapabilityFlags {
+fn default_stored_capabilities(record: &StoredAgentRecord) -> AgentCapabilityFlags {
+    let resumable = record.provider == "claude"
+        && record.archived_at.as_option().is_none()
+        && stored_resume_session_id(record).is_some();
+    let rewind = paseo_agent::CLAUDE_REWIND_CAPABILITIES;
     AgentCapabilityFlags {
         supports_streaming: false,
         supports_session_persistence: true,
@@ -5119,9 +5200,9 @@ fn default_stored_capabilities() -> AgentCapabilityFlags {
         supports_mcp_servers: false,
         supports_reasoning_stream: false,
         supports_tool_invocations: true,
-        supports_rewind_conversation: false,
-        supports_rewind_files: false,
-        supports_rewind_both: false,
+        supports_rewind_conversation: resumable && rewind.supports_rewind_conversation,
+        supports_rewind_files: resumable && rewind.supports_rewind_files,
+        supports_rewind_both: resumable && rewind.supports_rewind_both,
         extra: BTreeMap::new(),
     }
 }
@@ -5225,7 +5306,7 @@ fn snapshot_from_record_with_live(
         background_work: None,
         waiting_on: None,
         active_turn: OptionalNullable::Missing,
-        capabilities: capabilities.unwrap_or_else(default_stored_capabilities),
+        capabilities: capabilities.unwrap_or_else(|| default_stored_capabilities(record)),
         current_mode_id: RequiredNullable::from(
             live_mode_id.or_else(|| record.last_mode_id.as_option().cloned()),
         ),
@@ -5426,10 +5507,13 @@ async fn monitor_session(
     mut commands: mpsc::Receiver<SessionCommand>,
     policy: Option<paseo_core::agent_storage::SerializableToolPolicy>,
 ) {
-    let local = session.uses_daemon_login();
-    let mut observations = session.take_usage_observations().filter(|_| local);
+    let mut observations = None;
     let mut accepting_commands = true;
     loop {
+        // A prompt after rewind can replace the CLI and its usage channel.
+        if let Some(receiver) = session.take_usage_observations() {
+            observations = session.uses_daemon_login().then_some(receiver);
+        }
         let io = {
             let next_event = session.next_event();
             tokio::select! {
@@ -5537,7 +5621,7 @@ async fn monitor_session(
         ),
         _ => (paseo_core::agent_storage::AgentStatus::Closed, None),
     };
-    if let Some(record) = update_agent_status(
+    if let Some((record, notify)) = update_agent_status(
         inner.clone(),
         &agent_id,
         Some(terminal_status),
@@ -5546,6 +5630,9 @@ async fn monitor_session(
     )
     .await
     {
+        if notify {
+            Box::pin(attention::broadcast(&inner, &record, None)).await;
+        }
         broadcast_agent_status(inner, &agent_id, record).await;
     }
 }
@@ -5567,6 +5654,15 @@ async fn handle_session_command(
     commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> Option<oneshot::Sender<QueueFlushOutcome>> {
     match command {
+        SessionCommand::Rewind {
+            message_id,
+            mode,
+            respond,
+        } => {
+            let result = Box::pin(rewind::apply(inner, agent_id, session, message_id, mode)).await;
+            let _ = respond.send(result);
+            None
+        }
         SessionCommand::Archive => {
             config::retire_provider(inner, agent_id, session).await;
             None
@@ -5898,7 +5994,7 @@ async fn record_user_message(
         record.updated_at = now;
     })
     .await;
-    if let Some(record) = updated {
+    if let Some((record, ())) = updated {
         broadcast_agent_status(inner, agent_id, record).await;
     }
 }
@@ -5981,7 +6077,8 @@ async fn handle_session_event(
     }
 
     let timestamp = iso8601_utc_now();
-    update_live_agent_state(inner.clone(), agent_id, &mut event, &timestamp).await;
+    let first_permission =
+        update_live_agent_state(inner.clone(), agent_id, &mut event, &timestamp).await;
     let footer = turn_metrics::stamp(&inner, agent_id, &mut event).await;
     let queued_successor_pending = inner
         .state
@@ -5992,7 +6089,7 @@ async fn handle_session_event(
         .is_some_and(|live| !live.queued_successor_turns.is_empty());
 
     let permission_attention = match &event {
-        AgentStreamEvent::PermissionRequested { .. } => Some(true),
+        AgentStreamEvent::PermissionRequested { .. } => first_permission.then_some(true),
         AgentStreamEvent::PermissionResolved { .. } => {
             let pending = inner
                 .state
@@ -6007,13 +6104,27 @@ async fn handle_session_event(
     };
     if let Some(requires_attention) = permission_attention {
         let now = timestamp.clone();
-        update_activity(&inner, agent_id, move |record| {
-            let reason = requires_attention
-                .then_some(paseo_core::agent_storage::AttentionReason::Permission);
-            set_attention(record, reason, &now);
-            record.updated_at = now;
+        let updated = update_activity(&inner, agent_id, move |record| {
+            if record.internal == Some(true) || record.background == Some(true) {
+                return;
+            }
+            if requires_attention
+                || record.attention_reason.as_option()
+                    == Some(&paseo_core::agent_storage::AttentionReason::Permission)
+            {
+                set_attention(
+                    record,
+                    requires_attention
+                        .then_some(paseo_core::agent_storage::AttentionReason::Permission),
+                    &now,
+                );
+                record.updated_at = now;
+            }
         })
         .await;
+        if requires_attention && let Some((record, ())) = updated {
+            Box::pin(attention::broadcast(&inner, &record, Some(&event))).await;
+        }
     }
 
     let mut updated_record = None;
@@ -6033,17 +6144,23 @@ async fn handle_session_event(
             }
             status => status,
         };
-        updated_record = update_agent_status(
+        if let Some((record, notify)) = update_agent_status(
             inner.clone(),
             agent_id,
             status,
-            persistence_session_id,
+            persistence_session_id.map(|id| StoredHandle::new("claude", id)),
             error,
         )
-        .await;
+        .await
+        {
+            if notify {
+                Box::pin(attention::broadcast(&inner, &record, Some(&event))).await;
+            }
+            updated_record = Some(record);
+        }
     }
 
-    let (seq, epoch) = match &event {
+    let (seq, epoch, retirement_count) = match &event {
         AgentStreamEvent::Timeline {
             provider,
             item,
@@ -6056,11 +6173,13 @@ async fn handle_session_event(
             item,
             turn_id.as_deref(),
             turn_metrics.as_ref(),
+            None,
         )
         .await
-        .map(|(seq, epoch)| (Some(seq), Some(epoch)))
-        .unwrap_or((None, None)),
-        _ => (None, None),
+        .map_or((None, None, 0), |(seq, epoch, count)| {
+            (Some(seq), Some(epoch), count)
+        }),
+        _ => (None, None, 0),
     };
     deliver_agent_stream(
         inner.clone(),
@@ -6073,11 +6192,12 @@ async fn handle_session_event(
             seq,
             epoch,
         },
+        retirement_count,
     )
     .await;
 
-    if let Some(footer) = footer {
-        deliver_agent_stream(inner.clone(), agent_id, footer).await;
+    if let Some((footer, count)) = footer {
+        deliver_agent_stream(inner.clone(), agent_id, footer, count).await;
     }
     let terminal = is_terminal_turn_event(&event);
     match event {
@@ -6161,7 +6281,7 @@ async fn update_live_agent_state(
     agent_id: &str,
     event: &mut AgentStreamEvent,
     timestamp: &str,
-) {
+) -> bool {
     let mut state = inner.state.lock().await;
     if let AgentStreamEvent::TurnCompleted {
         usage: Some(usage), ..
@@ -6213,14 +6333,17 @@ async fn update_live_agent_state(
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {
+            let first = live.pending_permissions.is_empty();
             live.pending_permissions
                 .insert(request.id.clone(), (**request).clone());
+            return first;
         }
         AgentStreamEvent::PermissionResolved { request_id, .. } => {
             live.pending_permissions.remove(request_id);
         }
         _ => {}
     }
+    false
 }
 
 fn merge_usage(
@@ -6268,23 +6391,20 @@ async fn update_agent_status(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     status: Option<paseo_core::agent_storage::AgentStatus>,
-    persistence_session_id: Option<String>,
+    persistence: Option<StoredHandle>,
     error: Option<String>,
-) -> Option<StoredAgentRecord> {
+) -> Option<(StoredAgentRecord, bool)> {
     let now = iso8601_utc_now();
     update_activity(&inner, agent_id, move |record| {
-        if let Some(status) = status {
-            apply_status(record, status, &now);
-        }
+        let notify = status.is_some_and(|status| apply_status(record, status, &now));
         record.updated_at = now.clone();
         record.last_activity_at = Some(now.clone());
-        if let Some(session_id) = persistence_session_id.clone() {
-            record.persistence = StoredOptionalNullable::Value(
-                paseo_core::agent_storage::AgentPersistenceHandle::new("claude", session_id),
-            );
+        if let Some(handle) = persistence {
+            let session_id = handle.session_id.clone();
+            record.persistence = StoredOptionalNullable::Value(handle);
             record.runtime_info = Some(paseo_core::agent_storage::AgentRuntimeInfo {
                 provider: "claude".into(),
-                session_id: StoredRequiredNullable::from(persistence_session_id.clone()),
+                session_id: StoredRequiredNullable::value(session_id),
                 model: StoredOptionalNullable::Missing,
                 thinking_option_id: StoredOptionalNullable::Missing,
                 mode_id: StoredOptionalNullable::Missing,
@@ -6294,6 +6414,7 @@ async fn update_agent_status(
         if let Some(error) = error.clone() {
             record.last_error = StoredOptionalNullable::Value(error);
         }
+        notify
     })
     .await
 }
@@ -6305,7 +6426,8 @@ async fn persist_timeline_event(
     item: &AgentTimelineItem,
     turn_id: Option<&str>,
     turn_metrics: Option<&Vec<paseo_protocol::AgentMetric>>,
-) -> Option<(u64, String)> {
+    provider_message_id: Option<&str>,
+) -> Option<(u64, String, i64)> {
     let item = serde_json::to_value(item).ok()?;
     let turn_metrics = turn_metrics.map(serde_json::to_value).transpose().ok()?;
     let mut entry = TimelineEntry::new(item);
@@ -6313,6 +6435,7 @@ async fn persist_timeline_event(
     entry.timestamp = Some(iso8601_utc_now());
     entry.turn_id = turn_id.map(ToOwned::to_owned);
     entry.turn_metrics = turn_metrics;
+    entry.provider_message_id = provider_message_id.map(str::to_owned);
     let scope = TimelineScope::root(agent_id.to_owned());
     let result = with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
@@ -6322,7 +6445,7 @@ async fn persist_timeline_event(
             .is_none()
         {
             backend
-                .create(&scope, &TimelineSeed::default())
+                .import_if_absent(&scope, Vec::new())
                 .map_err(|error| error.to_string())?;
         }
         backend
@@ -6333,7 +6456,7 @@ async fn persist_timeline_event(
     .ok()?;
     let row = result.rows.first()?;
     let seq = u64::try_from(row.seq).ok()?;
-    Some((seq, result.head.epoch))
+    Some((seq, result.head.epoch, result.head.retirement_count))
 }
 
 fn encode_session_message(message: SessionOutboundMessage) -> String {
@@ -6356,63 +6479,77 @@ async fn broadcast_session_message(
         return;
     }
     let text = encode_session_message(message);
-    for outbound in recipients {
-        outbound.send_text(text.clone()).await;
+    for recipient in recipients {
+        recipient.outbound.send_text(text.clone()).await;
     }
 }
 
-/// Upstream `forwardAgentStream`: one `agent_stream` per timeline subscription containing the
-/// agent, tagged with that subscription's id for modern sources (a source holding two
-/// overlapping subscriptions receives the frame twice), plus the implicit untagged frame for
-/// legacy sources that did not subscribe to the agent.
+struct TimelineRecipient {
+    outbound: OutboundSender,
+    subscription_id: Option<String>,
+    applies_rewinds: bool,
+}
+
+/// Upstream `forwardAgentStream`: one frame per matching subscription, plus an
+/// implicit untagged frame for legacy sources that did not subscribe to the agent.
+async fn timeline_recipients(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    attention: bool,
+) -> Vec<TimelineRecipient> {
+    let state = inner.state.lock().await;
+    let mut delivered = HashSet::new();
+    let mut recipients = Vec::new();
+    for (connection_id, ctx) in &state.delivery_connections {
+        let subscriptions = ctx.timeline_subscriptions_for(agent_id);
+        if subscriptions.is_empty() {
+            continue;
+        }
+        delivered.insert(*connection_id);
+        if attention && !ctx.receives_attention_stream_events() {
+            continue;
+        }
+        for (outbound, response_id) in subscriptions {
+            recipients.push(TimelineRecipient {
+                outbound,
+                subscription_id: ctx.owned_frame_tag(&response_id),
+                applies_rewinds: ctx.applies_timeline_rewinds(),
+            });
+        }
+    }
+    recipients.extend(implicit_agent_stream_recipients(
+        &state, agent_id, &delivered,
+    ));
+    recipients
+}
+
 async fn deliver_agent_stream(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     payload: AgentStreamPayload,
+    retirement_count: i64,
 ) {
     if payload.event.is_internal_provider_event() {
         return;
     }
     let attention = matches!(payload.event, AgentStreamEvent::AttentionRequired { .. });
-    let (owned, implicit) = {
-        let state = inner.state.lock().await;
-        let mut delivered = HashSet::new();
-        let mut owned = Vec::new();
-        for (connection_id, ctx) in &state.delivery_connections {
-            let subscriptions = ctx.timeline_subscriptions_for(agent_id);
-            if subscriptions.is_empty() {
-                continue;
-            }
-            delivered.insert(*connection_id);
-            if attention && !ctx.receives_attention_stream_events() {
-                continue;
-            }
-            for (sender, response_id) in subscriptions {
-                owned.push((sender, ctx.owned_frame_tag(&response_id)));
-            }
-        }
-        let implicit = implicit_agent_stream_recipients(&state, agent_id, &delivered);
-        (owned, implicit)
-    };
-    for (outbound, subscription_id) in owned {
+    for recipient in timeline_recipients(&inner, agent_id, attention).await {
         let mut payload = payload.clone();
-        payload.subscription_id = subscription_id;
-        outbound
+        payload.subscription_id = recipient.subscription_id;
+        if let Some(epoch) = &mut payload.epoch
+            && retirement_count > 0
+            && !recipient.applies_rewinds
+        {
+            *epoch = history::wire_epoch(epoch, retirement_count, false);
+        }
+        recipient
+            .outbound
             .send_text(encode_session_message(
                 SessionOutboundMessage::AgentStream {
                     payload: Box::new(payload),
                 },
             ))
             .await;
-    }
-    if implicit.is_empty() {
-        return;
-    }
-    let text = encode_session_message(SessionOutboundMessage::AgentStream {
-        payload: Box::new(payload),
-    });
-    for outbound in implicit {
-        outbound.send_text(text.clone()).await;
     }
 }
 
@@ -6546,15 +6683,22 @@ fn implicit_agent_stream_recipients(
     state: &AgentServiceState,
     agent_id: &str,
     delivered: &HashSet<u64>,
-) -> Vec<OutboundSender> {
+) -> Vec<TimelineRecipient> {
     let internal = state.live.get(agent_id).is_some_and(|live| live.internal);
-    let mut by_connection: HashMap<u64, OutboundSender> = HashMap::new();
+    let mut by_connection: HashMap<u64, TimelineRecipient> = HashMap::new();
     for (connection_id, observer) in &state.observers {
         if observer.implicit.streams
             && observer.agent_ids.contains(agent_id)
             && observer.permission_access.request
         {
-            by_connection.insert(*connection_id, observer.outbound.clone());
+            by_connection.insert(
+                *connection_id,
+                TimelineRecipient {
+                    outbound: observer.outbound.clone(),
+                    subscription_id: None,
+                    applies_rewinds: observer.implicit.applies_rewinds,
+                },
+            );
         }
     }
     if !internal {
@@ -6567,7 +6711,11 @@ fn implicit_agent_stream_recipients(
             if subscriber.implicit.streams && subscriber.permission_access.request {
                 by_connection
                     .entry(subscriber.connection_id)
-                    .or_insert_with(|| subscriber.outbound.clone());
+                    .or_insert_with(|| TimelineRecipient {
+                        outbound: subscriber.outbound.clone(),
+                        subscription_id: None,
+                        applies_rewinds: subscriber.implicit.applies_rewinds,
+                    });
             }
         }
     }
@@ -7552,6 +7700,7 @@ mod tests {
                 .update_publisher();
         Arc::new(AgentServiceInner {
             usage: None,
+            attention: Default::default(),
             storage: workspace_updates.agent_storage(),
             projects: registries.projects.clone(),
             workspaces: registries.workspaces.clone(),
@@ -8658,6 +8807,7 @@ mod tests {
                     SessionEventSubscription::AgentBackgroundWorkUpdate,
                     SessionEventSubscription::AgentProviderSubagentsUpdate,
                 ]),
+                false,
             );
             assert!(ctx.register_subscription("events", ids, release).is_empty());
             register_delivery_connection(inner.clone(), ctx).await;
@@ -8833,6 +8983,7 @@ mod tests {
                 message_id: None,
             },
             Some("previous-turn"),
+            None,
             None,
         )
         .await
@@ -9154,6 +9305,7 @@ mod tests {
             },
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -9190,6 +9342,7 @@ mod tests {
                 text: "queued prompt".into(),
                 images: None,
             },
+            None,
             None,
             None,
         )

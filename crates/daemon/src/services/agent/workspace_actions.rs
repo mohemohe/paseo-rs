@@ -90,23 +90,24 @@ pub(super) fn bucket(record: &StoredAgentRecord) -> WorkspaceStatus {
 
 /// Compare under the same storage lock used for the write. A second
 /// turn_started or a provider session ID update needs no workspace event.
-pub(super) async fn update_activity(
+pub(super) async fn update_activity<T: Send + 'static>(
     inner: &Arc<AgentServiceInner>,
     agent_id: &str,
-    update: impl FnOnce(&mut StoredAgentRecord) + Send + 'static,
-) -> Option<StoredAgentRecord> {
+    update: impl FnOnce(&mut StoredAgentRecord) -> T + Send + 'static,
+) -> Option<(StoredAgentRecord, T)> {
     let storage = inner.storage.clone();
     let id = agent_id.to_owned();
-    let (record, changed) = tokio::task::spawn_blocking(move || {
+    let (record, changed, result) = tokio::task::spawn_blocking(move || {
         let mut changed = false;
+        let mut result = None;
         let record = storage
             .update_with(&id, |record| {
                 let previous = bucket(record);
-                update(record);
+                result = Some(update(record));
                 changed = previous != bucket(record);
             })
             .ok()??;
-        Some((record, changed))
+        Some((record, changed, result?))
     })
     .await
     .ok()??;
@@ -118,7 +119,7 @@ pub(super) async fn update_activity(
     {
         inner.workspace_updates.publish_agent_status(id).await;
     }
-    Some(record)
+    Some((record, result))
 }
 
 /// The actor mirrors pending permission state into the shared record before
@@ -187,25 +188,32 @@ pub(super) fn set_attention(
 
 /// Upstream agent-manager.ts raises a notification on running -> idle or a
 /// new error. A read error remains in the error lifecycle without a red dot.
-pub(super) fn apply_status(record: &mut StoredAgentRecord, status: Status, now: &str) {
+/// Returns whether this transition should broadcast an attention event.
+pub(super) fn apply_status(record: &mut StoredAgentRecord, status: Status, now: &str) -> bool {
     let previous = std::mem::replace(&mut record.last_status, status);
-    if !visible(record)
-        || record.background == Some(true)
-        || record.attention_reason.as_option() == Some(&Reason::Permission)
-    {
-        return;
+    if !visible(record) || record.background == Some(true) {
+        return false;
     }
+    let unread = record.requires_attention == Some(true);
+    let reason = record.attention_reason.as_option().copied();
     match status {
-        Status::Idle if previous == Status::Running && record.requires_attention != Some(true) => {
-            set_attention(record, Some(Reason::Finished), now)
+        Status::Idle if previous == Status::Running => {
+            if unread {
+                // Keep the original timestamp for once-per-unread-finish delivery.
+                return reason == Some(Reason::Finished);
+            }
+            set_attention(record, Some(Reason::Finished), now);
+            true
         }
-        Status::Error if previous != Status::Error => {
-            set_attention(record, Some(Reason::Error), now)
+        Status::Error if !unread || reason == Some(Reason::Finished) => {
+            set_attention(record, Some(Reason::Error), now);
+            true
         }
-        Status::Running if record.attention_reason.as_option() == Some(&Reason::Error) => {
-            set_attention(record, None, now)
+        Status::Running if reason == Some(Reason::Error) => {
+            set_attention(record, None, now);
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -229,6 +237,14 @@ fn clearable(record: &StoredAgentRecord) -> bool {
         && record.attention_reason.as_option() != Some(&Reason::Permission)
 }
 
+// Per-agent reads can acknowledge permission attention without resolving
+// the pending request. Workspace reads intentionally leave it untouched.
+fn agent_clearable(record: &StoredAgentRecord, live: bool) -> bool {
+    record.requires_attention == Some(true)
+        && record.archived_at.as_option().is_none()
+        && (live || record.internal != Some(true))
+}
+
 #[derive(Default)]
 struct MutationOutcome {
     metadata: Option<paseo_protocol::EntityMetadata>,
@@ -242,6 +258,7 @@ enum Mutation {
     Update(Option<String>, BTreeMap<String, String>),
     MarkUnread,
     Clear,
+    ClearAgent { live: bool },
     Archive(String),
     Restore(String),
     RestoreBeforeWorkspaceActivation(String),
@@ -275,7 +292,14 @@ impl Mutation {
                 set_attention(record, Some(reason), &now);
                 record.updated_at = now;
             }
-            Self::Clear if clearable(record) => {
+            Self::Clear | Self::ClearAgent { .. } => {
+                let eligible = match self {
+                    Self::ClearAgent { live } => agent_clearable(record, *live),
+                    _ => clearable(record),
+                };
+                if !eligible {
+                    return false;
+                }
                 let now = next_updated_at(record);
                 set_attention(record, None, &now);
                 record.updated_at = now;
@@ -367,6 +391,17 @@ impl AgentService {
             {
                 cleared_agent_ids.push(record.id);
             }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn clear_selected_agent(&self, agent_id: &str) -> Result<(), String> {
+        let live = self.inner.state.lock().await.live.contains_key(agent_id);
+        if let Some(record) = lookup_agent_record(&self.inner, agent_id).await?
+            && agent_clearable(&record, live)
+        {
+            self.mutate_agent(None, agent_id, Mutation::ClearAgent { live })
+                .await?;
         }
         Ok(())
     }
@@ -723,7 +758,8 @@ impl AgentService {
         let agent_id = agent_id.to_owned();
         let defer_publication = matches!(mutation, Mutation::RestoreBeforeWorkspaceActivation(_));
         let archive = matches!(mutation, Mutation::Archive(_));
-        let single_archive = workspace_id.is_none() && archive;
+        let publish_status = workspace_id.is_none()
+            && matches!(mutation, Mutation::Archive(_) | Mutation::ClearAgent { .. });
         let workspace_id = workspace_id.map(str::to_owned);
         let (updated, outcome) = tokio::task::spawn_blocking(move || {
             let mut outcome = MutationOutcome::default();
@@ -753,7 +789,7 @@ impl AgentService {
             }
             let workspace = record.workspace_id.clone();
             broadcast_agent_upsert(inner.clone(), record, None).await;
-            if single_archive && let Some(id) = workspace {
+            if publish_status && let Some(id) = workspace {
                 inner.workspace_updates.publish_agent_status(&id).await;
             }
         }
@@ -789,7 +825,12 @@ mod tests {
         apply_status(&mut record, Status::Running, START);
         apply_status(&mut record, Status::Idle, FINISH);
         assert_eq!(bucket(&record), WorkspaceStatus::Attention);
-        apply_status(&mut record, Status::Error, FINISH);
+        let timestamp = record.attention_timestamp.clone();
+        apply_status(&mut record, Status::Running, FINISH);
+        assert!(apply_status(&mut record, Status::Idle, START));
+        assert_eq!(record.attention_timestamp, timestamp);
+        assert!(apply_status(&mut record, Status::Error, FINISH));
+        assert!(!apply_status(&mut record, Status::Error, START));
         assert_eq!(bucket(&record), WorkspaceStatus::Failed);
         assert!(Mutation::Clear.apply(&mut record));
         assert_eq!(bucket(&record), WorkspaceStatus::Done);
@@ -799,6 +840,30 @@ mod tests {
         assert!(!Mutation::Clear.apply(&mut record));
         assert!(!Mutation::MarkUnread.apply(&mut record));
         assert_eq!(bucket(&record), WorkspaceStatus::NeedsInput);
+    }
+
+    #[test]
+    fn selected_agent_clear_acknowledges_permission_and_skips_archived_or_internal_storage() {
+        let mut record = agent("selected");
+        set_attention(&mut record, Some(Reason::Permission), START);
+        let stored = Mutation::ClearAgent { live: false };
+        let live = Mutation::ClearAgent { live: true };
+        record.internal = Some(true);
+        assert!(!stored.apply(&mut record));
+        record.internal = Some(false);
+        record.archived_at = StoredOptionalNullable::Value(FINISH.into());
+        assert!(!stored.apply(&mut record));
+        assert!(!live.apply(&mut record));
+        record.archived_at = StoredOptionalNullable::Null;
+        assert!(!Mutation::Clear.apply(&mut record));
+        assert!(live.apply(&mut record));
+        assert_eq!(record.requires_attention, Some(false));
+        assert!(record.attention_reason.is_null());
+        assert!(record.attention_timestamp.is_null());
+        assert!(record.updated_at.as_str() > START);
+        assert!(!stored.apply(&mut record));
+        set_attention(&mut record, Some(Reason::Error), FINISH);
+        assert!(stored.apply(&mut record));
     }
 
     #[test]

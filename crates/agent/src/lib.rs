@@ -7,7 +7,7 @@
 //! SDK types.
 //!
 //! Host control requests cover `initialize`, `interrupt`,
-//! `cancel_async_message`, `set_permission_mode`, `set_model` and
+//! `cancel_async_message`, `rewind_files`, `set_permission_mode`, `set_model` and
 //! `apply_flag_settings`; launch options cover the SDK's model, thinking,
 //! effort and `settings` flags; prompts carry text, base64 image and rendered
 //! attachment blocks. `models` ports upstream Paseo's Claude model manifest and
@@ -27,8 +27,10 @@ mod launch;
 mod locator;
 mod metrics;
 mod models;
+mod persisted_sessions;
 mod process;
 mod prompt;
+mod rewind;
 mod session;
 mod stderr;
 mod subagents;
@@ -57,9 +59,17 @@ pub use models::{
     parse_claude_code_version, resolve_claude_disabled_thinking_for_model,
     supports_independent_claude_ultracode,
 };
+pub use paseo_protocol::AgentRewindMode;
+pub use persisted_sessions::{
+    PersistedSession, SessionHistoryEntry, claude_config_dir, claude_project_dir,
+    list_persisted_sessions, read_persisted_session, read_session_history,
+};
 pub use prompt::{
     CLAUDE_IMAGE_MIME_TYPES, ClaudePromptBlock, ClaudePromptInput, build_claude_prompt,
     render_prompt_attachment_as_text,
+};
+pub use rewind::{
+    CLAUDE_REWIND_CAPABILITIES, ClaudeRewindCapabilities, ClaudeRewindCut, ClaudeRewindOutcome,
 };
 pub use session::{ClaudeAgentSession, ClaudeProcessState, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT};
 pub use translator::{ClaudeEventTranslator, ObservedUsageWindow};

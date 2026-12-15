@@ -3,8 +3,9 @@ use std::collections::HashMap;
 
 use paseo_core::database::{DaemonDatabase, DatabaseResult, open_daemon_database};
 use paseo_core::timeline::{
-    TIMELINE_SCHEMA, TimelineCursor, TimelineEntry, TimelineFetchDirection, TimelineFetchOptions,
-    TimelineScope, TimelineSeed, create_sqlite_timeline_backend,
+    ProjectedTimelineRow, TIMELINE_SCHEMA, TimelineChild, TimelineCursor, TimelineEntry,
+    TimelineFetchDirection, TimelineFetchOptions, TimelineScope, TimelineSeed,
+    create_sqlite_timeline_backend,
 };
 use paseo_protocol::{
     AgentTimelineCursor, AgentTimelineDirection as Direction, AgentTimelineItem,
@@ -32,6 +33,43 @@ fn update(payload: ProviderSubagentUpdatePayload) -> SessionOutboundMessage {
 }
 
 impl Children {
+    pub(super) fn retire(
+        &mut self,
+        parent: &str,
+        rows: &[ProjectedTimelineRow],
+    ) -> Vec<SessionOutboundMessage> {
+        let Some(children) = self.parents.get_mut(parent) else {
+            return Vec::new();
+        };
+        // The root database doesn't contain the live child descriptors.
+        let descriptors: Vec<_> = children
+            .values()
+            .map(|child| TimelineChild {
+                subagent_id: child.id.clone(),
+                descriptor: Some(serde_json::json!(child)),
+                retired: false,
+            })
+            .collect();
+        let mut messages = Vec::new();
+        for subagent_id in super::rewind::spawned_children(rows, &descriptors) {
+            children.remove(&subagent_id);
+            if let Some(Ok(database)) = self.timelines.get()
+                && let Err(error) = create_sqlite_timeline_backend(database)
+                    .delete(&TimelineScope::child(parent, &subagent_id))
+            {
+                eprintln!(
+                    "child timeline delete failed: agent_id={parent} subagent_id={subagent_id} error={error}"
+                );
+            }
+            messages.push(update(ProviderSubagentUpdatePayload::Remove {
+                subscription_id: None,
+                parent_agent_id: parent.into(),
+                subagent_id,
+            }));
+        }
+        messages
+    }
+
     fn with_timeline<T>(
         &self,
         scope: TimelineScope,
@@ -307,6 +345,54 @@ impl Children {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewind_deletes_descendant_history_and_preserves_unrelated_children() {
+        let mut children = Children::default();
+        for (id, parent, tool) in [
+            ("child", None, "retired"),
+            ("nested", Some("child"), "inner"),
+            ("sibling", None, "retained"),
+        ] {
+            children.upsert(
+                "root",
+                "claude".into(),
+                ProviderSubagentState {
+                    id: id.into(),
+                    parent_subagent_id: parent.map(str::to_owned),
+                    title: None,
+                    description: None,
+                    status: ProviderSubagentStatus::Completed,
+                    tool_call_id: Some(tool.into()),
+                    subtitle: None,
+                    cwd: None,
+                },
+            );
+            children.append(
+                "root",
+                "claude".into(),
+                id.into(),
+                AgentTimelineItem::AssistantMessage {
+                    text: id.into(),
+                    message_id: None,
+                },
+            );
+        }
+        let row = serde_json::from_value(serde_json::json!({
+            "seq": 1, "seqStart": 1, "seqEnd": 1, "timestamp": "", "provider": "claude",
+            "item": {"type": "tool_call", "callId": "retired"}
+        }))
+        .unwrap();
+        assert_eq!(children.retire("root", &[row]).len(), 2);
+        let db = children.timelines.get().unwrap().as_ref().unwrap();
+        let backend = create_sqlite_timeline_backend(db);
+        for id in ["child", "nested", "sibling"] {
+            let retained = id == "sibling";
+            assert_eq!(children.parents["root"].contains_key(id), retained);
+            let scope = TimelineScope::child("root", id);
+            assert_eq!(backend.head(&scope).unwrap().is_some(), retained);
+        }
+    }
 
     #[test]
     fn pages_folded_tool_calls_and_assistant_chunks_by_source_cursor() {

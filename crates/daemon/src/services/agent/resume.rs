@@ -63,6 +63,11 @@ impl AgentService {
             let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
         }
         let record = load_agent_record(&inner, &agent_id).await?;
+        let size = if already_live {
+            hydrate_timeline(&inner, &record).await?
+        } else {
+            timeline_size(&inner, &agent_id).await?
+        };
         let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
         // A newly loaded session publishes its idle state during registration.
         if already_live {
@@ -70,7 +75,7 @@ impl AgentService {
         }
         Ok(AgentResumedStatusPayload {
             status: AgentResumedStatusLiteral,
-            timeline_size: Some(timeline_size(&inner, &agent_id).await?),
+            timeline_size: Some(size),
             agent_id,
             request_id: request.request_id.clone(),
             agent: Box::new(snapshot),
@@ -257,6 +262,77 @@ fn matching_agent(
         })
 }
 
+pub(super) async fn hydrate_timeline(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+) -> Result<u64, String> {
+    let provider = claude_provider(inner).await?;
+    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
+    hydrate_from_root(inner, record, claude_root(&launch.env))
+        .await
+        .map(|(size, _)| size)
+}
+
+/// Replay only when the scope is missing. Recheck atomically after reading the
+/// transcript so a concurrent writer's scope (even an empty one) wins.
+pub(super) async fn hydrate_from_root(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    root: Result<PathBuf, String>,
+) -> Result<(u64, Option<String>), String> {
+    let scope = TimelineScope::root(record.id.clone());
+    let cwd = PathBuf::from(&record.cwd);
+    let session_id = stored_resume_session_id(record);
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        let backend = create_sqlite_timeline_backend(database);
+        let size = || {
+            backend
+                .head(&scope)
+                .map_err(|error| error.to_string())?
+                .map(|head| u64::try_from(head.size).map_err(|error| error.to_string()))
+                .transpose()
+        };
+        if let Some(count) = size()? {
+            return Ok((count, None));
+        }
+        let Some(session_id) = session_id else {
+            return Ok((0, None));
+        };
+        let history = paseo_agent::read_session_history(&root?, &session_id, Some(&cwd))
+            .map_err(io_error_message)?;
+        let title = history
+            .iter()
+            .find_map(|event| match &event.item {
+                AgentTimelineItem::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .and_then(derive_initial_agent_title);
+        let mut entries = Vec::with_capacity(history.len());
+        for event in history {
+            let mut entry = TimelineEntry::new(
+                serde_json::to_value(&event.item).map_err(|error| error.to_string())?,
+            );
+            entry.provider = Some("claude".into());
+            entry.timestamp = event.timestamp;
+            if let AgentTimelineItem::UserMessage { message_id, .. } = event.item {
+                entry.provider_message_id = message_id;
+            }
+            entries.push(entry);
+        }
+        match backend
+            .import_if_absent(&scope, entries)
+            .map_err(|error| error.to_string())?
+        {
+            paseo_core::timeline::TimelineImportOutcome::Imported { count } => Ok((
+                u64::try_from(count).map_err(|error| error.to_string())?,
+                title,
+            )),
+            paseo_core::timeline::TimelineImportOutcome::Kept => Ok((size()?.unwrap_or(0), None)),
+        }
+    })
+    .await
+}
+
 async fn timeline_size(inner: &AgentServiceInner, agent_id: &str) -> Result<u64, String> {
     let scope = TimelineScope::root(agent_id.to_owned());
     with_agent_database(inner.paseo_home.clone(), move |database| {
@@ -321,7 +397,7 @@ pub(super) async fn refresh_provider(
 }
 
 pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id: &str) {
-    if let Some(record) = update_agent_status(
+    if let Some((record, notify)) = update_agent_status(
         inner.clone(),
         agent_id,
         Some(paseo_core::agent_storage::AgentStatus::Idle),
@@ -330,6 +406,9 @@ pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id
     )
     .await
     {
+        if notify {
+            Box::pin(super::attention::broadcast(&inner, &record, None)).await;
+        }
         broadcast_agent_status(inner, agent_id, record).await;
     }
 }

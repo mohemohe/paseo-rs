@@ -26,6 +26,7 @@ pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
 pub(crate) mod schedule;
+pub(crate) mod push;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
@@ -81,6 +82,7 @@ pub(crate) struct DaemonServices {
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
     pub(crate) schedule: Arc<schedule::service::ScheduleService>,
+    pub(crate) push: Arc<push::PushService>,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     pub(crate) daemon_config: daemon_config::DaemonConfigStore,
@@ -115,6 +117,7 @@ impl DaemonServices {
         listen: std::net::SocketAddr,
         paseo_home: PathBuf,
         integrations: DaemonIntegrations,
+        sender: Arc<dyn crate::integrations::PushSender>,
         skills_home: Option<PathBuf>,
         provider_installation: provider_installation::ProviderInstallationService,
     ) -> Self {
@@ -173,6 +176,7 @@ impl DaemonServices {
             workspace,
             agent,
             schedule,
+            push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
             plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events), daemon_config),
             usage,

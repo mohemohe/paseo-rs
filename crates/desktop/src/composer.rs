@@ -3382,6 +3382,7 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     if key.is_draft() {
         create_agent(state, tx, key, text, images, attachments);
     } else {
+        crate::notifications::acknowledge(state);
         send_message(state, tx, key, text, images, attachments, alternate);
     }
 }

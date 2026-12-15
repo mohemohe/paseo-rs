@@ -2487,3 +2487,190 @@ async fn context_usage_and_mode_precede_provider_window_completion() {
         matches!(events.last(), Some(AgentStreamEvent::TurnCompleted { usage:Some(u),.. }) if u.context_window_max_tokens==Some(1000000.))
     );
 }
+
+async fn rewind_session(behavior: &str) -> (TempDir, ClaudeAgentSession) {
+    let (temp, mut spec) = fake_spec("rewind");
+    spec.env.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        temp.path().join("config").display().to_string(),
+    );
+    spec.env
+        .insert("PASEO_FAKE_CLAUDE_REWIND_FILES".into(), behavior.into());
+    spec.args.push(format!("--session-id={SESSION_ID}"));
+    (temp, ClaudeAgentSession::start(spec).await.unwrap())
+}
+
+async fn rewind_turn(session: &mut ClaudeAgentSession, prompt: &str, prior: usize) -> String {
+    let id = session.send_prompt(prompt).await.unwrap();
+    let events = collect_until(session, "turn_completed").await;
+    assert_eq!(
+        timeline_texts(&events),
+        [format!("assistant:prior turns: {prior}")]
+    );
+    id
+}
+
+#[tokio::test]
+async fn rewind_resumes_only_the_retained_history_then_can_start_fresh() {
+    use paseo_agent::{AgentRewindMode::Conversation, ClaudeRewindCut, ClaudeRewindOutcome};
+
+    let (temp, mut session) = rewind_session("").await;
+    let one = rewind_turn(&mut session, "one", 0).await;
+    let two = rewind_turn(&mut session, "two", 1).await;
+    let three = rewind_turn(&mut session, "three", 2).await;
+    let dir = paseo_agent::claude_project_dir(&temp.path().join("config"), temp.path());
+    let source = dir.join(format!("{SESSION_ID}.jsonl"));
+    let data = std::fs::read_to_string(&source).unwrap();
+    let users: Vec<_> = data
+        .lines()
+        .step_by(2)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["uuid"].clone())
+        .collect();
+    assert_eq!(users, [one.clone(), two.clone(), three]);
+    assert!(matches!(
+        session.rewind("missing", Conversation).await,
+        ClaudeRewindOutcome::NotApplied(_)
+    ));
+    assert_eq!(session.session_id().unwrap(), SESSION_ID);
+    let outcome = session.rewind(&two, Conversation).await;
+    let ClaudeRewindOutcome::Applied {
+        cut: ClaudeRewindCut::AtTarget,
+        new_session_id,
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_ne!(new_session_id, SESSION_ID);
+    assert_eq!(session.session_id().unwrap(), new_session_id);
+    assert!(session.try_next_event().is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), session.next_event())
+            .await
+            .is_err()
+    );
+    let argv = || {
+        serde_json::from_slice::<Vec<String>>(
+            &std::fs::read(temp.path().join("record/argv.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(argv().contains(&format!("--session-id={SESSION_ID}")));
+    rewind_turn(&mut session, "replacement", 1).await;
+    assert_eq!(session.session_id().unwrap(), new_session_id);
+    assert!(argv().contains(&format!("--resume={new_session_id}")));
+    assert!(!argv().iter().any(|a| a.starts_with("--session-id")));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), data);
+
+    // Retained prompts keep their original daemon identity across SDK UUID rewrites.
+    assert_eq!(
+        session
+            .rewind(&one, paseo_agent::AgentRewindMode::Files)
+            .await,
+        ClaudeRewindOutcome::Applied {
+            cut: ClaudeRewindCut::AtTarget,
+            new_session_id: new_session_id.clone(),
+        }
+    );
+    let outcome = session.rewind(&one, Conversation).await;
+    let ClaudeRewindOutcome::Applied {
+        cut: ClaudeRewindCut::After {
+            retained_message_id: None,
+        },
+        new_session_id: fresh,
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_ne!(fresh, new_session_id);
+    rewind_turn(&mut session, "new start", 0).await;
+    assert!(argv().contains(&format!("--session-id={fresh}")));
+    assert!(!argv().iter().any(|a| a.starts_with("--resume")));
+    assert_eq!(session.session_id().unwrap(), fresh);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rewind_files_keeps_history_and_both_requires_checkpoint_acknowledgement() {
+    use paseo_agent::{
+        AgentRewindMode::{Both, Files},
+        ClaudeRewindCut,
+        ClaudeRewindOutcome::*,
+    };
+
+    let (_temp, mut session) = rewind_session("").await;
+    let one = rewind_turn(&mut session, "one", 0).await;
+    assert_eq!(
+        session.rewind(&one, Files).await,
+        Applied {
+            cut: ClaudeRewindCut::AtTarget,
+            new_session_id: SESSION_ID.into(),
+        }
+    );
+    let two = rewind_turn(&mut session, "two", 1).await;
+    assert!(matches!(
+        session.rewind(&two, Both).await,
+        Applied {
+            cut: ClaudeRewindCut::AtTarget,
+            ..
+        }
+    ));
+    rewind_turn(&mut session, "replacement", 1).await;
+    session.close().await.unwrap();
+
+    for behavior in ["reject", "malformed"] {
+        let (_temp, mut session) = rewind_session(behavior).await;
+        rewind_turn(&mut session, "one", 0).await;
+        let two = rewind_turn(&mut session, "two", 1).await;
+        let outcome = session.rewind(&two, Both).await;
+        match behavior {
+            "reject" => assert!(matches!(outcome, NotApplied(_)), "{outcome:?}"),
+            _ => assert!(matches!(outcome, Unknown(_)), "{outcome:?}"),
+        }
+        assert_eq!(session.session_id().unwrap(), SESSION_ID);
+        rewind_turn(&mut session, "still here", 2).await;
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rewind_before_first_prompt_on_an_imported_session() {
+    use paseo_agent::{AgentRewindMode, ClaudeRewindCut, ClaudeRewindOutcome};
+
+    let (temp, mut spec) = fake_spec("rewind");
+    let root = temp.path().join("config");
+    spec.env
+        .insert("CLAUDE_CONFIG_DIR".into(), root.display().to_string());
+    let mut original = ClaudeAgentSession::start(spec.clone()).await.unwrap();
+    rewind_turn(&mut original, "one", 0).await;
+    let two = rewind_turn(&mut original, "two", 1).await;
+    let id = original.session_id().unwrap();
+    original.close().await.unwrap();
+
+    spec.args.extend(["--resume".to_string(), id.clone()]);
+    let mut resumed = ClaudeAgentSession::start(spec).await.unwrap();
+    assert_eq!(resumed.session_id().unwrap(), id);
+    resumed
+        .set_permission_mode(ClaudePermissionMode::Plan)
+        .await
+        .unwrap();
+    resumed.set_model(Some("claude-opus-4-6")).await.unwrap();
+    let outcome = resumed.rewind(&two, AgentRewindMode::Conversation).await;
+    assert!(
+        matches!(
+            outcome,
+            ClaudeRewindOutcome::Applied {
+                cut: ClaudeRewindCut::AtTarget,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    rewind_turn(&mut resumed, "replacement", 1).await;
+    let args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(temp.path().join("record/argv.json")).unwrap())
+            .unwrap();
+    assert!(!args.contains(&id));
+    assert!(args.contains(&"--model=claude-opus-4-6".to_string()));
+    assert!(args.contains(&"--permission-mode=plan".to_string()));
+    resumed.close().await.unwrap();
+}

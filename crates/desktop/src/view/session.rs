@@ -600,7 +600,7 @@ fn stream_item(
         StreamItem::User(entry) => {
             let key = prompt_preview::content_key(entry);
             prompts.push((entry.id.clone(), key.clone()));
-            user_message(state, entry, key, t)
+            user_message(state, entry, key, t, layer)
         }
         StreamItem::Assistant {
             entry,
@@ -702,8 +702,14 @@ fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<String> {
 }
 
 /// Upstream `UserMessage`: the prompt's images and text in its bubble, over a trailing row that
-/// shows its time and a copy button while the message is hovered.
-fn user_message(state: &State, entry: &TimelineEntry, body_key: String, t: &Theme) -> El {
+/// shows its time and available actions while the message is hovered.
+fn user_message(
+    state: &State,
+    entry: &TimelineEntry,
+    body_key: String,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
     let live_mode = state.live_mode;
     let mut trailing = row()
         .key(format!("timeline-entry-{}-trailing", entry.id))
@@ -744,6 +750,9 @@ fn user_message(state: &State, entry: &TimelineEntry, body_key: String, t: &Them
         &entry.body,
         t,
     ));
+    if let Some(button) = turn_actions::rewind_menu(state, entry, t, layer) {
+        trailing.push_child(button);
+    }
     let sender = peer_sender(state, entry);
     let mut message = col()
         .key(format!("timeline-entry-{}", entry.id))

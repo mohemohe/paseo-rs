@@ -1705,3 +1705,73 @@ fn schedule_rpcs_and_patches_roundtrip() {
         .is_err()
     );
 }
+
+#[test]
+fn session_rewind_import_and_attention_frames() {
+    for message in [
+        json!({"type":"agent.rewind.request","agentId":"a","messageId":"m","mode":"both","requestId":"r"}),
+        json!({"type":"fetch_recent_provider_sessions_request","requestId":"r"}),
+        json!({"type":"fetch_recent_provider_sessions_request","requestId":"r","cwd":"dir","providers":["claude"],"since":"now","limit":200,"query":"hello"}),
+        json!({"type":"import_agent_request","requestId":"r","provider":"claude","sessionId":"s"}),
+        json!({"type":"import_agent_request","requestId":"r","providerId":"claude","providerHandleId":"s","cwd":"dir","workspaceId":"w","newWorkspace":false,"labels":{"x":"y"}}),
+        json!({"type":"push.unregister.request","requestId":"r","token":"t"}),
+    ] {
+        assert_eq!(request_id(&assert_inbound_roundtrip(message)), Some("r"));
+    }
+    for message in [
+        json!({"type":"client_heartbeat","deviceType":"web","focusedAgentId":null,"lastActivityAt":"now","appVisible":true}),
+        json!({"type":"client_heartbeat","deviceType":"mobile","focusedAgentId":"a","focusedTerminalId":null,"lastActivityAt":"now","appVisible":false,"appVisibilityChangedAt":"then"}),
+        json!({"type":"register_push_token","token":"t"}),
+        json!({"type":"register_push_token","token":"t","preferences":{"enabled":true,"events":{"agentPermission":true,"agentError":false,"agentFinished":true,"terminalNeedsInput":false,"terminalFinished":true},"plugins":{"enabled":true,"muted":["p"]}}}),
+        json!({"type":"register_push_token","token":"t","preferences":{"events":{"agentFinished":true}}}),
+        json!({"type":"clear_agent_attention","agentId":"a"}),
+    ] {
+        assert_eq!(request_id(&assert_inbound_roundtrip(message)), None);
+    }
+    for ids in [json!("a"), json!(["a"]), json!(["a", "b"])] {
+        assert_eq!(
+            request_id(&assert_inbound_roundtrip(
+                json!({"type":"clear_agent_attention","agentId":ids,"requestId":"r"})
+            )),
+            Some("r")
+        );
+        assert_outbound_roundtrip(
+            json!({"type":"clear_agent_attention_response","payload":{"requestId":"r","agentId":ids,"agents":[snapshot_fixture()]}}),
+        );
+    }
+    assert_outbound_roundtrip(
+        json!({"type":"push.unregister.response","payload":{"requestId":"r"}}),
+    );
+    assert_outbound_roundtrip(
+        json!({"type":"agent.rewind.response","payload":{"requestId":"r","agentId":"a","ok":true,"error":null}}),
+    );
+    assert_outbound_roundtrip(
+        json!({"type":"fetch_recent_provider_sessions_response","payload":{"requestId":"r","entries":[]}}),
+    );
+    let mut listing = json!({"type":"fetch_recent_provider_sessions_response","payload":{"requestId":"r","entries":[{"providerId":"claude","providerLabel":"Claude","providerHandleId":"s","cwd":"dir","title":null,"firstPromptPreview":"first","lastPromptPreview":null,"lastActivityAt":"now"}],"filteredAlreadyImportedCount":0,"providerErrors":[{"provider":"other","message":"failed"}]}});
+    assert_outbound_roundtrip(listing.clone());
+    listing["payload"]["entries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("title");
+    assert!(decode_ws_outbound(&session(listing).to_string()).is_err());
+}
+
+#[test]
+fn session_optional_fields_reject_null_and_required_nullable_fields_reject_omission() {
+    for message in [
+        json!({"type":"fetch_recent_provider_sessions_request","requestId":"r","limit":0}),
+        json!({"type":"fetch_recent_provider_sessions_request","requestId":"r","limit":201}),
+        json!({"type":"fetch_recent_provider_sessions_request","requestId":"r","query":null}),
+        json!({"type":"import_agent_request","requestId":"r","labels":null}),
+        json!({"type":"client_heartbeat","deviceType":"web","lastActivityAt":"now","appVisible":true}),
+        json!({"type":"clear_agent_attention","agentId":"a","requestId":null}),
+        json!({"type":"register_push_token","token":"t","preferences":{"plugins":{"muted":null}}}),
+    ] {
+        assert!(
+            decode_ws_inbound(&session(message.clone()).to_string()).is_err(),
+            "{message}"
+        );
+    }
+    assert!(decode_ws_outbound(&session(json!({"type":"agent.rewind.response","payload":{"requestId":"r","agentId":"a","ok":true}})).to_string()).is_err());
+}

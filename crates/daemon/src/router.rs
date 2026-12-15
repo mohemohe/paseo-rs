@@ -274,6 +274,7 @@ struct TimelineSubscriptionEntry {
 
 /// One `session.events.set_subscription` owned by a source.
 struct EventSubscriptionEntry {
+    notifications: bool,
     id: String,
     response_id: String,
     events: HashSet<SessionEventSubscription>,
@@ -283,6 +284,8 @@ struct EventSubscriptionEntry {
 /// (upstream `timelineSubscriptions` / `eventSubscriptions` maps).
 #[derive(Default)]
 struct OwnedStreams {
+    heartbeat: Option<paseo_protocol::ClientHeartbeatPayload>,
+    push_token: Option<String>,
     timelines: Vec<TimelineSubscriptionEntry>,
     events: Vec<EventSubscriptionEntry>,
 }
@@ -481,16 +484,47 @@ impl SessionContext {
             .collect()
     }
 
+    pub(crate) fn heartbeat(&self) -> Option<paseo_protocol::ClientHeartbeatPayload> {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .heartbeat
+            .clone()
+    }
+
+    pub(crate) fn attention_deliveries(&self) -> Vec<(OutboundSender, Option<String>, bool)> {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .events
+            .iter()
+            .filter(|entry| {
+                entry
+                    .events
+                    .contains(&SessionEventSubscription::AgentAttentionRequired)
+            })
+            .map(|entry| {
+                (
+                    self.subscription_outbound(&entry.id),
+                    self.owned_frame_tag(&entry.response_id),
+                    entry.notifications,
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn add_event_subscription(
         &self,
         ids: &OwnedSubscriptionIds,
         events: HashSet<SessionEventSubscription>,
+        notifications: bool,
     ) {
         self.owned_streams
             .lock()
             .expect("owned streams mutex poisoned")
             .events
             .push(EventSubscriptionEntry {
+                notifications,
                 id: ids.id.clone(),
                 response_id: ids.response_id.clone(),
                 events,
@@ -757,7 +791,7 @@ const WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::DaemonRead,
     DaemonPermission::HubExecute,
 ];
-const WORKSPACE_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
+pub(crate) const WORKSPACE_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceRead,
     DaemonPermission::HubExecute,
 ];
@@ -791,10 +825,17 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::DeleteAgent { .. } => {
+        SessionInboundMessage::ImportAgent(_)
+        | SessionInboundMessage::AgentRewind { .. }
+        | SessionInboundMessage::ClearAgentAttention { .. }
+        | SessionInboundMessage::DeleteAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
-        SessionInboundMessage::FetchAgentHistory(_) => {
+        SessionInboundMessage::FetchRecentProviderSessions(_)
+        | SessionInboundMessage::ClientHeartbeat(_)
+        | SessionInboundMessage::RegisterPushToken { .. }
+        | SessionInboundMessage::PushUnregister { .. }
+        | SessionInboundMessage::FetchAgentHistory(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::FetchAgents(_)
@@ -1081,6 +1122,15 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PluginDisable(_) => "plugin.disable.request",
         SessionInboundMessage::PluginRemove(_) => "plugin.remove.request",
         SessionInboundMessage::WorkspacePinSet { .. } => "workspace.pin.set.request",
+        SessionInboundMessage::AgentRewind { .. } => "agent.rewind.request",
+        SessionInboundMessage::FetchRecentProviderSessions(_) => {
+            "fetch_recent_provider_sessions_request"
+        }
+        SessionInboundMessage::ImportAgent(_) => "import_agent_request",
+        SessionInboundMessage::ClientHeartbeat(_) => "client_heartbeat",
+        SessionInboundMessage::ClearAgentAttention { .. } => "clear_agent_attention",
+        SessionInboundMessage::RegisterPushToken { .. } => "register_push_token",
+        SessionInboundMessage::PushUnregister { .. } => "push.unregister.request",
         SessionInboundMessage::AgentForkContext { .. } => "agent.fork_context.request",
         SessionInboundMessage::WorkspaceTitleSet { .. } => "workspace.title.set.request",
         SessionInboundMessage::WorkspaceClearAttention { .. } => {
@@ -1180,6 +1230,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
 
 fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
     match message {
+        SessionInboundMessage::ClearAgentAttention { request_id, .. } => request_id.as_deref(),
+        SessionInboundMessage::PushUnregister { request_id, .. } => Some(request_id),
         SessionInboundMessage::Ping { request_id, .. }
         | SessionInboundMessage::SubscriptionRelease { request_id, .. }
         | SessionInboundMessage::FetchAgent { request_id, .. }
@@ -1199,6 +1251,8 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::FetchRecentProviderSessions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ImportAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
@@ -1310,6 +1364,46 @@ fn request_handler(
     message: SessionInboundMessage,
 ) -> futures_util::future::BoxFuture<'static, ()> {
     boxed_handlers! { message,
+        SessionInboundMessage::ClearAgentAttention { request_id, agent_id } => {
+            services.agent.clear_agent_attention(&ctx, request_id, agent_id).await;
+        }
+        SessionInboundMessage::ClientHeartbeat(mut heartbeat) => {
+            heartbeat.app_visibility_changed_at.get_or_insert_with(|| heartbeat.last_activity_at.clone());
+            let token = {
+                let mut source = ctx.owned_streams.lock().expect("owned streams mutex poisoned");
+                source.heartbeat = Some(*heartbeat);
+                source.push_token.clone()
+            };
+            if let Some(token) = token {
+                services.push.renew(&token, None);
+            }
+        }
+        SessionInboundMessage::RegisterPushToken { token, preferences } => {
+            let token = token.trim();
+            if !token.is_empty() {
+                ctx.owned_streams.lock().expect("owned streams mutex poisoned").push_token = Some(token.to_owned());
+                services.push.renew(token, preferences);
+            }
+        }
+        SessionInboundMessage::PushUnregister { token, request_id } => {
+            let token = token.trim();
+            services.push.revoke(token);
+            {
+                let mut source = ctx.owned_streams.lock().expect("owned streams mutex poisoned");
+                if source.push_token.as_deref() == Some(token) {
+                    source.push_token = None;
+                }
+            }
+            ctx.send_session(SessionOutboundMessage::PushUnregisterResponse {
+                payload: Box::new(paseo_protocol::PushUnregisterResponsePayload { request_id }),
+            }).await;
+        }
+        SessionInboundMessage::FetchRecentProviderSessions(payload) => {
+            services.agent.handle(&ctx, AgentRequest::Recent(payload)).await;
+        }
+        SessionInboundMessage::ImportAgent(payload) => {
+            services.agent.handle(&ctx, AgentRequest::Import(payload)).await;
+        }
         SessionInboundMessage::Ping {
             request_id,
             client_sent_at,
@@ -1780,6 +1874,25 @@ fn request_handler(
             services
                 .agent
                 .handle(&ctx, AgentRequest::WaitForFinish(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentRewind {
+            request_id,
+            agent_id,
+            message_id,
+            mode,
+        } => {
+            services
+                .agent
+                .handle(
+                    &ctx,
+                    AgentRequest::Rewind {
+                        request_id,
+                        agent_id,
+                        message_id,
+                        mode,
+                    },
+                )
                 .await;
         }
         SessionInboundMessage::AgentForkContext {

@@ -32,8 +32,9 @@ use paseo_plugin_ui::{
 };
 use paseo_protocol::workspace::{WorkspaceDescriptor, WorkspaceProjectDescriptor};
 use paseo_protocol::{
-    AgentMetric, AgentPermissionResponse, AgentSnapshot, AgentStreamEvent, AgentTimelineCursor,
-    AgentTimelineDirection, AgentTimelineItem, AgentTimelineListPromptsResponsePayload,
+    AgentMetric, AgentPermissionResponse, AgentRewindMode, AgentSnapshot, AgentStreamEvent,
+    AgentTimelineCursor, AgentTimelineDirection, AgentTimelineItem,
+    AgentTimelineListPromptsResponsePayload, AgentTimelineRetirement, AgentTimelineRewindPayload,
     AgentTimelineSearchResponsePayload, AgentUpdatePayload, FetchAgentTimelineResponsePayload,
     FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, PluginCatalogCachedClientBundle,
     PluginCatalogEntry, PluginCatalogGetRequestPayload, PluginIdRequestPayload,
@@ -446,6 +447,8 @@ pub enum BridgeCommand {
         generation: u64,
     },
 
+    Heartbeat(paseo_protocol::ClientHeartbeatPayload),
+    ClearAgentAttention(String),
     SyncQueue {
         agent_id: String,
     },
@@ -584,6 +587,14 @@ pub enum BridgeCommand {
         plugin_id: String,
         pill_key: String,
     },
+    ListImportSessions {
+        generation: u64,
+        options: paseo_protocol::FetchRecentProviderSessionsOptions,
+    },
+    ImportSession {
+        generation: u64,
+        options: paseo_protocol::ImportAgentOptions,
+    },
     /// A row action on the events connection, correlated independently of other requests.
     WorkspaceAction(WorkspaceAction),
     WatchProjectHeaders(ProjectReply<ProjectHeaders>),
@@ -645,6 +656,11 @@ pub enum BridgeCommand {
     CreateAgent(Box<NewAgentRequest>),
     /// Create a seeded draft, optionally in a new workspace.
     CreateForkAgent(Box<NewAgentRequest>, Box<ForkSetup>),
+    Rewind {
+        agent_id: String,
+        message_id: String,
+        mode: AgentRewindMode,
+    },
     /// Capture the conversation up to a completed reply, or up to now during a turn.
     ForkContext {
         request_id: String,
@@ -800,6 +816,14 @@ impl std::fmt::Debug for BridgeCommand {
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
             Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
+            Self::ListImportSessions { generation, .. } => formatter
+                .debug_struct("ListImportSessions")
+                .field("generation", generation)
+                .finish_non_exhaustive(),
+            Self::ImportSession { generation, .. } => formatter
+                .debug_struct("ImportSession")
+                .field("generation", generation)
+                .finish_non_exhaustive(),
             Self::WorkspaceAction(_) => formatter.write_str("WorkspaceAction(..)"),
             Self::SetWorkspacePinned {
                 workspace_id,
@@ -847,6 +871,16 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("CreateForkAgent")
                 .field(request)
                 .finish(),
+            Self::Heartbeat(payload) => formatter.debug_tuple("Heartbeat").field(payload).finish(),
+            Self::ClearAgentAttention(id) => formatter
+                .debug_tuple("ClearAgentAttention")
+                .field(id)
+                .finish(),
+            Self::Rewind { agent_id, mode, .. } => formatter
+                .debug_struct("Rewind")
+                .field("agent_id", agent_id)
+                .field("mode", mode)
+                .finish_non_exhaustive(),
             Self::ForkContext {
                 request_id,
                 agent_id,
@@ -908,6 +942,8 @@ pub enum PluginGalleryUpdate {
 /// A detached jump page. Neither cursor changes the live subscription's resume point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimelineWindow {
+    pub retirements: Vec<AgentTimelineRetirement>,
+    pub active_segment_start_seq: Option<u64>,
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: AgentTimelineCursor,
     pub end_cursor: AgentTimelineCursor,
@@ -1038,9 +1074,54 @@ async fn execute_explorer(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AttentionClear {
+    Live,
+    Stored,
+}
+
+fn attention_clear_result(
+    id: &str,
+    response: paseo_protocol::ClearAgentAttentionResponsePayload,
+) -> Result<AttentionClear, String> {
+    if response.agents.is_empty()
+        && matches!(response.agent_id, paseo_protocol::AgentIds::One(ref target) if target == id)
+    {
+        // Stored agents have no live snapshot. The directory supplies their new state.
+        Ok(AttentionClear::Stored)
+    } else if response
+        .agents
+        .iter()
+        .any(|a| a.id == id && !a.requires_attention.unwrap_or(false))
+    {
+        Ok(AttentionClear::Live)
+    } else {
+        Err("未読状態を解除できませんでした".into())
+    }
+}
+
+#[test]
+fn attention_stored_reply_must_match_requested_agent() {
+    let reply = paseo_protocol::ClearAgentAttentionResponsePayload {
+        request_id: "request".into(),
+        agent_id: paseo_protocol::AgentIds::One("stored".into()),
+        agents: vec![],
+    };
+    assert!(attention_clear_result("other", reply.clone()).is_err());
+    assert_eq!(
+        attention_clear_result("stored", reply),
+        Ok(AttentionClear::Stored)
+    );
+}
+
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    Attention(Box<paseo_protocol::AgentAttentionRequiredPayload>),
+    AttentionCleared {
+        agent_id: String,
+        result: Result<AttentionClear, String>,
+    },
     Schedule(
         ScheduleRequest,
         Result<Vec<paseo_protocol::ScheduleSummary>, String>,
@@ -1079,10 +1160,23 @@ pub enum BridgeEvent {
         agent_id: String,
         error: Option<String>,
     },
+    ImportFeatures {
+        workspace_target: bool,
+        search: bool,
+    },
+    ImportSessionsListed {
+        generation: u64,
+        result: Result<paseo_protocol::FetchRecentProviderSessionsResponsePayload, String>,
+    },
+    SessionImported {
+        generation: u64,
+        result: Result<Box<AgentSnapshot>, String>,
+    },
     WorkspaceAction(WorkspaceActionEvent),
     ConnectionChanged(ConnectionStatus),
     /// Handshake identity, emitted before the first directory on every connection.
     ServerIdentity {
+        supports_rewind: bool,
         agent_history_search: bool,
         archived_agents_filter: bool,
         server_id: String,
@@ -1112,6 +1206,12 @@ pub enum BridgeEvent {
     Directory {
         workspaces: Vec<Workspace>,
     },
+    AgentTimelineRewind {
+        agent_id: String,
+        epoch: String,
+        seq: u64,
+        retire_from_seq: u64,
+    },
     /// The daemon replaced a selected agent's timeline: drop its rows before the refetched
     /// history arrives. Rows of `keep_epoch` are still current and stay, except those at or
     /// below `keep_after` when it is set: they are cached rows a catch-up could not resume from,
@@ -1125,6 +1225,9 @@ pub enum BridgeEvent {
     /// Historical rows of a selected agent's timeline, read with `fetch_agent_timeline_request`
     /// (or from the daemon's local SQLite timeline when the daemon does not answer it).
     AgentTimelineHistory {
+        epoch: Option<String>,
+        retirements: Vec<AgentTimelineRetirement>,
+        active_segment_start_seq: Option<u64>,
         agent_id: String,
         entries: Vec<TimelineEntry>,
         start_cursor: Option<AgentTimelineCursor>,
@@ -1171,6 +1274,10 @@ pub enum BridgeEvent {
         agent_id: String,
         turn_id: Option<String>,
         metrics: Vec<AgentMetric>,
+    },
+    RewindFinished {
+        agent_id: String,
+        result: Result<(), String>,
     },
     ForkContextFinished {
         request_id: String,
@@ -1487,12 +1594,14 @@ pub fn spawn(options: BridgeOptions, waker: BridgeWaker) -> io::Result<BridgeHan
 }
 
 fn desktop_identity() -> ClientIdentity {
-    ClientIdentity::new(
+    let mut identity = ClientIdentity::new(
         paseo_protocol::ClientType::Browser,
         "desktop",
         env!("CARGO_PKG_VERSION"),
         "desktop-client-id",
-    )
+    );
+    identity.timeline_rewind_operations = true;
+    identity
 }
 
 struct BridgeAgentRecord {
@@ -1889,6 +1998,7 @@ struct LiveActions {
     release: Vec<String>,
     /// An agent whose timeline the daemon replaced; its history is refetched.
     refetch: Option<String>,
+    rewind: Option<AgentTimelineRewindPayload>,
 }
 
 /// The owned timeline and session-event subscriptions of the events connection, held the way
@@ -2005,7 +2115,7 @@ impl LiveSubscriptions {
             events.push(SessionEventSubscription::WorkspaceSetupProgress);
         }
         tracks::extend_subscriptions(client, &mut events);
-        let message = client.events_subscription_request(&request_id, &events, Some(false))?;
+        let message = client.events_subscription_request(&request_id, &events, Some(true))?;
         self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
         Some(message)
     }
@@ -2167,15 +2277,13 @@ impl LiveSubscriptions {
             {
                 actions.refetch = Some(payload.agent_id.clone());
             }
-            // Not requested (no `timeline_rewind_operations` capability); a host that sends it
-            // anyway is handled like a replacement.
             SessionOutboundMessage::AgentTimelineRewind { payload }
                 if self.observe_timeline_frame(
                     &payload.agent_id,
                     payload.subscription_id.as_ref(),
                 ) =>
             {
-                actions.refetch = Some(payload.agent_id.clone());
+                actions.rewind = Some(payload.as_ref().clone());
             }
             _ => {}
         }
@@ -2258,6 +2366,8 @@ enum HistoryReplacement {
 /// carries its epoch, so a timeline whose rows were all retired is noticed.
 #[derive(Default)]
 struct TimelineHistory {
+    retirements: Vec<AgentTimelineRetirement>,
+    active_segment_start_seq: Option<u64>,
     start_cursor: Option<AgentTimelineCursor>,
     has_older: bool,
     reset: bool,
@@ -2281,7 +2391,8 @@ impl TimelineHistory {
             .filter(|row| row.epoch == epoch)
             .flat_map(|row| row.covered.iter().map(|&(start, end)| start.max(end)))
             .max();
-        Some((epoch, rows_end.max(self.end)?))
+        let retirement_end = self.retirements.iter().map(|cut| cut.seq).max();
+        Some((epoch, rows_end.max(self.end).max(retirement_end)?))
     }
 }
 
@@ -2330,7 +2441,33 @@ struct ShownTimelines {
     listed: HashMap<String, String>,
 }
 
+enum RewindAction {
+    Apply,
+    Ignore,
+    Refetch,
+}
+
 impl ShownTimelines {
+    /// A rewind occupies a stream position even though it adds no visible row.
+    fn accept_rewind(&mut self, agent_id: &str, epoch: &str, seq: u64) -> RewindAction {
+        self.note_live_epoch(agent_id, epoch);
+        if self.epochs[agent_id] != epoch {
+            return RewindAction::Ignore;
+        }
+        if let Some(&end) = self.ends.get(agent_id) {
+            if seq <= end {
+                return RewindAction::Ignore;
+            }
+            if seq > end + 1 {
+                return RewindAction::Refetch;
+            }
+        }
+        // Before the initial page, retire live overlays without claiming coverage
+        // of older rows that the desktop has not read yet.
+        self.note_live_seq(agent_id, epoch, seq);
+        RewindAction::Apply
+    }
+
     fn generation(&self, agent_id: &str) -> u64 {
         self.generations.get(agent_id).copied().unwrap_or(0)
     }
@@ -2485,6 +2622,7 @@ enum ControlEvent {
         code: Option<String>,
         message: String,
     },
+    RefetchTimeline(String),
     Fetched(Box<ControlFetch>),
     Older(OlderRequest, Result<TimelineHistory, String>),
     Window(OlderRequest, Result<TimelineHistory, String>),
@@ -2573,6 +2711,14 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 pub(crate) enum ControlCommand {
     Schedule(ScheduleRequest),
     Explorer(Box<BridgeCommand>),
+    ListImportSessions {
+        generation: u64,
+        options: paseo_protocol::FetchRecentProviderSessionsOptions,
+    },
+    ImportSession {
+        generation: u64,
+        options: paseo_protocol::ImportAgentOptions,
+    },
     Branch(BranchQuery, BridgeWaker),
     ListArchivedWorkspaces(
         Option<String>,
@@ -2656,6 +2802,7 @@ pub(crate) enum ControlCommand {
 /// is unbounded: none may fail only because many were asked for at once (one upload per
 /// attached file).
 enum ComposerCommand {
+    ClearAgentAttention(String),
     DirectorySuggestions(DirectorySuggestionsRequest),
     SearchAttachments(Search),
     ListCommands(ListCommandsRequest),
@@ -2664,6 +2811,11 @@ enum ComposerCommand {
     },
     SendMessage(Box<OutgoingMessage>),
     CreateAgent(Box<NewAgentRequest>, Option<Box<ForkSetup>>),
+    Rewind {
+        agent_id: String,
+        message_id: String,
+        mode: AgentRewindMode,
+    },
     ForkContext {
         request_id: String,
         agent_id: String,
@@ -2709,7 +2861,9 @@ impl ComposerCommand {
     fn lane(&self) -> ComposerLane {
         match self {
             Self::SendMessage(message) => ComposerLane::Agent(message.agent_id.clone()),
-            Self::SetAgentConfig { agent_id, .. } => ComposerLane::Agent(agent_id.clone()),
+            Self::ClearAgentAttention(agent_id)
+            | Self::Rewind { agent_id, .. }
+            | Self::SetAgentConfig { agent_id, .. } => ComposerLane::Agent(agent_id.clone()),
             Self::ForkContext { .. } => ComposerLane::Fork,
             Self::CreateAgent(request, _) => ComposerLane::Draft {
                 workspace_id: request.workspace_id.clone(),
@@ -3154,6 +3308,14 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
         BridgeCommand::SendMessage(message) => {
             failed_composer_command_events(ComposerCommand::SendMessage(message), DISCONNECTED)
         }
+        BridgeCommand::ClearAgentAttention(agent_id) => vec![BridgeEvent::AttentionCleared {
+            agent_id,
+            result: Err(DISCONNECTED.into()),
+        }],
+        BridgeCommand::Rewind { agent_id, .. } => vec![BridgeEvent::RewindFinished {
+            agent_id,
+            result: Err("ホストが接続されていません".to_owned()),
+        }],
         BridgeCommand::ForkContext { request_id, .. } => vec![BridgeEvent::ForkContextFinished {
             request_id,
             result: Err("ホストが接続されていません".to_owned()),
@@ -3309,6 +3471,8 @@ fn drain_disconnected_commands(
                 command @ (BridgeCommand::SendMessage(_)
                 | BridgeCommand::CreateAgent(_)
                 | BridgeCommand::CreateForkAgent(..)
+                | BridgeCommand::ClearAgentAttention(_)
+                | BridgeCommand::Rewind { .. }
                 | BridgeCommand::ForkContext { .. }
                 | BridgeCommand::SetAgentConfig { .. }
                 | BridgeCommand::DirectorySuggestions(_)
@@ -3387,6 +3551,26 @@ fn drain_disconnected_commands(
                 reply.send(Err("ホストが接続されていません".into()));
                 waker();
             }
+            Ok(BridgeCommand::ListImportSessions { generation, .. }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::ImportSessionsListed {
+                        generation,
+                        result: Err("ホストが接続されていません".into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::ImportSession { generation, .. }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::SessionImported {
+                        generation,
+                        result: Err("ホストが接続されていません".into()),
+                    },
+                );
+            }
             Ok(BridgeCommand::WorkspaceAction(action)) => {
                 let _ = emit(
                     events,
@@ -3414,7 +3598,8 @@ fn drain_disconnected_commands(
                     )),
                 );
             }
-            Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
+            Ok(BridgeCommand::Heartbeat(_))
+            | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
             | Ok(BridgeCommand::SyncQueue { .. })
             | Ok(BridgeCommand::WithdrawQueued { .. })
             | Ok(BridgeCommand::PromoteQueued { .. })
@@ -3871,10 +4056,19 @@ async fn run_connected(
         events,
         waker,
         BridgeEvent::ServerIdentity {
+            supports_rewind: events_client.supports_rewind(),
             agent_history_search,
             archived_agents_filter,
             server_id: directory.server_id.clone(),
             endpoint: endpoint.clone(),
+        },
+    );
+    let _ = emit(
+        events,
+        waker,
+        BridgeEvent::ImportFeatures {
+            workspace_target: events_client.supports_import_session_workspace_target(),
+            search: events_client.supports_import_session_search(),
         },
     );
     let _ = emit(
@@ -4017,7 +4211,24 @@ async fn run_connected(
                                 ));
                             }
                         }
-                        if let Some(agent_id) = actions.refetch
+                        let mut refetch = actions.refetch;
+                        if let Some(rewind) = actions.rewind {
+                            let AgentTimelineRewindPayload { agent_id, epoch, seq, retire_from_seq, .. } = rewind;
+                            match directory.shown.accept_rewind(&agent_id, &epoch, seq) {
+                                RewindAction::Ignore => continue 'connected,
+                                RewindAction::Refetch => refetch = Some(agent_id),
+                                RewindAction::Apply => {
+                                    if remember_stream_position(&mut directory, &agent_id, Some(&epoch), Some(seq))
+                                        && !emit(events, waker, BridgeEvent::AgentTimelineRewind {
+                                            agent_id, epoch, seq, retire_from_seq,
+                                        })
+                                    {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(agent_id) = refetch
                             && !refetch_replaced_timeline(
                                 &mut directory,
                                 &control_commands,
@@ -4282,6 +4493,9 @@ async fn run_connected(
                                 continue 'connected;
                             }
                             Ok(history) => BridgeEvent::AgentTimelineHistory {
+                                epoch: history.epoch,
+                                retirements: history.retirements,
+                                active_segment_start_seq: history.active_segment_start_seq,
                                 entries: history.rows.into_iter().map(|row| historical_timeline_entry(&mut directory, &agent_id, row)).collect(),
                                 agent_id, older_request, start_cursor: history.start_cursor, has_older: history.has_older,
                             },
@@ -4406,6 +4620,9 @@ async fn run_connected(
                         } else {
                             // Empty success is significant: it ends the initial loading state.
                             BridgeEvent::AgentTimelineHistory {
+                                epoch: history.epoch,
+                                retirements: history.retirements,
+                                active_segment_start_seq: history.active_segment_start_seq,
                                 agent_id: agent_id.clone(), entries, start_cursor: history.start_cursor,
                                 has_older: history.has_older, older_request: None,
                             }
@@ -4550,6 +4767,11 @@ async fn run_connected(
                                 message,
                             },
                         ) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    Some(ControlEvent::RefetchTimeline(agent_id)) => {
+                        if !refetch_replaced_timeline(&mut directory, &control_commands, &mut requested_agent, agent_id, events, waker) {
                             break 'connected LoopExit::Shutdown;
                         }
                     }
@@ -4826,6 +5048,22 @@ async fn run_connected(
                             queue_composer_command(
                                 &composer_commands,
                                 ComposerCommand::CreateAgent(request, Some(setup)),
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::Heartbeat(payload)) => {
+                            if let Err(error) = events_client.send_client_heartbeat(payload).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(BridgeCommand::ClearAgentAttention(id)) => {
+                            queue_composer_command(&composer_commands, ComposerCommand::ClearAgentAttention(id), events, waker);
+                        }
+                        Ok(BridgeCommand::Rewind { agent_id, message_id, mode }) => {
+                            queue_composer_command(
+                                &composer_commands,
+                                ComposerCommand::Rewind { agent_id, message_id, mode },
                                 events,
                                 waker,
                             );
@@ -5126,6 +5364,22 @@ async fn run_connected(
                                 waker();
                             }
                         }
+                        Ok(BridgeCommand::ListImportSessions { generation, options }) => {
+                            if control_commands.try_send(ControlCommand::ListImportSessions { generation, options }).is_err() {
+                                emit(events, waker, BridgeEvent::ImportSessionsListed {
+                                    generation,
+                                    result: Err("The daemon command queue is full".into()),
+                                });
+                            }
+                        }
+                        Ok(BridgeCommand::ImportSession { generation, options }) => {
+                            if control_commands.try_send(ControlCommand::ImportSession { generation, options }).is_err() {
+                                emit(events, waker, BridgeEvent::SessionImported {
+                                    generation,
+                                    result: Err("The daemon command queue is full".into()),
+                                });
+                            }
+                        }
                         Ok(BridgeCommand::WorkspaceAction(action)) => {
                             if !action.supported(&events_client) {
                                 let _ = emit(events, waker, action.reject("Unsupported workspace action".to_owned()));
@@ -5347,6 +5601,14 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
             }
             events
         }
+        ComposerCommand::ClearAgentAttention(agent_id) => vec![BridgeEvent::AttentionCleared {
+            agent_id,
+            result: Err(message.to_owned()),
+        }],
+        ComposerCommand::Rewind { agent_id, .. } => vec![BridgeEvent::RewindFinished {
+            agent_id,
+            result: Err(message.to_owned()),
+        }],
         ComposerCommand::ForkContext { request_id, .. } => vec![BridgeEvent::ForkContextFinished {
             request_id,
             result: Err(message.to_owned()),
@@ -5859,6 +6121,39 @@ async fn run_composer_command(
         ComposerCommand::CreateAgent(request, setup) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::create_agent(&mut client, *request, &prepared_sends, setup).await,
         ))],
+        ComposerCommand::ClearAgentAttention(agent_id) => {
+            let result = client
+                .clear_agent_attention(paseo_protocol::AgentIds::One(agent_id.clone()))
+                .await
+                .map_err(|error| client_error_parts(error).1)
+                .and_then(|response| attention_clear_result(&agent_id, response));
+            vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::AttentionCleared { agent_id, result },
+            ))]
+        }
+        ComposerCommand::Rewind {
+            agent_id,
+            message_id,
+            mode,
+        } => {
+            let result = client
+                .rewind_agent(&agent_id, &message_id, mode)
+                .await
+                .map(|_| ())
+                .map_err(|error| client_error_parts(error).1);
+            let mut events = Vec::new();
+            if result.is_ok()
+                && mode != AgentRewindMode::Files
+                && !client.supports_timeline_rewind_operations()
+            {
+                events.push(ControlEvent::RefetchTimeline(agent_id.clone()));
+            }
+            events.push(ControlEvent::Emit(Box::new(BridgeEvent::RewindFinished {
+                agent_id,
+                result,
+            })));
+            events
+        }
         ComposerCommand::ForkContext {
             request_id,
             agent_id,
@@ -6136,6 +6431,33 @@ async fn control_loop(
                 })
                 .into_iter()
                 .collect(),
+            ControlCommand::ListImportSessions {
+                generation,
+                options,
+            } => {
+                let result = client
+                    .fetch_recent_provider_sessions(options)
+                    .await
+                    .map_err(|error| error.to_string());
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::ImportSessionsListed { generation, result },
+                ))]
+            }
+            ControlCommand::ImportSession {
+                generation,
+                options,
+            } => {
+                // The directory subscriptions deliver the workspace and agent upserts.
+                let result = client
+                    .import_agent(options)
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| error.to_string());
+                vec![ControlEvent::Emit(Box::new(BridgeEvent::SessionImported {
+                    generation,
+                    result,
+                }))]
+            }
             ControlCommand::ListArchivedWorkspaces(query, reply, wake) => {
                 reply.send(recovery::list(&mut client, query).await);
                 wake();
@@ -7137,7 +7459,7 @@ async fn fetch_timeline_history(
     let Some(resume) = resume else {
         return match fetch_timeline_page(client, agent_id, AgentTimelineDirection::Tail, None).await
         {
-            Ok(Some(page)) => Ok(timeline_page_history(page, Vec::new())),
+            Ok(Some(page)) => Ok(timeline_page_history(page, TimelineHistory::default())),
             Ok(None) => {
                 fetch_agent_history(
                     home.to_path_buf(),
@@ -7161,7 +7483,7 @@ async fn fetch_timeline_history(
         }
         history
     };
-    let mut rows = Vec::new();
+    let mut history = TimelineHistory::default();
     let mut cursor = resume.clone();
     for _ in 0..TIMELINE_CATCH_UP_MAX_PAGES {
         let page = match fetch_timeline_page(
@@ -7186,7 +7508,10 @@ async fn fetch_timeline_history(
         };
         if page.reset || page.epoch != cursor.epoch {
             // The host could not resume from the cursor and answered with its newest tail.
-            return Ok(replaced(timeline_page_history(page, Vec::new())));
+            return Ok(replaced(timeline_page_history(
+                page,
+                TimelineHistory::default(),
+            )));
         }
         // Some hosts report the shorter window without setting reset. An empty forward
         // page alone is normal at the head and must not discard the shown rows.
@@ -7200,10 +7525,9 @@ async fn fetch_timeline_history(
         }
         let has_newer = page.has_newer;
         let next = page.end_cursor.as_option().cloned();
-        let history = timeline_page_history(page, rows);
+        history = timeline_page_history(page, history);
         match next {
             Some(next) if has_newer && next.seq > cursor.seq => {
-                rows = history.rows;
                 cursor = next;
             }
             _ => return Ok(history),
@@ -7211,7 +7535,10 @@ async fn fetch_timeline_history(
     }
     // The forward read went backwards or exceeded the page budget. Read a fresh tail.
     match fetch_timeline_page(client, agent_id, AgentTimelineDirection::Tail, None).await? {
-        Some(page) => Ok(replaced(timeline_page_history(page, Vec::new()))),
+        Some(page) => Ok(replaced(timeline_page_history(
+            page,
+            TimelineHistory::default(),
+        ))),
         None => fetch_agent_history(
             home.to_path_buf(),
             agent_id.to_owned(),
@@ -7278,8 +7605,14 @@ async fn fetch_timeline_page(
 /// it alone, so the joined rows are ordered by anchor: the shown timeline merges them in order.
 fn timeline_page_history(
     page: FetchAgentTimelineResponsePayload,
-    mut rows: Vec<HistoricalTimelineRow>,
+    previous: TimelineHistory,
 ) -> TimelineHistory {
+    let mut rows = previous.rows;
+    let mut retirements = previous.retirements;
+    for cut in page.retirements.unwrap_or_default() {
+        rows.retain(|row| !(cut.retire_from_seq..cut.seq).contains(&row.seq));
+        retirements.push(cut);
+    }
     let epoch = page.epoch;
     let start_cursor = page
         .start_cursor
@@ -7325,6 +7658,10 @@ fn timeline_page_history(
     // Every row is of `epoch`: a page of another epoch ends the catch-up.
     rows.sort_by_key(|row| row.seq);
     TimelineHistory {
+        retirements,
+        active_segment_start_seq: page
+            .active_segment_start_seq
+            .or(previous.active_segment_start_seq),
         start_cursor,
         has_older: page.has_older,
         reset: page.reset || page.stale_cursor,
@@ -7531,7 +7868,7 @@ async fn fetch_older_history(
     )
     .await?
     {
-        Some(page) => Ok(timeline_page_history(page, Vec::new())),
+        Some(page) => Ok(timeline_page_history(page, TimelineHistory::default())),
         None => {
             fetch_agent_history(
                 home.to_path_buf(),
@@ -7643,6 +7980,17 @@ fn read_agent_history(
         })
         .collect();
     Ok(TimelineHistory {
+        retirements: page
+            .retirements
+            .into_iter()
+            .filter_map(|cut| {
+                Some(AgentTimelineRetirement {
+                    seq: u64::try_from(cut.seq).ok()?,
+                    retire_from_seq: u64::try_from(cut.retire_from_seq).ok()?,
+                })
+            })
+            .collect(),
+        active_segment_start_seq: u64::try_from(page.active_segment_start_seq).ok(),
         start_cursor: page.start_seq.and_then(|seq| {
             Some(AgentTimelineCursor {
                 epoch: page.epoch.clone(),
@@ -8022,9 +8370,9 @@ fn process_session_message(
                     events,
                     waker,
                     BridgeEvent::AgentThoughtFinished {
-                        agent_id: payload.agent_id,
+                        agent_id: payload.agent_id.clone(),
                     },
-                )
+                ) && emit(events, waker, BridgeEvent::Attention(payload))
         }
         SessionOutboundMessage::AgentPermissionRequest { payload } => {
             let payload = *payload;
@@ -8143,8 +8491,36 @@ fn process_session_message(
                 | AgentStreamEvent::ProviderSubagentUpserted { .. }
                 | AgentStreamEvent::ProviderSubagentTimeline { .. }
                 | AgentStreamEvent::BackgroundWorkChanged { .. } => {}
+                AgentStreamEvent::AttentionRequired {
+                    reason,
+                    timestamp,
+                    should_notify,
+                    notification,
+                    ..
+                } => {
+                    let agent_id = payload.agent_id;
+                    return emit(
+                        events,
+                        waker,
+                        BridgeEvent::AgentThoughtFinished {
+                            agent_id: agent_id.clone(),
+                        },
+                    ) && emit(
+                        events,
+                        waker,
+                        BridgeEvent::Attention(Box::new(
+                            paseo_protocol::AgentAttentionRequiredPayload {
+                                agent_id,
+                                reason,
+                                timestamp,
+                                should_notify,
+                                notification,
+                                subscription_id: payload.subscription_id,
+                            },
+                        )),
+                    );
+                }
                 AgentStreamEvent::ThreadStarted { .. }
-                | AgentStreamEvent::AttentionRequired { .. }
                 | AgentStreamEvent::TurnStarted { .. }
                 | AgentStreamEvent::TurnCompleted { .. }
                 | AgentStreamEvent::TurnFailed { .. }
@@ -8542,6 +8918,9 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
         .map_or(0, |work| work.running_count.unwrap_or(work.count) as usize);
     AgentSession {
         id: snapshot.id.clone(),
+        supports_rewind_conversation: snapshot.capabilities.supports_rewind_conversation,
+        supports_rewind_files: snapshot.capabilities.supports_rewind_files,
+        supports_rewind_both: snapshot.capabilities.supports_rewind_both,
         provider_session_id: snapshot
             .runtime_info
             .as_ref()
@@ -8949,6 +9328,7 @@ fn timeline_entry(
             client_message_id,
             images,
         } => {
+            entry.message_id = message_id.clone();
             entry.client_message_id = client_message_id.clone().or_else(|| message_id.clone());
             entry.images = images
                 .iter()
@@ -10444,6 +10824,35 @@ mod live_subscription_tests {
     }
 
     #[test]
+    fn rewind_frames_follow_the_owned_subscription_and_epoch() {
+        let mut live = owned();
+        let (request, _) = timeline_request(&mut live, Some("agent-a"));
+        live.observe(&timeline_response(&request, Some("sub-a")))
+            .unwrap();
+        let rewind = |subscription_id: &str| {
+            decode(serde_json::json!({
+                "type": "agent.timeline.rewind",
+                "payload": { "subscriptionId": subscription_id, "agentId": "agent-a",
+                    "epoch": "e1", "seq": 5, "retireFromSeq": 2 },
+            }))
+        };
+        assert!(live.observe(&rewind("sub-other")).unwrap().rewind.is_none());
+        let cut = live.observe(&rewind("sub-a")).unwrap().rewind.unwrap();
+        let mut shown = ShownTimelines::default();
+        shown.accept_history_epoch(&cut.agent_id, &cut.epoch);
+        shown.note_history_seq(&cut.agent_id, &cut.epoch, 4);
+        assert!(matches!(
+            shown.accept_rewind(&cut.agent_id, "old", cut.seq),
+            RewindAction::Ignore
+        ));
+        assert!(matches!(
+            shown.accept_rewind(&cut.agent_id, &cut.epoch, cut.seq),
+            RewindAction::Apply
+        ));
+        assert_eq!(shown.resume_cursor(&cut.agent_id).unwrap().seq, 5);
+    }
+
+    #[test]
     fn replaced_timelines_of_the_subscription_are_refetched() {
         let mut live = owned();
         let (request, _) = timeline_request(&mut live, Some("agent-a"));
@@ -11545,6 +11954,42 @@ mod disconnected_command_tests {
 
     use super::*;
     use crate::composer::DraftControlsQuery;
+
+    #[test]
+    fn disconnected_import_session_commands_preserve_generations() {
+        let (commands, receiver) = channel();
+        let (events, received) = channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        commands
+            .send(BridgeCommand::ListImportSessions {
+                generation: 3,
+                options: Default::default(),
+            })
+            .unwrap();
+        commands
+            .send(BridgeCommand::ImportSession {
+                generation: 4,
+                options: Default::default(),
+            })
+            .unwrap();
+        assert!(!drain_disconnected_commands(
+            &receiver, &mut None, &events, &waker
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::ImportSessionsListed {
+                generation: 3,
+                result: Err(_)
+            })
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::SessionImported {
+                generation: 4,
+                result: Err(_)
+            })
+        ));
+    }
 
     /// A composer command the UI sends while the bridge reconnects is answered with its
     /// failure, so no upload, creation, change, send or catalogue request waits forever.
