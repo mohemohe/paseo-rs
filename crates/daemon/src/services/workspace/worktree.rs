@@ -492,7 +492,7 @@ fn register_worktree_workspace(
 }
 
 /// Upstream `resolveSourceProjectForWorktree` (workspace-provisioning-service.ts:369).
-fn resolve_source_project(
+pub(super) fn resolve_source_project(
     paseo_home: &Path,
     projects: &ProjectRegistry,
     workspaces: &WorkspaceRegistry,

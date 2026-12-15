@@ -7,9 +7,11 @@ mod config;
 mod directory;
 mod fork_context;
 mod history;
+mod import;
 mod prompt;
 mod provider_work;
 mod queue_recovery;
+mod recent;
 mod resume;
 mod rewind;
 mod timeline_search;
@@ -55,7 +57,7 @@ use paseo_core::storage_json::{
     OptionalNullable as StoredOptionalNullable, RequiredNullable as StoredRequiredNullable,
 };
 use paseo_core::timeline::{
-    TIMELINE_SCHEMA, TimelineEntry, TimelineScope, TimelineSeed, create_sqlite_timeline_backend,
+    TIMELINE_SCHEMA, TimelineEntry, TimelineScope, create_sqlite_timeline_backend,
 };
 use paseo_core::workspace_provisioning::{GitClient, SystemProcessRunner, expand_tilde};
 use paseo_core::{LosslessJson, Utf16Text};
@@ -115,6 +117,8 @@ pub(crate) enum AgentRequest {
     },
     FetchList(Box<FetchAgentsRequestPayload>),
     Send(Box<SendAgentMessageRequestPayload>),
+    Recent(Box<paseo_protocol::FetchRecentProviderSessionsRequestPayload>),
+    Import(Box<paseo_protocol::ImportAgentRequestPayload>),
     Resume(Box<paseo_protocol::ResumeAgentRequestPayload>),
     Refresh(Box<paseo_protocol::RefreshAgentRequestPayload>),
     Cancel {
@@ -606,6 +610,8 @@ impl AgentService {
             } => self.handle_fetch(ctx, request_id, agent_id).await,
             AgentRequest::FetchList(payload) => self.handle_fetch_list(ctx, *payload).await,
             AgentRequest::Send(payload) => self.handle_send(ctx, *payload).await,
+            AgentRequest::Recent(payload) => self.handle_recent(ctx, *payload).await,
+            AgentRequest::Import(payload) => self.handle_import(ctx, *payload).await,
             AgentRequest::Resume(payload) => self.handle_resume(ctx, *payload).await,
             AgentRequest::Refresh(payload) => self.handle_refresh(ctx, *payload).await,
             AgentRequest::Cancel {
@@ -3781,6 +3787,7 @@ async fn resume_agent_session(
         config::claude_launch_for_record(inner.clone(), &record, session_selection)
             .await
             .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
+    let root = claude_root(&spec.env);
     let mut session = ClaudeAgentSession::start(spec).await.map_err(|error| {
         AgentResumeError::new(
             AgentResumeFailureReason::from_start_error(&error),
@@ -3794,6 +3801,11 @@ async fn resume_agent_session(
             AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
         })?;
 
+    if resuming {
+        resume::hydrate_from_root(&inner, &record, root)
+            .await
+            .map_err(|error| AgentResumeError::new(Reason::Storage, error).resuming(true))?;
+    }
     let commands = spawn_session_monitor(inner, agent_id.to_owned(), session, &record).await;
     eprintln!("agent resumed from persistence: agent_id={agent_id} resume_session={resuming}");
     if commands.is_closed() {
@@ -4592,6 +4604,13 @@ async fn claude_provider(
         .unwrap_or_default())
 }
 
+fn claude_root(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+    match env.get("CLAUDE_CONFIG_DIR") {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => paseo_agent::claude_config_dir().map_err(io_error_message),
+    }
+}
+
 fn resolve_claude_launch(
     inner: &AgentServiceInner,
     provider: &paseo_core::config::ProviderOverride,
@@ -4616,6 +4635,19 @@ fn resolve_claude_launch(
         for (key, value) in launch_env {
             env.insert(key.clone(), value.clone());
         }
+    }
+    // Keep offline fake sessions isolated even when a test supplies only the executable.
+    if executable
+        .file_stem()
+        .is_some_and(|name| name == "paseo-agent-fake-claude")
+    {
+        env.entry("CLAUDE_CONFIG_DIR".into()).or_insert_with(|| {
+            inner
+                .paseo_home
+                .join("fake-claude")
+                .to_string_lossy()
+                .into_owned()
+        });
     }
     Ok(ClaudeLaunch {
         executable,
@@ -6173,7 +6205,7 @@ async fn persist_timeline_event(
             .is_none()
         {
             backend
-                .create(&scope, &TimelineSeed::default())
+                .import_if_absent(&scope, Vec::new())
                 .map_err(|error| error.to_string())?;
         }
         backend

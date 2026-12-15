@@ -432,7 +432,7 @@ impl Default for StartupIntegrations {
     fn default() -> Self {
         Self {
             integrations: DaemonIntegrations::default(),
-            sender: Arc::new(NoopPushSender),
+            sender: DaemonIntegrations::default_push_sender(),
         }
     }
 }
@@ -943,6 +943,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
+            ("importSessionSearch".into(), Value::Bool(true)),
             ("pushTokenRevocation".into(), Value::Bool(true)),
             ("pushNotificationPreferences".into(), Value::Bool(true)),
             ("daemonDiagnostics".to_owned(), Value::Bool(true)),

@@ -17,6 +17,7 @@ mod canonical;
 mod creation;
 mod cursor;
 mod describe;
+pub(crate) mod import_workspace;
 mod labels;
 mod paseo_worktree;
 #[path = "project.rs"]
@@ -1307,6 +1308,7 @@ fn workspace_title(payload: &WorkspaceCreateRequestPayload) -> Option<String> {
 }
 
 struct WorkspaceInheritance {
+    inherit_worktree_project: bool,
     parent: Option<String>,
     background: bool,
 }
@@ -1331,6 +1333,7 @@ fn workspace_inheritance(
     live: bool,
 ) -> Result<WorkspaceInheritance, CreateError> {
     let mut inherited = WorkspaceInheritance {
+        inherit_worktree_project: false,
         parent: None,
         background: payload.background.unwrap_or_default(),
     };
@@ -1813,8 +1816,21 @@ fn provision_directory_workspace(
     let project_key = derive_project_key_for_checkout(cwd, checkout.as_ref(), server_id.as_deref());
     let project_kind = paseo_core::workspace_provisioning::project_kind_for_checkout(is_git);
 
-    let project = match project_id {
-        Some(project_id) => {
+    let inherited_root = placement_input
+        .main_repo_root
+        .as_deref()
+        .filter(|_| inheritance.inherit_worktree_project && is_paseo_owned);
+    let project = match (project_id, inherited_root) {
+        (None, Some(root)) => worktree::resolve_source_project(
+            &inner.paseo_home,
+            &inner.projects,
+            &inner.workspaces,
+            None,
+            cwd,
+            root,
+        )
+        .map_err(|error| CreateError::internal(error.message))?,
+        (Some(project_id), _) => {
             let existing = inner.projects.get(project_id).map_err(|error| {
                 CreateError::internal(format!("failed to read project registry: {error}"))
             })?;
@@ -1832,7 +1848,7 @@ fn provision_directory_workspace(
             }
             refresh_project_kind(inner, project, project_kind, project_key.clone(), &now)?
         }
-        None => get_or_create_active_project(
+        (None, None) => get_or_create_active_project(
             &inner.projects,
             ProjectAllocationInput {
                 root_path: cwd.to_owned(),

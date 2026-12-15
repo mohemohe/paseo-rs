@@ -85,31 +85,11 @@ impl WorkspaceService {
         let provisioning = self.inner.operation_lock.lock().await;
         let inner = self.inner.clone();
         let (id, recover) = spawn_blocking(move || {
-            let existing = inner
-                .workspaces
-                .list_all()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|w| !w.background && are_equivalent_paths(&w.cwd, &cwd))
-                .min_by_key(|w| {
-                    (
-                        w.archived_at.as_option().is_some(),
-                        iso8601_to_unix_ms(&w.created_at),
-                        w.workspace_id.clone(),
-                    )
-                });
-            if let Some(workspace) = existing {
-                if workspace.archived_at.as_option().is_none() {
-                    return Ok((workspace.workspace_id, false));
-                }
-                if inner
-                    .projects
-                    .get(&workspace.project_id)
-                    .map_err(|e| e.to_string())?
-                    .is_some_and(|project| project.archived_at.as_option().is_none())
-                {
-                    return Ok((workspace.workspace_id, true));
-                }
+            if let Some(workspace) = find_workspace_for_directory(&inner, &cwd)? {
+                return Ok((
+                    workspace.workspace_id,
+                    workspace.archived_at.as_option().is_some(),
+                ));
             }
             provision_directory_workspace(
                 &inner,
@@ -118,6 +98,7 @@ impl WorkspaceService {
                 None,
                 None,
                 WorkspaceInheritance {
+                    inherit_worktree_project: false,
                     parent: None,
                     background: false,
                 },
@@ -294,6 +275,38 @@ impl WorkspaceService {
             }
         };
     }
+}
+
+/// Upstream findWorkspaceForDirectory selects the oldest public active workspace,
+/// falling back to an archived one only if its project is still active.
+pub(super) fn find_workspace_for_directory(
+    inner: &WorkspaceServiceInner,
+    cwd: &str,
+) -> Result<Option<paseo_core::registry::WorkspaceRecord>, String> {
+    let existing = inner
+        .workspaces
+        .list_all()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|w| !w.background && are_equivalent_paths(&w.cwd, cwd))
+        .min_by_key(|w| {
+            (
+                w.archived_at.as_option().is_some(),
+                iso8601_to_unix_ms(&w.created_at),
+                w.workspace_id.clone(),
+            )
+        });
+    if let Some(workspace) = &existing
+        && workspace.archived_at.as_option().is_some()
+        && inner
+            .projects
+            .get(&workspace.project_id)
+            .map_err(|e| e.to_string())?
+            .is_none_or(|project| project.archived_at.as_option().is_some())
+    {
+        return Ok(None);
+    }
+    Ok(existing)
 }
 
 async fn existing_directory(path: &str) -> Result<String, String> {

@@ -806,9 +806,7 @@ fn required_permission_for_inbound(
         SessionInboundMessage::GetDaemonConfig(_) | SessionInboundMessage::Ping { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::FetchRecentProviderSessions(_)
-        | SessionInboundMessage::ImportAgent(_)
-        | SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
+        SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
         | SessionInboundMessage::SendAgentMessage(_)
@@ -817,12 +815,14 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::AgentRewind { .. }
+        SessionInboundMessage::ImportAgent(_)
+        | SessionInboundMessage::AgentRewind { .. }
         | SessionInboundMessage::ClearAgentAttention { .. }
         | SessionInboundMessage::DeleteAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
-        SessionInboundMessage::ClientHeartbeat(_)
+        SessionInboundMessage::FetchRecentProviderSessions(_)
+        | SessionInboundMessage::ClientHeartbeat(_)
         | SessionInboundMessage::RegisterPushToken { .. }
         | SessionInboundMessage::PushUnregister { .. }
         | SessionInboundMessage::FetchAgentHistory(_) => {
@@ -1179,6 +1179,8 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::FetchRecentProviderSessions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ImportAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
@@ -1324,21 +1326,11 @@ fn request_handler(
                 payload: Box::new(paseo_protocol::PushUnregisterResponsePayload { request_id }),
             }).await;
         }
-        // Preserve the unsupported-request reply until the session handlers land.
-        request @ (SessionInboundMessage::FetchRecentProviderSessions(_)
-        | SessionInboundMessage::ImportAgent(_)) => {
-            if let Some(id) = paseo_protocol::request_id(&request) {
-                ctx.send_rpc_error(id, Some(inbound_message_type(&request).to_owned()),
-                    format!("Unknown request, try upgrading the daemon (currently v{})", env!("CARGO_PKG_VERSION")),
-                    Some("unknown_schema".to_owned())).await;
-            } else {
-                ctx.send_session(SessionOutboundMessage::OtherStatus {
-                    payload: Box::new(paseo_protocol::OtherStatusPayload {
-                        status: "error".to_owned(),
-                        fields: [("message".to_owned(), format!("Invalid message: unknown message variant `{}`", inbound_message_type(&request)).into())].into(),
-                    }),
-                }).await;
-            }
+        SessionInboundMessage::FetchRecentProviderSessions(payload) => {
+            services.agent.handle(&ctx, AgentRequest::Recent(payload)).await;
+        }
+        SessionInboundMessage::ImportAgent(payload) => {
+            services.agent.handle(&ctx, AgentRequest::Import(payload)).await;
         }
         SessionInboundMessage::Ping {
             request_id,

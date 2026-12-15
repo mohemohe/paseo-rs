@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use paseo_protocol::agent::AttentionNotification;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
@@ -72,14 +74,133 @@ impl CommitMessageGenerator for OfflineCommitMessageGenerator {
 /// Receives agent alerts after push lease and preference filtering.
 /// Implementations should queue any blocking network work off the runtime.
 pub trait PushSender: Send + Sync {
-    fn send(&self, tokens: &[String], notification: &paseo_protocol::agent::AttentionNotification);
+    fn send(&self, tokens: &[String], notification: &AttentionNotification);
+
+    /// Transports with delivery tickets can report permanently invalid tokens.
+    fn send_with_revocation(
+        &self,
+        tokens: &[String],
+        notification: &AttentionNotification,
+        _revoke: Arc<dyn Fn(&str) + Send + Sync>,
+    ) {
+        self.send(tokens, notification);
+    }
 }
 
-// The Claude OAuth GET backend cannot send Expo POST requests.
 pub(crate) struct NoopPushSender;
 
 impl PushSender for NoopPushSender {
-    fn send(&self, _: &[String], _: &paseo_protocol::agent::AttentionNotification) {}
+    fn send(&self, _: &[String], _: &AttentionNotification) {}
+}
+
+const EXPO_PUSH_URL: &str = "https://exp.host/--/api/v2/push/send";
+const EXPO_BATCH_SIZE: usize = 100;
+const EXPO_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct ExpoPushSender;
+
+impl PushSender for ExpoPushSender {
+    fn send(&self, tokens: &[String], notification: &AttentionNotification) {
+        self.send_with_revocation(tokens, notification, Arc::new(|_| {}));
+    }
+
+    fn send_with_revocation(
+        &self,
+        tokens: &[String],
+        notification: &AttentionNotification,
+        revoke: Arc<dyn Fn(&str) + Send + Sync>,
+    ) {
+        for batch in tokens.chunks(EXPO_BATCH_SIZE) {
+            let batch = batch.to_vec();
+            let notification = notification.clone();
+            let revoke = Arc::clone(&revoke);
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = send_expo_batch(&batch, &notification, &*revoke) {
+                    tracing::error!(%error, "Failed to send Expo push notifications");
+                }
+            });
+        }
+    }
+}
+
+fn expo_body(tokens: &[String], notification: &AttentionNotification) -> Value {
+    Value::Array(
+        tokens
+            .iter()
+            .map(|token| {
+                json!({
+                    "to": token,
+                    "title": notification.title,
+                    "body": notification.body,
+                    "data": notification.data,
+                    "sound": "default",
+                    "priority": "high",
+                })
+            })
+            .collect(),
+    )
+}
+
+fn send_expo_batch(
+    tokens: &[String],
+    notification: &AttentionNotification,
+    revoke: &dyn Fn(&str),
+) -> Result<(), String> {
+    // Keep push tokens and notification content out of argv.
+    let body = expo_body(tokens, notification).to_string();
+    let output = run_bounded(
+        Path::new("curl"),
+        &[
+            "--disable",
+            "--silent",
+            "--max-time",
+            &EXPO_TIMEOUT.as_secs().to_string(),
+            "--header",
+            "Content-Type: application/json",
+            "--header",
+            "Accept: application/json",
+            "--data-binary",
+            "@-",
+            "--suppress-connect-headers",
+            "--dump-header",
+            "-",
+            EXPO_PUSH_URL,
+        ],
+        Path::new("/"),
+        &[],
+        Some(body.as_bytes()),
+        EXPO_TIMEOUT + Duration::from_secs(5),
+    )
+    .map_err(|error| error.to_string())?;
+    if !output.success {
+        return Err(format!("curl failed with exit code {:?}", output.code));
+    }
+    let response = parse_http_response(&output.stdout).ok_or("Missing Expo HTTP response")?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("Expo returned HTTP {}", response.status));
+    }
+    let result: Value = serde_json::from_str(&response.body).map_err(|error| error.to_string())?;
+    let tickets = result["data"].as_array().ok_or("Missing Expo tickets")?;
+    for (token, ticket) in tokens.iter().zip(tickets) {
+        if ticket["status"] == "error" {
+            let code = ticket["details"]["error"].as_str().unwrap_or("unknown");
+            tracing::error!(code, "Expo rejected a push notification");
+            if matches!(code, "DeviceNotRegistered" | "InvalidCredentials") {
+                revoke(token);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl DaemonIntegrations {
+    pub(crate) fn default_push_sender() -> Arc<dyn PushSender> {
+        if cfg!(test) {
+            Arc::new(NoopPushSender)
+        } else {
+            Arc::new(ExpoPushSender)
+        }
+    }
 }
 
 /// The daemon's external integrations.
@@ -426,6 +547,33 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expo_push_body_preserves_notification_data_and_token_order() {
+        let data = json!({"serverId":"server", "agentId":"agent", "workspaceId":"space", "reason":"finished"});
+        let notification = AttentionNotification {
+            title: "Agent finished".into(),
+            body: "Done".into(),
+            data: serde_json::from_value(data.clone()).unwrap(),
+        };
+        let tokens: Vec<_> = (0..101)
+            .map(|i| format!("ExponentPushToken[device-{i}]"))
+            .collect();
+        let batches: Vec<_> = tokens
+            .chunks(EXPO_BATCH_SIZE)
+            .map(|batch| expo_body(batch, &notification))
+            .collect();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].as_array().unwrap().len(), 100);
+        assert_eq!(batches[0][99]["to"], tokens[99]);
+        assert_eq!(
+            batches[1],
+            json!([{
+                "to":"ExponentPushToken[device-100]", "title":"Agent finished", "body":"Done",
+                "data":data, "sound":"default", "priority":"high"
+            }])
+        );
+    }
 
     #[test]
     fn keychain_account_follows_claude_code() {

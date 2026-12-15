@@ -51,12 +51,21 @@ impl PushService {
         }
     }
 
-    pub(crate) fn send(&self, notification: &AttentionNotification) {
+    pub(crate) fn send(self: &Arc<Self>, notification: &AttentionNotification) {
         let tokens = self
             .store()
             .recipients(notification.data.reason, unix_time_ms());
         if !tokens.is_empty() {
-            self.sender.send(&tokens, notification);
+            let service = Arc::downgrade(self);
+            self.sender.send_with_revocation(
+                &tokens,
+                notification,
+                Arc::new(move |token| {
+                    if let Some(service) = service.upgrade() {
+                        service.revoke(token);
+                    }
+                }),
+            );
         }
     }
 }
