@@ -3068,7 +3068,8 @@ fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
 fn toolbar_hysteresis_keeps_the_current_density_for_twelve_points() {
     let mut state = State::default();
     stream_selected(&mut state);
-    let viewport = |width: f32| (width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0, 900.0);
+    state.sidebar_open = false;
+    let viewport = |width: f32| (width + 32.0, 900.0);
     // Tight fits at 308 pt: 20 box inset, 68 actions, 32 attach, 92 model and 3 × 32.
     let mut rt = Runtime::new(state, view, viewport(308.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -3095,12 +3096,13 @@ fn folding_an_open_toolbar_menu_dismisses_it() {
     for trigger in ["composer-thinking", "composer-mode", "composer-features"] {
         let mut state = State::default();
         stream_selected(&mut state);
-        let mut rt = Runtime::new(state, view, (760.0, 600.0), Env::new(true, 1.0));
+        state.sidebar_open = false;
+        let mut rt = Runtime::new(state, view, (440.0, 600.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         rt.click(trigger);
         assert!(rt.state.open_menu.is_some(), "{trigger}");
-        rt.set_viewport((620.0, 600.0), 1.0);
+        rt.set_viewport((300.0, 600.0), 1.0);
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.find(trigger).is_none(), "{trigger}");
@@ -3115,7 +3117,8 @@ fn missing_context_usage_frees_toolbar_space_for_agent_settings() {
     let agent_id = state.selected_agent.clone();
     state.agent_by_id_mut(&agent_id).unwrap().config.usage = None;
     // At 300 pt these settings fold into the model menu when the ring is present.
-    let window = 300.0 + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
+    state.sidebar_open = false;
+    let window = 300.0 + 32.0;
     let mut rt = Runtime::new(state, view, (window, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
@@ -4341,7 +4344,9 @@ fn mode_failure_keeps_agent_models_selectable_during_retry() {
 
 #[test]
 fn folded_picker_search_selects_matching_mode() {
-    let mut rt = Runtime::new(State::default(), view, (532., 900.), Env::new(true, 1.));
+    let mut state = State::default();
+    state.sidebar_open = false;
+    let mut rt = Runtime::new(state, view, (212., 900.), Env::new(true, 1.));
     rt.frame(0.);
     rt.frame(1. / 60.);
     assert!(rt.find("composer-mode").is_none());
