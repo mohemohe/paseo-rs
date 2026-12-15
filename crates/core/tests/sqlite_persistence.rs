@@ -1951,3 +1951,37 @@ fn invalid_recipient_ids_are_rejected_before_sql() {
         Err(DatabaseError::InvalidQueueRecipient(_))
     ));
 }
+
+#[test]
+fn timeline_import_if_absent_preserves_existing_history_across_reopen() {
+    use paseo_core::timeline::TimelineImportOutcome::{Imported, Kept};
+
+    let temp = temp_home();
+    let path = temp.path().join("paseo.db");
+    let scope = TimelineScope::root("import");
+    let timestamp = "2025-04-03T02:01:00.123Z";
+    let database = open_daemon_database(&path, &[TIMELINE_SCHEMA]).unwrap();
+    let timeline = SqliteTimelineBackend::new(&database);
+    let mut entry = user_message("original", "a");
+    entry.timestamp = Some(timestamp.into());
+    assert_eq!(
+        timeline.import_if_absent(&scope, vec![entry]).unwrap(),
+        Imported { count: 1 }
+    );
+    let head = timeline.head(&scope).unwrap();
+    database.close().unwrap();
+
+    let reopened = open_daemon_database(&path, &[TIMELINE_SCHEMA]).unwrap();
+    let timeline = SqliteTimelineBackend::new(&reopened);
+    assert_eq!(
+        timeline
+            .import_if_absent(&scope, vec![user_message("replacement", "b")])
+            .unwrap(),
+        Kept
+    );
+    assert_eq!(timeline.head(&scope).unwrap(), head);
+    let rows = timeline.read_rows(&scope).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row.timestamp, timestamp);
+    assert_eq!(rows[0].row.item["text"], "original");
+}

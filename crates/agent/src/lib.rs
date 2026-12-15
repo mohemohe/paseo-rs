@@ -27,6 +27,7 @@ mod launch;
 mod locator;
 mod metrics;
 mod models;
+mod persisted_sessions;
 mod process;
 mod prompt;
 mod session;
@@ -56,6 +57,10 @@ pub use models::{
     normalize_claude_manifest_model_id, normalize_claude_runtime_model_id,
     parse_claude_code_version, resolve_claude_disabled_thinking_for_model,
     supports_independent_claude_ultracode,
+};
+pub use persisted_sessions::{
+    PersistedSession, SessionHistoryEntry, claude_config_dir, claude_project_dir,
+    list_persisted_sessions, read_session_history,
 };
 pub use prompt::{
     CLAUDE_IMAGE_MIME_TYPES, ClaudePromptBlock, ClaudePromptInput, build_claude_prompt,
