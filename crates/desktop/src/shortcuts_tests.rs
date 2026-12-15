@@ -355,6 +355,30 @@ fn entering_focus_mode_dismisses_only_header_menus() {
 }
 
 #[test]
+fn modal_dialogs_guard_workspace_shortcuts() {
+    let mut rt = runtime(State::default());
+    let ids = sidebar_workspace_order(&rt.state);
+    rt.state.selected_workspace = ids[1].clone();
+    rt.state.page = Page::Schedules;
+    rt.state.schedules_open_create();
+    press(&mut rt, cmd('1'));
+    assert_eq!(rt.state.page, Page::Schedules);
+    rt.state.schedules_form_cancel();
+    rt.state.schedules_request_delete("s1");
+    press(&mut rt, cmd('1'));
+    assert_eq!(rt.state.page, Page::Schedules);
+    rt.state.schedules_cancel_delete();
+    rt.state.page = Page::Workspace;
+    rt.state.explorer_open = true;
+    rt.state.explorer_model_mut().pending_delete = Some("file".into());
+    press(&mut rt, cmd('1'));
+    assert_eq!(rt.state.selected_workspace, ids[1]);
+    rt.state.explorer_cancel_delete();
+    press(&mut rt, cmd('1'));
+    assert_eq!(rt.state.selected_workspace, ids[0]);
+}
+
+#[test]
 fn explorer_toggle_and_shortcut() {
     let mut rt = runtime(State::default());
     assert!(rt.find("explorer").is_none());

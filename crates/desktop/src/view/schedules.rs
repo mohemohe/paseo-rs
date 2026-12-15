@@ -260,9 +260,10 @@ fn schedule_row(s: &State, r: &ScheduleSummary, now: i64, t: &Theme, layer: &mut
         } else {
             item("pause", "Pause schedule".into(), State::schedules_pause)
         };
-        menu = menu
-            .item(toggle.disabled(ended))
-            .item(item("run", "Run now".into(), State::schedules_run_now).disabled(ended));
+        menu = menu.item(toggle.disabled(ended)).item(
+            item("run", "Run now".into(), State::schedules_run_now)
+                .disabled(ended || s.schedules.running_now.contains(&r.id)),
+        );
     }
     let kebab = menu
         .item(

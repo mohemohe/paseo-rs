@@ -176,6 +176,7 @@ pub struct Schedules {
     pub open_row_menu: Option<String>,
     pub pending_delete: Option<String>,
     pub busy: BTreeSet<String>,
+    pub running_now: BTreeSet<String>,
     pub error: Option<String>,
     pub form: Option<ScheduleForm>,
     pub scene_now_ms: Option<i64>,
@@ -244,6 +245,7 @@ impl State {
         self.row_menu = None;
         self.open_menu = None;
         self.page = Page::Schedules;
+        self.sync_explorer_page();
         self.schedules.open_row_menu = None;
         self.schedules.pending_delete = None;
         self.schedules_form_cancel();
@@ -431,7 +433,12 @@ impl State {
     fn schedules_mutate(&mut self, request: Request) {
         let schedules = &mut self.schedules;
         if let Some(id) = request.id() {
-            if !schedules.busy.insert(id.to_owned()) {
+            let pending = if matches!(request, Request::RunNow(_)) {
+                &mut schedules.running_now
+            } else {
+                &mut schedules.busy
+            };
+            if !pending.insert(id.to_owned()) {
                 return;
             }
             let status = match request {
@@ -470,7 +477,9 @@ impl State {
             }
             return;
         }
-        if let Some(id) = request.id() {
+        if let Request::RunNow(id) = &request {
+            schedules.running_now.remove(id);
+        } else if let Some(id) = request.id() {
             schedules.settle(id, result.is_err())
         }
         if matches!(request, Request::Create(_) | Request::Update(_)) {
@@ -491,6 +500,7 @@ impl State {
     pub(crate) fn schedules_disconnected(&mut self, reason: &str) {
         let schedules = &mut self.schedules;
         schedules.generation += 1;
+        schedules.running_now.clear();
         while let Some(id) = schedules.busy.pop_first() {
             schedules.settle(&id, true)
         }
@@ -616,7 +626,7 @@ fn interval_parts(ms: u64) -> (u64, &'static str) {
 }
 
 // Legacy intervals are only approximated in the editor. Keep the original
-// cadence on the server until the user actually changes the expression.
+// cadence on the server until the user selects a preset or edits the expression.
 fn interval_expression(ms: u64) -> String {
     match interval_parts(ms) {
         (1, "minute") => "* * * * *".into(),
@@ -660,7 +670,8 @@ pub struct ScheduleForm {
     pub submitting: bool,
     pub error: Option<String>,
     pub open_menu: Option<FormMenu>,
-    original_expression: Option<String>,
+    cadence_touched: bool,
+    original_model: Option<String>,
     timezone: Option<String>,
 }
 
@@ -683,7 +694,8 @@ impl Default for ScheduleForm {
             submitting: false,
             error: None,
             open_menu: None,
-            original_expression: None,
+            cadence_touched: false,
+            original_model: None,
             timezone: None,
         }
     }
@@ -708,7 +720,6 @@ impl ScheduleForm {
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
             cadence_preset: CadencePreset::from_expression(&expression),
-            original_expression: Some(expression.clone()),
             cron_expression: expression,
             timezone,
             ..Self::default()
@@ -717,6 +728,7 @@ impl ScheduleForm {
             ScheduleTarget::Agent { .. } => form.existing_agent = true,
             ScheduleTarget::NewAgent { config } => {
                 form.cwd.clone_from(&config.cwd);
+                form.original_model.clone_from(&config.model);
                 form.model.clone_from(&config.model);
                 form.mode_id.clone_from(&config.mode_id);
                 form.isolation = config.isolation.clone().unwrap_or(ScheduleIsolation::Local);
@@ -727,6 +739,7 @@ impl ScheduleForm {
     }
 
     pub fn set_preset(&mut self, preset: CadencePreset) {
+        self.cadence_touched = true;
         self.cadence_preset = preset;
         if let Some(expression) = preset.expression() {
             self.cron_expression = expression.into();
@@ -734,13 +747,14 @@ impl ScheduleForm {
     }
 
     pub fn set_expression(&mut self, expression: String) {
+        self.cadence_touched = true;
         self.cadence_preset = CadencePreset::from_expression(&expression);
         self.cron_expression = expression;
     }
 
     pub(crate) fn request(&self) -> Result<Request, String> {
         let expression = self.cron_expression.trim();
-        let changed = self.original_expression.as_deref() != Some(expression);
+        let changed = matches!(self.mode, FormMode::Create) || self.cadence_touched;
         if changed {
             validate_cron(expression)?;
         }
@@ -832,11 +846,15 @@ impl ScheduleForm {
                 new_agent_config: Some(ScheduleNewAgentConfigPatch {
                     provider: None,
                     cwd: Some(cwd.into()),
+                    thinking_option_id: if model == self.original_model {
+                        OptionalNullable::Missing
+                    } else {
+                        OptionalNullable::Null
+                    },
                     model: model.map_or(OptionalNullable::Null, OptionalNullable::Value),
                     mode_id: mode_id.map_or(OptionalNullable::Null, OptionalNullable::Value),
                     isolation,
                     archive_on_finish,
-                    thinking_option_id: OptionalNullable::Missing,
                 }),
             }))),
         }
@@ -1009,6 +1027,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_hourly_preset_converts_interval() {
+        let mut row = summary(
+            json!({"type":"new-agent","config":{"provider":"claude","cwd":"/repo","model":"sonnet"}}),
+        );
+        row.cadence = ScheduleCadence::Every {
+            every_ms: 3_600_000,
+        };
+        let mut form = ScheduleForm::edit(&row);
+        let before = form.cron_expression.clone();
+        form.set_preset(CadencePreset::EveryHour);
+        assert_eq!(before, form.cron_expression);
+        let Request::Update(update) = form.request().unwrap() else {
+            panic!()
+        };
+        assert_eq!(json!(update)["cadence"]["expression"], "0 * * * *");
+        assert!(
+            json!(update)["newAgentConfig"]
+                .get("thinkingOptionId")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn manual_run_does_not_block_or_settle_pause() {
+        let mut s = State::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.bridge_commands = Some(tx);
+        s.schedules_run_now("s1");
+        s.schedules_run_now("s1");
+        assert!(s.schedules.busy.is_empty());
+        assert!(s.schedules.running_now.contains("s1"));
+        s.schedules_pause("s1");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::Schedule(Request::RunNow(_)))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::Schedule(Request::Pause(_)))
+        ));
+        s.schedules_received(Request::RunNow("s1".into()), Ok(vec![]));
+        assert!(s.schedules.running_now.is_empty());
+        assert!(s.schedules.busy.contains("s1"));
+    }
+
+    #[test]
     fn edit_preserves_intervals_and_explicitly_clears_fields() {
         let mut row = summary(json!({"type":"new-agent","config":{
             "provider":"claude","cwd":"/work","model":"sonnet","modeId":"plan",
@@ -1030,7 +1094,7 @@ mod tests {
             json!(update),
             json!({
                 "requestId":"","scheduleId":"s1","prompt":"Check logs","name":null,"maxRuns":null,
-                "newAgentConfig":{"cwd":"/work","model":null,"modeId":null,
+                "newAgentConfig":{"cwd":"/work","model":null,"thinkingOptionId":null,"modeId":null,
                     "isolation":"worktree","archiveOnFinish":false}
             })
         );

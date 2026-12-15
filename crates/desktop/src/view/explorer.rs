@@ -341,6 +341,28 @@ fn actions(root: bool, edit: bool, duplicate: bool) -> Vec<Action> {
 }
 
 fn tree_row(item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
+    if item.error {
+        let path = item.path;
+        return col()
+            .w_full()
+            .pl(12. + 16. * item.depth as f32)
+            .child(
+                text(item.name)
+                    .font(type_scale::base())
+                    .color(t.foreground_muted)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(action_button(
+                format!("explorer-retry-{path}"),
+                "再試行",
+                "再試行",
+                true,
+                t.surface3,
+                t.foreground,
+                move |s, _| s.ensure_directory(&path),
+            ));
+    }
     let dir = item.kind == Kind::Directory;
     let mut line = row()
         .key(format!("explorer-row-{}", item.path))

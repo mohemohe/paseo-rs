@@ -157,6 +157,13 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.support.dialog.is_some()
         || state.command_center.is_some()
         || state.commit_dialog.is_some()
+        || (state.page == Page::Schedules
+            && (state.schedules.form.is_some() || state.schedules.pending_delete.is_some()))
+        || (state.page == Page::Workspace
+            && state.explorer_open
+            && state
+                .explorer_model()
+                .is_some_and(|m| m.pending_delete.is_some()))
         || tx.focus_within("explorer-delete-layer")
         || tab_confirming(tx)
         || tx.focus_within("tab-rename-dialog-layer")

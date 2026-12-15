@@ -86,6 +86,7 @@ pub(crate) struct Row {
     pub(crate) expanded: bool,
     pub(crate) loading: bool,
     pub(crate) editing: bool,
+    pub(crate) error: bool,
 }
 
 fn parent(path: &str) -> &str {
@@ -105,6 +106,29 @@ impl Model {
             return None;
         };
         entries.iter().find(|e| e.path == path)
+    }
+
+    // A reconnect can replace every ancestor listing with Failed at once.
+    // Keep using the expansion state until those listings are available again.
+    fn expansion_visible(&self, mut path: &str) -> bool {
+        while path != ROOT {
+            let dir = parent(path);
+            if !self.expanded.contains(path)
+                || (!self.show_hidden
+                    && path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.starts_with('.')))
+                || (matches!(self.listings.get(dir), Some(Listing::Loaded(_)))
+                    && !self
+                        .entry(path)
+                        .is_some_and(|entry| entry.kind == Kind::Directory))
+            {
+                return false;
+            }
+            path = dir;
+        }
+        true
     }
 
     fn invalidate(&mut self, old: &str, new: Option<&str>) -> Vec<String> {
@@ -144,7 +168,23 @@ pub(crate) fn visible_rows(model: &Model) -> Vec<Row> {
                 expanded: false,
                 loading: false,
                 editing: true,
+                error: false,
             });
+        }
+        if dir != ROOT
+            && let Some(Listing::Failed(msg)) = m.listings.get(dir)
+        {
+            rows.push(Row {
+                path: dir.into(),
+                name: msg.clone(),
+                kind: Kind::Directory,
+                depth,
+                expanded: false,
+                loading: false,
+                editing: false,
+                error: true,
+            });
+            return;
         }
         let Some(Listing::Loaded(entries)) = m.listings.get(dir) else {
             return;
@@ -179,6 +219,7 @@ pub(crate) fn visible_rows(model: &Model) -> Vec<Row> {
                 expanded,
                 loading: matches!(m.listings.get(&e.path), Some(Listing::Loading)),
                 editing: edit.is_some(),
+                error: false,
             });
             if expanded {
                 walk(m, &e.path, depth + 1, rows)
@@ -192,13 +233,18 @@ pub(crate) fn visible_rows(model: &Model) -> Vec<Row> {
 
 impl State {
     pub(crate) fn explorer_tab(&self) -> ExplorerTab {
-        self.explorer_panels.get(&self.selected_workspace).map_or(
-            ExplorerTab::Files,
-            |(plugin_id, panel_id)| ExplorerTab::Plugin {
-                plugin_id: plugin_id.clone(),
-                panel_id: panel_id.clone(),
-            },
-        )
+        self.explorer_panels
+            .get(&self.selected_workspace)
+            .filter(|(plugin, panel)| {
+                self.explorer_plugin_panels()
+                    .any(|p| p.plugin_id == *plugin && p.panel_id == *panel)
+            })
+            .map_or(ExplorerTab::Files, |(plugin_id, panel_id)| {
+                ExplorerTab::Plugin {
+                    plugin_id: plugin_id.clone(),
+                    panel_id: panel_id.clone(),
+                }
+            })
     }
 
     pub(crate) fn explorer_model(&self) -> Option<&Model> {
@@ -240,10 +286,41 @@ impl State {
             && self.selected_workspace().is_some()
         {
             self.ensure_directory(ROOT);
+            self.load_visible_expansions(false);
         }
     }
 
-    fn ensure_directory(&mut self, path: &str) {
+    pub(crate) fn reconnect_explorer(&mut self) {
+        if self.explorer_open
+            && self.explorer_tab() == ExplorerTab::Files
+            && self.selected_workspace().is_some()
+        {
+            self.ensure_directory(ROOT);
+            self.load_visible_expansions(true);
+        }
+    }
+
+    fn load_visible_expansions(&mut self, retry_failed: bool) {
+        let Some(m) = self.explorer_model() else {
+            return;
+        };
+        let paths: Vec<_> = m
+            .expanded
+            .iter()
+            .filter(|path| match m.listings.get(*path) {
+                None => true,
+                Some(Listing::Failed(_)) => retry_failed,
+                _ => false,
+            })
+            .filter(|path| m.expansion_visible(path))
+            .cloned()
+            .collect();
+        for path in paths {
+            self.ensure_directory(&path);
+        }
+    }
+
+    pub(crate) fn ensure_directory(&mut self, path: &str) {
         if !matches!(
             self.explorer_model_mut().listings.get(path),
             Some(Listing::Loading | Listing::Loaded(_))
@@ -285,6 +362,7 @@ impl State {
             if !m.expanded.remove(path) {
                 m.expanded.insert(path.into());
                 self.ensure_directory(path);
+                self.load_visible_expansions(false);
             }
         } else {
             m.selected = Some(path.into());
@@ -293,7 +371,17 @@ impl State {
 
     pub(crate) fn explorer_refresh(&mut self) {
         let id = self.selected_workspace.clone();
-        let expanded = self.explorer_model_mut().expanded.clone();
+        let m = self.explorer_model_mut();
+        let expanded: BTreeSet<_> = m
+            .expanded
+            .iter()
+            .filter(|path| m.expansion_visible(path))
+            .cloned()
+            .collect();
+        for path in m.expanded.difference(&expanded) {
+            m.listings.remove(path);
+            m.requests.remove(path);
+        }
         self.list_explorer(&id, ROOT);
         for path in expanded {
             self.list_explorer(&id, &path);
@@ -312,6 +400,9 @@ impl State {
     pub(crate) fn explorer_toggle_hidden(&mut self) {
         let m = self.explorer_model_mut();
         m.show_hidden = !m.show_hidden;
+        if m.show_hidden {
+            self.load_visible_expansions(false);
+        }
     }
 
     pub(crate) fn explorer_can_edit(&self) -> bool {

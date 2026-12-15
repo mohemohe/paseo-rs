@@ -1264,6 +1264,7 @@ pub struct State {
     pub plugin_logs: BTreeMap<String, Vec<PluginLogEntry>>,
     pub plugin_log_states: BTreeMap<String, PluginLogRequestState>,
     pub(crate) explorer_open: bool,
+    explorer_on_workspace_page: bool,
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
     pub(crate) explorer_panels: BTreeMap<String, (String, String)>,
@@ -1616,6 +1617,7 @@ impl Default for State {
             plugin_log_states: BTreeMap::new(),
             plugin_icons: Default::default(),
             explorer_open: false,
+            explorer_on_workspace_page: true,
             explorers: Default::default(),
             explorer_generation: 0,
             explorer_panels: BTreeMap::new(),
@@ -1940,10 +1942,14 @@ impl State {
                     open_panels.insert((plugin_id.clone(), panel_id.clone(), "workspace".into()));
                 }
             }
-            if self.explorer_open
-                && let Some((plugin, panel)) = self.explorer_panels.get(&workspace.id)
+            if self.page == Page::Workspace
+                && self.explorer_open
+                && let crate::explorer::ExplorerTab::Plugin {
+                    plugin_id: plugin,
+                    panel_id: panel,
+                } = self.explorer_tab()
             {
-                open_panels.insert((plugin.clone(), panel.clone(), "explorer".into()));
+                open_panels.insert((plugin, panel, "explorer".into()));
             }
         }
         if let Some((plugin, screen)) = &self.mounted_settings_screen {
@@ -2004,6 +2010,16 @@ impl State {
 
     pub fn plugin_approval(&self, plugin_id: &str) -> Option<bool> {
         self.prefs.plugin_approval(host_id(self)?, plugin_id)
+    }
+
+    pub(crate) fn sync_explorer_page(&mut self) {
+        let workspace = self.page == Page::Workspace;
+        if self.explorer_on_workspace_page != workspace {
+            self.explorer_on_workspace_page = workspace;
+            if self.explorer_open {
+                self.notify_plugin_workspace();
+            }
+        }
     }
 
     fn sync_plugin_approvals(&mut self) {
@@ -2227,9 +2243,14 @@ impl State {
             if host_id(self).is_some() {
                 snapshots.retain(|plugin| self.plugin_approval(&plugin.plugin_id) == Some(true));
             }
+            let previous = self.explorer_tab();
             self.plugin_runtime_snapshots = snapshots;
             self.sync_settings_screen();
             self.retain_selected_workspace_plugin_panels();
+            if self.explorer_open && previous != self.explorer_tab() {
+                self.ensure_explorer_root();
+                self.notify_plugin_workspace();
+            }
         }
     }
 

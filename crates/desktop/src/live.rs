@@ -73,6 +73,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
         return sidebar_actions::poll_history(state, tx);
     }
+    state.sync_explorer_page();
     let mut changed = composer::drain_picked_files(state);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
@@ -220,7 +221,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                     state.onboarding = state.onboarding_decision();
                     composer::retry_message_images(state);
-                    state.ensure_explorer_root();
+                    state.reconnect_explorer();
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
