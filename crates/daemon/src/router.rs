@@ -240,7 +240,7 @@ impl SubscriptionRegistry {
     }
 }
 
-/// Hello capabilities that change what agent events and timeline pages a
+/// Hello capabilities that change what events, snapshots and timeline pages a
 /// source receives (upstream `CLIENT_CAPS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliveryCapabilities {
@@ -248,6 +248,9 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
     pub(crate) explicit_event_subscriptions: bool,
+    pub(crate) compact_provider_snapshots: bool,
+    pub(crate) provider_snapshot_references: bool,
+    pub(crate) custom_mode_icons: bool,
     pub(crate) project_updates: bool,
     pub(crate) timeline_rewind_operations: bool,
     pub(crate) reasoning_merge_enum: bool,
@@ -331,7 +334,7 @@ impl SessionContext {
         outbound
     }
 
-    /// Records the hello capabilities that shape legacy agent-event delivery.
+    /// Records the hello capabilities that shape delivery for this source.
     pub(crate) fn set_delivery_capabilities(&self, capabilities: DeliveryCapabilities) {
         let _ = self.delivery_capabilities.set(capabilities);
     }
@@ -344,7 +347,7 @@ impl SessionContext {
         self.delivery_capabilities().agent_active_turn_behaviors
     }
 
-    fn delivery_capabilities(&self) -> DeliveryCapabilities {
+    pub(crate) fn delivery_capabilities(&self) -> DeliveryCapabilities {
         self.delivery_capabilities
             .get()
             .copied()
@@ -362,6 +365,10 @@ impl SessionContext {
     /// only legacy sources without `explicit_event_subscriptions` receive them
     /// without an event subscription.
     pub(crate) fn receives_implicit_agent_events(&self) -> bool {
+        !self.owned_subscriptions() && !self.delivery_capabilities().explicit_event_subscriptions
+    }
+
+    pub(crate) fn receives_implicit_provider_updates(&self) -> bool {
         !self.owned_subscriptions() && !self.delivery_capabilities().explicit_event_subscriptions
     }
 
@@ -744,7 +751,7 @@ const WORKSPACE_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceRead,
     DaemonPermission::HubExecute,
 ];
-const DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] =
+pub(crate) const DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] =
     &[DaemonPermission::DaemonRead, DaemonPermission::HubExecute];
 const WORKSPACE_WRITE_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceWrite,
@@ -2015,16 +2022,23 @@ pub(crate) async fn dispatch(
                 }
             }
         }
-        request @ (SessionInboundMessage::ListProviderFeatures(_)
-        | SessionInboundMessage::ListAvailableProviders(_)
-        | SessionInboundMessage::RefreshProvidersSnapshot(_)) => {
-            ctx.send_rpc_error(
-                paseo_protocol::request_id(&request).unwrap().to_owned(),
-                Some(inbound_message_type(&request).to_owned()),
-                "Unsupported provider request",
-                None,
-            )
-            .await;
+        SessionInboundMessage::ListProviderFeatures(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListProviderFeatures(payload))
+                .await;
+        }
+        SessionInboundMessage::ListAvailableProviders(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListAvailableProviders(payload))
+                .await;
+        }
+        SessionInboundMessage::RefreshProvidersSnapshot(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::RefreshProvidersSnapshot(payload))
+                .await;
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => {
             services

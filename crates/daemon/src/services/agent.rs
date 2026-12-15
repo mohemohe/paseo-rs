@@ -6,6 +6,7 @@ mod directory;
 mod fork_context;
 mod history;
 mod prompt;
+mod provider_snapshot;
 mod provider_work;
 mod queue_recovery;
 mod resume;
@@ -137,6 +138,9 @@ pub(crate) enum AgentRequest {
     SetThinking(Box<paseo_protocol::SetAgentThinkingRequestPayload>),
     SetFeature(Box<paseo_protocol::SetAgentFeatureRequestPayload>),
     ConfigApply(Box<paseo_protocol::AgentConfigApplyRequestPayload>),
+    ListProviderFeatures(Box<paseo_protocol::ListProviderFeaturesRequestPayload>),
+    ListAvailableProviders(Box<paseo_protocol::ListAvailableProvidersRequestPayload>),
+    RefreshProvidersSnapshot(Box<paseo_protocol::RefreshProvidersSnapshotRequestPayload>),
     ProvidersSnapshot(Box<paseo_protocol::GetProvidersSnapshotRequestPayload>),
     ProviderControls(Box<paseo_protocol::ProviderControlsListRequestPayload>),
     ListModels(Box<paseo_protocol::ListProviderCatalogRequestPayload>),
@@ -209,7 +213,9 @@ struct AgentServiceInner {
     /// A plain mutex lets the claim wake waiters even when its task is aborted.
     claimed_queues: std::sync::Mutex<HashMap<String, usize>>,
     claude_discovery: catalog::DiscoveryCache,
-    claude_versions: std::sync::Mutex<HashMap<ClaudeLaunch, Option<String>>>,
+    claude_versions: config::VersionCache,
+    availability: catalog::AvailabilityCache,
+    snapshots: provider_snapshot::SnapshotManager,
     /// Creations and background queue resumes can outlive the requesting connection.
     /// Teardown drains both before releasing the daemon home.
     creations: std::sync::Mutex<CreationTasks>,
@@ -555,7 +561,9 @@ impl AgentService {
                 agent_changes: watch::channel(0).0,
                 claimed_queues: std::sync::Mutex::default(),
                 claude_discovery: Default::default(),
-                claude_versions: std::sync::Mutex::default(),
+                claude_versions: Default::default(),
+                availability: Default::default(),
+                snapshots: Default::default(),
                 creations: std::sync::Mutex::default(),
                 #[cfg(test)]
                 subscription_hooks: SubscriptionTestHooks::default(),
@@ -720,6 +728,15 @@ impl AgentService {
                     },
                 )
                 .await;
+            }
+            AgentRequest::ListProviderFeatures(payload) => {
+                self.list_provider_features(ctx, *payload).await;
+            }
+            AgentRequest::ListAvailableProviders(payload) => {
+                self.list_available_providers(ctx, *payload).await;
+            }
+            AgentRequest::RefreshProvidersSnapshot(payload) => {
+                self.refresh_providers_snapshot(ctx, *payload).await;
             }
             AgentRequest::ProvidersSnapshot(payload) => {
                 self.handle_providers_snapshot(ctx, *payload).await;
@@ -7315,7 +7332,9 @@ mod tests {
             agent_changes: watch::channel(0).0,
             claimed_queues: std::sync::Mutex::default(),
             claude_discovery: Default::default(),
-            claude_versions: std::sync::Mutex::default(),
+            claude_versions: Default::default(),
+            availability: Default::default(),
+            snapshots: Default::default(),
             creations: std::sync::Mutex::default(),
             subscription_hooks: SubscriptionTestHooks::default(),
         })

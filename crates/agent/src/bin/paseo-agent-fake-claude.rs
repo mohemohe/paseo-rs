@@ -119,6 +119,15 @@ fn run() -> Result<(), String> {
     }
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--version") {
+        if let Some(directory) = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from) {
+            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            let mut log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(directory.join("versions.log"))
+                .map_err(|e| e.to_string())?;
+            writeln!(log, "{}", std::process::id()).map_err(|e| e.to_string())?;
+        }
         let executable_name = env::current_exe()
             .ok()
             .and_then(|path| {

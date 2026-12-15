@@ -1,6 +1,7 @@
 //! Sessions that own `session.events.set_subscription` subscriptions, for the
 //! daemon-wide session events that are not agent events
-//! (`checkout_status_update`, `project.update`, `status.usage_report_changed`).
+//! (`checkout_status_update`, `project.update`, `providers_snapshot_update`,
+//! `status.usage_report_changed`).
 //!
 //! Upstream emits a subscribed event once per event subscription that selects
 //! it, tagged with that subscription's id for modern (owned-subscription)
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use paseo_protocol::{DaemonPermission, SessionEventSubscription};
 
-use crate::router::SessionContext;
+use crate::router::{DAEMON_READ_OR_HUB_EXECUTE, SessionContext};
 
 #[derive(Default)]
 pub(crate) struct EventSources {
@@ -92,6 +93,7 @@ fn required_permission(event: SessionEventSubscription) -> &'static [DaemonPermi
     match event {
         SessionEventSubscription::CheckoutStatusUpdate
         | SessionEventSubscription::ProjectUpdate => &[DaemonPermission::WorkspaceRead],
+        SessionEventSubscription::ProvidersSnapshotUpdate => DAEMON_READ_OR_HUB_EXECUTE,
         _ => &[DaemonPermission::DaemonRead],
     }
 }
@@ -102,6 +104,9 @@ fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool 
 
 fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
     match event {
+        SessionEventSubscription::ProvidersSnapshotUpdate => {
+            ctx.receives_implicit_provider_updates()
+        }
         SessionEventSubscription::ProjectUpdate => ctx.receives_implicit_project_updates(),
         SessionEventSubscription::CheckoutStatusUpdate => ctx.receives_implicit_checkout_updates(),
         _ => false,

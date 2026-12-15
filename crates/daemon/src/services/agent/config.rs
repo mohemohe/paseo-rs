@@ -393,19 +393,13 @@ pub(super) fn record_model_settings(
     )
 }
 
+pub(super) type VersionCache = Mutex<HashMap<ClaudeLaunch, (std::time::Instant, Option<String>)>>;
+
 pub(super) async fn claude_cli_version(
     inner: &AgentServiceInner,
     launch: &ClaudeLaunch,
 ) -> Option<String> {
-    if let Some(version) = inner
-        .claude_versions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(launch)
-    {
-        return version.clone();
-    }
-    probe_claude(inner, launch).await.ok()?.version
+    probe_claude(inner, launch, false).await
 }
 
 /// Wrappers may support streaming sessions without accepting --version.
@@ -416,28 +410,30 @@ pub(super) async fn session_cli(
     let executable = ClaudeCliLocator::with_executable(launch.executable.clone())
         .locate()
         .map_err(|error| error.to_string())?;
-    let version = probe_claude(inner, launch)
-        .await
-        .ok()
-        .and_then(|probe| probe.version);
+    let version = probe_claude(inner, launch, true).await;
     Ok((executable, version))
 }
 
+// Serialize the probe with invalidation so a late result cannot refill a cleared cache.
 pub(super) async fn probe_claude(
     inner: &AgentServiceInner,
     launch: &ClaudeLaunch,
-) -> Result<paseo_agent::ClaudeCliProbe, String> {
-    let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
-    let probe = locator
+    force: bool,
+) -> Option<String> {
+    let mut versions = inner.claude_versions.lock().await;
+    if !force
+        && let Some((at, version)) = versions.get(launch)
+        && at.elapsed() < std::time::Duration::from_secs(30 * 60)
+    {
+        return version.clone();
+    }
+    let version = ClaudeCliLocator::with_executable(launch.executable.clone())
         .probe_version_with(&launch.args, &launch.env)
         .await
-        .map_err(|e| e.to_string())?;
-    inner
-        .claude_versions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(launch.clone(), probe.version.clone());
-    Ok(probe)
+        .ok()
+        .and_then(|probe| probe.version);
+    versions.insert(launch.clone(), (std::time::Instant::now(), version.clone()));
+    version
 }
 
 /// Protocol controls in the stored record's form.

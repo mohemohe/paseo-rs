@@ -209,6 +209,7 @@ impl ProviderInstallationService {
         let task = tokio::spawn(async move {
             progress(observers, &name, &start, None).await;
             let result = service.run_command(&agent, &name).await;
+            agent.refresh_known_providers().await;
             service.settle(&name, result).await;
         });
         let update = RetainedUpdate {
