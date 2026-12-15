@@ -490,6 +490,41 @@ fn commit_dialog(state: &mut State) {
     crate::commit::receive(state, &request_id, Ok(files));
 }
 
+fn new_workspace_form(state: &mut State) {
+    *state = State::default();
+    composer::open_workspace_form(state);
+    let key = state.selected_composer_key().expect("workspace draft");
+    composer::choose_workspace_isolation(state, &key, composer::WorkspaceIsolation::Worktree);
+}
+
+fn new_workspace_form_ref_picker(state: &mut State) {
+    new_workspace_form(state);
+    let key = state.selected_composer_key().expect("workspace draft");
+    let name = "feature/bookmarks";
+    let form = composer::workspace_form_mut(state, &key).expect("workspace form");
+    form.worktree.branch_name = name.into();
+    let inputs = state
+        .compose
+        .branches
+        .get_mut(&key)
+        .expect("worktree inputs");
+    inputs.name.text = name.into();
+    inputs
+        .validation
+        .set(Err(format!("Branch '{name}' already exists")))
+        .unwrap();
+    inputs
+        .suggestions
+        .set(Ok(vec![
+            "refs/remotes/origin/main".into(),
+            "refs/heads/main".into(),
+            name.into(),
+            "release".into(),
+        ]))
+        .unwrap();
+    state.open_menu = Some(ShellMenu::WorkspaceRef);
+}
+
 fn setup_scene(state: &mut State, failed: bool) {
     use paseo_protocol::{
         RequiredNullable, SetupCommandStatus, WorkspaceSetupSnapshot, WorkspaceSetupStatus,
@@ -621,6 +656,11 @@ pub(crate) static SCENES: SceneTable = &[
     ("archive-confirm", archive_confirm),
     ("commit-dialog", commit_dialog),
     ("add-project", crate::view::add_project::scene),
+    ("new-workspace-form", new_workspace_form),
+    (
+        "new-workspace-form-ref-picker",
+        new_workspace_form_ref_picker,
+    ),
     ("setup-completed", |state| setup_scene(state, false)),
     ("setup-failed", |state| setup_scene(state, true)),
     ("workspace-scripts", workspace_scripts_scene),

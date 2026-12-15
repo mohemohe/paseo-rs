@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 27] = [
+const SCENES: [&str; 29] = [
     "default",
     "session-streaming",
     "timeline-tools",
@@ -51,6 +51,8 @@ const SCENES: [&str; 27] = [
     "archive-confirm",
     "commit-dialog",
     "add-project",
+    "new-workspace-form",
+    "new-workspace-form-ref-picker",
     "setup-completed",
     "setup-failed",
     "workspace-scripts",
@@ -388,6 +390,11 @@ fn desktop_setup_and_scripts_snapshots() {
 }
 
 #[test]
+fn new_workspace_form_snapshots() {
+    check_snapshots("new-workspace");
+}
+
+#[test]
 fn history_snapshots() {
     check_snapshots("history");
 }
@@ -410,6 +417,7 @@ fn check_snapshots(group: &str) {
         // Each group compares against default, but only the main group updates it.
         let owner = match scene {
             "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
+            "new-workspace-form" | "new-workspace-form-ref-picker" => "new-workspace",
             "history" => "history",
             _ => "main",
         };

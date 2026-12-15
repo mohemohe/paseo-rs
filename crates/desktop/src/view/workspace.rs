@@ -6,7 +6,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use crate::composer;
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Menu, MenuEntry, MenuItem, TextInput};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
 
 use super::sidebar::sidebar_toggle;
 use super::{Chrome, error_banner, header_actions, icon_button, session};
@@ -313,8 +313,17 @@ fn workspace_source(
                     .disabled(locked),
             );
             if let Some(Err(error)) = inputs.validation.get() {
+                let message =
+                    if *error == format!("Branch '{}' already exists", form.worktree.branch_name) {
+                        format!(
+                            "ブランチ「{}」はすでに存在します",
+                            form.worktree.branch_name
+                        )
+                    } else {
+                        error.clone()
+                    };
                 fields.push_child(
-                    text(error.clone())
+                    text(message)
                         .key("new-workspace-branch-error")
                         .font(type_scale::sm())
                         .color(t.destructive),
@@ -462,11 +471,12 @@ fn ref_picker(
         .on_change(move |s: &mut State, _| composer::query_branches(s, &changed, false))
         .build(&kit)
         .key("new-workspace-ref-search");
-    let mut toolbar = row().gap(6.0).center_y().child(
+    let mut toolbar = row().w_full().px(12.0).py(4.0).gap(6.0).center_y().child(
         text("ブランチ")
             .font(type_scale::sm())
             .color(t.foreground_muted),
     );
+    toolbar.push_child(spacer());
     for (mode, label, hint) in [
         (
             false,
@@ -510,11 +520,12 @@ fn ref_picker(
         );
     }
     let mut menu = Menu::new("new-workspace-ref-menu")
-        .label("開始Ref")
+        .label("開始ブランチ")
+        .placement(Placement::TopStart)
         .trigger(trigger)
         .open(open)
         .min_width(360.0)
-        .custom(search)
+        .custom(col().w_full().px(8.0).pt(8.0).child(search))
         .custom(toolbar);
     let checkout = inputs.checkout;
     if !checkout {
@@ -542,22 +553,26 @@ fn ref_picker(
                 } else {
                     reference.clone()
                 };
-                let title = if duplicate {
+                let id = if duplicate {
                     format!("{label} (local)")
                 } else {
                     label.to_owned()
                 };
                 menu = menu.item(
-                    MenuItem::new(title.clone())
-                        .key(format!("new-workspace-ref-{title}"))
-                        .checked(current == name)
-                        .on_select(move |s: &mut State| {
-                            if let Some(form) = composer::workspace_form_mut(s, &draft) {
-                                form.worktree.selected_ref = Some(name.clone());
-                                form.worktree.checkout = checkout;
-                            }
-                            set_open_menu(s, None);
-                        }),
+                    MenuItem::new(if duplicate {
+                        format!("{label}（ローカル）")
+                    } else {
+                        label.to_owned()
+                    })
+                    .key(format!("new-workspace-ref-{id}"))
+                    .checked(current == name)
+                    .on_select(move |s: &mut State| {
+                        if let Some(form) = composer::workspace_form_mut(s, &draft) {
+                            form.worktree.selected_ref = Some(name.clone());
+                            form.worktree.checkout = checkout;
+                        }
+                        set_open_menu(s, None);
+                    }),
                 );
             }
         }
@@ -565,7 +580,7 @@ fn ref_picker(
             let message = match result {
                 None => "検索中...",
                 Some(Err(error)) => error,
-                _ => "一致するRefがありません。",
+                _ => "一致するブランチがありません。",
             };
             menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
         }
