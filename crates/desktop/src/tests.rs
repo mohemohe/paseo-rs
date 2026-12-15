@@ -730,7 +730,18 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         }
         if name == "command-center" {
             assert!(rt.find("command-center").is_some(), "{name} renders 検索");
-            assert!(rt.find("command-center-workspace-ws-paseo").is_some());
+            assert!(rt.find("command-center-workspace-ws-paseo").is_none());
+            let recent = rt
+                .elements()
+                .iter()
+                .filter(|element| {
+                    element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("command-center-workspace-"))
+                })
+                .count();
+            assert_eq!(recent, 3);
         }
         assert!(
             rt.find("workspace-header").is_some(),

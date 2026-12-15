@@ -15,11 +15,11 @@ use crate::sidebar_actions::{
     open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
     toggle_usage_popover,
 };
+use crate::sidebar_layout::{Header, Section, display_blocks};
 use crate::sidebar_model::{
     CheckSummary, GroupVisibility, IDENTITY_COLORS, PinnedUsageSource, PrState, ProjectGroup,
     StatusBucket, UsageGlyph, UsageReportView, UsageTone, compact_count, effective_status,
-    format_pct, group_visibility, identity_color_index, pinned_usage, project_initial,
-    sidebar_groups, usage_reset_label,
+    format_pct, identity_color_index, pinned_usage, project_initial, usage_reset_label,
 };
 use crate::sidebar_model::{UsageLayout, compact_period, effective_pins, usage_layout};
 use crate::sidebar_project_menu as project_menu;
@@ -42,11 +42,12 @@ pub(super) fn sidebar(
     layer: &mut Vec<El>,
 ) -> El {
     project_menu::dialog(state, t, kit, layer);
+    let width = state.visible_sidebar_width();
     col()
         .key("navigation-pane")
         .role("navigation")
         .label("Workspace navigation")
-        .w(metrics::SIDEBAR_WIDTH)
+        .w(width)
         .h_full()
         .fill(t.surface_sidebar)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
@@ -59,6 +60,33 @@ pub(super) fn sidebar(
             workspace_list(state, t, kit, layer),
         ))
         .child(footer(state, t, kit, layer))
+        .child(resize_handle(width, t))
+}
+
+fn resize_handle(width: f32, t: &Theme) -> El {
+    let window = State::sidebar_window_width();
+    el().key("sidebar-resize")
+        .role("separator")
+        .label("サイドバーの幅を変更")
+        .help("ドラッグで幅を変更、ダブルクリックでリセット")
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .w(5.0)
+        .hit()
+        .cursor(rune::Cursor::ResizeEw)
+        .hover_fill(t.interaction_highlight)
+        .claims_drag_axis(true)
+        .on_drag(move |state: &mut State, drag, _| match drag.phase {
+            rune::Phase::Down => drag.data = width,
+            rune::Phase::Move => state.sidebar_drag_width = Some(drag.data + drag.dx),
+            rune::Phase::Up => {
+                state.sidebar_drag_width = None;
+                let next = crate::sidebar_layout::visible_width(drag.data + drag.dx, window);
+                if !drag.cancelled() && next > 0.0 && next != drag.data {
+                    state.set_sidebar_width(next);
+                }
+            }
+        })
+        .on_double_press(|state: &mut State| state.set_sidebar_width(metrics::SIDEBAR_WIDTH))
 }
 
 fn separator(t: &Theme) -> El {
@@ -238,44 +266,164 @@ fn shortcut_chord(chord: &str, t: &Theme) -> El {
         )
 }
 
-/// Upstream's `SidebarSectionHeader`: 36 pt, 12 pt muted title.
-fn section_header(key: &str, title: &str, t: &Theme) -> El {
+fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let layout = &state.sidebar_layout;
+    let open = state.open_menu == Some(ShellMenu::SidebarDisplay);
+    let trigger = el()
+        .key("sidebar-display")
+        .role("button")
+        .label("表示設定")
+        .help("表示設定")
+        .expanded(open)
+        .focusable(true)
+        .size(24., 24.)
+        .center()
+        .radius(6.)
+        .hover_fill(t.interaction_highlight)
+        .child(icon(&icons::SETTINGS_2, 15.).color(t.foreground_muted))
+        .on_press(move |s: &mut State| {
+            set_open_menu(s, (!open).then_some(ShellMenu::SidebarDisplay))
+        });
+    let mut menu = Menu::new("sidebar-display-menu")
+        .label("表示設定")
+        .trigger(trigger)
+        .open(open)
+        .min_width(236.)
+        .group_label("グループ化");
+    for &(value, slug, label) in super::settings::SIDEBAR_GROUPINGS {
+        menu = menu.item(
+            MenuItem::new(label)
+                .key(format!("sidebar-grouping-{slug}"))
+                .checked(layout.grouping == value)
+                .on_select(move |s: &mut State| {
+                    s.set_sidebar_grouping(value);
+                    set_open_menu(s, None);
+                }),
+        );
+    }
+    let sorts = super::settings::sidebar_sorts(layout.grouping);
+    if !sorts.is_empty() {
+        menu = menu.separator().group_label("並び順");
+        for &(value, slug, label) in sorts {
+            menu = menu.item(
+                MenuItem::new(label)
+                    .key(format!("sidebar-sort-{slug}"))
+                    .checked(layout.effective_sort() == value)
+                    .on_select(move |s: &mut State| {
+                        s.set_sidebar_sort(value);
+                        set_open_menu(s, None);
+                    }),
+            );
+        }
+    }
+    menu.separator()
+        .item(
+            MenuItem::new("バックグラウンドを表示")
+                .key("sidebar-show-background")
+                .checked(layout.show_background)
+                .on_select(|s: &mut State| {
+                    s.set_sidebar_background(!s.sidebar_layout.show_background);
+                    set_open_menu(s, None);
+                }),
+        )
+        .on_close(|s: &mut State| set_open_menu(s, None))
+        .build(kit, layer)
+}
+
+fn chevron(collapsed: bool, t: &Theme) -> El {
+    icon(
+        if collapsed {
+            &icons::CHEVRON_RIGHT
+        } else {
+            &icons::CHEVRON_DOWN
+        },
+        14.,
+    )
+    .color(t.foreground_muted)
+}
+
+fn section_header(
+    state: &State,
+    key: &str,
+    title: &'static str,
+    section: Section,
+    t: &Theme,
+) -> El {
+    let collapsed = state.sidebar_layout.collapsed.contains(&section);
     row()
         .key(key)
-        .w_full()
-        .min_h(36.0)
-        .pl(8.0)
-        .pr(4.0)
-        .gap(8.0)
+        .role("button")
+        .label(title)
+        .expanded(!collapsed)
+        .focusable(true)
+        .min_h(36.)
+        .pl(8.)
+        .pr(4.)
+        .gap(8.)
         .center_y()
-        .child(
-            text(title.to_owned())
-                .font(type_scale::sm())
-                .color(t.foreground_muted),
-        )
+        .radius(6.)
+        .hover_fill(t.surface_sidebar_hover)
+        .child(chevron(collapsed, t))
+        .child(text(title).font(type_scale::sm()).color(t.foreground_muted))
+        .on_press(move |s: &mut State| s.toggle_sidebar_section(&section))
 }
 
 fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let groups = sidebar_groups(&state.workspaces, &state.projects);
     let mut list = col()
         .key("workspace-agent-list")
         .role("listbox")
         .label("Workspaces")
         .w_full();
-    if !groups.pinned.is_empty() {
-        list.push_child(section_header("sidebar-pinned-header", "固定済み", t).mb(4.0));
-        let visibility = group_visibility(
-            &groups.pinned,
-            true,
-            state.expanded_groups.contains(PINNED_GROUP),
-            &state.selected_workspace,
-        );
-        let cx = ListCx { state, t, kit };
-        push_group_rows(&mut list, &cx, &visibility, true, PINNED_GROUP, layer);
-    }
-    list.push_child(section_header("workspaces-section-header", "Workspaces", t));
-    for group in &groups.projects {
-        list.push_child(project_block(state, group, t, kit, layer));
+    let cx = ListCx { state, t, kit };
+    for block in display_blocks(state) {
+        match block.header {
+            Header::Pinned => {
+                list.push_child(
+                    section_header(
+                        state,
+                        "sidebar-pinned-header",
+                        "固定済み",
+                        Section::Pinned,
+                        t,
+                    )
+                    .mb(4.),
+                );
+                push_group_rows(&mut list, &cx, &block.rows, true, PINNED_GROUP, layer);
+            }
+            Header::Workspaces => {
+                list.push_child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            section_header(
+                                state,
+                                "workspaces-section-header",
+                                "Workspaces",
+                                Section::Workspaces,
+                                t,
+                            )
+                            .grow(1.),
+                        )
+                        .child(display_menu(state, t, kit, layer)),
+                );
+            }
+            Header::Project(group) => {
+                list.push_child(project_block(&cx, &group, &block.rows, layer));
+            }
+            Header::Status(bucket) => {
+                let (key, title) = bucket.header();
+                list.push_child(section_header(
+                    state,
+                    &format!("sidebar-status-{key}"),
+                    title,
+                    Section::Status(key),
+                    t,
+                ));
+                push_group_rows(&mut list, &cx, &block.rows, false, key, layer);
+            }
+            Header::Flat => push_group_rows(&mut list, &cx, &block.rows, false, "flat", layer),
+        }
     }
 
     let menu_target = state
@@ -412,12 +560,14 @@ fn project_avatar(key: &str, name: &str) -> El {
 }
 
 fn project_block(
-    state: &State,
+    cx: &ListCx<'_>,
     group: &ProjectGroup<'_>,
-    t: &Theme,
-    kit: &Kit,
+    visibility: &GroupVisibility<'_>,
     layer: &mut Vec<El>,
 ) -> El {
+    let (state, t, kit) = (cx.state, cx.t, cx.kit);
+    let section = Section::Project(group.avatar_key.clone());
+    let collapsed = state.sidebar_layout.collapsed.contains(&section);
     let project_id = group.key.clone();
     let root_path = group.root_path.clone();
     let add = el()
@@ -448,6 +598,19 @@ fn project_block(
         .gap(8.0)
         .center_y()
         .radius(8.0)
+        .child(
+            el().key(format!("project-collapse-{}", group.key))
+                .role("button")
+                .label(format!("{}を開閉", group.name))
+                .expanded(!collapsed)
+                .focusable(true)
+                .size(16., 20.)
+                .center()
+                .radius(4.)
+                .hover_fill(t.interaction_highlight)
+                .child(chevron(collapsed, t))
+                .on_press(move |s: &mut State| s.toggle_sidebar_section(&section)),
+        )
         .child(
             el().size(16.0, 20.0).center().child(
                 state
@@ -484,17 +647,13 @@ fn project_block(
         .w_full()
         .pb(12.0)
         .child(header);
+    if collapsed {
+        return block;
+    }
     if group.workspaces.is_empty() {
         block.push_child(ghost_row(group, t));
     } else {
-        let visibility = group_visibility(
-            &group.workspaces,
-            false,
-            state.expanded_groups.contains(&group.key),
-            &state.selected_workspace,
-        );
-        let cx = ListCx { state, t, kit };
-        push_group_rows(&mut block, &cx, &visibility, false, &group.key, layer);
+        push_group_rows(&mut block, cx, visibility, false, &group.key, layer);
     }
     block
 }
@@ -1142,8 +1301,9 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         .hover_fill(t.surface_sidebar_hover)
         .on_press(toggle_usage_popover);
     // The footer and row each have 8 pt horizontal padding.
-    let available =
-        rune::memo::layout_with("sidebar-footer", |r| r[2]).unwrap_or(metrics::SIDEBAR_WIDTH) - 32.;
+    let available = rune::memo::layout_with("sidebar-footer", |r| r[2])
+        .unwrap_or_else(|| state.visible_sidebar_width())
+        - 32.0;
     let layout = footer_layout(&sources, available);
     if layout == UsageLayout::Wrapped {
         let mut rows = col().w_full().gap(2.);
@@ -1676,17 +1836,45 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .font(type_scale::sm())
                 .color(t.foreground_muted),
         );
-    Menu::new("sidebar-help-menu")
+    let mut menu = Menu::new("sidebar-help-menu")
         .label("ヘルプとサポート")
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopEnd)
         .min_width(280.0)
+        .group_label("ヘルプ")
+        .item(
+            MenuItem::new("キーボードショートカット")
+                .key("sidebar-help-shortcuts")
+                .icon(&icons::KEYBOARD)
+                .on_select(|state: &mut State| {
+                    set_open_menu(state, None);
+                    crate::diagnostics::open_shortcuts(state);
+                }),
+        )
+        .item(
+            MenuItem::new("新着情報")
+                .key("sidebar-help-changelog")
+                .icon(&icons::GIFT)
+                .on_select(|state: &mut State| {
+                    sidebar_actions::open_help_link(state, sidebar_actions::CHANGELOG_URL);
+                }),
+        )
+        .item(
+            MenuItem::new("診断を実行")
+                .key("sidebar-help-diagnostics")
+                .icon(&icons::ACTIVITY)
+                .on_select(|state: &mut State| {
+                    set_open_menu(state, None);
+                    crate::diagnostics::collect(state);
+                }),
+        )
+        .separator()
         .group_label("問題を報告")
         .item(
             MenuItem::new("Discord")
                 .key("sidebar-help-discord")
-                .icon(&icons::MESSAGE_CIRCLE)
+                .icon(&icons::DISCORD)
                 .on_select(|state: &mut State| {
                     sidebar_actions::open_help_link(state, sidebar_actions::DISCORD_URL);
                 }),
@@ -1694,21 +1882,39 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .item(
             MenuItem::new("GitHub Issueを作成")
                 .key("sidebar-help-github")
-                .icon(&icons::BUG)
+                .icon(&icons::GITHUB)
                 .on_select(|state: &mut State| {
                     sidebar_actions::open_help_link(state, sidebar_actions::GITHUB_ISSUE_URL);
                 }),
         )
         .separator()
-        .custom(version)
-        .on_close(|state: &mut State| set_open_menu(state, None))
+        .custom(version);
+    for (index, hint) in crate::diagnostics::host_versions(state)
+        .into_iter()
+        .enumerate()
+    {
+        menu = menu.custom(
+            row()
+                .key(format!("sidebar-help-host-version-{index}"))
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .child(
+                    text(hint)
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted)
+                        .truncate(),
+                ),
+        );
+    }
+    menu.on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
 }
 
 /// The hosts button: the hosts glyph with the daemon connection's status dot, labelled with the
 /// endpoint (or the reason it is down). As upstream's hosts button opens host management, it
 /// opens Settings on デーモン.
-fn connection_status(state: &State, t: &Theme) -> El {
+pub(super) fn connection_status(state: &State, t: &Theme) -> El {
     let label = state.connection.label();
     let dot = match state.connection {
         ConnectionStatus::Connected { .. } => t.status_dot_success,

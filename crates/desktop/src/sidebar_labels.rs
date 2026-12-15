@@ -85,6 +85,29 @@ fn online(state: &State) -> bool {
 fn assign(state: &mut State, label: WorkspaceLabelDefinition, assigned: bool, creating: bool) {
     let Some(menu) = &state.row_menu else { return };
     let id = menu.workspace_id.clone();
+    assign_workspace(state, id, label, assigned, creating);
+}
+
+pub(crate) fn choices<'a>(
+    state: &'a State,
+    workspace: &'a Workspace,
+) -> impl Iterator<Item = (&'a str, &'a WorkspaceLabelDefinition, bool)> {
+    state.labels.catalog.iter().map(move |(key, label)| {
+        let checked = workspace
+            .labels
+            .iter()
+            .any(|name| workspace_label_key(name) == *key);
+        (key.as_str(), label, checked)
+    })
+}
+
+pub(crate) fn assign_workspace(
+    state: &mut State,
+    id: String,
+    label: WorkspaceLabelDefinition,
+    assigned: bool,
+    creating: bool,
+) {
     let key = workspace_label_key(&label.name);
     if key.is_empty() || !online(state) || !state.labels.pending.insert((id.clone(), key.clone())) {
         return;

@@ -14,6 +14,7 @@ use paseo_plugin_ui::{
 use rune::{PointerPress, TextEdit};
 
 use crate::bridge::{BridgeCommand, BridgeEvent};
+pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
 use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
 use crate::sidebar_model::{
@@ -192,6 +193,9 @@ pub struct Workspace {
     pub archiving_at: Option<String>,
     /// The daemon's own status bucket (`status`).
     pub server_status: StatusBucket,
+    pub status_entered_at: Option<String>,
+    /// Only a missing field allows estimating the last prompt from loaded timelines.
+    pub last_user_message_at: paseo_protocol::OptionalNullable<String>,
     pub created_at: Option<String>,
     pub activity_at: Option<String>,
     pub diff_stat: Option<DiffStat>,
@@ -237,6 +241,7 @@ pub enum SettingsSection {
     General,
     /// 外観: the theme.
     Appearance,
+    Sidebar,
     Chat,
     Shortcuts,
     Notifications,
@@ -255,6 +260,7 @@ impl SettingsSection {
         match self {
             Self::General => "general",
             Self::Appearance => "appearance",
+            Self::Sidebar => "sidebar",
             Self::Chat => "chat",
             Self::Shortcuts => "shortcuts",
             Self::Notifications => "notifications",
@@ -351,6 +357,7 @@ pub enum ActiveTab {
 /// The shell's dropdown menus; at most one is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellMenu {
+    SidebarDisplay,
     /// The header's "…" workspace menu.
     Workspace,
     /// The tab bar's "+" new-tab menu.
@@ -504,6 +511,8 @@ pub struct EditorTarget {
 /// One row of the 履歴 list: an agent, archived or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
+    /// Placement and archive time for grouping command-center search hits.
+    pub archive: Option<ArchiveMetadata>,
     pub has_workspace_placement: bool,
     pub agent_id: String,
     pub workspace_id: Option<String>,
@@ -560,24 +569,6 @@ pub(crate) struct HistoryOpen {
     pub agent_id: String,
 
     pub deadline: std::time::Instant,
-}
-
-/// The 検索 quick switcher (upstream command center) while it is open.
-pub struct CommandCenter {
-    pub query: TextEdit,
-    /// The view can observe a changed result set through &State before the next key event.
-    pub active_key: std::cell::RefCell<Option<String>>,
-    pub following_first: bool,
-}
-
-impl Default for CommandCenter {
-    fn default() -> Self {
-        Self {
-            query: TextEdit::new(""),
-            active_key: Default::default(),
-            following_first: true,
-        }
-    }
 }
 
 /// A workspace row's context menu, opened by a secondary press (at its point) or its "…".
@@ -1059,6 +1050,7 @@ pub struct State {
     pub settings_section: SettingsSection,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
+    pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
     pub(crate) onboarding: Onboarding,
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
@@ -1067,6 +1059,8 @@ pub struct State {
     pub theme_preference: ThemePreference,
     /// Whether the left sidebar is shown (the titlebar toggle and ⌘B flip it).
     pub sidebar_open: bool,
+    /// Preview only. A cancelled drag leaves the saved preference untouched.
+    pub(crate) sidebar_drag_width: Option<f32>,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
     /// Workspace, source and current drop target during a horizontal tab drag.
@@ -1101,6 +1095,7 @@ pub struct State {
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
     pub server_info: Option<ServerInfoView>,
+    pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
@@ -1377,6 +1372,7 @@ impl Default for State {
             page: Page::Workspace,
             settings_section: SettingsSection::General,
             prefs: PreferenceStore::in_memory(),
+            sidebar_layout: Default::default(),
             onboarding: Onboarding::Pending,
             projects_loaded: false,
             settings: AppSettings::default(),
@@ -1384,6 +1380,7 @@ impl Default for State {
             applied_mono: None,
             theme_preference: ThemePreference::System,
             sidebar_open: true,
+            sidebar_drag_width: None,
             open_menu: None,
             switcher: None,
             layout: Default::default(),
@@ -1422,6 +1419,7 @@ impl Default for State {
             git_actions: BTreeMap::new(),
             editors: mock_editors(),
             server_info: None,
+            support: Default::default(),
             host_name: TextEdit::new(""),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
@@ -1862,10 +1860,10 @@ impl State {
                 .workspaces
                 .iter()
                 .find(|workspace| workspace.id == self.selected_workspace)
-                .or_else(|| self.workspaces.first())
+                .or_else(|| self.visible_workspaces().next())
             {
                 self.selected_workspace = workspace.id.clone();
-                self.selected_agent = self.first_workspace_agent(&workspace.id);
+                self.selected_agent = self.first_workspace_agent(&self.selected_workspace);
             } else {
                 self.selected_workspace.clear();
                 self.selected_agent.clear();
@@ -2208,6 +2206,14 @@ impl State {
         self.editors
             .iter()
             .filter(move |editor| editor.id != "xcode" || xcode)
+    }
+
+    /// Directory projections use this filter. Keep the full cache for active tabs,
+    /// in-flight operations and toggling visibility without another subscription.
+    pub(crate) fn visible_workspaces(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|w| self.sidebar_layout.show_background || !w.background)
     }
 
     pub fn selected_workspace(&self) -> Option<&Workspace> {
@@ -3241,6 +3247,34 @@ pub(crate) fn increment_plugin_counter(state: &mut State) {
         .push(PluginEvent::CounterIncremented { value, handled_by });
 }
 
+impl State {
+    /// Called during view construction, where Rune tracks changes to the root width.
+    pub(crate) fn sidebar_window_width() -> f32 {
+        rune::memo::layout_with("paseo-root", |r| r[2]).unwrap_or(f32::INFINITY)
+    }
+
+    /// View-only visibility. A narrow window temporarily overrides even a rename reveal.
+    pub(crate) fn sidebar_visible(&self) -> bool {
+        self.sidebar_visible_at(Self::sidebar_window_width())
+    }
+
+    pub(crate) fn sidebar_visible_at(&self, width: f32) -> bool {
+        self.page != Page::Settings
+            && ((self.sidebar_open && !self.focus_mode())
+                || crate::sidebar_rows::revealed_workspace(self).is_some())
+            && self.sidebar_width_at(width) > 0.0
+    }
+
+    pub(crate) fn visible_sidebar_width(&self) -> f32 {
+        self.sidebar_width_at(Self::sidebar_window_width())
+    }
+
+    fn sidebar_width_at(&self, width: f32) -> f32 {
+        let preferred = self.sidebar_drag_width.unwrap_or(self.sidebar_layout.width);
+        crate::sidebar_layout::visible_width(preferred, width)
+    }
+}
+
 /// Shows or hides the left sidebar.
 pub(crate) fn toggle_sidebar(state: &mut State) {
     if !state.focus_mode() {
@@ -3470,6 +3504,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
 
 pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) {
     state.settings = prefs.app_settings();
+    state.sidebar_layout = prefs.sidebar_layout();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.prefs = prefs;
     sync_theme(state);

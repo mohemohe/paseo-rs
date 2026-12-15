@@ -2421,7 +2421,9 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
     for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0] {
         let mut state = State::default();
         stream_selected(&mut state);
-        let window = width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
+        // Isolate toolbar breakpoints from the sidebar's adaptive width.
+        state.sidebar_open = false;
+        let window = width + 32.0;
         let mut rt = Runtime::new(state, view, (window, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -2436,7 +2438,7 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
         assert_eq!(rect("composer-box")[2], width, "{row:?}");
         assert_eq!(rt.find("composer-context").is_some(), row[2] >= 128.0);
         if width == 68.0 {
-            // Rune's 420 pt window minimum leaves less than three buttons can occupy.
+            // This synthetic width leaves less space than three buttons occupy.
             assert_eq!(row[2], 48.0);
             continue;
         }
@@ -2503,7 +2505,8 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
 fn folded_effort_is_disabled_while_loading() {
     let (mut state, _received) = live_state();
     state.compose.catalog = None;
-    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    state.sidebar_open = false;
+    let mut rt = Runtime::new(state, view, (212.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt.click("composer-model");
@@ -2518,7 +2521,8 @@ fn folded_settings_without_a_model_catalogue_still_offer_mode_and_features() {
     let workspace = state.selected_workspace.clone();
     let agent = state.selected_agent.clone();
     state.agent_mut(&workspace, &agent).unwrap().config.provider = "other".to_owned();
-    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    state.sidebar_open = false;
+    let mut rt = Runtime::new(state, view, (212.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt.click("composer-model");

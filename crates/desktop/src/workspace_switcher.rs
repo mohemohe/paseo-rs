@@ -14,11 +14,11 @@ pub(crate) struct Session {
 }
 
 fn eligible(w: &Workspace) -> bool {
-    !w.background && w.archiving_at.is_none()
+    w.archiving_at.is_none()
 }
 
 pub(crate) fn candidates(state: &State) -> Vec<String> {
-    let mut available: Vec<_> = state.workspaces.iter().filter(|w| eligible(w)).collect();
+    let mut available: Vec<_> = state.visible_workspaces().filter(|w| eligible(w)).collect();
     available.sort_by_cached_key(|w| {
         (
             std::cmp::Reverse(w.activity_at.as_deref().and_then(iso_millis)),
@@ -81,7 +81,10 @@ pub(crate) fn modifiers(state: &mut State, mods: Mods, _: &mut Tx) {
         return;
     };
     let id = &session.ids[session.index];
-    if state.command_center.is_none() && state.workspaces.iter().any(|w| w.id == *id && eligible(w))
+    if state.command_center.is_none()
+        && state
+            .visible_workspaces()
+            .any(|w| w.id == *id && eligible(w))
     {
         sidebar_actions::open_workspace(state, id);
     }
@@ -100,7 +103,7 @@ pub(crate) fn hud(state: &State, t: &Theme) -> Option<El> {
         .fill(t.surface1)
         .border(1.0, t.border);
     for (i, id) in session.ids.iter().enumerate() {
-        let Some(w) = state.workspaces.iter().find(|w| w.id == *id) else {
+        let Some(w) = state.visible_workspaces().find(|w| w.id == *id) else {
             continue;
         };
         card.push_child(

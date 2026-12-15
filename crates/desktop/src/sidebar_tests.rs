@@ -4,7 +4,8 @@
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use crate::bridge::BridgeCommand;
-use crate::sidebar_actions::{self, CommandResult};
+use crate::command_center::{self, CommandResult, CommandTab};
+use crate::sidebar_actions;
 use crate::sidebar_model::{StatusBucket, effective_status, sidebar_groups};
 use crate::state::{
     ActiveTab, ConnectionStatus, GitAction, GitActionStatus, HistoryState, MockOutgoingAction,
@@ -347,6 +348,7 @@ fn history_lists_agents_including_archived_ones() {
 
 fn history_fixture(id: &str) -> crate::state::HistoryEntry {
     crate::state::HistoryEntry {
+        archive: None,
         has_workspace_placement: false,
         agent_id: id.into(),
         title: id.into(),
@@ -752,26 +754,28 @@ fn command_center_filters_and_moves_with_the_keyboard() {
             .map(|center| center.query.text.as_str()),
         Some("libesim")
     );
-    let results = sidebar_actions::command_results(&rt.state);
+    let results = command_center::command_results(&rt.state);
     assert_eq!(
         results,
         [
             CommandResult::Workspace {
                 workspace_id: "ws-libesim-317".to_owned(),
                 title: "Implement LIBESIM-317 tenant isolation".to_owned(),
-                subtitle: "libesim".to_owned(),
+                subtitle: "libesim · feature/libesim-317-tenant-isolation".to_owned(),
+                agent: None,
             },
             CommandResult::Workspace {
                 workspace_id: "ws-libesim-318".to_owned(),
                 title: "Implement LIBESIM-318 PGP key rotation".to_owned(),
-                subtitle: "libesim".to_owned(),
+                subtitle: "libesim · feature/libesim-318-pgp-key-rotation".to_owned(),
+                agent: None,
             },
         ]
     );
     press(&mut rt, Key::Down);
     press(&mut rt, Key::Down);
     assert_eq!(
-        sidebar_actions::active_command_index(&rt.state, &results),
+        command_center::active_command_index(&rt.state, &results),
         Some(0),
         "wraps"
     );
@@ -806,11 +810,11 @@ fn insert_first_match(rt: &mut Runtime<State>) {
         workspace.id = "ws-inserted".into();
         workspace.title = Some("LIBESIM inserted".into());
         workspace.agents.clear();
-        workspace.pinned_at = Some("2026-12-14T00:00:00Z".into());
+        workspace.activity_at = Some("2026-12-14T00:00:00Z".into());
         state.workspaces.push(workspace);
     });
     rt.frame(1.0 / 60.0);
-    let results = sidebar_actions::command_results(&rt.state);
+    let results = command_center::command_results(&rt.state);
     assert_eq!(results[0].key(), "command-center-workspace-ws-inserted");
 }
 
@@ -850,9 +854,9 @@ fn command_center_enter_ignores_removed_highlight_before_repaint() {
         let before = rt.state.selected_workspace.clone();
         let key = format!("command-center-workspace-{removed}");
         assert_eq!(highlighted_command(&rt), Some(key.clone()));
-        rt.update(|state, _| {
+        rt.update(|state, tx| {
             state.workspaces.retain(|w| w.id != removed);
-            sidebar_actions::choose_active_command(state);
+            command_center::choose_active_command(state, tx);
         });
         assert_eq!(rt.state.selected_workspace, before);
         assert_eq!(highlighted_command(&rt), Some(key));
@@ -1301,6 +1305,22 @@ fn help_button_opens_the_help_menu_and_its_links() {
             .any(|element| element.text.as_deref() == Some(version.as_str())),
         "the app version is shown"
     );
+    let menu = rt.elements();
+    let positions = [
+        ("sidebar-help-shortcuts", "キーボードショートカット"),
+        ("sidebar-help-changelog", "新着情報"),
+        ("sidebar-help-diagnostics", "診断を実行"),
+        ("sidebar-help-discord", "Discord"),
+        ("sidebar-help-github", "GitHub Issueを作成"),
+    ]
+    .map(|(key, label)| {
+        assert!(
+            menu.iter().any(|el| el.text.as_deref() == Some(label)),
+            "{label}"
+        );
+        rt.find(key).expect(key).1
+    });
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     rt.click("sidebar-help-discord");
     assert_eq!(rt.state.open_menu, None);
     assert_eq!(
@@ -1319,11 +1339,53 @@ fn help_button_opens_the_help_menu_and_its_links() {
         })
     );
 
+    rt.click("sidebar-help");
+    rt.click("sidebar-help-changelog");
+    assert_eq!(
+        rt.state.outgoing_actions.last(),
+        Some(&MockOutgoingAction::ExternalUrlRequested {
+            url: sidebar_actions::CHANGELOG_URL.to_owned(),
+        })
+    );
+
     // A second press on the trigger closes the menu again.
     rt.click("sidebar-help");
     rt.click("sidebar-help");
     assert_eq!(rt.state.open_menu, None);
     assert!(rt.find("sidebar-help-discord").is_none());
+
+    use crate::diagnostics::Dialog;
+    rt.click("sidebar-help");
+    rt.click("sidebar-help-shortcuts");
+    assert_eq!(rt.state.open_menu, None);
+    assert_eq!(rt.state.support.dialog, Some(Dialog::Shortcuts));
+    let dialog = rt.elements();
+    for (_, label, keys) in crate::shortcuts::help_rows() {
+        assert!(
+            dialog.iter().any(|el| el.text.as_deref() == Some(label)),
+            "{label}"
+        );
+        assert!(
+            dialog
+                .iter()
+                .any(|el| el.text.as_deref() == Some(keys.as_str())),
+            "{keys}"
+        );
+    }
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.support.dialog, None);
+    rt.click("sidebar-help");
+    rt.click("sidebar-help-diagnostics");
+    assert_eq!(rt.state.open_menu, None);
+    assert_eq!(rt.state.support.dialog, Some(Dialog::Diagnostics));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.click("diagnostics-retry");
+    let report = crate::diagnostics::report_text(&rt.state);
+    rt.click("diagnostics-copy");
+    assert_eq!(clipboard.text().as_deref(), Some(&report));
+    rt.click("support-close");
+    assert_eq!(rt.state.support.dialog, None);
 }
 
 #[test]
@@ -1765,4 +1827,366 @@ fn usage_long_report_list_scrolls_below_options() {
     rt.frame(0.0);
     assert_eq!(rt.scroll_at_bottom("usage-report-scroll"), Some(true));
     assert_eq!(rt.find("usage-remaining"), Some(options));
+}
+
+#[test]
+fn directory_fallback_skips_hidden_background_workspaces() {
+    let mut state = State::default();
+    let mut rows = state.workspaces[..2].to_vec();
+    rows[0].background = true;
+    state.selected_workspace.clear();
+    state.replace_live_workspaces(rows.clone());
+    assert_eq!(state.selected_workspace, rows[1].id);
+    rows.pop();
+    state.replace_live_workspaces(rows.clone());
+    assert!(state.selected_workspace.is_empty());
+    state.sidebar_layout.show_background = true;
+    state.replace_live_workspaces(rows.clone());
+    assert_eq!(state.selected_workspace, rows[0].id);
+}
+
+#[test]
+fn command_center_tabs_and_settings_navigation() {
+    let mut state = State::default();
+    crate::state::open_settings(&mut state);
+    state.workspaces[1].background = true;
+    let mut rt = runtime(state);
+    rt.key(command('k'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("command-center").is_some());
+    let results = command_center::command_results(&rt.state);
+    assert!(
+        results[3..]
+            .iter()
+            .all(|r| matches!(r, CommandResult::Action(_)))
+    );
+    assert_eq!(
+        results[..3]
+            .iter()
+            .map(CommandResult::key)
+            .collect::<Vec<_>>(),
+        [
+            "command-center-workspace-ws-awayuki-spec",
+            "command-center-workspace-ws-awayuki-main",
+            "command-center-workspace-ws-dotfiles",
+        ]
+    );
+    assert_eq!(results[3].key(), "command-center-action-new-workspace");
+    press(&mut rt, Key::Tab);
+    assert_eq!(
+        rt.state.command_center.as_ref().unwrap().tab,
+        CommandTab::Workspaces
+    );
+    assert!(
+        command_center::command_results(&rt.state)
+            .iter()
+            .all(|r| matches!(r, CommandResult::Workspace { .. }))
+    );
+    rt.click("command-center-tab-all");
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.command_center.as_ref().unwrap().tab,
+        CommandTab::Actions
+    );
+    let actions = command_center::command_results(&rt.state);
+    assert!(
+        actions
+            .iter()
+            .all(|r| matches!(r, CommandResult::Action(_)))
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|r| r.key() == "command-center-action-toggle-sidebar")
+    );
+    press(&mut rt, Key::Tab);
+    type_text(&mut rt, "awayuki review");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.page, Page::Workspace);
+    assert_eq!(rt.state.selected_agent, "agent-review");
+}
+
+#[test]
+fn command_center_rename_reveals_the_selected_row() {
+    let mut state = State::default();
+    state.sidebar_open = false;
+    state.toggle_focus_mode();
+    state.toggle_sidebar_section(&crate::sidebar_layout::Section::Pinned);
+    state.toggle_sidebar_section(&crate::sidebar_layout::Section::Workspaces);
+    state.workspaces[0].background = true;
+    let saved = state.prefs.sidebar_layout();
+    let key = format!("workspace-rename-{}", state.selected_workspace);
+    let mut rt = runtime(state);
+    rt.key(command('k'));
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "rename workspace");
+    press(&mut rt, Key::Enter);
+    assert!(rt.find(&key).is_some());
+    assert!(rt.state.focus_mode());
+    assert!(!rt.state.sidebar_open);
+    assert_eq!(rt.state.sidebar_layout, saved);
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("navigation-pane").is_none());
+    assert!(rt.state.focus_mode());
+    assert_eq!(rt.state.prefs.sidebar_layout(), saved);
+}
+
+#[test]
+fn command_center_sublists_clear_query_and_return_to_root() {
+    let mut rt = runtime(State::default());
+    rt.key(command('k'));
+    rt.frame(1.0 / 60.0);
+    for key in [Key::Escape, Key::Backspace] {
+        type_text(&mut rt, "change theme");
+        press(&mut rt, Key::Enter);
+        let center = rt.state.command_center.as_ref().unwrap();
+        assert_eq!(center.sublist, Some(command_center::Sublist::Themes));
+        assert!(center.query.text.is_empty());
+        type_text(&mut rt, "d");
+        if key == Key::Backspace {
+            press(&mut rt, Key::Backspace);
+            assert!(rt.state.command_center.as_ref().unwrap().sublist.is_some());
+        }
+        press(&mut rt, key);
+        let center = rt.state.command_center.as_ref().unwrap();
+        assert!(center.sublist.is_none());
+        assert!(center.query.text.is_empty());
+    }
+}
+
+#[test]
+fn command_center_history_debounces_groups_and_restores_independently() {
+    use crate::bridge::WorkspaceAction;
+    use crate::command_center::{ArchiveMetadata, command_query_changed, command_results};
+    use std::time::Instant;
+
+    let (mut state, received) = live_state();
+    state.page = Page::Settings;
+    state.history_controls.request = Some("page".into());
+    command_center::toggle_command_center(&mut state);
+    state.command_center.as_mut().unwrap().query = rune::TextEdit::new("needle");
+    command_query_changed(&mut state, &mut rune::Tx::default());
+    let mut tx = rune::Tx::default();
+    sidebar_actions::poll_history(&mut state, &mut tx);
+    assert!(state.command_center.as_ref().unwrap().history.due.is_none());
+    assert!(received.try_recv().is_err());
+
+    state.history_controls.search_supported = true;
+    let search = |state: &mut State, text: &str| {
+        let started = Instant::now();
+        state.command_center.as_mut().unwrap().query = rune::TextEdit::new(text);
+        command_query_changed(state, &mut rune::Tx::default());
+        let history = &mut state.command_center.as_mut().unwrap().history;
+        assert!(history.due.unwrap() >= started + std::time::Duration::from_millis(200));
+        history.due = Some(Instant::now());
+        assert!(sidebar_actions::poll_history(
+            state,
+            &mut rune::Tx::default()
+        ));
+        let Ok(BridgeCommand::FetchHistoryPage(query)) = received.try_recv() else {
+            panic!("expected archive search");
+        };
+        assert_eq!(query.search.as_deref(), Some(text.trim()));
+        assert_eq!(
+            query.archived_only,
+            state.row_actions.archived_agents_filter
+        );
+        query.request_id
+    };
+    let entry = |agent: &str, workspace: &str, day: u8| {
+        let mut entry = history_fixture(agent);
+        entry.workspace_id = Some(workspace.into());
+        entry.has_workspace_placement = true;
+        entry.archive = Some(ArchiveMetadata {
+            at: format!("2026-12-{day:02}T00:00:00Z"),
+            name: Some(workspace.into()),
+            project: "project".into(),
+            branch: Some("main".into()),
+        });
+        entry
+    };
+    let stale = search(&mut state, "first");
+    state.command_center.as_mut().unwrap().query = rune::TextEdit::new("zz-debouncing");
+    command_query_changed(&mut state, &mut tx);
+    sidebar_actions::finish_history(&mut state, &stale, vec![entry("late", "late", 5)], None);
+    assert!(command_results(&state).is_empty());
+    assert!(received.try_recv().is_err());
+    state.row_actions.archived_agents_filter = true;
+    let current = search(&mut state, "  needle  ");
+    sidebar_actions::finish_history(&mut state, &stale, vec![entry("old", "stale", 4)], None);
+    assert!(command_results(&state).is_empty());
+    let mut detached = entry("detached", "missing", 5);
+    detached.has_workspace_placement = false;
+    let entries = vec![
+        detached,
+        entry("first", "one", 1),
+        entry("second", "two", 2),
+        entry("third", "one", 3),
+        entry("active", &state.workspaces[0].id, 4),
+        history_fixture("unplaced"),
+    ];
+    sidebar_actions::finish_history(&mut state, &current, entries, Some("unused".into()));
+    assert!(received.try_recv().is_err());
+    assert_eq!(state.history_controls.request.as_deref(), Some("page"));
+    let results = command_results(&state);
+    assert!(matches!(results.as_slice(), [
+        CommandResult::Archived { workspace_id, entry, .. },
+        CommandResult::Archived { workspace_id: other, .. },
+    ] if workspace_id == "one" && entry.agent_id == "third" && other == "two"));
+    command_center::run_command(&mut state, &results[0], &mut tx);
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::WorkspaceAction(WorkspaceAction::Undo { workspace_id })) if workspace_id == "one"
+    ));
+    let mut restored = state.workspaces[0].clone();
+    restored.id = "one".into();
+    restored.agents.truncate(1);
+    restored.agents[0].id = "third".into();
+    state.workspaces.push(restored);
+    sidebar_actions::history_workspace_restored(&mut state, "one", None);
+    assert_eq!(state.page, Page::Workspace);
+    assert_eq!(state.selected_workspace, "one");
+    assert_eq!(state.selected_agent, "third");
+    assert_eq!(state.history_controls.request.as_deref(), Some("page"));
+}
+
+fn palette_archive(agent: &str, workspace: &str, day: u8) -> crate::state::HistoryEntry {
+    let mut row = history_fixture(agent);
+    row.workspace_id = Some(workspace.into());
+    row.has_workspace_placement = true;
+    row.archive = Some(command_center::ArchiveMetadata {
+        at: format!("2026-12-{day:02}T00:00:00Z"),
+        name: Some(workspace.into()),
+        project: "project".into(),
+        branch: None,
+    });
+    row
+}
+
+fn start_archive_palette(state: &mut State) {
+    state.history_controls.search_supported = true;
+    command_center::toggle_command_center(state);
+    state.command_center.as_mut().unwrap().query = rune::TextEdit::new("zz-archive");
+    command_center::command_query_changed(state, &mut rune::Tx::default());
+}
+
+#[test]
+fn unnamed_archive_uses_cwd_folder_and_can_be_restored() {
+    let (mut state, _received) = live_state();
+    start_archive_palette(&mut state);
+    let mut row = palette_archive("old", "unnamed", 1);
+    row.archive.as_mut().unwrap().name = None;
+    row.has_workspace_placement = false;
+    row.cwd = "/projects/folder/".into();
+    state.command_center.as_mut().unwrap().history.finish(vec![row]);
+    let results = command_center::command_results(&state);
+    assert!(matches!(results.as_slice(), [
+        CommandResult::Archived { title, .. }
+    ] if title == "folder"));
+    command_center::run_command(&mut state, &results[0], &mut rune::Tx::default());
+    assert_eq!(state.history_controls.reopening.unwrap().agent_id, "old");
+}
+
+#[test]
+fn archive_replacement_retains_selection_and_enter_uses_rendered_agent() {
+    let (mut state, _received) = live_state();
+    start_archive_palette(&mut state);
+    state.command_center.as_mut().unwrap().history.finish(vec![
+        palette_archive("old", "selected", 1),
+        palette_archive("other", "other", 4),
+    ]);
+    let rendered = command_center::command_results(&state);
+    state.command_center.as_ref().unwrap().remember_targets(&rendered);
+    command_center::move_command_selection(&mut state, 1);
+    state.command_center.as_mut().unwrap().history.finish(vec![
+        palette_archive("new", "selected", 3),
+    ]);
+    let updated = command_center::command_results(&state);
+    assert_eq!(command_center::active_command_index(&state, &updated), Some(1));
+    assert!(matches!(&updated[1], CommandResult::Archived { entry, .. } if entry.agent_id == "new"));
+    command_center::choose_active_command(&mut state, &mut rune::Tx::default());
+    assert_eq!(state.history_controls.reopening.unwrap().agent_id, "old");
+}
+
+#[test]
+fn mixed_archive_pages_keep_selection_and_stop_at_five() {
+    use crate::command_center::{active_command_index, command_results};
+
+    let (mut state, received) = live_state();
+    state.history_controls.search_supported = true;
+    state.row_actions.archived_agents_filter = false;
+    command_center::toggle_command_center(&mut state);
+    let mut tx = rune::Tx::default();
+    let start = |state: &mut State, text: &str, tx: &mut rune::Tx| {
+        state.command_center.as_mut().unwrap().query = rune::TextEdit::new(text);
+        command_center::command_query_changed(state, tx);
+        state.command_center.as_mut().unwrap().history.due = Some(std::time::Instant::now());
+        assert!(command_center::poll_command_history(state, tx));
+    };
+    let receive = || {
+        let Ok(BridgeCommand::FetchHistoryPage(query)) = received.try_recv() else {
+            panic!("missing mixed history request");
+        };
+        assert!(!query.archived_only);
+        query
+    };
+    let archive = |id: &str, day: u8| palette_archive(id, id, day);
+    start(&mut state, "zz-mixed", &mut tx);
+    let mut cursor = None;
+    let mut previous = String::new();
+    for page in 1..=5 {
+        let query = receive();
+        assert_eq!(query.search.as_deref(), Some("zz-mixed"));
+        assert_eq!(query.cursor, cursor);
+        assert_ne!(query.request_id, previous);
+        previous = query.request_id;
+        cursor = Some(format!("page-{page}"));
+        let rows = match page {
+            1 => vec![archive("older", 1)],
+            2 => vec![archive("newer", 2)],
+            _ => Vec::new(),
+        };
+        sidebar_actions::finish_history(&mut state, &previous, rows, cursor.clone());
+        let results = command_results(&state);
+        if page == 1 {
+            assert_eq!(results.len(), 1);
+            command_center::move_command_selection(&mut state, 1);
+        } else {
+            assert_eq!(results.len(), 2);
+            assert_eq!(active_command_index(&state, &results), Some(1));
+        }
+    }
+    assert!(received.try_recv().is_err());
+
+    start(&mut state, "zz-limit", &mut tx);
+    let mut active = history_fixture("active");
+    active.archived = false;
+    sidebar_actions::finish_history(&mut state, &receive().request_id, vec![active], Some("a".into()));
+    let rows = (0..200).map(|_| archive("same", 3)).collect();
+    sidebar_actions::finish_history(&mut state, &receive().request_id, rows, Some("b".into()));
+    assert_eq!(command_results(&state).len(), 1);
+    assert!(received.try_recv().is_err());
+
+    start(&mut state, "zz-old", &mut tx);
+    sidebar_actions::finish_history(&mut state, &receive().request_id, vec![], Some("c".into()));
+    let stale = receive();
+    start(&mut state, "zz-current", &mut tx);
+    let current = receive();
+    sidebar_actions::finish_history(
+        &mut state,
+        &stale.request_id,
+        vec![archive("late", 4)],
+        Some("d".into()),
+    );
+    assert!(command_results(&state).is_empty());
+    sidebar_actions::finish_history(&mut state, &current.request_id, vec![archive("ok", 5)], None);
+    assert_eq!(command_results(&state).len(), 1);
+    assert!(received.try_recv().is_err());
 }

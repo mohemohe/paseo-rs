@@ -25,10 +25,10 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
         "モックデータ"
     };
     let agents: usize = state
-        .workspaces
-        .iter()
-        .map(|workspace| workspace.agents.len())
-        .sum();
+        .visible_workspaces()
+        .flat_map(|workspace| &workspace.agents)
+        .filter(|a| state.sidebar_layout.show_background || !a.background)
+        .count();
     page("settings-daemon", "デーモン", None, t)
         .child(
             section("settings-connection-section", "接続", t).child(card(
@@ -79,7 +79,7 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                         None,
                         Some(value_text(
                             "settings-workspace-count",
-                            state.workspaces.len().to_string(),
+                            state.visible_workspaces().count().to_string(),
                             t,
                         )),
                         t,

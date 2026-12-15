@@ -220,6 +220,10 @@ pub fn effective_status(workspace: &Workspace) -> StatusBucket {
     if workspace.server_status != StatusBucket::Done {
         return workspace.server_status;
     }
+    latest_root(workspace).map_or(StatusBucket::Done, agent_bucket)
+}
+
+pub(crate) fn latest_root(workspace: &Workspace) -> Option<&AgentSession> {
     let mut latest: Option<(i64, &AgentSession)> = None;
     for agent in &workspace.agents {
         if agent.background || agent.subagent {
@@ -230,7 +234,7 @@ pub fn effective_status(workspace: &Workspace) -> StatusBucket {
             latest = Some((at, agent));
         }
     }
-    latest.map_or(StatusBucket::Done, |(_, agent)| agent_bucket(agent))
+    latest.map(|(_, agent)| agent)
 }
 
 /// A project known to the daemon, with or without workspaces (`emptyProjects`, `project.list`).
@@ -331,9 +335,20 @@ pub fn sidebar_groups<'a>(
     workspaces: &'a [Workspace],
     projects: &[ProjectInfo],
 ) -> SidebarGroups<'a> {
+    groups_with_background(workspaces, projects, false)
+}
+
+pub(crate) fn groups_with_background<'a>(
+    workspaces: &'a [Workspace],
+    projects: &[ProjectInfo],
+    show_background: bool,
+) -> SidebarGroups<'a> {
     let mut pinned = Vec::new();
     let mut groups: Vec<ProjectGroup<'a>> = Vec::new();
-    for workspace in workspaces.iter().filter(|workspace| !workspace.background) {
+    for workspace in workspaces
+        .iter()
+        .filter(|workspace| show_background || !workspace.background)
+    {
         let key = project_key(workspace);
         let index = match groups.iter().position(|group| group.key == key) {
             Some(index) => index,
@@ -397,7 +412,7 @@ pub fn sidebar_groups<'a>(
     }
 }
 
-fn compare_created_desc(left: &Workspace, right: &Workspace) -> Ordering {
+pub(crate) fn compare_created_desc(left: &Workspace, right: &Workspace) -> Ordering {
     let left_at = left.created_at.as_deref().and_then(iso_millis);
     let right_at = right.created_at.as_deref().and_then(iso_millis);
     right_at.cmp(&left_at).then_with(|| left.id.cmp(&right.id))
