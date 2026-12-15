@@ -1060,8 +1060,10 @@ impl DirectoryState {
                 return false;
             }
             let base = descriptor_facts(workspace).git;
-            projected_git(workspace, base, previous)
-                != projected_git(workspace, base, next.as_ref())
+            previous.and_then(|c| c.forge_host.as_ref())
+                != next.as_ref().and_then(|c| c.forge_host.as_ref())
+                || projected_git(workspace, base, previous)
+                    != projected_git(workspace, base, next.as_ref())
         });
         if let Some(facts) = next {
             self.checkouts.insert(status.cwd.clone(), facts);
@@ -4746,18 +4748,34 @@ async fn fetch_plugin_catalog_control_event(
     })
 }
 
-fn forge_auth_guidance(forge: Option<&str>, state: Option<&str>) -> Option<&'static str> {
-    Some(match (forge, state?) {
-        (Some("gitlab"), "unauthenticated") => "glab auth login で GitLab にログインしてください。",
-        (Some("gitlab"), "cli_missing") => "GitLab CLI (glab) をインストールしてください。",
-        (Some("github"), "unauthenticated") => "gh auth login で GitHub にログインしてください。",
-        (Some("github"), "cli_missing") => "GitHub CLI (gh) をインストールしてください。",
-        (_, "unauthenticated") => "リポジトリのホスティングサービスにログインしてください。",
-        (_, "cli_missing") => {
-            "リポジトリのホスティングサービス用の CLI をインストールしてください。"
+fn forge_auth_guidance(
+    forge: Option<&str>,
+    state: Option<&str>,
+    host: Option<&str>,
+) -> Option<String> {
+    Some(
+        match (forge, state?) {
+            (Some("gitlab"), "unauthenticated") => {
+                if let Some(host) = host.filter(|h| !h.is_empty()) {
+                    return Some(format!(
+                        "glab auth login --hostname {host} で GitLab にログインしてください。"
+                    ));
+                }
+                "glab auth login で GitLab にログインしてください。"
+            }
+            (Some("gitlab"), "cli_missing") => "GitLab CLI (glab) をインストールしてください。",
+            (Some("github"), "unauthenticated") => {
+                "gh auth login で GitHub にログインしてください。"
+            }
+            (Some("github"), "cli_missing") => "GitHub CLI (gh) をインストールしてください。",
+            (_, "unauthenticated") => "リポジトリのホスティングサービスにログインしてください。",
+            (_, "cli_missing") => {
+                "リポジトリのホスティングサービス用の CLI をインストールしてください。"
+            }
+            _ => return None,
         }
-        _ => return None,
-    })
+        .to_owned(),
+    )
 }
 
 fn decode_plugin_search(
@@ -4778,19 +4796,33 @@ fn decode_plugin_search(
 }
 
 #[test]
+fn only_gitlab_login_targets_the_checkout_host() {
+    let login = |forge| {
+        forge_auth_guidance(
+            Some(forge),
+            Some("unauthenticated"),
+            Some("gitlab.acme.com"),
+        )
+        .unwrap()
+    };
+    assert!(login("gitlab").starts_with("glab auth login --hostname gitlab.acme.com "));
+    assert!(!login("github").contains("--hostname"));
+}
+
+#[test]
 fn forge_guidance_distinguishes_providers_and_unknown_hosts() {
     for (state, command) in [
         ("unauthenticated", "glab auth login"),
         ("cli_missing", "glab"),
     ] {
-        let guidance = |forge| forge_auth_guidance(forge, Some(state)).unwrap();
+        let guidance = |forge| forge_auth_guidance(forge, Some(state), None).unwrap();
         assert!(guidance(Some("gitlab")).contains(command));
         assert!(guidance(Some("github")).contains("GitHub"));
         assert_eq!(guidance(None), guidance(Some("other")));
         assert!(!guidance(None).contains("GitHub"));
     }
     assert_eq!(
-        forge_auth_guidance(Some("gitlab"), Some("authenticated")),
+        forge_auth_guidance(Some("gitlab"), Some("authenticated"), None),
         None
     );
 }
@@ -4823,7 +4855,7 @@ fn plugin_search_applies_item_defaults_before_deserialization() {
 
 async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result<Items, String> {
     match search {
-        Search::Forge(request, forge) => {
+        Search::Forge(request, forge, host) => {
             let response = client
                 .forge_search(request)
                 .await
@@ -4833,8 +4865,10 @@ async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result
                 .iter()
                 .find_map(|item| item.forge.as_deref())
                 .or(forge.as_deref());
-            if let Some(message) = forge_auth_guidance(provider, response.auth_state.as_deref()) {
-                return Err(message.into());
+            if let Some(message) =
+                forge_auth_guidance(provider, response.auth_state.as_deref(), host.as_deref())
+            {
+                return Err(message);
             }
             if let Some(error) = response.error.into_option() {
                 return Err(error);
@@ -6380,6 +6414,11 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 name: workspace.name.clone(),
                 project_name: facts.project_name,
                 forge: workspace.forge.clone(),
+                forge_host: directory
+                    .checkouts
+                    .get(&workspace.workspace_directory)
+                    .and_then(|c| c.forge_host.clone())
+                    .or_else(|| workspace.forge_web.as_ref().map(|web| web.host.clone())),
                 git_project: workspace.project_kind == paseo_protocol::workspace::ProjectKind::Git,
                 project_id: workspace.project_id.clone(),
                 project_root_path: workspace.project_root_path.clone(),

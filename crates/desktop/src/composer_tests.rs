@@ -4385,6 +4385,36 @@ fn pick_plugin_task(state: &mut State, received: &Receiver<BridgeCommand>, id: &
 }
 
 #[test]
+fn plugin_picker_removes_a_restored_queue_attachment() {
+    let (mut state, received) = live_state();
+    let key = state.selected_composer_key().unwrap();
+    pick_plugin_task(&mut state, &received, "tasks", "Tasks");
+    let AttachmentKind::Restored { value, .. } = state
+        .compose
+        .attachments
+        .remove(&key)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .kind
+    else {
+        panic!("expected a plugin attachment");
+    };
+    let mut item = queue_item(1);
+    item.attachments = Some(vec![*value]);
+    let agent = state.selected_agent.clone();
+    state.restore_queued(&agent, item);
+    pick_plugin_task(&mut state, &received, "tasks", "Tasks");
+    assert!(
+        state
+            .compose
+            .attachments
+            .get(&key)
+            .is_none_or(Vec::is_empty)
+    );
+}
+
+#[test]
 fn plugin_picker_distinguishes_sources_with_identical_titles_and_items() {
     let (mut state, received) = live_state();
     let key = state.selected_composer_key().unwrap();
@@ -4467,6 +4497,7 @@ fn plus_menu_opens_forge_search_and_discards_superseded_results() {
         .unwrap();
     workspace.path = "/checkout".into();
     workspace.forge = Some("gitlab".into());
+    workspace.forge_host = Some("gitlab.acme.com".into());
     let cwd = format!("{}/subdir", workspace.path);
     let id = state.selected_agent.clone();
     state.agent_by_id_mut(&id).unwrap().config.cwd = cwd.clone();
@@ -4480,7 +4511,8 @@ fn plus_menu_opens_forge_search_and_discards_superseded_results() {
     let request = drain(&received)
         .into_iter()
         .find_map(|command| match command {
-            BridgeCommand::SearchAttachments(search::Search::Forge(r, forge)) => {
+            BridgeCommand::SearchAttachments(search::Search::Forge(r, forge, host)) => {
+                assert_eq!(host.as_deref(), Some("gitlab.acme.com"));
                 assert_eq!(forge.as_deref(), Some("gitlab"));
                 Some(r)
             }

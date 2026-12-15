@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Search {
-    Forge(ForgeSearchRequest, Option<String>),
+    Forge(ForgeSearchRequest, Option<String>, Option<String>),
     Plugin {
         plugin_id: String,
         method: String,
@@ -18,7 +18,7 @@ pub enum Search {
 impl Search {
     pub(crate) fn id(&self) -> &str {
         match self {
-            Self::Forge(r, _) => &r.request_id,
+            Self::Forge(r, ..) => &r.request_id,
             Self::Plugin { request_id, .. } => request_id,
         }
     }
@@ -105,21 +105,24 @@ fn dispatch(state: &mut State) {
     let request_id = paseo_client::new_request_id();
     r.pending = Some(request_id.clone());
     let search = match &r.source {
-        Source::Forge(cwd) => Search::Forge(
-            ForgeSearchRequest {
-                cwd: cwd.clone(),
-                query,
-                limit: Some(20),
-                kinds: None,
-                request_id,
-            },
-            state
+        Source::Forge(cwd) => {
+            let workspace = state
                 .workspaces
                 .iter()
                 .filter(|w| !w.path.is_empty() && std::path::Path::new(cwd).starts_with(&w.path))
-                .max_by_key(|w| w.path.len())
-                .and_then(|w| w.forge.clone()),
-        ),
+                .max_by_key(|w| w.path.len());
+            Search::Forge(
+                ForgeSearchRequest {
+                    cwd: cwd.clone(),
+                    query,
+                    limit: Some(20),
+                    kinds: None,
+                    request_id,
+                },
+                workspace.and_then(|w| w.forge.clone()),
+                workspace.and_then(|w| w.forge_host.clone()),
+            )
+        }
         Source::Plugin(plugin_id, source) => Search::Plugin {
             plugin_id: plugin_id.clone(),
             method: source.method.clone(),
@@ -189,8 +192,22 @@ impl Resources {
                         },
                     ) => {
                         meta.provider == *id
-                            && source_id.as_ref() == Some(&source.id)
                             && meta.id == items.get(index)?.id
+                            && match source_id {
+                                Some(saved) => saved == &source.id,
+                                // Queued messages only retain the provider label on the wire.
+                                None => {
+                                    meta.provider_label == source.title
+                                        && !state
+                                            .plugin_runtime_snapshots
+                                            .iter()
+                                            .filter(|plugin| plugin.plugin_id == *id)
+                                            .flat_map(|plugin| &plugin.attachment_sources)
+                                            .any(|other| {
+                                                other.title == source.title && other.id != source.id
+                                            })
+                                }
+                            }
                     }
                     _ => false,
                 };

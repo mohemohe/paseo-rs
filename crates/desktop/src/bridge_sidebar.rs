@@ -75,6 +75,7 @@ pub(crate) struct SidebarObserved {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CheckoutFacts {
+    pub(crate) forge_host: Option<String>,
     branch: Option<String>,
     is_dirty: Option<bool>,
     ahead: Option<u64>,
@@ -104,6 +105,7 @@ impl CheckoutFacts {
                 push: status.push_remote.as_value().is_some(),
             });
         Some(Self {
+            forge_host: status.forge_web.as_ref().map(|web| web.host.clone()),
             branch: status.current_branch.as_option().cloned(),
             is_dirty: status.is_dirty.as_option().copied(),
             ahead: status.ahead_of_origin.as_option().copied().map(count),
