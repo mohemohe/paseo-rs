@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use paseo_client::{
     DaemonClient, agent_config_apply_request, new_request_id, provider_controls_list_request,
-    providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
+    providers_snapshot_request_with_if_none_match, set_agent_mode_request, set_agent_model_request,
     set_agent_thinking_request,
 };
 use paseo_protocol::workspace::{
@@ -729,26 +729,66 @@ pub(crate) async fn fetch_provider_entries(
     client: &mut DaemonClient,
     cwd: Option<&str>,
 ) -> Result<Vec<ProviderSnapshotEntry>, String> {
+    fetch_snapshot(client, cwd, None).await?.resolved_entries()
+}
+
+async fn fetch_snapshot(
+    client: &mut DaemonClient,
+    cwd: Option<&str>,
+    condition: Option<&str>,
+) -> Result<paseo_protocol::GetProvidersSnapshotResponsePayload, String> {
     let request_id = new_request_id();
-    let response = client
-        .request(providers_snapshot_request(&request_id, cwd), &request_id)
+    let request = providers_snapshot_request_with_if_none_match(&request_id, cwd, condition);
+    match client
+        .request(request, &request_id)
         .await
-        .map_err(|error| error.to_string())?;
-    match response {
-        SessionOutboundMessage::GetProvidersSnapshotResponse { payload } => {
-            payload.resolved_entries()
-        }
+        .map_err(|error| error.to_string())?
+    {
+        SessionOutboundMessage::GetProvidersSnapshotResponse { payload } => Ok(*payload),
         _ => Err("unexpected daemon response to the providers request".to_owned()),
     }
 }
 
-/// The Claude entry of `get_providers_snapshot_request`.
-pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<String>) -> BridgeEvent {
-    let failed = |message: String| BridgeEvent::ProvidersFailed { message };
-    let entries = match fetch_provider_entries(client, cwd.as_deref()).await {
-        Ok(entries) => entries,
-        Err(message) => return failed(message),
+pub(crate) async fn fetch_providers(
+    client: &mut DaemonClient,
+    cwd: Option<String>,
+    generation: u64,
+    if_none_match: Option<String>,
+) -> BridgeEvent {
+    let failed = |message| BridgeEvent::ProvidersFailed {
+        generation,
+        message,
     };
+    let snapshot = match fetch_snapshot(client, cwd.as_deref(), if_none_match.as_deref()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return failed(error),
+    };
+    if crate::provider_catalog_cache::normalize(snapshot.cwd.as_deref())
+        != crate::provider_catalog_cache::normalize(cwd.as_deref())
+    {
+        return failed("provider snapshot cwd mismatch".into());
+    }
+    if snapshot.not_modified == Some(true) {
+        return match snapshot.snapshot_hash {
+            Some(hash) if Some(&hash) == if_none_match.as_ref() => {
+                BridgeEvent::ProvidersNotModified { generation, hash }
+            }
+            _ => failed("provider snapshot hash mismatch".into()),
+        };
+    }
+    match snapshot.resolved_entries().and_then(claude_catalog) {
+        Ok(catalog) => BridgeEvent::ProvidersLoaded {
+            generation,
+            hash: snapshot.snapshot_hash,
+            catalog,
+        },
+        Err(message) => failed(message),
+    }
+}
+
+pub(crate) fn claude_catalog(
+    entries: Vec<ProviderSnapshotEntry>,
+) -> Result<ProviderCatalog, String> {
     match entries
         .into_iter()
         .find(|entry| entry.provider == PROVIDER_CLAUDE)
@@ -760,16 +800,12 @@ pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<Strin
                 paseo_protocol::ProviderStatus::Error | paseo_protocol::ProviderStatus::Unavailable
             ) =>
         {
-            failed(
-                entry
-                    .error
-                    .unwrap_or_else(|| "the Claude provider is unavailable".to_owned()),
-            )
+            Err(entry
+                .error
+                .unwrap_or_else(|| "the Claude provider is unavailable".to_owned()))
         }
-        Some(entry) => BridgeEvent::ProvidersLoaded {
-            catalog: provider_catalog(entry),
-        },
-        None => failed("the daemon lists no Claude provider".to_owned()),
+        Some(entry) => Ok(provider_catalog(entry)),
+        None => Err("the daemon lists no Claude provider".to_owned()),
     }
 }
 

@@ -46,6 +46,8 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     if !onboarding_store_readable(&path) {
         state.onboarding = crate::state::Onboarding::Hidden;
     }
+    state.provider_cache =
+        PreferenceStore::load(options.home.join("desktop/provider-catalog.json"));
     let prefs = PreferenceStore::load(path);
     crate::state::apply_preference_store(state, prefs);
     state.set_layout_store_path(options.home.join("desktop-layout.json"));
@@ -450,12 +452,25 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
             }
-            BridgeEvent::ProvidersLoaded { catalog } => {
-                composer::catalog_loaded(state, catalog);
+            BridgeEvent::ProvidersUpdated { server_id, payload } => {
+                composer::catalog_update(state, &server_id, *payload)
             }
-            BridgeEvent::ProvidersFailed { message } => {
+            BridgeEvent::ProvidersNotModified { generation, hash } => {
+                composer::catalog_not_modified(state, generation, hash)
+            }
+            BridgeEvent::ProvidersLoaded {
+                generation,
+                hash,
+                catalog,
+            } => {
+                composer::catalog_loaded(state, generation, hash, catalog);
+            }
+            BridgeEvent::ProvidersFailed {
+                generation,
+                message,
+            } => {
                 eprintln!("paseo-desktop: the provider catalogue could not be read: {message}");
-                composer::catalog_failed(state);
+                composer::catalog_failed(state, generation);
             }
             BridgeEvent::DraftControlsFailed {
                 workspace_id,

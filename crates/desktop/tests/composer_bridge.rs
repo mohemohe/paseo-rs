@@ -515,14 +515,47 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
 
     // The catalogue and a draft's controls.
     fixture.send(BridgeCommand::FetchProviders {
+        generation: 1,
+        if_none_match: None,
         cwd: Some(fixture.cwd()),
     });
-    let catalog = match wait_for_event(&fixture.bridge.events, |event| {
+    let (catalog, hash) = match wait_for_event(&fixture.bridge.events, |event| {
         matches!(event, BridgeEvent::ProvidersLoaded { .. })
     }) {
-        BridgeEvent::ProvidersLoaded { catalog } => catalog,
+        BridgeEvent::ProvidersLoaded {
+            catalog,
+            hash: Some(hash),
+            ..
+        } => (catalog, hash),
         _ => unreachable!(),
     };
+    let second = fixture.another_bridge();
+    wait_for_event(&second.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. })
+        )
+    });
+    second
+        .commands
+        .send(BridgeCommand::FetchProviders {
+            cwd: Some(fixture.cwd()),
+            generation: 2,
+            if_none_match: Some(hash.clone()),
+        })
+        .unwrap();
+    let reply = wait_for_event(&second.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::ProvidersNotModified { .. }
+                | BridgeEvent::ProvidersLoaded { .. }
+                | BridgeEvent::ProvidersFailed { .. }
+        )
+    });
+    assert!(
+        matches!(reply, BridgeEvent::ProvidersNotModified { generation: 2, hash: returned } if returned == hash)
+    );
+    assert!(second.shutdown(BRIDGE_SHUTDOWN_TIMEOUT));
     assert_eq!(catalog.provider, "claude");
     let opus = catalog
         .models

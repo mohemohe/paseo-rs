@@ -97,7 +97,7 @@ const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
 /// Session events the desktop renders, owned through
 /// `session.events.set_subscription.request` (a subset of upstream's
 /// `session-context.tsx` set). A modern daemon delivers them only through it.
-const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 7] = [
+const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 8] = [
     // Upstream's directory sync observes `project.update` (renames, adds and removals of
     // projects, including those without workspaces).
     SessionEventSubscription::ProjectUpdate,
@@ -107,6 +107,7 @@ const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 7] = [
     SessionEventSubscription::AgentAttentionRequired,
     SessionEventSubscription::StatusUsageReportChanged,
     SessionEventSubscription::ActivityLog,
+    SessionEventSubscription::ProvidersSnapshotUpdate,
 ];
 /// How often the footer's usage is read again (upstream `USAGE_POLL_INTERVAL_MS`).
 const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -581,6 +582,8 @@ pub enum BridgeCommand {
     },
     /// Read the provider catalogue (`get_providers_snapshot_request`).
     FetchProviders {
+        generation: u64,
+        if_none_match: Option<String>,
         cwd: Option<String>,
     },
     /// List a draft's toggle controls (`provider.controls.list.request`).
@@ -983,10 +986,21 @@ pub enum BridgeEvent {
     },
     /// The Claude entry of the providers snapshot.
     ProvidersLoaded {
+        generation: u64,
+        hash: Option<String>,
         catalog: ProviderCatalog,
+    },
+    ProvidersNotModified {
+        generation: u64,
+        hash: String,
+    },
+    ProvidersUpdated {
+        server_id: String,
+        payload: Box<paseo_protocol::ProvidersSnapshotUpdatePayload>,
     },
     /// The providers snapshot could not be read (or had no Claude entry).
     ProvidersFailed {
+        generation: u64,
         message: String,
     },
     /// A draft's toggle controls for `model`.
@@ -2277,6 +2291,8 @@ pub(crate) enum ControlCommand {
         resume: Option<AgentTimelineCursor>,
     },
     FetchProviders {
+        generation: u64,
+        if_none_match: Option<String>,
         cwd: Option<String>,
     },
     FetchDraftControls(DraftControlsQuery),
@@ -2808,7 +2824,8 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
             attachment_id,
             result: Err(DISCONNECTED.to_owned()),
         }],
-        BridgeCommand::FetchProviders { .. } => vec![BridgeEvent::ProvidersFailed {
+        BridgeCommand::FetchProviders { generation, .. } => vec![BridgeEvent::ProvidersFailed {
+            generation,
             message: DISCONNECTED.to_owned(),
         }],
         BridgeCommand::FetchDraftControls(query) => vec![BridgeEvent::DraftControlsFailed {
@@ -4345,10 +4362,10 @@ async fn run_connected(
                                 waker,
                             );
                         }
-                        Ok(BridgeCommand::FetchProviders { cwd }) => {
+                        Ok(BridgeCommand::FetchProviders { cwd, generation, if_none_match }) => {
                             queue_catalog_command(
                                 &control_commands,
-                                ControlCommand::FetchProviders { cwd },
+                                ControlCommand::FetchProviders { cwd, generation, if_none_match },
                                 events,
                                 waker,
                             );
@@ -4806,7 +4823,8 @@ fn queue_catalog_command(
     };
     const FULL: &str = "The daemon command queue is full";
     let event = match error.into_inner() {
-        ControlCommand::FetchProviders { .. } => BridgeEvent::ProvidersFailed {
+        ControlCommand::FetchProviders { generation, .. } => BridgeEvent::ProvidersFailed {
+            generation,
             message: FULL.to_owned(),
         },
         ControlCommand::FetchDraftControls(query) => BridgeEvent::DraftControlsFailed {
@@ -5446,8 +5464,12 @@ async fn control_loop(
                 wake();
                 Vec::new()
             }
-            ControlCommand::FetchProviders { cwd } => vec![ControlEvent::Emit(Box::new(
-                bridge_composer::fetch_providers(&mut client, cwd).await,
+            ControlCommand::FetchProviders {
+                cwd,
+                generation,
+                if_none_match,
+            } => vec![ControlEvent::Emit(Box::new(
+                bridge_composer::fetch_providers(&mut client, cwd, generation, if_none_match).await,
             ))],
             ControlCommand::FetchDraftControls(query) => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_draft_controls(&mut client, query).await,
@@ -6695,6 +6717,17 @@ fn process_session_message(
                 return false;
             }
             !directory.ready() || emit_directory(directory, events, waker)
+        }
+        SessionOutboundMessage::ProvidersSnapshotUpdate { payload } => {
+            !live.routes_event(payload.subscription_id.as_ref())
+                || emit(
+                    events,
+                    waker,
+                    BridgeEvent::ProvidersUpdated {
+                        server_id: directory.server_id.clone(),
+                        payload,
+                    },
+                )
         }
         SessionOutboundMessage::ActivityLog { payload } => {
             !live.routes_event(payload.subscription_id.as_ref())
@@ -9458,6 +9491,47 @@ mod sidebar_projection_tests {
     }
 
     #[test]
+    fn session_events_provider_update_routes_only_the_current_subscription_with_its_host() {
+        assert!(
+            DESKTOP_SESSION_EVENTS.contains(&SessionEventSubscription::ProvidersSnapshotUpdate)
+        );
+        let mut directory = directory();
+        directory.server_id = "host".into();
+        let live = LiveSubscriptions {
+            events_current: Some(LiveSubscription {
+                request_id: "request".into(),
+                agent_ids: Vec::new(),
+                subscription_id: Some("current".into()),
+            }),
+            ..LiveSubscriptions::default()
+        };
+        let (events, received) = std::sync::mpsc::channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        for id in ["old", "current"] {
+            let message = session(json!({
+                "type": "providers_snapshot_update",
+                "payload": {
+                    "subscriptionId": id, "entries": [], "snapshotHash": "hash",
+                    "generatedAt": "2026-01-01T00:00:00.000Z"
+                }
+            }));
+            assert!(process_session_message(
+                &mut directory,
+                &live,
+                message,
+                &events,
+                &waker
+            ));
+        }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::ProvidersUpdated { server_id, payload })
+                if server_id == "host" && payload.subscription_id.as_deref() == Some("current")
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
     fn activity_log_routes_only_the_current_subscription_with_its_host() {
         assert!(DESKTOP_SESSION_EVENTS.contains(&SessionEventSubscription::ActivityLog));
         let mut directory = directory();
@@ -10375,7 +10449,11 @@ mod disconnected_command_tests {
                 seq: 4,
                 change: ConfigChange::Mode("plan".to_owned()),
             },
-            BridgeCommand::FetchProviders { cwd: None },
+            BridgeCommand::FetchProviders {
+                cwd: None,
+                generation: 1,
+                if_none_match: None,
+            },
             BridgeCommand::FetchDraftControls(DraftControlsQuery {
                 workspace_id: "ws".to_owned(),
                 draft_id: "draft:1".to_owned(),

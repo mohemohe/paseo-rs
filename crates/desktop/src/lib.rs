@@ -14,6 +14,7 @@ mod bridge_sidebar;
 mod command_center;
 pub mod commit;
 pub mod composer;
+mod provider_catalog_cache;
 mod diagnostics;
 mod editors;
 mod file_links;
