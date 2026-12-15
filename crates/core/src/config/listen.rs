@@ -49,6 +49,11 @@ pub fn resolve_listen_address(
     format!("127.0.0.1:{port}")
 }
 
+/// Managed launches ignore both PASEO_LISTEN and PORT.
+pub fn resolve_managed_listen_address(persisted: &PersistedConfig) -> String {
+    resolve_listen_address(None, |_| None, persisted)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -72,6 +77,18 @@ mod tests {
             }),
             ..PersistedConfig::default()
         }
+    }
+
+    #[test]
+    fn daemon_ops_managed_listen() {
+        assert_eq!(
+            resolve_managed_listen_address(&PersistedConfig::default()),
+            "127.0.0.1:6767"
+        );
+        assert_eq!(
+            resolve_managed_listen_address(&persisted_with_listen(Some("0"))),
+            "0"
+        );
     }
 
     const ALL_ENV: &[(&str, &str)] = &[("PASEO_LISTEN", "127.0.0.1:7001"), ("PORT", "7002")];

@@ -617,6 +617,151 @@ pub struct DirectorySuggestionsResponsePayload {
     pub error: RequiredNullable<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDaemonConfigRequestPayload {
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDaemonConfigResponsePayload {
+    pub request_id: String,
+    pub config: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDaemonConfigRequestPayload {
+    pub request_id: String,
+    pub config: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDaemonConfigResponsePayload {
+    pub request_id: String,
+    pub config: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonConfigReloadRequestPayload {
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonConfigReloadResponsePayload {
+    pub request_id: String,
+    pub applied_paths: Vec<String>,
+    pub restart_required_paths: Vec<String>,
+    pub override_controlled_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonGetStatusRequestPayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_providers: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub force_refresh: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonGetStatusResponsePayload {
+    pub request_id: String,
+    pub server_id: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub version: OptionalNullable<String>,
+    pub pid: u32,
+    pub node_path: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub started_at: OptionalNullable<String>,
+    pub listen: RequiredNullable<String>,
+    pub providers: Vec<DaemonStatusProvider>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tailscale: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extra_listeners: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminal_cleanup_unconfirmed: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminals_unavailable: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password_configured: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password_managed_by_env: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_relay",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relay: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownServerRequestPayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub keep_terminals: Option<bool>,
+}
+
+// Preserve an explicit null relay separately from an omitted field.
+fn deserialize_relay<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusProvider {
+    pub provider: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub error: OptionalNullable<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum SessionInboundMessage {
@@ -1023,6 +1168,16 @@ pub enum SessionInboundMessage {
         request_id: String,
         selection: AgentSkillSelection,
     },
+    #[serde(rename = "get_daemon_config_request")]
+    GetDaemonConfig(Box<GetDaemonConfigRequestPayload>),
+    #[serde(rename = "set_daemon_config_request")]
+    SetDaemonConfig(Box<SetDaemonConfigRequestPayload>),
+    #[serde(rename = "daemon.config.reload.request")]
+    DaemonConfigReload(Box<DaemonConfigReloadRequestPayload>),
+    #[serde(rename = "daemon.get_status.request")]
+    DaemonGetStatus(Box<DaemonGetStatusRequestPayload>),
+    #[serde(rename = "shutdown_server_request")]
+    ShutdownServer(Box<ShutdownServerRequestPayload>),
     #[serde(rename = "get_providers_snapshot_request")]
     GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
     #[serde(rename = "provider.controls.list.request")]
@@ -1562,6 +1717,22 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "agent.skills.import_legacy_selection.response")]
     AgentSkillsImportLegacySelectionResponse {
         payload: Box<AgentSkillsImportPayload>,
+    },
+    #[serde(rename = "get_daemon_config_response")]
+    GetDaemonConfigResponse {
+        payload: Box<GetDaemonConfigResponsePayload>,
+    },
+    #[serde(rename = "set_daemon_config_response")]
+    SetDaemonConfigResponse {
+        payload: Box<SetDaemonConfigResponsePayload>,
+    },
+    #[serde(rename = "daemon.config.reload.response")]
+    DaemonConfigReloadResponse {
+        payload: Box<DaemonConfigReloadResponsePayload>,
+    },
+    #[serde(rename = "daemon.get_status.response")]
+    DaemonGetStatusResponse {
+        payload: Box<DaemonGetStatusResponsePayload>,
     },
     #[serde(rename = "get_providers_snapshot_response")]
     GetProvidersSnapshotResponse {
@@ -2540,6 +2711,46 @@ pub struct DaemonUpdateResult {
     pub new_version: RequiredNullable<String>,
 }
 
+wire_literal!(ShutdownRequestedStatusLiteral, "shutdown_requested");
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownRequestedAck {
+    pub status: ShutdownRequestedStatusLiteral,
+    pub client_id: String,
+    pub request_id: String,
+}
+
+impl From<ShutdownRequestedAck> for OtherStatusPayload {
+    fn from(payload: ShutdownRequestedAck) -> Self {
+        Self {
+            status: "shutdown_requested".to_owned(),
+            fields: BTreeMap::from([
+                ("clientId".to_owned(), Value::String(payload.client_id)),
+                ("requestId".to_owned(), Value::String(payload.request_id)),
+            ]),
+        }
+    }
+}
+
+wire_literal!(DaemonConfigChangedStatusLiteral, "daemon_config_changed");
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonConfigChangedStatusPayload {
+    pub status: DaemonConfigChangedStatusLiteral,
+    pub config: Value,
+}
+
+impl From<DaemonConfigChangedStatusPayload> for OtherStatusPayload {
+    fn from(payload: DaemonConfigChangedStatusPayload) -> Self {
+        Self {
+            status: "daemon_config_changed".to_owned(),
+            fields: BTreeMap::from([("config".to_owned(), payload.config)]),
+        }
+    }
+}
+
 wire_literal!(RestartRequestedStatusLiteral, "restart_requested");
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2600,6 +2811,16 @@ impl OtherStatusPayload {
     /// A string field such as `message` on `status/error`.
     pub fn str_field(&self, key: &str) -> Option<&str> {
         self.fields.get(key).and_then(Value::as_str)
+    }
+
+    pub fn shutdown_requested(&self) -> Option<Result<ShutdownRequestedAck, serde_json::Error>> {
+        (self.status == "shutdown_requested").then(|| serde_json::from_value(self.to_value()))
+    }
+
+    pub fn daemon_config_changed(
+        &self,
+    ) -> Option<Result<DaemonConfigChangedStatusPayload, serde_json::Error>> {
+        (self.status == "daemon_config_changed").then(|| serde_json::from_value(self.to_value()))
     }
 
     /// Typed view of a restart acknowledgement, if this is one.
@@ -3792,6 +4013,11 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent.skills.uninstall.request"
                         | "agent.skills.save_selection.request"
                         | "agent.skills.import_legacy_selection.request"
+                        | "get_daemon_config_request"
+                        | "set_daemon_config_request"
+                        | "daemon.config.reload.request"
+                        | "daemon.get_status.request"
+                        | "shutdown_server_request"
                         | "get_providers_snapshot_request"
                         | "provider.controls.list.request"
                         | "diagnostics.request"
@@ -3962,6 +4188,10 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "agent.skills.uninstall.response"
                     | "agent.skills.save_selection.response"
                     | "agent.skills.import_legacy_selection.response"
+                    | "get_daemon_config_response"
+                    | "set_daemon_config_response"
+                    | "daemon.config.reload.response"
+                    | "daemon.get_status.response"
                     | "get_providers_snapshot_response"
                     | "providers_snapshot_update"
                     | "provider.controls.list.response"
@@ -4319,6 +4549,11 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::AgentSkillsImportLegacySelection { request_id, .. } => {
             Some(request_id)
         }
+        SessionInboundMessage::GetDaemonConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SetDaemonConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::DaemonConfigReload(payload) => Some(&payload.request_id),
+        SessionInboundMessage::DaemonGetStatus(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ShutdownServer(payload) => Some(&payload.request_id),
         SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
         SessionInboundMessage::Diagnostics { request_id } => Some(request_id),
@@ -4336,5 +4571,80 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileUpload(payload) => Some(&payload.request_id),
+    }
+}
+
+#[cfg(test)]
+mod daemon_ops {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn requests_round_trip() {
+        for message in [
+            json!({"type":"get_daemon_config_request","requestId":"r"}),
+            json!({"type":"set_daemon_config_request","requestId":"r","config":{"future":{"enabled":true}}}),
+            json!({"type":"daemon.config.reload.request","requestId":"r"}),
+            json!({"type":"daemon.get_status.request","requestId":"r"}),
+            json!({"type":"daemon.get_status.request","requestId":"r","includeProviders":false,"forceRefresh":true}),
+            json!({"type":"shutdown_server_request","requestId":"r"}),
+            json!({"type":"shutdown_server_request","requestId":"r","keepTerminals":true}),
+        ] {
+            let frame = json!({"type":"session","message":message});
+            let decoded = decode_ws_inbound(&frame.to_string()).unwrap();
+            let WSInboundMessage::Session { message } = &decoded else {
+                panic!("expected session")
+            };
+            assert_eq!(request_id(message), Some("r"));
+            assert_eq!(serde_json::to_value(decoded).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn responses_round_trip() {
+        for message in [
+            json!({"type":"get_daemon_config_response","payload":{"requestId":"r","config":{"future":1}}}),
+            json!({"type":"set_daemon_config_response","payload":{"requestId":"r","config":{"future":false}}}),
+            json!({"type":"daemon.config.reload.response","payload":{"requestId":"r","appliedPaths":["a"],"restartRequiredPaths":["b"],"overrideControlledPaths":["c"]}}),
+            json!({"type":"daemon.get_status.response","payload":{
+                "requestId":"r","serverId":"s","pid":1,"nodePath":"node","listen":"localhost:1234","providers":[]
+            }}),
+            json!({"type":"daemon.get_status.response","payload":{
+                "requestId":"r","serverId":"s","version":null,"pid":42,"nodePath":"node","startedAt":null,"listen":null,
+                "providers":[{"provider":"claude","available":true,"error":null},{"provider":"codex","available":false,"error":"missing"},{"provider":"other","available":true}],
+                "tailscale":{"ip":null,"address":null,"state":"off"},
+                "extraListeners":[{"address":"localhost:1234","state":"waiting"}],"relay":null,
+                "terminalCleanupUnconfirmed":[{"pid":43,"role":"shell","reason":"timeout","detail":"waiting"}],
+                "terminalsUnavailable":"worker","passwordConfigured":true,"passwordManagedByEnv":false
+            }}),
+        ] {
+            let frame = json!({"type":"session","message":message});
+            let decoded = decode_ws_outbound(&frame.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn statuses_round_trip() {
+        for payload in [
+            json!({"status":"shutdown_requested","clientId":"cli","requestId":"r"}),
+            json!({"status":"daemon_config_changed","config":{"future":[1,2]}}),
+        ] {
+            let frame = json!({"type":"session","message":{"type":"status","payload":payload}});
+            let decoded = decode_ws_outbound(&frame.to_string()).unwrap();
+            let WSOutboundMessage::Session {
+                message: SessionOutboundMessage::OtherStatus { payload },
+            } = &decoded
+            else {
+                panic!("expected status")
+            };
+            let rebuilt = if let Some(ack) = payload.shutdown_requested() {
+                OtherStatusPayload::from(ack.unwrap())
+            } else {
+                OtherStatusPayload::from(payload.daemon_config_changed().unwrap().unwrap())
+            };
+            assert_eq!(&rebuilt, payload.as_ref());
+            assert_eq!(serde_json::to_value(decoded).unwrap(), frame);
+        }
     }
 }

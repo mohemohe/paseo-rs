@@ -14,6 +14,7 @@ use crate::integrations::DaemonIntegrations;
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
 mod collation;
+pub(crate) mod daemon_config;
 mod directory_sync;
 pub(crate) mod events;
 pub(crate) mod file_explorer;
@@ -59,7 +60,14 @@ impl SharedRegistries {
     }
 }
 
+pub(crate) struct LaunchState {
+    pub(crate) options: crate::DaemonLaunchOptions,
+    pub(crate) started_at: String,
+    pub(crate) server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
+}
+
 pub(crate) struct DaemonServices {
+    launch: LaunchState,
     started: std::time::Instant,
     listen: std::net::SocketAddr,
     /// One strong reference per completed hello, plus the service's own.
@@ -68,6 +76,7 @@ pub(crate) struct DaemonServices {
     pub(crate) agent: AgentService,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
+    pub(crate) daemon_config: daemon_config::DaemonConfigStore,
     /// Plugin mutations share this gate and serialize internally. Skill config writes
     /// take exclusive access so both services read the latest config before saving.
     pub(crate) config_gate: Arc<tokio::sync::RwLock<()>>,
@@ -81,7 +90,21 @@ pub(crate) struct DaemonServices {
 }
 
 impl DaemonServices {
+    pub(crate) fn launch_options(&self) -> &crate::DaemonLaunchOptions {
+        &self.launch.options
+    }
+    pub(crate) fn bound_listen(&self) -> std::net::SocketAddr {
+        self.listen
+    }
+    pub(crate) fn started_at(&self) -> &str {
+        &self.launch.started_at
+    }
+    pub(crate) fn server_info(&self) -> &paseo_protocol::ServerInfoStatusPayload {
+        &self.launch.server_info
+    }
+
     pub(crate) fn new(
+        launch: LaunchState,
         listen: std::net::SocketAddr,
         paseo_home: PathBuf,
         integrations: DaemonIntegrations,
@@ -113,6 +136,7 @@ impl DaemonServices {
         workspace.agents = Some(agent.clone());
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         Self {
+            launch,
             started: std::time::Instant::now(),
             listen,
             clients: Arc::new(()),
@@ -120,6 +144,11 @@ impl DaemonServices {
                 paseo_home.clone(),
                 skills_home,
                 config_gate.clone(),
+            ),
+            daemon_config: daemon_config::DaemonConfigStore::new(
+                paseo_home.clone(),
+                config_gate.clone(),
+                events.clone(),
             ),
             config_gate,
             workspace,

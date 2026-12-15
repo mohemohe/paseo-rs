@@ -273,6 +273,18 @@ pub(super) async fn claude_default_model_id(
         .map(|model| model.id.clone())
 }
 
+fn available_launch(
+    inner: &AgentServiceInner,
+    provider: &ProviderOverride,
+) -> Result<Option<(ClaudeLaunch, std::path::PathBuf)>, String> {
+    if provider.enabled == Some(false) {
+        return Ok(None);
+    }
+    let launch = resolve_claude_launch(inner, provider, None)?;
+    let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
+    Ok(locator.locate().ok().map(|path| (launch, path)))
+}
+
 struct CatalogTarget {
     cwd: Option<String>,
 }
@@ -336,23 +348,18 @@ impl CatalogTarget {
                 .collect();
             entry.shown_models = (!unique.is_empty()).then_some(unique);
         }
-        if provider.enabled == Some(false) {
-            entry.enabled = Some(false);
-            entry.status = ProviderStatus::Unavailable;
-            return entry;
-        }
-        let launch = match resolve_claude_launch(inner, &provider, None) {
-            Ok(launch) => launch,
+        let (launch, executable) = match available_launch(inner, &provider) {
+            Ok(Some(launch)) => launch,
+            Ok(None) => {
+                entry.enabled = Some(provider.enabled != Some(false));
+                entry.status = ProviderStatus::Unavailable;
+                return entry;
+            }
             Err(error) => {
                 entry.status = ProviderStatus::Error;
                 entry.error = Some(error);
                 return entry;
             }
-        };
-        let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
-        let Ok(executable) = locator.locate() else {
-            entry.status = ProviderStatus::Unavailable;
-            return entry;
         };
         // An in-place CLI upgrade keeps the same path. Refresh on every catalog request.
         let version = config::probe_claude(inner, &launch)
@@ -414,6 +421,27 @@ impl AgentService {
         resolved_models(&self.inner, executable, provider, version)
             .await
             .len()
+    }
+
+    pub(crate) async fn status_providers(&self) -> Vec<paseo_protocol::DaemonStatusProvider> {
+        let Ok(provider) = claude_provider(&self.inner).await else {
+            return Vec::new();
+        };
+        let (available, error) = match available_launch(&self.inner, &provider) {
+            Ok(Some((launch, _))) => {
+                if config::probe_claude(&self.inner, &launch).await.is_err() {
+                    return Vec::new();
+                }
+                (true, OptionalNullable::Null)
+            }
+            Ok(None) => (false, OptionalNullable::Null),
+            Err(error) => (false, OptionalNullable::Value(error)),
+        };
+        vec![paseo_protocol::DaemonStatusProvider {
+            provider: CLAUDE_PROVIDER.to_owned(),
+            available,
+            error,
+        }]
     }
 
     pub(super) async fn handle_providers_snapshot(

@@ -104,6 +104,7 @@ fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
     match event {
         SessionEventSubscription::ProjectUpdate => ctx.receives_implicit_project_updates(),
         SessionEventSubscription::CheckoutStatusUpdate => ctx.receives_implicit_checkout_updates(),
+        SessionEventSubscription::StatusDaemonConfigChanged => !ctx.owned_subscriptions(),
         _ => false,
     }
 }

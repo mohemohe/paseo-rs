@@ -6,20 +6,22 @@ use paseo_protocol::{
     AgentTimelineDirection, CheckoutCommitRequestPayload, CheckoutDiffCompare,
     CheckoutDiffGetRequestPayload, CheckoutMergeFromBaseRequestPayload,
     CheckoutMergeRequestPayload, CheckoutMergeStrategy, CheckoutSwitchBranchRequestPayload,
-    CreationKind, CreationSubscribeRequest, DirectorySyncRequest, EntityMetadata,
-    FetchWorkspaceRequest, FetchWorkspacesRequestPayload, GetProvidersSnapshotRequestPayload,
-    ListProviderCatalogRequestPayload, ProjectIconGetRequest, ProjectIconRequest,
-    ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest, ProjectRenameRequest,
-    ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload, ProviderDraftConfig,
-    ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
-    ProviderInstallationUpdateRequestPayload, ProviderInstallationUpdateSubscribeRequestPayload,
-    RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
-    SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
-    StashListRequestPayload, StashPopRequestPayload, StashSaveRequestPayload, SubscribeRequest,
-    UsageListReportsRequestPayload, WorkspaceBaseBranchSetRequestPayload, WorkspaceIds,
-    WorkspaceLabelColor, WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest,
-    WorkspaceLabelDeleteRequest, WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest,
-    WorkspaceMetadataUpdateRequest,
+    CreationKind, CreationSubscribeRequest, DaemonConfigReloadRequestPayload,
+    DaemonGetStatusRequestPayload, DirectorySyncRequest, EntityMetadata, FetchWorkspaceRequest,
+    FetchWorkspacesRequestPayload, GetDaemonConfigRequestPayload,
+    GetProvidersSnapshotRequestPayload, ListProviderCatalogRequestPayload, ProjectIconGetRequest,
+    ProjectIconRequest, ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest,
+    ProjectRenameRequest, ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload,
+    ProviderDraftConfig, ProviderInstallationCheckUpdatesRequestPayload,
+    ProviderInstallationInspectRequestPayload, ProviderInstallationUpdateRequestPayload,
+    ProviderInstallationUpdateSubscribeRequestPayload, RefreshAgentRequestPayload,
+    RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage, SetAgentModeRequestPayload,
+    SetAgentModelRequestPayload, SetAgentThinkingRequestPayload, SetDaemonConfigRequestPayload,
+    ShutdownServerRequestPayload, StashListRequestPayload, StashPopRequestPayload,
+    StashSaveRequestPayload, SubscribeRequest, UsageListReportsRequestPayload,
+    WorkspaceBaseBranchSetRequestPayload, WorkspaceIds, WorkspaceLabelColor,
+    WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest, WorkspaceLabelDeleteRequest,
+    WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest, WorkspaceMetadataUpdateRequest,
 };
 
 pub fn fetch_workspace_request(request_id: &str, workspace_id: &str) -> SessionInboundMessage {
@@ -610,6 +612,43 @@ pub fn agent_config_apply_request(
         config,
         expected_provider: expected_provider.map(ToOwned::to_owned),
         request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn get_daemon_config_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::GetDaemonConfig(Box::new(GetDaemonConfigRequestPayload {
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn set_daemon_config_request(
+    request_id: &str,
+    config: serde_json::Value,
+) -> SessionInboundMessage {
+    SessionInboundMessage::SetDaemonConfig(Box::new(SetDaemonConfigRequestPayload {
+        request_id: request_id.to_owned(),
+        config,
+    }))
+}
+
+pub fn daemon_config_reload_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::DaemonConfigReload(Box::new(DaemonConfigReloadRequestPayload {
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn daemon_status_request(request_id: &str, include_providers: bool) -> SessionInboundMessage {
+    SessionInboundMessage::DaemonGetStatus(Box::new(DaemonGetStatusRequestPayload {
+        request_id: request_id.to_owned(),
+        include_providers: Some(include_providers),
+        force_refresh: None,
+    }))
+}
+
+pub fn shutdown_server_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ShutdownServer(Box::new(ShutdownServerRequestPayload {
+        request_id: request_id.to_owned(),
+        keep_terminals: None,
     }))
 }
 
