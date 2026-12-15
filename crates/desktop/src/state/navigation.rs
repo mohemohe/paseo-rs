@@ -1,0 +1,525 @@
+//! Detached history windows are retained alongside the contiguous subscription tail.
+//! Only a page reaching the tail's left edge can move its backward paging cursor.
+
+use super::{ActiveTab, ConnectionStatus, Page, State, TimelineKind, TimelineLoad, TimelinePage};
+use crate::bridge::{BridgeCommand, TimelineWindow};
+use crate::{composer, timeline};
+use paseo_protocol::{AgentTimelineCursor as Cursor, AgentTimelineListPromptsResponsePayload};
+use rune::Tx;
+
+#[derive(Debug)]
+pub(super) struct Window {
+    start: u64,
+    end: u64,
+    has_older: bool,
+}
+
+pub(super) struct Jump {
+    request: u64,
+    target: Cursor,
+    find: bool,
+}
+
+impl TimelinePage {
+    fn record_window(&mut self, window: &TimelineWindow) {
+        if self.start_cursor.is_none() {
+            self.start_cursor = Some(window.start_cursor.clone());
+            self.has_older = window.has_older;
+            return;
+        }
+        self.retained.push(Window {
+            start: window.start_cursor.seq,
+            end: window.end_cursor.seq,
+            has_older: window.has_older,
+        });
+        self.merge_windows();
+    }
+
+    fn merge_windows(&mut self) {
+        self.retained.sort_by_key(|range| range.start);
+        self.retained.dedup_by(|right, left| {
+            if right.start > left.end.saturating_add(1) {
+                return false;
+            }
+            left.end = left.end.max(right.end);
+            true
+        });
+        self.connect_windows();
+    }
+
+    fn connect_windows(&mut self) {
+        let Some(tail) = &mut self.start_cursor else {
+            return;
+        };
+        while self
+            .retained
+            .last()
+            .is_some_and(|range| range.end.saturating_add(1) >= tail.seq)
+        {
+            let range = self.retained.pop().unwrap();
+            if range.start <= tail.seq {
+                tail.seq = range.start;
+                self.has_older = range.has_older;
+                self.older_failed = false;
+            }
+        }
+    }
+
+    /// Evicting live rows opens a gap after pinned history. Keep the old tail's
+    /// original backward boundary on that history, including its has_older flag.
+    pub(super) fn advance_tail(&mut self, cursor: Cursor) {
+        if let Some(end) = self.retention.protected_through {
+            if let Some(start) = &self.start_cursor
+                && start.seq <= end
+            {
+                self.retained.push(Window {
+                    start: start.seq,
+                    end,
+                    has_older: self.has_older,
+                });
+            }
+            self.start_cursor = Some(cursor);
+        } else {
+            self.trim_windows(cursor.seq);
+            if self.retained.is_empty() {
+                self.start_cursor = Some(cursor);
+            }
+        }
+    }
+
+    fn trim_windows(&mut self, first: u64) {
+        self.retained.retain(|range| range.end >= first);
+        if let Some(head) = self.retained.first_mut() {
+            head.start = first;
+            head.has_older = true;
+        }
+    }
+
+    /// One load button immediately above each window except the oldest.
+    pub(crate) fn gaps(&self) -> impl Iterator<Item = u64> + '_ {
+        self.retained
+            .iter()
+            .map(|range| range.start)
+            .chain(self.start_cursor.iter().map(|at| at.seq))
+            .skip(1)
+    }
+
+    pub(super) fn oldest(&self) -> Option<u64> {
+        if let Some(range) = self.retained.first() {
+            return range.has_older.then_some(range.start);
+        }
+        self.start_cursor
+            .as_ref()
+            .filter(|_| self.has_older)
+            .map(|at| at.seq)
+    }
+
+    pub(super) fn is_boundary(&self, seq: u64) -> bool {
+        self.start_cursor
+            .as_ref()
+            .is_some_and(|at| at.seq == seq && self.has_older)
+            || self
+                .retained
+                .iter()
+                .any(|range| range.start == seq && range.has_older)
+    }
+
+    /// The fetch is exclusive of the boundary it extends. A concurrent jump or
+    /// retention trim may already have changed that boundary.
+    pub(super) fn finish_before(&mut self, start: Option<Cursor>, has_older: bool) -> bool {
+        let Some(previous) = self.requested_start.as_ref() else {
+            return false;
+        };
+        if !self.is_boundary(previous.seq)
+            || self
+                .start_cursor
+                .as_ref()
+                .is_none_or(|at| at.epoch != previous.epoch)
+        {
+            self.viewport.set(None);
+            self.older_failed = false;
+            self.requested_start = None;
+            return false;
+        }
+        if start
+            .as_ref()
+            .is_some_and(|next| next.epoch != previous.epoch || next.seq >= previous.seq)
+        {
+            self.fail_older();
+            return false;
+        }
+        let older = has_older && start.is_some();
+        if let Some(range) = self
+            .retained
+            .iter_mut()
+            .find(|range| range.start == previous.seq)
+        {
+            range.has_older = older;
+            if let Some(next) = start {
+                range.start = next.seq;
+            }
+        } else {
+            self.has_older = older;
+            if start.is_some() {
+                self.start_cursor = start;
+            }
+        }
+        self.merge_windows();
+        self.requested_start = None;
+        self.older_failed = false;
+        true
+    }
+}
+
+impl State {
+    pub(crate) fn next_navigation_request(&mut self) -> u64 {
+        self.next_timeline_request += 1;
+        self.next_timeline_request
+    }
+
+    pub(crate) fn timeline_active(&self) -> bool {
+        self.page == Page::Workspace
+            && self.active_tab == ActiveTab::Agent
+            && self.child_timeline().is_none()
+            && self.selected_agent().is_some()
+    }
+
+    pub(crate) fn timeline_epoch(&self) -> Option<&str> {
+        self.timeline_pages
+            .get(&self.selected_agent)
+            .and_then(|page| page.start_cursor.as_ref())
+            .map(|cursor| cursor.epoch.as_str())
+            .or_else(|| {
+                self.selected_agent()?
+                    .timeline
+                    .iter()
+                    .rev()
+                    .find_map(|row| Some(row.position.as_ref()?.epoch.as_str()))
+            })
+    }
+
+    pub(super) fn cancel_inactive_navigation(&mut self) {
+        let active = self.timeline_active();
+        for (id, page) in &mut self.timeline_pages {
+            if !active || id != &self.selected_agent {
+                page.jump = None;
+            }
+        }
+        if !active || !self.find.open_for(&self.selected_agent) {
+            self.find = Default::default();
+        }
+    }
+
+    pub(crate) fn poll_navigation(&mut self, tx: &mut Tx) -> bool {
+        if !self.timeline_active() {
+            self.cancel_inactive_navigation();
+            return false;
+        }
+        if self.settings.chat_outline_enabled
+            && matches!(self.connection, ConnectionStatus::Connected { .. })
+            && self
+                .timeline_pages
+                .get(&self.selected_agent)
+                .is_some_and(|page| {
+                    page.prompt_request.is_none() && page.load == TimelineLoad::Idle
+                })
+            && self.timeline_epoch().is_some()
+        {
+            let request_id = self.next_navigation_request();
+            let agent_id = self.selected_agent.clone();
+            if self.bridge_commands.as_ref().is_some_and(|commands| {
+                commands
+                    .send(BridgeCommand::ListTimelinePrompts {
+                        agent_id: agent_id.clone(),
+                        request_id,
+                    })
+                    .is_ok()
+            }) {
+                self.timeline_pages
+                    .get_mut(&agent_id)
+                    .unwrap()
+                    .prompt_request = Some(request_id);
+            }
+        }
+        let moved = self
+            .timeline_pages
+            .get_mut(&self.selected_agent)
+            .is_some_and(|page| page.outline.poll());
+        self.poll_find(tx) || moved
+    }
+
+    pub(crate) fn finish_prompts(
+        &mut self,
+        agent_id: &str,
+        request: u64,
+        result: Option<AgentTimelineListPromptsResponsePayload>,
+    ) {
+        if self.selected_agent != agent_id {
+            if let Some(page) = self.timeline_pages.get_mut(agent_id)
+                && page.prompt_request == Some(request)
+            {
+                page.prompt_request = None;
+            }
+            return;
+        }
+        let Some(index) = result else { return };
+        if self.timeline_epoch() != Some(index.epoch.as_str()) {
+            return;
+        }
+        let Some(page) = self.timeline_pages.get_mut(agent_id) else {
+            return;
+        };
+        if page.prompt_request != Some(request) {
+            return;
+        }
+        // Keep the completed token, including unsupported hosts. Reset/reconnect clears it.
+        if index.agent_id == agent_id && index.error.0.is_none() {
+            page.prompts = index.prompts;
+        }
+    }
+
+    pub(crate) fn cancel_jump(&mut self) {
+        if let Some(page) = self.timeline_pages.get_mut(&self.selected_agent) {
+            page.jump = None;
+        }
+    }
+
+    pub(crate) fn reveal_timeline_entry(&mut self, id: &str, tx: &mut Tx) {
+        self.close_find_for_jump();
+        self.center_entry(id, false, tx);
+    }
+
+    pub(crate) fn reveal_timeline_seq(&mut self, seq: u64, tx: &mut Tx) {
+        let Some(epoch) = self.timeline_epoch() else {
+            return;
+        };
+        let cursor = Cursor {
+            epoch: epoch.to_owned(),
+            seq,
+        };
+        if let Some(entry) = self.selected_agent().and_then(|agent| {
+            agent
+                .timeline
+                .iter()
+                .find(|entry| entry.contains_seq(&cursor.epoch, seq))
+        }) {
+            self.reveal_timeline_entry(&entry.id.clone(), tx);
+        } else {
+            self.close_find_for_jump();
+            if !self.request_window(cursor, false) {
+                self.window_failed(false);
+            }
+        }
+    }
+
+    pub(crate) fn request_window(&mut self, target: Cursor, find: bool) -> bool {
+        let agent_id = self.selected_agent.clone();
+        let request_id = self.next_navigation_request();
+        let page = self.timeline_pages.entry(agent_id.clone()).or_default();
+        page.jump = None;
+        // Upstream planTimelinePromptJump: reserve half the 40-row page for context
+        // after the destination. The before cursor itself is exclusive.
+        let cursor = Cursor {
+            epoch: target.epoch.clone(),
+            seq: target.seq.saturating_add(21),
+        };
+        if self.bridge_commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(BridgeCommand::FetchTimelineWindow {
+                    agent_id,
+                    cursor,
+                    request_id,
+                })
+                .is_ok()
+        }) {
+            page.jump = Some(Jump {
+                request: request_id,
+                target,
+                find,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn window_failed(&mut self, find: bool) {
+        if find {
+            self.find.reveal_failed();
+        } else {
+            self.visible_error = Some(super::VisibleError {
+                title: "エージェントの履歴を更新できませんでした。".into(),
+                message: "再試行してください。".into(),
+            });
+        }
+    }
+
+    pub(crate) fn finish_window(
+        &mut self,
+        agent_id: &str,
+        request: u64,
+        result: Result<TimelineWindow, String>,
+        tx: &mut Tx,
+    ) {
+        if self.selected_agent != agent_id || !self.timeline_active() {
+            return;
+        }
+        let Some(page) = self.timeline_pages.get_mut(agent_id) else {
+            return;
+        };
+        if page
+            .jump
+            .as_ref()
+            .is_none_or(|jump| jump.request != request)
+        {
+            return;
+        }
+        let Jump { target, find, .. } = page.jump.take().unwrap();
+        if page
+            .start_cursor
+            .as_ref()
+            .is_some_and(|at| at.epoch != target.epoch)
+        {
+            return;
+        }
+        let window = match result {
+            Ok(window)
+                if window.start_cursor.epoch == target.epoch
+                    && window.end_cursor.epoch == target.epoch =>
+            {
+                window
+            }
+            Err(error) if find && error.contains("History changed; search again") => {
+                self.find.history_reset(agent_id);
+                return;
+            }
+            _ => return self.window_failed(find),
+        };
+        if !window
+            .entries
+            .iter()
+            .any(|entry| entry.contains_seq(&target.epoch, target.seq))
+        {
+            return self.window_failed(find);
+        }
+        page.record_window(&window);
+        page.viewport.set(None);
+        composer::load_message_thumbnails(self, &window.entries);
+        self.merge_live_agent_history(agent_id, window.entries, true);
+        composer::forget_recorded_sends(self);
+        if find {
+            self.navigate_find(tx, false);
+        } else if let Some(entry) = self.selected_agent().and_then(|agent| {
+            agent
+                .timeline
+                .iter()
+                .find(|entry| entry.contains_seq(&target.epoch, target.seq))
+        }) {
+            self.center_entry(&entry.id.clone(), false, tx);
+        } else {
+            self.window_failed(false);
+        }
+    }
+
+    pub(crate) fn center_entry(&mut self, id: &str, find: bool, tx: &mut Tx) {
+        if let Some(agent) = self.selected_agent()
+            && let Some(target) = agent.timeline.iter().find(|entry| entry.id == id)
+        {
+            let group = timeline::present_with_reasoning(
+                &agent.timeline,
+                agent.turn_running(),
+                self.settings.auto_expand_reasoning,
+                self.settings.turn_display_mode,
+                &self.timeline_expanded,
+            )
+            .into_iter()
+            .find_map(|item| match item {
+                timeline::StreamItem::Summary { key, folded, .. }
+                    if folded.iter().any(|row| row.id == id) =>
+                {
+                    Some(key)
+                }
+                timeline::StreamItem::Work { run, .. }
+                    if run.len() > 1 && run.iter().any(|row| row.id == id) =>
+                {
+                    Some(format!("work-{}", run[0].id))
+                }
+                _ => None,
+            });
+            let work = matches!(target.kind, TimelineKind::Tool | TimelineKind::Reasoning);
+            if find && target.kind == TimelineKind::User {
+                self.timeline_expanded.insert(format!("prompt-{id}"));
+            }
+            self.timeline_expanded.extend(group);
+            if work {
+                self.timeline_expanded
+                    .remove(&format!("collapsed-thought-{id}"));
+                self.timeline_expanded.insert(id.to_owned());
+            }
+        }
+        let key = format!("timeline-entry-{id}");
+        tx.release_stick_bottom("timeline-scroll");
+        if find {
+            tx.scroll_center_highlight_in("timeline-scroll", key, "timeline-find-active");
+        } else {
+            tx.scroll_center_in("timeline-scroll", key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_live_tail_leaves_a_refetchable_gap_after_pinned_history() {
+        let cursor = |seq| Cursor {
+            epoch: "a".into(),
+            seq,
+        };
+        let mut page = TimelinePage::default();
+        page.finish(None, Some(cursor(1)), false);
+        page.retention.protected_through = Some(40);
+        page.trimmed(Some(cursor(42)));
+        page.trimmed(Some(cursor(43)));
+        assert_eq!(page.gaps().collect::<Vec<_>>(), [43]);
+        assert_eq!(page.oldest(), None);
+        page.older_request = Some(1);
+        page.requested_start = Some(cursor(43));
+        assert!(page.finish(Some(1), Some(cursor(41)), true));
+        assert_eq!(page.start_cursor, Some(cursor(1)));
+        assert!(!page.has_older);
+    }
+
+    #[test]
+    fn detached_pages_extend_independently_and_coalesce_in_either_order() {
+        let cursor = |seq| Cursor {
+            epoch: "a".into(),
+            seq,
+        };
+        let mut page = TimelinePage::default();
+        page.finish(None, Some(cursor(201)), true);
+        for (first, last) in [(121, 160), (41, 80)] {
+            page.record_window(&TimelineWindow {
+                entries: Vec::new(),
+                start_cursor: cursor(first),
+                end_cursor: cursor(last),
+                has_older: true,
+            });
+        }
+        assert_eq!(page.gaps().collect::<Vec<_>>(), [121, 201]);
+        assert_eq!(page.oldest(), Some(41));
+        for (before, first) in [(41, 1), (121, 81), (201, 161)] {
+            page.older_request = Some(before);
+            page.requested_start = Some(cursor(before));
+            assert!(page.finish(Some(before), Some(cursor(first)), first > 1));
+            assert_eq!(page.oldest(), None);
+            if before < 201 {
+                assert_eq!(page.start_cursor, Some(cursor(201)));
+            }
+        }
+        assert_eq!(page.start_cursor, Some(cursor(1)));
+        assert_eq!(page.gaps().count(), 0);
+        assert!(!page.has_older);
+    }
+}

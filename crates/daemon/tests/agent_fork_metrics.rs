@@ -1,4 +1,4 @@
-//! Fork and completion wire contracts on a disposable, offline daemon.
+//! Timeline, fork and completion wire contracts on a disposable, offline daemon.
 #[path = "../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
 
@@ -89,7 +89,13 @@ impl Client {
             .await
             .unwrap();
         let info = client.next().await;
-        for key in ["agentForkContext", "agentForkContextCursor"] {
+        for key in [
+            "agentForkContext",
+            "agentForkContextCursor",
+            "agentTimelinePromptIndex",
+            "timelineFreshnessCheck",
+            "wholeTurnTimeline",
+        ] {
             assert_eq!(info["payload"]["features"][key], true, "{info}");
         }
         client
@@ -631,5 +637,222 @@ async fn workspace_naming_context_alone_and_outside_agent_directory() {
     assert_eq!(failure["creation"]["failedStage"], "agent");
     assert!(failure["workspace"].is_object());
     assert!(failure["agent"].is_null());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timeline_subscription_checks_only_supplied_loaded_heads() {
+    let home = tempfile::tempdir().unwrap();
+    configure_fake(home.path());
+    seed(
+        home.path(),
+        vec![json!({"type":"user_message","text":"stored"})],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let id = client.send("interrupt", dir.path()).await;
+    client
+        .wait_for_stream(|event| event["type"] == "turn_started")
+        .await;
+    let history = client.history(&id).await;
+    let head = &history["endCursor"];
+    let seq = head["seq"].as_u64().unwrap();
+    let mut subscribe = json!({
+        "type":"agent.timeline.set_subscription.request",
+        "agentIds":[id,"source","no-cursor"]
+    });
+    let response = "agent.timeline.set_subscription.response";
+    let plain = client.request(subscribe.clone(), response).await;
+    assert!(plain.get("timelines").is_none() && plain.get("agents").is_none());
+
+    subscribe["cursors"] = json!({
+        (id.clone()): head,
+        "source":{"epoch":"epoch","seq":1},
+        "not-subscribed":head
+    });
+    let checked = client.request(subscribe.clone(), response).await;
+    assert_eq!(
+        checked["timelines"],
+        json!({(id.clone()):"current","source":"behind"}),
+        "{checked}"
+    );
+    assert_eq!(checked["agents"].as_object().unwrap().len(), 1);
+    assert_eq!(checked["agents"][&id]["id"], id);
+
+    for cursor in [
+        json!({"epoch":"other","seq":seq}),
+        json!({"epoch":head["epoch"],"seq":seq-1}),
+        json!({"epoch":head["epoch"],"seq":seq+1}),
+    ] {
+        subscribe["cursors"] = json!({(id.clone()):cursor});
+        let stale = client.request(subscribe.clone(), response).await;
+        assert_eq!(
+            stale["timelines"],
+            json!({(id.clone()):"behind"}),
+            "{stale}"
+        );
+        assert_eq!(stale["agents"], json!({}));
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timeline_fetch_returns_projected_whole_turns_with_future_items() {
+    let home = tempfile::tempdir().unwrap();
+    let future = json!({"type":"future_item","detail":{"values":[1,null,"x"]}});
+    seed(
+        home.path(),
+        vec![
+            json!({"type":"user_message","text":"one"}),
+            future.clone(),
+            json!({"value":"untagged"}),
+            json!({"type":42,"value":"numeric"}),
+            json!({"type":"assistant_message","text":"old"}),
+            json!({"type":"user_message","text":"two"}),
+            json!({"type":"assistant_message","text":"new"}),
+        ],
+    );
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
+    let mut fetch = json!({
+        "type":"fetch_agent_timeline_request","agentId":"source",
+        "direction":"tail","limit":1,"wholeTurns":true,"projection":"canonical"
+    });
+    let response = "fetch_agent_timeline_response";
+    let tail = client.request(fetch.clone(), response).await;
+    assert_eq!(tail["projection"], "projected", "{tail}");
+    assert_eq!(tail["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(tail["startCursor"]["seq"], 6);
+    assert_eq!(tail["hasOlder"], true);
+    fetch["direction"] = json!("before");
+    fetch["cursor"] = tail["startCursor"].clone();
+    let older = client.request(fetch, response).await;
+    assert_eq!(older["entries"].as_array().unwrap().len(), 5, "{older}");
+    assert_eq!(older["entries"][2]["item"], json!({"value":"untagged"}));
+    assert_eq!(
+        older["entries"][3]["item"],
+        json!({"type":42,"value":"numeric"})
+    );
+    assert_eq!(older["endCursor"]["seq"], 5);
+    let entry = &older["entries"][1];
+    assert_eq!(entry["item"], future);
+    assert_eq!(entry["seqStart"], 2);
+    assert_eq!(entry["seqEnd"], 2);
+    assert_eq!(entry["sourceSeqRanges"], json!([{"startSeq":2,"endSeq":2}]));
+    assert!(entry["timestamp"].is_string());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timeline_index_tracks_fetch_for_empty_and_missing_agents() {
+    let home = tempfile::tempdir().unwrap();
+    AgentStorage::new(home.path().join("agents"))
+        .upsert(StoredAgentRecord::minimal(
+            "empty",
+            "claude",
+            "/repo",
+            "2026-01-01T00:00:00.000Z",
+        ))
+        .unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
+    for id in ["empty", "missing"] {
+        let fetch = client
+            .request(
+                json!({"type":"fetch_agent_timeline_request","agentId":id}),
+                "fetch_agent_timeline_response",
+            )
+            .await;
+        assert_eq!(fetch["error"].is_string(), id == "missing", "{fetch}");
+        let prompts = client
+            .request(
+                json!({"type":"agent.timeline.list_prompts.request","agentId":id}),
+                "agent.timeline.list_prompts.response",
+            )
+            .await;
+        let search = client
+            .request(
+                json!({"type":"agent.timeline.search.request","agentId":id,"query":"term"}),
+                "agent.timeline.search.response",
+            )
+            .await;
+        for result in [&prompts, &search] {
+            assert_eq!(result["error"], fetch["error"], "{result}");
+            assert_eq!(result["epoch"], fetch["epoch"]);
+        }
+        assert_eq!(prompts["prompts"], json!([]));
+        assert_eq!(search["locations"], json!([]));
+        assert_eq!(search.get("nextCursor"), Some(&Value::Null));
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timeline_search_matches_visible_projected_text_and_pages_by_message() {
+    let home = tempfile::tempdir().unwrap();
+    let mut items = vec![
+        json!({"type":"user_message","text":"ÉCOLE\r\n a+b école a+b"}),
+        json!({"type":"assistant_message","text":"**École** ","messageId":"a"}),
+        json!({"type":"assistant_message","text":"[a+b](https://example.org)","messageId":"a"}),
+        json!({"type":"reasoning","text":"école a+b"}),
+        json!({"type":"assistant_message","text":"École\n\na+b","messageId":"b"}),
+    ];
+    items.extend((1..=201).map(|i| json!({"type":"user_message","text":format!("needle {i}")})));
+    seed(home.path(), items);
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
+    let mut search =
+        json!({"type":"agent.timeline.search.request","agentId":"source","query":" école  a+b "});
+    let response = "agent.timeline.search.response";
+    let hits = client.request(search.clone(), response).await;
+    assert_eq!(hits["error"], Value::Null, "{hits}");
+    assert_eq!(hits["epoch"], "epoch");
+    assert_eq!(
+        hits["locations"],
+        json!([
+            {"seq":1,"role":"user","count":2},
+            {"seq":3,"role":"assistant","count":1}
+        ])
+    );
+    for query in [" \t ", "example.org"] {
+        search["query"] = json!(query);
+        let empty = client.request(search.clone(), response).await;
+        assert_eq!(empty["locations"], json!([]));
+    }
+    search["query"] = json!("needle");
+    let page = client.request(search.clone(), response).await;
+    assert_eq!(page["locations"].as_array().unwrap().len(), 200);
+    assert_eq!(page["nextCursor"], 205);
+    search["cursor"] = page["nextCursor"].clone();
+    let last = client.request(search.clone(), response).await;
+    assert_eq!(
+        last["locations"],
+        json!([{"seq":206,"role":"user","count":1}])
+    );
+    assert!(last.get("nextCursor").is_some_and(Value::is_null));
+    search["cursor"] = json!(6);
+    let exact = client.request(search.clone(), response).await;
+    assert_eq!(exact["locations"].as_array().unwrap().len(), 200);
+    assert!(exact.get("nextCursor").is_some_and(Value::is_null));
+    search["agentId"] = json!("missing");
+    let error = client.request(search, response).await;
+    assert!(error["error"].is_string());
+    assert_eq!(error["epoch"], "");
+    assert_eq!(error["locations"], json!([]));
+    assert!(error.get("nextCursor").is_some_and(Value::is_null));
+
+    let index = client
+        .request(
+            json!({"type":"agent.timeline.list_prompts.request","agentId":"source"}),
+            "agent.timeline.list_prompts.response",
+        )
+        .await;
+    assert_eq!(index["epoch"], "epoch", "{index}");
+    assert_eq!(index["prompts"].as_array().unwrap().len(), 202);
+    let last_prompt = &index["prompts"][201];
+    assert_eq!(last_prompt["seq"], 206);
+    assert_eq!(last_prompt["preview"], "needle 201");
+    assert!(last_prompt["timestamp"].is_string());
     daemon.shutdown().await.unwrap();
 }

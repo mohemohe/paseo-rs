@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::archive::{Teardown, run_teardown};
 use super::worktree::{RefSnapshot, repository_default_base_ref};
 use crate::services::git::{
     CheckoutObservation,
@@ -30,7 +31,7 @@ fn kept_commit_ref(commit: &str) -> String {
     format!("refs/paseo/kept-commits/{commit}")
 }
 
-fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let mut command = Command::new("git");
     command
         .args(args)
@@ -64,12 +65,87 @@ pub(super) fn head(workspace: &WorkspaceRecord) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+// Match upstream ensureLocalBranch: try a fresh origin fetch before using a
+// unique remote-tracking ref, which can also be available offline.
+fn recover_remote_branch(repo: &Path, refs: &RefSnapshot, branch: &str) -> io::Result<bool> {
+    git(repo, &["check-ref-format", "--branch", branch])?;
+    let local = format!("refs/heads/{branch}");
+    if refs.remotes.iter().any(|remote| remote == "origin")
+        && git(repo, &["fetch", "origin", &format!("{local}:{local}")]).is_ok()
+    {
+        return Ok(true);
+    }
+    let mut candidates = refs
+        .remotes
+        .iter()
+        .map(|remote| format!("refs/remotes/{remote}/{branch}"))
+        .filter(|reference| refs.refs.contains(reference));
+    let Some(remote) = candidates.next() else {
+        return Ok(false);
+    };
+    if candidates.next().is_some() {
+        return Ok(false);
+    }
+    git(repo, &["branch", "--track", branch, &remote])?;
+    Ok(true)
+}
+
+/// Recovery accepts a surviving directory. Undo retains its stricter identity checks.
+pub(super) fn recover(
+    paseo_home: &Path,
+    workspace: &WorkspaceRecord,
+    project_root: &str,
+) -> io::Result<Option<String>> {
+    if Path::new(&workspace.cwd).is_dir() {
+        return Ok(None);
+    }
+    let repo = Path::new(workspace.main_repo_root.as_deref().unwrap_or(project_root));
+    let mut target = workspace.clone();
+    let refs = RefSnapshot::read(repo)?;
+    if let Some(branch) = super::recovery::branch(workspace)
+        && !refs.refs.contains(&format!("refs/heads/{branch}"))
+        && !recover_remote_branch(repo, &refs, branch)?
+    {
+        // A symbolic HEAD does not also store a commit.
+        target.head = None;
+        target.branch = None;
+    }
+    if target.head.is_none()
+        && target.branch.is_none()
+        && let Some(base) = &target.base_branch
+        && git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{base}^{{commit}}"),
+            ],
+        )
+        .is_err()
+    {
+        target.base_branch = None;
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+    restore_checkout(paseo_home, &target, project_root, true)?;
+    Ok(head(&target))
+}
+
 /// Recreate the original checkout before publishing any unarchived record.
 /// A branch may have advanced. A detached checkout must use its exact commit.
 pub(super) fn restore(
     paseo_home: &Path,
     workspace: &WorkspaceRecord,
     project_root: &str,
+) -> io::Result<()> {
+    restore_checkout(paseo_home, workspace, project_root, false)
+}
+
+fn restore_checkout(
+    paseo_home: &Path,
+    workspace: &WorkspaceRecord,
+    project_root: &str,
+    recovery: bool,
 ) -> io::Result<()> {
     let cwd = Path::new(&workspace.cwd);
     if workspace.kind != WorkspaceKind::Worktree {
@@ -106,7 +182,7 @@ pub(super) fn restore(
         }
         return Ok(());
     }
-    if !workspace.is_paseo_owned_worktree {
+    if !recovery && !workspace.is_paseo_owned_worktree {
         return Err(io::Error::other("Cannot recreate an external worktree."));
     }
     validate_new_worktree_path(root, repo_path)?;
@@ -121,10 +197,7 @@ pub(super) fn restore(
         Some(base) => Some(base.clone()),
         None => repository_default_base_ref(&RefSnapshot::read(repo)?, repo)?,
     };
-    let branch = match &workspace.head {
-        Some(head) => head.strip_prefix("refs/heads/"),
-        None => workspace.branch.as_deref(),
-    };
+    let branch = super::recovery::branch(workspace);
     if let Some(branch) = branch {
         git(repo, &["check-ref-format", "--branch", branch])?;
         git(
@@ -174,6 +247,9 @@ pub(super) fn restore(
             .as_deref()
             .map(branch_name_from_ref)
             .unwrap_or_else(|| branch.unwrap_or("restored").to_owned());
+        if !workspace.is_paseo_owned_worktree {
+            return Ok(());
+        }
         write_paseo_worktree_metadata(root, &name, base.as_deref())
     };
     if let Err(error) = validate() {
@@ -230,14 +306,20 @@ fn verified_root(
     Ok(root)
 }
 
-#[derive(PartialEq)]
 pub(super) struct ArchiveCheckout {
     pub(super) head: String,
     commit: String,
     ahead: u64,
+    pub(super) teardown_cwds: Vec<String>,
 }
 
-fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<ArchiveCheckout> {
+impl ArchiveCheckout {
+    fn same_revision(&self, other: &Self) -> bool {
+        self.head == other.head && self.commit == other.commit && self.ahead == other.ahead
+    }
+}
+
+fn inspect(root: &Path, workspace: &WorkspaceRecord) -> io::Result<ArchiveCheckout> {
     let head = head(workspace).ok_or_else(|| io::Error::other("Missing worktree HEAD"))?;
     let commit = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?
         .trim()
@@ -247,6 +329,15 @@ fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<
             .ok_or_else(|| io::Error::other("Git could not check the upstream branch."))?,
         None => 0,
     };
+    Ok(ArchiveCheckout {
+        head,
+        commit,
+        ahead,
+        teardown_cwds: Vec::new(),
+    })
+}
+
+fn assert_clean(root: &Path) -> io::Result<()> {
     // Match upstream assertCleanWorktree, including Git's exclusion of ignored files.
     let status = git(
         root,
@@ -258,14 +349,10 @@ fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<
         ],
     )
     .map_err(|_| io::Error::other("Git could not check the worktree for uncommitted changes."))?;
-    if !force && !status.is_empty() {
+    if !status.is_empty() {
         return Err(io::Error::other("The worktree has uncommitted changes."));
     }
-    Ok(ArchiveCheckout {
-        head,
-        commit,
-        ahead,
-    })
+    Ok(())
 }
 
 /// Only a proven, last-reference checkout can be removed. Validate it before
@@ -274,7 +361,7 @@ pub(super) fn preflight(
     paseo_home: &Path,
     workspaces: &WorkspaceRegistry,
     workspace: &WorkspaceRecord,
-    force: bool,
+    check_clean_early: bool,
     observed: Option<&CheckoutObservation>,
 ) -> io::Result<Option<ArchiveCheckout>> {
     if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
@@ -291,7 +378,15 @@ pub(super) fn preflight(
     }) {
         return Ok(None);
     }
-    let checkout = inspect(&root, workspace, force)?;
+    let checkout = inspect(&root, workspace)?;
+    // Preserve single-workspace preflight when there is no teardown to run.
+    // Defer config errors to removal so the archived checkout is retained.
+    if check_clean_early
+        && let Ok(config) = paseo_core::paseo_config::load_paseo_config(Path::new(&workspace.cwd))
+        && config.is_none_or(|config| config.worktree.teardown.is_empty())
+    {
+        assert_clean(&root)?;
+    }
     // The 0.20.3 wire has no separate confirmation bit for unpushed commits.
     // An ahead-only confirmation sends force=false. Reject a changed warning.
     if checkout.ahead > 0
@@ -378,11 +473,31 @@ fn remove(
     }) {
         return Err(io::Error::other("The checkout still has active agents."));
     }
-    let checkout = inspect(&root, workspace, force)?;
-    if expected != Some(&checkout) || workspace.head.as_ref() != Some(&checkout.head) {
+    let checkout = inspect(&root, workspace)?;
+    let Some(expected) = expected.filter(|saved| saved.same_revision(&checkout)) else {
+        return Err(io::Error::other("The worktree changed during archive."));
+    };
+    if workspace.head.as_ref() != Some(&checkout.head) {
         return Err(io::Error::other("The worktree changed during archive."));
     }
     assert_no_nested_linked_worktrees(&root)?;
+    if canceled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    match run_teardown(&root, repo, workspace, &expected.teardown_cwds)? {
+        Teardown::Failed => return Ok(Some(false)),
+        Teardown::Completed => {
+            // Lifecycle scripts can modify the checkout or create a nested worktree.
+            if !checkout.same_revision(&inspect(&root, workspace)?) {
+                return Err(io::Error::other("The worktree changed during archive."));
+            }
+            assert_no_nested_linked_worktrees(&root)?;
+        }
+        Teardown::Skipped => {}
+    }
+    if !force {
+        assert_clean(&root)?;
+    }
     // Status and traversal can take time. Recheck the registration and its
     // marker even if a replacement has the same HEAD and branch.
     if verified_root(paseo_home, workspace, repo, Path::new(path))? != root {
@@ -493,7 +608,7 @@ mod tests {
         let canceled = AtomicBool::new(false);
         workspace.head = head(&workspace);
         let attempt = || {
-            let expected = preflight(home.path(), &records, &workspace, true, None).unwrap();
+            let expected = preflight(home.path(), &records, &workspace, false, None).unwrap();
             remove_if_unreferenced(
                 home.path(),
                 &records,

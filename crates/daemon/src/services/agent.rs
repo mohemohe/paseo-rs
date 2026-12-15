@@ -9,6 +9,7 @@ mod prompt;
 mod provider_work;
 mod queue_recovery;
 mod resume;
+mod timeline_search;
 mod turn_metrics;
 mod workspace_actions;
 mod workspace_create;
@@ -59,14 +60,15 @@ use paseo_protocol::{
     AgentMetricTone as WireMetricTone, AgentPageInfo, AgentPermissionRequestPayload,
     AgentPermissionResolvedPayload, AgentPermissionResponse as AgentPermissionResponsePayload,
     AgentSnapshot, AgentStatus, AgentStatusPayload, AgentStreamEvent, AgentStreamPayload,
-    AgentTimelineItem, AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
+    AgentTimelineItem, AgentTimelineListPromptsRequestPayload, AgentTimelineSearchRequestPayload,
+    AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
     FetchAgentResponsePayload, FetchAgentTimelineRequestPayload, FetchAgentsRequestPayload,
     FetchAgentsResponsePayload, NonEmptyString, OptionalNullable, QueuedDeliveryStatus,
     RequiredNullable, SendAgentMessageRequestPayload, SendAgentMessageResponsePayload,
     SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload,
     SessionEventsSetSubscriptionResponsePayload, SessionInboundMessage, SessionOutboundMessage,
     SetAgentTimelineSubscriptionRequestPayload, SetAgentTimelineSubscriptionResponsePayload,
-    WaitForFinishRequestPayload, WorktreeAction,
+    TimelineFreshness, WaitForFinishRequestPayload, WorktreeAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,6 +123,8 @@ pub(crate) enum AgentRequest {
     SetTimelineSubscription(Box<SetAgentTimelineSubscriptionRequestPayload>),
     SetEventsSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     FetchTimeline(Box<FetchAgentTimelineRequestPayload>),
+    SearchTimeline(Box<AgentTimelineSearchRequestPayload>),
+    ListTimelinePrompts(Box<AgentTimelineListPromptsRequestPayload>),
     ForkContext {
         request_id: String,
         agent_id: String,
@@ -471,6 +475,51 @@ pub(crate) struct AgentService {
 }
 
 impl AgentService {
+    // Never execute configured commands or include provider errors, env, or agent text.
+    pub(super) async fn diagnostic_summary(&self) -> String {
+        let availability = match claude_provider(&self.inner).await {
+            Ok(provider) if provider.enabled == Some(false) => "disabled",
+            Ok(provider) => match resolve_claude_launch(&self.inner, &provider, None) {
+                Ok(launch) => {
+                    if tokio::task::spawn_blocking(move || {
+                        ClaudeCliLocator::with_executable(launch.executable)
+                            .locate()
+                            .is_ok()
+                    })
+                    .await
+                    .unwrap_or(false)
+                    {
+                        "available"
+                    } else {
+                        "unavailable"
+                    }
+                }
+                Err(_) => "invalid command",
+            },
+            Err(_) => "unknown",
+        };
+        let agents = match load_agent_records(self.inner.clone()).await {
+            Ok(records) => {
+                let mut counts = BTreeMap::new();
+                for record in &records {
+                    let provider = match record.provider.as_str() {
+                        "claude" | "codex" | "opencode" | "gemini" => record.provider.as_str(),
+                        _ => "other",
+                    };
+                    let status = wire_status_name(wire_status(record.last_status));
+                    *counts.entry((provider, status)).or_insert(0usize) += 1;
+                }
+                let mut lines = vec![format!("Stored agents: {}", records.len())];
+                for ((provider, status), count) in counts {
+                    lines.push(format!("  {provider} / {status}: {count}"));
+                }
+                lines.join("\n")
+            }
+            Err(_) => "Stored agents: unknown".into(),
+        };
+        format!("{agents}\nProviders (CLI discovery)\n  claude: {availability}")
+    }
+
     pub(crate) fn new(
         paseo_home: PathBuf,
         registries: &SharedRegistries,
@@ -556,6 +605,12 @@ impl AgentService {
             }
             AgentRequest::SetEventsSubscription(payload) => {
                 self.handle_set_events_subscription(ctx, *payload).await;
+            }
+            AgentRequest::SearchTimeline(payload) => {
+                self.handle_search_timeline(ctx, *payload).await;
+            }
+            AgentRequest::ListTimelinePrompts(payload) => {
+                self.handle_list_timeline_prompts(ctx, *payload).await;
             }
             AgentRequest::FetchTimeline(payload) => {
                 self.handle_fetch_timeline(ctx, *payload).await;
@@ -1036,6 +1091,11 @@ impl AgentService {
             .await;
         if created.is_err() {
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
+        } else {
+            self.inner
+                .workspace_updates
+                .schedule_worktree_setup(&provisioned.workspace.workspace_id)
+                .await;
         }
         created.map_err(Into::into)
     }
@@ -1736,20 +1796,72 @@ impl AgentService {
         ) {
             displaced().await;
         }
+        let mut payload = SetAgentTimelineSubscriptionResponsePayload {
+            subscription_id,
+            agent_ids: agent_ids.into_iter().collect(),
+            request_id: request.request_id,
+            timelines: None,
+            agents: None,
+        };
+        if let Some(cursors) = request.cursors {
+            self.answer_timeline_freshness(&mut payload, cursors, ctx.applies_timeline_rewinds())
+                .await;
+        }
         ctx.send_session(
             SessionOutboundMessage::AgentTimelineSetSubscriptionResponse {
-                payload: Box::new(SetAgentTimelineSubscriptionResponsePayload {
-                    subscription_id,
-                    agent_ids: agent_ids.into_iter().collect(),
-                    request_id: request.request_id,
-                    // COMPAT(timelineFreshnessCheck): this daemon does not advertise the feature,
-                    // so clients send no cursors and get no freshness answer.
-                    timelines: None,
-                    agents: None,
-                }),
+                payload: Box::new(payload),
             },
         )
         .await;
+    }
+
+    async fn answer_timeline_freshness(
+        &self,
+        payload: &mut SetAgentTimelineSubscriptionResponsePayload,
+        mut cursors: BTreeMap<String, paseo_protocol::AgentTimelineCursor>,
+        applies_rewinds: bool,
+    ) {
+        let timelines = payload.timelines.insert(BTreeMap::new());
+        let agents = payload.agents.insert(BTreeMap::new());
+        // Read all snapshots before comparing heads so writes during snapshot
+        // collection force a catch-up. A persisted record alone is never current.
+        let mut candidates = Vec::new();
+        for id in &payload.agent_ids {
+            let Some(cursor) = cursors.remove(id) else {
+                continue;
+            };
+            timelines.insert(id.clone(), TimelineFreshness::Behind);
+            if let LiveSession::Open(session) = live_session(&self.inner, id).await
+                && let Ok(record) = load_agent_record(&self.inner, id).await
+            {
+                let snapshot = snapshot_from_record_live(self.inner.clone(), &record).await;
+                candidates.push((snapshot, session, cursor));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let current = with_agent_database(self.inner.paseo_home.clone(), move |database| {
+            let backend = create_sqlite_timeline_backend(database);
+            let mut current = Vec::new();
+            for (snapshot, session, cursor) in candidates {
+                let scope = TimelineScope::root(snapshot.id.clone());
+                if let Ok(Some(head)) = backend.head(&scope)
+                    && !session.is_closed()
+                    && u64::try_from(head.seq) == Ok(cursor.seq)
+                    && history::wire_epoch(&head.epoch, head.retirement_count, applies_rewinds)
+                        == cursor.epoch
+                {
+                    current.push(snapshot);
+                }
+            }
+            Ok(current)
+        })
+        .await;
+        for snapshot in current.unwrap_or_default() {
+            timelines.insert(snapshot.id.clone(), TimelineFreshness::Current);
+            agents.insert(snapshot.id.clone(), snapshot);
+        }
     }
 
     /// Upstream `session.events.set_subscription.request` (session.ts:3501-3525): a new owned
@@ -4304,7 +4416,7 @@ async fn resolve_workspace_for_create(
                 "Working directory does not exist or is not a directory: {cwd}"
             ));
         }
-        let checkout = observe_checkout(Path::new(&cwd));
+        let checkout = observe_checkout(Path::new(&cwd), &inner.paseo_home);
         let now = iso8601_utc_now();
         let project = get_or_create_active_project(
             &inner.projects,
@@ -4359,7 +4471,7 @@ async fn resolve_workspace_for_create(
     .map_err(|error| format!("workspace creation task failed: {error}"))?
 }
 
-fn observe_checkout(cwd: &Path) -> CheckoutPlacementInput {
+fn observe_checkout(cwd: &Path, paseo_home: &Path) -> CheckoutPlacementInput {
     let client = GitClient {
         runner: SystemProcessRunner,
     };
@@ -4368,7 +4480,10 @@ fn observe_checkout(cwd: &Path) -> CheckoutPlacementInput {
             is_git: true,
             current_branch: checkout.branch,
             worktree_root: Some(checkout.root_path.clone()),
-            is_paseo_owned_worktree: false,
+            is_paseo_owned_worktree: super::is_paseo_owned_worktree_path(
+                &checkout.root_path,
+                paseo_home,
+            ),
             main_repo_root: checkout.main_repo_root,
         },
         Err(_) => CheckoutPlacementInput {

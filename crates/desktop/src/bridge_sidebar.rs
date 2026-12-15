@@ -36,7 +36,10 @@ use paseo_protocol::{
     SessionOutboundMessage, SortDirection,
 };
 
-use crate::bridge::{BridgeEvent, HistoryQuery, LabelSubscription, WorkspaceAction};
+use crate::bridge::{
+    AddProjectAction, AddProjectResult, BridgeEvent, HistoryQuery, LabelSubscription, ProjectReply,
+    WorkspaceAction,
+};
 
 use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
@@ -56,10 +59,13 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
         request_id,
         search,
         cursor,
+        archived_only,
         workspace_id,
     } = query;
     let (limit, key) = if workspace_id.is_some() {
         (5, AgentSortKey::ArchivedAt)
+    } else if archived_only {
+        (HISTORY_PAGE_LIMIT, AgentSortKey::ArchivedAt)
     } else {
         (HISTORY_PAGE_LIMIT, AgentSortKey::UpdatedAt)
     };
@@ -67,16 +73,16 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
     Box::new(FetchAgentHistoryRequestPayload {
         request_id,
         search,
-        filter: workspace_id.map(|id| AgentDirectoryFilter {
+        filter: archived_only.then(|| AgentDirectoryFilter {
             query: None,
-            workspace_id: Some(id),
+            exclude_subagents: workspace_id.is_some().then_some(true),
+            workspace_id,
             cwd: None,
             labels: None,
             project_keys: None,
             statuses: None,
             include_archived: None,
             archived_only: Some(true),
-            exclude_subagents: Some(true),
             requires_attention: None,
             thinking_option_id: Default::default(),
             include_internal: None,
@@ -249,6 +255,7 @@ pub(crate) struct SidebarRequests {
     pub(crate) labels: Option<LabelSubscription>,
     pending: BTreeMap<String, Pending>,
     project_actions: BTreeMap<String, PendingProjectAction>,
+    add_projects: BTreeMap<String, ProjectReply<Result<AddProjectResult, String>>>,
     project_removals: BTreeMap<String, ProjectRemoval>,
     // Keep only the latest header read per cwd, separate from archive preflights.
     checkout_reads: BTreeMap<String, String>,
@@ -274,6 +281,38 @@ struct PendingProjectAction {
 }
 
 impl SidebarRequests {
+    pub(crate) fn add_project_request(
+        &mut self,
+        action: AddProjectAction,
+        reply: ProjectReply<Result<AddProjectResult, String>>,
+    ) -> Option<SessionInboundMessage> {
+        let id = new_request_id();
+        match action.request(&id) {
+            Ok(request) => {
+                self.add_projects.insert(id, reply);
+                Some(request)
+            }
+            Err(error) => {
+                reply.send(Err(error));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn finish_add_project(
+        &mut self,
+        message: &SessionOutboundMessage,
+        register: impl FnOnce(&WorkspaceProjectDescriptor),
+    ) -> bool {
+        let Some(id) = AddProjectResult::response_id(message) else {
+            return false;
+        };
+        if let Some(reply) = self.add_projects.remove(id) {
+            reply.send(AddProjectResult::response(message, register));
+        }
+        true
+    }
+
     pub(crate) fn project_request(
         &mut self,
         project_id: String,
@@ -342,7 +381,7 @@ impl SidebarRequests {
         request
     }
 
-    pub(crate) fn reject_project_remove(&mut self, error: &paseo_client::ClientError) -> bool {
+    pub(crate) fn reject_project_request(&mut self, error: &paseo_client::ClientError) -> bool {
         use paseo_client::ClientError;
         let (ClientError::Rpc {
             request_id,
@@ -357,6 +396,10 @@ impl SidebarRequests {
         else {
             return false;
         };
+        if let Some(reply) = self.add_projects.remove(request_id) {
+            reply.send(Err(message.clone()));
+            return true;
+        }
         if let Some(target) = self.project_actions.remove(request_id) {
             target.reply.send(Err(message.clone()));
             return true;
@@ -1438,6 +1481,14 @@ pub(crate) fn history_entries(entries: &[AgentDirectoryResponseEntry]) -> Vec<Hi
         .map(|entry| {
             let agent = &entry.agent;
             HistoryEntry {
+                archive: agent.archived_at.as_value().map(|at| {
+                    crate::command_center::ArchiveMetadata {
+                        at: at.clone(),
+                        name: entry.project.workspace_name.as_value().cloned(),
+                        project: entry.project.project_name.clone(),
+                        branch: entry.project.checkout.current_branch.as_option().cloned(),
+                    }
+                }),
                 has_workspace_placement: entry.project.workspace_name.as_value().is_some(),
                 agent_id: agent.id.clone(),
                 workspace_id: agent.workspace_id.clone(),
@@ -1826,19 +1877,16 @@ mod tests {
     }
 
     #[test]
-    fn history_reads_archived_agents_newest_first_with_upstream_labels() {
-        let mut sidebar = SidebarRequests::default();
-        let request =
-            sidebar.history_request(HistoryQuery::new("  foo ", Some("next".into()), None), true);
-        let id = request_id(&request);
-        let wire = serde_json::to_value(&request).unwrap();
-        assert_eq!(wire["type"], "fetch_agent_history_request");
-        assert!(wire.get("filter").is_none());
-        assert_eq!(wire["search"], "foo");
-        assert_eq!(wire["page"], json!({"limit":200,"cursor":"next"}));
+    fn only_workspace_history_excludes_subagents() {
+        let mut palette = HistoryQuery::new("needle", None, None);
+        palette.archived_only = true;
+        let wire = serde_json::to_value(history_payload(palette)).unwrap();
+        assert_eq!(wire["search"], "needle");
+        assert_eq!(wire["filter"], json!({"archivedOnly":true}));
+        assert_eq!(wire["page"], json!({"limit":200}));
         assert_eq!(
             wire["sort"],
-            json!([{"key":"updated_at","direction":"desc"}])
+            json!([{"key":"archived_at","direction":"desc"}])
         );
         let archived = serde_json::to_value(history_payload(HistoryQuery::new(
             " ",
@@ -1856,6 +1904,23 @@ mod tests {
             json!([{"key":"archived_at","direction":"desc"}])
         );
         assert!(archived.get("search").is_none());
+    }
+
+    #[test]
+    fn history_reads_archived_agents_newest_first_with_upstream_labels() {
+        let mut sidebar = SidebarRequests::default();
+        let request =
+            sidebar.history_request(HistoryQuery::new("  foo ", Some("next".into()), None), true);
+        let id = request_id(&request);
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["type"], "fetch_agent_history_request");
+        assert!(wire.get("filter").is_none());
+        assert_eq!(wire["search"], "foo");
+        assert_eq!(wire["page"], json!({"limit":200,"cursor":"next"}));
+        assert_eq!(
+            wire["sort"],
+            json!([{"key":"updated_at","direction":"desc"}])
+        );
         let agent = |id: &str, updated: &str, status: &str, archived: Option<&str>| {
             let mut agent: Value = serde_json::from_str(&fixture("agent_snapshot.json")).unwrap();
             agent["id"] = json!(id);

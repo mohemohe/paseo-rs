@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.archive.list.response","payload":{"requestId":"rpc-24","workspaces":[{"workspaceId":"wks_0123456789abcdef","projectId":"prj_0123456789abcdef","projectName":"repo","name":"repo","branch":null,"archivedAt":"2026-01-01T00:00:00.000Z","agents":[{"id":"a","title":null,"provider":"claude"}]}],"hasMore":false}}}

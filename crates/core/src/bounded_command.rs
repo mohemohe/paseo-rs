@@ -37,6 +37,23 @@ pub fn run_bounded_capturing_output(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<BoundedOutput> {
+    run_bounded(command, stdin, timeout, Stdio::piped)
+}
+
+/// Run with the same process-group deadline, discarding both streams at spawn.
+pub fn run_bounded_discarding_output(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<ExitStatus> {
+    run_bounded(command, None, timeout, Stdio::null).map(|output| output.status)
+}
+
+fn run_bounded(
+    command: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    output: fn() -> Stdio,
+) -> io::Result<BoundedOutput> {
     let deadline = Instant::now() + timeout;
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
@@ -45,8 +62,8 @@ pub fn run_bounded_capturing_output(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(output())
+        .stderr(output())
         .process_group(0)
         .spawn()?;
     let pid = Pid::from_child(&child);

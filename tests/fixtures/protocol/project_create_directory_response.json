@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"project.create_directory.response","payload":{"requestId":"rpc-7","project":{"projectId":"prj_0123456789abcdef","projectDisplayName":"repo","projectRootPath":"/repo","projectKind":"git"},"directoryPath":"/repo","errorCode":null,"error":null}}}

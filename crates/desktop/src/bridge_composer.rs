@@ -850,6 +850,70 @@ fn toggles(
         .collect()
 }
 
+// As in upstream branchPickerItems, prefer origin when both tips coincide.
+fn branch_refs(
+    payload: paseo_protocol::BranchSuggestionsResponsePayload,
+) -> Result<Vec<String>, String> {
+    if let Some(error) = payload.error.as_option() {
+        return Err(error.clone());
+    }
+    let Some(details) = payload.branch_details.filter(|rows| !rows.is_empty()) else {
+        return Ok(payload.branches);
+    };
+    let mut refs = Vec::new();
+    for detail in details {
+        let name = detail.name;
+        let remote = detail.has_remote == Some(true);
+        let local = detail.has_local == Some(true);
+        if remote {
+            refs.push(format!("refs/remotes/origin/{name}"));
+        }
+        if local && (!remote || (detail.local_ahead, detail.local_behind) != (Some(0), Some(0))) {
+            refs.push(format!("refs/heads/{name}"));
+        }
+        if !remote && !local {
+            refs.push(name);
+        }
+    }
+    Ok(refs)
+}
+
+pub(super) async fn branch_query(client: &mut DaemonClient, query: crate::bridge::BranchQuery) {
+    use crate::bridge::BranchQuery;
+    let id = new_request_id();
+    match query {
+        BranchQuery::Suggestions { cwd, query, reply } => {
+            let message =
+                paseo_client::branch_suggestions_request(&id, &cwd, Some(query.trim()), None, None);
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::BranchSuggestionsResponse { payload }) => {
+                    branch_refs(*payload)
+                }
+                Ok(_) => Err("Unexpected branch suggestions response".into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
+        BranchQuery::Validate { cwd, name, reply } => {
+            let message = paseo_client::validate_branch_request(&id, &cwd, &name);
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::ValidateBranchResponse { payload }) => {
+                    if let Some(error) = payload.error.as_option() {
+                        Err(error.clone())
+                    } else if payload.exists {
+                        Err(format!("Branch '{name}' already exists"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Ok(_) => Err("Unexpected branch validation response".into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
+    }
+}
+
 /// `provider.controls.list.request` for a draft.
 pub(crate) async fn fetch_draft_controls(
     client: &mut DaemonClient,
@@ -976,6 +1040,7 @@ mod tests {
                         branch: Some("topic/fork".to_owned()),
                     },
                     isolation,
+                    worktree: Default::default(),
                 }),
                 history: Some(serde_json::from_value(history.clone()).unwrap()),
             };

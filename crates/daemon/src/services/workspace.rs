@@ -12,15 +12,24 @@ mod actions;
 mod archive;
 mod backing;
 mod base_branch;
+mod branch_queries;
 mod canonical;
 mod creation;
 mod cursor;
 mod describe;
 mod labels;
+mod paseo_worktree;
 #[path = "project.rs"]
 mod project;
+#[path = "project_add.rs"]
+mod project_add;
+#[path = "project_config.rs"]
+mod project_config;
+mod recovery;
 pub(crate) mod remote;
 mod runtime;
+mod scripts;
+mod setup;
 pub(crate) mod worktree;
 
 use super::SharedRegistries;
@@ -38,9 +47,7 @@ use paseo_core::registry::{
     WorkspaceRecord, WorkspaceRegistry, apply_metadata_patch, create_workspace_record,
     generate_workspace_id, get_or_create_active_project, initial_checkout_workspace_placement,
 };
-use paseo_core::workspace_provisioning::{
-    GitClient, SystemProcessRunner, expand_tilde, is_paseo_owned_worktree_path,
-};
+use paseo_core::workspace_provisioning::{GitClient, SystemProcessRunner, expand_tilde};
 use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::workspace::WorkspaceDescriptor;
 use paseo_protocol::{
@@ -149,6 +156,8 @@ struct WorkspaceServiceInner {
     workspaces: WorkspaceRegistry,
     directory: Arc<DirectorySync>,
     creations: CreationStore,
+    scripts: scripts::Scripts,
+    setups: setup::Setups,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
     base_branch_locks: KeyedLocks,
@@ -175,6 +184,9 @@ struct WorkspaceServiceInner {
 }
 
 pub(crate) struct WorkspaceService {
+    // Keep this on the router-facing handle. AgentService holds a publisher
+    // referencing WorkspaceServiceInner, so storing it there would form a cycle.
+    pub(super) agents: Option<AgentService>,
     inner: Arc<WorkspaceServiceInner>,
 }
 
@@ -240,7 +252,10 @@ impl WorkspaceService {
         git: GitRuntimeService,
     ) -> Self {
         let service = Self {
+            agents: None,
             inner: Arc::new(WorkspaceServiceInner {
+                scripts: scripts::Scripts::default(),
+                setups: setup::Setups::default(),
                 creations: CreationStore::new(&paseo_home),
                 receipt_locks: KeyedLocks::default(),
                 base_branch_locks: KeyedLocks::default(),
@@ -615,6 +630,13 @@ async fn run_create_request(
                         update.status = paseo_protocol::WorkspaceStatus::Running;
                     }
                     broadcast_created(&inner, &ctx, &update).await;
+                    if matches!(payload.source, WorkspaceCreateSource::Worktree { .. }) {
+                        WorkspaceUpdatePublisher {
+                            inner: inner.clone(),
+                        }
+                        .schedule_worktree_setup(&descriptor.id)
+                        .await;
+                    }
                 }
             }
             drop(provisioning);
@@ -914,6 +936,16 @@ pub(crate) struct WorkspaceUpdatePublisher {
 }
 
 impl WorkspaceUpdatePublisher {
+    pub(crate) async fn schedule_worktree_setup(&self, workspace_id: &str) {
+        let service = WorkspaceService {
+            agents: None,
+            inner: self.inner.clone(),
+        };
+        if let Err(error) = service.start_setup(workspace_id).await {
+            eprintln!("Failed to start workspace setup: {error}");
+        }
+    }
+
     pub(super) fn directory_sync(&self) -> &DirectorySync {
         &self.inner.directory
     }
@@ -1578,7 +1610,12 @@ fn run_create_flow(
     record.in_flight = None;
 
     let project_ref = project_record.as_ref();
-    let descriptor = describe_workspace_record(&workspace_record, project_ref);
+    let descriptor = describe_workspace_record(
+        &workspace_record,
+        project_ref,
+        inner.setups.status(&workspace_record.workspace_id),
+        &inner.scripts,
+    );
     creation::publish(
         store,
         identity,
@@ -1751,7 +1788,7 @@ fn provision_directory_workspace(
     let checkout = git.checkout(path).ok();
     let is_git = checkout.is_some();
     let is_paseo_owned = checkout.as_ref().is_some_and(|checkout| {
-        is_paseo_owned_worktree_path(&checkout.root_path, &inner.paseo_home, None)
+        super::is_paseo_owned_worktree_path(&checkout.root_path, &inner.paseo_home)
     });
 
     let placement_input = CheckoutPlacementInput {
@@ -1907,7 +1944,12 @@ impl WorkspaceServiceInner {
         project: Option<&ProjectRecord>,
         activity: &WorkspaceActivity,
     ) -> WorkspaceDescriptor {
-        let mut descriptor = describe_workspace_record(workspace, project);
+        let mut descriptor = describe_workspace_record(
+            workspace,
+            project,
+            self.setups.status(&workspace.workspace_id),
+            &self.scripts,
+        );
         descriptor.archiving_at = self.archives.archiving_at(&workspace.workspace_id);
         let contribution = activity.statuses.get(&workspace.workspace_id);
         if let Some((status, _)) = contribution {

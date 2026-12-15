@@ -5,7 +5,9 @@
 //! has left the process. The `outgoing_actions` and `plugin_events` vectors are the
 //! explicit mock boundary that later daemon integration can replace.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use paseo_plugin_ui::{
@@ -15,6 +17,7 @@ use paseo_plugin_ui::{
 use rune::{PointerPress, TextEdit};
 
 use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate};
+pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
 use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
 use crate::sidebar_model::{
@@ -24,12 +27,17 @@ use crate::sidebar_model::{
 use crate::timeline;
 
 mod fork;
+mod navigation;
+mod setup;
 pub(crate) mod turn_overlay;
 mod workspace_layout;
 pub(crate) use fork::{FORK_FAILED, ForkTarget, PendingFork, fork_turn};
 use paseo_protocol::{
-    AgentMetric, AgentPermissionAction, AgentPermissionResponse, PermissionRequestKind,
+    AgentMetric, AgentPermissionAction, AgentPermissionResponse, AgentTimelineCursor,
+    PermissionRequestKind,
 };
+pub use setup::SetupState;
+pub(crate) use setup::open_setup_tab;
 
 /// Daemon connectivity as the shell should present it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +86,8 @@ pub use crate::timeline::{
 /// A mock agent session in a workspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentSession {
+    /// A synthesized tab name is not an agent title for peer-message attribution.
+    pub title_is_placeholder: bool,
     pub provider_session_id: Option<String>,
     pub id: String,
     pub title: String,
@@ -198,6 +208,9 @@ pub struct Workspace {
     pub archiving_at: Option<String>,
     /// The daemon's own status bucket (`status`).
     pub server_status: StatusBucket,
+    pub status_entered_at: Option<String>,
+    /// Only a missing field allows estimating the last prompt from loaded timelines.
+    pub last_user_message_at: paseo_protocol::OptionalNullable<String>,
     pub created_at: Option<String>,
     pub activity_at: Option<String>,
     pub diff_stat: Option<DiffStat>,
@@ -243,6 +256,7 @@ pub enum SettingsSection {
     General,
     /// 外観: the theme.
     Appearance,
+    Sidebar,
     Chat,
     Shortcuts,
     Notifications,
@@ -261,6 +275,7 @@ impl SettingsSection {
         match self {
             Self::General => "general",
             Self::Appearance => "appearance",
+            Self::Sidebar => "sidebar",
             Self::Chat => "chat",
             Self::Shortcuts => "shortcuts",
             Self::Notifications => "notifications",
@@ -298,6 +313,8 @@ impl ThemePreference {
 /// A tab of the selected workspace other than one of its agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
+    /// The workspace's setup commands and their live output.
+    Setup,
     /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
     /// empty new-agent state.
     NewAgent { id: u32 },
@@ -311,6 +328,7 @@ impl WorkspaceTab {
     /// The stable element key of the tab's chip.
     pub fn key(&self) -> String {
         match self {
+            Self::Setup => "tab-setup".into(),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
             Self::NewWorkspace { id } => format!("tab-new-workspace-{id}"),
             Self::PluginPanel {
@@ -357,8 +375,12 @@ pub enum ActiveTab {
 /// The shell's dropdown menus; at most one is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellMenu {
+    WorkspaceProject,
+    WorkspaceRef,
+    SidebarDisplay,
     /// The header's "…" workspace menu.
     Workspace,
+    Scripts,
     /// The tab bar's "+" new-tab menu.
     NewTab,
     /// The header's open-in-editor chevron menu.
@@ -557,6 +579,8 @@ pub struct EditorTarget {
 /// One row of the 履歴 list: an agent, archived or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
+    /// Placement and archive time for grouping command-center search hits.
+    pub archive: Option<ArchiveMetadata>,
     pub has_workspace_placement: bool,
     pub agent_id: String,
     pub workspace_id: Option<String>,
@@ -581,8 +605,19 @@ pub enum HistoryState {
     Failed(String),
 }
 
+type HistoryReply<T> = std::sync::mpsc::Receiver<Result<T, String>>;
+
+#[derive(Default)]
+pub(crate) struct WorkspaceRecovery {
+    pub rows: Vec<paseo_protocol::ArchivedWorkspacePayload>,
+    pub list: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
+    pub restoring: Option<(String, HistoryReply<()>)>,
+    pub awaiting_directory: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
+    pub recovery: WorkspaceRecovery,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
     pub query: TextEdit,
@@ -613,24 +648,6 @@ pub(crate) struct HistoryOpen {
     pub agent_id: String,
 
     pub deadline: std::time::Instant,
-}
-
-/// The 検索 quick switcher (upstream command center) while it is open.
-pub struct CommandCenter {
-    pub query: TextEdit,
-    /// The view can observe a changed result set through &State before the next key event.
-    pub active_key: std::cell::RefCell<Option<String>>,
-    pub following_first: bool,
-}
-
-impl Default for CommandCenter {
-    fn default() -> Self {
-        Self {
-            query: TextEdit::new(""),
-            active_key: Default::default(),
-            following_first: true,
-        }
-    }
 }
 
 /// A workspace row's context menu, opened by a secondary press (at its point) or its "…".
@@ -1101,6 +1118,112 @@ impl From<&AppSettings> for AppearanceDrafts {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TimelineLoad {
+    #[default]
+    Idle,
+    Loading,
+    Failed,
+    Retrying,
+}
+
+/// Only threshold crossings need to wake the poll hook. Rune reports these after layout,
+/// including when a page changes height without a scroll gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TimelineViewport {
+    pub away: bool,
+    pub near_top: bool,
+}
+
+impl TimelineViewport {
+    pub fn measured(pos: rune::ScrollPos) -> Option<Self> {
+        let remaining = pos.max[1] - pos.offset[1];
+        (pos.viewport[1] > 0.0).then_some(Self {
+            away: remaining > 1.0,
+            near_top: pos.max[1] <= 0.5 || (pos.offset[1] <= 96.0 && remaining > 1.0),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TimelinePage {
+    pub start_cursor: Option<AgentTimelineCursor>,
+    pub has_older: bool,
+    pub older_request: Option<u64>,
+    requested_start: Option<AgentTimelineCursor>,
+    pub load: TimelineLoad,
+    pub away: bool,
+    pub viewport: Rc<Cell<Option<TimelineViewport>>>,
+    pub layout: std::cell::RefCell<Option<crate::view::session::TimelineLayout>>,
+    older_failed: bool,
+    pub prompts: Vec<paseo_protocol::AgentTimelinePrompt>,
+    pub outline: crate::view::session::outline::Outline,
+    prompt_request: Option<u64>,
+    retained: Vec<navigation::Window>,
+    jump: Option<navigation::Jump>,
+    retention: timeline::Retention,
+}
+
+impl TimelinePage {
+    fn trimmed(&mut self, cursor: Option<AgentTimelineCursor>) {
+        if let Some(cursor) = cursor {
+            self.advance_tail(cursor);
+            self.has_older = true;
+            self.viewport.set(None);
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        request: Option<u64>,
+        start: Option<AgentTimelineCursor>,
+        has_older: bool,
+    ) -> bool {
+        if let Some(id) = request {
+            if self.older_request != Some(id) {
+                return false;
+            }
+            self.older_request = None;
+            if !self.finish_before(start, has_older) {
+                return false;
+            }
+        } else {
+            self.load = TimelineLoad::Idle;
+            // An 'after' response describes the right edge, not the oldest loaded page.
+            if self.start_cursor.is_none() {
+                self.has_older = has_older && start.is_some();
+                self.start_cursor = start;
+            }
+        }
+        // Wait for a measurement of the new layout, even if the old one was underfilled.
+        self.viewport.set(None);
+        true
+    }
+
+    pub fn status(&self) -> TimelineLoad {
+        if self.load != TimelineLoad::Idle || !self.older_failed {
+            self.load
+        } else if self.older_request.is_some() {
+            TimelineLoad::Retrying
+        } else {
+            TimelineLoad::Failed
+        }
+    }
+
+    fn fail_older(&mut self) {
+        self.older_failed = true;
+    }
+
+    pub fn failed(&mut self, request: Option<u64>) {
+        if request.is_none() {
+            self.load = TimelineLoad::Failed;
+        } else if self.older_request == request {
+            self.older_request = None;
+            self.fail_older();
+        }
+    }
+}
+
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
     pub(crate) plugin_icons: crate::plugin_icons::GlyphCache,
@@ -1151,6 +1274,7 @@ pub struct State {
     pub settings_section: SettingsSection,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
+    pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
     pub(crate) onboarding: Onboarding,
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
@@ -1159,6 +1283,8 @@ pub struct State {
     pub theme_preference: ThemePreference,
     /// Whether the left sidebar is shown (the titlebar toggle and ⌘B flip it).
     pub sidebar_open: bool,
+    /// Preview only. A cancelled drag leaves the saved preference untouched.
+    pub(crate) sidebar_drag_width: Option<f32>,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
     /// Workspace, source and current drop target during a horizontal tab drag.
@@ -1190,11 +1316,15 @@ pub struct State {
     pub usage_error: Option<String>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
+    pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
+    pub(crate) selected_project: Option<String>,
     pub(crate) commit_dialog: Option<crate::commit::DialogState>,
     pub(crate) commit_message: TextEdit,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
+    pub setup: SetupState,
     pub server_info: Option<ServerInfoView>,
+    pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
@@ -1211,11 +1341,17 @@ pub struct State {
     pub preferred_editor: Option<String>,
     /// The 履歴 page's list.
     pub history: HistoryState,
+    pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
+    next_timeline_request: u64,
+    pub(crate) find: crate::find::Find,
     pub(crate) history_controls: HistoryControls,
     /// The 検索 overlay, while open.
     pub command_center: Option<CommandCenter>,
-    /// Timeline tool rows and tool-call summaries the user expanded, by key.
+    /// Sent prompt bodies measured taller than the preview limit.
+    pub(crate) overflowing_prompts: BTreeSet<String>,
+    /// Timeline disclosures the user expanded, by key.
     pub timeline_expanded: BTreeSet<String>,
+    pub(crate) timeline_copy: crate::view::session::CopyFeedback,
     pub(crate) turn_overlay: turn_overlay::TurnOverlay,
     pub(crate) pending_fork: Option<PendingFork>,
     /// Completions that raced the first page or the agent directory.
@@ -1486,6 +1622,7 @@ impl Default for State {
             page: Page::Workspace,
             settings_section: SettingsSection::General,
             prefs: PreferenceStore::in_memory(),
+            sidebar_layout: Default::default(),
             onboarding: Onboarding::Pending,
             projects_loaded: false,
             settings: AppSettings::default(),
@@ -1493,6 +1630,7 @@ impl Default for State {
             applied_mono: None,
             theme_preference: ThemePreference::System,
             sidebar_open: true,
+            sidebar_drag_width: None,
             open_menu: None,
             switcher: None,
             layout: Default::default(),
@@ -1529,10 +1667,14 @@ impl Default for State {
             usage_reports: mock_usage_reports(),
             usage_error: None,
             git_actions: BTreeMap::new(),
+            add_project_dialog: None,
+            selected_project: None,
             commit_dialog: None,
             commit_message: TextEdit::new(""),
             editors: mock_editors(),
+            setup: SetupState::default(),
             server_info: None,
+            support: Default::default(),
             host_name: TextEdit::new(""),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
@@ -1546,9 +1688,14 @@ impl Default for State {
             xcode_available: false,
             preferred_editor: Some("vscode".to_owned()),
             history: HistoryState::NotLoaded,
+            timeline_pages: BTreeMap::new(),
+            next_timeline_request: 0,
+            find: Default::default(),
             history_controls: Default::default(),
             command_center: None,
+            overflowing_prompts: BTreeSet::new(),
             timeline_expanded: BTreeSet::new(),
+            timeline_copy: Default::default(),
             turn_overlay: Default::default(),
             pending_fork: None,
             pending_metrics: Default::default(),
@@ -1621,6 +1768,8 @@ impl State {
         self.git_actions.clear();
         crate::commit::close(self);
         self.history = HistoryState::NotLoaded;
+        self.timeline_pages.clear();
+        self.find = Default::default();
         self.history_controls = Default::default();
         self.command_center = None;
         self.compose.reset_for_live();
@@ -1629,6 +1778,18 @@ impl State {
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
         crate::sidebar_rows::disconnect(self);
+        self.find.disconnected();
+        for page in self.timeline_pages.values_mut() {
+            page.jump = None;
+            page.prompt_request = None;
+            page.older_request = None;
+            page.viewport.set(None);
+            if page.load == TimelineLoad::Retrying {
+                page.load = TimelineLoad::Failed;
+            } else if page.load == TimelineLoad::Loading {
+                page.load = TimelineLoad::Idle;
+            }
+        }
         crate::commit::close(self);
         self.pin_pending.clear();
         if self.creating_workspace.take().is_some() {
@@ -1639,6 +1800,7 @@ impl State {
         }
         self.history_controls.request = None;
         self.history_controls.due = None;
+        self.history_controls.recovery = Default::default();
         self.history_controls.archived_request = None;
         self.history_controls.archived_workspace = None;
         if self.history_controls.reopening.take().is_some() {
@@ -1669,6 +1831,7 @@ impl State {
 
     /// Sends the current agent selection to the bridge when live mode is active.
     pub(crate) fn notify_selected_agent(&mut self) {
+        self.cancel_inactive_navigation();
         if !self.live_mode {
             return;
         }
@@ -2182,6 +2345,8 @@ impl State {
                 .flat_map(|ws| &ws.agents)
                 .any(|a| a.id == *id)
         });
+        // Move paging state only along with the rows it describes.
+        let mut previous_pages = std::mem::take(&mut self.timeline_pages);
         for workspace in &mut workspaces {
             workspace
                 .agents
@@ -2210,6 +2375,9 @@ impl State {
                     .find(|existing| existing.id == agent.id)
                 {
                     agent.timeline = existing_agent.timeline.clone();
+                    if let Some((id, page)) = previous_pages.remove_entry(&agent.id) {
+                        self.timeline_pages.insert(id, page);
+                    }
                 }
             }
         }
@@ -2245,10 +2413,10 @@ impl State {
                 .workspaces
                 .iter()
                 .find(|workspace| workspace.id == self.selected_workspace)
-                .or_else(|| self.workspaces.first())
+                .or_else(|| self.visible_workspaces().next())
             {
                 self.selected_workspace = workspace.id.clone();
-                self.selected_agent = self.first_workspace_agent(&workspace.id);
+                self.selected_agent = self.first_workspace_agent(&self.selected_workspace);
             } else {
                 self.selected_workspace.clear();
                 self.selected_agent.clear();
@@ -2284,27 +2452,137 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
+    /// Consume the last settled viewport report outside the render callback.
+    pub(crate) fn poll_timeline_viewport(&mut self) -> bool {
+        if self.page != Page::Workspace
+            || self.active_tab != ActiveTab::Agent
+            || self.child_timeline().is_some()
+            || self.compose.pending_selection.is_some()
+        {
+            return false;
+        }
+        let Some(page) = self.timeline_pages.get_mut(&self.selected_agent) else {
+            return false;
+        };
+        let Some(view) = page.viewport.get() else {
+            return false;
+        };
+        let changed = page.away != view.away;
+        page.away = view.away;
+        if view.near_top
+            && page.jump.is_none()
+            && page.status() == TimelineLoad::Idle
+            && page.oldest().is_some()
+            && page.older_request.is_none()
+            && matches!(self.connection, ConnectionStatus::Connected { .. })
+        {
+            return self.load_older_timeline() || changed;
+        }
+        changed
+    }
+
+    pub(crate) fn load_older_timeline(&mut self) -> bool {
+        let Some(page) = self.timeline_pages.get(&self.selected_agent) else {
+            return false;
+        };
+        let retry = page
+            .requested_start
+            .as_ref()
+            .filter(|at| page.older_failed && page.is_boundary(at.seq))
+            .map(|at| at.seq);
+        let Some(seq) = retry.or_else(|| page.oldest()) else {
+            return false;
+        };
+        self.load_timeline_before(seq)
+    }
+
+    pub(crate) fn load_timeline_before(&mut self, seq: u64) -> bool {
+        let agent_id = self.selected_agent.clone();
+        let Some(page) = self.timeline_pages.get_mut(&agent_id) else {
+            return false;
+        };
+        if page.older_request.is_some() || page.jump.is_some() || !page.is_boundary(seq) {
+            return false;
+        }
+        let Some(mut cursor) = page.start_cursor.clone() else {
+            return false;
+        };
+        cursor.seq = seq;
+        page.requested_start = Some(cursor.clone());
+        self.next_timeline_request += 1;
+        let request_id = self.next_timeline_request;
+        if self.bridge_commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(BridgeCommand::FetchOlderTimeline {
+                    agent_id,
+                    cursor,
+                    request_id,
+                })
+                .is_ok()
+        }) {
+            page.older_request = Some(request_id);
+        } else {
+            page.fail_older();
+        }
+        true
+    }
+
+    pub(crate) fn retry_timeline(&mut self) {
+        let agent_id = self.selected_agent.clone();
+        let Some(page) = self.timeline_pages.get_mut(&agent_id) else {
+            return;
+        };
+        if page.status() != TimelineLoad::Failed {
+            return;
+        }
+        if page.load == TimelineLoad::Failed {
+            if self.bridge_commands.as_ref().is_some_and(|commands| {
+                commands
+                    .send(BridgeCommand::RetryTimeline { agent_id })
+                    .is_ok()
+            }) {
+                page.load = TimelineLoad::Retrying;
+            }
+        } else {
+            self.load_older_timeline();
+        }
+    }
+
     /// Merges bridge-produced historical rows (in timeline order) into the rows already present
     /// (see [`timeline::merge_history`]). Returns true when they belong to the selected agent.
     pub(crate) fn merge_live_agent_history(
         &mut self,
         agent_id: &str,
         mut entries: Vec<TimelineEntry>,
+        prepend: bool,
     ) -> bool {
-        if let Some(mut saved) = self.replaced_metrics.remove(agent_id) {
+        // A replacement tail can be shorter than the window the user paged in.
+        // Consume each cursor only when its page arrives, preferring persisted data.
+        if let Some(saved) = self.replaced_metrics.get_mut(agent_id) {
             for entry in &mut entries {
-                if entry.turn_metrics.is_empty()
-                    && let Some(position) = &entry.position
+                if let Some(position) = &entry.position
                     && let Some(metrics) = saved.remove(&(position.epoch.clone(), position.seq_end))
+                    && entry.turn_metrics.is_empty()
                 {
                     entry.turn_metrics = metrics;
                 }
             }
+            if saved.is_empty() {
+                self.replaced_metrics.remove(agent_id);
+            }
         }
+        let mut retention = self
+            .timeline_pages
+            .get(agent_id)
+            .map(|p| p.retention)
+            .unwrap_or_default();
         let Some(rows) = self.agent_timeline_mut(agent_id) else {
             return false;
         };
-        timeline::merge_history(rows, entries);
+        let trimmed = retention.merge_history(rows, entries, prepend);
+        let page = self.timeline_pages.entry(agent_id.to_owned()).or_default();
+        page.retention = retention;
+        page.trimmed(trimmed);
         self.apply_pending_metrics(agent_id);
         self.selected_agent == agent_id
     }
@@ -2338,6 +2616,21 @@ impl State {
             }
         }
         timeline::retain_after(rows, keep_epoch, keep_after);
+        self.find.history_reset(agent_id);
+        let mut outline = self
+            .timeline_pages
+            .remove(agent_id)
+            .unwrap_or_default()
+            .outline;
+        outline.reset();
+        self.timeline_pages.insert(
+            agent_id.to_owned(),
+            TimelinePage {
+                outline,
+                load: TimelineLoad::Loading,
+                ..Default::default()
+            },
+        );
         if keep_after.is_none() {
             self.pending_metrics.retain(|(id, _, _)| id != agent_id);
         }
@@ -2351,12 +2644,23 @@ impl State {
 
     /// Appends, replaces or folds one bridge-produced live timeline row (see
     /// [`timeline::apply_live_row`]). Returns true when it belongs to the selected agent and the
-    /// timeline view should stick to the bottom.
+    /// caller can update the visible viewport.
     pub(crate) fn append_live_agent_entry(&mut self, agent_id: &str, entry: TimelineEntry) -> bool {
+        let retention = self
+            .timeline_pages
+            .get(agent_id)
+            .map(|p| p.retention)
+            .unwrap_or_default();
         let Some(rows) = self.agent_timeline_mut(agent_id) else {
             return false;
         };
-        timeline::apply_live_row(rows, entry);
+        let prompt = entry.kind == TimelineKind::User;
+        let trimmed = retention.apply_live_row(rows, entry);
+        let page = self.timeline_pages.entry(agent_id.to_owned()).or_default();
+        page.trimmed(trimmed);
+        if prompt {
+            page.prompt_request = None;
+        }
         self.apply_pending_metrics(agent_id);
         self.selected_agent == agent_id
     }
@@ -2616,6 +2920,13 @@ impl State {
             .filter(move |editor| editor.id != "xcode" || xcode)
     }
 
+    /// Directory projections use this filter. Keep the full cache for active tabs,
+    /// in-flight operations and toggling visibility without another subscription.
+    pub(crate) fn visible_workspaces(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|w| self.sidebar_layout.show_background || !w.background)
+    }
     pub(crate) fn host_supports(&self, feature: &str) -> bool {
         self.server_info
             .as_ref()
@@ -3216,6 +3527,7 @@ fn entry(
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.selected_project = None;
         state.layout.explicit = true;
         if workspace_id == state.selected_workspace {
             state.visit_workspace();
@@ -3245,6 +3557,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists && !state.pending_archives.contains_key(agent_id) {
+        state.selected_project = None;
         state.compose.pending_selection = None;
         // An explicit history selection can open a background agent.
         let tabs = state
@@ -3655,6 +3968,34 @@ pub(crate) fn increment_plugin_counter(state: &mut State) {
         .push(PluginEvent::CounterIncremented { value, handled_by });
 }
 
+impl State {
+    /// Called during view construction, where Rune tracks changes to the root width.
+    pub(crate) fn sidebar_window_width() -> f32 {
+        rune::memo::layout_with("paseo-root", |r| r[2]).unwrap_or(f32::INFINITY)
+    }
+
+    /// View-only visibility. A narrow window temporarily overrides even a rename reveal.
+    pub(crate) fn sidebar_visible(&self) -> bool {
+        self.sidebar_visible_at(Self::sidebar_window_width())
+    }
+
+    pub(crate) fn sidebar_visible_at(&self, width: f32) -> bool {
+        self.page != Page::Settings
+            && ((self.sidebar_open && !self.focus_mode())
+                || crate::sidebar_rows::revealed_workspace(self).is_some())
+            && self.sidebar_width_at(width) > 0.0
+    }
+
+    pub(crate) fn visible_sidebar_width(&self) -> f32 {
+        self.sidebar_width_at(Self::sidebar_window_width())
+    }
+
+    fn sidebar_width_at(&self, width: f32) -> f32 {
+        let preferred = self.sidebar_drag_width.unwrap_or(self.sidebar_layout.width);
+        crate::sidebar_layout::visible_width(preferred, width)
+    }
+}
+
 /// Shows or hides the left sidebar.
 pub(crate) fn toggle_sidebar(state: &mut State) {
     if !state.focus_mode() {
@@ -3904,6 +4245,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
 
 pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) {
     state.settings = prefs.app_settings();
+    state.sidebar_layout = prefs.sidebar_layout();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.prefs = prefs;
     sync_theme(state);

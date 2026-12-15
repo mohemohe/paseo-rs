@@ -137,7 +137,7 @@ pub(crate) fn button(
         let busy = project.saving.is_some() || project.picker.is_some();
         if s.is_connected()
             && (s.projects.iter().any(|p| p.id == id)
-                || s.workspaces.iter().any(|w| w.project_id == id))
+                || s.visible_workspaces().any(|w| w.project_id == id))
         {
             let key = id.clone();
             let name = group.name.clone();
@@ -193,7 +193,7 @@ pub(crate) fn button(
         let enabled = s.row_actions.project.supported
             && s.is_connected()
             && (s.projects.iter().any(|p| p.id == id)
-                || s.workspaces.iter().any(|w| w.project_id == id));
+                || s.visible_workspaces().any(|w| w.project_id == id));
         menu = menu.item(
             MenuItem::new("プロジェクトを削除")
                 .key(format!("project-menu-remove-{id}"))

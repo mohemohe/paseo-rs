@@ -605,6 +605,33 @@ impl DaemonClient {
             || server_feature(&self.server_info, SELECTIVE_AGENT_TIMELINE_FEATURE)
     }
 
+    pub fn supports_timeline_prompt_index(&self) -> bool {
+        server_feature(&self.server_info, "agentTimelinePromptIndex")
+    }
+
+    pub fn supports_timeline_freshness_check(&self) -> bool {
+        server_feature(&self.server_info, "timelineFreshnessCheck")
+    }
+
+    pub fn supports_whole_turn_timeline(&self) -> bool {
+        server_feature(&self.server_info, "wholeTurnTimeline")
+    }
+
+    /// Builds a subscription for callers that handle interleaved live events themselves.
+    /// Check [`Self::takes_timeline_subscriptions`] before sending.
+    pub fn timeline_subscription_request(
+        &self,
+        request_id: &str,
+        agent_ids: Vec<String>,
+        cursors: Option<BTreeMap<String, AgentTimelineCursor>>,
+    ) -> SessionInboundMessage {
+        build_timeline_subscription_request(
+            request_id,
+            agent_ids,
+            cursors.filter(|_| self.supports_timeline_freshness_check()),
+        )
+    }
+
     /// Whether this connection takes `session.events.set_subscription.request`:
     /// always on an owned connection, and on a legacy host only when it
     /// advertises `explicitEventSubscriptions`. Otherwise the host broadcasts
@@ -934,27 +961,37 @@ impl DaemonClient {
         &mut self,
         agent_ids: Vec<String>,
     ) -> Result<Option<ObservedSubscription>, ClientError> {
+        Ok(self
+            .observe_timeline_with_cursors(agent_ids, None)
+            .await?
+            .map(|payload| ObservedSubscription {
+                request_id: payload.request_id,
+                subscription_id: payload.subscription_id,
+            }))
+    }
+
+    /// Like [`Self::observe_timeline`], returning freshness and snapshots when supported.
+    pub async fn observe_timeline_with_cursors(
+        &mut self,
+        agent_ids: Vec<String>,
+        cursors: Option<BTreeMap<String, AgentTimelineCursor>>,
+    ) -> Result<Option<paseo_protocol::SetAgentTimelineSubscriptionResponsePayload>, ClientError>
+    {
         if !self.takes_timeline_subscriptions() {
             return Ok(None);
         }
         let request_id = new_request_id();
-        let response = self
-            .request(
-                timeline_subscription_request(&request_id, agent_ids),
-                &request_id,
-            )
-            .await?;
-        let SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { payload } = response
+        let message = self.timeline_subscription_request(&request_id, agent_ids, cursors);
+        let SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { mut payload } =
+            self.request(message, &request_id).await?
         else {
             return Err(ClientError::protocol(
                 "expected agent.timeline.set_subscription.response from daemon",
             ));
         };
-        let subscription_id = self.accept_subscription_id(payload.subscription_id.as_deref())?;
-        Ok(Some(ObservedSubscription {
-            request_id,
-            subscription_id,
-        }))
+        payload.subscription_id =
+            self.accept_subscription_id(payload.subscription_id.as_deref())?;
+        Ok(Some(*payload))
     }
 
     /// Subscribes this connection to session `events` and waits for the
@@ -1233,6 +1270,114 @@ impl DaemonClient {
             SessionOutboundMessage::ProviderSubagentListResponse { payload } => Ok(*payload),
             _ => Err(ClientError::protocol(
                 "expected agent.provider_subagents.list.response",
+            )),
+        }
+    }
+
+    /// Fetch a projected page, falling back to row limits on hosts without whole turns.
+    pub async fn fetch_agent_timeline(
+        &mut self,
+        agent_id: &str,
+        direction: Option<AgentTimelineDirection>,
+        cursor: Option<AgentTimelineCursor>,
+        limit: Option<u64>,
+        whole_turns: bool,
+    ) -> Result<paseo_protocol::FetchAgentTimelineResponsePayload, ClientError> {
+        self.fetch_timeline_page(agent_id, direction, cursor, limit, whole_turns, false)
+            .await
+    }
+
+    /// Read a bounded jump window before an exclusive cursor, retaining the live tail.
+    pub async fn fetch_agent_timeline_window(
+        &mut self,
+        agent_id: &str,
+        cursor: AgentTimelineCursor,
+        limit: u64,
+    ) -> Result<paseo_protocol::FetchAgentTimelineResponsePayload, ClientError> {
+        self.fetch_timeline_page(
+            agent_id,
+            Some(AgentTimelineDirection::Before),
+            Some(cursor),
+            Some(limit),
+            true,
+            true,
+        )
+        .await
+    }
+
+    async fn fetch_timeline_page(
+        &mut self,
+        agent_id: &str,
+        direction: Option<AgentTimelineDirection>,
+        cursor: Option<AgentTimelineCursor>,
+        limit: Option<u64>,
+        whole_turns: bool,
+        merge_window: bool,
+    ) -> Result<paseo_protocol::FetchAgentTimelineResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::FetchAgentTimeline(Box::new(
+            paseo_protocol::FetchAgentTimelineRequestPayload {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+                direction,
+                cursor,
+                limit,
+                projection: Some(paseo_protocol::AgentTimelineProjection::Projected),
+                merge_window: merge_window.then_some(true),
+                whole_turns: self.supports_whole_turn_timeline().then_some(whole_turns),
+            },
+        ));
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::FetchAgentTimelineResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected fetch_agent_timeline_response",
+            )),
+        }
+    }
+
+    pub async fn search_agent_timeline(
+        &mut self,
+        agent_id: &str,
+        query: &str,
+        cursor: Option<u64>,
+    ) -> Result<paseo_protocol::AgentTimelineSearchResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::AgentTimelineSearch(Box::new(
+            paseo_protocol::AgentTimelineSearchRequestPayload {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+                query: query.to_owned(),
+                cursor,
+            },
+        ));
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentTimelineSearchResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.timeline.search.response",
+            )),
+        }
+    }
+
+    pub async fn list_agent_timeline_prompts(
+        &mut self,
+        agent_id: &str,
+    ) -> Result<paseo_protocol::AgentTimelineListPromptsResponsePayload, ClientError> {
+        if !self.supports_timeline_prompt_index() {
+            return Err(ClientError::protocol(
+                "server does not advertise agentTimelinePromptIndex",
+            ));
+        }
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::AgentTimelineListPrompts(Box::new(
+            paseo_protocol::AgentTimelineListPromptsRequestPayload {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+            },
+        ));
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentTimelineListPromptsResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.timeline.list_prompts.response",
             )),
         }
     }
@@ -1778,17 +1923,24 @@ fn accept_subscription_id_for(
     }
 }
 
-/// `agent.timeline.set_subscription.request` for `agent_ids`, without cursors
-/// (this client does not use `timelineFreshnessCheck`).
+/// `agent.timeline.set_subscription.request` for `agent_ids`, without cursors.
 pub fn timeline_subscription_request(
     request_id: &str,
     agent_ids: Vec<String>,
+) -> SessionInboundMessage {
+    build_timeline_subscription_request(request_id, agent_ids, None)
+}
+
+fn build_timeline_subscription_request(
+    request_id: &str,
+    agent_ids: Vec<String>,
+    cursors: Option<BTreeMap<String, AgentTimelineCursor>>,
 ) -> SessionInboundMessage {
     SessionInboundMessage::AgentTimelineSetSubscription(Box::new(
         SetAgentTimelineSubscriptionRequestPayload {
             request_id: request_id.to_owned(),
             agent_ids,
-            cursors: None,
+            cursors,
         },
     ))
 }
@@ -2929,6 +3081,134 @@ mod tests {
         assert!(matches!(next, SessionOutboundMessage::ActivityLog { .. }));
         client.close().await;
         server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn timeline_options_follow_host_features() {
+        use serde_json::json;
+        const MODERN: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"timelineFreshnessCheck":true,"wholeTurnTimeline":true}}}}"#;
+        for (info, supported) in [(MODERN, true), (OWNED_SERVER_INFO_FRAME, false)] {
+            let home = tempfile::tempdir().unwrap();
+            let (listen, server) = scripted_daemon(info, move |request| {
+                let (kind, id) = request_message(request);
+                let response = match kind {
+                    "agent.timeline.set_subscription.request" => {
+                        let mut payload = json!({
+                            "subscriptionId":"sub","agentIds":["a"],"requestId":id
+                        });
+                        if supported {
+                            payload["timelines"] = json!({"a":"behind"});
+                            payload["agents"] = json!({});
+                        }
+                        json!({"type":"agent.timeline.set_subscription.response","payload":payload})
+                    }
+                    "fetch_agent_timeline_request" => json!({
+                        "type":"fetch_agent_timeline_response","payload":{
+                            "requestId":id,"agentId":"a","agent":null,"direction":"before",
+                            "projection":"projected","epoch":"e","reset":false,"staleCursor":false,
+                            "gap":false,"window":{"minSeq":1,"maxSeq":2,"nextSeq":3},
+                            "startCursor":null,"endCursor":null,"hasOlder":false,"hasNewer":true,
+                            "entries":[],"error":null
+                        }
+                    }),
+                    _ => panic!("unexpected request {kind}"),
+                };
+                vec![session_frame(response)]
+            })
+            .await;
+            let mut client = connect_fake(&listen, home.path()).await;
+            assert!(!client.supports_timeline_prompt_index());
+            assert!(client.list_agent_timeline_prompts("a").await.is_err());
+            let cursor = AgentTimelineCursor {
+                epoch: "e".into(),
+                seq: 2,
+            };
+            let sub = client
+                .observe_timeline_with_cursors(
+                    vec!["a".into()],
+                    Some(BTreeMap::from([("a".into(), cursor.clone())])),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sub.timelines.as_ref().map(|m| m["a"]),
+                supported.then_some(paseo_protocol::TimelineFreshness::Behind)
+            );
+            assert_eq!(sub.agents.is_some(), supported);
+            client
+                .fetch_agent_timeline(
+                    "a",
+                    Some(AgentTimelineDirection::Before),
+                    Some(cursor.clone()),
+                    Some(1),
+                    true,
+                )
+                .await
+                .unwrap();
+            client
+                .fetch_agent_timeline_window("a", cursor.clone(), 40)
+                .await
+                .unwrap();
+            client.close().await;
+            let requests = server.await.unwrap();
+            let sub = &requests[0]["message"];
+            let fetch = &requests[1]["message"];
+            assert_eq!(
+                sub.get("cursors"),
+                supported.then_some(&json!({"a":cursor}))
+            );
+            assert_eq!(fetch.get("wholeTurns"), supported.then_some(&json!(true)));
+            assert_eq!(fetch["cursor"], json!(cursor));
+            assert_eq!(fetch["direction"], "before");
+            assert!(fetch.get("mergeWindow").is_none());
+            let window = &requests[2]["message"];
+            assert_eq!(window["mergeWindow"], true);
+            assert_eq!(window["cursor"], json!(cursor));
+            assert_eq!(window["direction"], "before");
+            assert_eq!(window["limit"], 40);
+            assert_eq!(window.get("wholeTurns"), supported.then_some(&json!(true)));
+        }
+    }
+
+    #[tokio::test]
+    async fn search_and_prompts_with_prompt_index() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        const INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"agentTimelinePromptIndex":true}}}}"#;
+        let (listen,server) = scripted_daemon(INFO, |request| {
+            let (kind,id) = request_message(request);
+            assert_eq!(request["message"]["agentId"],"a");
+            let response = match kind {
+                "agent.timeline.search.request" => {
+                    assert_eq!(request["message"]["query"],"term");
+                    assert_eq!(request["message"]["cursor"],5);
+                    json!({"type":"agent.timeline.search.response","payload":{
+                        "agentId":"a","requestId":id,"epoch":"e","locations":[{"seq":6,"role":"user"}],
+                        "nextCursor":null,"error":null
+                    }})
+                }
+                "agent.timeline.list_prompts.request" => json!({
+                    "type":"agent.timeline.list_prompts.response","payload":{
+                        "agentId":"a","requestId":id,"epoch":"e","prompts":[
+                            {"seq":6,"timestamp":"2026-12-15T00:00:00Z","preview":"term"}
+                        ],"error":null
+                    }
+                }),
+                _ => panic!("unexpected request {kind}"),
+            };
+            vec![session_frame(response)]
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let search = client
+            .search_agent_timeline("a", "term", Some(5))
+            .await
+            .unwrap();
+        assert_eq!(search.locations[0].seq, 6);
+        let prompts = client.list_agent_timeline_prompts("a").await.unwrap();
+        assert_eq!(prompts.prompts[0].preview, "term");
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"directory_suggestions_request","requestId":"rpc-3","query":"rep","cwd":"/","includeFiles":true,"includeDirectories":true,"matchMode":"suffix","limit":10}}

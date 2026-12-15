@@ -239,3 +239,85 @@ async fn agent_run_new_worktree_workspace_runs_in_worktree() {
 
     shutdown_test_daemon(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_archive_preserves_directories_and_only_forces_dirty_worktrees_on_request() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+    let handle = start_test_daemon(home.path()).await;
+    let home = home.path();
+    let list = ["workspace", "ls", "--json"];
+
+    for (slug, force) in [(None, false), (Some("clean"), false), (Some("remove"), true)] {
+        let mut create = vec![
+            "workspace",
+            "create",
+            repo.path().to_str().unwrap(),
+            "--json",
+        ];
+        if let Some(slug) = slug {
+            create.extend(["--isolation", "worktree", "--worktree-slug", slug]);
+        }
+        let created = json_stdout(&run_cli(home, &create).await, &create);
+        let id = created["workspaceId"].as_str().unwrap();
+        let cwd = Path::new(created["cwd"].as_str().unwrap());
+        if force {
+            fs::write(cwd.join("dirty"), "uncommitted").unwrap();
+        }
+        let contains_id = |rows: &Value| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["workspaceId"] == id)
+        };
+        assert!(contains_id(&json_stdout(
+            &run_cli(home, &list).await,
+            &list
+        )));
+
+        let mut args = vec!["workspace", "archive", id, "--json"];
+        if force {
+            let failed = run_cli(home, &args).await;
+            assert_eq!(failed.status.code(), Some(1));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&failed.stderr).unwrap(),
+                json!({"error": {
+                    "code": "WORKSPACE_ARCHIVE_FAILED",
+                    "message": "The worktree has uncommitted changes.",
+                }})
+            );
+            assert!(cwd.join("dirty").is_file());
+            assert!(contains_id(&json_stdout(
+                &run_cli(home, &list).await,
+                &list
+            )));
+            args.push("--force");
+        }
+        let archived = json_stdout(&run_cli(home, &args).await, &args);
+        assert!(!archived["archivedAt"].as_str().unwrap().is_empty());
+        let expected = json!({
+            "workspaceId": id,
+            "status": "archived",
+            "archivedAt": archived["archivedAt"],
+            "removedDirectory": slug.is_some(),
+        });
+        assert_eq!(archived, expected);
+        assert_eq!(cwd.exists(), slug.is_none());
+        assert!(!contains_id(&json_stdout(
+            &run_cli(home, &list).await,
+            &list
+        )));
+    }
+
+    let failed = run_cli(home, &["workspace", "archive", "missing", "--json"]).await;
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed.stderr).unwrap(),
+        json!({"error": {
+            "code": "WORKSPACE_ARCHIVE_FAILED",
+            "message": "Workspace not found: missing",
+        }})
+    );
+    shutdown_test_daemon(handle).await;
+}

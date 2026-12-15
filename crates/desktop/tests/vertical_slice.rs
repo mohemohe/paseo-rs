@@ -553,6 +553,7 @@ fn wait_for_assistant_timeline_text(events: &Receiver<BridgeEvent>, agent_id: &s
         BridgeEvent::AgentTimelineHistory {
             agent_id: actual,
             entries,
+            ..
         } => actual == agent_id && entries.iter().any(shows),
         _ => false,
     });
@@ -1304,7 +1305,9 @@ async fn a_streamed_tool_call_and_its_result_fold_into_one_completed_row() {
                 }
                 timeline::apply_live_row(&mut rows, entry);
             }
-            Ok(BridgeEvent::AgentTimelineHistory { agent_id, entries }) if agent_id == agent.id => {
+            Ok(BridgeEvent::AgentTimelineHistory {
+                agent_id, entries, ..
+            }) if agent_id == agent.id => {
                 timeline::merge_history(&mut rows, entries);
             }
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}

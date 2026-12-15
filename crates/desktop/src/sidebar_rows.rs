@@ -46,6 +46,7 @@ impl RowActions {
 
 #[derive(Default)]
 struct Rename {
+    reveal: bool,
     initial: String,
     input: TextEdit,
     phase: Phase,
@@ -104,7 +105,7 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
     menu = menu.item(
         item("rename", "ワークスペースの名前を変更")
             .icon(&icons::PENCIL)
-            .on_select_tx(move |s: &mut State, tx| begin_rename(s, &target, tx)),
+            .on_select_tx(move |s: &mut State, tx| begin_rename(s, &target, false, tx)),
     );
     let unread = match effective_status(workspace) {
         StatusBucket::Attention | StatusBucket::Failed => Some(false),
@@ -221,7 +222,15 @@ pub(crate) fn copy_branch(state: &mut State, tx: &mut Tx, branch: &str) {
     );
 }
 
-fn begin_rename(state: &mut State, id: &str, tx: &mut Tx) {
+// Keep the palette reveal on the edit itself so Escape, blur, and row removal
+// all release it through the normal rename lifecycle.
+pub(crate) fn revealed_workspace(state: &State) -> Option<&str> {
+    state.row_actions.renames.iter().find_map(|(id, edit)| {
+        (edit.reveal && !matches!(edit.phase, Phase::Saved(_))).then_some(id.as_str())
+    })
+}
+
+pub(crate) fn begin_rename(state: &mut State, id: &str, reveal: bool, tx: &mut Tx) {
     close_row_menu(state);
     let Some(row) = state.workspaces.iter().find(|w| w.id == id) else {
         return;
@@ -229,7 +238,10 @@ fn begin_rename(state: &mut State, id: &str, tx: &mut Tx) {
     let initial = row.display_title().to_owned();
     let mut input = TextEdit::new(&initial);
     input.set_selection(0, initial.len());
-    state
+    for edit in state.row_actions.renames.values_mut() {
+        edit.reveal = false;
+    }
+    let edit = state
         .row_actions
         .renames
         .entry(id.to_owned())
@@ -238,6 +250,7 @@ fn begin_rename(state: &mut State, id: &str, tx: &mut Tx) {
             input,
             ..Default::default()
         });
+    edit.reveal = reveal;
     tx.focus(format!("workspace-rename-{id}"), false);
 }
 

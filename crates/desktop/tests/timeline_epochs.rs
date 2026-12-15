@@ -840,6 +840,7 @@ fn history_ids<'a>(event: &'a BridgeEvent, agent_id: &str) -> Option<Vec<&'a str
         BridgeEvent::AgentTimelineHistory {
             agent_id: actual,
             entries,
+            ..
         } if actual == agent_id => Some(entries.iter().map(|entry| entry.id.as_str()).collect()),
         _ => None,
     }
@@ -1062,6 +1063,7 @@ fn history_seqs(event: &BridgeEvent, agent_id: &str) -> Option<Vec<u64>> {
         BridgeEvent::AgentTimelineHistory {
             agent_id: actual,
             entries,
+            ..
         } if actual == agent_id => Some(
             entries
                 .iter()
@@ -1070,6 +1072,116 @@ fn history_seqs(event: &BridgeEvent, agent_id: &str) -> Option<Vec<u64>> {
         ),
         _ => None,
     }
+}
+
+/// The real daemon expands both page boundaries to whole turns. Reading backwards must not
+/// move the head used for the next subscription, or that subscription will report "behind".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_pages_preserve_the_head_and_current_skips_catch_up() {
+    use paseo_core::database::open_paseo_database;
+    use paseo_core::timeline::{
+        TIMELINE_SCHEMA, TimelineEntry as StoredEntry, TimelineScope, TimelineSeed,
+        create_sqlite_timeline_backend,
+    };
+
+    let fake = fake_claude::find().expect("fake Claude");
+    let harness = Harness::start(&fake, false, Duration::from_secs(5)).await;
+    let agent_id = harness.create_agent().await;
+    // Seed the open agent's disposable database. Leave both directions of the relay untouched.
+    let entries = (1..=85)
+        .flat_map(|turn| {
+            ["user_message", "reasoning", "assistant_message"].map(|kind| {
+                StoredEntry::new(json!({"type": kind, "text": format!("{kind} {turn}")}))
+            })
+        })
+        .collect();
+    {
+        let db = open_paseo_database(harness._daemon_home.path(), &[TIMELINE_SCHEMA]).unwrap();
+        create_sqlite_timeline_backend(&db)
+            .create(
+                &TimelineScope::root(&agent_id),
+                &TimelineSeed {
+                    epoch: Some("history".to_owned()),
+                    entries,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let select = || {
+        harness.command(BridgeCommand::SelectAgent {
+            agent_id: agent_id.clone(),
+        })
+    };
+    let read_page = |request, first, last| {
+        let history = harness.wait_for("a history page", |event| {
+            history_ids(event, &agent_id).is_some()
+        });
+        assert_eq!(
+            history_seqs(&history, &agent_id).unwrap(),
+            (first..=last).collect::<Vec<_>>()
+        );
+        let BridgeEvent::AgentTimelineHistory {
+            older_request,
+            start_cursor: Some(cursor),
+            has_older,
+            entries,
+            ..
+        } = history
+        else {
+            panic!("page missing its start cursor")
+        };
+        assert_eq!(older_request, request);
+        assert_eq!(cursor.epoch, "history");
+        assert_eq!(cursor.seq, first);
+        assert_eq!(has_older, first > 1);
+        (cursor, entries)
+    };
+
+    select();
+    let (cursor, mut rows) = read_page(None, 55, 255);
+    harness.command(BridgeCommand::FetchOlderTimeline {
+        agent_id: agent_id.clone(),
+        cursor,
+        request_id: 7,
+    });
+    let (cursor, older) = read_page(Some(7), 13, 54);
+    timeline::merge_history(&mut rows, older);
+
+    harness.command(BridgeCommand::DeselectAgent);
+    select();
+    harness.wait_for("the daemon to confirm seq 255 is current", |event| {
+        assert!(
+            history_ids(event, &agent_id).is_none(),
+            "unexpected catch-up"
+        );
+        matches!(event, BridgeEvent::AgentTimelineCurrent { agent_id: id } if id == &agent_id)
+    });
+
+    // Wait for another read on the control connection before counting requests.
+    harness.command(BridgeCommand::FetchOlderTimeline {
+        agent_id: agent_id.clone(),
+        cursor,
+        request_id: 8,
+    });
+    let (_, earliest) = read_page(Some(8), 1, 12);
+    timeline::merge_history(&mut rows, earliest);
+    assert_eq!(rows.len(), 255);
+    assert_eq!(rows[0].body, "user_message 1");
+    assert_eq!(rows[254].body, "assistant_message 85");
+    harness.relay.edit(|script| {
+        let mut reads: Vec<_> = script.timeline_requests.values().cloned().collect();
+        reads.sort();
+        assert_eq!(
+            reads,
+            [
+                ("before".to_owned(), Some(("history".to_owned(), 13)), 40),
+                ("before".to_owned(), Some(("history".to_owned(), 55)), 40),
+                ("tail".to_owned(), None, 200),
+            ]
+        );
+    });
+    harness.shutdown().await;
 }
 
 /// Shows `1..=50` of the host timeline for a new agent, deselects it and lets the host timeline

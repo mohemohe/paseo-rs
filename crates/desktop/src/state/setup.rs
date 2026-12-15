@@ -1,0 +1,182 @@
+use super::*;
+use crate::bridge::{ProjectReply, SetupCommand, SetupUpdate};
+use paseo_protocol::{WorkspaceScript, WorkspaceSetupSnapshot};
+
+#[derive(Default)]
+pub struct SetupState {
+    pub snapshots: BTreeMap<String, WorkspaceSetupSnapshot>,
+    pub scripts: BTreeMap<String, Vec<WorkspaceScript>>,
+    pub(crate) expanded: BTreeMap<(String, u64), bool>,
+    status: BTreeSet<String>,
+    observed: BTreeSet<String>,
+    updates: Option<Receiver<SetupUpdate>>,
+}
+
+impl SetupState {
+    fn apply(&mut self, update: SetupUpdate) {
+        match update {
+            SetupUpdate::Descriptor(id, status, scripts) => {
+                if status {
+                    self.status.insert(id.clone());
+                } else {
+                    self.status.remove(&id);
+                }
+                self.scripts.insert(id, scripts);
+            }
+            SetupUpdate::Snapshot(id, Some(snapshot)) => {
+                self.snapshots.insert(id, snapshot);
+            }
+            SetupUpdate::Snapshot(id, None) => {
+                self.snapshots.remove(&id);
+            }
+            SetupUpdate::Scripts(id, scripts) => {
+                self.scripts.insert(id, scripts);
+            }
+            SetupUpdate::Script(id, script) => {
+                let scripts = self.scripts.entry(id).or_default();
+                if let Some(old) = scripts
+                    .iter_mut()
+                    .find(|s| s.script_name == script.script_name)
+                {
+                    *old = script;
+                } else {
+                    scripts.push(script);
+                }
+            }
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn show_setup(&self, w: &Workspace) -> bool {
+        w.kind == WorkspaceKind::Worktree
+            || self.setup.status.contains(&w.id)
+            || self.setup.snapshots.contains_key(&w.id)
+    }
+
+    pub(crate) fn workspace_scripts(&self) -> Option<&[WorkspaceScript]> {
+        if !self.host_supports("workspaceScriptManagement") {
+            return None;
+        }
+        self.setup
+            .scripts
+            .get(&self.selected_workspace)
+            .filter(|s| !s.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    pub(super) fn watch_setup(&mut self) {
+        let Some(commands) = &self.bridge_commands else {
+            return;
+        };
+        let (reply, rx) = ProjectReply::channel();
+        if commands.send(BridgeCommand::WatchSetup(reply)).is_ok() {
+            self.setup = SetupState {
+                updates: Some(rx),
+                ..Default::default()
+            };
+        }
+    }
+
+    pub(crate) fn poll_setup(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(update) = self
+            .setup
+            .updates
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.setup.apply(update);
+            changed = true;
+        }
+        // Restored tabs and reconnects also need a subscription on the new socket.
+        if matches!(self.active_tab, ActiveTab::Other(WorkspaceTab::Setup)) {
+            self.observe_setup();
+        }
+        changed
+    }
+
+    fn observe_setup(&mut self) {
+        let id = &self.selected_workspace;
+        if !self.setup.observed.contains(id)
+            && send_host_command(
+                self,
+                BridgeCommand::Setup(SetupCommand::Observe(id.clone())),
+            )
+        {
+            self.setup.observed.insert(id.clone());
+        }
+    }
+
+    pub(crate) fn setup_action(&mut self, command: SetupCommand) {
+        if !send_host_command(self, BridgeCommand::Setup(command)) && self.live_mode {
+            crate::sidebar_archive::toast(self, "ホストが接続されていません");
+        }
+    }
+}
+
+pub(crate) fn open_setup_tab(state: &mut State) {
+    open_workspace_tab(state, WorkspaceTab::Setup);
+    state.observe_setup();
+}
+
+#[cfg(test)]
+mod desktop_setup {
+    use super::*;
+    use paseo_protocol::WorkspaceScriptLifecycle;
+    #[test]
+    fn setup_tab_and_snapshots() {
+        let mut state = State::default();
+        let id = state.selected_workspace.clone();
+        open_setup_tab(&mut state);
+        open_setup_tab(&mut state);
+        assert_eq!(state.active_tab, ActiveTab::Other(WorkspaceTab::Setup));
+        for status in ["running", "completed"] {
+            let snapshot=serde_json::from_value(serde_json::json!({"status":status,"error":null,"detail":{"type":"worktree_setup","worktreePath":"/repo","branchName":"topic","commands":[],"log":status}})).unwrap();
+            state
+                .setup
+                .apply(SetupUpdate::Snapshot(id.clone(), Some(snapshot)));
+            assert_eq!(state.setup.snapshots[&id].detail.log, status);
+        }
+        close_workspace_tab(&mut state, &WorkspaceTab::Setup);
+        assert!(
+            !state
+                .selected_workspace_tabs()
+                .contains(&WorkspaceTabSlot::Other(WorkspaceTab::Setup))
+        );
+        state.setup.apply(SetupUpdate::Snapshot(id.clone(), None));
+        assert!(!state.setup.snapshots.contains_key(&id));
+    }
+
+    #[test]
+    fn scripts_follow_host_and_pushes() {
+        let mut state = State::default();
+        let id = state.selected_workspace.clone();
+        let script:WorkspaceScript=serde_json::from_value(serde_json::json!({"scriptName":"web","hostname":"localhost","port":null,"health":null,"lifecycle":"stopped"})).unwrap();
+        state.setup.apply(SetupUpdate::Descriptor(
+            id.clone(),
+            true,
+            vec![script.clone()],
+        ));
+        assert!(state.workspace_scripts().is_none());
+        state.server_info = Some(ServerInfoView {
+            features: ["workspaceScriptManagement".into()].into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            state.workspace_scripts().unwrap()[0].lifecycle,
+            WorkspaceScriptLifecycle::Stopped
+        );
+        state.setup.apply(SetupUpdate::Scripts(
+            id,
+            vec![WorkspaceScript {
+                lifecycle: WorkspaceScriptLifecycle::Running,
+                ..script
+            }],
+        ));
+        assert_eq!(
+            state.workspace_scripts().unwrap()[0].lifecycle,
+            WorkspaceScriptLifecycle::Running
+        );
+    }
+}

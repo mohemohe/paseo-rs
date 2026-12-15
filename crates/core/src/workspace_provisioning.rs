@@ -287,7 +287,7 @@ impl<R: ProcessRunner> GitClient<R> {
         self.ref_exists(repo_cwd, &reference)
     }
 
-    fn ref_exists(&self, repo_cwd: &Path, reference: &str) -> io::Result<bool> {
+    pub fn ref_exists(&self, repo_cwd: &Path, reference: &str) -> io::Result<bool> {
         self.git_ok(repo_cwd, &["show-ref", "--verify", "--quiet", reference])
     }
 
@@ -1260,7 +1260,7 @@ fn en_us_collator() -> &'static CollatorBorrowed<'static> {
     })
 }
 
-fn fixed_locale_compare(left: &str, right: &str) -> Ordering {
+pub fn fixed_locale_compare(left: &str, right: &str) -> Ordering {
     en_us_collator().compare(left, right)
 }
 
@@ -1440,7 +1440,14 @@ fn prepare_checkout_branch_plan<R: ProcessRunner>(
     git.validate_branch_name(repo_cwd, branch_name)?;
     if !git.local_branch_exists(repo_cwd, branch_name)? {
         let refspec = format!("{branch_name}:{branch_name}");
-        if git.git(repo_cwd, &["fetch", "origin", &refspec]).is_err() {
+        // Upstream ensureLocalBranch gives origin two minutes before trying cached refs.
+        let fetched = git.runner.run_bounded(
+            "git",
+            &["fetch", "origin", &refspec],
+            repo_cwd,
+            Duration::from_secs(120),
+        );
+        if !fetched.is_ok_and(|status| status.success()) {
             let Some(remote_branch) = git.unique_remote_tracking_branch(repo_cwd, branch_name)?
             else {
                 return Err(io::Error::new(

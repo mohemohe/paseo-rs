@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"validate_branch_response","payload":{"requestId":"rpc-1","exists":true,"resolvedRef":"refs/heads/main","isRemote":false,"error":null}}}

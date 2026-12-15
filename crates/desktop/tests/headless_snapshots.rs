@@ -26,11 +26,19 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 22] = [
+const SCENES: [&str; 37] = [
     "default",
     "session-streaming",
+    "timeline-history-error",
+    "timeline-initial-loading",
+    "timeline-scroll-to-bottom",
+    "timeline-find",
+    "timeline-outline",
     "timeline-tools",
     "timeline-thinking",
+    "timeline-collapsed-turn",
+    "timeline-long-prompt",
+    "timeline-peer-message",
     "turn-stats",
     "pending-permission",
     "plugin-counter",
@@ -44,11 +52,18 @@ const SCENES: [&str; 22] = [
     "command-center",
     "composer-attachments",
     "model-menu",
+    "git-menu",
     "sidebar-row-menu",
     "sidebar-label-create",
     "sidebar-selection",
     "archive-confirm",
     "commit-dialog",
+    "add-project",
+    "new-workspace-form",
+    "new-workspace-form-ref-picker",
+    "setup-completed",
+    "setup-failed",
+    "workspace-scripts",
 ];
 
 /// Scenes also rendered in the light theme, as `<scene>-light.png`.
@@ -77,18 +92,23 @@ fn update_requested() -> bool {
 /// bytes under `name`. `None` (after one skip line) when the host has no GPU adapter.
 fn snap(scene: &str, theme: &str, name: &str, dir: &Path) -> Option<Vec<u8>> {
     let out = dir.join(format!("{name}.png"));
+    let mut args = vec![
+        "--scene".to_owned(),
+        scene.to_owned(),
+        "--snap".to_owned(),
+        out.display().to_string(),
+        "--scale".to_owned(),
+        "1".to_owned(),
+        "--theme".to_owned(),
+        theme.to_owned(),
+        "--chrome".to_owned(),
+    ];
+    if scene == "timeline-long-prompt" {
+        // The disclosure button appears after Rune measures the unclipped bubble.
+        args.push("--settle".to_owned());
+    }
     let run = paseo_desktop::app(paseo_desktop::spec())
-        .args([
-            "--scene".to_owned(),
-            scene.to_owned(),
-            "--snap".to_owned(),
-            out.display().to_string(),
-            "--scale".to_owned(),
-            "1".to_owned(),
-            "--theme".to_owned(),
-            theme.to_owned(),
-            "--chrome".to_owned(),
-        ])
+        .args(args)
         .try_run();
     if let Err(error) = run {
         rune_gpu::skip_without_gpu_adapter(&format!("headless snap of {name}"), &error);
@@ -374,6 +394,25 @@ fn registered_scenes_match_the_snapshot_list() {
 
 #[test]
 fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
+    check_snapshots("main");
+}
+
+#[test]
+fn desktop_setup_and_scripts_snapshots() {
+    check_snapshots("setup");
+}
+
+#[test]
+fn new_workspace_form_snapshots() {
+    check_snapshots("new-workspace");
+}
+
+#[test]
+fn history_snapshots() {
+    check_snapshots("history");
+}
+
+fn check_snapshots(group: &str) {
     let dir = tempfile::tempdir().expect("temporary snapshot directory");
     let update = update_requested();
     let mut failures = Vec::new();
@@ -388,6 +427,16 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
                 .map(|scene| (*scene, "light", format!("{scene}-light"))),
         );
     for (scene, theme, name) in renders {
+        // Each group compares against default, but only the main group updates it.
+        let owner = match scene {
+            "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
+            "new-workspace-form" | "new-workspace-form-ref-picker" => "new-workspace",
+            "history" => "history",
+            _ => "main",
+        };
+        if owner != group && name != "default" {
+            continue;
+        }
         let Some(bytes) = snap(scene, theme, &name, dir.path()) else {
             return;
         };
@@ -402,6 +451,10 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
         assert_not_blank(&actual, scene);
 
         let golden_path = golden_dir().join(format!("{scene}.png"));
+        if owner != group {
+            rendered.push((scene.to_owned(), actual));
+            continue;
+        }
         if update {
             std::fs::create_dir_all(golden_dir()).expect("create golden directory");
             std::fs::write(&golden_path, &bytes)

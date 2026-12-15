@@ -1,0 +1,555 @@
+//! Sidebar display preferences and the ordered, visible rows shared by the view and navigation.
+use crate::{
+    sidebar_actions::PINNED_GROUP,
+    sidebar_model::{
+        GroupVisibility, ProjectGroup, StatusBucket, agent_bucket, compare_created_desc,
+        group_visibility, groups_with_background, iso_millis, latest_root,
+    },
+    state::{State, TimelineKind, Workspace},
+    theme::metrics,
+};
+use serde::{Deserialize, Serialize};
+use std::{cmp::Reverse, collections::BTreeSet};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Grouping {
+    #[default]
+    Project,
+    Status,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Sort {
+    #[default]
+    Created,
+    LastPrompt,
+    Status,
+    StatusChange,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Collapsed {
+    pub projects: BTreeSet<String>,
+    pub groups: BTreeSet<String>,
+    pub pinned: bool,
+    pub workspaces: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Section {
+    Pinned,
+    Workspaces,
+    Project(String),
+    Status(&'static str),
+}
+
+impl Collapsed {
+    pub fn contains(&self, section: &Section) -> bool {
+        match section {
+            Section::Pinned => self.pinned,
+            Section::Workspaces => self.workspaces,
+            Section::Project(key) => self.projects.contains(key),
+            Section::Status(key) => self.groups.contains(*key),
+        }
+    }
+
+    fn toggle(&mut self, section: &Section) {
+        let (set, key) = match section {
+            Section::Pinned => return self.pinned = !self.pinned,
+            Section::Workspaces => return self.workspaces = !self.workspaces,
+            Section::Project(key) => (&mut self.projects, key.as_str()),
+            Section::Status(key) => (&mut self.groups, *key),
+        };
+        if !set.remove(key) {
+            set.insert(key.to_owned());
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SidebarLayout {
+    pub width: f32,
+    pub grouping: Grouping,
+    pub sort: Sort,
+    pub show_background: bool,
+    pub collapsed: Collapsed,
+}
+
+impl Default for SidebarLayout {
+    fn default() -> Self {
+        Self {
+            width: metrics::SIDEBAR_WIDTH,
+            grouping: Grouping::Project,
+            sort: Sort::Created,
+            show_background: false,
+            collapsed: Collapsed::default(),
+        }
+    }
+}
+
+impl SidebarLayout {
+    pub fn effective_sort(&self) -> Sort {
+        match (self.grouping, self.sort) {
+            (Grouping::Status, _) | (Grouping::Project, Sort::Status | Sort::StatusChange) => {
+                Sort::Created
+            }
+            (_, sort) => sort,
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_layout.width = preferred_width(width);
+        self.prefs.set_sidebar_width(&self.sidebar_layout);
+    }
+    pub(crate) fn set_sidebar_grouping(&mut self, grouping: Grouping) {
+        self.sidebar_layout.grouping = grouping;
+        self.prefs.set_sidebar_grouping(grouping);
+    }
+    pub(crate) fn set_sidebar_sort(&mut self, sort: Sort) {
+        self.sidebar_layout.sort = sort;
+        self.prefs.set_sidebar_sort(sort);
+    }
+    pub(crate) fn set_sidebar_background(&mut self, show: bool) {
+        self.sidebar_layout.show_background = show;
+        self.prefs.set_sidebar_background(show);
+        crate::sidebar_archive::reconcile(self);
+    }
+    pub(crate) fn toggle_sidebar_section(&mut self, section: &Section) {
+        self.sidebar_layout.collapsed.toggle(section);
+        self.prefs.set_sidebar_collapsed(&self.sidebar_layout);
+    }
+}
+
+// Display order differs from the priority used for a single aggregate status glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Bucket {
+    NeedsInput,
+    Failed,
+    Attention,
+    Running,
+    Waiting,
+    Done,
+}
+
+impl Bucket {
+    pub fn header(self) -> (&'static str, &'static str) {
+        match self {
+            Self::NeedsInput => ("needs_input", "入力待ち"),
+            Self::Failed => ("failed", "失敗"),
+            Self::Attention => ("attention", "レビュー待ち"),
+            Self::Running => ("running", "実行中"),
+            Self::Waiting => ("waiting", "待機中"),
+            Self::Done => ("done", "完了"),
+        }
+    }
+}
+
+fn bucket(w: &Workspace) -> Bucket {
+    let root = latest_root(w);
+    let status = match w.server_status {
+        StatusBucket::Done => root.map_or(StatusBucket::Done, agent_bucket),
+        explicit => explicit,
+    };
+    match status {
+        StatusBucket::NeedsInput => Bucket::NeedsInput,
+        StatusBucket::Failed => Bucket::Failed,
+        StatusBucket::Attention => Bucket::Attention,
+        // Older descriptors fold waiting into running. Only split it with positive agent evidence.
+        StatusBucket::Running
+            if root.is_some_and(|a| a.background_work)
+                && !w.agents.iter().any(|a| !a.background && a.turn_open) =>
+        {
+            Bucket::Waiting
+        }
+        StatusBucket::Running => Bucket::Running,
+        StatusBucket::Done => Bucket::Done,
+    }
+}
+
+fn status_time(w: &Workspace) -> Option<i64> {
+    w.status_entered_at
+        .as_deref()
+        .and_then(iso_millis)
+        .or_else(|| activity_time(w))
+}
+
+fn activity_time(w: &Workspace) -> Option<i64> {
+    w.activity_at
+        .as_deref()
+        .and_then(iso_millis)
+        .max(latest_root(w).and_then(|a| iso_millis(&a.activity_at)))
+        .or_else(|| w.created_at.as_deref().and_then(iso_millis))
+}
+
+fn last_prompt(w: &Workspace) -> Option<i64> {
+    if !w.last_user_message_at.is_missing() {
+        return w
+            .last_user_message_at
+            .as_value()
+            .and_then(|s| iso_millis(s));
+    }
+    w.agents
+        .iter()
+        .filter(|a| !a.subagent && !a.background)
+        .filter_map(|a| {
+            a.timeline
+                .iter()
+                .rev()
+                .filter(|e| e.kind == TimelineKind::User)
+                .find_map(|e| e.timestamp.as_deref().and_then(iso_millis))
+        })
+        .max()
+        .or_else(|| activity_time(w))
+}
+
+fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
+    // Stable ties use creation order and then workspace id, also across projects.
+    rows.sort_by(|a, b| compare_created_desc(a, b));
+    match sort {
+        Sort::Created => (),
+        Sort::LastPrompt => rows.sort_by_cached_key(|w| Reverse(last_prompt(w))),
+        Sort::StatusChange => rows.sort_by_cached_key(|w| Reverse(status_time(w))),
+        Sort::Status => rows.sort_by_cached_key(|w| (bucket(w), Reverse(status_time(w)))),
+    }
+}
+
+pub(crate) enum Header<'a> {
+    Pinned,
+    Workspaces,
+    Project(ProjectGroup<'a>),
+    Status(Bucket),
+    Flat,
+}
+
+pub(crate) struct Block<'a> {
+    pub header: Header<'a>,
+    pub rows: GroupVisibility<'a>,
+}
+
+// Hoist only the hidden editor, leaving normal section state and keyboard
+// navigation order intact even when the selected workspace is in the background.
+pub(crate) fn display_blocks(state: &State) -> Vec<Block<'_>> {
+    let mut result = blocks(state);
+    if let Some(id) = crate::sidebar_rows::revealed_workspace(state)
+        && !result.iter().any(|block| {
+            block
+                .rows
+                .leading
+                .iter()
+                .chain(&block.rows.visible)
+                .any(|w| w.id == id)
+        })
+        && let Some(row) = state.workspaces.iter().find(|w| w.id == id)
+    {
+        result.insert(
+            0,
+            Block {
+                header: Header::Flat,
+                rows: GroupVisibility {
+                    leading: Some(row),
+                    visible: Vec::new(),
+                    can_toggle: false,
+                },
+            },
+        );
+    }
+    result
+}
+
+pub(crate) fn blocks<'a>(state: &'a State) -> Vec<Block<'a>> {
+    let layout = &state.sidebar_layout;
+    let collapsed = &layout.collapsed;
+    let groups = groups_with_background(&state.workspaces, &state.projects, layout.show_background);
+    let mut result = Vec::new();
+    let all = |visible| GroupVisibility {
+        visible,
+        leading: None,
+        can_toggle: false,
+    };
+    let limited = |rows: &[&'a Workspace], key: &str, pinned| {
+        group_visibility(
+            rows,
+            pinned,
+            state.expanded_groups.contains(key),
+            &state.selected_workspace,
+        )
+    };
+    if !groups.pinned.is_empty() {
+        result.push(Block {
+            header: Header::Pinned,
+            rows: if collapsed.pinned {
+                all(vec![])
+            } else {
+                limited(&groups.pinned, PINNED_GROUP, true)
+            },
+        });
+    }
+    result.push(Block {
+        header: Header::Workspaces,
+        rows: all(vec![]),
+    });
+    if collapsed.workspaces {
+        return result;
+    }
+    if layout.grouping == Grouping::Project {
+        for mut project in groups.projects {
+            let rows = if collapsed.projects.contains(&project.avatar_key) {
+                all(vec![])
+            } else {
+                if layout.effective_sort() == Sort::LastPrompt {
+                    project
+                        .workspaces
+                        .sort_by_cached_key(|w| Reverse(last_prompt(w)));
+                }
+                limited(&project.workspaces, &project.key, false)
+            };
+            result.push(Block {
+                header: Header::Project(project),
+                rows,
+            });
+        }
+    } else {
+        let mut rows: Vec<_> = groups
+            .projects
+            .into_iter()
+            .flat_map(|p| p.workspaces)
+            .collect();
+        if layout.grouping == Grouping::None {
+            sort_rows(&mut rows, layout.effective_sort());
+            result.push(Block {
+                header: Header::Flat,
+                rows: all(rows),
+            });
+        } else {
+            sort_rows(&mut rows, Sort::Status);
+            for chunk in rows.chunk_by(|a, b| bucket(a) == bucket(b)) {
+                let status = bucket(chunk[0]);
+                let rows = if collapsed.groups.contains(status.header().0) {
+                    vec![]
+                } else {
+                    chunk.to_vec()
+                };
+                result.push(Block {
+                    header: Header::Status(status),
+                    rows: all(rows),
+                });
+            }
+        }
+    }
+    result
+}
+
+const MIN_SIDEBAR: f32 = 200.0;
+
+pub(crate) fn preferred_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_SIDEBAR, 600.0)
+    } else {
+        crate::theme::metrics::SIDEBAR_WIDTH
+    }
+}
+
+/// Match the desktop shell solver. Below 600 pt the two minima cannot both fit.
+pub(crate) fn visible_width(preferred: f32, window: f32) -> f32 {
+    const MIN_CENTER: f32 = 400.0;
+    if window < MIN_SIDEBAR + MIN_CENTER {
+        return 0.0;
+    }
+    preferred_width(preferred).min(window - MIN_CENTER)
+}
+
+#[test]
+fn sidebar_width_preserves_preference_across_window_resizes() {
+    assert_eq!(preferred_width(f32::NAN), 320.0);
+    assert_eq!(preferred_width(150.0), 200.0);
+    assert_eq!(preferred_width(700.0), 600.0);
+    assert_eq!(visible_width(510.0, 760.0), 360.0);
+    assert_eq!(visible_width(510.0, 600.0), 200.0);
+    assert_eq!(visible_width(510.0, 599.5), 0.0);
+    assert_eq!(visible_width(510.0, 1100.0), 510.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AgentSession, TimelineEntry};
+
+    fn order(state: &State) -> Vec<&str> {
+        blocks(state)
+            .into_iter()
+            .flat_map(|b| b.rows.leading.into_iter().chain(b.rows.visible))
+            .map(|w| w.id.as_str())
+            .collect()
+    }
+
+    fn workspace(id: &str, status: StatusBucket, day: u8) -> Workspace {
+        Workspace {
+            id: id.into(),
+            server_status: status,
+            project_id: "p".into(),
+            created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_foreground_subagent_turns_keep_workspace_running() {
+        let mut row = workspace("busy", StatusBucket::Running, 1);
+        row.agents = vec![
+            AgentSession {
+                background_work: true,
+                ..Default::default()
+            },
+            AgentSession {
+                subagent: true,
+                turn_open: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(bucket(&row), Bucket::Running);
+        row.agents[1].background = true;
+        assert_eq!(bucket(&row), Bucket::Waiting);
+    }
+
+    #[test]
+    fn older_active_root_keeps_running_workspace_out_of_waiting() {
+        let mut row = workspace("busy", StatusBucket::Running, 1);
+        row.agents = vec![
+            AgentSession {
+                turn_open: true,
+                ..Default::default()
+            },
+            AgentSession {
+                activity_at: "2026-01-02T00:00:00Z".into(),
+                background_work: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(bucket(&row), Bucket::Running);
+    }
+
+    #[test]
+    fn status_order_waiting_and_collapsed_selection() {
+        use StatusBucket::*;
+        let mut s = State::default();
+        let mut waiting = workspace("wait", Done, 3);
+        waiting.agents.push(AgentSession {
+            background_work: true,
+            ..Default::default()
+        });
+        assert_eq!(bucket(&waiting), Bucket::Waiting);
+        waiting.agents[0].turn_open = true;
+        assert_eq!(bucket(&waiting), Bucket::Running);
+        waiting.agents[0].turn_open = false;
+        let mut recent = workspace("recent", Running, 1);
+        recent.activity_at = Some("2026-02-01T00:00:00Z".into());
+        s.workspaces = vec![
+            workspace("done", Done, 7),
+            waiting,
+            workspace("run", Running, 5),
+            workspace("review", Attention, 4),
+            workspace("error", Failed, 2),
+            workspace("ask", NeedsInput, 6),
+            recent,
+        ];
+        s.set_sidebar_grouping(Grouping::Status);
+        assert_eq!(
+            order(&s),
+            ["ask", "error", "review", "recent", "run", "wait", "done"]
+        );
+        s.selected_workspace = "run".into();
+        s.toggle_sidebar_section(&Section::Status("running"));
+        assert_eq!(order(&s), ["ask", "error", "review", "wait", "done"]);
+        s.set_sidebar_grouping(Grouping::None);
+        s.set_sidebar_sort(Sort::Status);
+        assert_eq!(
+            order(&s),
+            ["ask", "error", "review", "recent", "run", "wait", "done"]
+        );
+        s.set_sidebar_sort(Sort::StatusChange);
+        assert_eq!(order(&s)[0], "recent");
+        s.set_sidebar_grouping(Grouping::Project);
+        assert_eq!(s.sidebar_layout.effective_sort(), Sort::Created);
+        assert_eq!(order(&s)[0], "done");
+        s.set_sidebar_grouping(Grouping::None);
+        assert_eq!(s.sidebar_layout.effective_sort(), Sort::StatusChange);
+    }
+
+    #[test]
+    fn status_entry_beats_newer_activity_in_grouped_and_flat_views() {
+        let mut s = State::default();
+        let mut older = workspace("older", StatusBucket::Done, 1);
+        older.status_entered_at = older.created_at.clone();
+        older.activity_at = Some("2026-01-03T00:00:00Z".into());
+        let mut newer = workspace("newer", StatusBucket::Done, 2);
+        newer.activity_at = older.created_at.clone();
+        newer.status_entered_at = newer.created_at.clone();
+        s.workspaces = vec![older, newer];
+        s.set_sidebar_grouping(Grouping::Status);
+        assert_eq!(order(&s), ["newer", "older"]);
+        s.set_sidebar_grouping(Grouping::None);
+        s.set_sidebar_sort(Sort::StatusChange);
+        assert_eq!(order(&s), ["newer", "older"]);
+        s.set_sidebar_sort(Sort::LastPrompt);
+        assert_eq!(order(&s), ["older", "newer"]);
+    }
+
+    #[test]
+    fn last_prompt_estimates_from_loaded_rows_only_for_missing_fields() {
+        use paseo_protocol::OptionalNullable;
+        let mut w = workspace("w", StatusBucket::Done, 1);
+        let loaded = "2026-01-03T00:00:00Z";
+        w.agents.push(AgentSession {
+            timeline: vec![TimelineEntry {
+                kind: TimelineKind::User,
+                timestamp: Some(loaded.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(last_prompt(&w), iso_millis(loaded));
+        let reported = "2026-01-02T00:00:00Z";
+        w.last_user_message_at = OptionalNullable::Value(reported.into());
+        assert_eq!(last_prompt(&w), iso_millis(reported));
+        w.last_user_message_at = OptionalNullable::Null;
+        assert_eq!(last_prompt(&w), None);
+    }
+
+    #[test]
+    fn last_prompt_background_pins_and_independent_sections() {
+        let mut s = State::default();
+        let mut prompt = workspace("prompt", StatusBucket::Done, 1);
+        prompt.agents.push(AgentSession {
+            timeline: vec![TimelineEntry {
+                kind: TimelineKind::User,
+                timestamp: Some("2026-02-01T00:00:00Z".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut bg = workspace("bg", StatusBucket::Done, 3);
+        bg.background = true;
+        let mut pin = workspace("pin", StatusBucket::Done, 4);
+        pin.pinned_at = pin.created_at.clone();
+        s.workspaces = vec![prompt, workspace("new", StatusBucket::Done, 2), bg, pin];
+        s.projects.clear();
+        assert_eq!(order(&s), ["pin", "new", "prompt"]);
+        s.set_sidebar_sort(Sort::LastPrompt);
+        s.set_sidebar_background(true);
+        assert_eq!(order(&s), ["pin", "prompt", "bg", "new"]);
+        s.expanded_groups.insert("p".into());
+        s.toggle_sidebar_section(&Section::Project("p".into()));
+        assert_eq!(order(&s), ["pin"]);
+        assert!(s.expanded_groups.contains("p"));
+        s.set_sidebar_grouping(Grouping::None);
+        s.toggle_sidebar_section(&Section::Pinned);
+        assert_eq!(order(&s), ["prompt", "bg", "new"]);
+        s.toggle_sidebar_section(&Section::Workspaces);
+        assert!(order(&s).is_empty());
+    }
+}

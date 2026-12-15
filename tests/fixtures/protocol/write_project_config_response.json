@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"write_project_config_response","payload":{"requestId":"rpc-11","repoRoot":"/repo","ok":false,"error":{"code":"stale_project_config","currentRevision":{"mtimeMs":1735690000.123,"size":128}}}}}

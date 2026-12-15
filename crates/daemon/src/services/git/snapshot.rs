@@ -323,9 +323,7 @@ pub(crate) fn collect_git_facts(cwd: &Path, paseo_home: &Path) -> Option<GitFact
     let linked_main_root = checkout.and_then(|checkout| checkout.main_repo_root);
     let current_branch = current_branch(&git);
     let remote_url = git.config("remote.origin.url");
-    let paseo_owned_path = paseo_core::workspace_provisioning::is_paseo_owned_worktree_path(
-        &repo_root, paseo_home, None,
-    );
+    let paseo_owned_path = crate::services::is_paseo_owned_worktree_path(&repo_root, paseo_home);
     let stored_base_ref = if paseo_owned_path {
         stored_paseo_base_ref(&git)
     } else {

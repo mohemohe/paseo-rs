@@ -80,9 +80,17 @@ The daemon shares model discovery across concurrent catalogue requests and defau
 
 `services/agent_skills.rs` serializes skill operations and runs filesystem work on a blocking thread. Selection writes share a config lock with plugin changes. The six bundled skills are compiled into the daemon from `crates/daemon/assets/agent-skills`. Their installation roots are under the user’s home, while the selection lives in `PASEO_HOME/config.json`.
 
+### Timeline synchronization and navigation
+
+The desktop bridge sends the last applied cursor for each subscribed agent when the host supports freshness checks. A `current` verdict updates the agent from the subscription snapshot and skips catch-up. A `behind` verdict or a host without freshness checks follows the fetch path. The desktop requests whole turns when supported, with limits of 200 for the tail and 40 for older pages.
+
+Each agent keeps its own paging cursors, pending requests and scroll position. Near the top or when the viewport is underfilled, the desktop fetches a `before` page, preserves the reading position and grows the retention budget for loaded history. Find and the outline rail use daemon search and the prompt index. A jump outside loaded history fetches a 40-row `mergeWindow` page with its own cursors. The desktop keeps the live tail, lets the reader fill gaps and joins adjacent windows.
+
 ### Turns, forks and tabs
 
-Claude's submitted UUID identifies a user message when the sender supplies no client ID. The daemon records the prompt before processing the reply. The translator emits reasoning separately from assistant text. `ClaudeResultMeter` formats the result's timings, steps, tokens, cache ratio and cost delta. The daemon sends the rows on `turn_completed` and stamps the last assistant reply or final tool call in SQLite. The desktop merges live and fetched metrics on the same turn and renders reasoning as a collapsed Thinking row.
+Claude's submitted UUID identifies a user message when the sender supplies no client ID. The daemon records the prompt before processing the reply. The translator emits reasoning separately from assistant text. `ClaudeResultMeter` formats the result's timings, steps, tokens, cache ratio and cost delta. The daemon sends the rows on `turn_completed` and stamps the last assistant reply or final tool call in SQLite. The desktop merges live and fetched metrics on the same turn and leaves statistics absent when the provider supplied none. The timeline groups work before the final answer according to `chatDisplay` (`collapseTurns` by default, `full` or `collapseToolCalls`). Thinking starts collapsed unless `autoExpandReasoning` is enabled. Find expands folded work to reveal a match.
+
+Peer messages arrive as tool calls with `agentMessage.event` set to `message`. The desktop renders them as prompt rows labelled with the sender's live title, supplied title or agent ID, in that order. Assistant replies use rune-kit Markdown with copyable blockquotes, inline code chips, Mermaid diagrams and typeset math. Diagrams and formulas fall back to source on rendering failure.
 
 A projected row keeps its first sequence for display identity and its last sequence for an inclusive fork cursor. The daemon curates the projected history through that boundary, leaving out reasoning. An in-flight fork has no boundary. The desktop captures the source settings and attaches the returned `chat_history` to a draft. Submission uses `agent.create.request` in the current workspace or `workspace.create.request` with an initial agent in the source checkout. The latter resolves attachments before provisioning and tracks both resources in the workspace creation receipt.
 
@@ -96,8 +104,9 @@ Bulk archive checks worktree status, combines warnings and issues parallel per-w
 
 ### Worktree workspaces
 
-1. A `workspace.create.request` with a `worktree` source (`branch-off` or `checkout-branch`), or an agent create with a `worktree` target, makes the daemon create a git worktree through `paseo-core` under `$PASEO_HOME/worktrees/<repo hash>/<slug>` and register it as a Paseo-owned `worktree` workspace in the source checkout's project.
+1. A `create_paseo_worktree_request`, a `workspace.create.request` with a `worktree` source (`branch-off` or `checkout-branch`), or an agent create with a `worktree` target, makes the daemon create a git worktree through `paseo-core` under `<worktrees.root>/<repo hash>/<slug>` (default root `$PASEO_HOME/worktrees`, with `~` expanded and relative roots resolved against Paseo home) and register it as a Paseo-owned `worktree` workspace in the source checkout's project.
 2. For an agent create, Claude is then launched with the worktree as its working directory. If the agent cannot be created, the worktree is removed and its workspace archived. If registration fails, the worktree is removed.
+3. Archive runs the sequential `paseo.json` teardown commands in the worktree before removal. A failed or timed-out command leaves the directory on disk and the workspace archived.
 
 ### Plugin server
 
