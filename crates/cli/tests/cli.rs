@@ -420,10 +420,10 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     let output = run_cli_async(home.path(), &args).await;
     assert_success(&output, &args);
     let installed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(installed["requestId"].is_string());
-    assert_eq!(installed["plugin"]["id"], "nested-example");
+    assert!(installed.get("requestId").is_none());
+    assert_eq!(installed["id"], "nested-example");
     assert_eq!(
-        Path::new(installed["plugin"]["path"].as_str().unwrap())
+        Path::new(installed["path"].as_str().unwrap())
             .canonicalize()
             .unwrap(),
         plugin_copy.canonicalize().unwrap()
