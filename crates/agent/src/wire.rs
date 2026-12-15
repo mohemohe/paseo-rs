@@ -403,6 +403,7 @@ pub enum ClaudeInboundFrame {
         priority: Option<String>,
         text: String,
     },
+    RateLimitEvent(Value),
     StreamEvent(ClaudeStreamEvent),
     Assistant(ClaudeAssistantMessage),
     User(ClaudeUserOutputMessage),
@@ -855,6 +856,9 @@ impl ClaudeWireCodec {
                     required_string(map, "control_cancel_request", "request_id")?.to_string();
                 Ok(ClaudeInboundFrame::ControlCancelRequest { request_id })
             }
+            "rate_limit_event" => Ok(ClaudeInboundFrame::RateLimitEvent(
+                map.get("rate_limit_info").cloned().unwrap_or_default(),
+            )),
             "system" if is_sidechain(map) => Ok(ClaudeInboundFrame::UnknownMessage(value)),
             "system" if map.get("subtype").and_then(Value::as_str) == Some("init") => {
                 for field in [

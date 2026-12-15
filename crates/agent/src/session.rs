@@ -10,8 +10,8 @@ use crate::process::spawn_child_serialized;
 use crate::prompt::ClaudePromptInput;
 use crate::stderr::BoundedStderrTail;
 use crate::translator::{
-    ClaudeEventTranslator, InterruptionTarget, PROVIDER, ReleasedDeferredSettlement,
-    permission_request_from_wire,
+    ClaudeEventTranslator, InterruptionTarget, ObservedUsageWindow, PROVIDER,
+    ReleasedDeferredSettlement, permission_request_from_wire, rate_limit_usage,
 };
 use crate::wire::{
     ClaudeControlRequest, ClaudeControlRequestInner, ClaudeControlResponse,
@@ -308,12 +308,67 @@ enum FrameControlEffect {
     InterruptRejected(String),
 }
 
+// Command inherits the daemon environment before applying the launch overrides.
+// Keep only the routing decision, never a copy of the credentials.
+fn uses_daemon_login(
+    overrides: &BTreeMap<String, String>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if ["HOME", "CLAUDE_CONFIG_DIR"].iter().any(|&key| {
+        overrides
+            .get(key)
+            .is_some_and(|value| inherited(key).as_ref() != Some(value))
+    }) {
+        return false;
+    }
+    let effective = |key: &str| {
+        overrides
+            .get(key)
+            .cloned()
+            .or_else(|| inherited(key))
+            .unwrap_or_default()
+    };
+    if [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .iter()
+    .any(|key| !effective(key).trim().is_empty())
+    {
+        return false;
+    }
+    let base = effective("ANTHROPIC_BASE_URL");
+    if !base.trim().is_empty()
+        && !base
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("https://api.anthropic.com")
+    {
+        return false;
+    }
+    ![
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ]
+    .iter()
+    .any(|key| {
+        matches!(
+            effective(key).to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
 /// Owned native Claude CLI session. Public methods expose typed provider
 /// operations and `AgentStreamEvent`; raw child-process handles remain private.
 pub struct ClaudeAgentSession {
     control: ClaudeControlClient,
     shared: Arc<SharedSession>,
     events: UnboundedReceiver<AgentStreamEvent>,
+    usage_observations: Option<UnboundedReceiver<Vec<ObservedUsageWindow>>>,
+    uses_daemon_login: bool,
     actor_input: UnboundedSender<ActorInput>,
     process_command: UnboundedSender<ProcessCommand>,
     tasks: Vec<JoinHandle<()>>,
@@ -424,6 +479,7 @@ impl ClaudeAgentSession {
         {
             let _ = actor_input.send(ActorInput::ModelConfigured(Some(model.to_owned())));
         }
+        let (usage_sender, usage_receiver) = unbounded_channel();
         let (event_sender, event_receiver) = unbounded_channel::<AgentStreamEvent>();
         let (process_command, process_command_receiver) = unbounded_channel::<ProcessCommand>();
 
@@ -443,6 +499,7 @@ impl ClaudeAgentSession {
                 shared.clone(),
                 control.clone(),
                 event_sender,
+                usage_sender,
                 process_command.clone(),
             )),
         ];
@@ -451,6 +508,8 @@ impl ClaudeAgentSession {
             control,
             shared,
             events: event_receiver,
+            usage_observations: Some(usage_receiver),
+            uses_daemon_login: uses_daemon_login(&spec.env, |key| std::env::var(key).ok()),
             actor_input,
             process_command,
             tasks,
@@ -485,6 +544,17 @@ impl ClaudeAgentSession {
 
     pub fn ignored_unknown_control_responses(&self) -> usize {
         lock_control(&self.shared.control).ignored_unknown_responses
+    }
+
+    pub fn uses_daemon_login(&self) -> bool {
+        self.uses_daemon_login
+    }
+
+    /// Account observations stay off the public timeline and agent event stream.
+    pub fn take_usage_observations(
+        &mut self,
+    ) -> Option<UnboundedReceiver<Vec<ObservedUsageWindow>>> {
+        self.usage_observations.take()
     }
 
     pub async fn next_event(&mut self) -> Option<AgentStreamEvent> {
@@ -1073,6 +1143,7 @@ async fn run_actor(
     shared: Arc<SharedSession>,
     control: ClaudeControlClient,
     events: UnboundedSender<AgentStreamEvent>,
+    usage_observations: UnboundedSender<Vec<ObservedUsageWindow>>,
     process_command: UnboundedSender<ProcessCommand>,
 ) {
     let _interrupt_boundary_cleanup = InterruptBoundaryCleanup {
@@ -1115,6 +1186,14 @@ async fn run_actor(
         };
 
         match message {
+            ActorInput::Frame(ClaudeInboundFrame::RateLimitEvent(info)) => {
+                if !failed && !usage_observations.is_closed() {
+                    let windows = rate_limit_usage(&info);
+                    if !windows.is_empty() {
+                        let _ = usage_observations.send(windows);
+                    }
+                }
+            }
             ActorInput::Frame(frame) => {
                 if !failed {
                     let control_effect =
@@ -2037,6 +2116,38 @@ mod tests {
     };
     use paseo_protocol::{AgentTimelineItem, ToolCallStatus};
 
+    #[test]
+    fn usage_login_checks_inherited_environment_and_overrides() {
+        let inherited = |key: &str| match key {
+            "HOME" => Some("/home/test".to_owned()),
+            "ANTHROPIC_API_KEY" => Some("test".to_owned()),
+            _ => None,
+        };
+        let mut env = BTreeMap::new();
+        assert!(!uses_daemon_login(&env, inherited));
+        env.insert("ANTHROPIC_API_KEY".into(), String::new());
+        env.insert("HOME".into(), "/home/test".into());
+        env.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            "HTTPS://api.anthropic.com/".into(),
+        );
+        assert!(uses_daemon_login(&env, inherited));
+        for (key, value) in [
+            ("HOME", "/other"),
+            ("CLAUDE_CONFIG_DIR", "/other"),
+            ("ANTHROPIC_BASE_URL", "https://example.org"),
+            ("ANTHROPIC_AUTH_TOKEN", "test"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "test"),
+            ("CLAUDE_CODE_USE_BEDROCK", "Yes"),
+            ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "TRUE"),
+        ] {
+            let mut changed = env.clone();
+            changed.insert(key.into(), value.into());
+            assert!(!uses_daemon_login(&changed, inherited), "{key}");
+        }
+    }
+
     fn test_shared() -> Arc<SharedSession> {
         let stdin_writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin> =
             Box::new(tokio::io::sink());
@@ -2188,6 +2299,7 @@ mod tests {
             shared,
             control,
             events,
+            unbounded_channel().0,
             process_command,
         ));
         (input, actor, event_receiver)
@@ -2707,6 +2819,7 @@ mod tests {
             shared.clone(),
             control,
             events,
+            unbounded_channel().0,
             process_command,
         ));
         input.send(ActorInput::StdoutEof).expect("send stdout EOF");
@@ -2748,6 +2861,7 @@ mod tests {
             shared.clone(),
             control,
             events,
+            unbounded_channel().0,
             process_command,
         ));
         input
@@ -2806,6 +2920,8 @@ mod tests {
             control,
             shared,
             events,
+            usage_observations: None,
+            uses_daemon_login: false,
             actor_input: _actor_input,
             process_command,
             tasks: vec![finished, blocked],
@@ -2849,6 +2965,8 @@ mod tests {
             control,
             shared,
             events,
+            usage_observations: None,
+            uses_daemon_login: false,
             actor_input: _actor_input,
             process_command,
             tasks: vec![blocked],

@@ -109,6 +109,7 @@ impl DaemonServices {
             paseo_home.clone(),
             &registries,
             workspace.update_publisher(),
+            usage.clone(),
         );
         workspace.agents = Some(agent.clone());
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));

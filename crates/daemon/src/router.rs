@@ -2289,10 +2289,7 @@ async fn handle_usage_list_reports(
     payload: UsageListReportsRequestPayload,
 ) {
     let mut reports = Vec::new();
-    let agent = match payload.agent_id.as_deref() {
-        Some(agent_id) => Some((agent_id, services.agent.has_live_agent(agent_id).await)),
-        None => None,
-    };
+    let agent = payload.agent_id.as_deref().map(|id| (&services.agent, id));
     let outcome = services
         .usage
         .list_reports(

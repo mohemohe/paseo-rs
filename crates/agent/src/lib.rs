@@ -62,7 +62,7 @@ pub use prompt::{
     render_prompt_attachment_as_text,
 };
 pub use session::{ClaudeAgentSession, ClaudeProcessState, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT};
-pub use translator::ClaudeEventTranslator;
+pub use translator::{ClaudeEventTranslator, ObservedUsageWindow};
 pub use wire::{
     CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION_PIN, ClaudeApplyFlagSettingsRequest,
     ClaudeAssistantMessage, ClaudeBackgroundTask, ClaudeCanUseToolRequest,

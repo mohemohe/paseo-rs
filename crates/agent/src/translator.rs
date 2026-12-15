@@ -23,6 +23,59 @@ const MAX_SETTLED_TOOL_REPLAYS: usize = 64;
 
 pub(crate) const PROVIDER: &str = "claude";
 
+/// A Claude account limit, independent of per-turn context usage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObservedUsageWindow {
+    pub id: &'static str,
+    pub used_pct: f64,
+    pub resets_at_ms: Option<i64>,
+}
+
+pub(crate) fn rate_limit_usage(info: &Value) -> Vec<ObservedUsageWindow> {
+    fn valid_numbers(value: &Value) -> bool {
+        ["utilization", "resetsAt"].iter().all(|key| {
+            value
+                .get(key)
+                .is_none_or(|v| v.as_f64().is_some_and(f64::is_finite))
+        })
+    }
+    fn window(name: &str, value: &Value) -> Option<ObservedUsageWindow> {
+        let id = match name {
+            "five_hour" => "five_hour",
+            "seven_day" => "weekly",
+            _ => return None,
+        };
+        let utilization = value.get("utilization")?.as_f64()?;
+        if !valid_numbers(value) {
+            return None;
+        }
+        Some(ObservedUsageWindow {
+            id,
+            used_pct: (utilization * 10_000.0).round() / 100.0,
+            resets_at_ms: value["resetsAt"].as_f64().map(|s| (s * 1000.0) as i64),
+        })
+    }
+    if !info.is_object()
+        || !valid_numbers(info)
+        || info.get("rateLimitType").is_some_and(|v| !v.is_string())
+        || info.get("unifiedWindows").is_some_and(|v| !v.is_object())
+    {
+        return Vec::new();
+    }
+    let mut windows = Vec::new();
+    if let Some(unified) = info["unifiedWindows"].as_object() {
+        windows.extend(unified.iter().filter_map(|(key, value)| window(key, value)));
+    }
+    if let Some(top) = info["rateLimitType"]
+        .as_str()
+        .and_then(|key| window(key, info))
+        && !windows.iter().any(|w| w.id == top.id)
+    {
+        windows.push(top);
+    }
+    windows
+}
+
 fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEvent {
     AgentStreamEvent::Timeline {
         provider: PROVIDER.to_string(),
@@ -3353,7 +3406,8 @@ impl ClaudeEventTranslator {
                 }
                 Vec::new()
             }
-            ClaudeInboundFrame::ControlRequest(_)
+            ClaudeInboundFrame::RateLimitEvent(_)
+            | ClaudeInboundFrame::ControlRequest(_)
             | ClaudeInboundFrame::ControlResponse(_)
             | ClaudeInboundFrame::ControlCancelRequest { .. } => Vec::new(),
         }
@@ -4676,6 +4730,59 @@ fn parse_complete_json_value(input: &str, position: usize) -> Option<(Value, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rate_limit_frame(info: Value) -> Vec<ObservedUsageWindow> {
+        let line = json!({"type":"rate_limit_event","rate_limit_info":info}).to_string();
+        let ClaudeInboundFrame::RateLimitEvent(raw) =
+            crate::ClaudeWireCodec::decode_line(&line).unwrap()
+        else {
+            panic!("expected rate limit event")
+        };
+        rate_limit_usage(&raw)
+    }
+
+    #[test]
+    fn rate_limit_unified_wins_and_top_level_fills_invalid_windows() {
+        let mut info = json!({
+            "unifiedWindows":{
+                "five_hour":{"utilization":0.123456,"resetsAt":1800000000.125},
+                "seven_day":{"utilization":0.5,"resetsAt":"invalid"},
+                "unknown":{"utilization":0.5}
+            },
+            "rateLimitType":"seven_day","utilization":0.75
+        });
+        let session = ObservedUsageWindow {
+            id: "five_hour",
+            used_pct: 12.35,
+            resets_at_ms: Some(1800000000125),
+        };
+        assert_eq!(
+            rate_limit_frame(info.clone()),
+            vec![
+                session.clone(),
+                ObservedUsageWindow {
+                    id: "weekly",
+                    used_pct: 75.0,
+                    resets_at_ms: None
+                }
+            ]
+        );
+        info["rateLimitType"] = json!("five_hour");
+        assert_eq!(rate_limit_frame(info), vec![session]);
+    }
+
+    #[test]
+    fn rate_limit_ignores_malformed_or_empty_info() {
+        for info in [
+            Value::Null,
+            json!({}),
+            json!({"unifiedWindows":[], "rateLimitType":"five_hour","utilization":0.2}),
+            json!({"utilization":null,"unifiedWindows":{"five_hour":{"utilization":0.5}}}),
+            json!({"rateLimitType":"seven_day","resetsAt":1}),
+        ] {
+            assert!(rate_limit_frame(info).is_empty());
+        }
+    }
 
     fn result_message(subtype: ClaudeResultSubtype, is_error: bool) -> ClaudeResultMessage {
         ClaudeResultMessage {

@@ -4,7 +4,7 @@
 //! `fetchUsage`, window mapping, 429 waits) and the host's
 //! `UsageSourceRegistry` (`fetchId`, `freshFor`, `scheduledBackoff`, the
 //! transient-backoff grace and `lastSuccessful` history), for the daemon-wide
-//! (global) scope and the local Claude Code login only.
+//! and session scopes sharing the local Claude Code login.
 //!
 //! The login and the HTTP calls go through [`ClaudeUsageBackend`], so tests
 //! inject a fake and never read real credentials or reach the network.
@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use paseo_agent::ObservedUsageWindow;
 use paseo_core::config::read_persisted_config;
 use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::{
@@ -75,7 +76,40 @@ struct UsageState {
     backoff: HashMap<String, Backoff>,
     profiles: VecDeque<CachedProfile>,
     known: HashMap<String, Profile>,
+    reports: HashMap<String, Arc<Login>>,
+    active_report: Option<String>,
     waits: HashMap<String, LoginWait>,
+}
+
+impl UsageState {
+    // Observations can change the cached entry during grace. Only the backoff
+    // deadlines identify the timer; use the latest successful windows.
+    fn promote_due(
+        &mut self,
+        key: &str,
+        now: i64,
+        timer: Option<(i64, i64)>,
+    ) -> Option<UsageReportEntry> {
+        let backoff = self.backoff.get(key)?;
+        let deadline = backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS;
+        if now < deadline
+            || now >= backoff.retry_at_ms
+            || timer.is_some_and(|expected| expected != (deadline, backoff.retry_at_ms))
+        {
+            return None;
+        }
+        let cached = self.cache.get_mut(key)?;
+        cached.entry.refresh_deferred.as_ref()?;
+        cached.entry = failed_entry(
+            &cached.entry.id,
+            &cached.entry.account,
+            iso8601_utc_from_unix_ms(now),
+            backoff.report.clone(),
+            self.successful.get(key).cloned(),
+        );
+        cached.stale_at_ms = backoff.retry_at_ms;
+        Some(cached.entry.clone())
+    }
 }
 
 struct UsageInner {
@@ -134,15 +168,10 @@ impl UsageService {
 
     /// Upstream `listUsageReports`: every report the request selects, each
     /// passed to `on_report` as it resolves. `Err` is the response's `error`.
-    ///
-    /// `agent` is the request's `agentId` and whether that agent is live.
-    /// Upstream rejects an unknown agent and reports a live one's
-    /// session-scoped logins (`listAgentReports`); session scopes are not
-    /// modelled here, so a live agent gets no reports rather than the host's.
     pub(crate) async fn list_reports(
         &self,
         report_ids: Option<&[String]>,
-        agent: Option<(&str, bool)>,
+        agent: Option<(&super::agent::AgentService, &str)>,
         force_refresh: bool,
         mut on_report: impl FnMut(UsageReportEntry),
     ) -> Result<(), String> {
@@ -152,12 +181,24 @@ impl UsageService {
         if agent.is_some() && report_ids.is_some() {
             return Err("agentId and reportIds cannot be combined".to_owned());
         }
-        if let Some((agent_id, live)) = agent {
-            return if live {
-                Ok(())
-            } else {
-                Err(format!("Unknown agent: {agent_id}"))
+        let session = if let Some((agents, id)) = agent {
+            let Some(generation) = agents.usage_session(id).await? else {
+                return Ok(());
             };
+            Some((agents, id, generation))
+        } else {
+            None
+        };
+        let _guard = self.inner.fetch_lock.lock().await;
+        if let Some(ids) = report_ids {
+            let mut seen = std::collections::HashSet::new();
+            for id in ids.iter().filter(|id| seen.insert(*id)) {
+                let login = self.state().reports.get(id).cloned();
+                if let Some(login) = login {
+                    on_report(self.fetch_entry(&login, force_refresh).await);
+                }
+            }
+            return Ok(());
         }
         let backend = self.inner.backend.clone();
         let credentials = tokio::task::spawn_blocking(move || backend.read_credentials())
@@ -165,20 +206,53 @@ impl UsageService {
             .ok()
             .flatten();
         let Some(credentials) = credentials else {
+            self.state().active_report = None;
             return Ok(());
         };
-        // Serialize discovery too, so concurrent refreshes share a profile request.
-        let guard = self.inner.fetch_lock.lock().await;
-        let login = self.discover_login(credentials).await;
-        if let Some(ids) = report_ids
-            && !ids.iter().any(|id| id == &login.id)
+        let login = Arc::new(self.discover_login(credentials).await);
+        if let Some((agents, id, generation)) = session
+            && agents.usage_session(id).await.ok().flatten() != Some(generation)
         {
             return Ok(());
         }
-        let entry = self.fetch_entry(&login, force_refresh).await;
-        drop(guard);
-        on_report(entry);
+        {
+            let mut state = self.state();
+            state.active_report = Some(login.id.clone());
+            state.reports.insert(login.id.clone(), login.clone());
+        }
+        on_report(self.fetch_entry(&login, force_refresh).await);
         Ok(())
+    }
+
+    /// Stream observations never discover credentials or refresh the vendor cache.
+    pub(crate) async fn observe_usage(&self, windows: &[ObservedUsageWindow]) {
+        if windows.is_empty() || !self.is_enabled() {
+            return;
+        }
+        let changed = {
+            let mut state = self.state();
+            let Some(id) = state.active_report.as_ref() else {
+                return;
+            };
+            let Some(login) = state.reports.get(id).cloned() else {
+                return;
+            };
+            let key = &login.cache_key;
+            let now = unix_time_ms();
+            state.promote_due(key, now, None);
+            let Some(cached) = state.cache.get_mut(key) else {
+                return;
+            };
+            let Some(success) =
+                merge_observation(&mut cached.entry, windows, iso8601_utc_from_unix_ms(now))
+            else {
+                return;
+            };
+            let entry = cached.entry.clone();
+            state.successful.insert(key.clone(), success);
+            entry
+        };
+        self.announce(&changed).await;
     }
 
     /// Upstream `fetchId` for one login.
@@ -314,17 +388,19 @@ impl UsageService {
                 stale_at_ms,
             },
         );
-        let grace_ends_at = transient
-            .then(|| {
-                state
-                    .backoff
-                    .get(&login.cache_key)
-                    .map(|backoff| backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS)
-            })
-            .flatten();
+        let timer = state
+            .backoff
+            .get(&login.cache_key)
+            .filter(|_| transient)
+            .map(|backoff| {
+                (
+                    backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS,
+                    backoff.retry_at_ms,
+                )
+            });
         drop(state);
-        if let Some(grace_ends_at) = grace_ends_at {
-            self.schedule_grace_promotion(login.cache_key.clone(), entry.clone(), grace_ends_at);
+        if let Some((deadline, retry)) = timer {
+            self.schedule_grace_promotion(login.cache_key.clone(), deadline, retry);
         }
         entry
     }
@@ -332,7 +408,7 @@ impl UsageService {
     /// Upstream `syncBackoffTimer`: a deferred report that is still cached when
     /// the grace window ends turns into the error it stands for, announced to
     /// `status.usage_report_changed` subscribers.
-    fn schedule_grace_promotion(&self, cache_key: String, deferred: UsageReportEntry, at_ms: i64) {
+    fn schedule_grace_promotion(&self, cache_key: String, at_ms: i64, retry_ms: i64) {
         let service = Arc::downgrade(&self.inner);
         let delay = Duration::from_millis(u64::try_from(at_ms - unix_time_ms()).unwrap_or(0));
         tokio::spawn(async move {
@@ -341,38 +417,11 @@ impl UsageService {
                 return;
             };
             let service = UsageService { inner };
-            let promoted = {
-                let mut state = service.state();
-                let now = unix_time_ms();
-                let Some(cached) = state.cache.get(&cache_key) else {
-                    return;
-                };
-                if cached.entry != deferred {
-                    return;
-                }
-                let Some(backoff) = state.backoff.get(&cache_key) else {
-                    return;
-                };
-                if now >= backoff.retry_at_ms {
-                    return;
-                }
-                let retry_at_ms = backoff.retry_at_ms;
-                let promoted = failed_entry(
-                    &deferred.id,
-                    &deferred.account,
-                    iso8601_utc_from_unix_ms(now),
-                    backoff.report.clone(),
-                    state.successful.get(&cache_key).cloned(),
-                );
-                state.cache.insert(
-                    cache_key,
-                    CachedEntry {
-                        entry: promoted.clone(),
-                        stale_at_ms: retry_at_ms,
-                    },
-                );
-                promoted
-            };
+            let promoted =
+                service
+                    .state()
+                    .promote_due(&cache_key, unix_time_ms(), Some((at_ms, retry_ms)));
+            let Some(promoted) = promoted else { return };
             service.announce(&promoted).await;
         });
     }
@@ -705,6 +754,51 @@ impl UsageService {
             plan,
         }
     }
+}
+
+fn merge_observation(
+    entry: &mut UsageReportEntry,
+    windows: &[ObservedUsageWindow],
+    at: String,
+) -> Option<UsageLastSuccessful> {
+    let report = match &mut entry.report {
+        UsageEntryReport::Available(report) => report,
+        UsageEntryReport::Error(_) => &mut entry.last_successful.as_mut()?.report.report,
+        _ => return None,
+    };
+    let mut matched = false;
+    for window in &mut report.windows {
+        let Some(update) = windows.iter().find(|update| update.id == window.id) else {
+            continue;
+        };
+        matched = true;
+        window.used_pct = OptionalNullable::Value(update.used_pct);
+        window.remaining_pct = OptionalNullable::Value((100.0 - update.used_pct).max(0.0));
+        window.tone = Some(tone_from_used_pct(Some(update.used_pct)));
+        if let Some(ms) = update.resets_at_ms {
+            window.resets_at = OptionalNullable::Value(iso8601_utc_from_unix_ms(ms));
+        }
+        window.runs_out_at = OptionalNullable::Missing;
+        window.shortfall_pct = OptionalNullable::Missing;
+    }
+    if !matched {
+        return None;
+    }
+    report.observed_at = None;
+    let success = UsageLastSuccessful {
+        fetched_at: at.clone(),
+        report: TaggedAvailableUsageReport {
+            status: Default::default(),
+            report: report.clone(),
+        },
+    };
+    entry.fetched_at.clone_from(&at);
+    if matches!(entry.report, UsageEntryReport::Available(_)) {
+        entry.successful_at = Some(at);
+    } else {
+        entry.last_successful = Some(success.clone());
+    }
+    Some(success)
 }
 
 fn canonical_json(route: &str) -> String {
@@ -1224,6 +1318,149 @@ fn extra_usage_details(extra: Option<&ExtraUsage>) -> Vec<UsageDetail> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn observations_merge_only_matching_windows_and_preserve_failure() {
+        let mut window = window_from_used_pct(
+            "five_hour".into(),
+            "Session".into(),
+            None,
+            true,
+            Some(20.),
+            None,
+            None,
+        );
+        window.runs_out_at = OptionalNullable::Value("old".into());
+        window.shortfall_pct = OptionalNullable::Value(10.);
+        let mut weekly = window.clone();
+        weekly.id = "weekly".into();
+        let mut entry = base_entry(
+            "id",
+            &UsageAccount::default(),
+            "old".into(),
+            UsageEntryReport::Available(AvailableUsageReport {
+                plan_label: None,
+                observed_at: Some("old".into()),
+                windows: vec![window, weekly.clone()],
+                balances: Some(vec![]),
+                details: None,
+            }),
+        );
+        let mut update = ObservedUsageWindow {
+            id: "missing",
+            used_pct: 95.,
+            resets_at_ms: Some(0),
+        };
+        let prior = entry.clone();
+        assert!(
+            merge_observation(&mut entry, std::slice::from_ref(&update), "now".into()).is_none()
+        );
+        assert_eq!(entry, prior);
+        update.id = "five_hour";
+        let success =
+            merge_observation(&mut entry, std::slice::from_ref(&update), "now".into()).unwrap();
+        assert_eq!(entry.successful_at.as_deref(), Some("now"));
+        let report = &success.report.report;
+        assert_eq!(report.observed_at, None);
+        assert_eq!(report.balances, Some(vec![]));
+        assert_eq!(report.windows[1], weekly);
+        let first = &report.windows[0];
+        assert_eq!(first.tone, Some(UsageTone::Danger));
+        assert_eq!(first.remaining_pct, OptionalNullable::Value(5.));
+        assert_eq!(first.runs_out_at, OptionalNullable::Missing);
+        assert_eq!(first.shortfall_pct, OptionalNullable::Missing);
+        let failure = error_report("temporary".into());
+        let mut failed = failed_entry(
+            "id",
+            &UsageAccount::default(),
+            "now".into(),
+            failure.clone(),
+            Some(success),
+        );
+        update.used_pct = 50.;
+        update.resets_at_ms = None;
+        let next = merge_observation(&mut failed, &[update], "later".into()).unwrap();
+        assert_eq!(failed.report, failure);
+        assert_eq!(failed.fetched_at, "later");
+        assert_eq!(
+            next.report.report.windows[0].resets_at,
+            OptionalNullable::Value("1970-01-01T00:00:00.000Z".into())
+        );
+        assert_eq!(
+            next.report.report.windows[0].used_pct,
+            OptionalNullable::Value(50.)
+        );
+        assert_eq!(failed.last_successful, Some(next));
+    }
+
+    #[test]
+    fn deferred_observation_survives_grace_promotion() {
+        let mut state = UsageState::default();
+        let deadline = TRANSIENT_BACKOFF_GRACE_MS;
+        let retry = deadline + 1000;
+        let mut entry = base_entry(
+            "id",
+            &UsageAccount::default(),
+            "old".into(),
+            UsageEntryReport::Available(AvailableUsageReport {
+                plan_label: None,
+                observed_at: None,
+                windows: vec![window_from_used_pct(
+                    "weekly".into(),
+                    "Weekly".into(),
+                    None,
+                    true,
+                    Some(20.),
+                    None,
+                    None,
+                )],
+                balances: None,
+                details: None,
+            }),
+        );
+        entry.refresh_deferred = Some(UsageRefreshDeferred {
+            reason: "wait".into(),
+            retry_at: iso(retry),
+        });
+        state.backoff.insert(
+            "id".into(),
+            Backoff {
+                started_at_ms: 0,
+                retry_at_ms: retry,
+                report: error_report("wait".into()),
+            },
+        );
+        let observed = merge_observation(
+            &mut entry,
+            &[ObservedUsageWindow {
+                id: "weekly",
+                used_pct: 45.,
+                resets_at_ms: None,
+            }],
+            "later".into(),
+        )
+        .unwrap();
+        state.successful.insert("id".into(), observed.clone());
+        state.cache.insert(
+            "id".into(),
+            CachedEntry {
+                entry,
+                stale_at_ms: deadline,
+            },
+        );
+        assert!(state.promote_due("id", deadline - 1, None).is_none());
+        assert!(
+            state
+                .promote_due("id", deadline, Some((deadline, retry - 1)))
+                .is_none()
+        );
+        let promoted = state
+            .promote_due("id", deadline, Some((deadline, retry)))
+            .unwrap();
+        assert_eq!(promoted.last_successful, Some(observed));
+        assert!(matches!(promoted.report, UsageEntryReport::Error(_)));
+        assert!(state.promote_due("id", deadline, None).is_none());
+    }
 
     #[test]
     fn rate_limit_delay_bounds() {
