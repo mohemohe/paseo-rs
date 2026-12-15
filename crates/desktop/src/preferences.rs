@@ -93,8 +93,11 @@ fn merge(target: &mut Value, source: Value) {
 
 macro_rules! setting_enum {
     ($name:ident, $default:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
+        setting_enum!(pub $name, $default, $($variant => $wire),+);
+    };
+    ($vis:vis $name:ident, $default:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        $vis enum $name { $($variant),+ }
 
         impl Default for $name {
             fn default() -> Self { Self::$default }
@@ -119,6 +122,8 @@ setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dar
 setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
 setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
 setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
+setting_enum!(pub(crate) TurnDisplayMode, CollapseTurns,
+    CollapseTurns => "collapseTurns", All => "full", CollapseToolCalls => "collapseToolCalls");
 setting_enum!(UsageDisplay, Used, Used => "used", Remaining => "remaining");
 setting_enum!(SyntaxThemeId, One,
     Github => "github", Catppuccin => "catppuccin",
@@ -369,6 +374,8 @@ pub struct AppSettings {
     pub syntax_theme: SyntaxThemeId,
     pub send_shortcut: SendShortcut,
     pub send_behavior: SendBehavior,
+    pub(crate) turn_display_mode: TurnDisplayMode,
+    pub chat_outline_enabled: bool,
     pub auto_expand_reasoning: bool,
     pub notifications: NotificationPrefs,
     pub usage: UsagePrefs,
@@ -393,6 +400,8 @@ impl AppSettings {
             syntax_theme: SyntaxThemeId::parse(&v["syntaxTheme"]),
             send_shortcut: SendShortcut::parse(&v["sendShortcut"]),
             send_behavior: SendBehavior::parse(&v["sendBehavior"]),
+            turn_display_mode: TurnDisplayMode::parse(&v["chatDisplay"]),
+            chat_outline_enabled: v["chatOutlineEnabled"].as_bool().unwrap_or(true),
             auto_expand_reasoning: v["autoExpandReasoning"].as_bool().unwrap_or(false),
             notifications: NotificationPrefs::parse(&v["notifications"]),
             usage: UsagePrefs::parse(&v["usage"]),
@@ -416,6 +425,8 @@ impl AppSettings {
             "syntaxTheme": self.syntax_theme.as_str(),
             "sendShortcut": self.send_shortcut.as_str(),
             "sendBehavior": self.send_behavior.as_str(),
+            "chatDisplay": self.turn_display_mode.as_str(),
+            "chatOutlineEnabled": self.chat_outline_enabled,
             "autoExpandReasoning": self.auto_expand_reasoning,
             "notifications": self.notifications.to_json(),
             "usage": self.usage.to_json(),
@@ -467,6 +478,29 @@ mod tests {
     };
 
     #[test]
+    fn chat_display_round_trips_and_defaults() {
+        for (wire, mode) in [
+            ("full", TurnDisplayMode::All),
+            ("collapseToolCalls", TurnDisplayMode::CollapseToolCalls),
+            ("collapseTurns", TurnDisplayMode::CollapseTurns),
+        ] {
+            let settings = AppSettings::parse(&json!({"chatDisplay": wire}));
+            assert_eq!(settings.turn_display_mode, mode);
+            assert_eq!(settings.to_json()["chatDisplay"], wire);
+        }
+        for value in [
+            json!({}),
+            json!({"chatDisplay":"unknown"}),
+            json!({"chatDisplay":false}),
+        ] {
+            assert_eq!(
+                AppSettings::parse(&value).turn_display_mode,
+                TurnDisplayMode::CollapseTurns
+            );
+        }
+    }
+
+    #[test]
     fn defaults_on_empty_store() {
         let s = PreferenceStore::in_memory().app_settings();
         assert_eq!(s, AppSettings::default());
@@ -476,6 +510,7 @@ mod tests {
             (14., 15., 12.)
         );
         assert!(s.usage_in_sidebar());
+        assert!(s.chat_outline_enabled);
         assert_eq!(s.usage.pins, None);
         assert!(s.notifications.events.agent_permission);
         assert!(!s.notifications.events.agent_finished);

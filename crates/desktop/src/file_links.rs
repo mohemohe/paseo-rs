@@ -205,91 +205,27 @@ pub(crate) fn inline_code_target(code: &str) -> Option<String> {
     is_path(code).then(|| raw_path_target(code))
 }
 
-/// A fence line's marker (`` ` `` or `~`) and its length: three or more of either, after any
-/// indentation.
-fn fence_marker(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.trim_start();
-    let marker = *trimmed.as_bytes().first()?;
-    if marker != b'`' && marker != b'~' {
-        return None;
+/// Source ranges let Rune paint the same highlight on plain code, auto-linked
+/// paths and explicit link labels, without rewriting the text or link targets.
+pub(crate) fn inline_code_ranges(src: &str) -> Vec<Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser};
+    if !src.contains('`') {
+        return Vec::new();
     }
-    let length = trimmed.bytes().take_while(|&byte| byte == marker).count();
-    // A backtick fence's info string has no backticks; with one, the line is a code span.
-    let info_ok = marker == b'~' || !trimmed[length..].contains('`');
-    (length >= 3 && info_ok).then_some((marker, length))
-}
-
-/// The source byte ranges of the code of the inline-code spans [`inline_code_target`] links
-/// (without their backticks or surrounding spaces), outside fenced code blocks. Only spans
-/// within one line are found, which is where a path or URL sits.
-pub(crate) fn code_link_ranges(src: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    let mut offset = 0;
-    for line in src.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        match (fence, fence_marker(line)) {
-            // A closing fence is the opening's marker, at least as long, and nothing after it.
-            (Some((open, length)), Some((marker, count))) => {
-                if marker == open && count >= length && line.trim_start()[count..].trim().is_empty()
-                {
-                    fence = None;
-                }
-                continue;
-            }
-            (Some(_), None) => continue,
-            (None, Some(marker)) => {
-                fence = Some(marker);
-                continue;
-            }
-            (None, None) => {}
-        }
-        let bytes = line.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            match bytes[index] {
-                b'\\' => index += 2,
-                b'`' => {
-                    let open = index;
-                    while index < bytes.len() && bytes[index] == b'`' {
-                        index += 1;
-                    }
-                    let length = index - open;
-                    // The span closes at the next run of exactly as many backticks.
-                    let mut cursor = index;
-                    let mut close = None;
-                    while cursor < bytes.len() {
-                        if bytes[cursor] != b'`' {
-                            cursor += 1;
-                            continue;
-                        }
-                        let run = cursor;
-                        while cursor < bytes.len() && bytes[cursor] == b'`' {
-                            cursor += 1;
-                        }
-                        if cursor - run == length {
-                            close = Some(run);
-                            break;
-                        }
-                    }
-                    let Some(close) = close else {
-                        continue;
-                    };
-                    let code = &line[index..close];
-                    let trimmed = code.trim();
-                    if inline_code_target(trimmed).is_some() {
-                        let lead = code.len() - code.trim_start().len();
-                        let from = start + index + lead;
-                        ranges.push(from..from + trimmed.len());
-                    }
-                    index = close + length;
-                }
-                _ => index += 1,
-            }
-        }
-    }
-    ranges
+    Parser::new_ext(src, Options::ENABLE_TABLES | Options::ENABLE_MATH)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let Event::Code(_) = event else { return None };
+            let raw = &src[range.clone()];
+            let ticks = raw.bytes().take_while(|b| *b == b'`').count();
+            let body = &raw[ticks..raw.len() - ticks];
+            // CommonMark strips a single surrounding space from nonblank spans.
+            let pad = usize::from(
+                body.starts_with(' ') && body.ends_with(' ') && !body.trim().is_empty(),
+            );
+            Some(range.start + ticks + pad..range.end - ticks - pad)
+        })
+        .collect()
 }
 
 /// Whether a link target opens in the browser rather than as a file.
@@ -503,16 +439,28 @@ mod tests {
     }
 
     #[test]
-    fn code_link_ranges_find_linked_code_outside_fences() {
-        let src = "See `src/a.rs`, `author.acct`, `` `x` `` and `https://e.com`.\n\
+    fn inline_code_ranges_find_code_outside_fences() {
+        let src = "See [`任意`](https://example.org) `src/a.rs`, `author.acct`, `` `x` `` and `https://e.com`.\n\
                    ```rust\nlet p = `src/b.rs`;\n```\n\
                    ```foo``` then ` src/c.rs ` and \\`src/d.rs`\n\
                    ~~~\n`src/e.rs`\n~~~\n`src/f.rs`\n";
-        let found: Vec<&str> = code_link_ranges(src)
+        let found: Vec<&str> = inline_code_ranges(src)
             .into_iter()
             .map(|range| &src[range])
             .collect();
-        assert_eq!(found, ["src/a.rs", "https://e.com", "src/c.rs", "src/f.rs"]);
+        assert_eq!(
+            found,
+            [
+                "任意",
+                "src/a.rs",
+                "author.acct",
+                "`x`",
+                "https://e.com",
+                "foo",
+                "src/c.rs",
+                "src/f.rs"
+            ]
+        );
     }
 
     #[test]

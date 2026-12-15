@@ -60,6 +60,7 @@ enum Action {
     Tab(usize),
     Close,
     Focus,
+    Find,
 }
 
 use Action::*;
@@ -79,6 +80,7 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
         ("mod+shift+]", AdjacentTab(1)),
         ("mod+w", Close),
         ("mod+shift+f", Focus),
+        ("mod+f", Find),
     ]
     .into_iter()
     .map(|(spec, action)| (Chord::parse(spec).unwrap(), action))
@@ -112,6 +114,16 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Ctrl and possibly Shift are still down while cancelling a reverse step.
     if event.key == Key::Escape && state.switcher.take().is_some() {
         return true;
+    }
+    if state.find.open_for(&state.selected_agent) && !state.find.input.is_composing() {
+        if event.key == Key::Escape && state.open_menu.is_none() {
+            state.close_find(tx);
+            return true;
+        }
+        if event.key == Key::Enter && tx.focus_within("timeline-find-input") {
+            state.step_find(event.mods.shift, tx);
+            return true;
+        }
     }
     // Rune also accepts implicit Shift for punctuation. Keep [ and ⇧[ distinct.
     let Some((_, action)) = BINDINGS.iter().find(|(chord, _)| {
@@ -148,6 +160,7 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Theme => state.cycle_theme_preference(),
         Focus => state.toggle_focus_mode(),
         _ if state.page != Page::Workspace => return false,
+        Find => return state.open_find(tx),
         NewTab
             if state.selected_workspace().is_none()
                 || matches!(

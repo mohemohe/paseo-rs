@@ -10,7 +10,9 @@ use rune::{QuitCleanup, Tx, Waker};
 
 use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
 use crate::preferences::PreferenceStore;
-use crate::state::{ConnectionStatus, DaemonAction, State, TimelineKind, VisibleError};
+use crate::state::{
+    ConnectionStatus, DaemonAction, State, TimelineKind, TimelineLoad, VisibleError,
+};
 use crate::{composer, editors, sidebar_actions};
 
 const QUIT_WAIT: Duration = Duration::from_secs(3);
@@ -77,7 +79,6 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.pending_editors.is_empty() {
         tx.wake_after(Duration::from_millis(50));
     }
-    let mut stick_timeline_to_bottom = false;
     loop {
         let next = state
             .bridge_events
@@ -247,12 +248,75 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 sidebar_actions::finish_git_action(state, &workspace_id, action, error);
             }
-            BridgeEvent::AgentTimelineHistory { agent_id, entries } => {
+            BridgeEvent::TimelineSearchFinished {
+                agent_id,
+                request_id,
+                result,
+            } => {
+                state.finish_search(&agent_id, request_id, result, tx);
+            }
+            BridgeEvent::TimelineWindowFinished {
+                agent_id,
+                request_id,
+                result,
+            } => {
+                state.finish_window(&agent_id, request_id, result, tx);
+            }
+            BridgeEvent::TimelinePromptsFinished {
+                agent_id,
+                request_id,
+                result,
+            } => {
+                state.finish_prompts(&agent_id, request_id, result);
+            }
+            BridgeEvent::AgentTimelineLoading { agent_id } => {
+                let page = state.timeline_pages.entry(agent_id).or_default();
+                if page.load != TimelineLoad::Retrying {
+                    page.load = TimelineLoad::Loading;
+                }
+            }
+            BridgeEvent::AgentTimelineCurrent { agent_id } => {
+                state.timeline_pages.entry(agent_id).or_default().load = TimelineLoad::Idle;
+            }
+            BridgeEvent::AgentTimelineFailed {
+                agent_id,
+                older_request,
+            } => {
+                state
+                    .timeline_pages
+                    .entry(agent_id)
+                    .or_default()
+                    .failed(older_request);
+            }
+            BridgeEvent::AgentTimelineHistory {
+                agent_id,
+                entries,
+                start_cursor,
+                has_older,
+                older_request,
+            } => {
+                let page = state.timeline_pages.entry(agent_id.clone()).or_default();
+                let away = page.viewport.get().is_some_and(|view| view.away);
+                if !page.finish(older_request, start_cursor, has_older) {
+                    continue;
+                }
+                // Automatic anchoring skips both offset zero and active scrolling.
+                // A gap can be inside the timeline, so hold the first visible message.
+                if older_request.is_some()
+                    && away
+                    && state.selected_agent == agent_id
+                    && let Some(key) = page
+                        .layout
+                        .get_mut()
+                        .as_ref()
+                        .and_then(|l| l.first_visible())
+                    && state.child_timeline().is_none()
+                {
+                    tx.keep_on_screen(key);
+                }
                 composer::load_message_thumbnails(state, &entries);
                 let prompts = entries.iter().any(|entry| entry.kind == TimelineKind::User);
-                if state.merge_live_agent_history(&agent_id, entries) {
-                    stick_timeline_to_bottom = true;
-                }
+                state.merge_live_agent_history(&agent_id, entries, older_request.is_some());
                 if prompts {
                     composer::forget_recorded_sends(state);
                 }
@@ -267,9 +331,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::AgentTimeline { agent_id, entry } => {
                 composer::load_message_thumbnails(state, std::slice::from_ref(&entry));
                 let prompt = entry.kind == TimelineKind::User;
-                if state.append_live_agent_entry(&agent_id, entry) {
-                    stick_timeline_to_bottom = true;
-                }
+                state.append_live_agent_entry(&agent_id, entry);
                 if prompt {
                     composer::forget_recorded_sends(state);
                 }
@@ -439,9 +501,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= poll_editors(state, tx);
-    if stick_timeline_to_bottom {
-        tx.scroll_to_bottom("timeline-scroll");
-    }
+    // Rune's stick_bottom follows only while pinned. Sending and the down button
+    // explicitly re-arm it; incoming history or live chunks never force a jump.
+    changed |= state.poll_navigation(tx);
+    changed |= state.poll_timeline_viewport();
     composer::retry_failed_requests(state, seconds, tx);
     if composer::expire_notice(state, seconds, tx) {
         changed = true;

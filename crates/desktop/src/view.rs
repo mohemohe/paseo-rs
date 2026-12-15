@@ -11,7 +11,7 @@ mod composer;
 mod header_actions;
 mod history;
 mod onboarding;
-mod session;
+pub(crate) mod session;
 mod settings;
 mod sidebar;
 mod tracks;

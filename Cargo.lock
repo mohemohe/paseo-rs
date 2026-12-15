@@ -126,6 +126,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "aligned-vec"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3537,12 +3546,15 @@ dependencies = [
  "paseo-plugin-compiler",
  "paseo-plugin-runtime",
  "paseo-protocol",
+ "pulldown-cmark",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "unicode-normalization",
  "uuid",
 ]
@@ -3552,6 +3564,7 @@ name = "paseo-desktop"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "objc2-foundation 0.3.2",
  "paseo-client",
  "paseo-core",
  "paseo-daemon",
@@ -3559,6 +3572,7 @@ dependencies = [
  "paseo-plugin-runtime",
  "paseo-plugin-ui",
  "paseo-protocol",
+ "pulldown-cmark",
  "rfd",
  "rune",
  "rune-kit",
@@ -4006,6 +4020,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
 name = "regress"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4244,7 +4287,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=3884ddc3da28702fd2fb3eb5b737c866e07c69f8#3884ddc3da28702fd2fb3eb5b737c866e07c69f8"
 dependencies = [
  "unicode-ident",
- "wasmparser",
+ "wasmparser 0.245.1",
 ]
 
 [[package]]
@@ -4278,12 +4321,20 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=3884ddc3da28702fd2fb3eb5b737c866e07c69f8#3884ddc3da28702fd2fb3eb5b737c866e07c69f8"
 dependencies = [
  "icu_normalizer",
+ "js-sys",
+ "miniz_oxide 0.9.1",
  "pulldown-cmark",
  "rune",
  "rune-headless",
  "rune-highlights",
+ "rune-mermaid",
  "rune-motion",
+ "skrifa",
+ "tiny-skia 0.12.0",
  "unicode-segmentation",
+ "wasm-bindgen",
+ "wasmi",
+ "web-sys",
 ]
 
 [[package]]
@@ -4320,6 +4371,14 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-mermaid"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=3884ddc3da28702fd2fb3eb5b737c866e07c69f8#3884ddc3da28702fd2fb3eb5b737c866e07c69f8"
+dependencies = [
+ "rune",
 ]
 
 [[package]]
@@ -4784,6 +4843,12 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spirv"
@@ -5669,6 +5734,52 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasmi"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2300d0f78cba12f14e29e8dd157ea64050c0a688179aefdb2050105805594a0c"
+dependencies = [
+ "spin",
+ "wasmi_collections",
+ "wasmi_core",
+ "wasmi_ir",
+ "wasmparser 0.239.0",
+]
+
+[[package]]
+name = "wasmi_collections"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8a8c42a2a76148d43097b1d7cc2a5bf33d5c23bd4dd69015fc887e311767884"
+
+[[package]]
+name = "wasmi_core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9013136083d988725953390bf668b64b7a218fabf26f8b913bbc59546b97ee27"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "wasmi_ir"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba1fa003f79156f406d62ef0e1464dc03e11ace37170e9fa7524299a75ad8f68"
+dependencies = [
+ "wasmi_core",
+]
+
+[[package]]
+name = "wasmparser"
+version = "0.239.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c9d90bb93e764f6beabf1d02028c70a2156a6583e63ac4218dd07ef733368b0"
+dependencies = [
+ "bitflags 2.13.2",
 ]
 
 [[package]]

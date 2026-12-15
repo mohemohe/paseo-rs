@@ -14,8 +14,10 @@ mod bridge_sidebar;
 pub mod composer;
 mod editors;
 mod file_links;
+mod find;
 pub mod icons;
 mod live;
+mod locale_time;
 mod notifications;
 mod plugin_panel;
 mod plugin_view;
@@ -77,10 +79,16 @@ pub fn spec() -> AppSpec<State> {
     AppSpec::<State> {
         scenes: scenes::SCENES,
         on_key: Some(on_key),
-        poll: Some(workspace_switcher::poll),
+        poll: Some(poll_ui),
         families: (SANS_FAMILIES, "ui-monospace"),
         ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
     }
+}
+
+fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    let expired = state.timeline_copy.expire(seconds);
+    let math_changed = view::session::math_changed();
+    workspace_switcher::poll(state, seconds, tx) || expired || math_changed
 }
 
 /// The Rune app for `spec` with the window options the real app and headless snapshots share:
@@ -170,7 +178,7 @@ pub fn start() {
         spec.setup = Some(live::setup);
         spec.poll = Some(|state, seconds, tx| {
             let changed = live::poll(state, seconds, tx);
-            workspace_switcher::poll(state, seconds, tx) || changed
+            poll_ui(state, seconds, tx) || changed
         });
     }
     app(spec)

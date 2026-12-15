@@ -431,7 +431,9 @@ pub fn markdown_style(t: &Theme, kit: &Kit) -> MarkdownStyle {
         .list(20.0, 4.0)
         .list_markers_outside(true)
         .list_nested_indent(20.0, 20.0)
-        .quote(t.surface2, 3.0, 12.0, t.foreground.alpha(0.8))
+        .diagram_surface(t.surface2, Color::TRANSPARENT, t.surface1)
+        .diagram_min_scale(0.0)
+        .quote(t.surface2, 3.0, 20.0, t.foreground.alpha(0.8))
         .rule(t.border)
         .table(t.border, t.surface2)
         .table_outline(Some(t.border))
@@ -604,6 +606,26 @@ pub mod metrics {
 mod tests {
     use super::*;
     use type_scale::*;
+
+    #[test]
+    fn markdown_frames_follow_both_palettes() {
+        let fingerprint = |style: &MarkdownStyle| {
+            let mut hash = DefaultHasher::new();
+            style.hash(&mut hash);
+            hash.finish()
+        };
+        for dark in [false, true] {
+            let t = theme(dark);
+            let style = markdown_style(t, &kit(dark));
+            let expected = style
+                .clone()
+                .quote(t.surface2, 3.0, 20.0, t.foreground.alpha(0.8))
+                .diagram_surface(t.surface2, Color::TRANSPARENT, t.surface1)
+                .table_header_fill(t.surface2)
+                .inline_code_pad(4.0);
+            assert_eq!(fingerprint(&style), fingerprint(&expected));
+        }
+    }
 
     #[test]
     fn default_styles_match_tokens() {
