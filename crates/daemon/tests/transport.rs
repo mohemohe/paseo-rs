@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use paseo_core::acquire_pid_lock;
+use paseo_daemon::integrations::OfflineCommitMessageGenerator;
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
     DaemonIntegrations, start_daemon, start_daemon_with_hello_timeout,
@@ -1172,7 +1173,10 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
     DaemonIntegrations {
         gh_program: home.path().join("missing-gh"),
+        ssh_program: "/nonexistent/paseo-tests/ssh".into(),
+        glab_program: "/nonexistent/paseo-tests/glab".into(),
         git_poll_interval: Duration::from_secs(60),
+        commit_message_generator: std::sync::Arc::new(OfflineCommitMessageGenerator),
         claude_usage: std::sync::Arc::new(NoClaudeLogin),
     }
 }

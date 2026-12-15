@@ -31,6 +31,7 @@ mod process;
 mod prompt;
 mod session;
 mod stderr;
+mod subagents;
 mod translator;
 mod wire;
 
@@ -64,11 +65,12 @@ pub use session::{ClaudeAgentSession, ClaudeProcessState, DEFAULT_INITIALIZE_HAN
 pub use translator::ClaudeEventTranslator;
 pub use wire::{
     CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION_PIN, ClaudeApplyFlagSettingsRequest,
-    ClaudeAssistantMessage, ClaudeCanUseToolRequest, ClaudeCancelAsyncMessageRequest,
-    ClaudeControlRequest, ClaudeControlRequestInner, ClaudeControlResponse,
-    ClaudeControlResponseError, ClaudeControlResponsePayload, ClaudeControlResponseSuccess,
-    ClaudeInboundFrame, ClaudeInitializeRequest, ClaudeInterruptRequest, ClaudeOutboundFrame,
-    ClaudeResultMessage, ClaudeResultSubtype, ClaudeSetModelRequest,
-    ClaudeSetPermissionModeRequest, ClaudeStreamEvent, ClaudeSystemInit, ClaudeUserMessage,
-    ClaudeUserOutputMessage, ClaudeWireCodec, FIXED_STREAMING_ARGV_PREFIX,
+    ClaudeAssistantMessage, ClaudeBackgroundTask, ClaudeCanUseToolRequest,
+    ClaudeCancelAsyncMessageRequest, ClaudeControlRequest, ClaudeControlRequestInner,
+    ClaudeControlResponse, ClaudeControlResponseError, ClaudeControlResponsePayload,
+    ClaudeControlResponseSuccess, ClaudeInboundFrame, ClaudeInitializeRequest,
+    ClaudeInterruptRequest, ClaudeOutboundFrame, ClaudeResultMessage, ClaudeResultSubtype,
+    ClaudeSetModelRequest, ClaudeSetPermissionModeRequest, ClaudeStreamEvent, ClaudeSystemInit,
+    ClaudeTaskEvent, ClaudeTaskPatch, ClaudeUserMessage, ClaudeUserOutputMessage, ClaudeWireCodec,
+    FIXED_STREAMING_ARGV_PREFIX,
 };

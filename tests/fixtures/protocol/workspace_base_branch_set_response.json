@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.base_branch.set.response","payload":{"workspaceId":"ws","accepted":false,"baseRef":null,"error":"Unknown base","requestId":"req-workspace_base_branch_set"}}}

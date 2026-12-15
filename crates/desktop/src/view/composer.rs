@@ -15,7 +15,6 @@ use crate::composer::{
     UploadStatus,
 };
 use crate::icons;
-use crate::sidebar_actions::primary_git_action;
 use crate::state::{
     AgentStatus, ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill,
     set_open_menu,
@@ -45,8 +44,6 @@ const FAST_ON: &str = "#fbbf24";
 const ULTRACODE_ON: &str = "#a855f7";
 /// Upstream `palette.amber[500]`: the context ring from 70%.
 const RING_WARNING: &str = "#f59e0b";
-/// Upstream ja `contextWindow.accessibilityNoData`.
-const CONTEXT_NO_DATA: &str = "コンテキストウィンドウ：コンテキストデータがありません";
 const DISC: f32 = 28.0;
 /// Upstream `POINTER_OVERHANG` (`composer/input/toolbar-rails.ts`).
 const TOOLBAR_OVERHANG: f32 = 6.0;
@@ -68,7 +65,7 @@ pub(crate) fn composer(
     let mut column = super::content_width(col().key("composer-area")).gap(10.0);
     // Upstream renders the agent tracks in the agent panel only, not on a draft.
     if !key.is_draft()
-        && let Some(pills) = pills_row(state, t)
+        && let Some(pills) = pills_row(state, t, layer)
     {
         column.push_child(pills);
     }
@@ -116,12 +113,14 @@ pub(crate) fn composer(
     column.child(boxed)
 }
 
-/// Pills above the box (upstream `AgentTracks`): plugin composer pills, then the workspace diff
-/// (`WorkspaceDiffStatPill`).
-fn pills_row(state: &State, t: &Theme) -> Option<El> {
+/// Pills above the box (upstream `AgentTracks`).
+fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let workspace = state.selected_workspace()?;
     let mut pills = Vec::new();
     let agent_id = state.selected_agent().map(|agent| agent.id.as_str());
+    if agent_id.is_some() {
+        super::tracks::append(state, t, layer, &mut pills);
+    }
     for snapshot in &state.plugin_runtime_snapshots {
         for contribution in &snapshot.composer_pills {
             if contribution.workspace_id != workspace.id
@@ -181,9 +180,8 @@ fn pills_row(state: &State, t: &Theme) -> Option<El> {
                     .color(t.status_danger),
             );
         // Upstream's pill opens the Changes tab, which the desktop does not have yet: it opens
-        // the header's git actions instead, which exist only while the checkout has a primary
-        // action (a committed, pushed branch still differs from its base).
-        diff_pill = if primary_git_action(workspace).is_some() {
+        // the header's git menu, including on a fully pushed branch.
+        diff_pill = if workspace.git.is_some() {
             diff_pill
                 .role("button")
                 .hover_fill(t.surface2)
@@ -207,6 +205,7 @@ fn pills_row(state: &State, t: &Theme) -> Option<El> {
         row()
             .key("composer-pills")
             .w_full()
+            .flex_wrap()
             .gap(4.0)
             .center_y()
             .children(pills),
@@ -214,7 +213,7 @@ fn pills_row(state: &State, t: &Theme) -> Option<El> {
 }
 
 /// Upstream `composerPillStyles.body`.
-fn pill(key: impl Into<String>, t: &Theme) -> El {
+pub(super) fn pill(key: impl Into<String>, t: &Theme) -> El {
     row()
         .key(key)
         .min_h(32.0)
@@ -655,12 +654,14 @@ fn toolbar(
     let mut right = row().key("composer-actions").gap(4.0).center_y();
     // Reserve both icon buttons, both discs and the three gaps before showing the meter.
     const WITH_RING: f32 = 2.0 * metrics::TOOLBAR_BUTTON + 2.0 * DISC + 4.0 + 8.0 + 4.0;
-    let ring = view.filter(|view| {
-        matches!(view.target, ControlTarget::Agent { .. })
-            && toolbar_width.is_none_or(|width| width >= WITH_RING)
-    });
-    if let Some(view) = ring {
-        right.push_child(context_ring(view.usage, t));
+    let ring = view
+        .filter(|view| {
+            matches!(view.target, ControlTarget::Agent { .. })
+                && toolbar_width.is_none_or(|width| width >= WITH_RING)
+        })
+        .and_then(|view| view.usage);
+    if let Some(usage) = ring {
+        right.push_child(context_ring(usage, t));
     }
     right.push_child(primary_disc(state, t));
     let actions_width = DISC + if ring.is_some() { 4.0 + DISC } else { 0.0 };
@@ -1129,40 +1130,35 @@ fn toggle_button(toggle: &composer::ToggleControl, t: &Theme) -> El {
 }
 
 /// Upstream `ContextWindowMeter`: a 16 pt ring on a `surface3` track, muted below 70%, amber
-/// from 70%, destructive above 90%; only the track without usage data.
-fn context_ring(usage: Option<composer::ContextUsage>, t: &Theme) -> El {
-    let fraction = usage.map(|usage| usage.fraction());
-    let progress = match fraction {
-        Some(fraction) if fraction > 0.9 => t.destructive,
-        Some(fraction) if fraction >= 0.7 => palette(RING_WARNING, t.destructive),
-        _ => t.foreground_muted,
+/// from 70%, destructive above 90%.
+fn context_ring(usage: composer::ContextUsage, t: &Theme) -> El {
+    let fraction = usage.fraction();
+    let progress = if fraction > 0.9 {
+        t.destructive
+    } else if fraction >= 0.7 {
+        palette(RING_WARNING, t.destructive)
+    } else {
+        t.foreground_muted
     };
-    let (label, details) = match usage {
-        Some(usage) => {
-            let percent = (usage.fraction() * 100.0).round() as u32;
-            // Upstream ja `contextWindow.title`, `used`, `tokens` and `sessionCost`.
-            let mut details = format!(
-                "コンテキストウィンドウ · {percent}%使用 · {} / {}トークン",
-                composer::format_tokens(usage.used_tokens),
-                composer::format_tokens(usage.max_tokens)
-            );
-            if let Some(cost) = usage.cost_micros.and_then(format_session_cost) {
-                details.push_str(&format!(" · セッションコスト: {cost}"));
-            }
-            (format!("コンテキストウィンドウ{percent}%使用"), details)
-        }
-        None => (CONTEXT_NO_DATA.to_owned(), CONTEXT_NO_DATA.to_owned()),
-    };
-    let mut ring = el()
+    let percent = (fraction * 100.0).round() as u32;
+    // Upstream ja `contextWindow.title`, `used`, `tokens` and `sessionCost`.
+    let label = format!("コンテキストウィンドウ{percent}%使用");
+    let mut details = format!(
+        "コンテキストウィンドウ · {percent}%使用 · {} / {}トークン",
+        composer::format_tokens(usage.used_tokens),
+        composer::format_tokens(usage.max_tokens)
+    );
+    if let Some(cost) = usage.cost_micros.and_then(format_session_cost) {
+        details.push_str(&format!(" · セッションコスト: {cost}"));
+    }
+    let ring = el()
         .size(16.0, 16.0)
-        .child(icon(&RING, 16.0).absolute(0.0, 0.0).color(t.surface3));
-    if let Some(fraction) = fraction {
-        ring.push_child(
+        .child(icon(&RING, 16.0).absolute(0.0, 0.0).color(t.surface3))
+        .child(
             icon(arc_icon(fraction), 16.0)
                 .absolute(0.0, 0.0)
                 .color(progress),
         );
-    }
     el().key("composer-context")
         .role("img")
         .label(label)

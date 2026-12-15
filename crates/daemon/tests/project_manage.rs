@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
+use paseo_daemon::integrations::OfflineCommitMessageGenerator;
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
     DaemonIntegrations, start_daemon_with_integrations,
@@ -29,7 +30,10 @@ async fn start(home: &Path) -> DaemonHandle {
         },
         DaemonIntegrations {
             gh_program: home.join("nonexistent-gh"),
+            ssh_program: "/nonexistent/paseo-tests/ssh".into(),
+            glab_program: "/nonexistent/paseo-tests/glab".into(),
             git_poll_interval: Duration::from_secs(60),
+            commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
             claude_usage: Arc::new(Offline),
         },
     )

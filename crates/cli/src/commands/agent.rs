@@ -1,16 +1,17 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Arg, ArgAction, Command};
 use paseo_core::paths::resolve_path_string;
 use paseo_protocol::{
     ActiveScope, AgentActiveTurnBehavior, AgentCreateFields, AgentCreateRequest,
-    AgentPermissionRequest, AgentRefreshedStatusPayload, AgentSessionConfig, AgentSnapshot,
-    AgentStatus, AgentTimelineDirection, AgentTimelineProjection, FetchAgentTimelineRequestPayload,
-    FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, OptionalNullable, PageLimit,
+    AgentDirectoryFilter, AgentPermissionRequest, AgentRefreshedStatusPayload, AgentSessionConfig,
+    AgentSnapshot, AgentSort, AgentSortKey, AgentStatus, AgentTimelineDirection,
+    AgentTimelineProjection, FetchAgentTimelineRequestPayload, FetchAgentsRequestPayload,
+    FetchAgentsResponsePayload, FetchWorkspacesRequestPayload, OptionalNullable, PageLimit,
     PageRequest, SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage,
-    UuidString, WaitForFinishRequestPayload, WaitForFinishResponsePayload, WaitForFinishStatus,
-    WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
+    SortDirection, UuidString, WaitForFinishRequestPayload, WaitForFinishResponsePayload,
+    WaitForFinishStatus, WorkspaceCreateRequestPayload, WorkspaceCreateSource, WorkspaceDescriptor,
     WorkspaceDirectoryFilter, WorkspacePageRequest,
 };
 
@@ -27,6 +28,11 @@ use crate::home::{
 };
 use crate::output::{CliError, QuietId, print_output, print_table};
 
+#[path = "agent_manage.rs"]
+pub mod agent_manage;
+#[path = "agent_stream.rs"]
+mod agent_stream;
+
 const SEND_DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn command() -> Command {
@@ -36,10 +42,16 @@ pub fn command() -> Command {
         .arg_required_else_help(true)
         .subcommands(shortcut_commands())
         .subcommand(reload_command())
+        .subcommand(agent_manage::open_command())
+        .subcommand(agent_manage::mode_command())
+        .subcommand(agent_manage::update_command())
 }
 
 pub fn shortcut_commands() -> Vec<Command> {
     vec![
+        agent_manage::inspect_command(),
+        agent_stream::logs_command(),
+        agent_stream::attach_command(),
         ls_command(),
         run_command(),
         send_command(),
@@ -50,13 +62,39 @@ pub fn shortcut_commands() -> Vec<Command> {
 
 fn ls_command() -> Command {
     Command::new("ls")
-        .about("List agents for the current directory")
+        .about("List agents. By default excludes archived agents.")
+        .arg(
+            Arg::new("all")
+                .short('a')
+                .long("all")
+                .help("Include archived and background agents")
+                .action(ArgAction::SetTrue),
+        )
         .arg(
             Arg::new("global")
                 .short('g')
                 .long("global")
                 .help("List agents across all directories")
                 .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("background")
+                .long("background")
+                .help("Include background agents and agents in background workspaces")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("label")
+                .long("label")
+                .value_name("key=value")
+                .help("Filter by label (can be used multiple times)")
+                .action(ArgAction::Append),
+        )
+        .arg(
+            Arg::new("thinking")
+                .long("thinking")
+                .value_name("id")
+                .help("Filter by thinking option ID"),
         )
 }
 
@@ -231,8 +269,20 @@ fn reload_command() -> Command {
 
 fn stop_command() -> Command {
     Command::new("stop")
-        .about("Cancel the running turn of an agent")
-        .arg(Arg::new("id").index(1).required(true))
+        .about("Interrupt an agent if it is running (no-op for idle agents)")
+        .arg(Arg::new("id").index(1))
+        .arg(
+            Arg::new("all")
+                .long("all")
+                .help("Stop all agents")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("cwd")
+                .long("cwd")
+                .value_name("path")
+                .help("Stop all agents in directory"),
+        )
 }
 
 fn wait_command() -> Command {
@@ -438,6 +488,9 @@ pub async fn run_shortcut(
         "reload" => reload_agent(submatches, global).await,
         "stop" => stop_agent(submatches, global).await,
         "wait" => wait_agent(submatches, global).await,
+        "open" => agent_manage::open(submatches, global).await,
+        "inspect" | "mode" | "update" => agent_manage::run(name, submatches, global).await,
+        "logs" | "attach" => agent_stream::run(name, submatches, global).await,
         _ => Err(CliError::unknown("unknown agent subcommand")),
     }
 }
@@ -519,66 +572,164 @@ fn send_failure(error: &str, error_code: Option<&str>) -> CliError {
 // agent ls
 // ---------------------------------------------------------------------------
 
-async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    let list_global = matches.get_flag("global");
-    let mut client = connect(global).await?;
+fn parse_label_filters<'a>(
+    labels: impl Iterator<Item = &'a str>,
+) -> Result<BTreeMap<String, String>, CliError> {
+    labels
+        .map(|label| {
+            let (key, value) = label
+                .split_once('=')
+                .filter(|(key, _)| !key.trim().is_empty())
+                .ok_or_else(|| {
+                    CliError::new("INVALID_LABEL", format!("Invalid label format: {label}"))
+                        .with_details("Labels must include a non-empty key in key=value format")
+                })?;
+            Ok((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
 
-    let mut agents: Vec<AgentSnapshot> = Vec::new();
-    let mut cursor: Option<paseo_protocol::NonEmptyString> = None;
+fn directory_filter(include_archived: bool) -> AgentDirectoryFilter {
+    AgentDirectoryFilter {
+        query: None,
+        workspace_id: None,
+        cwd: None,
+        labels: None,
+        project_keys: None,
+        statuses: None,
+        include_archived: include_archived.then_some(true),
+        archived_only: None,
+        exclude_subagents: None,
+        requires_attention: None,
+        thinking_option_id: OptionalNullable::Missing,
+        include_internal: None,
+        include_background: None,
+    }
+}
+
+async fn fetch_directory(
+    client: &mut DaemonClient,
+    scope: Option<ActiveScope>,
+    filter: Option<AgentDirectoryFilter>,
+    page: Option<PageRequest>,
+) -> Result<FetchAgentsResponsePayload, CliError> {
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
+        request_id: request_id.clone(),
+        scope,
+        include_background: None,
+        filter,
+        order: None,
+        sort: page.as_ref().map(|_| {
+            vec![AgentSort {
+                key: AgentSortKey::CreatedAt,
+                direction: SortDirection::Desc,
+            }]
+        }),
+        page,
+        subscribe: None,
+        sync: None,
+    }));
+    match client
+        .request(message, &request_id)
+        .await
+        .map_err(crate::client::ClientError::into_cli_error)?
+    {
+        SessionOutboundMessage::FetchAgentsResponse { payload } => Ok(*payload),
+        _ => Err(unexpected_response("fetch_agents_response")),
+    }
+}
+
+fn supports_background(client: &DaemonClient) -> bool {
+    client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|f| f.get("backgroundWorkspaces"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+async fn fetch_all_agents(
+    client: &mut DaemonClient,
+    scope: Option<ActiveScope>,
+    filter: Option<AgentDirectoryFilter>,
+) -> Result<Vec<AgentSnapshot>, CliError> {
+    let mut agents = Vec::new();
+    let mut cursor = None;
     loop {
-        let request_id = new_request_id();
-        let message = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
-            request_id: request_id.clone(),
-            scope: if list_global {
-                None
-            } else {
-                Some(ActiveScope::Active)
-            },
-            include_background: None,
-            filter: None,
-            order: None,
-            sort: None,
-            page: Some(PageRequest {
-                limit: PageLimit::new(200).expect("200 is a valid page limit"),
-                cursor: cursor.clone(),
-            }),
-            subscribe: None,
-            sync: None,
-        }));
-        let response = client
-            .request(message, &request_id)
-            .await
-            .map_err(crate::client::ClientError::into_cli_error);
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                client.close().await;
-                return Err(error);
-            }
+        let page = PageRequest {
+            limit: PageLimit::new(200).expect("valid page limit"),
+            cursor,
         };
-        let SessionOutboundMessage::FetchAgentsResponse { payload } = response else {
-            client.close().await;
-            return Err(unexpected_response("fetch_agents_response"));
-        };
-        for entry in &payload.entries {
-            agents.push(entry.agent.clone());
-        }
-        match payload.page_info.next_cursor.as_option() {
-            Some(next) => match paseo_protocol::NonEmptyString::new(next.clone()) {
-                Ok(next_cursor) => cursor = Some(next_cursor),
-                Err(_) => break,
-            },
-            None => break,
+        let payload = fetch_directory(client, scope, filter.clone(), Some(page)).await?;
+        agents.extend(payload.entries.into_iter().map(|entry| entry.agent));
+        cursor = payload
+            .page_info
+            .next_cursor
+            .as_option()
+            .and_then(|next| paseo_protocol::NonEmptyString::new(next.clone()).ok());
+        if cursor.is_none() {
+            break;
         }
     }
-    client.close().await;
+    Ok(agents)
+}
 
-    if !list_global {
-        let cwd = std::env::current_dir()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        agents.retain(|agent| is_same_or_descendant_path(&cwd, &agent.cwd));
+fn matches_thinking(requested: Option<&str>, effective: &OptionalNullable<String>) -> bool {
+    requested.is_none_or(|id| effective.as_value().is_some_and(|value| value == id))
+}
+
+async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let all = matches.get_flag("all");
+    let inclusive = all || matches.get_flag("background");
+    let labels = parse_label_filters(
+        matches
+            .get_many::<String>("label")
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    )?;
+    let thinking = matches.get_one::<String>("thinking").map(|id| id.trim());
+    if thinking == Some("") {
+        return Err(CliError::new(
+            "INVALID_THINKING_OPTION",
+            "--thinking cannot be empty",
+        ));
     }
+    let filter =
+        (inclusive || !labels.is_empty() || thinking.is_some()).then(|| AgentDirectoryFilter {
+            include_background: inclusive.then_some(true),
+            labels: (!labels.is_empty()).then(|| labels.clone()),
+            thinking_option_id: thinking.map_or(OptionalNullable::Missing, |id| {
+                OptionalNullable::Value(id.to_owned())
+            }),
+            ..directory_filter(all)
+        });
+    let scope = (!all && !matches.get_flag("global")).then_some(ActiveScope::Active);
+    let mut client = connect(global).await?;
+    if inclusive && !supports_background(&client) {
+        client.close().await;
+        return Err(CliError::new(
+            "LIST_AGENTS_FAILED",
+            "Failed to list agents: Update the host to use background workspaces.",
+        ));
+    }
+    let result = fetch_all_agents(&mut client, scope, filter).await;
+    client.close().await;
+    let mut agents = result.map_err(|error| {
+        CliError::new(
+            "LIST_AGENTS_FAILED",
+            format!("Failed to list agents: {error}"),
+        )
+    })?;
+    agents.retain(|agent| {
+        (all || agent.archived_at.as_value().is_none())
+            && matches_thinking(thinking, &agent.effective_thinking_option_id)
+            && labels
+                .iter()
+                .all(|(key, value)| agent.labels.get(key) == Some(value))
+    });
 
     agents.sort_by(|left, right| {
         let order = |status: AgentStatus| match status {
@@ -594,7 +745,7 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
     let items: Vec<AgentListItem> = agents.iter().map(AgentListItem::from_snapshot).collect();
     let value = serde_json::Value::Array(items.iter().map(AgentListItem::to_json).collect());
     print_output(&value, QuietId::Field("shortId"), || {
-        print_agent_table(&items)
+        print_agent_table(&items, inclusive)
     })
 }
 
@@ -610,7 +761,9 @@ struct AgentListItem {
     created_at: String,
     updated_at: String,
     last_user_message_at: Option<String>,
-    archived_at: Option<String>,
+    archived_at: OptionalNullable<String>,
+    background_work: Option<paseo_protocol::AgentBackgroundWorkSummary>,
+    waiting_on: Option<u64>,
     background: bool,
     labels: std::collections::BTreeMap<String, String>,
     workspace_id: Option<String>,
@@ -664,7 +817,9 @@ impl AgentListItem {
             created_at: agent.created_at.clone(),
             updated_at: agent.updated_at.clone(),
             last_user_message_at: agent.last_user_message_at.as_option().cloned(),
-            archived_at: agent.archived_at.as_value().cloned(),
+            archived_at: agent.archived_at.clone(),
+            background_work: agent.background_work.clone(),
+            waiting_on: agent.waiting_on,
             background: agent.background == Some(true),
             labels: agent.labels.clone(),
             workspace_id: agent.workspace_id.clone(),
@@ -672,7 +827,7 @@ impl AgentListItem {
     }
 
     fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "id": self.id,
             "shortId": self.short_id,
             "name": self.name,
@@ -684,22 +839,31 @@ impl AgentListItem {
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "lastUserMessageAt": self.last_user_message_at,
-            "archivedAt": self.archived_at,
             "background": self.background,
             "labels": self.labels,
             "workspaceId": self.workspace_id,
-        })
+        });
+        if !self.archived_at.is_missing() {
+            value["archivedAt"] = serde_json::json!(self.archived_at);
+        }
+        if let Some(work) = &self.background_work {
+            value["backgroundWork"] = serde_json::json!(work);
+        }
+        if let Some(count) = self.waiting_on {
+            value["waitingOn"] = count.into();
+        }
+        value
     }
 }
 
-fn print_agent_table(items: &[AgentListItem]) {
+fn print_agent_table(items: &[AgentListItem], inclusive: bool) {
     if items.is_empty() {
         return;
     }
     let rows: Vec<Vec<String>> = items
         .iter()
         .map(|item| {
-            vec![
+            let mut row = vec![
                 item.short_id.clone(),
                 item.name.clone(),
                 item.provider.clone(),
@@ -707,21 +871,26 @@ fn print_agent_table(items: &[AgentListItem]) {
                 item.status.clone(),
                 item.cwd.clone(),
                 item.created.clone(),
-            ]
+            ];
+            if inclusive {
+                row.push(if item.background { "yes" } else { "-" }.to_owned());
+            }
+            row
         })
         .collect();
-    print_table(
-        &[
-            ("AGENT ID", 12_usize),
-            ("NAME", 20),
-            ("PROVIDER", 15),
-            ("THINKING", 12),
-            ("STATUS", 10),
-            ("CWD", 30),
-            ("CREATED", 15),
-        ],
-        &rows,
-    );
+    let mut columns = vec![
+        ("AGENT ID", 12_usize),
+        ("NAME", 20),
+        ("PROVIDER", 15),
+        ("THINKING", 12),
+        ("STATUS", 10),
+        ("CWD", 30),
+        ("CREATED", 15),
+    ];
+    if inclusive {
+        columns.push(("BACKGROUND", 10));
+    }
+    print_table(&columns, &rows);
 }
 
 fn agent_status_name(status: AgentStatus) -> &'static str {
@@ -737,15 +906,6 @@ fn agent_status_name(status: AgentStatus) -> &'static str {
 /// Port of upstream `isSameOrDescendantPath`: normalize separators, strip the
 /// trailing slash, lowercase Windows drive-letter paths, then test equality or
 /// a descendant prefix.
-fn is_same_or_descendant_path(base_path: &str, candidate_path: &str) -> bool {
-    let base = std::path::Path::new(base_path);
-    let candidate = std::path::Path::new(candidate_path);
-    if let (Ok(base), Ok(candidate)) = (base.canonicalize(), candidate.canonicalize()) {
-        return candidate == base || candidate.starts_with(base);
-    }
-    is_same_or_descendant_path_lexical(base_path, candidate_path)
-}
-
 fn is_same_or_descendant_path_lexical(base_path: &str, candidate_path: &str) -> bool {
     let normalize = |value: &str| -> String {
         let replaced = value.replace('\\', "/");
@@ -1562,50 +1722,94 @@ fn reload_row(result: &AgentRefreshedStatusPayload) -> Vec<String> {
 // agent stop
 // ---------------------------------------------------------------------------
 
+async fn cancel_agent(client: &mut DaemonClient, id: &str) -> Result<(), CliError> {
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::CancelAgent {
+        request_id: Some(request_id.clone()),
+        agent_id: id.to_owned(),
+    };
+    let response = client
+        .request(message, &request_id)
+        .await
+        .map_err(crate::client::ClientError::into_cli_error)?;
+    let SessionOutboundMessage::CancelAgentResponse { payload } = response else {
+        return Err(unexpected_response("cancel_agent_response"));
+    };
+    if let OptionalNullable::Value(error) = payload.error {
+        return Err(CliError::new("STOP_AGENT_FAILED", error));
+    }
+    Ok(())
+}
+
+async fn stop_targets(
+    client: &mut DaemonClient,
+    all: bool,
+    cwd: Option<&str>,
+    id: &str,
+) -> Result<Vec<AgentSnapshot>, CliError> {
+    if !all && cwd.is_none() {
+        return resolve_agent(client, id).await.map(|agent| vec![agent]);
+    }
+    let filter = AgentDirectoryFilter {
+        include_background: supports_background(client).then_some(true),
+        ..directory_filter(true)
+    };
+    Ok(fetch_all_agents(client, None, Some(filter))
+        .await?
+        .into_iter()
+        .filter(|agent| {
+            agent.archived_at.as_value().is_none()
+                && (all
+                    || cwd.is_some_and(|path| is_same_or_descendant_path_lexical(path, &agent.cwd)))
+        })
+        .collect())
+}
+
 async fn stop_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    let identifier = matches
+    let id = matches
         .get_one::<String>("id")
         .map(String::as_str)
         .unwrap_or_default();
-    if identifier.trim().is_empty() {
-        return Err(CliError::new("MISSING_AGENT_ID", "Agent ID is required"));
+    let all = matches.get_flag("all");
+    let cwd = matches
+        .get_one::<String>("cwd")
+        .map(String::as_str)
+        .filter(|path| !path.is_empty());
+    if id.is_empty() && !all && cwd.is_none() {
+        return Err(CliError::new(
+            "MISSING_ARGUMENT",
+            "Agent ID required unless --all or --cwd is specified",
+        )
+        .with_details("Usage: paseo agent stop <id> | --all | --cwd <path>"));
     }
     let mut client = connect(global).await?;
-    let agent = match resolve_agent(&mut client, identifier).await {
-        Ok(agent) => agent,
+    let agents = match stop_targets(&mut client, all, cwd, id).await {
+        Ok(agents) => agents,
         Err(error) => {
             client.close().await;
-            return Err(error);
+            return Err(if error.code == "AGENT_NOT_FOUND" {
+                CliError::new("AGENT_NOT_FOUND", format!("No agent found matching: {id}"))
+                    .with_details("Use `paseo ls` to list available agents")
+            } else {
+                CliError::new(
+                    "STOP_AGENT_FAILED",
+                    format!("Failed to stop agent(s): {error}"),
+                )
+            });
         }
     };
-
-    let mut stopped: Vec<String> = Vec::new();
-    if agent.status == AgentStatus::Running {
-        let request_id = new_request_id();
-        let message = SessionInboundMessage::CancelAgent {
-            request_id: Some(request_id.clone()),
-            agent_id: agent.id.clone(),
-        };
-        let response = client
-            .request(message, &request_id)
-            .await
-            .map_err(crate::client::ClientError::into_cli_error);
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                client.close().await;
-                return Err(error);
-            }
-        };
-        let SessionOutboundMessage::CancelAgentResponse { payload } = response else {
-            client.close().await;
-            return Err(unexpected_response("cancel_agent_response"));
-        };
-        if let OptionalNullable::Value(error) = &payload.error {
-            client.close().await;
-            return Err(CliError::new("STOP_AGENT_FAILED", error.clone()));
+    let mut stopped = Vec::new();
+    for agent in agents
+        .into_iter()
+        .filter(|agent| agent.status == AgentStatus::Running)
+    {
+        match cancel_agent(&mut client, &agent.id).await {
+            Ok(()) => stopped.push(agent.id),
+            Err(error) => eprintln!(
+                "Warning: Failed to stop agent {}: {error}",
+                agent.id.chars().take(7).collect::<String>()
+            ),
         }
-        stopped.push(agent.id.clone());
     }
     client.close().await;
 
@@ -1690,30 +1894,46 @@ async fn wait_agent_inner(
 }
 
 async fn recent_activity(client: &mut DaemonClient, id: &str) -> Option<String> {
+    let page = projected_page(client, id, None, 0, Duration::from_secs(2))
+        .await
+        .ok()?;
+    format_recent_activity(&page.entries)
+}
+
+async fn projected_page(
+    client: &mut DaemonClient,
+    id: &str,
+    cursor: Option<paseo_protocol::AgentTimelineCursor>,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Box<paseo_protocol::FetchAgentTimelineResponsePayload>, CliError> {
     let request_id = new_request_id();
     let request =
         SessionInboundMessage::FetchAgentTimeline(Box::new(FetchAgentTimelineRequestPayload {
             request_id: request_id.clone(),
             agent_id: id.to_owned(),
-            direction: Some(AgentTimelineDirection::Tail),
+            direction: Some(if cursor.is_some() {
+                AgentTimelineDirection::Before
+            } else {
+                AgentTimelineDirection::Tail
+            }),
             projection: Some(AgentTimelineProjection::Projected),
-            limit: Some(0),
-            cursor: None,
+            limit: Some(limit),
+            cursor,
             merge_window: None,
             whole_turns: None,
         }));
-    match client
-        .request_with_timeout(request, &request_id, Duration::from_secs(2))
+    let response = client
+        .request_with_timeout(request, &request_id, timeout)
         .await
-        .ok()?
-    {
-        SessionOutboundMessage::FetchAgentTimelineResponse { payload }
-            if payload.error.as_option().is_none() =>
-        {
-            format_recent_activity(&payload.entries)
-        }
-        _ => None,
+        .map_err(crate::client::ClientError::into_cli_error)?;
+    let SessionOutboundMessage::FetchAgentTimelineResponse { payload } = response else {
+        return Err(unexpected_response("fetch_agent_timeline_response"));
+    };
+    if let Some(error) = payload.error.as_option() {
+        return Err(CliError::unknown(error.clone()));
     }
+    Ok(payload)
 }
 
 fn permission_kind_name(request: &AgentPermissionRequest) -> String {
@@ -1726,6 +1946,29 @@ fn permission_kind_name(request: &AgentPermissionRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_rechecks_effective_thinking_id() {
+        let high = OptionalNullable::Value("high".to_owned());
+        assert!(matches_thinking(Some("high"), &high));
+        assert!(!matches_thinking(Some("High"), &high));
+        assert!(!matches_thinking(Some("auto"), &OptionalNullable::Missing));
+        assert!(!matches_thinking(Some("low"), &OptionalNullable::Null));
+        assert!(matches_thinking(None, &OptionalNullable::Missing));
+    }
+
+    #[test]
+    fn list_labels_preserve_values_and_overwrite_duplicates() {
+        let labels = parse_label_filters(["a=b", "a=c=d", " key ="].into_iter()).unwrap();
+        assert_eq!(labels["a"], "c=d");
+        assert_eq!(labels[" key "], "");
+        for bad in ["missing", "=value", "  =value"] {
+            assert_eq!(
+                parse_label_filters([bad].into_iter()).unwrap_err().code,
+                "INVALID_LABEL"
+            );
+        }
+    }
 
     #[test]
     fn send_and_wait_table_keeps_full_agent_id() {

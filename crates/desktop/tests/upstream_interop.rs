@@ -26,7 +26,10 @@ use tokio::time::timeout;
 #[path = "support/offline_daemon.rs"]
 mod offline_daemon;
 
-#[path = "support/interop.rs"]
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
+
+#[path = "support/upstream.rs"]
 mod interop;
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -109,6 +112,7 @@ fn agent_create_request(
     workspace_id: &str,
     cwd: &Path,
     script: &str,
+    parent: Option<&str>,
 ) -> SessionInboundMessage {
     let mut env = BTreeMap::new();
     env.insert("PASEO_FAKE_CLAUDE_SCRIPT".to_owned(), script.to_owned());
@@ -144,7 +148,10 @@ fn agent_create_request(
             auto_archive: None,
             internal: None,
             background: None,
-            labels: BTreeMap::new(),
+            labels: parent
+                .into_iter()
+                .map(|id| ("paseo.parent-agent-id".to_owned(), id.to_owned()))
+                .collect(),
             metadata: None,
         },
         workspace_id: Some(workspace_id.to_owned()),
@@ -163,10 +170,11 @@ async fn create_agent(
     workspace_id: &str,
     cwd: &Path,
     script: &str,
+    parent: Option<&str>,
 ) -> String {
     let request_id = new_request_id();
     let response = bounded(client.request(
-        agent_create_request(request_id.clone(), workspace_id, cwd, script),
+        agent_create_request(request_id.clone(), workspace_id, cwd, script, parent),
         &request_id,
     ))
     .await
@@ -237,7 +245,7 @@ async fn check_fake_claude_agents(
     workspace_id: &str,
     cwd: &Path,
 ) {
-    let stream_agent = create_agent(client, workspace_id, cwd, "stream").await;
+    let stream_agent = create_agent(client, workspace_id, cwd, "stream", None).await;
     wait_for(
         &bridge.events,
         "the stream agent in the directory",
@@ -255,7 +263,7 @@ async fn check_fake_claude_agents(
         },
     );
 
-    let permission_agent = create_agent(client, workspace_id, cwd, "permission-allow").await;
+    let permission_agent = create_agent(client, workspace_id, cwd, "permission-allow", None).await;
     wait_for(
         &bridge.events,
         "the permission agent in the directory",
@@ -276,7 +284,11 @@ async fn check_fake_claude_agents(
         .send(BridgeCommand::RespondPermission {
             agent_id: permission_agent.clone(),
             permission_id: request.id.clone(),
-            approved: true,
+            response: paseo_protocol::AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
         })
         .expect("answer the permission request");
     wait_for(&bridge.events, "the permission resolution", |event| {
@@ -286,6 +298,94 @@ async fn check_fake_claude_agents(
                 if *agent_id == permission_agent && *permission_id == request.id
         )
     });
+
+    let agent = create_agent(client, workspace_id, cwd, "subagents", Some(&stream_agent)).await;
+    wait_for(
+        &bridge.events,
+        "the subagents agent in the directory",
+        |event| directory_has_agent(event, &agent),
+    );
+    // Receive the pushes on the client whose unrecognized frame count we check.
+    let subscription = bounded(client.observe_events(
+        &[
+            SessionEventSubscription::AgentProviderSubagentsUpdate,
+            SessionEventSubscription::AgentBackgroundWorkUpdate,
+        ],
+        Some(true),
+    ))
+    .await
+    .unwrap()
+    .expect("provider work subscription")
+    .subscription_id
+    .expect("owned subscription");
+    select_and_prompt(bridge, &agent, "inspect files");
+    wait_for(&bridge.events, "the parent reply", |event| {
+        shows_timeline_entry(event, &agent, |entry| {
+            entry.kind == TimelineKind::Assistant && entry.body.contains("Parent finished")
+        })
+    });
+
+    let (mut upsert, mut timeline, mut background) = (false, false, false);
+    timeout(TEST_TIMEOUT, async {
+        use paseo_protocol::ProviderSubagentUpdatePayload::{Remove, Timeline, Upsert};
+        while !(upsert && timeline && background) {
+            match client.next_session_message().await.unwrap() {
+                SessionOutboundMessage::ProviderSubagentUpdate { payload } => match *payload {
+                    Upsert { subagent, .. } => upsert |= subagent.parent_agent_id == agent,
+                    Timeline {
+                        parent_agent_id, ..
+                    } => timeline |= parent_agent_id == agent,
+                    Remove { .. } => {}
+                },
+                SessionOutboundMessage::AgentBackgroundWorkUpdate { payload } => {
+                    background |= payload.agent_id == agent;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("missing pushes: upsert={upsert}, timeline={timeline}, background={background}")
+    });
+
+    let list = bounded(client.list_provider_subagents(&agent))
+        .await
+        .unwrap();
+    assert!(list.error.as_option().is_none(), "{list:?}");
+    let child = list.subagents.first().expect("fake Task descriptor");
+    assert_eq!(child.parent_agent_id, agent);
+    let page = bounded(client.fetch_provider_subagent_timeline(
+        &agent,
+        &child.id,
+        Some(paseo_protocol::AgentTimelineDirection::Tail),
+        None,
+        Some(20),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(page.subagent_id, child.id);
+    assert!(
+        page.error.as_option().is_none() && !page.rows.is_empty(),
+        "{page:?}"
+    );
+
+    let work = bounded(client.list_background_work(&agent)).await.unwrap();
+    assert_eq!(work.agent_id, agent);
+    assert!(work.error.as_option().is_none(), "{work:?}");
+    if let Some(item) = work.items.iter().find(|item| item.can_stop == Some(true)) {
+        let token = item.stop_token.as_deref().expect("stoppable task token");
+        let stopped = bounded(client.stop_background_work(&agent, &item.id, token))
+            .await
+            .unwrap();
+        assert!(stopped.error.as_option().is_none(), "{stopped:?}");
+    }
+    bounded(client.release_subscription(&subscription))
+        .await
+        .unwrap();
+    let ack = bounded(client.detach_agent(&agent)).await.unwrap();
+    assert_eq!(ack.agent_id, agent);
+    assert!(ack.accepted, "{ack:?}");
 }
 
 /// The daemon accepts the owned timeline and session-event subscriptions the bridge and the CLI
@@ -348,7 +448,7 @@ async fn bridge_stays_connected_to_an_upstream_daemon() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bridge_stays_connected_to_the_rust_daemon() {
-    let Some(fake) = interop::fake_claude_path() else {
+    let Ok(fake) = fake_claude::find() else {
         eprintln!("skipping bridge interop: paseo-agent-fake-claude is not built");
         return;
     };

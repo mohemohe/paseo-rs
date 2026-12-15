@@ -17,6 +17,7 @@ struct DirectoryRow {
     record: StoredAgentRecord,
     priority: u8,
     live: Option<Box<LiveAgentState>>,
+    usage: Option<paseo_protocol::AgentUsage>,
     match_class: MatchClass,
     project: paseo_protocol::ProjectPlacement,
 }
@@ -30,6 +31,7 @@ impl DirectoryRow {
             agent: snapshot_from_captured_live(
                 &self.record,
                 self.live.map(|live| *live),
+                self.usage,
                 provider.filter(|_| self.record.provider == "claude"),
             ),
             project: self.project,
@@ -43,6 +45,8 @@ impl DirectoryRow {
         if let Some(live) = live {
             if !live.pending_permissions.is_empty() {
                 self.priority = 0;
+            } else if live.background.summary().is_some_and(|work| work.count > 0) {
+                self.priority = self.priority.min(2);
             }
             self.live = Some(Box::new(live.clone()));
         }
@@ -153,6 +157,7 @@ enum ListOrder<'a> {
 enum SortValue {
     Number(i64),
     Text(String),
+    Null,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -197,6 +202,7 @@ fn key_name(key: AgentSortKey) -> &'static str {
     match key {
         AgentSortKey::CreatedAt => "created_at",
         AgentSortKey::UpdatedAt => "updated_at",
+        AgentSortKey::ArchivedAt => "archived_at",
         AgentSortKey::Title => "title",
         AgentSortKey::StatusPriority => "status_priority",
     }
@@ -254,6 +260,13 @@ impl<'a> ListOrder<'a> {
                             AgentSortKey::UpdatedAt => SortValue::Number(
                                 iso8601_to_unix_ms(&record.updated_at).unwrap_or_default(),
                             ),
+                            AgentSortKey::ArchivedAt => record
+                                .archived_at
+                                .as_option()
+                                .map(|date| {
+                                    SortValue::Number(iso8601_to_unix_ms(date).unwrap_or_default())
+                                })
+                                .unwrap_or(SortValue::Null),
                             AgentSortKey::StatusPriority => SortValue::Number(row.priority.into()),
                             AgentSortKey::Title => SortValue::Text(
                                 record
@@ -295,7 +308,11 @@ impl<'a> ListOrder<'a> {
                 }
                 for spec in sort {
                     let value = values.get(key_name(spec.key)).ok_or_else(invalid)?;
-                    if matches!(value, SortValue::Text(_)) != (spec.key == AgentSortKey::Title) {
+                    if match value {
+                        SortValue::Null => spec.key != AgentSortKey::ArchivedAt,
+                        SortValue::Text(_) => spec.key != AgentSortKey::Title,
+                        SortValue::Number(_) => spec.key == AgentSortKey::Title,
+                    } {
                         return Err(invalid());
                     }
                 }
@@ -338,7 +355,12 @@ impl Cursor {
                 sort.iter()
                     .map(|spec| {
                         let key = key_name(spec.key);
-                        let cmp = left[key].cmp(&right[key]);
+                        let cmp = match (&left[key], &right[key]) {
+                            (SortValue::Null, SortValue::Null) => Ordering::Equal,
+                            (SortValue::Null, _) => return Ordering::Greater,
+                            (_, SortValue::Null) => return Ordering::Less,
+                            (a, b) => a.cmp(b),
+                        };
                         match spec.direction {
                             SortDirection::Asc => cmp,
                             SortDirection::Desc => cmp.reverse(),
@@ -427,32 +449,165 @@ fn page(
     ))
 }
 
+pub(super) struct Listing {
+    pub entries: Vec<AgentDirectoryResponseEntry>,
+    pub info: AgentPageInfo,
+    pub sync: Option<paseo_protocol::DirectorySyncMetadata>,
+    pub snapshot_updated_at: HashMap<String, String>,
+}
+
+impl AgentService {
+    pub(crate) async fn fetch_history(
+        &self,
+        ctx: &SessionContext,
+        history: paseo_protocol::FetchAgentHistoryRequestPayload,
+    ) {
+        // History always uses a sorted cursor, even when filter.query is set.
+        let request = FetchAgentsRequestPayload {
+            request_id: history.request_id,
+            filter: history.filter,
+            page: history.page,
+            sort: Some(
+                history
+                    .sort
+                    .filter(|sort| !sort.is_empty())
+                    .unwrap_or_else(|| {
+                        vec![AgentSort {
+                            key: AgentSortKey::UpdatedAt,
+                            direction: SortDirection::Desc,
+                        }]
+                    }),
+            ),
+            scope: None,
+            include_background: None,
+            order: None,
+            subscribe: None,
+            sync: None,
+        };
+        let mut filter = DirectoryFilter::new(&request, ctx.supports_background_agents());
+        if request
+            .filter
+            .as_ref()
+            .and_then(|f| f.include_archived)
+            .is_none()
+            && filter.archived != Some(true)
+        {
+            filter.archived = None;
+        }
+        filter.history = Some(HistorySearch::new(
+            history.search.as_deref().unwrap_or_default(),
+        ));
+        match list(self.inner.clone(), &request, &filter).await {
+            Ok(listing) => {
+                ctx.send_session(SessionOutboundMessage::FetchAgentHistoryResponse {
+                    payload: Box::new(paseo_protocol::FetchAgentHistoryResponsePayload {
+                        request_id: request.request_id,
+                        entries: listing.entries,
+                        page_info: listing.info,
+                        search_truncated: None,
+                    }),
+                })
+                .await;
+            }
+            Err(error) => {
+                ctx.send_rpc_error(
+                    request.request_id,
+                    Some("fetch_agent_history_request".to_owned()),
+                    error.message(),
+                    Some("fetch_agent_history_failed".to_owned()),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 pub(super) async fn list(
     inner: Arc<AgentServiceInner>,
     request: &FetchAgentsRequestPayload,
     filter: &DirectoryFilter,
-) -> Result<(Vec<AgentDirectoryResponseEntry>, AgentPageInfo), ListingError> {
+) -> Result<Listing, ListingError> {
+    let sync = inner.workspace_updates.directory_sync();
+    let mut canonical;
+    let (read_filter, collection) = if let Some(cursor) = &request.sync {
+        canonical = DirectoryFilter::new(request, true);
+        canonical.background = BackgroundVisibility::All;
+        (&canonical, Some((cursor, sync.agents.lock().await)))
+    } else {
+        (filter, None)
+    };
     let directory = load_directory(inner.clone())
         .await
         .map_err(ListingError::Failed)?;
-    let mut rows = directory_rows(&directory, filter, request.scope.is_some());
+    let mut rows = directory_rows(&directory, read_filter, request.scope.is_some());
     {
         let state = inner.state.lock().await;
         for row in &mut rows {
             row.capture_live(state.live.get(&row.record.id));
+            row.usage = state.last_usage.get(&row.record.id).cloned();
         }
     }
-    let (rows, info) = page(request, rows)?;
+    let (rows, info) = if collection.is_some() {
+        (
+            rows,
+            AgentPageInfo {
+                next_cursor: RequiredNullable::null(),
+                prev_cursor: RequiredNullable::null(),
+                has_more: false,
+                total_count: None,
+            },
+        )
+    } else {
+        page(request, rows)?
+    };
     let provider = if rows.iter().any(|row| row.record.provider == "claude") {
         claude_provider(&inner).await.ok()
     } else {
         None
     };
-    let entries = rows
+    let mut entries: Vec<_> = rows
         .into_iter()
         .map(|row| row.into_entry(provider.as_ref()))
         .collect();
-    Ok((entries, info))
+    // A resumed subscriber already holds unchanged visible agents. Remember
+    // them too, so subsequent filter exits still produce removals.
+    let mut snapshot_updated_at = HashMap::new();
+    let metadata = if let Some((cursor, mut collection)) = collection {
+        for entry in &entries {
+            let background = entry
+                .agent
+                .workspace_id
+                .as_ref()
+                .and_then(|id| directory.workspaces.get(id))
+                .is_some_and(|workspace| workspace.background);
+            if filter
+                .matches(&entry.agent, &entry.project, background)
+                .is_some()
+            {
+                snapshot_updated_at.insert(entry.agent.id.clone(), entry.agent.updated_at.clone());
+            }
+        }
+        let (mut changes, metadata) =
+            collection.synchronize(&entries, cursor, filter.generation(sync), |entry, seq| {
+                entry.sync_seq = Some(seq)
+            });
+        changes.retain(|entry| snapshot_updated_at.contains_key(&entry.agent.id));
+        entries = changes;
+        Some(metadata)
+    } else {
+        snapshot_updated_at.extend(
+            entries
+                .iter()
+                .map(|entry| (entry.agent.id.clone(), entry.agent.updated_at.clone())),
+        );
+        None
+    };
+    Ok(Listing {
+        entries,
+        info,
+        sync: metadata,
+        snapshot_updated_at,
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -463,6 +618,7 @@ enum BackgroundVisibility {
 }
 
 pub(super) struct DirectoryFilter {
+    history: Option<HistorySearch>,
     query: Option<TextQuery>,
     workspace_id: Option<String>,
     cwd: Option<std::path::PathBuf>,
@@ -471,7 +627,8 @@ pub(super) struct DirectoryFilter {
     labels: BTreeMap<String, String>,
     attention: Option<bool>,
     thinking: OptionalNullable<String>,
-    archived: bool,
+    archived: Option<bool>,
+    exclude_subagents: bool,
     background: BackgroundVisibility,
 }
 
@@ -494,6 +651,19 @@ pub(super) fn effective_thinking<'a>(
 }
 
 impl DirectoryFilter {
+    pub(super) fn generation(
+        &self,
+        sync: &crate::services::directory_sync::DirectorySync,
+    ) -> String {
+        match self.background {
+            BackgroundVisibility::Workspaces => {
+                format!("{}:background-workspaces", sync.generation(false))
+            }
+            BackgroundVisibility::All => sync.generation(true),
+            BackgroundVisibility::Foreground => sync.generation(false),
+        }
+    }
+
     pub(super) fn new(request: &FetchAgentsRequestPayload, capable: bool) -> Self {
         let filter = request.filter.as_ref();
         let inclusive = request.include_background == Some(true)
@@ -511,6 +681,7 @@ impl DirectoryFilter {
                 .unwrap_or(OptionalNullable::Null),
         };
         Self {
+            history: None,
             query: filter
                 .and_then(|f| f.query.as_deref())
                 .and_then(TextQuery::parse),
@@ -531,7 +702,14 @@ impl DirectoryFilter {
                 .collect(),
             labels: filter.and_then(|f| f.labels.clone()).unwrap_or_default(),
             attention: filter.and_then(|f| f.requires_attention),
-            archived: filter.and_then(|f| f.include_archived) == Some(true),
+            archived: if filter.and_then(|f| f.archived_only) == Some(true) {
+                Some(true)
+            } else if filter.and_then(|f| f.include_archived) == Some(true) {
+                None
+            } else {
+                Some(false)
+            },
+            exclude_subagents: filter.and_then(|f| f.exclude_subagents) == Some(true),
             background,
             thinking,
         }
@@ -546,7 +724,10 @@ impl DirectoryFilter {
         if agent.internal == Some(true)
             || (agent.background == Some(true) && self.background != BackgroundVisibility::All)
             || (background_workspace && self.background == BackgroundVisibility::Foreground)
-            || (!self.archived && agent.archived_at.as_value().is_some())
+            || self
+                .archived
+                .is_some_and(|required| agent.archived_at.as_value().is_some() != required)
+            || (self.exclude_subagents && agent.labels.contains_key("paseo.parent-agent-id"))
             || self
                 .workspace_id
                 .as_ref()
@@ -619,7 +800,121 @@ pub(super) fn subscriber_accepts(
 }
 
 fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
-    snapshot_from_captured_live(record, None, None)
+    snapshot_from_captured_live(record, None, None, None)
+}
+
+struct HistorySearch(Vec<(String, TextQuery)>);
+
+impl HistorySearch {
+    fn new(search: &str) -> Self {
+        Self(
+            search
+                .to_lowercase()
+                .split_whitespace()
+                .filter_map(|token| TextQuery::parse(token).map(|query| (token.to_owned(), query)))
+                .collect(),
+        )
+    }
+
+    fn matches(
+        &self,
+        agent: &AgentSnapshot,
+        project: &paseo_protocol::ProjectPlacement,
+        scoped: bool,
+    ) -> bool {
+        let fields = [
+            agent.title.as_option().map_or("", String::as_str),
+            project.workspace_name.as_value().map_or("", String::as_str),
+            project
+                .checkout
+                .current_branch
+                .as_option()
+                .map_or("", String::as_str),
+            &project.project_name,
+        ];
+        let fields = if scoped { &fields[..1] } else { &fields[..] };
+        self.0.iter().all(|(token, query)| {
+            query.match_fields(fields.iter().copied()).is_some()
+                || fields.iter().any(|field| {
+                    field
+                        .to_ascii_lowercase()
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|word| fuzzy_word(token, word))
+                })
+        })
+    }
+}
+
+// Mirror upstream's word and prefix matching. Four-letter queries only
+// tolerate adjacent swaps, so common short names stay distinct.
+fn fuzzy_word(token: &str, word: &str) -> bool {
+    let query = token.as_bytes();
+    let word = word.as_bytes();
+    let budget = match query.len() {
+        0..=3 => return false,
+        4..=7 => 1,
+        _ => 2,
+    };
+    [query.len(), query.len() + budget, word.len()]
+        .into_iter()
+        .any(|len| {
+            word.get(..len)
+                .is_some_and(|candidate| within_edits(query, candidate, budget, query.len() == 4))
+        })
+}
+
+// Only branch at mismatches. Recursion depth is bounded by the two-edit budget.
+fn within_edits(mut query: &[u8], mut word: &[u8], budget: usize, swaps_only: bool) -> bool {
+    if query.len().abs_diff(word.len()) > budget {
+        return false;
+    }
+    while !query.is_empty() && query.first() == word.first() {
+        query = &query[1..];
+        word = &word[1..];
+    }
+    if query.is_empty() || word.is_empty() {
+        return !swaps_only || query.len() == word.len();
+    }
+    if budget == 0 {
+        return false;
+    }
+    let next = budget - 1;
+    (query.len() >= 2
+        && word.len() >= 2
+        && query[0] == word[1]
+        && query[1] == word[0]
+        && within_edits(&query[2..], &word[2..], next, swaps_only))
+        || (!swaps_only
+            && (within_edits(&query[1..], &word[1..], next, false)
+                || within_edits(&query[1..], word, next, false)
+                || within_edits(query, &word[1..], next, false)))
+}
+
+// History retains detached records. The wire schema still requires a project,
+// so use surviving workspace metadata or a stable non-git cwd placement.
+fn history_placement(
+    record: &StoredAgentRecord,
+    workspace: Option<&WorkspaceRecord>,
+) -> paseo_protocol::ProjectPlacement {
+    let cwd = workspace.map_or(&record.cwd, |ws| &ws.cwd);
+    paseo_protocol::ProjectPlacement {
+        project_key: workspace.map_or_else(|| cwd.clone(), |ws| ws.project_id.clone()),
+        project_name: paseo_core::paths::last_path_segment(cwd),
+        workspace_name: workspace.map_or(OptionalNullable::Null, |ws| {
+            OptionalNullable::Value(ws.title.clone().unwrap_or_else(|| ws.display_name.clone()))
+        }),
+        checkout: workspace.map(workspace_checkout).unwrap_or_else(|| {
+            paseo_protocol::ProjectCheckoutLite {
+                cwd: cwd.clone(),
+                is_git: false,
+                current_branch: RequiredNullable::null(),
+                remote_url: RequiredNullable::null(),
+                worktree_root: RequiredNullable::null(),
+                is_paseo_owned_worktree: false,
+                main_repo_root: RequiredNullable::null(),
+            }
+        }),
+    }
 }
 
 fn directory_rows(
@@ -631,22 +926,40 @@ fn directory_rows(
         .records
         .iter()
         .filter_map(|record| {
-            let workspace = directory.workspaces.get(record.workspace_id.as_ref()?)?;
-            let project = directory.projects.get(&workspace.project_id)?;
-            // Upstream scope is a constraint on the initial directory, not live updates.
-            if active
-                && (record.archived_at.as_option().is_some()
-                    || workspace.archived_at.as_option().is_some()
-                    || project.archived_at.as_option().is_some())
+            let workspace = record
+                .workspace_id
+                .as_ref()
+                .and_then(|id| directory.workspaces.get(id));
+            let project = workspace.and_then(|ws| directory.projects.get(&ws.project_id));
+            let project = match (workspace, project) {
+                (Some(ws), Some(project)) => {
+                    if active
+                        && (record.archived_at.as_option().is_some()
+                            || ws.archived_at.as_option().is_some()
+                            || project.archived_at.as_option().is_some())
+                    {
+                        return None;
+                    }
+                    project_placement(ws, project)
+                }
+                _ if filter.history.is_some() => history_placement(record, workspace),
+                _ => return None,
+            };
+            let snapshot = snapshot_from_record(record);
+            let match_class = filter.matches(
+                &snapshot,
+                &project,
+                workspace.is_some_and(|ws| ws.background),
+            )?;
+            if let Some(search) = &filter.history
+                && !search.matches(&snapshot, &project, filter.workspace_id.is_some())
             {
                 return None;
             }
-            let project = project_placement(workspace, project);
-            let snapshot = snapshot_from_record(record);
-            let match_class = filter.matches(&snapshot, &project, workspace.background)?;
             Some(DirectoryRow {
                 priority: status_priority(&snapshot),
                 live: None,
+                usage: None,
                 record: record.clone(),
                 project,
                 match_class,
@@ -659,6 +972,23 @@ fn directory_rows(
 mod tests {
     use super::*;
     use paseo_core::registry::{ProjectKind, WorkspaceKind, create_project_record};
+
+    #[test]
+    fn history_search_limits_typos_and_scoped_fields() {
+        assert!(fuzzy_word("mian", "main"));
+        assert!(!fuzzy_word("mail", "main"));
+        assert!(!fuzzy_word("cat", "cut"));
+        assert!(fuzzy_word("confug", "configuration"));
+        assert!(fuzzy_word("buterfli", "butterfly"));
+        let data = fixture();
+        let mut history = filter(json!({}));
+        history.history = Some(HistorySearch::new("  BUTERFLI  garden sprout orcard "));
+        assert_eq!(directory_rows(&data, &history, false).len(), 1);
+        history.workspace_id = Some("ws".to_owned());
+        assert!(directory_rows(&data, &history, false).is_empty());
+        history.history = Some(HistorySearch::new("buterfli"));
+        assert_eq!(directory_rows(&data, &history, false).len(), 1);
+    }
 
     fn fixture() -> DirectoryData {
         let now = "2026-01-01T00:00:00.000Z";
@@ -705,6 +1035,80 @@ mod tests {
         let rows = directory_rows(data, &DirectoryFilter::new(&request, false), false);
         let (rows, info) = page(&request, rows)?;
         Ok((rows.into_iter().map(|row| row.record.id).collect(), info))
+    }
+
+    #[test]
+    fn archived_sort_pages_through_ties_and_nulls() {
+        let mut data = fixture();
+        let template = data.records.pop().unwrap();
+        for (id, date) in [
+            ("b", None),
+            ("a", None),
+            ("e", Some("2026-01-02T00:00:00Z")),
+            ("d", Some("2026-01-01T00:00:00Z")),
+            ("c", Some("2026-01-01T00:00:00Z")),
+        ] {
+            let mut record = template.clone();
+            record.id = id.into();
+            if let Some(date) = date {
+                record.archived_at = StoredOptionalNullable::Value(date.into());
+            }
+            data.records.push(record);
+        }
+        for (direction, expected) in [
+            ("asc", ["c", "d", "e", "a", "b"]),
+            ("desc", ["e", "c", "d", "a", "b"]),
+        ] {
+            let mut request = json!({"requestId":"r","filter":{"includeArchived":true},
+                "sort":[{"key":"archived_at","direction":direction}],"page":{"limit":1}});
+            for id in expected {
+                let (ids, info) = listing(&data, request.clone()).unwrap();
+                assert_eq!(ids, [id]);
+                if id == "b" {
+                    assert!(!info.has_more);
+                    continue;
+                }
+                let token = info.next_cursor.as_option().unwrap();
+                let wire: Value =
+                    serde_json::from_slice(&base64url_decode(token).unwrap()).unwrap();
+                let value = match id {
+                    "a" => Value::Null,
+                    "e" => json!(1767312000000_i64),
+                    _ => json!(1767225600000_i64),
+                };
+                assert_eq!(wire["values"], json!({"archived_at":value}));
+                request["page"]["cursor"] = json!(token);
+            }
+        }
+    }
+
+    #[test]
+    fn archived_only_and_subagent_filters_compose() {
+        let mut data = fixture();
+        let mut archived = data.records[0].clone();
+        archived.id = "archived".into();
+        archived.archived_at = StoredOptionalNullable::Value(archived.created_at.clone());
+        data.records.push(archived.clone());
+        archived.id = "child".into();
+        archived
+            .labels
+            .insert("paseo.parent-agent-id".into(), String::new());
+        data.records.push(archived);
+        let ids = |fields: Value| {
+            listing(&data, json!({"requestId":"r","filter":fields}))
+                .unwrap()
+                .0
+        };
+        assert_eq!(ids(json!({"archivedOnly":false})), ["identifier"]);
+        assert_eq!(ids(json!({"archivedOnly":true})), ["archived", "child"]);
+        assert_eq!(
+            ids(json!({"archivedOnly":true,"includeArchived":false,"excludeSubagents":true})),
+            ["archived"]
+        );
+        assert_eq!(
+            ids(json!({"includeArchived":true,"excludeSubagents":true})),
+            ["archived", "identifier"]
+        );
     }
 
     #[test]

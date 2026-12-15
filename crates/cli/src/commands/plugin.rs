@@ -2,15 +2,14 @@ use clap::{Arg, ArgAction, Command};
 use paseo_core::paths::{looks_like_definite_windows_path, resolve_path_string};
 use paseo_protocol::{
     NonEmptyString, PluginId, PluginIdRequestPayload, PluginListItem, PluginListRequestPayload,
-    PluginListResponsePayload, PluginLogEntry, PluginLogsGetRequestPayload,
-    PluginLogsGetResponsePayload, PluginMutationResponsePayload, PluginRemoveResponsePayload,
+    PluginLogEntry, PluginLogsGetRequestPayload, PluginSourceIdentity,
     PluginSourceInstallRequestPayload, PluginStatus, SessionInboundMessage, SessionOutboundMessage,
 };
 
 use crate::client::new_request_id;
 use crate::commands::daemon_request;
 use crate::home::{GlobalOptions, expand_user_path};
-use crate::output::{CliError, QuietId, output_options, print_json, print_output};
+use crate::output::{CliError, QuietId, print_output, print_table};
 
 pub fn command() -> Command {
     let mut plugin = Command::new("plugin")
@@ -109,6 +108,17 @@ fn required_id(matches: &clap::ArgMatches) -> Result<&str, CliError> {
 }
 
 async fn list(plugin_id: Option<&str>, global: &GlobalOptions) -> Result<(), CliError> {
+    let plugins = match plugin_id {
+        Some(id) => vec![fetch_plugin(id, global).await?],
+        None => fetch_plugins(global).await?,
+    };
+    let value = serde_json::to_value(&plugins).map_err(json_output_error)?;
+    print_output(&value, QuietId::Field("id"), || {
+        print_plugin_table(&plugins)
+    })
+}
+
+async fn fetch_plugins(global: &GlobalOptions) -> Result<Vec<PluginListItem>, CliError> {
     let request_id = new_request_id();
     let message = SessionInboundMessage::PluginList(Box::new(PluginListRequestPayload {
         request_id: request_id.clone(),
@@ -117,27 +127,20 @@ async fn list(plugin_id: Option<&str>, global: &GlobalOptions) -> Result<(), Cli
     let SessionOutboundMessage::PluginListResponse { payload } = response else {
         return Err(unexpected_response("plugin.list.response"));
     };
-    let mut payload: PluginListResponsePayload = *payload;
-    if let Some(plugin_id) = plugin_id {
-        payload
-            .plugins
-            .retain(|plugin| plugin.id.as_str() == plugin_id);
-        if payload.plugins.is_empty() {
-            return Err(CliError::new(
+    Ok(payload.plugins)
+}
+
+async fn fetch_plugin(plugin_id: &str, global: &GlobalOptions) -> Result<PluginListItem, CliError> {
+    fetch_plugins(global)
+        .await?
+        .into_iter()
+        .find(|plugin| plugin.id.as_str() == plugin_id)
+        .ok_or_else(|| {
+            CliError::new(
                 "PLUGIN_NOT_FOUND",
                 format!("Plugin is not configured: {plugin_id}"),
-            ));
-        }
-    }
-    let value = serde_json::to_value(&payload).map_err(json_output_error)?;
-    let ids = payload
-        .plugins
-        .iter()
-        .map(|plugin| plugin.id.as_str().to_owned())
-        .collect();
-    print_output(&value, QuietId::Values(ids), || {
-        print_plugin_table(&payload.plugins);
-    })
+            )
+        })
 }
 
 async fn logs(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
@@ -151,14 +154,15 @@ async fn logs(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
     let SessionOutboundMessage::PluginLogsGetResponse { payload } = response else {
         return Err(unexpected_response("plugin.logs.get.response"));
     };
-    let payload: PluginLogsGetResponsePayload = *payload;
-    if global.json {
-        let value = serde_json::to_value(&payload).map_err(json_output_error)?;
-        print_json(&value)
-    } else {
-        print_log_table(&payload.entries);
-        Ok(())
-    }
+    let entries = payload.entries;
+    let value = serde_json::to_value(&entries).map_err(json_output_error)?;
+    let sequences = entries
+        .iter()
+        .map(|entry| entry.sequence.to_string())
+        .collect();
+    print_output(&value, QuietId::Values(sequences), || {
+        print_log_table(&entries)
+    })
 }
 
 async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
@@ -196,7 +200,7 @@ async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
     let SessionOutboundMessage::PluginSourceInstallResponse { payload } = response else {
         return Err(unexpected_response("plugin.source.install.response"));
     };
-    print_mutation(*payload)
+    print_plugin(&payload.plugin)
 }
 
 #[derive(Clone, Copy)]
@@ -229,37 +233,30 @@ async fn mutate(
         | (Mutation::Reload, SessionOutboundMessage::PluginReloadResponse { payload }) => *payload,
         _ => return Err(unexpected_response("plugin mutation response")),
     };
-    print_mutation(payload)
+    print_plugin(&payload.plugin)
 }
 
 async fn remove(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
-    let plugin_id = validated_plugin_id(plugin_id)?;
-    let plugin_id_text = plugin_id.as_str().to_owned();
+    let mut plugin = fetch_plugin(plugin_id, global).await?;
+    let plugin_id = plugin.id.clone();
     let request_id = new_request_id();
     let message = SessionInboundMessage::PluginRemove(Box::new(PluginIdRequestPayload {
         request_id: request_id.clone(),
         plugin_id,
     }));
     let response = daemon_request(global, message, &request_id).await?;
-    let SessionOutboundMessage::PluginRemoveResponse { payload } = response else {
+    let SessionOutboundMessage::PluginRemoveResponse { .. } = response else {
         return Err(unexpected_response("plugin.remove.response"));
     };
-    let payload: PluginRemoveResponsePayload = *payload;
-    let value = serde_json::to_value(&payload).map_err(json_output_error)?;
-    print_output(
-        &value,
-        QuietId::Values(vec![plugin_id_text.clone()]),
-        || {
-            println!("removed {plugin_id_text}");
-        },
-    )
+    plugin.enabled = false;
+    plugin.status = PluginStatus::Disabled;
+    print_plugin(&plugin)
 }
 
-fn print_mutation(payload: PluginMutationResponsePayload) -> Result<(), CliError> {
-    let value = serde_json::to_value(&payload).map_err(json_output_error)?;
-    let id = payload.plugin.id.as_str().to_owned();
-    print_output(&value, QuietId::Values(vec![id]), || {
-        print_plugin_table(std::slice::from_ref(&payload.plugin));
+fn print_plugin(plugin: &PluginListItem) -> Result<(), CliError> {
+    let value = serde_json::to_value(plugin).map_err(json_output_error)?;
+    print_output(&value, QuietId::Field("id"), || {
+        print_plugin_table(std::slice::from_ref(plugin));
     })
 }
 
@@ -343,52 +340,94 @@ fn unexpected_response(expected: &str) -> CliError {
     )
 }
 
-fn print_plugin_table(plugins: &[PluginListItem]) {
-    if plugins.is_empty() {
-        println!("no plugins configured");
-        return;
+fn format_identity(identity: &PluginSourceIdentity) -> String {
+    let (kind, name, path, registry) = match identity {
+        PluginSourceIdentity::Directory { path } => return path.clone(),
+        PluginSourceIdentity::Git {
+            remote,
+            plugin_path,
+            registry,
+        } => ("git", remote, plugin_path, registry),
+        PluginSourceIdentity::Npm {
+            package_name,
+            plugin_path,
+            registry,
+        } => ("npm", package_name, plugin_path, registry),
+    };
+    if let Some(registry) = registry
+        && let Ok(uri) = registry
+            .url
+            .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+        && let Some(host) = uri.host()
+    {
+        let host = host.to_ascii_lowercase();
+        return match (uri.scheme_str(), uri.port_u16()) {
+            (Some("http"), Some(80)) | (Some("https"), Some(443)) | (_, None) => {
+                format!("{host}/{}", registry.id)
+            }
+            (_, Some(port)) => format!("{host}:{port}/{}", registry.id),
+        };
     }
-    if !output_options().no_headers {
-        println!(
-            "{:<20} {:<10} {:<8} DIRECTORY",
-            "PLUGIN", "STATUS", "ENABLED"
-        );
-    }
-    for plugin in plugins {
-        println!(
-            "{:<20} {:<10} {:<8} {}",
-            plugin.id.as_str(),
-            plugin_status(plugin.status),
-            if plugin.enabled { "yes" } else { "no" },
-            plugin.path
-        );
-        if let Some(error) = plugin.error.as_deref()
-            && !error.is_empty()
-        {
-            println!("  error: {error}");
-        }
+    if path == "." {
+        format!("{kind}:{name}")
+    } else {
+        format!("{kind}:{name}:{path}")
     }
 }
 
+fn print_plugin_table(plugins: &[PluginListItem]) {
+    let rows = plugins
+        .iter()
+        .map(|plugin| {
+            let installation = plugin.installation.as_ref();
+            vec![
+                plugin.id.as_str().to_owned(),
+                plugin_status(plugin.status).to_owned(),
+                if plugin.enabled { "yes" } else { "no" }.to_owned(),
+                "no".to_owned(), // The 0.20.3 protocol omits required.
+                installation
+                    .map(|i| format_identity(&i.identity))
+                    .unwrap_or_else(|| "-".to_owned()),
+                installation
+                    .and_then(|i| i.current_revision.as_deref())
+                    .unwrap_or("-")
+                    .to_owned(),
+                plugin.path.clone(),
+                plugin.error.clone().unwrap_or_default(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    print_table(
+        &[
+            ("PLUGIN", 20),
+            ("STATUS", 10),
+            ("ENABLED", 8),
+            ("REQUIRED", 9),
+            ("SOURCE", 40),
+            ("REVISION", 16),
+            ("DIRECTORY", 40),
+            ("ERROR", 40),
+        ],
+        &rows,
+    );
+}
+
 fn print_log_table(entries: &[PluginLogEntry]) {
-    if entries.is_empty() {
-        println!("no logs");
-        return;
-    }
-    if !output_options().no_headers {
-        println!("{:<24} {:<8} MESSAGE", "TIME", "STREAM");
-    }
-    for entry in entries {
-        println!(
-            "{:<24} {:<8} {}",
-            entry.timestamp,
-            match entry.stream {
-                paseo_protocol::PluginLogStream::Stdout => "stdout",
-                paseo_protocol::PluginLogStream::Stderr => "stderr",
-            },
-            entry.message
-        );
-    }
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            vec![
+                entry.timestamp.to_string(),
+                match entry.stream {
+                    paseo_protocol::PluginLogStream::Stdout => "stdout",
+                    paseo_protocol::PluginLogStream::Stderr => "stderr",
+                }
+                .to_owned(),
+                entry.message.clone(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    print_table(&[("TIME", 24), ("STREAM", 8), ("MESSAGE", 80)], &rows);
 }
 
 fn plugin_status(status: PluginStatus) -> &'static str {

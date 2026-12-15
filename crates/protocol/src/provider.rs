@@ -600,6 +600,265 @@ pub struct ProviderControlsListResponsePayload {
     pub request_id: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProviderInstallationInspection {
+    Installed {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        version: Option<String>,
+    },
+    NotInstalled,
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallation {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub install_url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub update_url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inspection: Option<ProviderInstallationInspection>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub can_update: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProviderInstallationUpdateCheck {
+    Current,
+    Available {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        versions: Option<Vec<String>>,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        message: Option<String>,
+    },
+    Unknown {
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        message: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderInstallationUpdateOutputType {
+    Stdout,
+    Stderr,
+    Message,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdateOutput {
+    pub r#type: ProviderInstallationUpdateOutputType,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ProviderInstallationUpdateOperation {
+    Running {
+        id: String,
+        started_at: String,
+    },
+    Succeeded {
+        id: String,
+        started_at: String,
+        finished_at: String,
+        #[serde(
+            default,
+            deserialize_with = "opt",
+            skip_serializing_if = "Option::is_none"
+        )]
+        message: Option<String>,
+    },
+    Failed {
+        id: String,
+        started_at: String,
+        finished_at: String,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdate {
+    pub operation: ProviderInstallationUpdateOperation,
+    pub output: Vec<ProviderInstallationUpdateOutput>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub truncated: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDiagnosticRequestPayload {
+    pub provider: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDiagnosticResponsePayload {
+    pub provider: String,
+    pub request_id: String,
+    pub diagnostic: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationInspectRequestPayload {
+    pub provider: String,
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refresh: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationInspectResponsePayload {
+    pub provider: String,
+    pub request_id: String,
+    pub installation: RequiredNullable<ProviderInstallation>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationCheckUpdatesRequestPayload {
+    pub provider: String,
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refresh: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationCheckUpdatesResponsePayload {
+    pub provider: String,
+    pub request_id: String,
+    pub update_check: RequiredNullable<ProviderInstallationUpdateCheck>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdateRequestPayload {
+    pub provider: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdateResponsePayload {
+    pub provider: String,
+    pub request_id: String,
+    pub update: RequiredNullable<ProviderInstallationUpdate>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdateSubscribeRequestPayload {
+    pub provider: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdateSubscribeResponsePayload {
+    pub provider: String,
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub update: RequiredNullable<ProviderInstallationUpdate>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdateProgressPayload {
+    pub provider: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub operation: ProviderInstallationUpdateOperation,
+    pub output: Vec<ProviderInstallationUpdateOutput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationUpdateClearedPayload {
+    pub provider: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub operation_id: String,
+}
+
 /// `list_provider_models_request` and `list_provider_modes_request`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

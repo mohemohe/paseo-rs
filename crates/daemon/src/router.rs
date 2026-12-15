@@ -376,6 +376,12 @@ impl SessionContext {
         !self.owned_subscriptions() && caps.project_updates && !caps.explicit_event_subscriptions
     }
 
+    /// Upstream legacyWantsEvent keeps checkout status implicit even when
+    /// other events require explicit subscriptions.
+    pub(crate) fn receives_implicit_checkout_updates(&self) -> bool {
+        !self.owned_subscriptions() && self.has_any_permission(&[DaemonPermission::WorkspaceRead])
+    }
+
     /// Upstream skips `attention_required` stream events for modern and
     /// `selective_agent_timeline` sources; they get `agent_attention_required`.
     pub(crate) fn receives_attention_stream_events(&self) -> bool {
@@ -757,9 +763,16 @@ fn required_permission_for_inbound(
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
         | SessionInboundMessage::SendAgentMessage(_)
+        | SessionInboundMessage::StopBackgroundWork { .. }
         | SessionInboundMessage::ArchiveAgent { .. }
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
+        }
+        SessionInboundMessage::DeleteAgent { .. } => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
+        }
+        SessionInboundMessage::FetchAgentHistory(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::FetchAgents(_)
         | SessionInboundMessage::FetchAgent { .. }
@@ -773,12 +786,17 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE)
         }
         SessionInboundMessage::AgentForkContext { .. }
+        | SessionInboundMessage::ListProviderSubagents { .. }
+        | SessionInboundMessage::FetchProviderSubagentTimeline { .. }
+        | SessionInboundMessage::ListBackgroundWork { .. }
         | SessionInboundMessage::WorkspaceLabelList { .. }
         | SessionInboundMessage::WaitForFinish(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::WorkspaceClearAttention { .. }
+        | SessionInboundMessage::DetachAgent { .. }
         | SessionInboundMessage::UpdateAgent { .. }
+        | SessionInboundMessage::AgentMetadataUpdate(_)
         | SessionInboundMessage::WorkspaceMarkUnread { .. }
         | SessionInboundMessage::ResumeAgent(_)
         | SessionInboundMessage::RefreshAgent(_)
@@ -837,11 +855,20 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProjectIconGet(_)
         | SessionInboundMessage::ProjectIcon(_)
         | SessionInboundMessage::WorkspaceLabelDeleteInspect(_)
+        | SessionInboundMessage::CheckoutRefresh { .. }
+        | SessionInboundMessage::CheckoutDiffGet(_)
+        | SessionInboundMessage::StashList(_)
         | SessionInboundMessage::CheckoutStatus { .. }
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::CheckoutCommit(_)
+        | SessionInboundMessage::CheckoutSwitchBranch(_)
+        | SessionInboundMessage::StashSave(_)
+        | SessionInboundMessage::StashPop(_)
+        | SessionInboundMessage::CheckoutMerge(_)
+        | SessionInboundMessage::CheckoutMergeFromBase(_)
+        | SessionInboundMessage::WorkspaceBaseBranchSet(_)
         | SessionInboundMessage::CheckoutPull { .. }
         | SessionInboundMessage::CheckoutPush { .. }
         | SessionInboundMessage::SetAgentMode(_)
@@ -857,7 +884,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::AgentSkillsGetStatus { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::AgentSkillsReconcile { .. }
+        SessionInboundMessage::ProviderInstallationUpdate(_)
+        | SessionInboundMessage::AgentSkillsReconcile { .. }
         | SessionInboundMessage::AgentSkillsUninstall { .. }
         | SessionInboundMessage::AgentSkillsSaveSelection { .. }
         | SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
@@ -867,7 +895,11 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProviderControlsList(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ListProviderModels(_)
+        SessionInboundMessage::ProviderDiagnostic(_)
+        | SessionInboundMessage::ProviderInstallationInspect(_)
+        | SessionInboundMessage::ProviderInstallationCheckUpdates(_)
+        | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_)
+        | SessionInboundMessage::ListProviderModels(_)
         | SessionInboundMessage::ListProviderModes(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
@@ -881,8 +913,10 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::LegacyAgentCreate(_) => "create_agent_request",
         SessionInboundMessage::AgentCreate(_) => "agent.create.request",
         SessionInboundMessage::WorkspaceCreate(_) => "workspace.create.request",
+        SessionInboundMessage::FetchAgentHistory(_) => "fetch_agent_history_request",
         SessionInboundMessage::FetchAgents(_) => "fetch_agents_request",
         SessionInboundMessage::FetchWorkspace(_) => "fetch_workspace_request",
+        SessionInboundMessage::AgentMetadataUpdate(_) => "agent.metadata.update.request",
         SessionInboundMessage::WorkspaceMetadataUpdate(_) => "workspace.metadata.update.request",
         SessionInboundMessage::WorkspaceLabelUpdate(_) => "workspace.label.update.request",
         SessionInboundMessage::WorkspaceLabelDelete(_) => "workspace.label.delete.request",
@@ -900,6 +934,16 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
+        SessionInboundMessage::ListProviderSubagents { .. } => {
+            "agent.provider_subagents.list.request"
+        }
+        SessionInboundMessage::FetchProviderSubagentTimeline { .. } => {
+            "agent.provider_subagents.timeline.get.request"
+        }
+        SessionInboundMessage::DetachAgent { .. } => "agent.detach.request",
+        SessionInboundMessage::ListBackgroundWork { .. } => "agent.background_work.list.request",
+        SessionInboundMessage::StopBackgroundWork { .. } => "agent.background_work.stop.request",
+        SessionInboundMessage::DeleteAgent { .. } => "delete_agent_request",
         SessionInboundMessage::ArchiveAgent { .. } => "archive_agent_request",
         SessionInboundMessage::UpdateAgent { .. } => "update_agent_request",
         SessionInboundMessage::CancelAgent { .. } => "cancel_agent_request",
@@ -949,6 +993,15 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
         SessionInboundMessage::CheckoutPrStatus { .. } => "checkout_pr_status_request",
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
+        SessionInboundMessage::CheckoutRefresh { .. } => "checkout.refresh.request",
+        SessionInboundMessage::CheckoutSwitchBranch(_) => "checkout_switch_branch_request",
+        SessionInboundMessage::StashSave(_) => "stash_save_request",
+        SessionInboundMessage::StashPop(_) => "stash_pop_request",
+        SessionInboundMessage::StashList(_) => "stash_list_request",
+        SessionInboundMessage::CheckoutMerge(_) => "checkout_merge_request",
+        SessionInboundMessage::CheckoutMergeFromBase(_) => "checkout_merge_from_base_request",
+        SessionInboundMessage::WorkspaceBaseBranchSet(_) => "workspace.base_branch.set.request",
+        SessionInboundMessage::CheckoutDiffGet(_) => "checkout.diff.get.request",
         SessionInboundMessage::CheckoutPull { .. } => "checkout_pull_request",
         SessionInboundMessage::CheckoutPush { .. } => "checkout_push_request",
         SessionInboundMessage::SetAgentMode(_) => "set_agent_mode_request",
@@ -967,6 +1020,19 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         }
         SessionInboundMessage::GetProvidersSnapshot(_) => "get_providers_snapshot_request",
         SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
+        SessionInboundMessage::ProviderDiagnostic(_) => "provider_diagnostic_request",
+        SessionInboundMessage::ProviderInstallationInspect(_) => {
+            "provider.installation.inspect.request"
+        }
+        SessionInboundMessage::ProviderInstallationCheckUpdates(_) => {
+            "provider.installation.check_updates.request"
+        }
+        SessionInboundMessage::ProviderInstallationUpdate(_) => {
+            "provider.installation.update.request"
+        }
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(_) => {
+            "provider.installation.update.subscribe.request"
+        }
         SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
         SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
         SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
@@ -985,14 +1051,22 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::FetchAgentHistory(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::FetchAgents(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::FetchWorkspace(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
-        SessionInboundMessage::ArchiveAgent { request_id, .. }
+        SessionInboundMessage::DeleteAgent { request_id, .. }
+        | SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::ListProviderSubagents { request_id, .. }
+        | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
+        | SessionInboundMessage::DetachAgent { request_id, .. }
+        | SessionInboundMessage::ListBackgroundWork { request_id, .. }
+        | SessionInboundMessage::StopBackgroundWork { request_id, .. }
         | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => {
@@ -1051,6 +1125,15 @@ async fn send_authorization_denied(ctx: &SessionContext, message: &SessionInboun
     .await;
 }
 
+fn installation_result<T>(
+    result: Result<Option<T>, String>,
+) -> (RequiredNullable<T>, RequiredNullable<String>) {
+    match result {
+        Ok(value) => (value.into(), None.into()),
+        Err(error) => (None.into(), Some(error).into()),
+    }
+}
+
 pub(crate) async fn dispatch(
     services: Arc<DaemonServices>,
     ctx: SessionContext,
@@ -1095,6 +1178,21 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::Create(payload))
                 .await;
+        }
+        SessionInboundMessage::DeleteAgent {
+            request_id,
+            agent_id,
+        } => {
+            services
+                .agent
+                .delete_agent(&ctx, request_id, agent_id)
+                .await;
+        }
+        SessionInboundMessage::AgentMetadataUpdate(payload) => {
+            services.agent.update_metadata(&ctx, *payload).await;
+        }
+        SessionInboundMessage::FetchAgentHistory(payload) => {
+            services.agent.fetch_history(&ctx, *payload).await;
         }
         SessionInboundMessage::FetchAgents(payload) => {
             services
@@ -1628,6 +1726,64 @@ pub(crate) async fn dispatch(
                 .handle_pr_status_request(&ctx, cwd, request_id)
                 .await;
         }
+        SessionInboundMessage::CheckoutRefresh { cwd, request_id } => {
+            services
+                .workspace
+                .git()
+                .handle_refresh(&ctx, cwd, request_id)
+                .await;
+        }
+        SessionInboundMessage::CheckoutSwitchBranch(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_switch(&ctx, *payload, services.workspace.update_publisher())
+                .await;
+        }
+        SessionInboundMessage::StashList(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_stash_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::CheckoutDiffGet(payload) => {
+            services.workspace.git().handle_diff(&ctx, *payload).await;
+        }
+        SessionInboundMessage::StashSave(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::StashSave(payload))
+                .await;
+        }
+        SessionInboundMessage::StashPop(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::StashPop(payload))
+                .await;
+        }
+        SessionInboundMessage::CheckoutMerge(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::Merge(payload))
+                .await;
+        }
+        SessionInboundMessage::CheckoutMergeFromBase(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::MergeFromBase(payload))
+                .await;
+        }
+        SessionInboundMessage::WorkspaceBaseBranchSet(payload) => {
+            services
+                .workspace
+                .handle_base_branch_set(&ctx, *payload)
+                .await;
+        }
         SessionInboundMessage::CheckoutCommit(payload) => {
             services
                 .workspace
@@ -1708,6 +1864,101 @@ pub(crate) async fn dispatch(
                 .handle(&ctx, AgentRequest::ProviderControls(payload))
                 .await;
         }
+        SessionInboundMessage::ProviderDiagnostic(request) => {
+            match services
+                .provider_installation
+                .diagnostic(&services.agent, &request.provider)
+                .await
+            {
+                Ok(diagnostic) => {
+                    ctx.send_session(SessionOutboundMessage::ProviderDiagnosticResponse {
+                        payload: Box::new(paseo_protocol::ProviderDiagnosticResponsePayload {
+                            provider: request.provider,
+                            request_id: request.request_id,
+                            diagnostic,
+                        }),
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    ctx.send_rpc_error(
+                        request.request_id,
+                        Some("provider_diagnostic_request".to_owned()),
+                        format!("Failed to get provider diagnostic: {error}"),
+                        Some("provider_diagnostic_failed".to_owned()),
+                    )
+                    .await;
+                }
+            }
+        }
+        SessionInboundMessage::ProviderInstallationInspect(request) => {
+            let result = services
+                .provider_installation
+                .inspect(
+                    &services.agent,
+                    &request.provider,
+                    request.refresh.unwrap_or_default(),
+                )
+                .await;
+            let (installation, error) = installation_result(result);
+            ctx.send_session(
+                SessionOutboundMessage::ProviderInstallationInspectResponse {
+                    payload: Box::new(paseo_protocol::ProviderInstallationInspectResponsePayload {
+                        provider: request.provider,
+                        request_id: request.request_id,
+                        installation,
+                        error,
+                    }),
+                },
+            )
+            .await;
+        }
+        SessionInboundMessage::ProviderInstallationCheckUpdates(request) => {
+            let result = services
+                .provider_installation
+                .check_updates(
+                    &services.agent,
+                    &request.provider,
+                    request.refresh.unwrap_or_default(),
+                )
+                .await;
+            let (update_check, error) = installation_result(result);
+            ctx.send_session(
+                SessionOutboundMessage::ProviderInstallationCheckUpdatesResponse {
+                    payload: Box::new(
+                        paseo_protocol::ProviderInstallationCheckUpdatesResponsePayload {
+                            provider: request.provider,
+                            request_id: request.request_id,
+                            update_check,
+                            error,
+                        },
+                    ),
+                },
+            )
+            .await;
+        }
+        SessionInboundMessage::ProviderInstallationUpdate(request) => {
+            let result = services
+                .provider_installation
+                .update(&services.agent, &request.provider)
+                .await;
+            let (update, error) = installation_result(result);
+            ctx.send_session(SessionOutboundMessage::ProviderInstallationUpdateResponse {
+                payload: Box::new(paseo_protocol::ProviderInstallationUpdateResponsePayload {
+                    provider: request.provider,
+                    request_id: request.request_id,
+                    update,
+                    error,
+                }),
+            })
+            .await;
+        }
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(request) => {
+            services
+                .provider_installation
+                .subscribe(&ctx, *request)
+                .await;
+        }
         SessionInboundMessage::ListProviderModels(payload) => {
             services
                 .agent
@@ -1727,6 +1978,68 @@ pub(crate) async fn dispatch(
                 payload: Box::new(payload),
             })
             .await;
+        }
+        SessionInboundMessage::ListProviderSubagents {
+            request_id,
+            parent_agent_id,
+        } => {
+            ctx.send_session(
+                services
+                    .agent
+                    .list_children(request_id, parent_agent_id)
+                    .await,
+            )
+            .await;
+        }
+        SessionInboundMessage::FetchProviderSubagentTimeline {
+            request_id,
+            parent_agent_id,
+            subagent_id,
+            direction,
+            cursor,
+            limit,
+        } => {
+            ctx.send_session(
+                services
+                    .agent
+                    .child_timeline(
+                        request_id,
+                        parent_agent_id,
+                        subagent_id,
+                        direction,
+                        cursor,
+                        limit,
+                    )
+                    .await,
+            )
+            .await;
+        }
+        SessionInboundMessage::DetachAgent {
+            request_id,
+            agent_id,
+        } => {
+            ctx.send_session(services.agent.detach(request_id, agent_id).await)
+                .await;
+        }
+        SessionInboundMessage::ListBackgroundWork {
+            request_id,
+            agent_id,
+        } => {
+            services
+                .agent
+                .handle_list_background_work(&ctx, request_id, agent_id)
+                .await
+        }
+        SessionInboundMessage::StopBackgroundWork {
+            request_id,
+            agent_id,
+            item_id,
+            stop_token,
+        } => {
+            services
+                .agent
+                .handle_stop_background_work(&ctx, request_id, agent_id, item_id, stop_token)
+                .await
         }
         // An authorized upload is begun by the connection's read loop, ahead of its frames.
         SessionInboundMessage::FileUpload(_) => {}
@@ -1855,6 +2168,55 @@ mod subscription_ownership_tests {
 
     fn noop_release() -> SubscriptionReleaseHandle {
         Box::new(|| -> SubscriptionReleaseFuture { Box::pin(async {}) })
+    }
+
+    #[test]
+    fn provider_work_permissions_are_scoped_per_operation() {
+        let scoped = |permission| {
+            let ctx = test_context(true);
+            ctx.set_effective_permissions(vec![permission]);
+            ctx
+        };
+        let hub = scoped(DaemonPermission::HubExecute);
+        let reader = scoped(DaemonPermission::WorkspaceRead);
+        let writer = scoped(DaemonPermission::WorkspaceWrite);
+        for request in [
+            SessionInboundMessage::ListProviderSubagents {
+                request_id: "list".into(),
+                parent_agent_id: "a".into(),
+            },
+            SessionInboundMessage::FetchProviderSubagentTimeline {
+                request_id: "timeline".into(),
+                parent_agent_id: "a".into(),
+                subagent_id: "b".into(),
+                direction: None,
+                cursor: None,
+                limit: None,
+            },
+            SessionInboundMessage::ListBackgroundWork {
+                request_id: "background".into(),
+                agent_id: "a".into(),
+            },
+        ] {
+            assert!(reader.allows_inbound(&request));
+            assert!(!hub.allows_inbound(&request));
+        }
+        let detach = SessionInboundMessage::DetachAgent {
+            request_id: "detach".into(),
+            agent_id: "a".into(),
+        };
+        assert!(writer.allows_inbound(&detach));
+        assert!(!reader.allows_inbound(&detach));
+        assert!(!hub.allows_inbound(&detach));
+        let stop = SessionInboundMessage::StopBackgroundWork {
+            request_id: "stop".into(),
+            agent_id: "a".into(),
+            item_id: "i".into(),
+            stop_token: "t".into(),
+        };
+        assert!(writer.allows_inbound(&stop));
+        assert!(hub.allows_inbound(&stop));
+        assert!(!reader.allows_inbound(&stop));
     }
 
     #[tokio::test]

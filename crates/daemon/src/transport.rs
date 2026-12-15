@@ -32,6 +32,7 @@ use crate::router::{
     outbound_channel,
 };
 use crate::services::DaemonServices;
+use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
@@ -248,6 +249,7 @@ async fn teardown_daemon(runtime: Arc<DaemonRuntime>) {
 
 async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     let _ = runtime.shutdown_tx.send_replace(true);
+    runtime.services.provider_installation.shutdown().await;
 
     let (accept_task, heartbeat) = {
         let mut tasks = runtime.tasks.lock().await;
@@ -313,6 +315,7 @@ pub async fn start_daemon_with_hello_timeout(
         None,
         DaemonIntegrations::default(),
         std::env::home_dir(),
+        ProviderInstallationService::default(),
     )
     .await
 }
@@ -331,6 +334,7 @@ pub async fn start_daemon_with_integrations(
         None,
         integrations,
         std::env::home_dir(),
+        ProviderInstallationService::default(),
     )
     .await
 }
@@ -347,6 +351,7 @@ pub async fn start_daemon_with_pid_lock_heartbeat_interval(
         None,
         DaemonIntegrations::default(),
         std::env::home_dir(),
+        ProviderInstallationService::default(),
     )
     .await
 }
@@ -363,11 +368,30 @@ pub async fn start_daemon_with_websocket_size_limit(
         Some(max_websocket_bytes),
         DaemonIntegrations::default(),
         std::env::home_dir(),
+        ProviderInstallationService::default(),
     )
     .await
 }
 
 impl DaemonConfig {
+    /// Inject release metadata without contacting the Claude or Homebrew servers.
+    #[doc(hidden)]
+    pub async fn start_with_release_fetcher(
+        self,
+        fetcher: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Result<DaemonHandle, DaemonError> {
+        start_daemon_with_options(
+            self,
+            HELLO_TIMEOUT,
+            None,
+            None,
+            DaemonIntegrations::default(),
+            std::env::home_dir(),
+            ProviderInstallationService::with_fetcher(fetcher),
+        )
+        .await
+    }
+
     /// Inject the user home separately from PASEO_HOME for isolated skill installations.
     #[doc(hidden)]
     pub async fn start_with_skills_home(self, home: PathBuf) -> Result<DaemonHandle, DaemonError> {
@@ -378,6 +402,7 @@ impl DaemonConfig {
             None,
             DaemonIntegrations::default(),
             Some(home),
+            ProviderInstallationService::default(),
         )
         .await
     }
@@ -390,6 +415,7 @@ async fn start_daemon_with_options(
     max_websocket_bytes: Option<usize>,
     integrations: DaemonIntegrations,
     skills_home: Option<PathBuf>,
+    provider_installation: ProviderInstallationService,
 ) -> Result<DaemonHandle, DaemonError> {
     let bind_addr = parse_loopback_tcp_listen(&config.listen)?;
     let home = config.paseo_home.clone();
@@ -422,7 +448,12 @@ async fn start_daemon_with_options(
     // Recover the two label files before advertising readiness or accepting clients.
     let service_home = home.clone();
     let startup = tokio::task::spawn_blocking(move || {
-        let services = DaemonServices::new(service_home, integrations, skills_home);
+        let services = DaemonServices::new(
+            service_home,
+            integrations,
+            skills_home,
+            provider_installation,
+        );
         services
             .workspace
             .check_labels()
@@ -867,6 +898,12 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("agentDetach".to_owned(), Value::Bool(true)),
+            ("providerSubagents".to_owned(), Value::Bool(true)),
+            ("providerSubagentNesting".to_owned(), Value::Bool(true)),
+            ("agentBackgroundWork".to_owned(), Value::Bool(true)),
+            ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
+            ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
             (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
             (
                 SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
@@ -884,17 +921,26 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("projectCustomIcon".to_owned(), Value::Bool(true)),
             ("projectRemove".to_owned(), Value::Bool(true)),
             (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
+            ("workspaceBaseBranch".to_owned(), Value::Bool(true)),
+            ("checkoutRefresh".to_owned(), Value::Bool(true)),
+            ("checkoutCommitPaths".to_owned(), Value::Bool(true)),
             ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
             ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
             ("workspaceLabels".to_owned(), Value::Bool(true)),
             ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
             ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
+            ("creationLifecycle".to_owned(), Value::Bool(true)),
+            ("entityMetadata".to_owned(), Value::Bool(true)),
+            ("directorySync".to_owned(), Value::Bool(true)),
+            ("agentHistorySearch".to_owned(), Value::Bool(true)),
+            ("archivedAgentsFilter".to_owned(), Value::Bool(true)),
             ("agentMessageProvenance".to_owned(), Value::Bool(true)),
             ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
             ("agentForkContext".to_owned(), Value::Bool(true)),
             ("agentForkContextCursor".to_owned(), Value::Bool(true)),
             // Upstream's agent composer: the provider catalogue, per-agent config changes,
             // option controls and uploaded image attachments (websocket-server.ts features).
+            ("providerInstallation".to_owned(), Value::Bool(true)),
             (PROVIDERS_SNAPSHOT_FEATURE.to_owned(), Value::Bool(true)),
             (AGENT_THINKING_UPDATE_FEATURE.to_owned(), Value::Bool(true)),
             (AGENT_CONFIG_APPLY_FEATURE.to_owned(), Value::Bool(true)),
@@ -1335,11 +1381,20 @@ async fn handle_text_message(
                 effective_permissions(server_info, session_permissions.as_deref());
             let server_info = encode_server_info(server_info, &negotiated_permissions);
             ctx.set_effective_permissions(negotiated_permissions);
+            // Queue server_info before a concurrent observer can send this
+            // connection its initial checkout snapshot.
+            if !outbound.send_text(server_info).await {
+                return false;
+            }
+            let checkout = ctx.receives_implicit_checkout_updates();
             // All legacy sockets receive plugin statuses without subscribing.
-            if !ctx.owned_subscriptions() {
+            if !ctx.owned_subscriptions() || ctx.receives_implicit_project_updates() || checkout {
                 services.events.register(ctx);
             }
-            outbound.send_text(server_info).await
+            if checkout {
+                services.workspace.kick_observer();
+            }
+            true
         }
         Ok(WSInboundMessage::Ping) => {
             if !connection.helloed {
@@ -1503,6 +1558,19 @@ mod tests {
     use super::*;
     use crate::router::iso8601_utc_from_unix_ms;
     use std::fs;
+
+    #[test]
+    fn server_advertises_nested_provider_subagents() {
+        let info = build_server_info(&StartupLock {
+            lock_started_at: String::new(),
+            server_id: "test".into(),
+            hostname: "localhost".into(),
+            desktop_managed: false,
+        });
+        let features = info.features.unwrap();
+        assert_eq!(features["providerSubagents"], true);
+        assert_eq!(features["providerSubagentNesting"], true);
+    }
 
     #[test]
     fn agent_send_negotiates_provenance_and_active_turn_behaviors() {

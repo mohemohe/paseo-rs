@@ -9,8 +9,8 @@ This is not a drop-in replacement for upstream Paseo. Compatibility is limited t
 The MVP vertical slice for macOS contains:
 
 - a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login (see [External tools and accounts](#external-tools-and-accounts));
-- the `paseo-rs` CLI for daemon, project, workspace, agent, and plugin operations;
-- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and commit/pull/push, a timeline with Markdown replies, collapsible Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
+- the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, and plugin operations;
+- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a timeline with Markdown replies, collapsible Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
 - daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugin RPCs support subscriptions and binary results and events.
@@ -124,14 +124,16 @@ Open a project's ⋮ menu to open its folder, rename the project, change its ico
 
 Right-click a workspace or open its ⋮ menu to rename it, pin it, change its read state, assign or create labels, copy the path or branch, or open the folder in Finder on a local host. The daemon also supports renaming, recoloring and deleting labels through its API. Choose 選択 to archive multiple rows. Shift-click selects a range. The desktop checks worktrees for uncommitted changes and unpushed commits before archiving. The 元に戻す action lasts six seconds on supported hosts. The Rust daemon leaves checkouts it doesn’t own and those containing nested linked worktrees in place. If archive removes a Paseo-owned worktree, undo recreates it from the saved branch or pinned commit and verifies the checkout’s identity. **Undo cannot recover discarded edits or deleted ignored files.**
 
+Click a PR or merge request number in the sidebar to open it in your browser. The header’s Git menu offers commit, pull, push, pull-and-push, local merge and update from base as applicable. On hosts that support them, you can also refresh status manually and choose which files to commit. Leave the message blank to ask the Rust daemon to generate one.
+
 Expand Thinking to read reasoning supplied by the provider. Hover over the chart in a finished turn to see its statistics. Choose メッセージをフォーク to start a draft in a new tab or workspace with a chat history attachment. Sending creates the new agent. Drafts become agent tabs in place, and title changes and completed turns preserve tab order.
 
 ### External tools and accounts
 
 The daemon, including the in-process daemon the desktop starts, uses tools and logins already on your machine:
 
-- `git` reads each workspace's branch, diff and ahead/behind counts, and runs commit, pull and push when you ask for them.
-- For GitHub checkouts it runs the `gh` CLI (`gh api user`, `gh pr view`, `gh pr list`, `gh api repos/.../pulls`) with your `gh` login to show the PR and its CI checks. Without `gh`, or without a login, workspaces simply show no PR.
+- The daemon watches checkouts for changes and polls as a fallback. It uses `git` to read status and diffs and to run checkout actions. With a blank commit message, it sends file names and diff context to Claude Code and falls back to `Update files` if generation fails. Enter a message to skip generation.
+- The daemon uses `ssh -G` to resolve SSH aliases and your host’s `gh` or `glab` login to show GitHub pull requests and checks or GitLab merge requests and pipelines. This includes GitHub Enterprise and self-managed GitLab.
 - For the usage meters it reads the Claude Code login, from the macOS Keychain item `Claude Code-credentials` or from `~/.claude/.credentials.json`, and sends that token with `curl` to `https://api.anthropic.com/api/oauth/usage`. The Keychain read can raise a macOS permission prompt. To turn usage off, set `daemon.usage.enabled` to `false` in `config.json`.
 
 See [`docs/compatibility.md`](docs/compatibility.md) for the details.
@@ -159,20 +161,35 @@ Global options (accepted at any subcommand level):
 - `--host <host:port>`: connect directly to a daemon endpoint (`PASEO_HOST` is also read; `--home`/`--host` and `PASEO_HOME`/`PASEO_HOST` cannot be combined)
 - `-o` / `--format table|json|yaml` selects the output format. Tables (the default) widen to fit cells without truncation, as upstream does.
 - `--json` overrides `--format`.
-- `-q` / `--quiet` prints only IDs on success, one per line (`agent ls` uses the first seven characters), regardless of format.
+- `-q` / `--quiet` prints only IDs for commands with ID output, one per line (`agent ls` uses the first seven characters), regardless of format.
 - `--no-headers` hides table headers.
 
-Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait` and `stop`):
+Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `inspect`, `logs` and `attach`):
 
 - `daemon run [--listen <host:port>]` (`--listen` overrides `PASEO_LISTEN`, `config.json` `daemon.listen`, and `127.0.0.1:${PORT:-6767}`), `daemon status`
 - `project ls`
 - `workspace create [path]` (also `--path`, `--title`, `--project`, `--background`/`--no-background`, and `--isolation local|worktree` with the worktree options `--mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge`), `workspace ls [--background]`, `workspace rename <workspace-id> <title>`, `workspace rename <workspace-id> --reset` (restore the derived name)
-- `agent ls [-g|--global]`
+- `agent ls [-g|--global] [-a|--all] [--background] [--label <key=value>] [--thinking <id>]`
 - `agent run <prompt> [--cwd <path>] [--title <title>] [--mode <mode>] [--provider claude] [--model <model>] [--thinking <id>] [--env <key=value>] [--label <key=value>] [--image <path>] [--workspace <id>] [--no-wait] [--wait-timeout <duration>]`, plus `--new-workspace local|worktree` with `--worktree-mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge` to create a workspace first and start the agent in it
 - `agent send <id> (<prompt> | --prompt <text> | --prompt-file <path>) [--image <path>] [--behavior queue|steer|interrupt] [--no-wait] [--timeout <duration>]`
 - `agent reload <id>`
-- `agent stop <id>`, `agent wait <id> [--timeout <duration>]`
+- `agent inspect <id>`, `agent open <id> [--server <server-id>]`
+- `agent logs <id> [-f|--follow] [--tail <n>] [--filter tools|text|errors|permissions] [--since <timestamp>]`, `agent attach <id>`
+- `agent mode <id> (<mode> | --list)`, `agent update <id> [--name <name>] [--thinking <id>] [--label <key=value>]`
+- `agent stop (<id> | --all | --cwd <path>)`, `agent wait <id> [--timeout <duration>]`
+- `permit ls`, `permit allow <agent> (<request-id> | --all) [--input <json>]`, `permit deny <agent> (<request-id> | --all) [--message <text>] [--interrupt]`
+- `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
 - `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
+
+`agent ls` lists active agents across directories without filtering by the current directory. `--global` drops the active scope. `--background` includes background agents and agents in background workspaces. `--all` also includes archived agents. Both inclusion flags require the host feature `backgroundWorkspaces`. JSON rows include `background` and, when supplied, `backgroundWork` and `waitingOn`.
+
+`agent stop --all` interrupts running, unarchived agents. `--cwd <path>` targets that directory and its descendants. Check `stoppedCount` and `agentIds` in JSON output. Individual interrupt failures print warnings and can still yield exit 0.
+
+`agent logs --json` returns `agentId` and `items`. With `--follow` it emits one JSON item per line. `agent attach` streams text. Ctrl-C detaches without stopping the agent. `agent open` launches a Paseo Desktop link. With `--server`, supply the full agent ID because the CLI skips daemon lookup.
+
+`permit ls` lists pending requests. `--all` on allow or deny applies only to the named agent. `provider diagnostic --json` returns `provider` and `diagnostic`.
+
+`plugin ls` (even with an ID) and `plugin logs` return JSON arrays. Plugin changes return a single plugin object. `plugin remove` returns the removed plugin with `enabled: false` and `status: "disabled"`.
 
 You can repeat `--env`, `--label` and `--image`. For `agent run`, choose either an existing workspace with `--workspace <id>` or a new one with `--new-workspace`. The hidden `--worktree <name>` creates a worktree workspace. Other hidden aliases are `--name` for `--title`, `--timeout` for `--wait-timeout`, and `--detach` or the deprecated `-d` / `--background` for `--no-wait`.
 

@@ -28,3 +28,7 @@ pub use types::{
     PluginUiDiagnosticKind, PluginUiEvent, RpcEventSink, RpcInvocation, RpcOutput,
     RpcSubscriptionEvent, WorkspacePanelContribution,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

@@ -68,7 +68,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
 /// blocks rendering on network, agent, daemon, or plugin work.
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
-        return false;
+        return sidebar_actions::poll_history(state, tx);
     }
     let mut changed = composer::drain_picked_files(state);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
@@ -100,6 +100,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
                 state.permission_responses.clear();
+                state.clear_tracks();
                 state.bridge_events = None;
                 composer::fail_in_flight(state, STOPPED);
                 state.fail_in_flight_plugin_requests(
@@ -118,11 +119,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             _ => None,
         };
         match event {
+            BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
+                agent_history_search,
+                archived_agents_filter,
                 server_id,
                 endpoint,
             } => {
                 state.connect_layout(&server_id, &endpoint);
+                state.history_controls.search_supported = agent_history_search;
+                state.row_actions.archived_agents_filter = archived_agents_filter;
             }
             BridgeEvent::ServerInfo(info) => crate::state::apply_server_info(state, info),
             BridgeEvent::DaemonRestart(result) => {
@@ -167,6 +173,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     _ => None,
                 };
                 state.permission_responses.clear();
+                state.clear_tracks();
                 state.connection = status;
                 if !connected {
                     state.confirm_restart = false;
@@ -197,10 +204,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if state.replace_live_workspaces(workspaces) {
                     state.notify_selected_agent();
                 }
+                state.reconcile_track_menu();
                 crate::sidebar_rows::reconcile(state);
                 crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
                 composer::select_pending_agent(state);
+                sidebar_actions::reconcile_history_open(state, None);
                 composer::ensure_draft_controls(state);
                 state.notify_plugin_workspace();
             }
@@ -223,11 +232,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::WorkspaceCreateFailed { message } => {
                 sidebar_actions::workspace_create_failed(state, message);
             }
-            BridgeEvent::History { entries } => {
-                sidebar_actions::finish_history(state, Ok(entries));
-            }
-            BridgeEvent::HistoryFailed { message } => {
-                sidebar_actions::finish_history(state, Err(message));
+            BridgeEvent::History {
+                request_id,
+                entries,
+                next,
+            } => sidebar_actions::finish_history(state, &request_id, entries, next),
+            BridgeEvent::HistoryFailed {
+                request_id,
+                message,
+            } => sidebar_actions::history_failed(state, &request_id, message),
+            BridgeEvent::HistoryRefreshed { request_id } => {
+                sidebar_actions::reconcile_history_open(state, Some(&request_id))
             }
             BridgeEvent::UsageReports { reports } => {
                 state.usage_reports = reports;
@@ -235,6 +250,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::UsageFailed { message } => {
                 state.usage_error = Some(message);
+            }
+            BridgeEvent::CommitDiff { request_id, result } => {
+                crate::commit::receive(state, &request_id, result);
             }
             BridgeEvent::GitActionFinished {
                 workspace_id,
@@ -452,6 +470,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= poll_editors(state, tx);
+    // Apply queued directory updates before expiring pending history opens.
+    changed |= sidebar_actions::poll_history(state, tx);
     if stick_timeline_to_bottom {
         tx.scroll_to_bottom("timeline-scroll");
     }
@@ -539,18 +559,24 @@ fn poll_editors(state: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-/// While the selected agent's turn runs from a prompt whose time is known, redraws the working
-/// indicator's elapsed time each second, as upstream's `LiveElapsed` ticks.
-fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
-    let timed = state.selected_agent().is_some_and(|agent| {
-        agent.turn_running()
-            && agent
-                .timeline
-                .iter()
-                .rev()
-                .find(|row| row.kind == crate::state::TimelineKind::User)
-                .is_some_and(|row| row.timestamp.is_some())
-    });
+/// Redraw elapsed time for the visible timeline or background work popover.
+pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
+    let has_prompt_time = |rows: &[crate::state::TimelineEntry]| {
+        rows.iter()
+            .rev()
+            .find(|row| row.kind == crate::state::TimelineKind::User)
+            .is_some_and(|row| row.timestamp.is_some())
+    };
+    let timed = (state.open_menu == Some(crate::state::ShellMenu::BackgroundWork)
+        && state.work_count() > 0)
+        || match state.child_timeline() {
+            Some(child) => {
+                child.status.eq_ignore_ascii_case("running") && has_prompt_time(&child.entries)
+            }
+            None => state
+                .selected_agent()
+                .is_some_and(|agent| agent.turn_running() && has_prompt_time(&agent.timeline)),
+        };
     if !timed {
         return false;
     }

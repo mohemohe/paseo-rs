@@ -56,6 +56,7 @@ pub(crate) struct WorktreeRequest {
     pub title: Option<String>,
     pub metadata: Option<EntityMetadata>,
     pub background: bool,
+    pub parent_workspace_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -357,6 +358,7 @@ fn register_worktree_workspace(
         .filter(|title| !title.is_empty())
         .map(str::to_owned);
     record.background = request.background;
+    record.parent_workspace_id = request.parent_workspace_id.clone();
     if let Some(metadata) = &request.metadata {
         let patch: paseo_core::registry::JsonObject = metadata
             .iter()
@@ -487,7 +489,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> io::Result<Output> {
     crate::services::process::run_bounded_raw("git", args, cwd, WORKTREE_GIT_TIMEOUT)
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let output = run_git(cwd, args)?;
     if !output.status.success() {
         return Err(io::Error::other(
@@ -571,7 +573,7 @@ impl RefSnapshot {
             .cloned()
     }
 
-    fn remote_for_branch(&self, branch: &str) -> Option<String> {
+    pub(super) fn remote_for_branch(&self, branch: &str) -> Option<String> {
         let cached = |remote: &str| {
             let reference = format!("refs/remotes/{remote}/{branch}");
             self.refs.contains(&reference).then_some(reference)
@@ -758,6 +760,7 @@ mod tests {
             title: None,
             metadata: None,
             background: false,
+            parent_workspace_id: None,
         }
     }
 
@@ -1165,6 +1168,7 @@ mod tests {
             title: None,
             metadata: None,
             background: false,
+            parent_workspace_id: None,
         };
         let error =
             resolve_creation_intent(Path::new("/"), &request).expect_err("checkout needs a branch");

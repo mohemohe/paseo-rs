@@ -16,7 +16,7 @@ fn host_exits_on_stdin_eof_while_js_is_busy() {
         "#,
     );
     let bundle = RuntimePluginBundle::from_compiled(&compiled).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+    let mut child = Command::new(plugin_host())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -66,7 +66,7 @@ fn host_streams_each_awaited_push_before_the_handler_resumes() {
         "#,
     );
     let bundle = RuntimePluginBundle::from_compiled(&compiled).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+    let mut child = Command::new(plugin_host())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

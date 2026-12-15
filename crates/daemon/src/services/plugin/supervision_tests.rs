@@ -142,7 +142,7 @@ async fn killed_child_logs_before_rejecting_pending_then_serves_rpc_again() {
 #[tokio::test]
 async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement() {
     let controller = controller();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subscriptions");
+    let fixture = crate::test_paths::manifest_dir().join("tests/fixtures/subscriptions");
     controller.start(ID, &fixture).await.unwrap();
     let pid = process(&controller).pid().unwrap();
     let (sink, events) = Events::channel(1024);
@@ -271,7 +271,7 @@ async fn shutdown_kills_and_reaps_busy_process_before_replacement() {
 #[tokio::test]
 async fn queue_overflow_releases_worker_before_session_drains_events() {
     let controller = controller();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subscriptions");
+    let fixture = crate::test_paths::manifest_dir().join("tests/fixtures/subscriptions");
     controller.start(ID, &fixture).await.unwrap();
     // "mixed" consumes seven JSON bytes, then the three binary bytes overflow.
     let (sink, mut events) = Events::channel(9);

@@ -1,9 +1,12 @@
+mod background;
 mod catalog;
+mod children;
 mod config;
 mod directory;
 mod fork_context;
 mod history;
 mod prompt;
+mod provider_work;
 mod queue_recovery;
 mod resume;
 mod turn_metrics;
@@ -71,8 +74,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::workspace::WorkspaceUpdatePublisher;
 use super::workspace::worktree as workspace_worktree;
+use super::workspace::{WorkspaceAgentReceipt, WorkspaceUpdatePublisher};
 use crate::router::{OutboundSender, OwnedSubscriptionIds, SessionContext, iso8601_utc_now};
 
 /// Upstream `delivery.begin("timelines", ...)` family (also the legacy slot).
@@ -161,6 +164,25 @@ fn default_agent_resumer() -> AgentResumer {
     })
 }
 
+pub(super) struct AgentLaunch {
+    pub(super) snapshot: AgentSnapshot,
+    pub(super) prompt_started: bool,
+}
+
+pub(super) struct AgentLaunchError {
+    pub(super) message: String,
+    pub(super) code: &'static str,
+}
+
+impl From<String> for AgentLaunchError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: "unknown",
+        }
+    }
+}
+
 struct AgentServiceInner {
     paseo_home: PathBuf,
     claude_executable: Option<PathBuf>,
@@ -169,6 +191,8 @@ struct AgentServiceInner {
     workspaces: WorkspaceRegistry,
     /// Publishes newly registered workspaces and agent state changes.
     workspace_updates: WorkspaceUpdatePublisher,
+    // Serialize publication through outbound enqueue, without holding state during I/O.
+    directory_publication: Mutex<()>,
     state: Mutex<AgentServiceState>,
     sessions: Mutex<HashMap<String, AgentSessionHandle>>,
     resume: AgentResumer,
@@ -265,10 +289,16 @@ struct DispatchBoundary {
 }
 
 enum SessionCommand {
+    StopTask {
+        item_id: String,
+        stop_token: String,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
     Archive,
     SendPrompt {
         prompt: prompt::AgentPrompt,
         behavior: AgentActiveTurnBehavior,
+        session_mode: Option<String>,
         queue_stop_generation: u64,
         before_dispatch: Option<DispatchBoundary>,
         respond: oneshot::Sender<Result<(), String>>,
@@ -299,8 +329,18 @@ enum SessionCommand {
     },
 }
 
+enum AutoArchiveTarget {
+    Agent,
+    Worktree(String),
+}
+
 #[derive(Default)]
 struct AgentServiceState {
+    children: children::Children,
+    // Managed-agent usage survives provider teardown, but is not written to disk.
+    last_usage: HashMap<String, paseo_protocol::AgentUsage>,
+    // One-shot registrations survive a provider relaunch, but not daemon restart.
+    auto_archive: HashMap<String, AutoArchiveTarget>,
     subscribers: HashMap<String, AgentSubscriber>,
     observers: HashMap<u64, AgentStreamObserver>,
     agent_event_connections: HashMap<u64, AgentEventConnection>,
@@ -361,6 +401,8 @@ struct AgentSubscriber {
     /// Whether the directory subscriber also stands in for upstream's implicit delivery.
     implicit: ImplicitAgentDelivery,
     filter: Arc<DirectoryFilter>,
+    sync_generation: Option<String>,
+    last_sequence: u64,
     /// A paginated snapshot may omit agents the client already holds.
     delivered: Option<HashSet<String>>,
     /// `Some` until the subscription's `fetch_agents_response` is sent: the `agent_update`s
@@ -371,18 +413,20 @@ struct AgentSubscriber {
 
 /// An `agent_update` held back while its subscription bootstraps.
 struct PendingAgentUpdate {
+    seq: Option<u64>,
     agent_id: String,
+    deleted: bool,
     /// Removals don't carry an agent snapshot.
     updated_at: Option<String>,
     frame: String,
 }
 
 impl PendingAgentUpdate {
-    /// Never send a removal for an agent this subscription did not see.
+    /// Filter exits only affect prior recipients. Permanent deletion goes to everyone.
     fn track(&self, delivered: &mut Option<HashSet<String>>) -> bool {
         let Some(ids) = delivered else { return true };
         if self.updated_at.is_none() {
-            return ids.remove(&self.agent_id);
+            return ids.remove(&self.agent_id) || self.deleted;
         }
         ids.insert(self.agent_id.clone());
         true
@@ -416,8 +460,9 @@ struct LiveAgentState {
     /// A config change needs the Claude process relaunched before the next prompt (upstream
     /// `queryRestartNeeded`).
     restart_needed: bool,
-    /// The latest turn's token usage (upstream `ManagedAgent.lastUsage`, kept in memory only).
-    last_usage: Option<paseo_protocol::AgentUsage>,
+    background: background::Inventory,
+    mode: Option<RequiredNullable<String>>,
+    modes: Vec<paseo_protocol::AgentMode>,
 }
 
 #[derive(Clone)]
@@ -453,6 +498,7 @@ impl AgentService {
                 workspace_updates,
                 paseo_home,
                 claude_executable,
+                directory_publication: Mutex::new(()),
                 state: Mutex::new(AgentServiceState::default()),
                 sessions: Mutex::new(HashMap::new()),
                 resume: default_agent_resumer(),
@@ -667,43 +713,70 @@ impl AgentService {
             return;
         }
 
-        if let Err(error) = validate_create_request_supported(&request) {
+        let validation = match reply {
+            AgentCreateReplyKind::Modern => validate_public_create(&request),
+            AgentCreateReplyKind::Legacy => validate_create_request_supported(&request),
+        };
+        if let Err(error) = validation {
             self.send_create_error_for_reply(ctx, &request_id, error, reply)
                 .await;
             return;
         }
 
-        match self.create_agent(request).await {
-            Ok(snapshot) => match reply {
-                AgentCreateReplyKind::Modern => {
-                    ctx.send_session(SessionOutboundMessage::AgentCreateResponse {
-                        payload: Box::new(AgentCreateResponsePayload {
-                            request_id,
-                            agent: RequiredNullable::value(Box::new(snapshot)),
-                            error: RequiredNullable::null(),
-                            creation: None,
-                        }),
+        match reply {
+            AgentCreateReplyKind::Modern => {
+                if request
+                    .agent_id
+                    .as_ref()
+                    .is_some_and(|id| self.inner.storage.is_delete_fenced(id.as_str()))
+                {
+                    self.send_create_error(ctx, &request_id, "agent_id_conflict".into())
+                        .await;
+                    return;
+                }
+                let progress = (request.subscribe == Some(true)).then(|| ctx.outbound());
+                let service = self.clone();
+                let publisher = self.inner.workspace_updates.clone();
+                let result = self
+                    .run_creation_task(async move {
+                        publisher
+                            .create_standalone_agent(service, request, progress)
+                            .await
                     })
                     .await;
+                match result {
+                    Ok(creation) => {
+                        ctx.send_session(SessionOutboundMessage::AgentCreateResponse {
+                            payload: Box::new(AgentCreateResponsePayload {
+                                request_id,
+                                agent: RequiredNullable::from(creation.agent.clone()),
+                                error: creation.error.clone(),
+                                creation: Some(creation),
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => self.send_create_error(ctx, &request_id, error).await,
                 }
-                AgentCreateReplyKind::Legacy => {
-                    let agent_id = snapshot.id.clone();
+            }
+            AgentCreateReplyKind::Legacy => match self.start_creation(request, None).await {
+                Ok(AgentLaunch { snapshot, .. }) => {
                     Self::send_agent_status_reply(
                         ctx,
                         AgentCreatedStatusPayload {
                             status: AgentCreatedStatusLiteral,
-                            agent_id,
+                            agent_id: snapshot.id.clone(),
                             request_id,
                             agent: Box::new(snapshot),
                         },
                     )
                     .await;
                 }
+                Err(error) => {
+                    self.send_legacy_create_error(ctx, &request_id, error, "unknown")
+                        .await
+                }
             },
-            Err(error) => {
-                self.send_create_error_for_reply(ctx, &request_id, error, reply)
-                    .await;
-            }
         }
     }
 
@@ -724,8 +797,6 @@ impl AgentService {
     }
 
     async fn send_create_error(&self, ctx: &SessionContext, request_id: &str, error: String) {
-        // The modern upstream handler also records an activity-log error. Keep both
-        // side effects, while using the legacy response frame required by this slice.
         ctx.send_activity_log_error(format!("Failed to create agent: {error}"))
             .await;
         ctx.send_session(SessionOutboundMessage::AgentCreateResponse {
@@ -773,15 +844,121 @@ impl AgentService {
         ctx.outbound().send_text(frame.to_string()).await;
     }
 
-    async fn create_agent(&self, request: AgentCreateRequest) -> Result<AgentSnapshot, String> {
-        self.start_creation(request, None).await
-    }
-
     async fn start_creation(
         &self,
         request: AgentCreateRequest,
         workspace_prompt: Option<workspace_create::WorkspacePrompt>,
-    ) -> Result<AgentSnapshot, String> {
+    ) -> Result<AgentLaunch, String> {
+        let service = self.clone();
+        self.run_creation_task(async move {
+            service
+                .launch_agent(request, workspace_prompt, None, None)
+                .await
+                .map_err(|error| error.message)
+        })
+        .await
+    }
+
+    pub(super) async fn launch_standalone_agent(
+        &self,
+        mut request: AgentCreateRequest,
+        receipt: WorkspaceAgentReceipt,
+    ) -> Result<AgentLaunch, AgentLaunchError> {
+        let mut caller_cwd = None;
+        let mut parent_workspace = None;
+        if let Some(id) = request
+            .fields
+            .caller_agent_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+        {
+            let live = self.has_live_agent(id).await;
+            let caller = self
+                .inner
+                .workspace_updates
+                .agent_caller(id.clone(), live)
+                .await?;
+            request
+                .fields
+                .labels
+                .insert("paseo.parent-agent-id".into(), id.clone());
+            if request.worktree.is_some() {
+                parent_workspace = caller.workspace_id.clone().filter(|id| !id.is_empty());
+                request.fields.background = request
+                    .fields
+                    .background
+                    .or(caller.background.filter(|v| *v));
+            } else {
+                request.fields.background = request.fields.background.or(caller.background);
+            }
+            if request.worktree.is_none() && request.workspace_id.is_none() {
+                let workspace = caller
+                    .workspace_id
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| format!("Caller agent {id} has no workspace"))?;
+                request.workspace_id = Some(workspace);
+                caller_cwd = Some(caller.cwd);
+            }
+        }
+        let mut prompt = prompt::resolve_prompt(
+            self.inner.paseo_home.clone(),
+            request
+                .fields
+                .initial_prompt
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            request.fields.images.take().unwrap_or_default(),
+            request.attachments.take().unwrap_or_default(),
+        )
+        .await?;
+        if let Some(id) = request
+            .fields
+            .caller_agent_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+        {
+            prompt.set_caller(NonEmptyString::new(id.clone())?);
+        }
+        let prepared = workspace_create::WorkspacePrompt { prompt, receipt };
+        let agent = self
+            .launch_agent(request, Some(prepared), caller_cwd, parent_workspace)
+            .await?;
+        // A failed initial dispatch still leaves a registered agent. The receipt
+        // stays at the prompt boundary so it cannot be sent again on retry.
+        if let Some(error) = &agent.snapshot.last_error {
+            return Err(error.clone().into());
+        }
+        Ok(agent)
+    }
+
+    async fn launch_agent(
+        &self,
+        request: AgentCreateRequest,
+        prepared: Option<workspace_create::WorkspacePrompt>,
+        caller_cwd: Option<String>,
+        parent_workspace: Option<String>,
+    ) -> Result<AgentLaunch, AgentLaunchError> {
+        if let Some(target) = request.worktree.clone() {
+            return self
+                .create_agent_in_new_worktree(request, target, prepared, parent_workspace)
+                .await;
+        }
+        let (mut resolved, _creation) =
+            resolve_workspace_for_create(self.inner.clone(), &request).await?;
+        if let Some(cwd) = caller_cwd {
+            resolved.cwd = cwd;
+        }
+        self.create_agent_in_workspace(request, resolved, prepared)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn run_creation_task<T: Send + 'static>(
+        &self,
+        task: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+    ) -> Result<T, String> {
         // The agent (and a worktree with its workspace) is created, or rolled back, by a daemon
         // task, as upstream's creation service finishes a creation regardless of the socket: a
         // requester that disconnects aborts only its wait for the outcome, never the creation
@@ -790,9 +967,6 @@ impl AgentService {
         // The task is the daemon's, not the connection's: teardown waits for it (see
         // [`Self::finish_creations`]), so it never persists an agent or starts its prompt once
         // another daemon may own the home.
-        let service = Self {
-            inner: self.inner.clone(),
-        };
         let (outcome_tx, outcome_rx) = oneshot::channel();
         {
             let mut creations = self
@@ -806,20 +980,7 @@ impl AgentService {
             // Finished creations leave their slot here.
             while creations.tasks.try_join_next().is_some() {}
             creations.tasks.spawn(async move {
-                let outcome = match request.worktree.clone() {
-                    Some(target) => service.create_agent_in_new_worktree(request, target).await,
-                    None => {
-                        match resolve_workspace_for_create(service.inner.clone(), &request).await {
-                            Ok((resolved, _creation)) => {
-                                service
-                                    .create_agent_in_workspace(request, resolved, workspace_prompt)
-                                    .await
-                            }
-                            Err(error) => Err(error),
-                        }
-                    }
-                };
-                let _ = outcome_tx.send(outcome);
+                let _ = outcome_tx.send(task.await);
             });
         }
         outcome_rx
@@ -852,23 +1013,31 @@ impl AgentService {
         &self,
         request: AgentCreateRequest,
         target: CreateAgentWorktreeTarget,
-    ) -> Result<AgentSnapshot, String> {
+        prepared: Option<workspace_create::WorkspacePrompt>,
+        parent_workspace: Option<String>,
+    ) -> Result<AgentLaunch, AgentLaunchError> {
         let workspace_id = paseo_core::registry::generate_workspace_id();
         let _creation = self.inner.workspace_updates.creation_guard(&workspace_id);
-        let provisioned =
-            provision_agent_worktree(self.inner.clone(), &request, target, workspace_id).await?;
+        let provisioned = provision_agent_worktree(
+            self.inner.clone(),
+            &request,
+            target,
+            workspace_id,
+            parent_workspace,
+        )
+        .await?;
         let resolved = CreateResolution {
             workspace_id: provisioned.workspace.workspace_id.clone(),
             cwd: provisioned.workspace.cwd.clone(),
             created_workspace: true,
         };
         let created = self
-            .create_agent_in_workspace(request, resolved, None)
+            .create_agent_in_workspace(request, resolved, prepared)
             .await;
         if created.is_err() {
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
         }
-        created
+        created.map_err(Into::into)
     }
 
     async fn create_agent_in_workspace(
@@ -876,7 +1045,7 @@ impl AgentService {
         request: AgentCreateRequest,
         resolved: CreateResolution,
         workspace_prompt: Option<workspace_create::WorkspacePrompt>,
-    ) -> Result<AgentSnapshot, String> {
+    ) -> Result<AgentLaunch, String> {
         let inner = self.inner.clone();
         let now = iso8601_utc_now();
         let cwd_path = PathBuf::from(resolved.cwd.clone());
@@ -899,6 +1068,13 @@ impl AgentService {
         // Claude child for the same agent.
         let lifecycle = agent_lifecycle_lock(inner.clone(), &agent_id).await;
         let guard = lifecycle.lock().await;
+        let auto_archive = (request.fields.auto_archive == Some(true)).then(|| {
+            if request.worktree.is_some() && resolved.created_workspace {
+                AutoArchiveTarget::Worktree(resolved.workspace_id.clone())
+            } else {
+                AutoArchiveTarget::Agent
+            }
+        });
         let created_workspace = resolved
             .created_workspace
             .then(|| resolved.workspace_id.clone());
@@ -927,6 +1103,14 @@ impl AgentService {
         {
             inner.workspace_updates.publish_agent_status(id).await;
         }
+        if let Some(target) = auto_archive {
+            inner
+                .state
+                .lock()
+                .await
+                .auto_archive
+                .insert(agent_id, target);
+        }
         broadcast_agent_upsert(inner, record, None).await;
         monitor.release();
         Ok(snapshot)
@@ -942,8 +1126,12 @@ impl AgentService {
         agent_id: String,
         now: String,
         workspace_prompt: Option<workspace_create::WorkspacePrompt>,
-    ) -> Result<(StoredAgentRecord, AgentSnapshot, SessionMonitorRelease), String> {
+    ) -> Result<(StoredAgentRecord, AgentLaunch, SessionMonitorRelease), String> {
         let inner = self.inner.clone();
+        // Deletion may have won the lifecycle lock after admission.
+        if inner.storage.is_delete_fenced(&agent_id) {
+            return Err("agent_id_conflict".into());
+        }
         if agent_exists(inner.clone(), agent_id.clone()).await? {
             return Err(format!("Agent already exists: {agent_id}"));
         }
@@ -968,6 +1156,7 @@ impl AgentService {
         // Upstream's Claude agent constructor: feature values fold into the options, fast mode
         // opens off on a model without it, and legacy Ultracode thinking sets the option.
         let mut agent_config = request.fields.config.clone();
+        agent_config.cwd.clone_from(&resolved.cwd);
         // Upstream `normalizeConfig` (agent-manager.ts:8318-8329): a blank or "default" model
         // becomes the catalogue's default before the provider settings are applied, so the
         // stored config names it and its Fast mode stays on.
@@ -1123,7 +1312,10 @@ impl AgentService {
                     .await;
                     initial_turn = Some(turn_id);
                     let prompt_at = iso8601_utc_now();
-                    record.last_user_message_at = StoredOptionalNullable::Value(prompt_at.clone());
+                    if initial_prompt.is_from_user() {
+                        record.last_user_message_at =
+                            StoredOptionalNullable::Value(prompt_at.clone());
+                    }
                     record.last_activity_at = Some(prompt_at);
                     record.last_status = paseo_core::agent_storage::AgentStatus::Running;
                 }
@@ -1156,9 +1348,17 @@ impl AgentService {
             Some(capabilities),
             request.fields.config.mode_id.clone(),
         );
+        let prompt_started = initial_turn.is_some();
         let (_, monitor) =
             spawn_held_session_monitor(inner, agent_id, session, &record, initial_turn).await;
-        Ok((record, snapshot, monitor))
+        Ok((
+            record,
+            AgentLaunch {
+                snapshot,
+                prompt_started,
+            },
+            monitor,
+        ))
     }
 
     async fn handle_fetch(&self, ctx: &SessionContext, request_id: String, agent_id: String) {
@@ -1202,7 +1402,7 @@ impl AgentService {
         };
         let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
         let placement = match placement_for_record(inner, &record).await {
-            Ok(placement) => placement.map(|(project, _)| project),
+            Ok(placement) => placement.map(|((project, _), _)| project),
             Err(error) => {
                 ctx.send_rpc_error(
                     request_id,
@@ -1232,12 +1432,12 @@ impl AgentService {
             None => None,
         };
 
-        if request.sync.is_some() {
+        if request.sync.is_some() && (request.scope.is_none() || request.filter.is_some()) {
             ctx.send_rpc_error(
                 request.request_id,
                 Some("fetch_agents_request".to_owned()),
-                "fetch_agents sync cursors are not supported by paseo-rs MVP",
-                Some("fetch_agents_failed".to_owned()),
+                "Sequenced agent directory reads require scope=active and no filter.",
+                Some("invalid_request".to_owned()),
             )
             .await;
             return;
@@ -1251,21 +1451,27 @@ impl AgentService {
             ctx.supports_background_agents(),
         ));
         if let Some(ids) = subscription {
-            self.register_agent_subscriber(ctx, ids, filter.clone())
+            let generation = request
+                .sync
+                .as_ref()
+                .map(|_| filter.generation(self.inner.workspace_updates.directory_sync()));
+            self.register_agent_subscriber(ctx, ids, filter.clone(), generation)
                 .await;
         }
 
         match self.fetch_agent_entries(&request, &filter).await {
-            Ok((entries, page_info)) => {
-                let complete = !page_info.has_more
-                    && request
-                        .page
-                        .as_ref()
-                        .is_none_or(|page| page.cursor.is_none());
-                let snapshot_updated_at: HashMap<String, String> = entries
-                    .iter()
-                    .map(|entry| (entry.agent.id.clone(), entry.agent.updated_at.clone()))
-                    .collect();
+            Ok(directory::Listing {
+                entries,
+                info: page_info,
+                sync,
+                snapshot_updated_at,
+            }) => {
+                let complete = sync.is_some()
+                    || (!page_info.has_more
+                        && request
+                            .page
+                            .as_ref()
+                            .is_none_or(|page| page.cursor.is_none()));
                 #[cfg(test)]
                 SubscriptionTestHooks::run(
                     &self.inner.subscription_hooks.before_bootstrap_response,
@@ -1280,7 +1486,7 @@ impl AgentService {
                         },
                         entries,
                         page_info,
-                        sync: None,
+                        sync,
                     }),
                 })
                 .await;
@@ -1315,17 +1521,6 @@ impl AgentService {
 
     async fn handle_send(&self, ctx: &SessionContext, request: SendAgentMessageRequestPayload) {
         let request_id = request.request_id.clone();
-        if let Err(error) = validate_send_request_supported(&request) {
-            send_agent_message_response(
-                ctx,
-                &request_id,
-                &request.agent_id,
-                Err(SendAgentError::Rejected(error)),
-            )
-            .await;
-            return;
-        }
-
         let inner = self.inner.clone();
         let records = match load_agent_records(inner.clone()).await {
             Ok(records) => records,
@@ -1642,6 +1837,7 @@ impl AgentService {
         ctx: &SessionContext,
         ids: OwnedSubscriptionIds,
         filter: Arc<DirectoryFilter>,
+        sync_generation: Option<String>,
     ) {
         let subscription_id = ids.id.clone();
         let subscriber = AgentSubscriber {
@@ -1652,6 +1848,8 @@ impl AgentService {
             permission_access: agent_permission_event_access(ctx),
             implicit: implicit_agent_delivery(ctx),
             filter,
+            sync_generation,
+            last_sequence: 0,
             delivered: None,
             bootstrap: Some(Vec::new()),
         };
@@ -1709,7 +1907,7 @@ impl AgentService {
         &self,
         request: &FetchAgentsRequestPayload,
         filter: &DirectoryFilter,
-    ) -> Result<(Vec<AgentDirectoryResponseEntry>, AgentPageInfo), directory::ListingError> {
+    ) -> Result<directory::Listing, directory::ListingError> {
         directory::list(self.inner.clone(), request, filter).await
     }
 }
@@ -1830,7 +2028,14 @@ async fn send_direct_message(
         .await
         .map_err(SendAgentError::Resume)?;
     let queue_stop_generation = current_queue_stop_generation(inner, agent_id).await;
-    send_direct_prompt(&commands, prompt, behavior, queue_stop_generation).await?;
+    send_direct_prompt(
+        &commands,
+        prompt,
+        behavior,
+        request.session_mode.clone(),
+        queue_stop_generation,
+    )
+    .await?;
     Ok(None)
 }
 
@@ -1840,6 +2045,13 @@ async fn send_request_prompt(
     inner: &Arc<AgentServiceInner>,
     request: &SendAgentMessageRequestPayload,
 ) -> Result<prompt::AgentPrompt, SendAgentError> {
+    if let Some(mode) = request
+        .session_mode
+        .as_deref()
+        .filter(|mode| !mode.is_empty())
+    {
+        config::validate_claude_mode(mode).map_err(SendAgentError::Rejected)?;
+    }
     let mut prompt = prompt::resolve_prompt(
         inner.paseo_home.clone(),
         request.text.clone(),
@@ -2208,13 +2420,6 @@ async fn send_agent_message_response(
     .await;
 }
 
-fn validate_send_request_supported(request: &SendAgentMessageRequestPayload) -> Result<(), String> {
-    if request.session_mode.is_some() {
-        return Err("send agent session modes are not supported by paseo-rs MVP".into());
-    }
-    Ok(())
-}
-
 fn queued_guidance(behavior: AgentActiveTurnBehavior, running: bool) -> String {
     const DO_NOT_REPEAT: &str =
         "The follow-up carries this message ahead of it, so do not send this message again.";
@@ -2392,6 +2597,7 @@ async fn send_direct_prompt(
     commands: &mpsc::Sender<SessionCommand>,
     prompt: prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
+    session_mode: Option<String>,
     queue_stop_generation: u64,
 ) -> Result<(), String> {
     let (respond, response) = oneshot::channel();
@@ -2399,6 +2605,7 @@ async fn send_direct_prompt(
         .send(SessionCommand::SendPrompt {
             prompt,
             behavior,
+            session_mode,
             queue_stop_generation,
             before_dispatch: None,
             respond,
@@ -2510,6 +2717,7 @@ async fn send_direct_with_receipt(
                         DirectPrompt {
                             prompt,
                             behavior,
+                            session_mode: request.session_mode,
                             queue_stop_generation,
                         },
                         &commands,
@@ -2657,6 +2865,7 @@ async fn queued_direct_message(
 struct DirectPrompt {
     prompt: prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
+    session_mode: Option<String>,
     queue_stop_generation: u64,
 }
 
@@ -2671,6 +2880,7 @@ async fn dispatch_direct_with_receipt(
     let DirectPrompt {
         prompt,
         behavior,
+        session_mode,
         queue_stop_generation,
     } = prompt;
 
@@ -2681,6 +2891,7 @@ async fn dispatch_direct_with_receipt(
         .send(SessionCommand::SendPrompt {
             prompt,
             behavior,
+            session_mode,
             queue_stop_generation,
             before_dispatch: Some(DispatchBoundary {
                 ready: boundary_ready,
@@ -3243,7 +3454,9 @@ async fn ensure_agent_session(
                 wait_for_session_teardown(&inner, agent_id, generation, torn_down).await;
                 continue;
             }
-            LiveSession::Absent => join_agent_load(inner.clone(), agent_id, None).await,
+            LiveSession::Absent => {
+                join_agent_load(inner.clone(), agent_id, LoadIntent::Incidental).await
+            }
         };
         return wait_for_agent_load(outcome).await;
     }
@@ -3265,11 +3478,19 @@ async fn wait_for_agent_load(
         })
 }
 
+#[derive(Clone)]
+enum LoadIntent {
+    Incidental,
+    Resume,
+    RefreshStored,
+    Refresh(mpsc::Sender<SessionCommand>),
+}
+
 /// Subscribes to the agent's load in flight, or starts one.
 async fn join_agent_load(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    refresh: Option<mpsc::Sender<SessionCommand>>,
+    intent: LoadIntent,
 ) -> watch::Receiver<Option<AgentLoadOutcome>> {
     let mut state = inner.state.lock().await;
     if let Some(pending) = state.pending_loads.get(agent_id) {
@@ -3283,7 +3504,7 @@ async fn join_agent_load(
     drop(state);
     // The load runs on its own task: a caller that goes away does not abandon the callers
     // that share its load.
-    tokio::spawn(run_agent_load(inner, agent_id.to_owned(), outcome, refresh));
+    tokio::spawn(run_agent_load(inner, agent_id.to_owned(), outcome, intent));
     receiver
 }
 
@@ -3291,7 +3512,7 @@ async fn run_agent_load(
     inner: Arc<AgentServiceInner>,
     agent_id: String,
     outcome: Arc<watch::Sender<Option<AgentLoadOutcome>>>,
-    refresh: Option<mpsc::Sender<SessionCommand>>,
+    intent: LoadIntent,
 ) {
     let lifecycle = agent_lifecycle_lock(inner.clone(), &agent_id).await;
     let guard = lifecycle.lock().await;
@@ -3301,10 +3522,7 @@ async fn run_agent_load(
             LiveSession::Open(commands) => {
                 // Only restart the actor the refresh found. A replacement already loaded
                 // while we waited for the lifecycle lock satisfies the request.
-                if refresh
-                    .as_ref()
-                    .is_some_and(|old| old.same_channel(&commands))
-                {
+                if matches!(&intent, LoadIntent::Refresh(old) if old.same_channel(&commands)) {
                     break resume::refresh_live_session(&inner, &agent_id, commands).await;
                 }
                 break Ok(commands);
@@ -3314,13 +3532,7 @@ async fn run_agent_load(
                 torn_down,
             } => wait_for_session_teardown(&inner, &agent_id, generation, torn_down).await,
             LiveSession::Absent => {
-                let resume = (inner.resume)(inner.clone(), agent_id.clone());
-                break tokio::spawn(resume).await.unwrap_or_else(|error| {
-                    Err(AgentResumeError::new(
-                        AgentResumeFailureReason::ClaudeLaunchFailed,
-                        format!("agent load task failed: {error}"),
-                    ))
-                });
+                break resume::load_stored_session(inner.clone(), &agent_id, intent).await;
             }
         }
     };
@@ -3751,18 +3963,25 @@ async fn snapshot_from_record_live(
     inner: Arc<AgentServiceInner>,
     record: &StoredAgentRecord,
 ) -> AgentSnapshot {
-    let live = inner.state.lock().await.live.get(&record.id).cloned();
+    let (live, usage) = {
+        let state = inner.state.lock().await;
+        (
+            state.live.get(&record.id).cloned(),
+            state.last_usage.get(&record.id).cloned(),
+        )
+    };
     let provider = if record.provider == "claude" {
         claude_provider(&inner).await.ok()
     } else {
         None
     };
-    snapshot_from_captured_live(record, live, provider.as_ref())
+    snapshot_from_captured_live(record, live, usage, provider.as_ref())
 }
 
 fn snapshot_from_captured_live(
     record: &StoredAgentRecord,
     live: Option<LiveAgentState>,
+    usage: Option<paseo_protocol::AgentUsage>,
     provider: Option<&paseo_core::config::ProviderOverride>,
 ) -> AgentSnapshot {
     let mut snapshot = snapshot_from_record_with_live(
@@ -3777,8 +3996,15 @@ fn snapshot_from_captured_live(
             None => OptionalNullable::Null,
         };
         snapshot.pending_permissions = live.pending_permissions.into_values().collect();
-        snapshot.last_usage = live.last_usage.map(|usage| snapshot_usage(record, usage));
+        snapshot.background_work = live.background.summary();
+        if let Some(mode) = live.mode {
+            snapshot.current_mode_id = mode;
+        }
+        if !live.modes.is_empty() {
+            snapshot.available_modes = live.modes;
+        }
     }
+    snapshot.last_usage = usage.map(|usage| snapshot_usage(record, usage));
     snapshot
 }
 
@@ -3810,9 +4036,32 @@ fn parse_claude_permission_mode(mode: &str) -> Result<ClaudePermissionMode, Stri
     }
 }
 
+// Compatibility gate only for legacy creation and the embedded workspace agent.
+// Modern standalone requests have their own receipt and progress stream.
 fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(), String> {
     if request.idempotency_key.is_some() {
         return Err("create agent idempotency keys are not supported by paseo-rs MVP".into());
+    }
+    if request.fields.caller_agent_id.is_some() {
+        return Err(
+            "create agent caller-agent workspace inheritance is not supported by paseo-rs MVP"
+                .into(),
+        );
+    }
+    if request.fields.auto_archive == Some(true) {
+        return Err("create agent auto-archive is not supported by paseo-rs MVP".into());
+    }
+    if request.subscribe == Some(true) {
+        return Err("create agent stream subscriptions are not supported by paseo-rs MVP".into());
+    }
+    validate_public_create(request)
+}
+
+fn validate_public_create(request: &AgentCreateRequest) -> Result<(), String> {
+    if let Some(key) = &request.idempotency_key
+        && !(1..=512).contains(&key.encode_utf16().count())
+    {
+        return Err("Invalid idempotencyKey".into());
     }
     // Upstream `validatePublicAgentWorkspaceIntent` (session.ts:5233).
     if request.worktree_name.is_some() || request.git.is_some() {
@@ -3840,22 +4089,10 @@ fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(),
     {
         return Err("Claude MCP server configuration is not supported by paseo-rs MVP".into());
     }
-    if request.fields.caller_agent_id.is_some() {
-        return Err(
-            "create agent caller-agent workspace inheritance is not supported by paseo-rs MVP"
-                .into(),
-        );
-    }
-    if request.fields.auto_archive == Some(true) {
-        return Err("create agent auto-archive is not supported by paseo-rs MVP".into());
-    }
     if request.fields.internal == Some(true) {
         return Err(
             "Public internal agents were removed; create a background workspace instead.".into(),
         );
-    }
-    if request.subscribe == Some(true) {
-        return Err("create agent stream subscriptions are not supported by paseo-rs MVP".into());
     }
     Ok(())
 }
@@ -3874,19 +4111,19 @@ pub(super) fn derive_initial_agent_title(prompt: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn sanitize_agent_metadata(metadata: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+fn reserved_agent_metadata(key: &str) -> bool {
+    matches!(
+        key,
+        "mcpServers"
+            | "pluginAppendSystemPrompt"
+            | "daemonAppendSystemPrompt"
+            | "paseoInstructionReceipt"
+    )
+}
+
+fn sanitize_agent_metadata(mut metadata: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    metadata.retain(|key, _| !reserved_agent_metadata(key));
     metadata
-        .into_iter()
-        .filter(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "mcpServers"
-                    | "pluginAppendSystemPrompt"
-                    | "daemonAppendSystemPrompt"
-                    | "paseoInstructionReceipt"
-            )
-        })
-        .collect()
 }
 
 fn optional_string_to_stored(value: Option<String>) -> StoredOptionalNullable<String> {
@@ -3946,12 +4183,13 @@ async fn provision_agent_worktree(
     request: &AgentCreateRequest,
     target: CreateAgentWorktreeTarget,
     workspace_id: String,
-) -> Result<workspace_worktree::ProvisionedWorktree, String> {
+    parent_workspace: Option<String>,
+) -> Result<workspace_worktree::ProvisionedWorktree, AgentLaunchError> {
     let cwd = normalize_path(&expand_tilde(&request.fields.config.cwd));
     if !Path::new(&cwd).is_dir() {
-        return Err(format!(
-            "Working directory does not exist or is not a directory: {cwd}"
-        ));
+        return Err(
+            format!("Working directory does not exist or is not a directory: {cwd}").into(),
+        );
     }
     let (action, worktree_slug, ref_name, change_request) = match target {
         CreateAgentWorktreeTarget::BranchOff { new_branch, base } => (
@@ -3970,7 +4208,8 @@ async fn provision_agent_worktree(
             (WorktreeAction::Checkout, None, None, true)
         }
     };
-    let worktree_request = workspace_worktree::WorktreeRequest {
+    let background = request.fields.background;
+    let mut worktree_request = workspace_worktree::WorktreeRequest {
         cwd: Some(cwd),
         project_id: None,
         worktree_slug,
@@ -3986,16 +4225,28 @@ async fn provision_agent_worktree(
             .as_deref()
             .and_then(derive_initial_agent_title),
         metadata: None,
-        background: request.fields.background.unwrap_or_default(),
+        background: background.unwrap_or_default(),
+        parent_workspace_id: parent_workspace,
     };
     tokio::task::spawn_blocking(move || {
+        if let Some(parent) = &worktree_request.parent_workspace_id {
+            let workspace = inner
+                .workspaces
+                .get(parent)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Caller workspace {parent} not found"))?;
+            worktree_request.background = background.unwrap_or(workspace.background);
+        }
         workspace_worktree::provision_worktree_workspace(
             &inner.paseo_home,
             &inner.projects,
             &inner.workspaces,
             &worktree_request,
         )
-        .map_err(|error| error.message)
+        .map_err(|error| AgentLaunchError {
+            message: error.message,
+            code: error.code,
+        })
     })
     .await
     .map_err(|error| format!("worktree creation task failed: {error}"))?
@@ -4235,13 +4486,21 @@ async fn load_agent_record(
     inner: &AgentServiceInner,
     agent_id: &str,
 ) -> Result<StoredAgentRecord, String> {
+    lookup_agent_record(inner, agent_id)
+        .await?
+        .ok_or_else(|| format!("Agent not found: {agent_id}"))
+}
+
+async fn lookup_agent_record(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+) -> Result<Option<StoredAgentRecord>, String> {
     let storage = inner.storage.clone();
     let lookup_id = agent_id.to_owned();
     tokio::task::spawn_blocking(move || storage.get(&lookup_id))
         .await
         .map_err(|error| format!("agent storage task failed: {error}"))?
-        .map_err(io_error_message)?
-        .ok_or_else(|| format!("Agent not found: {agent_id}"))
+        .map_err(io_error_message)
 }
 
 async fn load_agent_records(
@@ -4252,10 +4511,13 @@ async fn load_agent_records(
         .map_err(|error| format!("agent storage task failed: {error}"))?
 }
 
+// The ordinary subscription also receives updates for archived placements.
+type AgentPlacement = ((paseo_protocol::ProjectPlacement, bool), bool);
+
 async fn placement_for_record(
     inner: Arc<AgentServiceInner>,
     record: &StoredAgentRecord,
-) -> Result<Option<(paseo_protocol::ProjectPlacement, bool)>, String> {
+) -> Result<Option<AgentPlacement>, String> {
     let Some(workspace_id) = record.workspace_id.clone() else {
         return Ok(None);
     };
@@ -4275,23 +4537,24 @@ async fn placement_for_record(
             return Ok(None);
         };
         Ok(Some((
-            project_placement(&workspace, &project),
-            workspace.background,
+            (
+                project_placement(&workspace, &project),
+                workspace.background,
+            ),
+            workspace.archived_at.as_option().is_none()
+                && project.archived_at.as_option().is_none(),
         )))
     })
     .await
     .map_err(|error| format!("workspace registry task failed: {error}"))?
 }
 
-fn project_placement(
-    workspace: &WorkspaceRecord,
-    project: &ProjectRecord,
-) -> paseo_protocol::ProjectPlacement {
+fn workspace_checkout(workspace: &WorkspaceRecord) -> paseo_protocol::ProjectCheckoutLite {
     let is_git = !matches!(
         workspace.kind,
         paseo_core::registry::WorkspaceKind::Directory
     );
-    let checkout = if is_git {
+    if is_git {
         paseo_protocol::ProjectCheckoutLite {
             cwd: workspace.cwd.clone(),
             is_git: true,
@@ -4317,7 +4580,14 @@ fn project_placement(
             is_paseo_owned_worktree: false,
             main_repo_root: RequiredNullable::null(),
         }
-    };
+    }
+}
+
+fn project_placement(
+    workspace: &WorkspaceRecord,
+    project: &ProjectRecord,
+) -> paseo_protocol::ProjectPlacement {
+    let checkout = workspace_checkout(workspace);
     paseo_protocol::ProjectPlacement {
         project_key: project.project_id.clone(),
         project_name: project
@@ -4631,6 +4901,7 @@ fn snapshot_from_record_with_live(
         last_user_message_at: stored_required_string(&record.last_user_message_at),
         status: wire_status(record.last_status),
         background_work: None,
+        waiting_on: None,
         active_turn: OptionalNullable::Missing,
         capabilities: capabilities.unwrap_or_else(default_stored_capabilities),
         current_mode_id: RequiredNullable::from(
@@ -4969,6 +5240,7 @@ async fn handle_session_command(
         SessionCommand::SendPrompt {
             prompt,
             behavior,
+            session_mode,
             queue_stop_generation,
             before_dispatch,
             respond,
@@ -4986,6 +5258,7 @@ async fn handle_session_command(
                 session,
                 &prompt,
                 behavior,
+                session_mode.as_deref(),
                 before_dispatch,
             )
             .await;
@@ -5008,7 +5281,7 @@ async fn handle_session_command(
                         let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
                     }
                 }
-                record_user_message(inner, agent_id).await;
+                record_user_message(inner, agent_id, Some(&prompt.text)).await;
             }
             let _ = respond.send(result.map(drop));
             None
@@ -5031,6 +5304,16 @@ async fn handle_session_command(
                 result.and(Err("Claude session stopped during refresh".into()))
             };
             let _ = respond.send(result);
+            None
+        }
+        SessionCommand::StopTask {
+            item_id,
+            stop_token,
+            respond,
+        } => {
+            let _ = respond.send(
+                background::stop_task(&inner, agent_id, session, &item_id, &stop_token).await,
+            );
             None
         }
         SessionCommand::Interrupt { respond } => {
@@ -5058,10 +5341,13 @@ async fn handle_session_command(
                         request.kind == paseo_protocol::PermissionRequestKind::Plan
                     });
             let result = match session.respond_permission(&request_id, response).await {
-                Ok(()) if approves_plan => {
-                    config::sync_plan_mode(inner, agent_id, session.current_permission_mode_id())
-                        .await
-                }
+                Ok(()) if approves_plan => config::sync_observed_mode(
+                    inner,
+                    agent_id,
+                    session.current_permission_mode_id(),
+                )
+                .await
+                .map(|_| ()),
                 Ok(()) => Ok(()),
                 Err(ClaudeError::Control(ClaudeControlError::Remote {
                     error_code: Some(code),
@@ -5118,11 +5404,13 @@ async fn dispatch_direct_prompt(
     session: &mut ClaudeAgentSession,
     prompt: &prompt::AgentPrompt,
     behavior: AgentActiveTurnBehavior,
+    session_mode: Option<&str>,
     mut before_dispatch: Option<DispatchBoundary>,
 ) -> Result<(String, Option<String>), String> {
     if behavior == AgentActiveTurnBehavior::Queue {
         return Err("queue behavior must be admitted through the durable message queue".to_owned());
     }
+    config::apply_message_mode(&inner, agent_id, session, session_mode).await?;
     wait_for_dispatch_boundary(&mut before_dispatch).await?;
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let content = prompt.to_claude();
@@ -5230,7 +5518,13 @@ async fn interrupt_active_turn(session: &mut ClaudeAgentSession) -> Result<(), S
         .map_err(|error| error.to_string())
 }
 
-async fn record_user_message(inner: Arc<AgentServiceInner>, agent_id: &str) {
+async fn record_user_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    user_text: Option<&str>,
+) {
+    let title = user_text.and_then(derive_initial_agent_title);
+    let from_user = user_text.is_some();
     let now = iso8601_utc_now();
     let updated = update_activity(&inner, agent_id, move |record| {
         record.last_status = paseo_core::agent_storage::AgentStatus::Running;
@@ -5239,7 +5533,18 @@ async fn record_user_message(inner: Arc<AgentServiceInner>, agent_id: &str) {
         {
             set_attention(record, None, &now);
         }
-        record.last_user_message_at = StoredOptionalNullable::Value(now.clone());
+        if from_user {
+            if record.last_user_message_at.as_option().is_none()
+                && record
+                    .title
+                    .as_option()
+                    .is_none_or(|title| title.trim().is_empty())
+                && let Some(title) = title
+            {
+                record.title = StoredOptionalNullable::Value(title);
+            }
+            record.last_user_message_at = StoredOptionalNullable::Value(now.clone());
+        }
         record.last_activity_at = Some(now.clone());
         record.updated_at = now;
     })
@@ -5308,6 +5613,10 @@ async fn handle_session_event(
     mut event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
 ) {
+    if event.is_internal_provider_event() {
+        provider_work::consume(inner, agent_id, event).await;
+        return;
+    }
     // Marked submissions already have a local timeline row. Claude may echo
     // their text in a user frame alongside independent tool results.
     if let AgentStreamEvent::Timeline { item, .. } = &event
@@ -5421,6 +5730,7 @@ async fn handle_session_event(
     if let Some(footer) = footer {
         deliver_agent_stream(inner.clone(), agent_id, footer).await;
     }
+    let terminal = is_terminal_turn_event(&event);
     match event {
         AgentStreamEvent::PermissionRequested { request, .. } => {
             let internal = inner
@@ -5468,7 +5778,32 @@ async fn handle_session_event(
     }
 
     if let Some(record) = updated_record {
-        broadcast_agent_status(inner, agent_id, record).await;
+        broadcast_agent_status(inner.clone(), agent_id, record).await;
+    }
+    if !terminal {
+        return;
+    }
+    let target = inner.state.lock().await.auto_archive.remove(agent_id);
+    if let Some(target) = target {
+        // The archive path sends a command to this monitor and waits for its
+        // teardown. Run it separately, with no reply to the creating socket.
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let id = agent_id.to_owned();
+        tokio::spawn(async move {
+            if let AutoArchiveTarget::Worktree(workspace) = target {
+                inner
+                    .workspace_updates
+                    .auto_archive_worktree(service, workspace)
+                    .await;
+                return;
+            }
+            let (_cancel, disconnect) = watch::channel(false);
+            let (outbound, _reply) = crate::router::outbound_channel(1, disconnect.clone());
+            let ctx = SessionContext::new(0, outbound, disconnect);
+            service.archive_agent(&ctx, String::new(), id).await;
+        });
     }
 }
 
@@ -5479,6 +5814,15 @@ async fn update_live_agent_state(
     timestamp: &str,
 ) {
     let mut state = inner.state.lock().await;
+    if let AgentStreamEvent::TurnCompleted {
+        usage: Some(usage), ..
+    } = &*event
+    {
+        let previous = state.last_usage.remove(agent_id);
+        state
+            .last_usage
+            .insert(agent_id.to_owned(), merge_usage(previous, usage));
+    }
     let live = state.live.entry(agent_id.to_owned()).or_default();
     // attachManagedTurnIdentity: Claude's text and reasoning deltas often
     // have no id of their own. Bind them before either persistence or fan-out.
@@ -5516,14 +5860,6 @@ async fn update_live_agent_state(
             if let Some(id) = turn_id {
                 live.queued_successor_turns.remove(id);
                 live.pending_turn_ids.retain(|pending| pending != id);
-            }
-            // Upstream `onTurnCompleted`: `{ ...lastUsage, ...usage }`; a completion without
-            // usage keeps what the agent last reported.
-            if let AgentStreamEvent::TurnCompleted {
-                usage: Some(usage), ..
-            } = &*event
-            {
-                live.last_usage = Some(merge_usage(live.last_usage.take(), usage));
             }
             live.active_turn = None;
         }
@@ -5685,6 +6021,9 @@ async fn deliver_agent_stream(
     agent_id: &str,
     payload: AgentStreamPayload,
 ) {
+    if payload.event.is_internal_provider_event() {
+        return;
+    }
     let attention = matches!(payload.event, AgentStreamEvent::AttentionRequired { .. });
     let (owned, implicit) = {
         let state = inner.state.lock().await;
@@ -5925,26 +6264,73 @@ fn wire_status_name(status: AgentStatus) -> &'static str {
 fn queue_release(
     mut items: Vec<PersistedQueuedMessage>,
     running: bool,
-) -> (Vec<PersistedQueuedMessage>, Option<QueuedMessageUrgency>) {
+) -> (
+    Vec<PersistedQueuedMessage>,
+    Option<QueuedMessageUrgency>,
+    Vec<Utf16Text>,
+) {
     items.retain(|item| item.state == QueuedMessageState::Queued && !item.held);
-    if !running {
-        items.truncate(1);
-        return (items, None);
-    }
-    let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
-        return (Vec::new(), None);
-    };
-    items.truncate(last + 1);
-    items.retain(|item| item.source.is_some() || item.urgency.is_some());
-    let urgency = if items
-        .iter()
-        .any(|item| item.urgency == Some(QueuedMessageUrgency::Interrupt))
-    {
-        QueuedMessageUrgency::Interrupt
+    let urgency = if running {
+        let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
+            return (Vec::new(), None, Vec::new());
+        };
+        items.truncate(last + 1);
+        items.retain(|item| item.source.is_some() || item.urgency.is_some());
+        Some(
+            if items
+                .iter()
+                .any(|item| item.urgency == Some(QueuedMessageUrgency::Interrupt))
+            {
+                QueuedMessageUrgency::Interrupt
+            } else {
+                QueuedMessageUrgency::Steer
+            },
+        )
     } else {
-        QueuedMessageUrgency::Steer
+        None
     };
-    (items, Some(urgency))
+    // Human commands must start their own provider input and travel alone.
+    let command = |item: &PersistedQueuedMessage| {
+        item.source.is_none() && is_command_prompt(item.text.lossy())
+    };
+    let split = if items.first().is_some_and(command) {
+        Some(1)
+    } else {
+        // An unset mode inherits the group mode. An explicit switch starts the next group.
+        (1..items.len()).find(|&index| {
+            let item = &items[index];
+            command(item)
+                || (item.session_mode.is_some() && item.session_mode != items[0].session_mode)
+        })
+    };
+    if !running {
+        items.truncate(split.unwrap_or(items.len()));
+        return (items, None, Vec::new());
+    }
+    // Consume the entire prefix's urgency so later flushes wait for turn completion.
+    let deferred = items
+        .drain(split.unwrap_or(items.len())..)
+        .filter(|item| item.urgency.is_some())
+        .map(|item| item.id)
+        .collect();
+    (items, urgency, deferred)
+}
+
+async fn defer_queue_urgency(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let recipient_id = agent_id.to_owned();
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_agent_message_queue_store(database)
+            .clear_urgency(&recipient_id, ids)
+            .map_err(|error| error.to_string())
+    })
+    .await
 }
 
 /// A background flush has no hand-off caller to settle a storage failure. If the
@@ -5982,14 +6368,14 @@ async fn flush_agent_queue(
     session: &mut ClaudeAgentSession,
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
-    let (items, ids, submitted, urgency) = 'prepare: loop {
+    'prepare: loop {
         let items = match list_agent_queue(inner.clone(), agent_id).await {
             Ok(items) => items,
             Err(error) if ack.is_some() => return QueueFlushOutcome::DispatchFailed(error),
             Err(error) => return queue_storage_failure(inner, agent_id, Vec::new(), error).await,
         };
         let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-        let (items, urgency) = queue_release(items, running);
+        let (items, urgency, deferred) = queue_release(items, running);
         if items.is_empty() {
             return QueueFlushOutcome::Owned;
         }
@@ -6005,6 +6391,9 @@ async fn flush_agent_queue(
             }
         }
         let ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        if let Err(error) = defer_queue_urgency(&inner, agent_id, deferred).await {
+            return queue_storage_failure(inner, agent_id, ids, error).await;
+        }
         match mark_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
             Ok(marked)
                 if marked.len() != ids.len()
@@ -6022,91 +6411,108 @@ async fn flush_agent_queue(
                 }
                 continue;
             }
-            Ok(_) => break (items, ids, submitted, urgency),
-            Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
-        }
-    };
-    let text = prompt::combine(&submitted);
-    let mut steered_turn = None;
-    let result = match urgency {
-        Some(QueuedMessageUrgency::Steer) => {
-            steered_turn = steering_turn(&inner, agent_id).await;
-            session.steer(text).await.map_err(|error| error.to_string())
-        }
-        Some(QueuedMessageUrgency::Interrupt) => {
-            // The dispatching row is this actor's now; the interrupt waits on the provider.
-            if let Some(done) = ack.take() {
-                let _ = done.send(QueueFlushOutcome::Owned);
-            }
-            match session.interrupt(false).await {
-                Ok(_) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await {
-                    Ok(()) => submit_turn(&inner, agent_id, session, text).await,
-                    Err(error) => Err(error),
-                },
-                Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
-                    // Cancellation is a stop checkpoint, not a failed dispatch.
-                    if let Err(error) =
-                        revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await
-                    {
-                        eprintln!(
-                            "queued message hand-back failed: agent_id={agent_id} error={error}"
-                        );
-                    }
-                    hold_agent_queue(inner, agent_id).await;
+            Ok(_) => {
+                let mode = items[0].session_mode.as_ref().map(Utf16Text::lossy);
+                if let Err(error) =
+                    config::apply_message_mode(&inner, agent_id, session, mode).await
+                {
+                    eprintln!("queued mode change failed: agent_id={agent_id} error={error}");
+                    settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
                     return QueueFlushOutcome::Owned;
                 }
-                Err(error) => Err(error.to_string()),
             }
+            Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
         }
-        None => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
-            Ok(()) => submit_turn(&inner, agent_id, session, text).await,
-            Err(error) => Err(error),
-        },
-    };
-    match result {
-        Ok(turn_id) => {
-            for prompt in &submitted {
-                prompt::record_submitted_prompt(
-                    inner.clone(),
-                    agent_id,
-                    prompt,
-                    &turn_id,
-                    steered_turn.as_deref(),
-                )
-                .await;
+        let text = prompt::combine(&submitted);
+        let mut steered_turn = None;
+        let result = match urgency {
+            Some(QueuedMessageUrgency::Steer) => {
+                steered_turn = steering_turn(&inner, agent_id).await;
+                session.steer(text).await.map_err(|error| error.to_string())
             }
-            note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
-            let mut receipt_failed = false;
-            for item in &items {
-                note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
-                if let Some(fingerprint) = &item.fingerprint {
-                    receipt_failed |= complete_agent_message_receipt(
-                        inner.clone(),
-                        agent_id,
-                        item.id.lossy(),
-                        fingerprint.lossy(),
-                    )
-                    .await
-                    .is_err();
+            Some(QueuedMessageUrgency::Interrupt) => {
+                // The dispatching row is this actor's now; the interrupt waits on the provider.
+                if let Some(done) = ack.take() {
+                    let _ = done.send(QueueFlushOutcome::Owned);
+                }
+                match session.interrupt(false).await {
+                    Ok(_) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await
+                    {
+                        Ok(()) => submit_turn(&inner, agent_id, session, text).await,
+                        Err(error) => Err(error),
+                    },
+                    Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
+                        // Cancellation is a stop checkpoint, not a failed dispatch.
+                        if let Err(error) =
+                            revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await
+                        {
+                            eprintln!(
+                                "queued message hand-back failed: agent_id={agent_id} error={error}"
+                            );
+                        }
+                        hold_agent_queue(inner, agent_id).await;
+                        return QueueFlushOutcome::Owned;
+                    }
+                    Err(error) => Err(error.to_string()),
                 }
             }
-            // Mark running before a wait can observe the dispatch as settled, even if
-            // receipt persistence or removal failed. Never revert a submitted row.
-            record_user_message(inner.clone(), agent_id).await;
-            finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
-            QueueFlushOutcome::Owned
-        }
-        Err(error) if ack.is_some() && !provider_session_live(session) => {
-            // The monitor drops the acknowledgement. The owner retries on a new session.
-            if let Err(reason) = revert_agent_queue_dispatching(inner, agent_id, ids).await {
-                eprintln!("queued message hand-back failed: agent_id={agent_id} error={reason}");
+            None => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
+                Ok(()) => submit_turn(&inner, agent_id, session, text).await,
+                Err(error) => Err(error),
+            },
+        };
+        return match result {
+            Ok(turn_id) => {
+                for prompt in &submitted {
+                    prompt::record_submitted_prompt(
+                        inner.clone(),
+                        agent_id,
+                        prompt,
+                        &turn_id,
+                        steered_turn.as_deref(),
+                    )
+                    .await;
+                }
+                note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
+                let mut receipt_failed = false;
+                for item in &items {
+                    note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
+                    if let Some(fingerprint) = &item.fingerprint {
+                        receipt_failed |= complete_agent_message_receipt(
+                            inner.clone(),
+                            agent_id,
+                            item.id.lossy(),
+                            fingerprint.lossy(),
+                        )
+                        .await
+                        .is_err();
+                    }
+                }
+                // Mark running before a wait can observe the dispatch as settled, even if
+                // receipt persistence or removal failed. Never revert a submitted row.
+                let user_text = items
+                    .iter()
+                    .zip(&submitted)
+                    .find(|(item, _)| item.source.is_none())
+                    .map(|(_, prompt)| prompt.text.as_str());
+                record_user_message(inner.clone(), agent_id, user_text).await;
+                finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
+                QueueFlushOutcome::Owned
             }
-            QueueFlushOutcome::DispatchFailed(error)
-        }
-        Err(_) => {
-            settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
-            QueueFlushOutcome::Owned
-        }
+            Err(error) if ack.is_some() && !provider_session_live(session) => {
+                // The monitor drops the acknowledgement. The owner retries on a new session.
+                if let Err(reason) = revert_agent_queue_dispatching(inner, agent_id, ids).await {
+                    eprintln!(
+                        "queued message hand-back failed: agent_id={agent_id} error={reason}"
+                    );
+                }
+                QueueFlushOutcome::DispatchFailed(error)
+            }
+            Err(_) => {
+                settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+                QueueFlushOutcome::Owned
+            }
+        };
     }
 }
 
@@ -6459,8 +6865,53 @@ async fn broadcast_agent_upsert(
         .await
         .unwrap_or_default();
     let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
+    broadcast_directory_update(
+        &inner,
+        &record.id,
+        only_subscription,
+        Some(&snapshot),
+        placement.as_ref(),
+    )
+    .await;
+}
+
+async fn broadcast_directory_update(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    only_subscription: Option<String>,
+    current: Option<&AgentSnapshot>,
+    placement: Option<&AgentPlacement>,
+) {
+    let _publication = inner.directory_publication.lock().await;
     let deliveries: Vec<(OutboundSender, String)> = {
+        let mut agents = inner.workspace_updates.directory_sync().agents.lock().await;
         let mut state = inner.state.lock().await;
+        let active = current.is_some_and(|agent| {
+            agent.internal != Some(true) && agent.archived_at.as_value().is_none()
+        }) && placement.is_some_and(|(_, active)| *active);
+        let placement = placement.map(|(placement, _)| placement);
+        let sequence = match (current, placement) {
+            (Some(agent), Some((project, _))) if active => {
+                agents.replace(&AgentDirectoryResponseEntry {
+                    agent: agent.clone(),
+                    project: project.clone(),
+                    search_score: None,
+                    search_matches: None,
+                    sync_seq: None,
+                })
+            }
+            _ => agents.published_removal(agent_id),
+        };
+        // A directory read can version a row ahead of its broadcast. If another
+        // frame overtook it, assign a fresh cursor in the journal as well.
+        let sequence = if state.subscribers.values().any(|subscriber| {
+            subscriber.last_sequence > sequence
+                || (current.is_none() && subscriber.last_sequence == sequence)
+        }) {
+            agents.republish(agent_id)
+        } else {
+            sequence
+        };
         let mut deliveries = Vec::new();
         for (subscription_id, subscriber) in state.subscribers.iter_mut() {
             if only_subscription
@@ -6469,29 +6920,44 @@ async fn broadcast_agent_upsert(
             {
                 continue;
             }
-            let payload = if subscriber_accepts(&subscriber.filter, &snapshot, placement.as_ref()) {
+            let generation = subscriber.sync_generation.clone();
+            if generation.is_some() {
+                if subscriber.last_sequence == sequence {
+                    continue;
+                }
+                subscriber.last_sequence = sequence;
+            }
+            let seq = generation.as_ref().map(|_| sequence);
+            let payload = if let Some(snapshot) = current
+                && (generation.is_none() || active)
+                && subscriber_accepts(&subscriber.filter, snapshot, placement)
+            {
                 AgentUpdatePayload::Upsert {
                     subscription_id: Some(subscriber.response_id.clone()),
                     agent: Box::new(snapshot.clone()),
-                    project: match placement.clone() {
-                        Some((project, _)) => OptionalNullable::Value(project),
+                    project: match placement {
+                        Some((project, _)) => OptionalNullable::Value(project.clone()),
                         None => OptionalNullable::Null,
                     },
-                    generation: None,
-                    seq: None,
+                    generation,
+                    seq,
                 }
             } else {
                 AgentUpdatePayload::Remove {
                     subscription_id: Some(subscriber.response_id.clone()),
-                    agent_id: snapshot.id.clone(),
-                    generation: None,
-                    seq: None,
+                    agent_id: agent_id.to_owned(),
+                    generation,
+                    seq,
                 }
             };
             let update = PendingAgentUpdate {
-                agent_id: snapshot.id.clone(),
-                updated_at: matches!(payload, AgentUpdatePayload::Upsert { .. })
-                    .then(|| snapshot.updated_at.clone()),
+                seq,
+                agent_id: agent_id.to_owned(),
+                deleted: current.is_none(),
+                updated_at: match &payload {
+                    AgentUpdatePayload::Upsert { agent, .. } => Some(agent.updated_at.clone()),
+                    _ => None,
+                },
                 frame: agent_update_frame(payload),
             };
             match subscriber.bootstrap.as_mut() {
@@ -6540,7 +7006,7 @@ async fn flush_agent_subscriber_bootstrap(
 ) {
     let mut delivered = complete.then(|| snapshot_updated_at.keys().cloned().collect());
     loop {
-        let (outbound, pending) = {
+        let (outbound, mut pending) = {
             let mut state = inner.state.lock().await;
             let Some(subscriber) = state.subscribers.get_mut(subscription_id) else {
                 return;
@@ -6555,6 +7021,8 @@ async fn flush_agent_subscriber_bootstrap(
             }
             (subscriber.updates.clone(), std::mem::take(pending))
         };
+        // Stable sort preserves insertion order for unsequenced subscriptions.
+        pending.sort_by_key(|update| update.seq);
         for update in pending {
             // Upstream compares `Date.parse` values; both sides are the agent record's own
             // ISO-8601 `updatedAt`, which orders the same as text (as the directory sort does).
@@ -6706,7 +7174,7 @@ mod tests {
             .expect("test operation timed out")
     }
 
-    fn test_inner(home: &Path, resume: AgentResumer) -> Arc<AgentServiceInner> {
+    pub(super) fn test_inner(home: &Path, resume: AgentResumer) -> Arc<AgentServiceInner> {
         let registries = SharedRegistries::new(home);
         let git = crate::services::git::GitRuntimeService::new(
             home.to_path_buf(),
@@ -6724,6 +7192,7 @@ mod tests {
             workspace_updates,
             paseo_home: home.to_path_buf(),
             claude_executable: None,
+            directory_publication: Mutex::new(()),
             state: Mutex::new(AgentServiceState::default()),
             sessions: Mutex::new(HashMap::new()),
             resume,
@@ -6910,12 +7379,22 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let inner = test_inner(home.path(), default_agent_resumer());
         let (commands, mut actor) = register_fake_session(&inner, LIFECYCLE_AGENT).await;
-        let first = join_agent_load(inner.clone(), LIFECYCLE_AGENT, Some(commands.clone())).await;
+        let first = join_agent_load(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            LoadIntent::Refresh(commands.clone()),
+        )
+        .await;
         let Some(SessionCommand::Refresh { respond }) = bounded(actor.commands.recv()).await else {
             panic!("expected the live actor to receive refresh");
         };
         let send = spawn_ensure(&inner);
-        let second = join_agent_load(inner.clone(), LIFECYCLE_AGENT, Some(commands.clone())).await;
+        let second = join_agent_load(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            LoadIntent::Refresh(commands.clone()),
+        )
+        .await;
         wait_for_load_waiters(&inner, 3).await;
         respond.send(Ok(())).unwrap();
         for outcome in [first, second] {
@@ -7079,6 +7558,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn human_commands_travel_alone_in_idle_and_interrupt_releases() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Arc::default()));
+        for id in ["before", "command", "after"] {
+            enqueue_test_message(&inner, id).await;
+        }
+        let mut rows = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
+        rows[1].text = Utf16Text::from("/compact");
+        for row in &mut rows {
+            row.urgency = Some(QueuedMessageUrgency::Interrupt);
+        }
+        for running in [false, true] {
+            assert_eq!(queue_release(rows.clone(), running).0, rows[..1]);
+            assert_eq!(queue_release(rows[1..].to_vec(), running).0, rows[1..2]);
+        }
+        rows[1].source = Some(LosslessJson::from_value(
+            json!({"kind":"agent-message","agentId":"peer"}),
+        ));
+        assert_eq!(queue_release(rows.clone(), true).0, rows);
+    }
+
+    #[tokio::test]
     async fn urgent_peer_releases_earlier_peers_only() {
         let home = tempfile::tempdir().unwrap();
         let inner = test_inner(
@@ -7097,10 +7598,79 @@ mod tests {
         assert!(queue_release(rows.clone(), true).0.is_empty());
         for urgency in [QueuedMessageUrgency::Steer, QueuedMessageUrgency::Interrupt] {
             rows[2].urgency = Some(urgency);
-            let (batch, selected) = queue_release(rows.clone(), true);
+            let (batch, selected, _) = queue_release(rows.clone(), true);
             assert_eq!(selected, Some(urgency));
             assert_eq!(batch, rows[1..=2]);
         }
+        rows[2].session_mode = Some(Utf16Text::from("plan"));
+        let (batch, urgency, deferred) = queue_release(rows.clone(), true);
+        assert_eq!(batch, rows[1..2]);
+        assert_eq!(urgency, Some(QueuedMessageUrgency::Interrupt));
+        assert_eq!(deferred, [rows[2].id.clone()]);
+        rows[1].session_mode = Some(Utf16Text::from("default"));
+        assert_eq!(queue_release(rows.clone(), true).0, rows[1..2]);
+        rows[2].session_mode = None;
+        assert_eq!(queue_release(rows.clone(), true).0, rows[1..=2]);
+    }
+
+    #[tokio::test]
+    async fn conflicting_interrupt_replaces_with_first_group_and_defers_mode_until_idle() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(
+            home.path(),
+            counting_failed_resumer(Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+        );
+        enqueue_test_message(&inner, "first").await;
+        let mut request = queued_request("second");
+        request.session_mode = Some("plan".into());
+        enqueue_agent_message(
+            inner.clone(),
+            LIFECYCLE_AGENT,
+            &request,
+            "second",
+            &QueuedDelivery {
+                behavior: AgentActiveTurnBehavior::Interrupt,
+                requested: AgentActiveTurnBehavior::Interrupt,
+                title: None,
+                requester: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut rows = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
+            .await
+            .unwrap();
+        rows[0].source = Some(LosslessJson::from_value(
+            json!({"kind":"agent-message","agentId":"peer"}),
+        ));
+        let (batch, urgency, deferred) = queue_release(rows, true);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id.lossy(), "first");
+        assert_eq!(urgency, Some(QueuedMessageUrgency::Interrupt));
+        defer_queue_urgency(&inner, LIFECYCLE_AGENT, deferred)
+            .await
+            .unwrap();
+        remove_agent_queue_items(inner.clone(), LIFECYCLE_AGENT, vec![batch[0].id.clone()])
+            .await
+            .unwrap();
+        let remaining = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
+        assert!(queue_release(remaining.clone(), true).0.is_empty());
+        let mut remaining = remaining;
+        for (id, mode) in [
+            ("third", Some("plan")),
+            ("fourth", None),
+            ("fifth", Some("default")),
+        ] {
+            let mut row = remaining[0].clone();
+            row.id = Utf16Text::from(id);
+            row.session_mode = mode.map(Utf16Text::from);
+            remaining.push(row);
+        }
+        let (next, urgency, _) = queue_release(remaining.clone(), false);
+        assert_eq!(next, remaining[..3]);
+        assert_eq!(next[0].id.lossy(), "second");
+        assert_eq!(next[0].session_mode, Some(Utf16Text::from("plan")));
+        assert_eq!(urgency, None);
     }
 
     async fn queued_message_ids(inner: &Arc<AgentServiceInner>) -> Vec<String> {
@@ -7264,7 +7834,7 @@ mod tests {
             let rows = list_agent_queue(owner.clone(), LIFECYCLE_AGENT)
                 .await
                 .unwrap();
-            let (batch, _) = queue_release(rows, false);
+            let (batch, _, _) = queue_release(rows, false);
             assert_eq!(batch[0].id.lossy(), "survives");
             let ids = vec![batch[0].id.clone()];
             mark_agent_queue_dispatching(owner.clone(), LIFECYCLE_AGENT, ids.clone())
@@ -7365,7 +7935,9 @@ mod tests {
         assert!(!agent_queue_can_dispatch(&inner, LIFECYCLE_AGENT).await);
     }
 
-    fn counting_failed_resumer(launches: Arc<std::sync::atomic::AtomicUsize>) -> AgentResumer {
+    pub(super) fn counting_failed_resumer(
+        launches: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> AgentResumer {
         Arc::new(move |_inner, _agent_id| {
             let launches = launches.clone();
             Box::pin(async move {
@@ -7694,7 +8266,184 @@ mod tests {
         (session, signal_unsettled_waits(inner))
     }
 
-    /// A stored, idle agent whose previous turn answered `previous reply`.
+    #[tokio::test]
+    async fn provider_pushes_require_visible_targets_and_workspace_read() {
+        use paseo_protocol::DaemonPermission;
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Default::default()));
+        let reader = test_connection(1);
+        let executor = test_connection(2);
+        for (connection, permission) in [
+            (&reader, DaemonPermission::WorkspaceRead),
+            (&executor, DaemonPermission::HubExecute),
+        ] {
+            let ctx = &connection.ctx;
+            ctx.set_effective_permissions(vec![permission]);
+            let ids = ctx.begin_subscription("work", None).unwrap();
+            let release = ctx.event_subscription_release(ids.id.clone());
+            ctx.add_event_subscription(
+                &ids,
+                HashSet::from([
+                    SessionEventSubscription::AgentBackgroundWorkUpdate,
+                    SessionEventSubscription::AgentProviderSubagentsUpdate,
+                ]),
+            );
+            assert!(ctx.register_subscription("events", ids, release).is_empty());
+            register_delivery_connection(inner.clone(), ctx).await;
+        }
+        for (id, internal) in [("hidden", true), ("visible", false)] {
+            let mut record = StoredAgentRecord::minimal(id, "claude", "/tmp", iso8601_utc_now());
+            record.internal = Some(internal);
+            inner.storage.upsert(record).unwrap();
+            for event in [
+                AgentStreamEvent::BackgroundWorkChanged {
+                    provider: "claude".into(),
+                    items: vec![],
+                },
+                AgentStreamEvent::ProviderSubagentTimeline {
+                    provider: "claude".into(),
+                    subagent_id: "child".into(),
+                    item: paseo_protocol::AgentTimelineItem::AssistantMessage {
+                        text: "child reply".into(),
+                        message_id: None,
+                    },
+                },
+            ] {
+                provider_work::consume(inner.clone(), id, event).await;
+            }
+            // The first child item also generates a descriptor upsert.
+            assert_eq!(reader.frames.len(), if internal { 0 } else { 3 });
+            assert!(executor.frames.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_events_replace_usage_and_keep_it_across_teardown() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Default::default()));
+        let id = LIFECYCLE_AGENT;
+        let mut record = StoredAgentRecord::minimal(id, "claude", "/tmp", iso8601_utc_now());
+        record.config =
+            StoredOptionalNullable::Value(paseo_core::agent_storage::SerializableAgentConfig {
+                model: StoredOptionalNullable::Value("sonnet[1m]".into()),
+                ..Default::default()
+            });
+        inner.storage.upsert(record.clone()).unwrap();
+        let (_, actor) = register_fake_session(&inner, id).await;
+        for raw in [r#"{"inputTokens":22}"#, r#"{"contextWindowUsedTokens":9}"#] {
+            handle_session_event(
+                inner.clone(),
+                id,
+                AgentStreamEvent::UsageUpdated {
+                    provider: "claude".into(),
+                    usage: serde_json::from_str(raw).unwrap(),
+                    turn_id: None,
+                },
+                false,
+            )
+            .await;
+        }
+        let mode = serde_json::from_str(r#"{"id":"plan","label":"Plan"}"#).unwrap();
+        for modes in [vec![mode], vec![]] {
+            handle_session_event(
+                inner.clone(),
+                id,
+                AgentStreamEvent::ModeChanged {
+                    provider: "claude".into(),
+                    current_mode_id: Some("plan".into()),
+                    available_modes: modes,
+                },
+                false,
+            )
+            .await;
+        }
+        handle_session_event(
+            inner.clone(),
+            id,
+            AgentStreamEvent::BackgroundWorkChanged {
+                provider: "claude".into(),
+                items: vec![],
+            },
+            false,
+        )
+        .await;
+        let saved = load_agent_record(&inner, id).await.unwrap();
+        assert_eq!(saved.last_mode_id.as_option().unwrap(), "plan");
+        assert_eq!(
+            saved
+                .config
+                .as_option()
+                .unwrap()
+                .mode_id
+                .as_option()
+                .unwrap(),
+            "plan"
+        );
+        let snapshot = snapshot_from_record_live(inner.clone(), &saved).await;
+        assert_eq!(snapshot.background_work.unwrap().count, 0);
+        assert_eq!(
+            snapshot.current_mode_id,
+            RequiredNullable::value("plan".to_owned())
+        );
+        assert_eq!(snapshot.available_modes.len(), 1);
+        let usage = snapshot.last_usage.unwrap();
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.context_window_max_tokens, Some(1_000_000.0));
+        handle_session_event(
+            inner.clone(),
+            id,
+            AgentStreamEvent::TurnCompleted {
+                provider: "claude".into(),
+                turn_id: None,
+                metrics: None,
+                usage: Some(serde_json::from_str(r#"{"contextWindowMaxTokens":12345}"#).unwrap()),
+            },
+            false,
+        )
+        .await;
+        actor.stop(&inner, id).await;
+        assert!(!inner.state.lock().await.live.contains_key(id));
+        let usage = snapshot_from_record_live(inner, &record)
+            .await
+            .last_usage
+            .unwrap();
+        assert_eq!(usage.context_window_used_tokens, Some(9.0));
+        assert_eq!(usage.context_window_max_tokens, Some(12345.0));
+    }
+
+    #[tokio::test]
+    async fn detach_stored_agent_only_removes_parent_and_tab_labels() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Default::default()));
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let id = LIFECYCLE_AGENT;
+        let mut record = StoredAgentRecord::minimal(id, "claude", "/tmp", iso8601_utc_now());
+        for key in [
+            "paseo.parent-agent-id",
+            "paseo.open-agent-tab.a",
+            "paseo.open-agent-tab.b",
+            "paseo.parent-server-id",
+        ] {
+            record.labels.insert(key.into(), "value".into());
+        }
+        inner.storage.upsert(record).unwrap();
+        for (target, accepted) in [(id, true), (id, true), ("unknown", false)] {
+            let SessionOutboundMessage::AgentDetachResponse { payload } =
+                service.detach("request".into(), target.into()).await
+            else {
+                panic!()
+            };
+            assert_eq!(payload.accepted, accepted);
+        }
+        let labels = inner.storage.get(id).unwrap().unwrap().labels;
+        assert_eq!(
+            labels,
+            BTreeMap::from([("paseo.parent-server-id".into(), "value".into())])
+        );
+    }
+
     async fn store_idle_agent_with_a_previous_reply(inner: &Arc<AgentServiceInner>) {
         let mut record = StoredAgentRecord::minimal(
             LIFECYCLE_AGENT,
@@ -7785,7 +8534,7 @@ mod tests {
         .await;
 
         // The session dispatches the row, as `flush_agent_queue` records it.
-        record_user_message(inner.clone(), LIFECYCLE_AGENT).await;
+        record_user_message(inner.clone(), LIFECYCLE_AGENT, Some("test")).await;
         remove_agent_queue_items(
             inner.clone(),
             LIFECYCLE_AGENT,
@@ -7856,7 +8605,7 @@ mod tests {
         let proceed = bounded(pauses.recv())
             .await
             .expect("the wait pauses before it lists the queue");
-        record_user_message(inner.clone(), LIFECYCLE_AGENT).await;
+        record_user_message(inner.clone(), LIFECYCLE_AGENT, Some("test")).await;
         remove_agent_queue_items(
             inner.clone(),
             LIFECYCLE_AGENT,
@@ -7975,7 +8724,7 @@ mod tests {
         else {
             panic!("recovery did not flush the queue");
         };
-        record_user_message(inner.clone(), LIFECYCLE_AGENT).await;
+        record_user_message(inner.clone(), LIFECYCLE_AGENT, Some("test")).await;
         remove_agent_queue_items(inner.clone(), LIFECYCLE_AGENT, vec!["restored".into()])
             .await
             .unwrap();
@@ -8342,7 +9091,7 @@ mod tests {
         }))
         .unwrap();
         let filter = DirectoryFilter::new(&request, false);
-        let (entries, info) = service
+        let directory::Listing { entries, info, .. } = service
             .fetch_agent_entries(&request, &filter)
             .await
             .unwrap();
@@ -8350,6 +9099,48 @@ mod tests {
         assert_eq!(entries[0].agent.pending_permissions.len(), 1);
         assert_eq!(entries[1].agent.id, "b");
         assert!(info.has_more);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sequenced_agent_updates_follow_cursor_order() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let mut connection = test_connection(1);
+        connection.ctx.set_owned_subscriptions(true);
+        let ids = connection.ctx.begin_subscription("fetch", None).unwrap();
+        let key = ids.id.clone();
+        let filter = DirectoryFilter::new(&subscribe_request("fetch", None), true);
+        service
+            .register_agent_subscriber(
+                &connection.ctx,
+                ids,
+                Arc::new(filter),
+                Some("generation".into()),
+            )
+            .await;
+        let cwd = home.path().to_string_lossy();
+        let mut a = placed_agent_record(&inner, "a", &cwd, "2026-01-01T00:00:00.000Z");
+        let b = placed_agent_record(&inner, "b", &cwd, "2026-01-02T00:00:00.000Z");
+        broadcast_agent_upsert(inner.clone(), a.clone(), None).await;
+        broadcast_agent_upsert(inner.clone(), b.clone(), None).await;
+        a.updated_at = "2026-01-03T00:00:00.000Z".into();
+        broadcast_agent_upsert(inner.clone(), a, None).await;
+        flush_agent_subscriber_bootstrap(&inner, &key, &HashMap::new(), true).await;
+        // A previously versioned B must not move the cursor backwards once live.
+        broadcast_agent_upsert(inner.clone(), b, None).await;
+        broadcast_directory_update(&inner, "a", None, None, None).await;
+        let frames = drain_session_messages(&mut connection.frames);
+        assert_eq!(frames[0]["payload"]["agent"]["id"], "b");
+        assert_eq!(frames[1]["payload"]["agent"]["id"], "a");
+        assert_eq!(frames.last().unwrap()["payload"]["kind"], "remove");
+        let seq: Vec<_> = frames
+            .iter()
+            .map(|frame| frame["payload"]["seq"].as_u64().unwrap())
+            .collect();
+        assert!(seq.windows(2).all(|pair| pair[0] < pair[1]), "{seq:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

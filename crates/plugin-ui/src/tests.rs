@@ -8,7 +8,6 @@ use paseo_plugin_compiler::compile_directory;
 use paseo_plugin_runtime::{PluginError, RuntimeCompiledModule, RuntimeModuleGraph};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 type RpcCompletion = HostCompletion<Result<Value, HostCallError>>;
@@ -143,7 +142,7 @@ impl PluginClientHost for FakeHost {
 }
 
 fn start_fixture() -> (PluginUiRuntime, Arc<FakeHost>) {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = crate::test_paths::manifest_dir()
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
     let compiled = compile_directory(&fixture, None).expect("fixture compiles");
     let host = Arc::new(FakeHost::default());
@@ -3033,8 +3032,7 @@ fn start_catalog(source: &str, host: Arc<FakeHost>) -> Result<PluginUiRuntime, P
 #[test]
 fn plugin_init_scaffold_client_registers_both_greeting_contributions() {
     use std::fs;
-    let template =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/src/commands/plugin_templates");
+    let template = crate::test_paths::manifest_dir().join("../cli/src/commands/plugin_templates");
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     for file in [
@@ -3105,7 +3103,7 @@ fn screen_and_sidebar_registrations_validate_and_release_ids_independently() {
 
 #[test]
 fn catalog_factory_from_upstream_fixture_renders_workspace_panel() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = crate::test_paths::manifest_dir()
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
     let compiled = compile_directory(&fixture, None).expect("fixture compiles");
     let source = paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap())

@@ -1,3 +1,6 @@
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -153,7 +156,7 @@ fn write_config(home: &TempDir, config: Value) {
 }
 
 fn local_plugin_fixture() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = test_paths::manifest_dir()
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
     assert!(path.is_dir(), "local-plugin fixture should exist");
     path
@@ -565,7 +568,7 @@ async fn start_subscription_daemon(home: &TempDir) -> (DaemonHandle, ClientWebSo
     write_config(home, json!({"version": 1, "pluginsEnabled": true}));
     let handle = start_test_daemon(home).await;
     let mut admin = connect_client(&handle).await;
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subscriptions");
+    let path = test_paths::manifest_dir().join("tests/fixtures/subscriptions");
     install_directory_plugin(
         &mut admin,
         path.to_str().unwrap(),

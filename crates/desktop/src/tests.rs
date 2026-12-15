@@ -9,8 +9,8 @@ use crate::state::{
     ActiveTab, AgentStatus, MockOutgoingAction, Page, PluginActionKind, PluginActionOutcome,
     PluginActionStatus, PluginEvent, PluginLogEntry, PluginLogStream, SettingsSection, ShellMenu,
     State, ThemePreference, TimelineEntry, TimelineKind, TimelinePosition, Workspace,
-    interrupt_selected_agent, reload_plugin, respond_to_permission, sample_permission,
-    select_agent, select_plugin, toggle_plugin,
+    interrupt_selected_agent, reload_plugin, sample_permission, select_agent, select_plugin,
+    toggle_plugin,
 };
 use crate::{spec, view};
 
@@ -63,6 +63,29 @@ fn prompt_submissions(state: &State) -> Vec<(&str, &str, &str)> {
             _ => None,
         })
         .collect()
+}
+
+fn respond_to_permission(state: &mut State, approved: bool) {
+    use paseo_protocol::AgentPermissionResponse::*;
+    let response = if approved {
+        Allow {
+            selected_action_id: None,
+            updated_input: None,
+            updated_permissions: None,
+        }
+    } else {
+        Deny {
+            selected_action_id: None,
+            message: Some("Denied by user".into()),
+            interrupt: None,
+        }
+    };
+    crate::state::respond_to_permission(
+        state,
+        &("agent-claude".into(), "perm-001".into()),
+        "test",
+        response,
+    );
 }
 
 fn pending_permission_state() -> State {
@@ -158,7 +181,10 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
     let mut rt = runtime(state);
     let check_buttons = |rt: &mut Runtime<State>, enabled| {
         rt.frame(0.0);
-        for key in ["permission-approve", "permission-deny"] {
+        for key in [
+            "permission-approve-12:agent-claude-perm-001",
+            "permission-deny-12:agent-claude-perm-001",
+        ] {
             let button = rt
                 .elements()
                 .into_iter()
@@ -175,7 +201,7 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
         rt.frame(0.0);
     };
     check_buttons(&mut rt, true);
-    rt.click("permission-approve");
+    rt.click("permission-approve-12:agent-claude-perm-001");
     check_buttons(&mut rt, false);
     rt.update(|state, _| {
         respond_to_permission(state, true);
@@ -183,7 +209,10 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
     });
     assert!(matches!(
         received.try_recv(),
-        Ok(BridgeCommand::RespondPermission { approved: true, .. })
+        Ok(BridgeCommand::RespondPermission {
+            response: paseo_protocol::AgentPermissionResponse::Allow { .. },
+            ..
+        })
     ));
     assert!(received.try_recv().is_err());
 
@@ -195,11 +224,11 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
         },
     );
     check_buttons(&mut rt, true);
-    rt.click("permission-deny");
+    rt.click("permission-deny-12:agent-claude-perm-001");
     assert!(matches!(
         received.try_recv(),
         Ok(BridgeCommand::RespondPermission {
-            approved: false,
+            response: paseo_protocol::AgentPermissionResponse::Deny { .. },
             ..
         })
     ));
@@ -212,7 +241,10 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
         },
     );
     assert!(rt.state.permission_responses.is_empty());
-    assert!(rt.find("permission-card").is_none());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_none()
+    );
 
     deliver(
         &mut rt,
@@ -221,7 +253,7 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
             request: permission,
         },
     );
-    rt.click("permission-approve");
+    rt.click("permission-approve-12:agent-claude-perm-001");
     check_buttons(&mut rt, false);
     deliver(
         &mut rt,
@@ -251,11 +283,14 @@ fn live_permission_response_uses_bridge_without_mock_action_log() {
         Ok(BridgeCommand::RespondPermission {
             agent_id,
             permission_id,
-            approved,
+            response,
         }) => {
             assert_eq!(agent_id, "agent-claude");
             assert_eq!(permission_id, "perm-001");
-            assert!(approved);
+            assert!(matches!(
+                response,
+                paseo_protocol::AgentPermissionResponse::Allow { .. }
+            ));
         }
         other => panic!("expected a live permission bridge command, got {other:?}"),
     }
@@ -649,6 +684,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "sidebar-label-create",
             "sidebar-selection",
             "archive-confirm",
+            "commit-dialog",
         ]
     );
 
@@ -722,7 +758,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                     .as_deref()
                     .is_some_and(|key| key.starts_with("stream-indicator-"))
             })),
-            "pending-permission" => assert!(rt.find("permission-approve").is_some()),
+            "pending-permission" => assert!(
+                rt.find("permission-approve-12:agent-claude-perm-001")
+                    .is_some()
+            ),
             "plugin-counter" => {
                 assert_eq!(rt.state.counter.value, 7);
                 assert!(rt.find("plugin-counter-panel").is_some());
@@ -1550,7 +1589,10 @@ fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permis
     rt.frame(0.0);
 
     assert!(rt.find("workspace-ws-empty").is_some());
-    assert!(rt.find("permission-card").is_some());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_some()
+    );
     rt.click("composer");
     type_text(&mut rt, "claude draft");
     assert_eq!(rt.state.composer.text, "claude draft");
@@ -1565,7 +1607,10 @@ fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permis
     assert!(rt.find("timeline-entry-entry-1").is_none());
     // A workspace without agents shows a draft composer of its own, empty.
     assert!(rt.find("composer").is_some());
-    assert!(rt.find("permission-card").is_none());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_none()
+    );
     assert!(rt.state.pending_permission.is_some());
 
     let action_count = rt.state.outgoing_actions.len();
@@ -1580,22 +1625,35 @@ fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permis
     assert!(rt.find("timeline-scroll").is_some());
     assert!(rt.find("timeline-entry-entry-1").is_some());
     assert_eq!(rt.state.composer.text, "claude draft");
-    assert!(rt.find("permission-card").is_some());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_some()
+    );
 
     open_agent(&mut rt, "agent-review");
     assert_eq!(rt.state.composer.text, "");
-    assert!(rt.find("permission-card").is_none());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_none()
+    );
     open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.composer.text, "claude draft");
-    assert!(rt.find("permission-card").is_some());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_some()
+    );
 }
 
 #[test]
 fn permission_approve_and_deny_are_separate_mock_transitions() {
     let mut approve_rt = runtime(pending_permission_state());
     approve_rt.frame(0.0);
-    assert!(approve_rt.find("permission-card").is_some());
-    approve_rt.click("permission-approve");
+    assert!(
+        approve_rt
+            .find("permission-card-12:agent-claude-perm-001")
+            .is_some()
+    );
+    approve_rt.click("permission-approve-12:agent-claude-perm-001");
     assert!(approve_rt.state.pending_permission.is_none());
     assert!(
         approve_rt
@@ -1615,7 +1673,7 @@ fn permission_approve_and_deny_are_separate_mock_transitions() {
 
     let mut deny_rt = runtime(pending_permission_state());
     deny_rt.frame(0.0);
-    deny_rt.click("permission-deny");
+    deny_rt.click("permission-deny-12:agent-claude-perm-001");
     assert!(deny_rt.state.pending_permission.is_none());
     assert!(deny_rt.state.outgoing_actions.iter().any(|action| matches!(
         action,
@@ -1633,7 +1691,7 @@ fn approving_waiting_permission_returns_session_to_idle() {
         Some(AgentStatus::WaitingForPermission)
     );
 
-    rt.click("permission-approve");
+    rt.click("permission-approve-12:agent-claude-perm-001");
 
     assert!(rt.state.pending_permission.is_none());
     assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
@@ -1668,7 +1726,7 @@ fn approving_old_permission_after_new_prompt_keeps_streaming_interruptible() {
             .any(|entry| entry.streaming)
     );
 
-    rt.click("permission-approve");
+    rt.click("permission-approve-12:agent-claude-perm-001");
 
     assert!(rt.state.pending_permission.is_none());
     assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
@@ -1706,22 +1764,40 @@ fn pending_permission_controls_follow_the_owning_session_selection() {
     let mut rt = runtime(pending_permission_state());
     rt.frame(0.0);
 
-    assert!(rt.find("permission-card").is_some());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_some()
+    );
     open_agent(&mut rt, "agent-review");
     assert_eq!(rt.state.selected_workspace, "ws-paseo");
     assert_eq!(rt.state.selected_agent, "agent-review");
-    assert!(rt.find("permission-card").is_none());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_none()
+    );
 
     open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.selected_agent, "agent-claude");
-    assert!(rt.find("permission-card").is_some());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_some()
+    );
 
     open_agent(&mut rt, "agent-counter");
     assert_eq!(rt.state.selected_workspace, "ws-plugins");
     assert_eq!(rt.state.selected_agent, "agent-counter");
-    assert!(rt.find("permission-card").is_none());
-    assert!(rt.find("permission-approve").is_none());
-    assert!(rt.try_click("permission-approve").is_err());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_none()
+    );
+    assert!(
+        rt.find("permission-approve-12:agent-claude-perm-001")
+            .is_none()
+    );
+    assert!(
+        rt.try_click("permission-approve-12:agent-claude-perm-001")
+            .is_err()
+    );
     rt.update(|state, _| respond_to_permission(state, true));
     assert!(rt.state.pending_permission.is_some());
     assert!(
@@ -1734,9 +1810,12 @@ fn pending_permission_controls_follow_the_owning_session_selection() {
     open_agent(&mut rt, "agent-claude");
     assert_eq!(rt.state.selected_workspace, "ws-paseo");
     assert_eq!(rt.state.selected_agent, "agent-claude");
-    assert!(rt.find("permission-card").is_some());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_some()
+    );
 
-    rt.click("permission-approve");
+    rt.click("permission-approve-12:agent-claude-perm-001");
     assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
         action,
         MockOutgoingAction::PermissionResponded { permission_id, approved: true }
@@ -1749,15 +1828,24 @@ fn interrupting_waiting_permission_clears_stale_actionable_request() {
     let mut rt = runtime(pending_permission_state());
     rt.frame(0.0);
 
-    assert!(rt.find("permission-approve").is_some());
+    assert!(
+        rt.find("permission-approve-12:agent-claude-perm-001")
+            .is_some()
+    );
     rt.click("interrupt");
     assert_eq!(
         rt.state.agent_status("ws-paseo", "agent-claude"),
         Some(AgentStatus::Idle)
     );
     assert!(rt.state.pending_permission.is_none());
-    assert!(rt.find("permission-card").is_none());
-    assert!(rt.find("permission-approve").is_none());
+    assert!(
+        rt.find("permission-card-12:agent-claude-perm-001")
+            .is_none()
+    );
+    assert!(
+        rt.find("permission-approve-12:agent-claude-perm-001")
+            .is_none()
+    );
 
     rt.update(|state, _| respond_to_permission(state, true));
     assert!(
@@ -2329,7 +2417,7 @@ mod script_replay {
     }
 
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        crate::test_paths::manifest_dir()
             .join("tests/fixtures/scripts")
             .join(name)
     }
@@ -2522,11 +2610,23 @@ mod script_replay {
         };
 
         let shown = &replay.trees_at[0];
-        assert!(has_element(shown, "permission-approve"));
-        assert!(has_element(shown, "permission-deny"));
+        assert!(has_element(
+            shown,
+            "permission-approve-12:agent-claude-perm-001"
+        ));
+        assert!(has_element(
+            shown,
+            "permission-deny-12:agent-claude-perm-001"
+        ));
 
-        assert!(!has_element(&replay.tree, "permission-approve"));
-        assert!(!has_element(&replay.tree, "permission-deny"));
+        assert!(!has_element(
+            &replay.tree,
+            "permission-approve-12:agent-claude-perm-001"
+        ));
+        assert!(!has_element(
+            &replay.tree,
+            "permission-deny-12:agent-claude-perm-001"
+        ));
         assert!(any_text(&replay.tree, |text| text
             .starts_with("Permission approved for Bash")));
 
@@ -2549,7 +2649,10 @@ mod script_replay {
             return;
         };
 
-        assert!(!has_element(&replay.tree, "permission-approve"));
+        assert!(!has_element(
+            &replay.tree,
+            "permission-approve-12:agent-claude-perm-001"
+        ));
         assert!(any_text(&replay.tree, |text| text
             .starts_with("Permission denied for Bash")));
         assert_eq!(
@@ -2853,7 +2956,7 @@ mod script_replay {
     #[test]
     fn primary_flow_fixture_replays_navigation_prompt_interrupt_and_counter() {
         let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ui/primary_flow.json");
+            crate::test_paths::manifest_dir().join("../../tests/fixtures/ui/primary_flow.json");
         let Some(replay) = replay(
             "default",
             &script,
@@ -3578,4 +3681,203 @@ fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() 
     assert_eq!(mounted().as_deref(), Some("advanced"));
     rt.update(|state, _| crate::sidebar_actions::open_workspace(state, "workspace"));
     assert_eq!(mounted(), None);
+}
+
+mod permission_cards {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::mpsc::{Receiver, channel};
+
+    fn setup(requests: Vec<Value>) -> (Runtime<State>, Receiver<BridgeCommand>) {
+        let mut state = State::default();
+        let (send, recv) = channel();
+        state.bridge_commands = Some(send);
+        state.live_mode = true;
+        for value in requests {
+            let mut r = sample_permission(&state);
+            r.id = value["id"].as_str().unwrap().to_owned();
+            if let Some(actions) = value.get("actions") {
+                r.actions = serde_json::from_value(actions.clone()).unwrap();
+            }
+            if let Some(input) = value.get("input") {
+                r.kind = paseo_protocol::PermissionRequestKind::Question;
+                r.tool_name = "AskUserQuestion".into();
+                r.input = serde_json::from_value(input.clone()).unwrap();
+            }
+            state.workspaces[0].agents[0].pending_permissions.push(r);
+        }
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        (rt, recv)
+    }
+
+    fn response(rx: &Receiver<BridgeCommand>, id: &str) -> Value {
+        let BridgeCommand::RespondPermission {
+            agent_id,
+            permission_id,
+            response,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("missing response")
+        };
+        assert_eq!(agent_id, "agent-claude");
+        assert_eq!(permission_id, id);
+        serde_json::to_value(response).unwrap()
+    }
+
+    #[test]
+    fn fallback_approval_sends_accept() {
+        let (mut rt, rx) = setup(vec![json!({"id":"a","actions":[]})]);
+        rt.click("permission-approve-12:agent-claude-a");
+        assert_eq!(
+            response(&rx, "a"),
+            json!({"behavior":"allow","selectedActionId":"accept"})
+        );
+    }
+
+    #[test]
+    fn independent_actions_and_failure() {
+        let (mut rt, rx) = setup(vec![
+            json!({"id":"a","actions":[
+                {"id":"yes","label":"Proceed","behavior":"allow","variant":"primary"},
+                {"id":"no","label":"Decline","behavior":"deny","variant":"danger"}
+            ]}),
+            json!({"id":"b"}),
+        ]);
+        for id in ["a", "b"] {
+            assert!(
+                rt.find(&format!("permission-card-12:agent-claude-{id}"))
+                    .is_some()
+            );
+        }
+        rt.click("permission-action-0-12:agent-claude-a");
+        assert_eq!(
+            response(&rx, "a"),
+            json!({"behavior":"allow","selectedActionId":"yes"})
+        );
+        rt.click("permission-deny-12:agent-claude-b");
+        assert_eq!(
+            response(&rx, "b"),
+            json!({"behavior":"deny","message":"Denied by user","selectedActionId":"reject"})
+        );
+        let (tx, incoming) = channel();
+        tx.send(BridgeEvent::PermissionResponseFailed {
+            agent_id: "agent-claude".into(),
+            permission_id: "a".into(),
+        })
+        .unwrap();
+        rt.update(move |s, tx| {
+            s.bridge_events = Some(incoming);
+            crate::live::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert!(rt.find("permission-error-12:agent-claude-a").is_some());
+        assert!(rt.find("permission-error-12:agent-claude-b").is_none());
+        rt.click("permission-action-1-12:agent-claude-a");
+        assert_eq!(
+            response(&rx, "a"),
+            json!({"behavior":"deny","message":"Denied by user","selectedActionId":"no"})
+        );
+    }
+
+    #[test]
+    fn answer_preserves_input_and_uses_both_keys() {
+        let mut input = json!({"extra":42,"questions":[
+            {"header":"Color","question":"Which colors?","options":[{"label":"Red","preview":"#f00"},{"label":"Blue"}],"multiSelect":true,"allowOther":true},
+            {"header":"Name","question":"Your name?","options":[{"label":"Anon","description":"Anonymous"}],"isOther":true}
+        ]});
+        let (mut rt, rx) = setup(vec![json!({"id":"q","input":input})]);
+        rt.click("permission-option-0-0-12:agent-claude-q");
+        assert!(
+            rt.find("permission-option-preview-0-0-12:agent-claude-q")
+                .is_some()
+        );
+        assert!(
+            rt.find("permission-option-preview-0-1-12:agent-claude-q")
+                .is_none()
+        );
+        rt.click("permission-option-0-1-12:agent-claude-q");
+        rt.click("permission-answer-0-12:agent-claude-q");
+        type_text(&mut rt, " Green ");
+        rt.click("permission-Next-12:agent-claude-q");
+        assert!(
+            !rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("permission-submit-12:agent-claude-q"))
+                .unwrap()
+                .focusable
+        );
+        rt.click("permission-option-1-0-12:agent-claude-q");
+        rt.click("permission-answer-1-12:agent-claude-q");
+        type_text(&mut rt, " Sam ");
+        rt.click("permission-Back-12:agent-claude-q");
+        rt.click("permission-Next-12:agent-claude-q");
+        rt.click("permission-submit-12:agent-claude-q");
+        input["answers"] = json!({"Color":"Red, Blue, Green","Which colors?":"Red, Blue, Green","Name":"Sam","Your name?":"Sam"});
+        assert_eq!(
+            response(&rx, "q"),
+            json!({"behavior":"allow","updatedInput":input})
+        );
+    }
+
+    #[test]
+    fn untouched_optional_questions_allow_next_and_submit() {
+        let mut input = json!({"questions":[
+            {"header":"Choice","question":"Which?","options":[{"label":"Yes"}]},
+            {"header":"Extra","question":"More?","options":[{"label":"Yes"}],"allowOther":true,"allowEmpty":true},
+            {"header":"Comment","question":"Any comments?","options":[],"allowEmpty":true},
+            {"header":"Details","question":"Anything else?","options":[],"allowEmpty":true}
+        ]});
+        let (mut rt, rx) = setup(vec![json!({"id":"q","input":input})]);
+        rt.click("permission-option-0-0-12:agent-claude-q");
+        rt.click("permission-Next-12:agent-claude-q");
+        rt.click("permission-Next-12:agent-claude-q");
+        rt.click("permission-Next-12:agent-claude-q");
+        rt.click("permission-submit-12:agent-claude-q");
+        input["answers"] = json!({
+            "Choice":"Yes","Which?":"Yes",
+            "Comment":"","Any comments?":"",
+            "Details":"","Anything else?":""
+        });
+        assert_eq!(
+            response(&rx, "q"),
+            json!({"behavior":"allow","updatedInput":input})
+        );
+    }
+
+    #[test]
+    fn plan_toggle_keeps_implementation_button() {
+        let mut state = State::default();
+        let mut plan = sample_permission(&state);
+        plan.kind = paseo_protocol::PermissionRequestKind::Plan;
+        plan.plan = Some("## Steps\n- First step".into());
+        plan.summary = "Proposed plan".into();
+        state.pending_permission = Some(plan);
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        let body = "permission-plan-12:agent-claude-perm-001";
+        let toggle = "permission-toggle-12:agent-claude-perm-001";
+        assert!(rt.find(body).is_some());
+        rt.click(toggle);
+        assert!(rt.find(body).is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Implement"))
+        );
+        rt.click(toggle);
+        assert!(rt.find(body).is_some());
+    }
+
+    #[test]
+    fn dismiss_question() {
+        let (mut rt, rx) = setup(vec![
+            json!({"id":"q","input":{"questions":[{"header":"Why","question":"Why?","options":[],"allowEmpty":true}]}}),
+        ]);
+        rt.click("permission-dismiss-12:agent-claude-q");
+        assert_eq!(
+            response(&rx, "q"),
+            json!({"behavior":"deny","message":"Dismissed by user"})
+        );
+    }
 }

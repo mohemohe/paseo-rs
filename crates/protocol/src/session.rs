@@ -549,6 +549,8 @@ pub enum SessionInboundMessage {
     AgentCreate(Box<AgentCreateRequest>),
     #[serde(rename = "workspace.create.request")]
     WorkspaceCreate(Box<WorkspaceCreateRequestPayload>),
+    #[serde(rename = "fetch_agent_history_request")]
+    FetchAgentHistory(Box<FetchAgentHistoryRequestPayload>),
     #[serde(rename = "fetch_agents_request")]
     FetchAgents(Box<FetchAgentsRequestPayload>),
     #[serde(rename = "fetch_workspaces_request")]
@@ -564,6 +566,57 @@ pub enum SessionInboundMessage {
     ResumeAgent(Box<ResumeAgentRequestPayload>),
     #[serde(rename = "refresh_agent_request")]
     RefreshAgent(Box<RefreshAgentRequestPayload>),
+    #[serde(rename = "agent.provider_subagents.list.request")]
+    ListProviderSubagents {
+        request_id: String,
+        parent_agent_id: String,
+    },
+    #[serde(rename = "agent.provider_subagents.timeline.get.request")]
+    FetchProviderSubagentTimeline {
+        request_id: String,
+        parent_agent_id: String,
+        subagent_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        direction: Option<AgentTimelineDirection>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        cursor: Option<AgentTimelineCursor>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        limit: Option<u64>,
+    },
+    #[serde(rename = "agent.detach.request")]
+    DetachAgent {
+        request_id: String,
+        agent_id: String,
+    },
+    #[serde(rename = "agent.background_work.list.request")]
+    ListBackgroundWork {
+        request_id: String,
+        agent_id: String,
+    },
+    #[serde(rename = "agent.background_work.stop.request")]
+    StopBackgroundWork {
+        request_id: String,
+        agent_id: String,
+        item_id: String,
+        stop_token: String,
+    },
+    #[serde(rename = "delete_agent_request")]
+    DeleteAgent {
+        request_id: String,
+        agent_id: String,
+    },
     #[serde(rename = "archive_agent_request")]
     ArchiveAgent {
         request_id: String,
@@ -661,6 +714,8 @@ pub enum SessionInboundMessage {
     PluginRemove(Box<PluginIdRequestPayload>),
     #[serde(rename = "fetch_workspace_request")]
     FetchWorkspace(Box<FetchWorkspaceRequest>),
+    #[serde(rename = "agent.metadata.update.request")]
+    AgentMetadataUpdate(Box<AgentMetadataUpdateRequest>),
     #[serde(rename = "workspace.metadata.update.request")]
     WorkspaceMetadataUpdate(Box<WorkspaceMetadataUpdateRequest>),
     #[serde(rename = "workspace.label.update.request")]
@@ -780,6 +835,24 @@ pub enum SessionInboundMessage {
     CheckoutPrStatus { cwd: String, request_id: String },
     #[serde(rename = "checkout_commit_request")]
     CheckoutCommit(Box<CheckoutCommitRequestPayload>),
+    #[serde(rename = "checkout.refresh.request")]
+    CheckoutRefresh { cwd: String, request_id: String },
+    #[serde(rename = "checkout_switch_branch_request")]
+    CheckoutSwitchBranch(Box<CheckoutSwitchBranchRequestPayload>),
+    #[serde(rename = "stash_save_request")]
+    StashSave(Box<StashSaveRequestPayload>),
+    #[serde(rename = "stash_pop_request")]
+    StashPop(Box<StashPopRequestPayload>),
+    #[serde(rename = "stash_list_request")]
+    StashList(Box<StashListRequestPayload>),
+    #[serde(rename = "checkout_merge_request")]
+    CheckoutMerge(Box<CheckoutMergeRequestPayload>),
+    #[serde(rename = "checkout_merge_from_base_request")]
+    CheckoutMergeFromBase(Box<CheckoutMergeFromBaseRequestPayload>),
+    #[serde(rename = "workspace.base_branch.set.request")]
+    WorkspaceBaseBranchSet(Box<WorkspaceBaseBranchSetRequestPayload>),
+    #[serde(rename = "checkout.diff.get.request")]
+    CheckoutDiffGet(Box<CheckoutDiffGetRequestPayload>),
     #[serde(rename = "checkout_pull_request")]
     CheckoutPull { cwd: String, request_id: String },
     #[serde(rename = "checkout_push_request")]
@@ -820,6 +893,20 @@ pub enum SessionInboundMessage {
     GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
     #[serde(rename = "provider.controls.list.request")]
     ProviderControlsList(Box<crate::provider::ProviderControlsListRequestPayload>),
+    #[serde(rename = "provider_diagnostic_request")]
+    ProviderDiagnostic(Box<crate::provider::ProviderDiagnosticRequestPayload>),
+    #[serde(rename = "provider.installation.inspect.request")]
+    ProviderInstallationInspect(Box<crate::provider::ProviderInstallationInspectRequestPayload>),
+    #[serde(rename = "provider.installation.check_updates.request")]
+    ProviderInstallationCheckUpdates(
+        Box<crate::provider::ProviderInstallationCheckUpdatesRequestPayload>,
+    ),
+    #[serde(rename = "provider.installation.update.request")]
+    ProviderInstallationUpdate(Box<crate::provider::ProviderInstallationUpdateRequestPayload>),
+    #[serde(rename = "provider.installation.update.subscribe.request")]
+    ProviderInstallationUpdateSubscribe(
+        Box<crate::provider::ProviderInstallationUpdateSubscribeRequestPayload>,
+    ),
     #[serde(rename = "list_provider_models_request")]
     ListProviderModels(Box<crate::provider::ListProviderCatalogRequestPayload>),
     #[serde(rename = "list_provider_modes_request")]
@@ -864,6 +951,10 @@ pub enum SessionOutboundMessage {
     FetchAgentResponse {
         payload: Box<FetchAgentResponsePayload>,
     },
+    #[serde(rename = "fetch_agent_history_response")]
+    FetchAgentHistoryResponse {
+        payload: Box<FetchAgentHistoryResponsePayload>,
+    },
     #[serde(rename = "fetch_agents_response")]
     FetchAgentsResponse {
         payload: Box<FetchAgentsResponsePayload>,
@@ -890,8 +981,34 @@ pub enum SessionOutboundMessage {
     SetAgentFeatureResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent.config.apply.response")]
     AgentConfigApplyResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent.provider_subagents.list.response")]
+    ProviderSubagentListResponse {
+        payload: Box<ProviderSubagentListResponsePayload>,
+    },
+    #[serde(rename = "agent.provider_subagents.timeline.get.response")]
+    ProviderSubagentTimelineResponse {
+        payload: Box<ProviderSubagentTimelineResponsePayload>,
+    },
+    #[serde(rename = "agent.background_work.list.response")]
+    AgentBackgroundWorkListResponse {
+        payload: Box<AgentBackgroundWorkListResponsePayload>,
+    },
+    #[serde(rename = "agent.background_work.stop.response")]
+    AgentBackgroundWorkStopResponse {
+        payload: Box<AgentBackgroundWorkStopResponsePayload>,
+    },
+    #[serde(rename = "agent.provider_subagents.update")]
+    ProviderSubagentUpdate {
+        payload: Box<ProviderSubagentUpdatePayload>,
+    },
+    #[serde(rename = "agent.background_work.update")]
+    AgentBackgroundWorkUpdate {
+        payload: Box<AgentBackgroundWorkUpdatePayload>,
+    },
     #[serde(rename = "agent.detach.response")]
     AgentDetachResponse { payload: Box<AgentActionAck> },
+    #[serde(rename = "agent_deleted")]
+    AgentDeleted { payload: Box<AgentDeletedPayload> },
     #[serde(rename = "agent_archived")]
     AgentArchived { payload: Box<AgentArchivedPayload> },
     #[serde(rename = "update_agent_response")]
@@ -1025,6 +1142,10 @@ pub enum SessionOutboundMessage {
     FetchWorkspaceResponse {
         payload: Box<FetchWorkspaceResponsePayload>,
     },
+    #[serde(rename = "agent.metadata.update.response")]
+    AgentMetadataUpdateResponse {
+        payload: Box<AgentMetadataUpdateResponsePayload>,
+    },
     #[serde(rename = "workspace.metadata.update.response")]
     WorkspaceMetadataUpdateResponse {
         payload: Box<WorkspaceMetadataUpdateResponsePayload>,
@@ -1146,6 +1267,42 @@ pub enum SessionOutboundMessage {
     CheckoutCommitResponse {
         payload: Box<CheckoutMutationResponsePayload>,
     },
+    #[serde(rename = "checkout.refresh.response")]
+    CheckoutRefreshResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout_switch_branch_response")]
+    CheckoutSwitchBranchResponse {
+        payload: Box<CheckoutSwitchBranchResponsePayload>,
+    },
+    #[serde(rename = "stash_save_response")]
+    StashSaveResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "stash_pop_response")]
+    StashPopResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "stash_list_response")]
+    StashListResponse {
+        payload: Box<StashListResponsePayload>,
+    },
+    #[serde(rename = "checkout_merge_response")]
+    CheckoutMergeResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout_merge_from_base_response")]
+    CheckoutMergeFromBaseResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "workspace.base_branch.set.response")]
+    WorkspaceBaseBranchSetResponse {
+        payload: Box<WorkspaceBaseBranchSetResponsePayload>,
+    },
+    #[serde(rename = "checkout.diff.get.response")]
+    CheckoutDiffGetResponse {
+        payload: Box<CheckoutDiffGetResponsePayload>,
+    },
     #[serde(rename = "checkout_pull_response")]
     CheckoutPullResponse {
         payload: Box<CheckoutMutationResponsePayload>,
@@ -1186,6 +1343,34 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "provider.controls.list.response")]
     ProviderControlsListResponse {
         payload: Box<crate::provider::ProviderControlsListResponsePayload>,
+    },
+    #[serde(rename = "provider_diagnostic_response")]
+    ProviderDiagnosticResponse {
+        payload: Box<crate::provider::ProviderDiagnosticResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.inspect.response")]
+    ProviderInstallationInspectResponse {
+        payload: Box<crate::provider::ProviderInstallationInspectResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.check_updates.response")]
+    ProviderInstallationCheckUpdatesResponse {
+        payload: Box<crate::provider::ProviderInstallationCheckUpdatesResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.update.response")]
+    ProviderInstallationUpdateResponse {
+        payload: Box<crate::provider::ProviderInstallationUpdateResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.update.subscribe.response")]
+    ProviderInstallationUpdateSubscribeResponse {
+        payload: Box<crate::provider::ProviderInstallationUpdateSubscribeResponsePayload>,
+    },
+    #[serde(rename = "provider.installation.update.progress")]
+    ProviderInstallationUpdateProgress {
+        payload: Box<crate::provider::ProviderInstallationUpdateProgressPayload>,
+    },
+    #[serde(rename = "provider.installation.update.cleared")]
+    ProviderInstallationUpdateCleared {
+        payload: Box<crate::provider::ProviderInstallationUpdateClearedPayload>,
     },
     #[serde(rename = "list_provider_models_response")]
     ListProviderModelsResponse {
@@ -1868,7 +2053,9 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "providerSwitching"
             | "agentTimelinePromptIndex"
             | "agentHistorySearch"
+            | "archivedAgentsFilter"
             | "checkoutRefresh"
+            | "checkoutCommitPaths"
             | "workspaceMultiplicity"
             | "projectRemove"
             | "projectAdd"
@@ -2720,7 +2907,7 @@ fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 prune_agent_create_fields(agent, &wire_child(&base, "agent"), &mut output);
             }
         }
-        Some("fetch_agents_request") => {
+        Some("fetch_agents_request" | "fetch_agent_history_request") => {
             if let Some(filter) = value
                 .get_mut("message")
                 .and_then(|message| message.get_mut("filter"))
@@ -3040,7 +3227,7 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 );
             }
         }
-        Some("fetch_agents_response") => {
+        Some("fetch_agents_response" | "fetch_agent_history_response") => {
             if let Some(entries) = message
                 .get_mut("payload")
                 .and_then(|payload| payload.get_mut("entries"))
@@ -3256,12 +3443,19 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "create_agent_request"
                         | "agent.create.request"
                         | "workspace.create.request"
+                        | "fetch_agent_history_request"
                         | "fetch_agents_request"
                         | "fetch_workspaces_request"
                         | "fetch_agent_request"
                         | "send_agent_message_request"
                         | "resume_agent_request"
                         | "refresh_agent_request"
+                        | "agent.provider_subagents.list.request"
+                        | "agent.provider_subagents.timeline.get.request"
+                        | "agent.detach.request"
+                        | "agent.background_work.list.request"
+                        | "agent.background_work.stop.request"
+                        | "delete_agent_request"
                         | "archive_agent_request"
                         | "update_agent_request"
                         | "cancel_agent_request"
@@ -3288,6 +3482,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "plugin.remove.request"
                         | "workspace.pin.set.request"
                         | "fetch_workspace_request"
+                        | "agent.metadata.update.request"
                         | "workspace.metadata.update.request"
                         | "workspace.label.update.request"
                         | "workspace.label.delete.request"
@@ -3314,6 +3509,15 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "checkout_status_request"
                         | "checkout_pr_status_request"
                         | "checkout_commit_request"
+                        | "checkout.refresh.request"
+                        | "checkout_switch_branch_request"
+                        | "stash_save_request"
+                        | "stash_pop_request"
+                        | "stash_list_request"
+                        | "checkout_merge_request"
+                        | "checkout_merge_from_base_request"
+                        | "workspace.base_branch.set.request"
+                        | "checkout.diff.get.request"
                         | "checkout_pull_request"
                         | "checkout_push_request"
                         | "set_agent_mode_request"
@@ -3328,6 +3532,11 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent.skills.import_legacy_selection.request"
                         | "get_providers_snapshot_request"
                         | "provider.controls.list.request"
+                        | "provider_diagnostic_request"
+                        | "provider.installation.inspect.request"
+                        | "provider.installation.check_updates.request"
+                        | "provider.installation.update.request"
+                        | "provider.installation.update.subscribe.request"
                         | "list_provider_models_request"
                         | "list_provider_modes_request"
                         | "file_explorer_request"
@@ -3364,6 +3573,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "agent.create.response"
                     | "workspace.create.response"
                     | "fetch_agent_response"
+                    | "fetch_agent_history_response"
                     | "fetch_agents_response"
                     | "fetch_workspaces_response"
                     | "send_agent_message_response"
@@ -3373,7 +3583,14 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "set_agent_thinking_response"
                     | "set_agent_feature_response"
                     | "agent.config.apply.response"
+                    | "agent.provider_subagents.list.response"
+                    | "agent.provider_subagents.timeline.get.response"
+                    | "agent.background_work.list.response"
+                    | "agent.background_work.stop.response"
+                    | "agent.provider_subagents.update"
+                    | "agent.background_work.update"
                     | "agent.detach.response"
+                    | "agent_deleted"
                     | "agent_archived"
                     | "update_agent_response"
                     | "agent_update"
@@ -3409,6 +3626,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "plugin.remove.response"
                     | "workspace.pin.set.response"
                     | "fetch_workspace_response"
+                    | "agent.metadata.update.response"
                     | "workspace.metadata.update.response"
                     | "workspace.label.update.response"
                     | "workspace.label.delete.response"
@@ -3441,6 +3659,15 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "checkout_status_update"
                     | "checkout_pr_status_response"
                     | "checkout_commit_response"
+                    | "checkout.refresh.response"
+                    | "checkout_switch_branch_response"
+                    | "stash_save_response"
+                    | "stash_pop_response"
+                    | "stash_list_response"
+                    | "checkout_merge_response"
+                    | "checkout_merge_from_base_response"
+                    | "workspace.base_branch.set.response"
+                    | "checkout.diff.get.response"
                     | "checkout_pull_response"
                     | "checkout_push_response"
                     | "agent.skills.get_status.response"
@@ -3451,6 +3678,13 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "get_providers_snapshot_response"
                     | "providers_snapshot_update"
                     | "provider.controls.list.response"
+                    | "provider_diagnostic_response"
+                    | "provider.installation.inspect.response"
+                    | "provider.installation.check_updates.response"
+                    | "provider.installation.update.response"
+                    | "provider.installation.update.subscribe.response"
+                    | "provider.installation.update.progress"
+                    | "provider.installation.update.cleared"
                     | "list_provider_models_response"
                     | "list_provider_modes_response"
                     | "file_explorer_response"
@@ -3698,20 +3932,37 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::ProjectList { request_id, .. }
         | SessionInboundMessage::CheckoutStatus { request_id, .. }
         | SessionInboundMessage::CheckoutPrStatus { request_id, .. }
+        | SessionInboundMessage::CheckoutRefresh { request_id, .. }
         | SessionInboundMessage::CheckoutPull { request_id, .. }
         | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id),
         SessionInboundMessage::UsageListReports(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutSwitchBranch(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StashSave(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StashPop(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StashList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutMerge(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutMergeFromBase(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
-        SessionInboundMessage::ArchiveAgent { request_id, .. }
+        SessionInboundMessage::DeleteAgent { request_id, .. }
+        | SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::ListProviderSubagents { request_id, .. }
+        | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
+        | SessionInboundMessage::DetachAgent { request_id, .. }
+        | SessionInboundMessage::ListBackgroundWork { request_id, .. }
+        | SessionInboundMessage::StopBackgroundWork { request_id, .. }
         | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FetchAgentHistory(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgents(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspace(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceLabelUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceLabelDelete(payload) => Some(&payload.request_id),
@@ -3758,6 +4009,15 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderDiagnostic(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderInstallationInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderInstallationCheckUpdates(payload) => {
+            Some(&payload.request_id)
+        }
+        SessionInboundMessage::ProviderInstallationUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProviderInstallationUpdateSubscribe(payload) => {
+            Some(&payload.request_id)
+        }
         SessionInboundMessage::ListProviderModels(payload)
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),

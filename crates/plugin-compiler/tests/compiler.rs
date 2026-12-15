@@ -1,3 +1,6 @@
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -9,8 +12,7 @@ use paseo_plugin_compiler::{
 };
 
 fn fixture_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/upstream/plugin-examples/local-plugin")
+    test_paths::manifest_dir().join("../../tests/fixtures/upstream/plugin-examples/local-plugin")
 }
 
 #[test]
@@ -1336,7 +1338,7 @@ fn node_evaluates_client_factories() {
     let fixture =
         paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
     let status = std::process::Command::new("node")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/client_factory.cjs"))
+        .arg(test_paths::manifest_dir().join("tests/client_factory.cjs"))
         .arg(interop_factory())
         .arg(fixture)
         .arg(lowered_factory())

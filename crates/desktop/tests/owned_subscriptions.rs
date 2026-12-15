@@ -24,7 +24,7 @@ use paseo_protocol::{
 use tempfile::TempDir;
 use tokio::time::timeout;
 
-#[path = "support/fake_claude.rs"]
+#[path = "../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
 #[path = "support/offline_daemon.rs"]
 mod offline_daemon;
@@ -425,7 +425,11 @@ async fn bridge_shows_the_selected_agents_live_timeline_and_permission_requests(
         .send(BridgeCommand::RespondPermission {
             agent_id: agent_id.clone(),
             permission_id: request.id.clone(),
-            approved: true,
+            response: paseo_protocol::AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
         })
         .expect("answer the permission request");
     wait_without_errors(&bridge.events, "the permission resolution", |event| {

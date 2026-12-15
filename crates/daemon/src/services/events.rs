@@ -50,7 +50,7 @@ impl EventSources {
         });
     }
 
-    /// Every source with at least one subscription selecting `event`, with the
+    /// Every source implicitly or explicitly selecting `event`, with the
     /// `subscriptionId` each copy carries (`None` for legacy sources).
     pub(crate) fn recipients(
         &self,
@@ -131,6 +131,7 @@ fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
         // even when a legacy client advertises explicit_event_subscriptions.
         SessionEventSubscription::StatusPluginCatalogChanged
         | SessionEventSubscription::StatusPluginSettingsChanged => !ctx.owned_subscriptions(),
+        SessionEventSubscription::CheckoutStatusUpdate => ctx.receives_implicit_checkout_updates(),
         _ => false,
     }
 }

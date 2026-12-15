@@ -2,6 +2,9 @@
 //! worktree` against an in-process daemon with a temporary PASEO_HOME, a temporary git
 //! repository, a port-0 listener, and the fake Claude CLI.
 
+#[path = "support/binary.rs"]
+mod binary;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -89,7 +92,7 @@ async fn shutdown_test_daemon(handle: DaemonHandle) {
 
 /// Runs the CLI off the runtime threads, which keep serving the in-process daemon.
 async fn run_cli(home: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_paseo-rs"));
+    let mut command = Command::new(binary::paseo_rs());
     command
         .arg("--home")
         .arg(home)

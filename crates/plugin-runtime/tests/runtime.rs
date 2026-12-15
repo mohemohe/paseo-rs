@@ -1,3 +1,6 @@
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use paseo_plugin_compiler::compile_directory;
 use paseo_plugin_runtime::{
     InvocationDispatcher, MAX_CONCURRENT_INVOCATIONS, PLUGIN_JSON_DEPTH_LIMIT,
@@ -9,7 +12,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,8 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn fixture_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/upstream/plugin-examples/local-plugin")
+    test_paths::manifest_dir().join("../../tests/fixtures/upstream/plugin-examples/local-plugin")
 }
 
 fn compile_source(source: &str) -> paseo_plugin_compiler::CompiledPlugin {
@@ -1519,7 +1520,7 @@ fn idle_promise_waits_until_shutdown() {
 fn host_process_handles_release_and_explicit_poll_wakeup() {
     with_rpc_deadline(|| {
         let bundle = RuntimePluginBundle::from_compiled(&compile_source(LONG_POLL)).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+        let mut child = Command::new(plugin_host())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -2003,7 +2004,7 @@ fn plugin_host_process_acknowledges_before_events_and_aborts_on_release() {
         "#,
     );
     let bundle = RuntimePluginBundle::from_compiled(&compiled).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+    let mut child = Command::new(plugin_host())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -2121,7 +2122,7 @@ fn plugin_host_process_initialize_invoke_log_result_and_shutdown() {
         "#,
     );
     let bundle = RuntimePluginBundle::from_compiled(&compiled).expect("convert compiled bundle");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+    let mut child = Command::new(plugin_host())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2226,7 +2227,7 @@ fn plugin_host_process_depth_boundary_result_is_decodable_and_overdeep_is_struct
     );
     let compiled = compile_source(&source);
     let bundle = RuntimePluginBundle::from_compiled(&compiled).expect("convert compiled bundle");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+    let mut child = Command::new(plugin_host())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -2344,7 +2345,7 @@ fn plugin_host_process_stuck_handler_returns_execution_limit_and_shutdown() {
         "#,
     );
     let bundle = RuntimePluginBundle::from_compiled(&compiled).expect("convert compiled bundle");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+    let mut child = Command::new(plugin_host())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -2459,7 +2460,7 @@ fn plugin_host_process_completes_many_sequential_and_burst_invocations_before_sh
         "#,
     );
     let bundle = RuntimePluginBundle::from_compiled(&compiled).expect("convert compiled bundle");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+    let mut child = Command::new(plugin_host())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -2749,4 +2750,10 @@ fn media_intervals_run_while_idle_and_stop_on_release() {
     thread::sleep(Duration::from_millis(40));
     assert_eq!(runtime.invoke("stats", None).unwrap(), Some(stats));
     assert!(rx.try_recv().is_err());
+}
+
+fn plugin_host() -> std::path::PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_paseo-plugin-host")
+        .expect("CARGO_BIN_EXE_paseo-plugin-host is missing. Run this test through Cargo")
+        .into()
 }

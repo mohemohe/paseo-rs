@@ -977,7 +977,7 @@ mod tests {
             host: Host::InProcess,
             ..Default::default()
         };
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subscriptions");
+        let fixture = crate::test_paths::manifest_dir().join("tests/fixtures/subscriptions");
         let id = "subscriptions";
         controller.start(id, &fixture).await.unwrap();
         let (sink, mut events) = Events::channel(1024);
@@ -1016,7 +1016,7 @@ mod tests {
     }
 
     fn local_plugin_fixture() -> PathBuf {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = crate::test_paths::manifest_dir()
             .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
         assert!(path.is_dir(), "local-plugin fixture should exist");
         path

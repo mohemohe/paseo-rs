@@ -25,3 +25,7 @@ pub use transport::{
     start_daemon_with_integrations, start_daemon_with_pid_lock_heartbeat_interval,
     start_daemon_with_websocket_size_limit,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

@@ -7,7 +7,7 @@
 //! `handleProjectListRequest`, `reconcileWorkspaceGitObservers` and
 //! `WorkspaceGitService` observers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -20,11 +20,13 @@ use paseo_protocol::{
 };
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until};
 
 use super::describe::apply_git_snapshot;
 use super::{WorkspaceService, WorkspaceServiceInner, fan_out_upsert, project_descriptor};
 use crate::router::{SessionContext, iso8601_utc_now};
 use crate::services::git::GitRuntimeService;
+use crate::services::git::watch::CheckoutWatch;
 
 /// How long a request waits for git reads of checkouts it describes before
 /// answering with what is cached (the rest follows as upserts).
@@ -37,6 +39,23 @@ const OBSERVER_CONCURRENCY: usize = 4;
 pub(super) struct Observer {
     started: AtomicBool,
     kick: Notify,
+    stop: Notify,
+}
+
+impl Drop for WorkspaceService {
+    fn drop(&mut self) {
+        self.inner.observer.stop.notify_one();
+    }
+}
+
+/// Start filling the same cache fetch_workspaces consults without waiting
+/// for the registries or any git process on the startup path.
+pub(super) fn prewarm(inner: &Arc<WorkspaceServiceInner>) {
+    let inner = Arc::clone(inner);
+    tokio::spawn(async move {
+        let cwds = active_git_cwds(&inner).await;
+        warm_cwds(&inner.git, cwds).await;
+    });
 }
 
 impl WorkspaceService {
@@ -168,38 +187,79 @@ pub(super) fn install_change_sink(inner: &Arc<WorkspaceServiceInner>) {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            publish_cwd(&inner, &cwd).await;
-            inner.git.emit_checkout_status(&cwd).await;
+            // Request-driven reads can also refer to unpublished checkouts.
+            if publish_cwd(&inner, &cwd).await {
+                inner.git.emit_checkout_status(&cwd).await;
+            }
         });
     }));
 }
 
 fn kick_observer(inner: &Arc<WorkspaceServiceInner>) {
     if !inner.observer.started.swap(true, Ordering::SeqCst) {
-        tokio::spawn(observer_loop(
-            Arc::downgrade(inner),
-            Arc::clone(&inner.observer),
-        ));
+        let weak = Arc::downgrade(inner);
+        let observer = Arc::clone(&inner.observer);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = observer.stop.notified() => {}
+                _ = observer_loop(weak, &observer) => {}
+            }
+        });
     }
     inner.observer.kick.notify_one();
 }
 
-/// Upstream workspace git observers: while a client observes workspaces or
-/// checkout status, every active non-directory workspace's checkout is re-read
-/// each poll interval (changes are announced through the change sink) and its
-/// forge polled when due. The loop ends with the daemon's services.
-async fn observer_loop(weak: Weak<WorkspaceServiceInner>, observer: Arc<Observer>) {
+// A failed watch stays in the map until the next full pass, so a resource
+// limit doesn't cause a tight loop of registration attempts.
+type Watches = BTreeMap<String, Option<CheckoutWatch>>;
+
+/// Registry membership can change independently of a subscription (create,
+/// archive, disconnect). Reconcile it even for long poll intervals, without
+/// running git for unchanged members until a watch fires or the poll is due.
+async fn observer_loop(weak: Weak<WorkspaceServiceInner>, observer: &Observer) {
     loop {
-        let interval = {
+        observer.kick.notified().await;
+        let mut watches = Watches::new();
+        let changed = Arc::new(Notify::new());
+        let mut poll = Instant::now();
+        let mut full = true;
+        loop {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if has_observers(&inner) {
-                observe_once(&inner).await;
+            if !has_observers(&inner) {
+                break;
             }
-            inner.git.poll_interval()
-        };
-        let _ = tokio::time::timeout(interval, observer.kick.notified()).await;
+            observe_once(&inner, &mut watches, &changed, full).await;
+            if full {
+                poll = Instant::now() + inner.git.poll_interval();
+            }
+            drop(inner);
+            full = wait_for_pass(observer, &watches, &changed, poll).await;
+        }
+    }
+}
+
+/// Only a kick or a poll rechecks every checkout. A filesystem wakeup
+/// recalculates the nearest deadline, leaving the poll deadline intact.
+async fn wait_for_pass(
+    observer: &Observer,
+    watches: &Watches,
+    changed: &Notify,
+    poll: Instant,
+) -> bool {
+    let reconcile = (Instant::now() + Duration::from_secs(1)).min(poll);
+    loop {
+        let deadline = watches
+            .values()
+            .flatten()
+            .filter_map(CheckoutWatch::deadline)
+            .fold(reconcile, Instant::min);
+        tokio::select! {
+            _ = observer.kick.notified() => return true,
+            _ = changed.notified() => continue,
+            _ = sleep_until(deadline) => return Instant::now() >= poll,
+        }
     }
 }
 
@@ -212,24 +272,55 @@ fn has_observers(inner: &WorkspaceServiceInner) -> bool {
         || inner.git.has_checkout_subscribers()
 }
 
-async fn observe_once(inner: &Arc<WorkspaceServiceInner>) {
+async fn observe_once(
+    inner: &Arc<WorkspaceServiceInner>,
+    watches: &mut Watches,
+    changed: &Arc<Notify>,
+    full: bool,
+) {
     let cwds = active_git_cwds(inner).await;
+    watches.retain(|cwd, _| cwds.binary_search(cwd).is_ok());
     let emit_status = inner.git.has_checkout_subscribers();
     let mut tasks = JoinSet::new();
     for cwd in cwds {
+        let existing = watches.get(&cwd);
+        let watch = existing.and_then(Option::as_ref);
+        let dirty = watch.is_some_and(|watch| watch.take_due(Instant::now()));
+        if !full && existing.is_some() && !dirty {
+            continue;
+        }
+        let watch = watches.remove(&cwd).flatten();
         while tasks.len() >= OBSERVER_CONCURRENCY {
-            let _ = tasks.join_next().await;
+            if let Some(Ok((cwd, watch))) = tasks.join_next().await {
+                watches.insert(cwd, watch);
+            }
         }
         let git = inner.git.clone();
+        let changed = Arc::clone(changed);
         tasks.spawn(async move {
-            git.observe_git(&cwd).await;
+            // Install before checking to cover writes during registration.
+            let watch = match watch {
+                Some(watch) => Some(watch),
+                None => CheckoutWatch::start(&git, &cwd, changed).await,
+            };
+            if dirty {
+                // A nested ref can move without changing the quick fingerprint.
+                git.refresh_git(&cwd, None).await;
+            } else {
+                git.observe_git(&cwd).await;
+            }
             git.spawn_forge_refresh_if_due(&cwd);
             if emit_status {
                 git.emit_checkout_status(&cwd).await;
             }
+            (cwd, watch)
         });
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(result) = tasks.join_next().await {
+        if let Ok((cwd, watch)) = result {
+            watches.insert(cwd, watch);
+        }
+    }
 }
 
 /// Checkout directories of active, non-directory workspaces.
@@ -326,12 +417,12 @@ pub(super) fn apply_cached_git(git: &GitRuntimeService, descriptor: &mut Workspa
 }
 
 /// Sends an upsert for every active workspace checked out at `cwd`.
-async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) {
+async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) -> bool {
     // Read the snapshot under the lock, so concurrent announcements for one
     // cwd cannot publish an older snapshot last.
     let _guard = inner.publication_lock.lock().await;
     let Some(snapshot) = inner.git.cached(cwd) else {
-        return;
+        return false;
     };
     let registries = Arc::clone(inner);
     let owned_cwd = cwd.to_owned();
@@ -364,8 +455,10 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) {
     })
     .await
     .unwrap_or_default();
+    let published = !descriptors.is_empty();
     for mut descriptor in descriptors {
         apply_git_snapshot(&mut descriptor, &snapshot);
         fan_out_upsert(inner, &descriptor, None).await;
     }
+    published
 }
