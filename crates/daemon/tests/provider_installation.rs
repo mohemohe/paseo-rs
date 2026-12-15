@@ -402,6 +402,21 @@ async fn update_permissions_legacy_and_unsupported_provider() {
 
 #[tokio::test]
 async fn diagnostic_inspection_and_cached_channel_checks() {
+    // Set the daemon shell without changing the environment of concurrent tests.
+    if std::env::var_os("PASEO_TEST_DIAGNOSTIC_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "diagnostic_inspection_and_cached_channel_checks",
+                "--nocapture",
+            ])
+            .env("PASEO_TEST_DIAGNOSTIC_CHILD", "1")
+            .env("SHELL", "/bin/sh")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     write_launcher(&home.join("claude"));
@@ -427,6 +442,23 @@ async fn diagnostic_inspection_and_cached_channel_checks() {
     .await;
     let report = rpc(&mut client, DIAGNOSTIC, "claude", false).await;
     let report = report["diagnostic"].as_str().unwrap();
+    assert!(
+        report.contains(&format!(
+            "Configured command: {} --wrapper",
+            home.join("claude").display()
+        )),
+        "{report}"
+    );
+    let mut rows = report.lines();
+    for label in [
+        "  Daemon shell: /bin/sh",
+        "  PATH matches:",
+        "  which -a claude:",
+        "  sh -lc type -a claude:",
+        "  Binary (override):",
+    ] {
+        assert!(rows.any(|row| row.starts_with(label)), "{report}");
+    }
     for expected in [
         "Claude Code",
         "2.0.0",
