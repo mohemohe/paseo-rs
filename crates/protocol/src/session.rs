@@ -1,6 +1,7 @@
 //! Session and WebSocket envelopes plus codec entry points.
 
 use crate::agent::*;
+use crate::agent_queue::*;
 use crate::branch_queries::*;
 use crate::checkout::*;
 use crate::events::*;
@@ -33,6 +34,7 @@ pub const WORKSPACE_ARCHIVE_LIST_FEATURE: &str = "workspaceArchiveList";
 pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
 pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
 pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
+pub const AGENT_MESSAGE_QUEUE_FEATURE: &str = "agentMessageQueue";
 
 const MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -542,14 +544,14 @@ pub struct DiagnosticsResponsePayload {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectorySuggestionMatchMode {
     Fuzzy,
     Suffix,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectorySuggestionKind {
     File,
@@ -861,6 +863,12 @@ pub enum SessionInboundMessage {
     },
     #[serde(rename = "send_agent_message_request")]
     SendAgentMessage(Box<SendAgentMessageRequestPayload>),
+    #[serde(rename = "agent.queue.sync.request")]
+    AgentQueueSync(Box<AgentQueueSyncRequestPayload>),
+    #[serde(rename = "agent.queue.withdraw.request")]
+    AgentQueueWithdraw(Box<AgentQueueWithdrawRequestPayload>),
+    #[serde(rename = "agent.queue.promote.request")]
+    AgentQueuePromote(Box<AgentQueuePromoteRequestPayload>),
     #[serde(rename = "resume_agent_request")]
     ResumeAgent(Box<ResumeAgentRequestPayload>),
     #[serde(rename = "refresh_agent_request")]
@@ -1130,6 +1138,10 @@ pub enum SessionInboundMessage {
     UsageListReports(Box<UsageListReportsRequestPayload>),
     #[serde(rename = "checkout_status_request")]
     CheckoutStatus { cwd: String, request_id: String },
+    #[serde(rename = "forge.search.request")]
+    ForgeSearch(Box<crate::forge::ForgeSearchRequest>),
+    #[serde(rename = "github_search_request")]
+    GithubSearch(Box<crate::forge::ForgeSearchRequest>),
     #[serde(rename = "checkout_pr_status_request")]
     CheckoutPrStatus { cwd: String, request_id: String },
     #[serde(rename = "checkout_commit_request")]
@@ -1220,6 +1232,8 @@ pub enum SessionInboundMessage {
     ProviderInstallationUpdateSubscribe(
         Box<crate::provider::ProviderInstallationUpdateSubscribeRequestPayload>,
     ),
+    #[serde(rename = "list_commands_request")]
+    ListCommands(Box<crate::ListCommandsRequest>),
     #[serde(rename = "list_provider_models_request")]
     ListProviderModels(Box<crate::provider::ListProviderCatalogRequestPayload>),
     #[serde(rename = "list_provider_modes_request")]
@@ -1379,6 +1393,22 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "send_agent_message_response")]
     SendAgentMessageResponse {
         payload: Box<SendAgentMessageResponsePayload>,
+    },
+    #[serde(rename = "agent.queue.sync.response")]
+    AgentQueueSyncResponse {
+        payload: Box<AgentQueueSyncResponsePayload>,
+    },
+    #[serde(rename = "agent.queue.update")]
+    AgentQueueUpdate {
+        payload: Box<AgentQueueUpdatePayload>,
+    },
+    #[serde(rename = "agent.queue.withdraw.response")]
+    AgentQueueWithdrawResponse {
+        payload: Box<AgentQueueWithdrawResponsePayload>,
+    },
+    #[serde(rename = "agent.queue.promote.response")]
+    AgentQueuePromoteResponse {
+        payload: Box<AgentQueuePromoteResponsePayload>,
     },
     #[serde(rename = "cancel_agent_response")]
     CancelAgentResponse {
@@ -1674,6 +1704,14 @@ pub enum SessionOutboundMessage {
     CheckoutStatusUpdate {
         payload: Box<CheckoutStatusUpdatePayload>,
     },
+    #[serde(rename = "forge.search.response")]
+    ForgeSearchResponse {
+        payload: Box<crate::forge::ForgeSearchResponse>,
+    },
+    #[serde(rename = "github_search_response")]
+    GithubSearchResponse {
+        payload: Box<crate::forge::GithubSearchResponse>,
+    },
     #[serde(rename = "checkout_pr_status_response")]
     CheckoutPrStatusResponse {
         payload: Box<CheckoutPrStatusPayload>,
@@ -1810,6 +1848,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "provider.installation.update.cleared")]
     ProviderInstallationUpdateCleared {
         payload: Box<crate::provider::ProviderInstallationUpdateClearedPayload>,
+    },
+    #[serde(rename = "list_commands_response")]
+    ListCommandsResponse {
+        payload: Box<crate::ListCommandsResponse>,
     },
     #[serde(rename = "list_provider_models_response")]
     ListProviderModelsResponse {
@@ -2552,7 +2594,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "agentMessageBatching"
             | "agentActiveTurnBehaviors"
             | "nonAgentMessageQueue"
-            | "agentMessageQueue"
+            | AGENT_MESSAGE_QUEUE_FEATURE
             | "agentTurnIdentity"
             | "stableProjectIdentity"
             | "workspaceScriptManagement"
@@ -3961,6 +4003,9 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "fetch_workspaces_request"
                         | "fetch_agent_request"
                         | "send_agent_message_request"
+                        | "agent.queue.sync.request"
+                        | "agent.queue.withdraw.request"
+                        | "agent.queue.promote.request"
                         | "resume_agent_request"
                         | "refresh_agent_request"
                         | "agent.provider_subagents.list.request"
@@ -4020,6 +4065,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "provider.usage.list.request"
                         | "usage.list_reports.request"
                         | "checkout_status_request"
+                        | "forge.search.request"
+                        | "github_search_request"
                         | "checkout_pr_status_request"
                         | "checkout_commit_request"
                         | "checkout.refresh.request"
@@ -4057,6 +4104,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "provider.installation.check_updates.request"
                         | "provider.installation.update.request"
                         | "provider.installation.update.subscribe.request"
+                        | "list_commands_request"
                         | "list_provider_models_request"
                         | "list_provider_modes_request"
                         | "file_explorer_request"
@@ -4122,6 +4170,10 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "fetch_agents_response"
                     | "fetch_workspaces_response"
                     | "send_agent_message_response"
+                    | "agent.queue.sync.response"
+                    | "agent.queue.update"
+                    | "agent.queue.withdraw.response"
+                    | "agent.queue.promote.response"
                     | "cancel_agent_response"
                     | "set_agent_mode_response"
                     | "set_agent_model_response"
@@ -4202,6 +4254,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "usage.list_reports.response"
                     | "checkout_status_response"
                     | "checkout_status_update"
+                    | "forge.search.response"
+                    | "github_search_response"
                     | "checkout_pr_status_response"
                     | "checkout_commit_response"
                     | "checkout.refresh.response"
@@ -4236,6 +4290,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "provider.installation.update.subscribe.response"
                     | "provider.installation.update.progress"
                     | "provider.installation.update.cleared"
+                    | "list_commands_response"
                     | "list_provider_models_response"
                     | "list_provider_modes_response"
                     | "file_explorer_response"
@@ -4487,6 +4542,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::CheckoutPull { request_id, .. }
         | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id),
         SessionInboundMessage::UsageListReports(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ForgeSearch(payload)
+        | SessionInboundMessage::GithubSearch(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutSwitchBranch(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashSave(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashPop(payload) => Some(&payload.request_id),
@@ -4551,6 +4608,9 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CreationSubscribe(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueueSync(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginRegistryList(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginRegistryGet(payload) => Some(&payload.request_id),
@@ -4601,6 +4661,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::ProviderInstallationUpdateSubscribe(payload) => {
             Some(&payload.request_id)
         }
+        SessionInboundMessage::ListCommands(payload) => Some(&payload.request_id),
         SessionInboundMessage::ListProviderModels(payload)
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),

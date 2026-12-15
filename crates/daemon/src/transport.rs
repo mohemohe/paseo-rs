@@ -221,6 +221,16 @@ impl fmt::Debug for DaemonHandle {
 }
 
 impl DaemonHandle {
+    /// Per-daemon timing override for integration tests, before sending any peers.
+    #[doc(hidden)]
+    pub async fn set_peer_window_for_tests(&self, quiet: Duration, maximum: Duration) {
+        self.runtime
+            .services
+            .agent
+            .set_peer_window(quiet, maximum)
+            .await;
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -269,6 +279,7 @@ async fn teardown_daemon(runtime: Arc<DaemonRuntime>) {
 
 async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     let _ = runtime.shutdown_tx.send_replace(true);
+    runtime.services.agent.close_peer_windows().await;
     runtime.services.provider_installation.shutdown().await;
 
     let (accept_task, heartbeat) = {
@@ -996,6 +1007,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("forgeSearch".to_owned(), Value::Bool(true)),
             ("daemonDiagnostics".to_owned(), Value::Bool(true)),
             ("agentDetach".to_owned(), Value::Bool(true)),
             ("providerSubagents".to_owned(), Value::Bool(true)),
@@ -1057,6 +1069,11 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("archivedAgentsFilter".to_owned(), Value::Bool(true)),
             ("agentMessageProvenance".to_owned(), Value::Bool(true)),
             ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
+            ("nonAgentMessageQueue".to_owned(), Value::Bool(true)),
+            (
+                paseo_protocol::AGENT_MESSAGE_QUEUE_FEATURE.to_owned(),
+                Value::Bool(true),
+            ),
             ("agentForkContext".to_owned(), Value::Bool(true)),
             ("agentForkContextCursor".to_owned(), Value::Bool(true)),
             // Upstream's agent composer: the provider catalogue, per-agent config changes,
@@ -1733,6 +1750,8 @@ mod tests {
         let features = info.features.unwrap();
         assert_eq!(features["agentMessageProvenance"], Value::Bool(true));
         assert_eq!(features["agentActiveTurnBehaviors"], Value::Bool(true));
+        assert_eq!(features["nonAgentMessageQueue"], Value::Bool(true));
+        assert_eq!(features["agentMessageQueue"], Value::Bool(true));
         assert!(!features.contains_key("agentMessageBatching"));
 
         for (hello, expected) in [

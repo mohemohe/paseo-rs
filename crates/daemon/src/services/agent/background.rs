@@ -93,15 +93,7 @@ impl AgentService {
         let record = lookup_agent_record(&self.inner, agent_id).await?;
         let state = self.inner.state.lock().await;
         let live = state.live.get(agent_id);
-        if (record.is_none() && live.is_none())
-            || record.as_ref().is_some_and(|r| r.internal == Some(true))
-            || live.is_some_and(|l| l.internal)
-        {
-            return Err(format!("Unknown agent '{agent_id}'"));
-        }
-        if record.is_some_and(|r| r.archived_at.as_option().is_some()) {
-            return Err(format!("Agent is archived: {agent_id}"));
-        }
+        check_visible_agent(agent_id, record.as_ref(), live)?;
         let inventory = &live.ok_or(UNAVAILABLE)?.background;
         Ok(read(inventory.list()?))
     }

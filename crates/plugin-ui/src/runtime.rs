@@ -1,3 +1,4 @@
+use crate::PluginSchemaShape;
 use crate::bundle::ClientPluginBundle;
 use crate::host::{
     ComponentInstance, HostStateHandle, PendingOperation, PluginClientHostState, RenderingState,
@@ -20,7 +21,7 @@ use boa_engine::object::{JsObject, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsError, JsNativeError, JsString, JsValue, NativeFunction, js_string};
 use paseo_plugin_compiler::CompiledPlugin;
-use paseo_plugin_runtime::{PluginError, PluginJobExecutor, PluginSchemaShape};
+use paseo_plugin_runtime::{PluginError, PluginJobExecutor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -1232,7 +1233,7 @@ pub(crate) fn accepts_bytes(schema: &PluginSchemaShape) -> bool {
     use PluginSchemaShape::*;
     match schema {
         Uint8Array | Unknown => true,
-        Optional { inner } | Nullable { inner } => accepts_bytes(inner),
+        Optional(inner) | Default(inner, _) | Nullable { inner } => accepts_bytes(inner),
         Union { options } => options.iter().any(accepts_bytes),
         _ => false,
     }

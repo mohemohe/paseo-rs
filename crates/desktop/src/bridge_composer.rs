@@ -8,7 +8,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use paseo_client::{
-    DaemonClient, agent_config_apply_request, new_request_id, provider_controls_list_request,
+    DaemonClient, agent_config_apply_request, list_provider_models_request,
+    list_provider_modes_request, new_request_id, provider_controls_list_request,
     providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
     set_agent_thinking_request,
 };
@@ -18,16 +19,16 @@ use paseo_protocol::workspace::{
 use paseo_protocol::{
     AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentOptionControl,
     AgentSessionConfig, AgentSnapshot, ImageAttachment, NormalizedAttachments, OptionalNullable,
-    ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, SendAgentMessageRequestPayload,
-    SessionInboundMessage, SessionOutboundMessage, UploadedFileRole, UuidString,
+    ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus,
+    SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage, UuidString,
 };
 use serde_json::Value;
 
 use crate::bridge::BridgeEvent;
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
-    ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, PROVIDER_CLAUDE,
-    ProviderCatalog, ProviderNotice, SendDispatch, ThinkingChoice, ToggleControl, UploadedFile,
+    ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
+    ProviderNotice, SendDispatch, ThinkingChoice, ToggleControl, UploadedFile,
 };
 use crate::timeline::NoticeLevel;
 
@@ -48,7 +49,7 @@ const MAX_INLINE_IMAGE_BASE64_BYTES: usize = 90 * 1024 * 1024;
 
 /// A message's images, as the host takes them: uploaded files with `role: "image"` when it
 /// advertises `uploadedImageAttachments` (upstream `prepareImageAttachmentsForSend`), else
-/// inline base64 `images[]`.
+/// inline base64 `images[]` for Claude formats and ordinary uploads for BMP/TIFF.
 #[derive(Clone, Default)]
 struct PreparedImages {
     inline: Vec<ImageAttachment>,
@@ -101,8 +102,12 @@ async fn prepare_images(
     dispatch: Option<&SendDispatch>,
 ) -> Result<(), String> {
     let upload = client.supports_uploaded_image_attachments();
-    let mut inline_bytes = 0_usize;
-    for image in images.into_iter().skip(prepared.uploaded.len()) {
+    // A retry can resume a mixed prefix of inline images and ordinary uploads.
+    let mut inline_bytes: usize = prepared.inline.iter().map(|image| image.data.len()).sum();
+    for image in images
+        .into_iter()
+        .skip(prepared.uploaded.len() + prepared.inline.len())
+    {
         if dispatch.is_some_and(SendDispatch::withdrawn) {
             break;
         }
@@ -122,7 +127,9 @@ async fn prepare_images(
         if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES {
             return Err(format!("{file_name} is larger than 50 MB"));
         }
-        if upload {
+        if let composer::ImageDelivery::Upload(role) =
+            composer::image_delivery(&image.mime_type, upload)
+        {
             let file = client
                 .upload_file(&file_name, &image.mime_type, &bytes, None)
                 .await
@@ -133,7 +140,7 @@ async fn prepare_images(
                 mime_type: file.mime_type,
                 size: file.size,
                 path: file.path,
-                role: Some(UploadedFileRole::Image),
+                role,
             });
             #[cfg(debug_assertions)]
             if prepared.uploaded.len() == 1
@@ -204,17 +211,6 @@ async fn read_file(path: PathBuf) -> Result<Vec<u8>, String> {
     .map_err(|error| format!("{shown}: {error}"))
 }
 
-fn uploaded_attachment(file: UploadedFile) -> AgentAttachment {
-    AgentAttachment::UploadedFile {
-        id: file.id,
-        file_name: file.file_name,
-        mime_type: file.mime_type,
-        size: file.size,
-        path: file.path,
-        role: None,
-    }
-}
-
 /// The `send_agent_message_request` for a composer message, its images uploaded first when the
 /// host takes them as files (or taken from an earlier send of the same message).
 pub(crate) async fn send_message_request(
@@ -238,11 +234,10 @@ pub(crate) async fn send_message_request(
         inline: images,
         uploaded,
     } = images;
-    // Upstream's order: the uploaded files, then the uploaded images.
+    // Image uploads follow the other attachments.
     let attachments: Vec<AgentAttachment> = message
         .attachments
         .into_iter()
-        .map(uploaded_attachment)
         .chain(uploaded)
         .collect();
     Ok(SessionInboundMessage::SendAgentMessage(Box::new(
@@ -411,12 +406,7 @@ fn creation_message(
             setup.history,
             setup.new_workspace,
         ),
-        None => (
-            PROVIDER_CLAUDE.to_owned(),
-            ProviderOptions::new(),
-            None,
-            None,
-        ),
+        None => (request.provider, ProviderOptions::new(), None, None),
     };
     options.extend(
         request
@@ -427,7 +417,7 @@ fn creation_message(
     let attachments: Vec<AgentAttachment> = history
         .into_iter()
         .map(AgentAttachment::from)
-        .chain(request.attachments.into_iter().map(uploaded_attachment))
+        .chain(request.attachments)
         .chain(uploaded)
         .collect();
     let fields = AgentCreateFields {
@@ -724,6 +714,53 @@ pub(crate) async fn upload_file(
     }
 }
 
+pub(crate) async fn directory_suggestions(
+    client: &mut DaemonClient,
+    request: paseo_protocol::DirectorySuggestionsRequest,
+) -> BridgeEvent {
+    let request_id = request.request_id.clone();
+    let entries = match client.directory_suggestions(request).await {
+        Ok(response) if response.error.as_option().is_none() => {
+            // Older daemons may only return the directory paths.
+            if response.entries.is_empty() {
+                response
+                    .directories
+                    .into_iter()
+                    .map(|path| paseo_protocol::DirectorySuggestionEntry {
+                        path,
+                        kind: paseo_protocol::DirectorySuggestionKind::Directory,
+                    })
+                    .collect()
+            } else {
+                response.entries
+            }
+        }
+        _ => Vec::new(),
+    };
+    BridgeEvent::DirectorySuggestions {
+        request_id,
+        entries,
+    }
+}
+
+pub(crate) async fn list_commands(
+    client: &mut DaemonClient,
+    request: paseo_protocol::ListCommandsRequest,
+) -> BridgeEvent {
+    let request_id = request.request_id.clone();
+    let agent_id = request.agent_id.clone();
+    let commands = client
+        .list_commands(request)
+        .await
+        .ok()
+        .filter(|response| response.agent_id == agent_id && response.error.as_option().is_none())
+        .map(|response| response.commands);
+    BridgeEvent::ListCommands {
+        request_id,
+        commands,
+    }
+}
+
 /// Resolve both compact and full snapshots before the composer selects its provider.
 pub(crate) async fn fetch_provider_entries(
     client: &mut DaemonClient,
@@ -742,38 +779,99 @@ pub(crate) async fn fetch_provider_entries(
     }
 }
 
-/// The Claude entry of `get_providers_snapshot_request`.
+/// Resolve all enabled providers together so a loading provider cannot hide a ready one.
 pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<String>) -> BridgeEvent {
-    let failed = |message: String| BridgeEvent::ProvidersFailed { message };
-    let entries = match fetch_provider_entries(client, cwd.as_deref()).await {
+    let cwd = cwd.as_deref();
+    let entries = match fetch_provider_entries(client, cwd).await {
         Ok(entries) => entries,
-        Err(message) => return failed(message),
+        Err(message) => return BridgeEvent::ProvidersFailed { message },
     };
-    match entries
+    let mut catalogs = Vec::new();
+    for mut entry in entries
         .into_iter()
-        .find(|entry| entry.provider == PROVIDER_CLAUDE)
+        .filter(ProviderSnapshotEntry::is_enabled)
     {
-        // A provider the daemon could not load is retried like a failed request.
-        Some(entry)
-            if matches!(
-                entry.status,
-                paseo_protocol::ProviderStatus::Error | paseo_protocol::ProviderStatus::Unavailable
-            ) =>
+        if entry.status == ProviderStatus::Ready
+            && let Err(message) = complete_provider_models(client, cwd, &mut entry).await
         {
-            failed(
-                entry
-                    .error
-                    .unwrap_or_else(|| "the Claude provider is unavailable".to_owned()),
-            )
+            entry.status = ProviderStatus::Error;
+            entry.error = Some(message);
         }
-        Some(entry) => BridgeEvent::ProvidersLoaded {
-            catalog: provider_catalog(entry),
-        },
-        None => failed("the daemon lists no Claude provider".to_owned()),
+        let mode_error = if entry.status == ProviderStatus::Ready {
+            complete_provider_modes(client, cwd, &mut entry).await.err()
+        } else {
+            None
+        };
+        catalogs.push(provider_catalog(entry, mode_error));
+    }
+    if catalogs.is_empty() {
+        BridgeEvent::ProvidersFailed {
+            message: "the daemon lists no available providers".to_owned(),
+        }
+    } else {
+        BridgeEvent::ProvidersLoaded { catalogs }
     }
 }
 
-pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog {
+/// An explicit empty list is authoritative. Only request fields omitted from a ready snapshot.
+async fn complete_provider_models(
+    client: &mut DaemonClient,
+    cwd: Option<&str>,
+    entry: &mut ProviderSnapshotEntry,
+) -> Result<(), String> {
+    if entry.models.is_none() {
+        let id = new_request_id();
+        let request = list_provider_models_request(&id, &entry.provider, cwd);
+        match client
+            .request(request, &id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            SessionOutboundMessage::ListProviderModelsResponse { payload }
+                if payload.provider == entry.provider =>
+            {
+                if let Some(error) = payload.error.as_value() {
+                    return Err(error.clone());
+                }
+                entry.models = payload.models;
+            }
+            _ => return Err("unexpected daemon response to the provider models request".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+async fn complete_provider_modes(
+    client: &mut DaemonClient,
+    cwd: Option<&str>,
+    entry: &mut ProviderSnapshotEntry,
+) -> Result<(), String> {
+    if entry.modes.is_none() {
+        let id = new_request_id();
+        let request = list_provider_modes_request(&id, &entry.provider, cwd);
+        match client
+            .request(request, &id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            SessionOutboundMessage::ListProviderModesResponse { payload }
+                if payload.provider == entry.provider =>
+            {
+                if let Some(error) = payload.error.as_value() {
+                    return Err(error.clone());
+                }
+                entry.modes = payload.modes;
+            }
+            _ => return Err("unexpected daemon response to the provider modes request".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn provider_catalog(
+    entry: ProviderSnapshotEntry,
+    mode_error: Option<String>,
+) -> ProviderCatalog {
     let models = entry
         .models
         .unwrap_or_default()
@@ -798,6 +896,16 @@ pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog 
         })
         .collect();
     ProviderCatalog {
+        mode_error,
+        error: matches!(
+            entry.status,
+            ProviderStatus::Error | ProviderStatus::Unavailable
+        )
+        .then(|| {
+            entry
+                .error
+                .unwrap_or_else(|| format!("failed to load {}", entry.provider))
+        }),
         provider: entry.provider,
         label: entry.label,
         models,
@@ -808,7 +916,7 @@ pub(crate) fn provider_catalog(entry: ProviderSnapshotEntry) -> ProviderCatalog 
             .map(mode_choice)
             .collect(),
         default_mode: entry.default_mode_id.as_value().cloned(),
-        loading: entry.status == paseo_protocol::ProviderStatus::Loading,
+        loading: entry.status == ProviderStatus::Loading,
     }
 }
 
@@ -923,7 +1031,7 @@ pub(crate) async fn fetch_draft_controls(
     let message = provider_controls_list_request(
         &request_id,
         ProviderDraftConfig {
-            provider: PROVIDER_CLAUDE.to_owned(),
+            provider: query.provider.clone(),
             cwd: query.cwd,
             mode_id: query.mode_id,
             model: query.model.clone(),
@@ -939,6 +1047,7 @@ pub(crate) async fn fetch_draft_controls(
             if payload.error.as_value().is_none() =>
         {
             BridgeEvent::DraftControlsLoaded {
+                provider: query.provider,
                 workspace_id: query.workspace_id,
                 draft_id: query.draft_id,
                 model: query.model,
@@ -946,6 +1055,7 @@ pub(crate) async fn fetch_draft_controls(
             }
         }
         _ => BridgeEvent::DraftControlsFailed {
+            provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
@@ -999,6 +1109,41 @@ mod tests {
     use crate::composer::{ForkProject, NewWorkspaceForm, WorkspaceIsolation};
     use serde_json::json;
 
+    fn draft_request(provider: &str) -> NewAgentRequest {
+        NewAgentRequest {
+            provider: provider.to_owned(),
+            workspace_id: "source".to_owned(),
+            draft_id: "draft:5".to_owned(),
+            agent_id: new_request_id(),
+            cwd: "/repo/subdirectory".to_owned(),
+            model: Some("custom".to_owned()),
+            mode_id: Some("plan".to_owned()),
+            thinking_option_id: Some("high".to_owned()),
+            options: BTreeMap::from([("fast".to_owned(), false)]),
+            prompt: "continue".to_owned(),
+            images: vec![],
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn ordinary_creation_serializes_the_selected_provider() {
+        let request = draft_request("codex");
+        let creation_id = UuidString::new(request.agent_id.clone()).unwrap();
+        let message = creation_message(
+            request,
+            None,
+            PreparedImages::default(),
+            creation_id,
+            true,
+            "request".to_owned(),
+        );
+        let json = serde_json::to_value(message).unwrap();
+        assert_eq!(json["config"]["provider"], "codex");
+        assert_eq!(json["config"]["model"], "custom");
+        assert_eq!(json["config"]["thinkingOptionId"], "high");
+    }
+
     #[test]
     fn fork_creation_serializes_the_same_initial_agent_for_both_destinations() {
         let history = json!({
@@ -1010,21 +1155,10 @@ mod tests {
             Some(WorkspaceIsolation::Directory),
             Some(WorkspaceIsolation::Worktree),
         ] {
-            let creation_id = new_request_id();
-            let request = NewAgentRequest {
-                workspace_id: "source".to_owned(),
-                draft_id: "draft:5".to_owned(),
-                agent_id: creation_id.clone(),
-                cwd: "/repo/subdirectory".to_owned(),
-                model: Some("custom".to_owned()),
-                mode_id: Some("plan".to_owned()),
-                thinking_option_id: Some("high".to_owned()),
-                options: BTreeMap::from([("fast".to_owned(), false)]),
-                prompt: "continue".to_owned(),
-                images: vec![],
-                attachments: vec![],
-            };
+            let request = draft_request("claude");
+            let creation_id = request.agent_id.clone();
             let setup = ForkSetup {
+                source_is_git: None,
                 provider: "codex".to_owned(),
                 cwd: request.cwd.clone(),
                 options: BTreeMap::from([

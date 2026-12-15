@@ -405,3 +405,42 @@ async fn detach() {
     }
     d.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn composer_commands_and_suggestions() {
+    let (home, daemon, mut client) = setup().await;
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("sample.rs"), "").unwrap();
+    let suggestions=client.request(json!({"type":"directory_suggestions_request","cwd":project.path(),"query":"smpl","includeFiles":true}),"directory_suggestions_response").await;
+    assert_eq!(
+        suggestions["entries"],
+        json!([{"path":"sample.rs","kind":"file"}])
+    );
+    assert_eq!(suggestions["error"], Value::Null);
+    let missing = client
+        .request(
+            json!({"type":"list_commands_request","agentId":"missing"}),
+            "list_commands_response",
+        )
+        .await;
+    assert_eq!(missing["error"], "Agent not found: missing");
+    let draft=client.request(json!({"type":"list_commands_request","agentId":"draft","draftConfig":{"provider":"claude","cwd":project.path()}}),"list_commands_response").await;
+    assert_eq!(draft["error"], Value::Null, "{draft}");
+    assert_eq!(draft["commands"], json!([]));
+    let id = client
+        .create(home.path(), "slash-commands", json!({}))
+        .await;
+    let live = client
+        .request(
+            json!({"type":"list_commands_request","agentId":id}),
+            "list_commands_response",
+        )
+        .await;
+    assert_eq!(live["agentId"], id);
+    assert_eq!(live["error"], Value::Null);
+    assert_eq!(
+        live["commands"],
+        json!([{"name":"review","description":"Review changes","argumentHint":"[path]","kind":"skill"}])
+    );
+    daemon.shutdown().await.unwrap();
+}

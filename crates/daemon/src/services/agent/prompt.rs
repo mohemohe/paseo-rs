@@ -1,7 +1,7 @@
 //! Prompt content of agent messages: text, inline images and attachments.
 //!
 //! Upstream: `agent/prompt-attachments.ts` `buildAgentPrompt` / `resolveAgentPrompt` (uploaded
-//! images are read back from `PASEO_HOME/uploads`, without upstream's image resizing, and
+//! images are read back from `PASEO_HOME/uploads`, and
 //! listed on the prompt's `user_message` row as upstream's `uploadedImages`) and
 //! `session.ts` `queuedAttachments` (a queued message stores its inline images as uploaded
 //! files and keeps every attachment with the row).
@@ -85,6 +85,32 @@ impl AgentPrompt {
         text.trim_start_matches(is_javascript_whitespace).to_owned()
     }
 
+    fn timeline_text(&self) -> String {
+        let text = trim_javascript_whitespace(&self.text);
+        if !text.is_empty() || !self.images.is_empty() {
+            return text.to_owned();
+        }
+        self.attachments
+            .iter()
+            .filter_map(|a| match a {
+                AgentAttachment::UploadedFile { file_name, .. } => Some(file_name.as_str()),
+                AgentAttachment::Text { title, .. } => Some(
+                    title
+                        .as_value()
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Text"),
+                ),
+                AgentAttachment::ForgeIssue { title, .. }
+                | AgentAttachment::ForgeChangeRequest { title, .. }
+                | AgentAttachment::GitHubIssue { title, .. }
+                | AgentAttachment::GitHubPr { title, .. } => Some(title.as_str()),
+                AgentAttachment::Review { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Whether there is nothing to send: blank text and no images or attachments.
     pub(super) fn is_empty(&self) -> bool {
         trim_javascript_whitespace(&self.text).is_empty()
@@ -135,9 +161,19 @@ pub(super) async fn resolve_prompt(
     text: String,
     images: Vec<ImageAttachment>,
     attachments: Vec<AgentAttachment>,
+    store_inline: bool,
 ) -> Result<AgentPrompt, String> {
     tokio::task::spawn_blocking(move || {
-        let resolved = resolve_uploaded_images(&paseo_home, &images, &attachments)?;
+        let mut resolved = resolve_uploaded_images(&paseo_home, &images, &attachments)?;
+        // Validate all attachments first. Queue admission stores originals in queued_attachments.
+        if store_inline && !images.is_empty() {
+            let mut originals = images
+                .iter()
+                .map(|image| crate::services::upload::store_inline_image(&paseo_home, image))
+                .collect::<Result<Vec<_>, _>>()?;
+            originals.append(&mut resolved.uploaded);
+            resolved.uploaded = originals;
+        }
         Ok(AgentPrompt {
             text,
             images: resolved.images,
@@ -195,6 +231,7 @@ pub(super) async fn queued_prompt(
         item.text.lossy().to_owned(),
         Vec::new(),
         attachments,
+        false,
     )
     .await?;
     // A row admitted with a client message id carries its fingerprint, and its id is that id.
@@ -259,7 +296,7 @@ pub(super) async fn record_submitted_prompt(
                 }
             } else {
                 AgentTimelineItem::UserMessage {
-                    text: trim_javascript_whitespace(&prompt.text).to_owned(),
+                    text: prompt.timeline_text(),
                     message_id: Some(message_id.to_owned()),
                     client_message_id: prompt.client_message_id.clone(),
                     images: (!prompt.uploaded_images.is_empty())
@@ -437,6 +474,27 @@ pub(super) fn is_marked_echo(mut text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_names_only_affect_empty_timeline_text() {
+        let mut prompt=AgentPrompt {
+            attachments:serde_json::from_value(json!([
+                {"type":"uploaded_file","id":"upload_a","fileName":"a.pdf","path":"/tmp/a.pdf","mimeType":"application/pdf","size":2},
+                {"type":"text","mimeType":"text/plain","title":"b.txt","text":"contents"}
+            ])).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(prompt.timeline_text(), "a.pdf, b.txt");
+        assert!(
+            !prompt
+                .to_claude()
+                .to_content()
+                .to_string()
+                .contains("a.pdf, b.txt")
+        );
+        prompt.text = "  hello ".into();
+        assert_eq!(prompt.timeline_text(), "hello");
+    }
 
     #[test]
     fn marked_history_uses_normalized_typed_text() {
