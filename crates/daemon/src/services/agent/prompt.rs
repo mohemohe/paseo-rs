@@ -274,10 +274,19 @@ pub(super) async fn record_submitted_prompt(
         unreachable!("built as a timeline event");
     };
     let timestamp = iso8601_utc_now();
-    let (seq, epoch) =
-        persist_timeline_event(inner.clone(), agent_id, provider, item, turn_id, None)
-            .await
-            .map_or((None, None), |(seq, epoch)| (Some(seq), Some(epoch)));
+    let (seq, epoch, retirement_count) = persist_timeline_event(
+        inner.clone(),
+        agent_id,
+        provider,
+        item,
+        turn_id,
+        None,
+        Some(provider_message_id),
+    )
+    .await
+    .map_or((None, None, 0), |(seq, epoch, count)| {
+        (Some(seq), Some(epoch), count)
+    });
     deliver_agent_stream(
         inner,
         agent_id,
@@ -289,6 +298,7 @@ pub(super) async fn record_submitted_prompt(
             seq,
             epoch,
         },
+        retirement_count,
     )
     .await;
 }

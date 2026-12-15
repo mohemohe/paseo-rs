@@ -62,6 +62,15 @@ impl Client {
         permissions: Option<Value>,
         owned: bool,
     ) -> (Self, Value) {
+        let capabilities = owned.then(|| json!({"owned_subscriptions":true}));
+        Self::connect_with_capabilities(daemon, permissions, capabilities).await
+    }
+
+    pub async fn connect_with_capabilities(
+        daemon: &DaemonHandle,
+        permissions: Option<Value>,
+        capabilities: Option<Value>,
+    ) -> (Self, Value) {
         let (socket, _) = connect_async(format!("ws://{}/ws", daemon.local_addr()))
             .await
             .unwrap();
@@ -70,8 +79,8 @@ impl Client {
             events: Vec::new(),
         };
         let mut hello = json!({"type":"hello","protocolVersion":1,"clientType":"cli","clientId":uuid::Uuid::new_v4().to_string()});
-        if owned {
-            hello["capabilities"] = json!({"owned_subscriptions":true});
+        if let Some(capabilities) = capabilities {
+            hello["capabilities"] = capabilities;
         }
         if let Some(permissions) = permissions {
             hello["sessionPermissions"] = permissions;

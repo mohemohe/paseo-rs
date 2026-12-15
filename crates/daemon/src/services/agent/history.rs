@@ -39,6 +39,46 @@ pub(super) fn wire_epoch(epoch: &str, retirements: i64, applies_rewinds: bool) -
     }
 }
 
+/// Upstream `deliverTimelineRetirement`: a capable source applies the operation
+/// in place. A legacy source must invalidate its old cursor and refetch.
+pub(super) async fn publish_rewind(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    result: &paseo_core::timeline::TimelineRetireResult,
+) {
+    let head = &result.head;
+    for recipient in super::timeline_recipients(inner, agent_id, false).await {
+        let epoch = wire_epoch(
+            &head.epoch,
+            head.retirement_count,
+            recipient.applies_rewinds,
+        );
+        let message = if recipient.applies_rewinds {
+            SessionOutboundMessage::AgentTimelineRewind {
+                payload: Box::new(paseo_protocol::AgentTimelineRewindPayload {
+                    subscription_id: recipient.subscription_id,
+                    agent_id: agent_id.to_owned(),
+                    epoch,
+                    seq: nonnegative(result.retirement.seq),
+                    retire_from_seq: nonnegative(result.retirement.retire_from_seq),
+                }),
+            }
+        } else {
+            SessionOutboundMessage::AgentTimelineReplacement {
+                payload: Box::new(paseo_protocol::AgentTimelineReplacementPayload {
+                    subscription_id: recipient.subscription_id,
+                    agent_id: agent_id.to_owned(),
+                    epoch,
+                }),
+            }
+        };
+        recipient
+            .outbound
+            .send_text(super::encode_session_message(message))
+            .await;
+    }
+}
+
 fn read_cursor(cursor: &AgentTimelineCursor, applies_rewinds: bool) -> TimelineCursor {
     let mut epoch = cursor.epoch.as_str();
     let mut retirement_count = None;

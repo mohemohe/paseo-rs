@@ -1004,6 +1004,11 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("archivedAgentsFilter".to_owned(), Value::Bool(true)),
             ("agentMessageProvenance".to_owned(), Value::Bool(true)),
             ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
+            (paseo_protocol::REWIND_FEATURE.to_owned(), Value::Bool(true)),
+            (
+                paseo_protocol::TIMELINE_REWIND_OPERATIONS_FEATURE.to_owned(),
+                Value::Bool(true),
+            ),
             ("agentForkContext".to_owned(), Value::Bool(true)),
             ("agentForkContextCursor".to_owned(), Value::Bool(true)),
             // Upstream's agent composer: the provider catalogue, per-agent config changes,

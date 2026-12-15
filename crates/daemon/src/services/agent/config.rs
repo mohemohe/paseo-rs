@@ -675,6 +675,21 @@ pub(super) async fn claude_launch_for_record(
         record,
         supports_independent_claude_ultracode(version.as_deref()),
     );
+    let session = match session {
+        ClaudeSessionSelection::Resume(id)
+            if record.persistence.as_option().is_some_and(|handle| {
+                handle.session_id == id
+                    && handle
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get(super::rewind::FRESH_SESSION))
+                        == Some(&Value::Bool(true))
+            }) =>
+        {
+            ClaudeSessionSelection::FreshWithId(id)
+        }
+        other => other,
+    };
     let mut options = ClaudeSessionOptions {
         cwd: PathBuf::from(&record.cwd),
         permission_mode,

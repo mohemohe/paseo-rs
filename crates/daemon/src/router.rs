@@ -806,8 +806,7 @@ fn required_permission_for_inbound(
         SessionInboundMessage::GetDaemonConfig(_) | SessionInboundMessage::Ping { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::AgentRewind { .. }
-        | SessionInboundMessage::FetchRecentProviderSessions(_)
+        SessionInboundMessage::FetchRecentProviderSessions(_)
         | SessionInboundMessage::ImportAgent(_)
         | SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
         SessionInboundMessage::LegacyAgentCreate(_)
@@ -818,7 +817,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ClearAgentAttention { .. }
+        SessionInboundMessage::AgentRewind { .. }
+        | SessionInboundMessage::ClearAgentAttention { .. }
         | SessionInboundMessage::DeleteAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
@@ -1325,8 +1325,7 @@ fn request_handler(
             }).await;
         }
         // Preserve the unsupported-request reply until the session handlers land.
-        request @ (SessionInboundMessage::AgentRewind { .. }
-        | SessionInboundMessage::FetchRecentProviderSessions(_)
+        request @ (SessionInboundMessage::FetchRecentProviderSessions(_)
         | SessionInboundMessage::ImportAgent(_)) => {
             if let Some(id) = paseo_protocol::request_id(&request) {
                 ctx.send_rpc_error(id, Some(inbound_message_type(&request).to_owned()),
@@ -1809,6 +1808,25 @@ fn request_handler(
             services
                 .agent
                 .handle(&ctx, AgentRequest::WaitForFinish(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentRewind {
+            request_id,
+            agent_id,
+            message_id,
+            mode,
+        } => {
+            services
+                .agent
+                .handle(
+                    &ctx,
+                    AgentRequest::Rewind {
+                        request_id,
+                        agent_id,
+                        message_id,
+                        mode,
+                    },
+                )
                 .await;
         }
         SessionInboundMessage::AgentForkContext {
