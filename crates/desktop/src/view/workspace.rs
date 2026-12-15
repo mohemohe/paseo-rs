@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
+use crate::composer;
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem, TextInput};
 
 use super::sidebar::sidebar_toggle;
 use super::{Chrome, error_banner, header_actions, icon_button, session};
@@ -139,6 +140,8 @@ fn draft_pane(
         && let Some(form) = fork.and_then(|fork| fork.new_workspace.as_ref())
     {
         conversation.push_child(workspace_source(
+            state,
+            layer,
             form,
             key,
             state.compose.creating.contains_key(key),
@@ -215,6 +218,8 @@ fn draft_pane(
 }
 
 fn workspace_source(
+    state: &State,
+    layer: &mut Vec<El>,
     form: &NewWorkspaceForm,
     key: &ComposerDraftKey,
     locked: bool,
@@ -234,28 +239,7 @@ fn workspace_source(
                 .font(type_scale::sm_medium())
                 .color(t.foreground_muted),
         )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(icon(&icons::FOLDER, metrics::ICON_MD).color(t.foreground_muted))
-                .child(
-                    text(project.name.clone())
-                        .font(type_scale::base_medium())
-                        .color(t.foreground)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(project.checkout.clone())
-                        .font(type_scale::sm())
-                        .color(t.foreground_muted)
-                        .shrink()
-                        .truncate()
-                        .help(project.checkout.clone()),
-                ),
-        );
+        .child(project_picker(state, form, key, locked, t, layer));
     if !project.is_git {
         return fields;
     }
@@ -308,16 +292,285 @@ fn workspace_source(
     );
     fields.push_child(choices);
     if form.isolation == WorkspaceIsolation::Worktree
-        && let Some(branch) = &project.branch
+        && let Some(inputs) = state.compose.branches.get(key)
     {
-        fields.push_child(
-            text(format!("開始Ref  {branch}"))
-                .font(type_scale::sm())
-                .color(t.foreground_muted)
-                .truncate(),
-        );
+        fields.push_child(ref_picker(state, form, key, locked, t, layer));
+        if !form.worktree.checkout {
+            let edit = key.clone();
+            let changed = key.clone();
+            fields.push_child(
+                TextInput::new(&inputs.name)
+                    .label("ブランチ名")
+                    .placeholder("ブランチ名（空欄で自動生成）")
+                    .width(None)
+                    .on_edit(move |s: &mut State| {
+                        &mut s.compose.branches.entry(edit.clone()).or_default().name
+                    })
+                    .on_change(move |s: &mut State, _| composer::query_branches(s, &changed, true))
+                    .build(&crate::theme::kit(t.dark))
+                    .key("new-workspace-branch-name")
+                    .disabled(locked),
+            );
+            if let Some(Err(error)) = inputs.validation.get() {
+                fields.push_child(
+                    text(error.clone())
+                        .key("new-workspace-branch-error")
+                        .font(type_scale::sm())
+                        .color(t.destructive),
+                );
+            }
+        }
     }
     fields
+}
+
+fn picker_trigger(
+    id: &str,
+    label: String,
+    glyph: &'static Icon,
+    open: bool,
+    locked: bool,
+    t: &Theme,
+) -> El {
+    row()
+        .key(id.to_owned())
+        .role("button")
+        .label(label.clone())
+        .expanded(open)
+        .focusable(!locked)
+        .disabled(locked)
+        .center_y()
+        .gap(6.0)
+        .px(10.0)
+        .h(32.0)
+        .radius(8.0)
+        .border(1.0, t.border)
+        .fill(t.surface1)
+        .hover_fill(t.surface_hover)
+        .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted))
+        .child(
+            text(label)
+                .font(type_scale::base())
+                .color(t.foreground)
+                .shrink()
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, metrics::ICON_SM).color(t.foreground_muted))
+}
+
+fn project_picker(
+    state: &State,
+    form: &NewWorkspaceForm,
+    key: &ComposerDraftKey,
+    locked: bool,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let project = &form.project;
+    let open = state.open_menu == Some(ShellMenu::WorkspaceProject);
+    let trigger = picker_trigger(
+        "new-workspace-project",
+        format!("{}  {}", project.name, project.checkout),
+        &icons::FOLDER,
+        open,
+        locked,
+        t,
+    )
+    .help(project.checkout.clone())
+    .on_press(|s: &mut State| toggle_menu(s, ShellMenu::WorkspaceProject));
+    let mut menu = Menu::new("new-workspace-project-menu")
+        .label("プロジェクト")
+        .trigger(trigger)
+        .open(open)
+        .min_width(320.0);
+    for p in &state.projects {
+        let id = p.id.clone();
+        let key = key.clone();
+        let label = crate::sidebar_model::project_display_name(&p.name, &p.root_path);
+        menu = menu.item(
+            MenuItem::new(format!("{label}  {}", p.root_path))
+                .key(format!("new-workspace-project-{id}"))
+                .checked(project.id == id)
+                .on_select(move |s: &mut State| {
+                    composer::choose_project(s, &key, &id);
+                    set_open_menu(s, None);
+                }),
+        );
+    }
+    menu.on_close(|s: &mut State| set_open_menu(s, None))
+        .build(&crate::theme::kit(t.dark), layer)
+}
+
+fn branch_label(name: &str) -> &str {
+    name.strip_prefix("refs/remotes/origin/")
+        .or_else(|| name.strip_prefix("refs/heads/"))
+        .unwrap_or(name)
+}
+
+fn ref_picker(
+    state: &State,
+    form: &NewWorkspaceForm,
+    key: &ComposerDraftKey,
+    locked: bool,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let kit = crate::theme::kit(t.dark);
+    let inputs = &state.compose.branches[key];
+    let open = state.open_menu == Some(ShellMenu::WorkspaceRef);
+    let checkout = form.worktree.checkout;
+    let label = if checkout {
+        "ブランチ"
+    } else {
+        "ベース"
+    };
+    let current = form
+        .worktree
+        .selected_ref
+        .as_ref()
+        .or(form.project.branch.as_ref())
+        .map_or("デフォルト", String::as_str);
+    let draft = key.clone();
+    let trigger = picker_trigger(
+        "new-workspace-ref",
+        format!("{label}  {}", branch_label(current)),
+        &icons::GIT_BRANCH,
+        open,
+        locked,
+        t,
+    )
+    .on_press(move |s: &mut State| {
+        toggle_menu(s, ShellMenu::WorkspaceRef);
+        if s.open_menu == Some(ShellMenu::WorkspaceRef) {
+            let inputs = s.compose.branches.entry(draft.clone()).or_default();
+            inputs.checkout = checkout;
+            inputs.search = Default::default();
+            composer::query_branches(s, &draft, false);
+        }
+    });
+    let edit = key.clone();
+    let changed = key.clone();
+    let search = TextInput::new(&inputs.search)
+        .label("ブランチを検索")
+        .placeholder("ブランチを検索")
+        .leading_icon(&icons::SEARCH)
+        .width(None)
+        .on_edit(move |s: &mut State| {
+            &mut s.compose.branches.entry(edit.clone()).or_default().search
+        })
+        .on_change(move |s: &mut State, _| composer::query_branches(s, &changed, false))
+        .build(&kit)
+        .key("new-workspace-ref-search");
+    let mut toolbar = row().gap(6.0).center_y().child(
+        text("ブランチ")
+            .font(type_scale::sm())
+            .color(t.foreground_muted),
+    );
+    for (mode, label, hint) in [
+        (
+            false,
+            "新しいブランチ",
+            "ここから新しいブランチを作成します",
+        ),
+        (true, "チェックアウト", "直接作業します"),
+    ] {
+        let draft = key.clone();
+        let selected = inputs.checkout == mode;
+        toolbar.push_child(
+            row()
+                .key(format!("new-workspace-checkout-{mode}"))
+                .role("radio")
+                .checked(selected)
+                .focusable(true)
+                .label(label)
+                .help(hint)
+                .center_y()
+                .px(8.0)
+                .h(32.0)
+                .radius(8.0)
+                .fill(if selected {
+                    t.surface_selected
+                } else {
+                    t.surface1
+                })
+                .hover_fill(t.surface_hover)
+                .child(
+                    text(label)
+                        .font(type_scale::sm_medium())
+                        .color(t.foreground),
+                )
+                .on_press(move |s: &mut State| {
+                    s.compose
+                        .branches
+                        .entry(draft.clone())
+                        .or_default()
+                        .checkout = mode
+                }),
+        );
+    }
+    let mut menu = Menu::new("new-workspace-ref-menu")
+        .label("開始Ref")
+        .trigger(trigger)
+        .open(open)
+        .min_width(360.0)
+        .custom(search)
+        .custom(toolbar);
+    let checkout = inputs.checkout;
+    if !checkout {
+        let draft = key.clone();
+        menu = menu.item(MenuItem::new("デフォルト").on_select(move |s: &mut State| {
+            if let Some(form) = composer::workspace_form_mut(s, &draft) {
+                form.worktree.selected_ref = None;
+                form.worktree.checkout = false;
+            }
+            set_open_menu(s, None);
+        }));
+    }
+    match inputs.suggestions.get() {
+        Some(Ok(names)) if !names.is_empty() => {
+            let mut shown = std::collections::HashSet::new();
+            for reference in names {
+                let label = branch_label(reference);
+                let duplicate = !shown.insert(label);
+                if checkout && duplicate {
+                    continue;
+                }
+                let draft = key.clone();
+                let name = if checkout {
+                    label.to_owned()
+                } else {
+                    reference.clone()
+                };
+                let title = if duplicate {
+                    format!("{label} (local)")
+                } else {
+                    label.to_owned()
+                };
+                menu = menu.item(
+                    MenuItem::new(title.clone())
+                        .key(format!("new-workspace-ref-{title}"))
+                        .checked(current == name)
+                        .on_select(move |s: &mut State| {
+                            if let Some(form) = composer::workspace_form_mut(s, &draft) {
+                                form.worktree.selected_ref = Some(name.clone());
+                                form.worktree.checkout = checkout;
+                            }
+                            set_open_menu(s, None);
+                        }),
+                );
+            }
+        }
+        result => {
+            let message = match result {
+                None => "検索中...",
+                Some(Err(error)) => error,
+                _ => "一致するRefがありません。",
+            };
+            menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
+        }
+    }
+    menu.on_close(|s: &mut State| set_open_menu(s, None))
+        .build(&kit, layer)
 }
 
 /// The 36 pt header: workspace name, its project in muted text, and the workspace menu.

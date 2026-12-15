@@ -174,9 +174,40 @@ impl HistoryQuery {
     }
 }
 
+/// Each edit owns a fresh reply slot. Late replies cannot overwrite a newer query.
+pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
+
+#[derive(Clone, PartialEq)]
+pub enum BranchQuery {
+    Suggestions {
+        cwd: String,
+        query: String,
+        reply: BranchReply<Vec<String>>,
+    },
+    Validate {
+        cwd: String,
+        name: String,
+        reply: BranchReply<()>,
+    },
+}
+
+impl BranchQuery {
+    pub(crate) fn reject(self, message: &str) {
+        match self {
+            Self::Suggestions { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
+            Self::Validate { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
+        }
+    }
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    Branch(BranchQuery),
     Track(TrackCommand),
     ArchiveAgents(Vec<String>),
     RenameAgent {
@@ -404,6 +435,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
+            Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::WorkspaceAction(_) => formatter.write_str("WorkspaceAction(..)"),
             Self::SetWorkspacePinned {
                 workspace_id,
@@ -1805,6 +1837,7 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 }
 
 pub(crate) enum ControlCommand {
+    Branch(BranchQuery, BridgeWaker),
     ArchiveAgents(Vec<String>),
     RenameAgent(String, String),
     FetchPluginCatalog {
@@ -2427,6 +2460,10 @@ fn drain_disconnected_commands(
                     _ => BridgeEvent::HostProviders(Err(message)),
                 };
                 emit(events, waker, event);
+            }
+            Ok(BridgeCommand::Branch(query)) => {
+                query.reject("ホストが接続されていません");
+                waker();
             }
             Ok(BridgeCommand::WorkspaceAction(action)) => {
                 let _ = emit(
@@ -3806,6 +3843,13 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
+                        Ok(BridgeCommand::Branch(query)) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
+                                && let ControlCommand::Branch(query, _) = error.into_inner() {
+                                query.reject("The daemon command queue is full");
+                                waker();
+                            }
+                        }
                         Ok(BridgeCommand::WorkspaceAction(action)) => {
                             if !action.supported(&events_client) {
                                 let _ = emit(events, waker, action.reject("Unsupported workspace action".to_owned()));
@@ -4477,6 +4521,11 @@ async fn control_loop(
                 })
                 .into_iter()
                 .collect(),
+            ControlCommand::Branch(query, wake) => {
+                bridge_composer::branch_query(&mut client, query).await;
+                wake();
+                Vec::new()
+            }
             ControlCommand::FetchProviders { cwd } => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_providers(&mut client, cwd).await,
             ))],

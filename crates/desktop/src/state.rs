@@ -356,6 +356,8 @@ pub enum ActiveTab {
 /// The shell's dropdown menus; at most one is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellMenu {
+    WorkspaceProject,
+    WorkspaceRef,
     /// The header's "…" workspace menu.
     Workspace,
     /// The tab bar's "+" new-tab menu.

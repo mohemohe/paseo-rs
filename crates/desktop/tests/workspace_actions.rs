@@ -74,8 +74,12 @@ fn apply(
     });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory() {
+async fn fixture() -> (
+    tempfile::TempDir,
+    paseo_daemon::DaemonHandle,
+    BridgeHandle,
+    String,
+) {
     let fake = fake_claude::find().expect("required integration test fixture");
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().join("workspace");
@@ -155,6 +159,140 @@ async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory
         }
         _ => None,
     });
+    (home, daemon, bridge, cwd)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn workspace_form_suggests_and_branches_from_a_selected_base() {
+    use paseo_desktop::bridge::{BranchQuery, composer_test_channels};
+    use rune::{Env, Key, KeyEvent, Runtime};
+    let (_home, daemon, bridge, cwd) = fixture().await;
+    let git = |path: &str, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&cwd, &["branch", "release"]);
+    git(&cwd, &["commit", "--allow-empty", "-m", "advance main"]);
+    bridge
+        .commands
+        .send(BridgeCommand::CreateWorkspace {
+            project_id: None,
+            path: cwd.clone(),
+        })
+        .unwrap();
+    let directory = wait_for(&bridge, |event| match event {
+        BridgeEvent::Directory { workspaces } if !workspaces.is_empty() => {
+            Some(BridgeEvent::Directory { workspaces })
+        }
+        _ => None,
+    });
+    {
+        let mut state = paseo_desktop::State::default();
+        let (commands, outgoing) = std::sync::mpsc::channel();
+        let (incoming, events) = std::sync::mpsc::channel();
+        let poll = composer_test_channels(&mut state, commands, events);
+        state.connection = paseo_desktop::state::ConnectionStatus::Connected {
+            endpoint: daemon.local_addr().to_string(),
+        };
+        incoming.send(directory).unwrap();
+        let mut rt = Runtime::new(
+            state,
+            paseo_desktop::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(poll);
+        rt.frame(0.0);
+        rt.click("sidebar-new-workspace-checkout");
+        rt.click("new-workspace-worktree");
+        rt.click("new-workspace-ref");
+        let forward = || {
+            let command = outgoing
+                .try_iter()
+                .find(|cmd| {
+                    matches!(
+                        cmd,
+                        BridgeCommand::Branch(_) | BridgeCommand::CreateForkAgent(..)
+                    )
+                })
+                .expect("form request");
+            bridge.commands.send(command.clone()).unwrap();
+            command
+        };
+        let BridgeCommand::Branch(BranchQuery::Suggestions { reply, .. }) = forward() else {
+            panic!()
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        while reply.get().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reply
+                .get()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains(&"refs/heads/release".to_owned())
+        );
+        rt.update(poll);
+        rt.frame(0.016);
+        assert!(rt.find("new-workspace-ref-release").is_some());
+        rt.click("new-workspace-ref-release");
+        rt.click("new-workspace-branch-name");
+        rt.key(KeyEvent::from(Key::Text("feature/ui".into())));
+        rt.frame(0.016);
+        let BridgeCommand::Branch(BranchQuery::Validate { reply, .. }) = forward() else {
+            panic!()
+        };
+        while reply.get().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reply.get(), Some(&Ok(())));
+        rt.update(poll);
+        rt.frame(0.016);
+        rt.click("composer");
+        rt.key(KeyEvent::from(Key::Text("Reply once".into())));
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.016);
+        assert!(matches!(forward(), BridgeCommand::CreateForkAgent(..)));
+    }
+    let path = wait_for(&bridge, |event| match event {
+        BridgeEvent::Directory { workspaces } => workspaces
+            .into_iter()
+            .find(|w| w.branch.as_deref() == Some("feature/ui"))
+            .map(|w| w.path),
+        _ => None,
+    });
+    assert_eq!(git(&path, &["branch", "--show-current"]), "feature/ui");
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD"]),
+        git(&cwd, &["rev-parse", "release"])
+    );
+    assert!(bridge.shutdown(Duration::from_secs(4)));
+    time::timeout(TIMEOUT, daemon.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory() {
+    let (_home, daemon, bridge, cwd) = fixture().await;
     let send = |cmd| bridge.commands.send(cmd).unwrap();
     send(BridgeCommand::CreateWorkspace {
         project_id: None,
