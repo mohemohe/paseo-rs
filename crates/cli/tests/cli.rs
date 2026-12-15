@@ -270,6 +270,26 @@ fn home_and_host_together_are_ambiguous() {
 }
 
 #[test]
+fn plugin_init_json_runs_without_daemon() {
+    let home = TempDir::new().unwrap();
+    let directory = home.path().join("hello-1");
+    let args = ["plugin", "init", directory.to_str().unwrap(), "--json"];
+    let output = run_cli(home.path(), &args);
+    assert_success(&output, &args);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"id":"hello-1","directory":directory})
+    );
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(directory.join("paseo-plugin.json")).unwrap()).unwrap();
+    assert_eq!(manifest["id"], "hello-1");
+    assert_eq!(manifest["requirements"]["paseo"], ">=0.20.3");
+    let output = run_cli(home.path(), &["plugin", "install", ".", "--ref", "main"]);
+    assert!(!output.status.success());
+    assert!(stderr_text(&output).contains("Plugin --ref is only valid for Git sources"));
+}
+
+#[test]
 fn remote_plugin_sources_are_rejected_before_connecting() {
     let home = tempfile::tempdir().expect("create temporary paseo home");
     let args = ["plugin", "install", "https://example.invalid/plugin.git"];
@@ -280,6 +300,22 @@ fn remote_plugin_sources_are_rejected_before_connecting() {
         stderr.contains("remote plugin sources are not supported"),
         "missing remote-source rejection: {stderr}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freshly_initialized_plugin_installs_without_manifest_changes() {
+    let home = TempDir::new().unwrap();
+    write_plugins_enabled_config(&home);
+    let directory = home.path().join("hello-1");
+    let path = directory.to_str().unwrap();
+    let init = ["plugin", "init", path];
+    assert_success(&run_cli_async(home.path(), &init).await, &init);
+
+    let handle = start_test_daemon(&home).await;
+    let install = ["plugin", "install", path];
+    let output = run_cli_async(home.path(), &install).await;
+    shutdown_test_daemon(handle).await;
+    assert_success(&output, &install);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -320,7 +356,10 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     let stderr = stderr_text(&output);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(!stderr.contains("PLUGIN_DIRECTORY_NOT_FOUND"), "{stderr}");
-    assert!(stderr.contains("canonicalize plugin directory"), "{stderr}");
+    assert!(
+        stderr.contains("Plugin directory does not exist:"),
+        "{stderr}"
+    );
 
     let plugin_copy = home.path().join("copied-local-plugin");
     copy_directory(&local_plugin_fixture(), &plugin_copy);
@@ -375,6 +414,20 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
         assert_eq!(missing.status.code(), Some(1));
         assert!(stderr_text(&missing).contains("Plugin is not configured: local-example"));
     }
+
+    let source = format!("{}:copied-local-plugin", home.path().display());
+    let args = ["plugin", "add", &source, "--id", "nested-example", "--json"];
+    let output = run_cli_async(home.path(), &args).await;
+    assert_success(&output, &args);
+    let installed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(installed["requestId"].is_string());
+    assert_eq!(installed["plugin"]["id"], "nested-example");
+    assert_eq!(
+        Path::new(installed["plugin"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        plugin_copy.canonicalize().unwrap()
+    );
 
     shutdown_test_daemon(handle).await;
 }

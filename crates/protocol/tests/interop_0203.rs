@@ -302,6 +302,78 @@ fn timeline_entries(message: SessionOutboundMessage) -> Vec<AgentTimelineEntry> 
     payload.entries
 }
 
+#[test]
+fn timeline_search_and_list_prompts_roundtrip_and_correlate() {
+    let mut search = json!({
+        "type": "agent.timeline.search.request", "agentId": "a", "requestId": "s", "query": "hello"
+    });
+    assert_eq!(
+        request_id(&assert_inbound_roundtrip(search.clone())),
+        Some("s")
+    );
+    search["cursor"] = json!(0);
+    assert_inbound_roundtrip(search);
+    let prompts = assert_inbound_roundtrip(json!({
+        "type": "agent.timeline.list_prompts.request", "agentId": "a", "requestId": "p"
+    }));
+    assert_eq!(request_id(&prompts), Some("p"));
+
+    assert_outbound_roundtrip(json!({
+        "type": "agent.timeline.search.response",
+        "payload": {
+            "agentId": "a", "requestId": "s", "epoch": "e",
+            "locations": [
+                { "seq": 1, "role": "user" },
+                { "seq": 2, "role": "assistant", "count": 3 }
+            ],
+            "nextCursor": 2, "error": null
+        }
+    }));
+    assert_outbound_roundtrip(json!({
+        "type": "agent.timeline.search.response",
+        "payload": {
+            "agentId": "a", "requestId": "s", "epoch": "", "locations": [],
+            "nextCursor": null, "error": "History changed; search again"
+        }
+    }));
+    assert_outbound_roundtrip(json!({
+        "type": "agent.timeline.list_prompts.response",
+        "payload": {
+            "agentId": "a", "requestId": "p", "epoch": "e", "error": null,
+            "prompts": [{ "seq": 1, "timestamp": "2026-07-01T00:00:00Z", "preview": "hello" }]
+        }
+    }));
+}
+
+#[test]
+fn timeline_search_enforces_optional_and_nullable_fields() {
+    for cursor in [
+        json!(null),
+        json!(-1),
+        json!(1.5),
+        json!(9_007_199_254_740_992u64),
+    ] {
+        let request = session(json!({
+            "type": "agent.timeline.search.request", "requestId": "s",
+            "agentId": "a", "query": "hello", "cursor": cursor
+        }));
+        assert!(decode_ws_inbound(&request.to_string()).is_err());
+    }
+    let mut response = session(json!({
+        "type": "agent.timeline.search.response",
+        "payload": {
+            "requestId": "s", "agentId": "a", "epoch": "e", "error": null,
+            "locations": [{ "seq": 1, "role": "user" }]
+        }
+    }));
+    assert!(decode_ws_outbound(&response.to_string()).is_err());
+    response["message"]["payload"]["nextCursor"] = Value::Null;
+    for count in [json!(null), json!(0), json!(-1), json!(1.5)] {
+        response["message"]["payload"]["locations"][0]["count"] = count;
+        assert!(decode_ws_outbound(&response.to_string()).is_err());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // agent.timeline.set_subscription
 // ---------------------------------------------------------------------------

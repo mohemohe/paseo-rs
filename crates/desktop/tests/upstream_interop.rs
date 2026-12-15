@@ -217,6 +217,7 @@ fn shows_timeline_entry(
         BridgeEvent::AgentTimelineHistory {
             agent_id: actual,
             entries,
+            ..
         } => actual == agent_id && entries.iter().any(matches),
         _ => false,
     }

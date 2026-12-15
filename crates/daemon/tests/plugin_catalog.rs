@@ -13,6 +13,7 @@ use paseo_protocol::{
     SessionOutboundMessage, WSOutboundMessage, decode_ws_outbound,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -22,6 +23,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const NEGATIVE_STARTUP_WAIT: Duration = Duration::from_millis(500);
+
+#[path = "support/plugin_activity.rs"]
+mod plugin_activity;
 
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -61,6 +65,7 @@ async fn connect_client(handle: &DaemonHandle) -> ClientWebSocket {
         json!({
             "type": "hello",
             "clientId": "plugin-catalog-test",
+            "capabilities": {"owned_subscriptions": true},
             "clientType": "cli",
             "protocolVersion": 1,
         }),
@@ -72,6 +77,11 @@ async fn connect_client(handle: &DaemonHandle) -> ClientWebSocket {
         } => {}
         other => panic!("expected server_info status first, received {other:?}"),
     }
+    plugin_activity::subscribe(&mut client).await;
+    assert!(matches!(
+        receive_session_message(&mut client).await,
+        SessionOutboundMessage::SessionEventsSetSubscriptionResponse { .. }
+    ));
     client
 }
 
@@ -175,18 +185,13 @@ fn write_slow_startup_server_entry(directory: &Path) {
 import { increment } from "./server/increment";
 import { incrementRpc } from "./shared/increment";
 
-const busyPayload = {
-  index: 0,
-  padding: "x".repeat(256),
-};
-let busyChecksum = 0;
-for (let index = 0; index < 300000; index += 1) {
-  busyPayload.index = index;
-  busyChecksum += JSON.stringify(busyPayload).length;
+// Keep startup slow for the same interval in both a debug host and
+// an optimized test runtime. Limit iterations per Boa call frame.
+function busySlice(end: number) {
+  for (let i = 0; i < 100000 && Date.now() < end; i++) {}
 }
-if (busyChecksum < 0) {
-  throw new Error("busy checksum underflowed");
-}
+const end = Date.now() + 1500;
+while (Date.now() < end) busySlice(end);
 
 export default function contribute(server: PluginServerContext) {
   server.handle(incrementRpc, increment);
@@ -409,6 +414,10 @@ async fn slow_configured_plugin_does_not_delay_other_auto_start_or_plugin_list()
     assert_ne!(slow_status_when_good_started, PluginStatus::Running);
 
     invoke_increment(&mut client, "z-good", "invoke-healthy-during-slow-start").await;
+    let plugins = list_plugins(&mut client, "list-after-healthy-rpc").await;
+    assert!(plugins.iter().any(|plugin| {
+        plugin.id.as_str() == "a-slow" && plugin.status != PluginStatus::Running
+    }));
     wait_for_plugin_state(&mut client, "a-slow", PluginStatus::Running, None).await;
 
     shutdown_cleanly(handle).await;
@@ -638,10 +647,14 @@ async fn catalog_returns_client_bundle_and_omits_it_only_for_matching_cached_has
         .client_bundle
         .as_deref()
         .expect("uncached catalog entry should include the client bundle");
-    let bundle_json: Value =
-        serde_json::from_str(client_bundle).expect("client bundle should be valid JSON");
-    assert_eq!(bundle_json["format"], json!("paseo-rs.module-graph.v1"));
-    assert!(bundle_json["graph"].is_object());
+    assert!(client_bundle.starts_with("(function(require) {"));
+    assert!(client_bundle.ends_with("})"));
+    assert!(client_bundle.contains("react/jsx-runtime"));
+    assert!(!client_bundle.contains("@paseo/plugin-jsx"));
+    assert_eq!(
+        hash,
+        format!("{:x}", Sha256::digest(client_bundle.as_bytes()))
+    );
 
     let cached_catalog = get_catalog(
         &mut client,
@@ -773,7 +786,7 @@ async fn rpc_subscribe_returns_unknown_method_error_without_subscribe_response()
     assert_eq!(error.code.as_deref(), Some("handler_error"));
     assert_eq!(
         error.error,
-        "Request failed: Plugin local-example does not contribute RPC increment"
+        "Request failed: Plugin local-example does not contribute subscription increment"
     );
 
     send_session_message(

@@ -858,6 +858,9 @@ fn set_delivery_capabilities(
     capabilities: Option<&paseo_protocol::HelloCapabilities>,
 ) {
     ctx.set_delivery_capabilities(DeliveryCapabilities {
+        plugin_binary_payloads: capabilities
+            .and_then(|caps| caps.extra.get("plugin_binary_payloads"))
+            == Some(&Value::Bool(true)),
         background_agents: capabilities.and_then(|caps| caps.background_agents) == Some(true),
         agent_active_turn_behaviors: capabilities
             .and_then(|caps| caps.extra.get("agent_active_turn_behaviors"))
@@ -869,6 +872,12 @@ fn set_delivery_capabilities(
             .and_then(|caps| caps.explicit_event_subscriptions)
             == Some(true),
         timeline_rewind_operations: capabilities.and_then(|caps| caps.timeline_rewind_operations)
+            == Some(true),
+        timeline_notifications: capabilities.and_then(|caps| caps.timeline_notifications)
+            == Some(true),
+        plugin_timeline_items: capabilities.and_then(|caps| caps.plugin_timeline_items)
+            == Some(true),
+        timeline_provider_switches: capabilities.and_then(|caps| caps.timeline_provider_switches)
             == Some(true),
         reasoning_merge_enum: capabilities.and_then(|caps| caps.reasoning_merge_enum) == Some(true),
     });
@@ -908,6 +917,9 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("agentBackgroundWork".to_owned(), Value::Bool(true)),
             ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
             ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
+            ("agentTimelinePromptIndex".to_owned(), Value::Bool(true)),
+            ("timelineFreshnessCheck".to_owned(), Value::Bool(true)),
+            ("wholeTurnTimeline".to_owned(), Value::Bool(true)),
             (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
             ("workspaceSetupObservation".to_owned(), Value::Bool(true)),
             ("workspaceSetupRun".to_owned(), Value::Bool(true)),
@@ -923,6 +935,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            ("plugins".to_owned(), Value::Bool(true)),
+            ("pluginSubscriptions".to_owned(), Value::Bool(true)),
             ("projectSuggestions".to_owned(), Value::Bool(true)),
             ("projectAdd".to_owned(), Value::Bool(true)),
             ("stableProjectIdentity".to_owned(), Value::Bool(true)),
@@ -1244,6 +1258,11 @@ async fn outbound_writer(
 ) {
     while let Some(frame) = frames.recv().await {
         match frame {
+            OutboundFrame::Binary(bytes) => {
+                if writer.send(Message::binary(bytes)).await.is_err() {
+                    break;
+                }
+            }
             OutboundFrame::Text(text) => {
                 if writer.send(Message::text(text)).await.is_err() {
                     break;
@@ -1413,7 +1432,8 @@ async fn handle_text_message(
                     == Some(&Value::Bool(true)),
             );
             let checkout = ctx.receives_implicit_checkout_updates();
-            if ctx.receives_implicit_project_updates() || checkout {
+            // All legacy sockets receive plugin statuses without subscribing.
+            if !ctx.owned_subscriptions() || ctx.receives_implicit_project_updates() || checkout {
                 services.events.register(ctx);
             }
             if checkout {

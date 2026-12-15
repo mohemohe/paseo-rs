@@ -1,7 +1,7 @@
 //! Desktop preferences share the upstream AsyncStorage keys and JSON value shapes.
 use crate::sidebar_layout::{Collapsed, Grouping, SidebarLayout, Sort, preferred_width};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
 pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
 pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
+const PLUGIN_APPROVALS_KEY: &str = "@paseo:plugin-execution-approvals";
 const PANEL_STATE_KEY: &str = "panel-state";
 const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
 const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed-sections";
@@ -29,6 +30,9 @@ pub struct PreferenceStore {
 impl PreferenceStore {
     pub fn default_path(home: &Path) -> PathBuf {
         home.join("desktop/storage.json")
+    }
+    pub(crate) fn cache_dir(home: &Path) -> PathBuf {
+        home.join("desktop/cache")
     }
     pub fn in_memory() -> Self {
         Self::default()
@@ -68,6 +72,20 @@ impl PreferenceStore {
             Err(e) => eprintln!("paseo-desktop: cannot write {}: {e}", path.display()),
         }
     }
+    // The runtime owns a separate preference file so UI writes cannot overwrite plugin edits.
+    pub(crate) fn save_device_setting(&mut self, key: String, value: Value) -> Result<(), String> {
+        if self.corrupt {
+            return Err("Cannot overwrite unreadable plugin settings".into());
+        }
+        let mut next = self.values.clone();
+        next.insert(key, value);
+        if let Some(path) = &self.path {
+            paseo_core::write_json_file_atomic(path, &next).map_err(|e| e.to_string())?;
+        }
+        self.values = next;
+        Ok(())
+    }
+
     pub fn app_settings(&self) -> AppSettings {
         AppSettings::parse(self.get(APP_SETTINGS_KEY).unwrap_or(&Value::Null))
     }
@@ -75,6 +93,92 @@ impl PreferenceStore {
         let mut value = self.get(APP_SETTINGS_KEY).cloned().unwrap_or_default();
         merge(&mut value, settings.to_json());
         self.set(APP_SETTINGS_KEY, value);
+    }
+
+    // Match upstream's per-host decisions. Existing installations without an
+    // explicit decision are unreviewed, just like newly installed plugins.
+    pub fn plugin_approval(&self, server_id: &str, plugin_id: &str) -> Option<bool> {
+        match self.plugin_decisions(server_id)?.get(plugin_id)?.as_str()? {
+            "approved" => Some(true),
+            "declined" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn approved_plugin_ids(&self, server_id: &str) -> BTreeSet<String> {
+        let Some(decisions) = self.plugin_decisions(server_id) else {
+            return BTreeSet::new();
+        };
+        decisions
+            .iter()
+            .filter(|(_, decision)| decision.as_str() == Some("approved"))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn set_plugin_approval(
+        &mut self,
+        server_id: &str,
+        plugin_id: &str,
+        decision: Option<bool>,
+    ) {
+        if server_id.is_empty()
+            || plugin_id.is_empty()
+            || self.plugin_approval(server_id, plugin_id) == decision
+        {
+            return;
+        }
+        let mut decisions = self
+            .plugin_decisions(server_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(allowed) = decision {
+            decisions.insert(
+                plugin_id.to_owned(),
+                Value::from(if allowed { "approved" } else { "declined" }),
+            );
+        } else {
+            decisions.remove(plugin_id);
+        }
+        self.save_plugin_decisions(server_id, decisions);
+    }
+
+    pub fn prune_plugin_approvals(
+        &mut self,
+        server_id: &str,
+        installed: &BTreeSet<String>,
+    ) -> bool {
+        let Some(decisions) = self.plugin_decisions(server_id) else {
+            return false;
+        };
+        if decisions.keys().all(|id| installed.contains(id)) {
+            return false;
+        }
+        let mut remaining = decisions.clone();
+        remaining.retain(|id, _| installed.contains(id));
+        self.save_plugin_decisions(server_id, remaining);
+        true
+    }
+
+    fn plugin_decisions(&self, server_id: &str) -> Option<&Map<String, Value>> {
+        self.get(PLUGIN_APPROVALS_KEY)?.get(server_id)?.as_object()
+    }
+
+    fn save_plugin_decisions(&mut self, server_id: &str, decisions: Map<String, Value>) {
+        let mut hosts = match self.values.remove(PLUGIN_APPROVALS_KEY) {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        if decisions.is_empty() {
+            hosts.remove(server_id);
+        } else {
+            hosts.insert(server_id.to_owned(), Value::Object(decisions));
+        }
+        if !hosts.is_empty() {
+            self.values
+                .insert(PLUGIN_APPROVALS_KEY.to_owned(), Value::Object(hosts));
+        }
+        self.persist_edit();
     }
 
     // Upstream Zustand stores wrap their fields in { state, version }. Accept a
@@ -178,8 +282,11 @@ fn merge(target: &mut Value, source: Value) {
 
 macro_rules! setting_enum {
     ($name:ident, $default:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
+        setting_enum!(pub $name, $default, $($variant => $wire),+);
+    };
+    ($vis:vis $name:ident, $default:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        $vis enum $name { $($variant),+ }
 
         impl Default for $name {
             fn default() -> Self { Self::$default }
@@ -204,6 +311,8 @@ setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dar
 setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
 setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
 setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
+setting_enum!(pub(crate) TurnDisplayMode, CollapseTurns,
+    CollapseTurns => "collapseTurns", All => "full", CollapseToolCalls => "collapseToolCalls");
 setting_enum!(UsageDisplay, Used, Used => "used", Remaining => "remaining");
 setting_enum!(SyntaxThemeId, One,
     Github => "github", Catppuccin => "catppuccin",
@@ -454,6 +563,8 @@ pub struct AppSettings {
     pub syntax_theme: SyntaxThemeId,
     pub send_shortcut: SendShortcut,
     pub send_behavior: SendBehavior,
+    pub(crate) turn_display_mode: TurnDisplayMode,
+    pub chat_outline_enabled: bool,
     pub auto_expand_reasoning: bool,
     pub notifications: NotificationPrefs,
     pub usage: UsagePrefs,
@@ -478,6 +589,8 @@ impl AppSettings {
             syntax_theme: SyntaxThemeId::parse(&v["syntaxTheme"]),
             send_shortcut: SendShortcut::parse(&v["sendShortcut"]),
             send_behavior: SendBehavior::parse(&v["sendBehavior"]),
+            turn_display_mode: TurnDisplayMode::parse(&v["chatDisplay"]),
+            chat_outline_enabled: v["chatOutlineEnabled"].as_bool().unwrap_or(true),
             auto_expand_reasoning: v["autoExpandReasoning"].as_bool().unwrap_or(false),
             notifications: NotificationPrefs::parse(&v["notifications"]),
             usage: UsagePrefs::parse(&v["usage"]),
@@ -501,6 +614,8 @@ impl AppSettings {
             "syntaxTheme": self.syntax_theme.as_str(),
             "sendShortcut": self.send_shortcut.as_str(),
             "sendBehavior": self.send_behavior.as_str(),
+            "chatDisplay": self.turn_display_mode.as_str(),
+            "chatOutlineEnabled": self.chat_outline_enabled,
             "autoExpandReasoning": self.auto_expand_reasoning,
             "notifications": self.notifications.to_json(),
             "usage": self.usage.to_json(),
@@ -550,6 +665,29 @@ mod tests {
     use crate::state::{
         State, ThemePreference, apply_preference_store, set_theme_preference, update_settings,
     };
+
+    #[test]
+    fn chat_display_round_trips_and_defaults() {
+        for (wire, mode) in [
+            ("full", TurnDisplayMode::All),
+            ("collapseToolCalls", TurnDisplayMode::CollapseToolCalls),
+            ("collapseTurns", TurnDisplayMode::CollapseTurns),
+        ] {
+            let settings = AppSettings::parse(&json!({"chatDisplay": wire}));
+            assert_eq!(settings.turn_display_mode, mode);
+            assert_eq!(settings.to_json()["chatDisplay"], wire);
+        }
+        for value in [
+            json!({}),
+            json!({"chatDisplay":"unknown"}),
+            json!({"chatDisplay":false}),
+        ] {
+            assert_eq!(
+                AppSettings::parse(&value).turn_display_mode,
+                TurnDisplayMode::CollapseTurns
+            );
+        }
+    }
 
     #[test]
     fn sidebar_layout_round_trip() {
@@ -682,6 +820,7 @@ mod tests {
             (14., 15., 12.)
         );
         assert!(s.usage_in_sidebar());
+        assert!(s.chat_outline_enabled);
         assert_eq!(s.usage.pins, None);
         assert!(s.notifications.events.agent_permission);
         assert!(!s.notifications.events.agent_finished);

@@ -17,9 +17,13 @@ pub mod composer;
 mod diagnostics;
 mod editors;
 mod file_links;
+mod find;
 pub mod icons;
 mod live;
+mod locale_time;
 mod notifications;
+mod plugin_bundle_cache;
+mod plugin_icons;
 mod plugin_panel;
 mod plugin_view;
 mod preferences;
@@ -56,6 +60,7 @@ pub use state::State;
 /// Rune routes previews from the root down, stopping at modal boundaries. Give the
 /// sidebar first refusal before the focused composer can interrupt a running agent.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    state.plugin_icons.begin_frame(cx.env().scale);
     view::view(state, cx).on_key_preview(|state: &mut State, event, tx| {
         if state.support.dialog.is_some() {
             return support_key(state, event, tx);
@@ -88,11 +93,17 @@ pub fn spec() -> AppSpec<State> {
         on_key: Some(on_key),
         poll: Some(|state, seconds, tx| {
             let expired = sidebar_actions::expire_git_successes(state, seconds, tx);
-            workspace_switcher::poll(state, seconds, tx) || expired
+            poll_ui(state, seconds, tx) || expired
         }),
         families: (SANS_FAMILIES, "ui-monospace"),
         ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
     }
+}
+
+fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    let expired = state.timeline_copy.expire(seconds);
+    let math_changed = view::session::math_changed();
+    workspace_switcher::poll(state, seconds, tx) || expired || math_changed
 }
 
 /// The Rune app for `spec` with the window options the real app and headless snapshots share:
@@ -204,7 +215,7 @@ pub fn start() {
         spec.setup = Some(live::setup);
         spec.poll = Some(|state, seconds, tx| {
             let changed = live::poll(state, seconds, tx);
-            workspace_switcher::poll(state, seconds, tx) || changed
+            poll_ui(state, seconds, tx) || changed
         });
     }
     app(spec)

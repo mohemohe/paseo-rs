@@ -148,6 +148,14 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
                 .label(contribution.title.clone())
                 .help(contribution.title.clone())
                 .focusable(true)
+                .children(contribution.icon.as_ref().map(|glyph| {
+                    crate::plugin_icons::glyph(state, Some(glyph), 14.0, t.foreground_muted).key(
+                        format!(
+                            "composer-plugin-icon-{}-{}",
+                            snapshot.plugin_id, contribution.id
+                        ),
+                    )
+                }))
                 .child(text(label).font(type_scale::sm()).color(t.foreground_muted))
                 .on_press(move |state: &mut State| {
                     press_plugin_composer_pill(state, &plugin_id, &pill_key);

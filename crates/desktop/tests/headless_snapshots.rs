@@ -26,11 +26,19 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 29] = [
+const SCENES: [&str; 37] = [
     "default",
     "session-streaming",
+    "timeline-history-error",
+    "timeline-initial-loading",
+    "timeline-scroll-to-bottom",
+    "timeline-find",
+    "timeline-outline",
     "timeline-tools",
     "timeline-thinking",
+    "timeline-collapsed-turn",
+    "timeline-long-prompt",
+    "timeline-peer-message",
     "turn-stats",
     "pending-permission",
     "plugin-counter",
@@ -84,18 +92,23 @@ fn update_requested() -> bool {
 /// bytes under `name`. `None` (after one skip line) when the host has no GPU adapter.
 fn snap(scene: &str, theme: &str, name: &str, dir: &Path) -> Option<Vec<u8>> {
     let out = dir.join(format!("{name}.png"));
+    let mut args = vec![
+        "--scene".to_owned(),
+        scene.to_owned(),
+        "--snap".to_owned(),
+        out.display().to_string(),
+        "--scale".to_owned(),
+        "1".to_owned(),
+        "--theme".to_owned(),
+        theme.to_owned(),
+        "--chrome".to_owned(),
+    ];
+    if scene == "timeline-long-prompt" {
+        // The disclosure button appears after Rune measures the unclipped bubble.
+        args.push("--settle".to_owned());
+    }
     let run = paseo_desktop::app(paseo_desktop::spec())
-        .args([
-            "--scene".to_owned(),
-            scene.to_owned(),
-            "--snap".to_owned(),
-            out.display().to_string(),
-            "--scale".to_owned(),
-            "1".to_owned(),
-            "--theme".to_owned(),
-            theme.to_owned(),
-            "--chrome".to_owned(),
-        ])
+        .args(args)
         .try_run();
     if let Err(error) = run {
         rune_gpu::skip_without_gpu_adapter(&format!("headless snap of {name}"), &error);

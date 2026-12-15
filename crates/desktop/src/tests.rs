@@ -523,11 +523,11 @@ fn live_agent_state() -> State {
 #[test]
 fn catch_up_history_merges_newer_rows_after_cached_rows_in_sequence_order() {
     let mut state = live_agent_state();
-    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=3));
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=3), false);
     // A live row that arrived before the history read was applied.
     state.append_live_agent_entry("agent-claude", daemon_row("epoch-a", 6));
 
-    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=5));
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=5), false);
 
     assert_eq!(agent_timeline_seqs(&state), (1..=6).collect::<Vec<_>>());
 }
@@ -551,7 +551,7 @@ fn projected_history_row_replaces_the_live_rows_it_covers() {
     if let Some(position) = projected.position.as_mut() {
         position.covers = vec![(5, 6)];
     }
-    state.merge_live_agent_history("agent-claude", vec![projected]);
+    state.merge_live_agent_history("agent-claude", vec![projected], false);
 
     let bodies: Vec<&str> = state
         .selected_agent()
@@ -570,7 +570,7 @@ fn projected_history_row_replaces_the_live_rows_it_covers() {
 #[test]
 fn history_row_read_on_two_pages_is_merged_once_at_its_anchor() {
     let mut state = live_agent_state();
-    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=2));
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=2), false);
 
     let mut running = daemon_row("epoch-a", 3);
     running.body = "Tool call running".to_owned();
@@ -583,7 +583,7 @@ fn history_row_read_on_two_pages_is_merged_once_at_its_anchor() {
     history.extend(daemon_rows("epoch-a", 4..=5));
     history.push(completed);
     history.push(daemon_row("epoch-a", 7));
-    state.merge_live_agent_history("agent-claude", history);
+    state.merge_live_agent_history("agent-claude", history, false);
 
     assert_eq!(agent_timeline_seqs(&state), vec![1, 2, 3, 4, 5, 7]);
     let tool = &state.selected_agent().expect("selected agent").timeline[2];
@@ -595,7 +595,7 @@ fn history_row_read_on_two_pages_is_merged_once_at_its_anchor() {
 #[test]
 fn reset_keeping_rows_after_a_seq_drops_the_cached_rows_up_to_it() {
     let mut state = live_agent_state();
-    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=3));
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=3), false);
     state.append_live_agent_entry("agent-claude", daemon_row("epoch-a", 9));
 
     state.clear_live_agent_timeline("agent-claude", Some("epoch-a"), Some(3));
@@ -608,11 +608,279 @@ fn reset_keeping_rows_after_a_seq_drops_the_cached_rows_up_to_it() {
 #[test]
 fn catch_up_history_over_the_cap_keeps_the_newest_rows() {
     let mut state = live_agent_state();
-    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=1_000));
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 1..=1_000), false);
 
-    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 996..=1_005));
+    state.merge_live_agent_history("agent-claude", daemon_rows("epoch-a", 996..=1_005), false);
 
     assert_eq!(agent_timeline_seqs(&state), (6..=1_005).collect::<Vec<_>>());
+    let page = &state.timeline_pages["agent-claude"];
+    assert_eq!(page.start_cursor.as_ref().unwrap().seq, 6);
+    assert!(page.has_older);
+}
+
+#[test]
+fn timeline_paging_uses_the_oldest_cursor_and_rejects_obsolete_replies() {
+    let mut state = live_agent_state();
+    let (commands, sent) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let id = "agent-claude";
+    let cursor = |seq| paseo_protocol::AgentTimelineCursor {
+        epoch: "epoch-a".into(),
+        seq,
+    };
+    let page = state.timeline_pages.entry(id.into()).or_default();
+    assert!(page.finish(None, Some(cursor(81)), true));
+    assert!(page.finish(None, Some(cursor(201)), false));
+    assert!(state.load_older_timeline());
+    assert!(!state.load_older_timeline());
+    let BridgeCommand::FetchOlderTimeline {
+        agent_id,
+        cursor: before,
+        request_id,
+    } = sent.try_recv().unwrap()
+    else {
+        panic!("expected older page")
+    };
+    assert_eq!(agent_id, id);
+    assert_eq!(before, cursor(81));
+    assert!(sent.try_recv().is_err());
+    let page = state.timeline_pages.get_mut(id).unwrap();
+    assert!(!page.finish(Some(request_id + 1), Some(cursor(1)), false));
+    assert_eq!(page.older_request, Some(request_id));
+    assert!(page.finish(Some(request_id), Some(cursor(41)), true));
+    assert_eq!(page.start_cursor, Some(cursor(41)));
+    assert!(state.load_older_timeline());
+    let request = state.timeline_pages[id].older_request.unwrap();
+    state.clear_live_agent_timeline(id, None, None);
+    let page = state.timeline_pages.get_mut(id).unwrap();
+    assert!(!page.finish(Some(request), Some(cursor(1)), false));
+    assert!(page.start_cursor.is_none());
+    assert!(!page.has_older);
+}
+
+#[test]
+fn timeline_underfill_waits_for_layout_and_failed_older_page_retries_the_same_cursor() {
+    use crate::state::{TimelineLoad, TimelineViewport};
+    let mut state = live_agent_state();
+    let id = "agent-claude";
+    let (commands, sent) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let cursor = paseo_protocol::AgentTimelineCursor {
+        epoch: "a".into(),
+        seq: 12,
+    };
+    state
+        .timeline_pages
+        .get_mut(id)
+        .unwrap()
+        .finish(None, Some(cursor.clone()), true);
+    assert!(!state.poll_timeline_viewport());
+    let mut pos = rune::ScrollPos::default();
+    pos.viewport[1] = 500.0;
+    let viewport = state.timeline_pages[id].viewport.clone();
+    viewport.set(TimelineViewport::measured(pos));
+    assert!(state.poll_timeline_viewport());
+    assert!(!state.poll_timeline_viewport());
+    let request = state.timeline_pages[id].older_request;
+    state.timeline_pages.get_mut(id).unwrap().failed(request);
+    assert!(!state.poll_timeline_viewport());
+    state.retry_timeline();
+    assert_eq!(state.timeline_pages[id].status(), TimelineLoad::Retrying);
+    let retry = state.timeline_pages[id].older_request;
+    assert_ne!(retry, request);
+    for request_id in [request.unwrap(), retry.unwrap()] {
+        assert_eq!(
+            sent.try_recv().unwrap(),
+            BridgeCommand::FetchOlderTimeline {
+                agent_id: id.into(),
+                cursor: cursor.clone(),
+                request_id,
+            }
+        );
+    }
+    assert!(
+        state
+            .timeline_pages
+            .get_mut(id)
+            .unwrap()
+            .finish(retry, None, false)
+    );
+    assert!(!state.timeline_pages[id].has_older);
+    assert_eq!(state.timeline_pages[id].status(), TimelineLoad::Idle);
+    pos.max[1] = 600.0;
+    assert!(TimelineViewport::measured(pos).unwrap().near_top);
+    pos.offset[1] = 96.0;
+    assert!(TimelineViewport::measured(pos).unwrap().near_top);
+    pos.offset[1] = 97.0;
+    assert!(!TimelineViewport::measured(pos).unwrap().near_top);
+}
+
+#[test]
+fn timeline_prepend_at_exact_top_preserves_the_message_and_live_rows_do_not_pull_it_away() {
+    check_timeline_prepend(41);
+}
+
+#[test]
+fn timeline_prepend_holds_partially_visible_message_at_nonzero_offset() {
+    check_timeline_prepend(42);
+}
+
+fn check_timeline_prepend(visible: u64) {
+    let mut state = live_agent_state();
+    let id = "agent-claude";
+    state.live_mode = true;
+    let (commands, sent) = std::sync::mpsc::channel();
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(received);
+    let send_page = |first, last, request| {
+        events
+            .send(BridgeEvent::AgentTimelineHistory {
+                agent_id: id.into(),
+                entries: daemon_rows("a", first..=last),
+                start_cursor: Some(paseo_protocol::AgentTimelineCursor {
+                    epoch: "a".into(),
+                    seq: first,
+                }),
+                has_older: first > 1,
+                older_request: request,
+            })
+            .unwrap();
+    };
+    let poll = |rt: &mut Runtime<State>| {
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0.0, tx);
+        });
+        // settle_all explicitly pins every chat viewport. Step normal frames instead.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let mut rt = runtime(state);
+    send_page(41, 70, None);
+    poll(&mut rt);
+    poll(&mut rt);
+    assert!(rt.find("scroll-to-bottom-button").is_none());
+    rt.update(|_, tx| tx.scroll_to_instant("timeline-scroll", 0.0, 0.0));
+    rt.frame(0.0);
+    let key = format!("timeline-entry-agent-claude-a-{visible}");
+    let first_y = |rt: &Runtime<State>| rt.presented(&key).unwrap().0[1];
+    if visible != 41 {
+        let offset = first_y(&rt) - rt.presented("timeline-scroll").unwrap().0[1] + 2.0;
+        assert!(offset > 0.0 && offset <= 96.0, "{offset}");
+        rt.update(|_, tx| tx.scroll_to_instant("timeline-scroll", 0.0, offset));
+        rt.frame(0.0);
+    }
+    let y = first_y(&rt);
+    poll(&mut rt);
+    assert!(
+        (first_y(&rt) - y).abs() < 1.0,
+        "spinner moved the first message"
+    );
+    assert!(rt.find("timeline-loading-older").is_some());
+    assert!(rt.find("scroll-to-bottom-button").is_some());
+    let request = sent
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchOlderTimeline { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        rt.state.timeline_pages[id]
+            .layout
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .first_visible(),
+        Some(format!("stream-agent-claude-a-{visible}"))
+    );
+    send_page(1, 40, Some(request));
+    poll(&mut rt);
+    assert!(
+        (first_y(&rt) - y).abs() < 1.0,
+        "prepend: {} vs {y}",
+        first_y(&rt)
+    );
+    assert!(rt.find("timeline-loading-older").is_none());
+    events
+        .send(BridgeEvent::AgentTimeline {
+            agent_id: id.into(),
+            entry: daemon_row("a", 71),
+        })
+        .unwrap();
+    poll(&mut rt);
+    assert!((first_y(&rt) - y).abs() < 1.0);
+    rt.click("scroll-to-bottom-button");
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    poll(&mut rt);
+    assert!(rt.find("scroll-to-bottom-button").is_none());
+    assert!(!rt.state.timeline_pages[id].viewport.get().unwrap().away);
+    events
+        .send(BridgeEvent::AgentTimeline {
+            agent_id: id.into(),
+            entry: daemon_row("a", 72),
+        })
+        .unwrap();
+    poll(&mut rt);
+    assert!(!rt.state.timeline_pages[id].viewport.get().unwrap().away);
+}
+
+#[test]
+fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
+    let mut state = live_agent_state();
+    state.live_mode = true;
+    let (commands, sent) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    let mut rt = runtime(state);
+    let id = "agent-claude".to_owned();
+    let mut send = |event| {
+        events.send(event).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.0);
+    };
+    send(BridgeEvent::AgentTimelineLoading {
+        agent_id: id.clone(),
+    });
+    send(BridgeEvent::AgentTimelineFailed {
+        agent_id: id.clone(),
+        older_request: None,
+    });
+    assert!(rt.find("agent-initial-fill").is_none());
+    rt.click("agent-timeline-sync-retry");
+    assert_eq!(
+        sent.try_recv().unwrap(),
+        BridgeCommand::RetryTimeline {
+            agent_id: id.clone()
+        }
+    );
+    assert_eq!(
+        rt.state.timeline_pages[&id].status(),
+        crate::state::TimelineLoad::Retrying
+    );
+    rt.state.retry_timeline();
+    assert!(sent.try_recv().is_err());
+    events
+        .send(BridgeEvent::AgentTimelineHistory {
+            agent_id: id,
+            entries: vec![],
+            start_cursor: None,
+            has_older: false,
+            older_request: None,
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("agent-initial-fill").is_none());
+    assert!(rt.find("agent-timeline-sync-retry").is_none());
 }
 
 /// A reset that retires an old epoch keeps the live rows of the new epoch, which the history read
@@ -626,6 +894,9 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
     for event in [
         BridgeEvent::AgentTimelineHistory {
             agent_id: "agent-claude".to_owned(),
+            start_cursor: None,
+            has_older: false,
+            older_request: None,
             entries: daemon_rows("epoch-a", 1..=2),
         },
         BridgeEvent::AgentTimeline {
@@ -639,6 +910,9 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
         },
         BridgeEvent::AgentTimelineHistory {
             agent_id: "agent-claude".to_owned(),
+            start_cursor: None,
+            has_older: false,
+            older_request: None,
             entries: daemon_rows("epoch-b", 1..=1),
         },
     ] {
@@ -665,8 +939,16 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         [
             "default",
             "session-streaming",
+            "timeline-history-error",
+            "timeline-initial-loading",
+            "timeline-scroll-to-bottom",
+            "timeline-find",
+            "timeline-outline",
             "timeline-tools",
             "timeline-thinking",
+            "timeline-collapsed-turn",
+            "timeline-long-prompt",
+            "timeline-peer-message",
             "turn-stats",
             "pending-permission",
             "plugin-counter",
@@ -778,6 +1060,14 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "{name} renders the timeline only on agent tabs"
         );
         match name {
+            "timeline-find" => {
+                assert!(rt.find("timeline-find-input").is_some());
+                assert!(rt.find("timeline-find-active").is_some());
+            }
+            "timeline-outline" => assert!(rt.find("chat-outline-preview").is_some()),
+            "timeline-history-error" => assert!(rt.find("agent-timeline-sync-retry").is_some()),
+            "timeline-initial-loading" => assert!(rt.find("agent-initial-fill").is_some()),
+            "timeline-scroll-to-bottom" => assert!(rt.find("scroll-to-bottom-button").is_some()),
             "session-streaming" => assert!(rt.elements().iter().any(|element| {
                 element
                     .key
@@ -2136,9 +2426,98 @@ fn pending_permission_scene_constructor_is_deterministic() {
 }
 
 #[test]
+fn plugin_panel_location_prefers_supported_request_then_workspace_then_first() {
+    use crate::plugin_panel::resolve_panel_location;
+    let both = ["explorer".to_owned(), "workspace".to_owned()];
+    assert_eq!(resolve_panel_location(&both, Some("explorer")), "explorer");
+    assert_eq!(resolve_panel_location(&both, None), "workspace");
+    assert_eq!(resolve_panel_location(&both, Some("unknown")), "workspace");
+    assert_eq!(
+        resolve_panel_location(&both[..1], Some("workspace")),
+        "explorer"
+    );
+    assert_eq!(resolve_panel_location(&[], None), "workspace");
+}
+
+#[test]
+fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    let panels = &mut state.plugin_runtime_snapshots[0].panels;
+    panels[0].locations.push("explorer".into());
+    let mut explorer = panels[0].clone();
+    explorer.location = "explorer".into();
+    panels.push(explorer);
+    assert_eq!(state.available_plugin_panels().len(), 1);
+    assert_eq!(state.explorer_plugin_panels().count(), 1);
+    let (commands, inputs) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mounted = || {
+        inputs
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(open_panels),
+                _ => None,
+            })
+            .last()
+            .expect("panel layout sent")
+    };
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    let mut rt = runtime(state);
+    let open = |rt: &mut Runtime<State>, location: &str, agent_id: Option<&str>| {
+        events
+            .send(BridgeEvent::OpenPluginPanel {
+                plugin_id: "local-example".into(),
+                panel_id: "counter".into(),
+                workspace_id: None,
+                agent_id: agent_id.map(str::to_owned),
+                location: location.into(),
+            })
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    };
+    open(&mut rt, "explorer", None);
+    assert_eq!(mounted().len(), 2);
+    assert!(rt.find("explorer-tab-local-example-counter").is_some());
+    assert!(rt.find("explorer-root-panel-2-increment").is_some());
+    assert!(rt.find("root-panel-2-increment").is_some());
+    rt.click("explorer-tab-local-example-counter");
+    rt.frame(0.016);
+    assert!(rt.find("explorer-root-panel-2-increment").is_none());
+    assert_eq!(
+        mounted(),
+        [("local-example".into(), "counter".into(), "workspace".into())].into()
+    );
+    open(&mut rt, "workspace", Some("agent-counter"));
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    let tab = rt.state.active_tab.clone();
+    assert!(matches!(
+        tab,
+        ActiveTab::Other(crate::state::WorkspaceTab::PluginPanel { .. })
+    ));
+    let count = rt.state.selected_workspace_tabs().len();
+    rt.update(|state, _| select_agent(state, "ws-plugins", "agent-counter"));
+    open(&mut rt, "workspace", None);
+    assert_eq!(rt.state.active_tab, tab);
+    assert_eq!(rt.state.selected_workspace_tabs().len(), count);
+    let ActiveTab::Other(panel) = tab else {
+        unreachable!()
+    };
+    rt.update(|state, _| crate::state::close_workspace_tab(state, &panel));
+    assert!(mounted().is_empty());
+}
+
+#[test]
 fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
+    let glyph = crate::plugin_icons::counter_icon();
+    state.plugin_runtime_snapshots[0].panels[0].icon = Some(glyph.clone());
+    assert_eq!(state.available_plugin_panels()[0].icon, Some(glyph));
     let (events, received) = std::sync::mpsc::channel();
     state.bridge_events = Some(received);
     let paseo_snapshot = state.plugin_runtime_snapshots.clone();
@@ -2147,6 +2526,10 @@ fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
 
     let mut rt = runtime(state);
     rt.frame(0.0);
+    assert!(
+        rt.find("tab-plugin-local-example-counter-plugin-icon")
+            .is_some()
+    );
     assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
     assert!(rt.find("root-panel-2-increment").is_some());
 
@@ -2667,6 +3050,7 @@ mod script_replay {
     fn local_example_installation(version: &str) -> PluginInstallation {
         PluginInstallation {
             id: "local-example".to_owned(),
+            registry_id: None,
             title: "Local example".to_owned(),
             version: version.to_owned(),
             source: "plugin-examples/local-plugin".to_owned(),
@@ -2680,6 +3064,7 @@ mod script_replay {
     fn scratch_notes_installation() -> PluginInstallation {
         PluginInstallation {
             id: "scratch-notes".to_owned(),
+            registry_id: None,
             title: "Scratch notes".to_owned(),
             version: "1.0.0".to_owned(),
             source: "plugins/scratch-notes".to_owned(),
@@ -2942,13 +3327,13 @@ fn the_default_turn_folds_tool_calls_and_ends_in_a_footer() {
     assert!(rt.find("timeline-entry-entry-2").is_some());
     assert!(rt.find("turn-footer-entry-2-copy").is_some());
     assert!(rt.find("turn-footer-entry-2-duration").is_some());
-    assert!(rt.find("work-entry-1-edit-a-toggle").is_some());
+    assert!(rt.find("turn-summary-entry-1-toggle").is_some());
     assert!(
         rt.find("timeline-entry-entry-1-edit-a").is_none(),
         "a folded call is hidden until its summary expands"
     );
 
-    rt.update(|state, _| crate::state::toggle_timeline_row(state, "work-entry-1-edit-a"));
+    rt.update(|state, _| crate::state::toggle_timeline_row(state, "turn-summary-entry-1"));
     rt.frame(0.0);
     assert!(rt.find("timeline-entry-entry-1-edit-a").is_some());
     assert!(rt.find("entry-1-edit-a-detail").is_none());
@@ -2957,9 +3342,84 @@ fn the_default_turn_folds_tool_calls_and_ends_in_a_footer() {
     rt.frame(0.0);
     assert!(rt.find("entry-1-edit-a-detail").is_some());
 
-    rt.update(|state, _| crate::state::toggle_timeline_row(state, "work-entry-1-edit-a"));
+    rt.update(|state, _| crate::state::toggle_timeline_row(state, "turn-summary-entry-1"));
     rt.frame(0.0);
     assert!(rt.find("timeline-entry-entry-1-edit-a").is_none());
+}
+
+#[test]
+fn plugin_external_link_press_only_requests_web_urls() {
+    use crate::plugin_view::{PluginPalette, plugin_panel_tab};
+    use paseo_plugin_ui::{HostComponentKind, NeutralNode};
+    use serde_json::json;
+
+    for live in [false, true] {
+        let mut state = State::default();
+        scenes::live_plugin_panel_scene(&mut state);
+        state.live_mode = live;
+        let panel = &mut state.plugin_runtime_snapshots[0].panels[0];
+        // Use a distinct panel so mock mode also renders the neutral tree.
+        panel.panel_id = "links".to_owned();
+        let tree = panel.tree.as_mut().unwrap();
+        tree.root = NeutralNode::Element {
+            component: HostComponentKind::ExternalLink,
+            key: Some("docs".to_owned()),
+            props: [
+                ("href".to_owned(), json!("HTTPS://Example.com/docs")),
+                ("label".to_owned(), json!("Docs")),
+            ]
+            .into(),
+            style: Default::default(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: Default::default(),
+            children: vec![],
+        };
+        let mut rt = Runtime::new(
+            state,
+            |state, _| {
+                plugin_panel_tab(
+                    state,
+                    "local-example",
+                    "links",
+                    PluginPalette::new(crate::theme::theme(true)),
+                )
+            },
+            (640.0, 480.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.click("root-docs");
+        rt.update(|state, tx| {
+            for url in [
+                "http://example.com",
+                "mailto:user@example.com",
+                "file:///tmp",
+            ] {
+                crate::sidebar_actions::open_plugin_link(state, tx, url);
+            }
+        });
+        rt.frame(0.0);
+        let docs = if live {
+            // Rune normalizes the scheme before sending the system request.
+            "https://Example.com/docs"
+        } else {
+            "HTTPS://Example.com/docs"
+        };
+        let urls = [docs, "http://example.com"];
+        if live {
+            // Headless Rune captures system requests without starting a browser.
+            assert_eq!(rt.take_url_requests(), urls);
+        } else {
+            assert!(rt.take_url_requests().is_empty());
+            assert_eq!(
+                rt.state.outgoing_actions,
+                urls.map(|url| MockOutgoingAction::ExternalUrlRequested {
+                    url: url.to_owned()
+                })
+            );
+        }
+    }
 }
 
 /// Links in a reply: https links ask for the browser and file paths for the editor (mock mode
@@ -3114,6 +3574,50 @@ fn running_fork_omits_both_boundaries_and_unlocks_on_error() {
 }
 
 #[test]
+fn past_turn_stats_survive_older_page_refolding_and_a_short_resume_tail() {
+    use crate::timeline::{StreamItem, present};
+
+    let mut state = live_agent_state();
+    let id = "agent-claude";
+    let metrics = vec![paseo_protocol::AgentMetric {
+        label: "Model".into(),
+        value: "persisted".into(),
+        tone: None,
+    }];
+    let mut tail = daemon_row("e", 3);
+    tail.turn_id = Some("new".into());
+    let mut first = daemon_chunk("e", 1, "reply", "hel");
+    let mut last = daemon_chunk("e", 2, "reply", "lo");
+    first.turn_id = Some("old".into());
+    last.turn_id = Some("old".into());
+    last.turn_metrics = metrics.clone();
+    let check = |state: &State| {
+        let rows = &state.selected_agent().unwrap().timeline;
+        let footers: Vec<_> = present(rows, false)
+            .into_iter()
+            .filter_map(|item| match item {
+                StreamItem::Footer(footer) => Some(footer),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(footers.len(), 2);
+        assert_eq!(footers[0].copy_text.as_deref(), Some("hello"));
+        assert_eq!(footers[0].metrics, metrics);
+        assert!(footers[1].metrics.is_empty());
+    };
+
+    state.merge_live_agent_history(id, vec![tail.clone()], false);
+    state.merge_live_agent_history(id, vec![first.clone(), last.clone()], true);
+    check(&state);
+
+    state.clear_live_agent_timeline(id, Some("e"), Some(3));
+    state.merge_live_agent_history(id, vec![tail], false);
+    last.turn_metrics.clear();
+    state.merge_live_agent_history(id, vec![first, last], true);
+    check(&state);
+}
+
+#[test]
 fn completion_before_history_survives_a_same_epoch_resume_reset_only() {
     let mut state = live_agent_state();
     let metrics = vec![paseo_protocol::AgentMetric {
@@ -3124,19 +3628,19 @@ fn completion_before_history_survives_a_same_epoch_resume_reset_only() {
     state.complete_turn_metrics("agent-claude".into(), Some("turn".into()), metrics.clone());
     let mut row = daemon_row("e", 7);
     row.turn_id = Some("turn".into());
-    state.merge_live_agent_history("agent-claude", vec![row.clone()]);
+    state.merge_live_agent_history("agent-claude", vec![row.clone()], false);
     assert_eq!(
         state.selected_agent().unwrap().timeline[0].turn_metrics,
         metrics
     );
     state.clear_live_agent_timeline("agent-claude", Some("e"), Some(7));
-    state.merge_live_agent_history("agent-claude", vec![row]);
+    state.merge_live_agent_history("agent-claude", vec![row], false);
     assert_eq!(
         state.selected_agent().unwrap().timeline[0].turn_metrics,
         metrics
     );
     state.clear_live_agent_timeline("agent-claude", Some("other"), None);
-    state.merge_live_agent_history("agent-claude", vec![daemon_row("other", 7)]);
+    state.merge_live_agent_history("agent-claude", vec![daemon_row("other", 7)], false);
     assert!(
         state.selected_agent().unwrap().timeline[0]
             .turn_metrics
@@ -3338,6 +3842,207 @@ fn renaming_another_tab_blocks_close_and_focus_shortcuts() {
     assert!(!rt.state.focus_mode());
 }
 
+#[test]
+fn plugin_execution_decisions_survive_restart_and_are_scoped_to_each_host() {
+    use crate::preferences::PreferenceStore;
+
+    let home = tempfile::tempdir().unwrap();
+    let path = PreferenceStore::default_path(home.path());
+    let mut prefs = PreferenceStore::load(path.clone());
+    assert_eq!(prefs.plugin_approval("a", "counter"), None);
+    prefs.set_plugin_approval("a", "counter", Some(true));
+    prefs.set_plugin_approval("b", "counter", Some(false));
+    prefs.set_plugin_approval("a", "notes", Some(false));
+
+    let mut prefs = PreferenceStore::load(path.clone());
+    assert_eq!(prefs.plugin_approval("a", "counter"), Some(true));
+    assert_eq!(prefs.plugin_approval("b", "counter"), Some(false));
+    assert_eq!(prefs.plugin_approval("a", "notes"), Some(false));
+    assert_eq!(prefs.plugin_approval("b", "notes"), None);
+    assert_eq!(prefs.approved_plugin_ids("a"), ["counter".into()].into());
+    assert!(prefs.approved_plugin_ids("b").is_empty());
+
+    prefs.set_plugin_approval("a", "counter", None);
+    let prefs = PreferenceStore::load(path);
+    assert_eq!(prefs.plugin_approval("a", "counter"), None);
+    assert_eq!(prefs.plugin_approval("b", "counter"), Some(false));
+    assert_eq!(prefs.plugin_approval("a", "notes"), Some(false));
+}
+
+#[test]
+fn discover_only_marks_the_installed_registry_listing() {
+    use crate::state::{PluginRegistryEntry, PluginTab};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.plugins[0].registry_id = Some("listing".into());
+    state.plugin_registry = Some(
+        ["listing", &state.plugins[0].id]
+            .into_iter()
+            .map(|id| PluginRegistryEntry {
+                id: id.into(),
+                title: id.into(),
+                description: String::new(),
+                source: state.plugins[0].source.clone(),
+            })
+            .collect(),
+    );
+    state.set_plugin_tab(PluginTab::Discover);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for label in ["listing · インストール済み", "local-example · インストール"] {
+        assert!(elements.iter().any(|e| e.label.as_deref() == Some(label)));
+    }
+}
+
+#[test]
+fn plugin_gallery_filters_both_tabs_with_the_same_search_field() {
+    use crate::state::{PluginRegistryEntry, PluginTab};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state
+        .plugin_descriptions
+        .insert("scratch-notes".into(), "Markdown editor".into());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(rt.state.plugin_tab, PluginTab::Installed);
+    assert!(rt.find("plugin-select-local-example").is_some());
+    rt.click("plugin-search");
+    type_text(&mut rt, "MARKdown");
+    assert!(rt.find("plugin-select-local-example").is_none());
+    assert!(rt.find("plugin-select-scratch-notes").is_some());
+    rt.click("segment1");
+    assert_eq!(rt.state.plugin_tab, PluginTab::Discover);
+    assert!(rt.find("plugin-registry-unavailable").is_some());
+    assert!(rt.find("plugin-install-folder").is_some());
+    assert!(rt.find("plugin-select-scratch-notes").is_none());
+    rt.update(|state, _| {
+        state.plugin_registry = Some(vec![
+            PluginRegistryEntry {
+                id: "preview".into(),
+                title: "Viewer".into(),
+                description: "Markdown preview".into(),
+                source: "preview".into(),
+            },
+            PluginRegistryEntry {
+                id: "timer".into(),
+                title: "Clock".into(),
+                description: "Track elapsed time".into(),
+                source: "timer".into(),
+            },
+        ]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("plugin-install-preview").is_some());
+    assert!(rt.find("plugin-install-timer").is_none());
+    rt.click("segment0");
+    assert_eq!(rt.state.plugin_tab, PluginTab::Installed);
+    for query in ["LOCAL-EX", "Local Ex"] {
+        rt.update(|state, _| state.plugin_search = TextEdit::new(query));
+        rt.frame(0.0);
+        assert!(rt.find("plugin-select-local-example").is_some());
+        assert!(rt.find("plugin-select-scratch-notes").is_none());
+    }
+}
+
+#[test]
+fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_host() {
+    use crate::state::{ConnectionStatus, ServerInfoView};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.server_info = Some(ServerInfoView {
+        server_id: "test-host".into(),
+        hostname: None,
+        version: None,
+        features: Default::default(),
+    });
+    state.client_plugins.insert("local-example".into());
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("plugin-global-toggle").is_none());
+    assert!(rt.find("plugin-deny-local-example").is_some());
+    rt.click("plugin-allow-local-example");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed })
+            if server_id == "test-host" && allowed.contains("local-example")
+    ));
+    rt.click("plugin-deny-local-example");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed })
+            if server_id == "test-host" && allowed.is_empty()
+    ));
+    rt.click("plugin-remove-local-example");
+    rt.click("plugin-remove-cancel");
+    assert!(received.try_recv().is_err());
+    rt.click("plugin-remove-local-example");
+    assert!(received.try_recv().is_err());
+    rt.click("plugin-remove-confirm");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::RemovePlugin { plugin_id }) if plugin_id == "local-example"
+    ));
+}
+
+#[test]
+fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.selected_workspace.clear();
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut snapshots = state.plugin_runtime_snapshots.clone();
+    let screen = &mut snapshots[0].panels[0];
+    screen.location = "settings".into();
+    screen.locations = vec![screen.location.clone()];
+    screen.workspace_id.clear();
+    state.replace_plugin_runtime_snapshots(snapshots.clone());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("plugin-settings-local-example").is_some());
+    assert!(rt.find("plugin-settings-tabs").is_none());
+    let mounted = || {
+        received
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(
+                    open_panels
+                        .into_iter()
+                        .find(|p| p.2 == "settings")
+                        .map(|p| p.1),
+                ),
+                _ => None,
+            })
+            .last()
+            .unwrap()
+    };
+    assert_eq!(mounted().as_deref(), Some("counter"));
+    let mut second = snapshots[0].panels[0].clone();
+    second.panel_id = "advanced".into();
+    second.title = "Advanced".into();
+    second.tree = None;
+    snapshots[0].panels.push(second);
+    rt.update(move |state, _| state.replace_plugin_runtime_snapshots(snapshots.clone()));
+    rt.frame(0.1);
+    assert!(rt.find("plugin-settings-tabs").is_some());
+    rt.click("plugin-settings-tab-advanced");
+    assert_eq!(mounted().as_deref(), Some("advanced"));
+    rt.update(|state, _| crate::sidebar_actions::open_workspace(state, "workspace"));
+    assert_eq!(mounted(), None);
+}
+
 mod permission_cards {
     use super::*;
     use serde_json::{Value, json};
@@ -3535,4 +4240,120 @@ mod permission_cards {
             json!({"behavior":"deny","message":"Dismissed by user"})
         );
     }
+}
+
+#[test]
+fn timeline_jump_reuses_loaded_ranges_and_rejects_superseded_windows() {
+    use crate::bridge::TimelineWindow;
+    use paseo_protocol::AgentTimelineCursor;
+
+    let id = "agent-claude";
+    let cursor = |seq| AgentTimelineCursor {
+        epoch: "a".into(),
+        seq,
+    };
+    let window = |first, last| TimelineWindow {
+        entries: daemon_rows("a", first..=last),
+        start_cursor: cursor(first),
+        end_cursor: cursor(last),
+        has_older: first > 1,
+    };
+    let mut state = live_agent_state();
+    let (commands, sent) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut tail = daemon_rows("a", 81..=90);
+    let at = tail.last_mut().unwrap().position.as_mut().unwrap();
+    at.seq_end = 95;
+    at.covers = vec![(90, 91), (94, 95)];
+    state.merge_live_agent_history(id, tail, false);
+    assert!(
+        state
+            .timeline_pages
+            .get_mut(id)
+            .unwrap()
+            .finish(None, Some(cursor(81)), true)
+    );
+    let mut rt = runtime(state);
+    rt.update(|state, tx| state.reveal_timeline_seq(94, tx));
+    assert!(sent.try_recv().is_err());
+    let jump = |rt: &mut Runtime<State>, seq| {
+        rt.update(|state, tx| state.reveal_timeline_seq(seq, tx));
+        let BridgeCommand::FetchTimelineWindow {
+            request_id,
+            cursor: at,
+            ..
+        } = sent.try_recv().unwrap()
+        else {
+            panic!("expected jump")
+        };
+        assert_eq!(at, cursor(seq + 21));
+        request_id
+    };
+    let first = jump(&mut rt, 50);
+    let second = jump(&mut rt, 20);
+    rt.update(|state, tx| state.finish_window(id, first, Ok(window(31, 70)), tx));
+    assert_eq!(
+        agent_timeline_seqs(&rt.state),
+        (81..=90).collect::<Vec<_>>()
+    );
+    rt.update(|state, tx| state.finish_window(id, second, Ok(window(1, 40)), tx));
+    assert_eq!(rt.state.timeline_pages[id].gaps().next(), Some(81));
+    rt.state.append_live_agent_entry(id, daemon_row("a", 96));
+    assert!(!rt.state.load_older_timeline());
+    assert!(rt.state.load_timeline_before(81));
+    let BridgeCommand::FetchOlderTimeline {
+        request_id,
+        cursor: at,
+        ..
+    } = sent.try_recv().unwrap()
+    else {
+        panic!("expected gap page")
+    };
+    assert_eq!(at, cursor(81));
+    let page = rt.state.timeline_pages.get_mut(id).unwrap();
+    assert!(page.finish(Some(request_id), Some(cursor(41)), true));
+    assert_eq!(page.gaps().next(), None);
+    assert_eq!(page.start_cursor, Some(cursor(1)));
+    assert!(!page.has_older);
+    rt.state
+        .merge_live_agent_history(id, daemon_rows("a", 41..=80), true);
+    assert_eq!(
+        agent_timeline_seqs(&rt.state),
+        (1..=90).chain([96]).collect::<Vec<_>>()
+    );
+
+    let stale = jump(&mut rt, 93);
+    rt.state.clear_live_agent_timeline(id, Some("b"), None);
+    rt.update(|state, tx| state.finish_window(id, stale, Ok(window(81, 96)), tx));
+    assert!(agent_timeline_seqs(&rt.state).is_empty());
+}
+
+#[test]
+fn find_reveals_intermediate_replies_and_thinking_inside_completed_turns() {
+    let mut state = State::default();
+    state.settings.auto_expand_reasoning = true;
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    assert!(rt.find("timeline-entry-entry-1-intro").is_none());
+    assert!(rt.find("entry-1-thought-detail").is_none());
+    rt.update(|state, tx| state.center_entry("entry-1-intro", true, tx));
+    rt.frame(0.);
+    assert!(rt.find("timeline-entry-entry-1-intro").is_some());
+    assert!(rt.find("entry-1-thought-detail").is_some());
+}
+
+#[test]
+fn timeline_jump_expands_reasoning_inside_folded_work() {
+    let mut state = live_agent_state();
+    state.settings.auto_expand_reasoning = false;
+    let mut rows = daemon_rows("a", 1..=2);
+    rows[0].kind = TimelineKind::Tool;
+    rows[1].kind = TimelineKind::Reasoning;
+    state.merge_live_agent_history("agent-claude", rows, false);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    assert!(rt.find("timeline-entry-agent-claude-a-2").is_none());
+    rt.update(|state, tx| state.reveal_timeline_seq(2, tx));
+    rt.frame(0.);
+    assert!(rt.find("agent-claude-a-2-detail").is_some());
 }

@@ -23,11 +23,12 @@ pub(crate) type SceneEntry = (&'static str, SceneMutator);
 pub(crate) type SceneTable = &'static [SceneEntry];
 
 pub(crate) fn default_scene(state: &mut State) {
+    crate::locale_time::set_fixed_locale_for_tests();
     *state = State::default();
 }
 
 pub(crate) fn session_streaming_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     let workspace_id = state.selected_workspace.clone();
     let agent_id = state.selected_agent.clone();
     state.append_selected_entry(
@@ -46,7 +47,7 @@ pub(crate) fn session_streaming_scene(state: &mut State) {
 
 /// The composer with a typed prompt, a pasted image and an uploaded file.
 pub(crate) fn composer_attachments_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     let key = ComposerDraftKey::new(&state.selected_workspace, &state.selected_agent);
     state
         .selected_composer_mut()
@@ -94,12 +95,12 @@ pub(crate) fn composer_attachments_scene(state: &mut State) {
 
 /// The composer's model selector open above it.
 pub(crate) fn model_menu_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     state.open_menu = Some(ShellMenu::ComposerModel);
 }
 
 pub(crate) fn pending_permission_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     let request = sample_permission(state);
     let workspace_id = request.workspace_id.clone();
     let agent_id = request.agent_id.clone();
@@ -109,7 +110,7 @@ pub(crate) fn pending_permission_scene(state: &mut State) {
 }
 
 pub(crate) fn plugin_counter_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     state.counter = PluginCounterState {
         value: 7,
         handled_by: Some("mock UI state (no daemon RPC)".to_owned()),
@@ -130,16 +131,30 @@ pub(crate) fn plugin_counter_scene(state: &mut State) {
 
 /// The Settings page as the sidebar gear opens it, on 一般.
 pub(crate) fn settings_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     open_settings(state);
+}
+
+fn setup_counter_approval(state: &mut State) {
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "headless-plugin-server".to_owned(),
+        hostname: None,
+        version: None,
+        features: Default::default(),
+    });
+    state
+        .client_plugins
+        .insert(MOCK_COUNTER_PLUGIN_ID.to_owned());
 }
 
 /// Settings → プラグイン with a second plugin that failed to load, and a log tail for the
 /// selected plugin.
 pub(crate) fn settings_plugins_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
+    setup_counter_approval(state);
     state.plugins.push(PluginInstallation {
         id: "scratch-notes".to_owned(),
+        registry_id: None,
         title: "Scratch notes".to_owned(),
         version: "1.0.0".to_owned(),
         source: "plugins/scratch-notes".to_owned(),
@@ -176,7 +191,7 @@ pub(crate) fn settings_plugins_scene(state: &mut State) {
 }
 
 pub(crate) fn disconnected_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     state.connection = ConnectionStatus::Disconnected {
         reason: "daemon socket unavailable (mock)".to_owned(),
     };
@@ -187,7 +202,7 @@ pub(crate) fn disconnected_scene(state: &mut State) {
 }
 
 pub(crate) fn visible_error_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     state.visible_error = Some(VisibleError {
         title: "Plugin action unavailable".to_owned(),
         message: "The mock UI recorded a recoverable plugin settings error without contacting a plugin host.".to_owned(),
@@ -277,21 +292,26 @@ pub(crate) fn live_counter_tree(revision: u64, value: u32, handler_id: u64) -> N
 }
 
 pub(crate) fn live_plugin_panel_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     state.live_mode = true;
     state.connection = ConnectionStatus::Disconnected {
         reason: "headless neutral-tree fixture; no daemon is running".to_owned(),
     };
+    setup_counter_approval(state);
+    state.set_plugin_approval(MOCK_COUNTER_PLUGIN_ID, true);
     let workspace_id = state.selected_workspace.clone();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
         plugin_id: "local-example".to_owned(),
         error: None,
         last_shutdown_cleanup_invoked: false,
         panels: vec![PluginWorkspacePanelSnapshot {
+            locations: vec!["workspace".into()],
+            location: "workspace".into(),
             plugin_id: "local-example".to_owned(),
             panel_id: "counter".to_owned(),
             workspace_id,
             title: "Plugin counter".to_owned(),
+            icon: None,
             tree: Some(live_counter_tree(1, 0, 1)),
             error: None,
         }],
@@ -304,7 +324,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
 
 /// 履歴 beside the sidebar, read from the mock agents.
 pub(crate) fn history_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     crate::sidebar_actions::open_history(state);
     state.history_controls.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
     state.history_controls.offset_minutes = 0;
@@ -341,7 +361,7 @@ pub(crate) fn history_scene(state: &mut State) {
 
 /// The 検索 overlay (⌘K) over the default shell.
 pub(crate) fn command_center_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     crate::sidebar_actions::toggle_command_center(state);
 }
 
@@ -349,7 +369,8 @@ pub(crate) fn command_center_scene(state: &mut State) {
 /// expanded into its calls and the first edit's diff open (the reply after them is left out,
 /// so the rows are on screen).
 pub(crate) fn timeline_tools_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
+    state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseToolCalls;
     let workspace_id = state.selected_workspace.clone();
     let agent_id = state.selected_agent.clone();
     if let Some(agent) = state.agent_mut(&workspace_id, &agent_id) {
@@ -362,7 +383,8 @@ pub(crate) fn timeline_tools_scene(state: &mut State) {
 /// A collapsed thought inside the open read group and a standalone thought
 /// expanded far enough to show plain text wrapping across lines.
 pub(crate) fn timeline_thinking_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
+    state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseToolCalls;
     let workspace_id = state.selected_workspace.clone();
     let agent_id = state.selected_agent.clone();
     if let Some(agent) = state.agent_mut(&workspace_id, &agent_id) {
@@ -394,9 +416,64 @@ pub(crate) fn timeline_thinking_scene(state: &mut State) {
     crate::state::toggle_timeline_row(state, "thought-check");
 }
 
+/// A short final answer keeps the entire folded turn and its footer in view.
+fn timeline_collapsed_turn_scene(state: &mut State) {
+    default_scene(state);
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    let rows = &mut state.agent_mut(&workspace, &agent).unwrap().timeline;
+    for row in rows.iter_mut() {
+        row.turn_id = Some("bookmarks-fix".into());
+    }
+    rows.last_mut().unwrap().body =
+        "ドメインを含めて `author.acct` を比較するよう修正しました。テストは全6件通過しました。"
+            .into();
+}
+
+fn timeline_long_prompt_scene(state: &mut State) {
+    default_scene(state);
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    let rows = &mut state.agent_mut(&workspace, &agent).unwrap().timeline;
+    rows.truncate(1);
+    rows[0].body = "ブックマーク検索の回帰テストを追加してください。
+次のケースをそれぞれ確認したいです。
+
+アカウント指定
+・ローカルのユーザー名
+・リモートのユーザー名とドメイン
+・先頭に @ を付けた場合
+・同名のユーザーが複数のドメインにいる場合
+
+日付指定
+・開始日だけを指定
+・終了日だけを指定
+・開始日と終了日が同じ
+・日付とアカウントを同時に指定
+
+最後にテスト結果をまとめてください。"
+        .into();
+}
+
+/// The other agent in this workspace has a newer live title than the one sent.
+fn timeline_peer_message_scene(state: &mut State) {
+    default_scene(state);
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    let rows = &mut state.agent_mut(&workspace, &agent).unwrap().timeline;
+    rows.retain(|row| matches!(row.id.as_str(), "entry-1" | "entry-2"));
+    rows[0].sender = Some(
+        serde_json::from_value(json!({"id": "agent-review", "title": "Review"}))
+            .expect("valid mock peer sender"),
+    );
+    rows[0].body = "別ドメインの同名ユーザーが混ざらないことも確認してください。".into();
+    rows[1].body =
+        "同名ユーザーのテストを追加しました。指定したドメインの投稿だけが返ります。".into();
+}
+
 /// The default turn with its provider-reported metrics and the stats card open.
 pub(crate) fn turn_stats_scene(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     let workspace_id = state.selected_workspace.clone();
     let agent_id = state.selected_agent.clone();
     if let Some(reply) = state
@@ -426,27 +503,126 @@ pub(crate) fn turn_stats_scene(state: &mut State) {
 }
 
 fn sidebar_row_menu(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     crate::sidebar_actions::open_row_menu(state, "ws-paseo", None);
     crate::sidebar_labels::scene(state, "ws-paseo", false);
 }
 
 fn sidebar_label_create(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     crate::sidebar_actions::open_row_menu(state, "ws-paseo", None);
     crate::sidebar_labels::scene(state, "ws-paseo", true);
 }
 
 fn sidebar_selection(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     crate::sidebar_labels::scene(state, "ws-paseo", false);
     crate::sidebar_archive::press(state, "ws-paseo", true);
     crate::sidebar_archive::press(state, "ws-plugins", false);
 }
 
 fn archive_confirm(state: &mut State) {
-    *state = State::default();
+    default_scene(state);
     crate::sidebar_archive::scene(state);
+}
+
+#[cfg(test)]
+pub(crate) fn markdown_reply_scene(state: &mut State) {
+    default_scene(state);
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    if let Some(agent) = state.agent_mut(&workspace, &agent) {
+        agent.timeline = vec![TimelineEntry {
+            id: "markdown-reply".into(),
+            kind: TimelineKind::Assistant,
+            title: "Assistant".into(),
+            body: r"# 集計レポート
+## 処理の流れ
+### 入力
+#### 集計
+##### 出力
+###### 補足
+
+- データ
+  - 日別
+    - 件数
+
+| 日 | 件数 |
+| --- | ---: |
+| 月 | 2 |
+| 火 | 4 |
+| 水 | 6 |
+
+> `count` の平均は [`mean`](https://example.org/mean) で求めます。
+
+```mermaid
+flowchart LR
+    A[Input] --> B[Mean] --> C[Output]
+```
+
+$$
+\frac{2+4+6}{3}=4
+$$"
+            .into(),
+            ..TimelineEntry::default()
+        }];
+    }
+}
+
+fn history_error_scene(state: &mut State) {
+    default_scene(state);
+    state
+        .timeline_pages
+        .entry(state.selected_agent.clone())
+        .or_default()
+        .load = crate::state::TimelineLoad::Failed;
+}
+
+fn history_loading_scene(state: &mut State) {
+    default_scene(state);
+    let id = state.selected_agent.clone();
+    if let Some(agent) = state.agent_mut(&state.selected_workspace.clone(), &id) {
+        agent.timeline.clear();
+    }
+    state.timeline_pages.entry(id).or_default().load = crate::state::TimelineLoad::Loading;
+}
+
+fn scroll_to_bottom_scene(state: &mut State) {
+    default_scene(state);
+    state
+        .timeline_pages
+        .entry(state.selected_agent.clone())
+        .or_default()
+        .away = true;
+}
+
+fn timeline_find_scene(state: &mut State) {
+    default_scene(state);
+    let id = state.selected_agent.clone();
+    let agent = state
+        .agent_mut(&state.selected_workspace.clone(), &id)
+        .unwrap();
+    agent.timeline.last_mut().unwrap().body = "ブックマークの **アカウント条件** を修正しました。\n\n- フィルタに指定されたアカウントだけを返します。\n- アカウントが未指定の場合は全件を返します。".into();
+    state.find_scene("アカウント");
+}
+
+fn timeline_outline_scene(state: &mut State) {
+    default_scene(state);
+    let id = state.selected_agent.clone();
+    let page = state.timeline_pages.entry(id).or_default();
+    page.prompts = (1..=12)
+        .map(|seq| paseo_protocol::AgentTimelinePrompt {
+            seq,
+            timestamp: String::new(),
+            preview: if seq == 2 {
+                "ブックマークの検索条件にアカウントと日付のフィルタを追加してください。".into()
+            } else {
+                format!("検索条件の確認 {seq}")
+            },
+        })
+        .collect();
+    page.outline.size = [960.0, 580.0];
+    page.outline.hovered = Some(2);
 }
 
 fn commit_dialog(state: &mut State) {
@@ -627,8 +803,16 @@ fn workspace_scripts_scene(state: &mut State) {
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
+    ("timeline-history-error", history_error_scene),
+    ("timeline-initial-loading", history_loading_scene),
+    ("timeline-scroll-to-bottom", scroll_to_bottom_scene),
+    ("timeline-find", timeline_find_scene),
+    ("timeline-outline", timeline_outline_scene),
     ("timeline-tools", timeline_tools_scene),
     ("timeline-thinking", timeline_thinking_scene),
+    ("timeline-collapsed-turn", timeline_collapsed_turn_scene),
+    ("timeline-long-prompt", timeline_long_prompt_scene),
+    ("timeline-peer-message", timeline_peer_message_scene),
     ("turn-stats", turn_stats_scene),
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
@@ -636,7 +820,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("disconnected", disconnected_scene),
     ("visible-error", visible_error_scene),
     ("onboarding", |state| {
-        *state = State::default();
+        default_scene(state);
         state.projects.clear();
         state.onboarding = crate::state::Onboarding::Appearance;
     }),

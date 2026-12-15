@@ -24,19 +24,22 @@ use paseo_core::{
 use paseo_daemon::{
     DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations, start_daemon_with_integrations,
 };
-use paseo_plugin_ui::{HostCallError, HostCompletion, PluginAgent};
+use paseo_plugin_ui::{
+    HostCallError, HostCompletion, PluginAgent, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent,
+};
 use paseo_protocol::workspace::{WorkspaceDescriptor, WorkspaceProjectDescriptor};
 use paseo_protocol::{
     AgentMetric, AgentPermissionResponse, AgentSnapshot, AgentStreamEvent, AgentTimelineCursor,
-    AgentTimelineDirection, AgentTimelineItem, AgentTimelineProjection, AgentUpdatePayload,
-    FetchAgentTimelineRequestPayload, FetchAgentTimelineResponsePayload, FetchAgentsRequestPayload,
-    FetchWorkspacesRequestPayload, PluginCatalogCachedClientBundle, PluginCatalogEntry,
-    PluginCatalogGetRequestPayload, PluginIdRequestPayload, PluginListItem as DaemonPluginListItem,
-    PluginListRequestPayload, PluginLogStream as DaemonPluginLogStream,
-    PluginLogsGetRequestPayload, PluginRpcInvokeRequestPayload, PluginSourceIdentity,
+    AgentTimelineDirection, AgentTimelineItem, AgentTimelineListPromptsResponsePayload,
+    AgentTimelineSearchResponsePayload, AgentUpdatePayload, FetchAgentTimelineResponsePayload,
+    FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, PluginCatalogCachedClientBundle,
+    PluginCatalogEntry, PluginCatalogGetRequestPayload, PluginIdRequestPayload,
+    PluginListItem as DaemonPluginListItem, PluginListRequestPayload,
+    PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload, PluginSourceIdentity,
     PluginStatus as DaemonPluginStatus, ProjectPlacement, ProjectUpdatePayload,
     SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, SubscribeRequest,
-    TextAttachment, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
+    TextAttachment, TimelineFreshness, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
 };
 use paseo_protocol::{CompactionStatus, CompactionTrigger, NotificationLevel};
 use serde_json::Value;
@@ -65,6 +68,7 @@ use crate::timeline::{
 
 mod add_project;
 pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
+mod navigation;
 mod setup;
 pub use setup::{SetupCommand, SetupUpdate};
 mod tracks;
@@ -88,13 +92,14 @@ const DIRECTORY_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const DIRECTORY_RETRY_MAX: Duration = Duration::from_secs(5);
 /// Rows read for a selected agent's timeline (upstream CLI `logs` reads at most 200).
 const TIMELINE_HISTORY_LIMIT: u64 = 200;
+const OLDER_PAGE_LIMIT: u64 = 40;
 /// Forward pages a catch-up reads before it gives up on the shown rows: as many rows as the
 /// desktop keeps of a timeline (`TIMELINE_HISTORY_LIMIT` each, 1,000 in all).
 const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
 /// Session events the desktop renders, owned through
 /// `session.events.set_subscription.request` (a subset of upstream's
 /// `session-context.tsx` set). A modern daemon delivers them only through it.
-const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 7] = [
+const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 10] = [
     // Upstream's directory sync observes `project.update` (renames, adds and removals of
     // projects, including those without workspaces).
     SessionEventSubscription::ProjectUpdate,
@@ -103,6 +108,9 @@ const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 7] = [
     SessionEventSubscription::AgentPermissionResolved,
     SessionEventSubscription::AgentAttentionRequired,
     SessionEventSubscription::StatusUsageReportChanged,
+    SessionEventSubscription::StatusPluginCatalogChanged,
+    SessionEventSubscription::StatusPluginSettingsChanged,
+    SessionEventSubscription::StatusDaemonConfigChanged,
     SessionEventSubscription::ActivityLog,
 ];
 /// How often the footer's usage is read again (upstream `USAGE_POLL_INTERVAL_MS`).
@@ -158,6 +166,12 @@ pub enum ProjectAction {
     Rename(Option<String>),
     SetIcon(paseo_protocol::ProjectIconSource),
     GetIcon,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginInstallSource {
+    Registry(String),
+    Directory(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -415,6 +429,29 @@ pub enum BridgeCommand {
     SelectAgent {
         agent_id: String,
     },
+    FetchOlderTimeline {
+        agent_id: String,
+        cursor: AgentTimelineCursor,
+        request_id: u64,
+    },
+    FetchTimelineWindow {
+        agent_id: String,
+        cursor: AgentTimelineCursor,
+        request_id: u64,
+    },
+    SearchTimeline {
+        agent_id: String,
+        query: String,
+        cursor: Option<u64>,
+        request_id: u64,
+    },
+    ListTimelinePrompts {
+        agent_id: String,
+        request_id: u64,
+    },
+    RetryTimeline {
+        agent_id: String,
+    },
     /// No agent is selected any more; its timeline subscription is dropped.
     DeselectAgent,
     /// Send a text-only prompt to an existing agent under a fresh message id. A shorthand for
@@ -434,6 +471,21 @@ pub enum BridgeCommand {
         permission_id: String,
         response: AgentPermissionResponse,
     },
+    RefreshPlugins,
+    InstallPlugin {
+        source: PluginInstallSource,
+        enable_first: bool,
+    },
+    RemovePlugin {
+        plugin_id: String,
+    },
+    SetPluginsEnabled {
+        enabled: bool,
+    },
+    SetPluginApprovals {
+        server_id: String,
+        allowed: BTreeSet<String>,
+    },
     /// Enable one installed plugin after an explicit user action.
     EnablePlugin {
         plugin_id: String,
@@ -452,8 +504,10 @@ pub enum BridgeCommand {
     },
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
+        host_label: String,
         workspace_id: String,
         workspace_name: String,
+        open_panels: BTreeSet<(String, String, String)>,
     },
     /// Dispatch one press against an exact previously rendered plugin tree revision.
     DispatchPluginUiEvent {
@@ -570,6 +624,23 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("SelectAgent")
                 .field("agent_id", agent_id)
                 .finish(),
+            Self::FetchOlderTimeline {
+                agent_id,
+                cursor,
+                request_id,
+            } => formatter
+                .debug_struct("FetchOlderTimeline")
+                .field("agent_id", agent_id)
+                .field("cursor", cursor)
+                .field("request_id", request_id)
+                .finish(),
+            Self::FetchTimelineWindow { .. } => formatter.write_str("FetchTimelineWindow"),
+            Self::SearchTimeline { .. } => formatter.write_str("SearchTimeline"),
+            Self::ListTimelinePrompts { .. } => formatter.write_str("ListTimelinePrompts"),
+            Self::RetryTimeline { agent_id } => formatter
+                .debug_tuple("RetryTimeline")
+                .field(agent_id)
+                .finish(),
             Self::DeselectAgent => formatter.write_str("DeselectAgent"),
             Self::SendPrompt { agent_id, .. } => formatter
                 .debug_struct("SendPrompt")
@@ -589,6 +660,17 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("agent_id", agent_id)
                 .field("permission_id", permission_id)
                 .finish_non_exhaustive(),
+            Self::RefreshPlugins => formatter.write_str("RefreshPlugins"),
+            Self::InstallPlugin { .. } => formatter.write_str("InstallPlugin"),
+            Self::RemovePlugin { plugin_id } => formatter
+                .debug_tuple("RemovePlugin")
+                .field(plugin_id)
+                .finish(),
+            Self::SetPluginsEnabled { enabled } => formatter
+                .debug_tuple("SetPluginsEnabled")
+                .field(enabled)
+                .finish(),
+            Self::SetPluginApprovals { .. } => formatter.write_str("SetPluginApprovals"),
             Self::EnablePlugin { plugin_id } => formatter
                 .debug_struct("EnablePlugin")
                 .field("plugin_id", plugin_id)
@@ -728,6 +810,30 @@ impl std::fmt::Debug for BridgeCommand {
     }
 }
 
+/// Read snapshots are distinct from mutation acknowledgments so a background
+/// refresh cannot complete an unrelated pending install or toggle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PluginGalleryUpdate {
+    Config(Option<bool>),
+    Registry(Option<Vec<crate::state::PluginRegistryEntry>>),
+    Descriptions(BTreeMap<String, String>),
+    Clients(BTreeSet<String>),
+    Enabled(bool),
+    Installed,
+    Removed(String),
+    Failed(String),
+    LoadFailed(String),
+}
+
+/// A detached jump page. Neither cursor changes the live subscription's resume point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelineWindow {
+    pub entries: Vec<TimelineEntry>,
+    pub start_cursor: AgentTimelineCursor,
+    pub end_cursor: AgentTimelineCursor,
+    pub has_older: bool,
+}
+
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
@@ -784,6 +890,35 @@ pub enum BridgeEvent {
     AgentTimelineHistory {
         agent_id: String,
         entries: Vec<TimelineEntry>,
+        start_cursor: Option<AgentTimelineCursor>,
+        has_older: bool,
+        older_request: Option<u64>,
+    },
+    TimelineWindowFinished {
+        agent_id: String,
+        request_id: u64,
+        result: Result<TimelineWindow, String>,
+    },
+    TimelineSearchFinished {
+        agent_id: String,
+        request_id: u64,
+        /// `Ok(None)` only for hosts that do not recognize the search RPC.
+        result: Result<Option<AgentTimelineSearchResponsePayload>, String>,
+    },
+    TimelinePromptsFinished {
+        agent_id: String,
+        request_id: u64,
+        result: Option<AgentTimelineListPromptsResponsePayload>,
+    },
+    AgentTimelineLoading {
+        agent_id: String,
+    },
+    AgentTimelineCurrent {
+        agent_id: String,
+    },
+    AgentTimelineFailed {
+        agent_id: String,
+        older_request: Option<u64>,
     },
     /// One live agent timeline item received after the directory subscription is active.
     AgentTimeline {
@@ -825,6 +960,7 @@ pub enum BridgeEvent {
         agent_id: String,
         permission_id: String,
     },
+    PluginGallery(PluginGalleryUpdate),
     /// Full installed-plugin projection for the settings list. Consumers replace their list.
     PluginList {
         plugins: Vec<PluginInstallation>,
@@ -847,6 +983,13 @@ pub enum BridgeEvent {
         message: String,
     },
     /// Owned UI-safe projection for all live plugin client runtimes and workspace panels.
+    OpenPluginPanel {
+        plugin_id: String,
+        panel_id: String,
+        workspace_id: Option<String>,
+        agent_id: Option<String>,
+        location: String,
+    },
     PluginPanelsUpdated {
         plugins: Vec<PluginRuntimeSnapshot>,
     },
@@ -1498,10 +1641,21 @@ struct LiveSubscriptions {
     events_enabled: bool,
     timeline_current: Option<LiveSubscription>,
     timeline_pending: Option<PendingSubscription>,
+    /// Bound to the pending subscription, never shared with a superseding request.
+    checking: Option<(u64, AgentTimelineCursor)>,
+    confirmed: Option<ConfirmedTimeline>,
     events_pending: Option<PendingSubscription>,
     events_current: Option<LiveSubscription>,
     /// Request ids of `subscription.release.request`s awaiting their echo.
     releases: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+struct ConfirmedTimeline {
+    agent_id: String,
+    generation: u64,
+    cursor: AgentTimelineCursor,
+    snapshot: Option<AgentSnapshot>,
 }
 
 impl LiveSubscriptions {
@@ -1525,7 +1679,7 @@ impl LiveSubscriptions {
     /// current (or already requested) subscription covers it. Nothing is sent while no
     /// subscription exists and no agent is shown; deselecting shrinks it to `[]`, as upstream's
     /// viewed-timeline owner does.
-    fn timeline_request(&mut self, desired: Option<&str>) -> Option<SessionInboundMessage> {
+    fn begin_timeline_request(&mut self, desired: Option<&str>) -> Option<(String, Vec<String>)> {
         if !self.timeline_enabled {
             return None;
         }
@@ -1545,9 +1699,30 @@ impl LiveSubscriptions {
             _ => {}
         }
         let request_id = new_request_id();
-        let message = paseo_client::timeline_subscription_request(&request_id, agent_ids.clone());
-        self.timeline_pending = Some(PendingSubscription::new(request_id, agent_ids));
-        Some(message)
+        self.checking = None;
+        self.confirmed = None;
+        self.timeline_pending = Some(PendingSubscription::new(
+            request_id.clone(),
+            agent_ids.clone(),
+        ));
+        Some((request_id, agent_ids))
+    }
+
+    fn subscribe_timeline(
+        &mut self,
+        client: &DaemonClient,
+        shown: &ShownTimelines,
+        desired: Option<&str>,
+    ) -> Option<SessionInboundMessage> {
+        let (request, agents) = self.begin_timeline_request(desired)?;
+        let cursors = desired
+            .filter(|_| client.supports_timeline_freshness_check())
+            .and_then(|id| {
+                let cursor = shown.resume_cursor(id)?;
+                self.checking = Some((shown.generation(id), cursor.clone()));
+                Some(BTreeMap::from([(id.to_owned(), cursor)]))
+            });
+        Some(client.timeline_subscription_request(&request, agents, cursors))
     }
 
     /// The events request to send once per connection, if the host takes it.
@@ -1583,9 +1758,11 @@ impl LiveSubscriptions {
         if !self.timeline_enabled {
             return true;
         }
-        self.timeline_current
-            .as_ref()
-            .is_some_and(|current| current.agent_ids.iter().any(|id| id == agent_id))
+        self.timeline_pending.is_none()
+            && self
+                .timeline_current
+                .as_ref()
+                .is_some_and(|current| current.agent_ids.iter().any(|id| id == agent_id))
     }
 
     /// Whether a timeline frame belongs to this connection. Tagged frames must carry the id of
@@ -1602,6 +1779,21 @@ impl LiveSubscriptions {
             }
             None => true,
         }
+    }
+
+    fn observe_timeline_frame(&mut self, agent_id: &str, subscription_id: Option<&String>) -> bool {
+        let routed = self.routes_timeline(subscription_id);
+        // The daemon attaches before checking the head. A frame we cannot route yet
+        // may postdate that check, so even a "current" reply must allow catch-up.
+        if !routed
+            && self
+                .timeline_pending
+                .as_ref()
+                .is_some_and(|pending| pending.agent_ids.iter().any(|id| id == agent_id))
+        {
+            self.checking = None;
+        }
+        routed
     }
 
     /// Whether a session event (permission request/resolution) belongs to this connection.
@@ -1638,6 +1830,22 @@ impl LiveSubscriptions {
                 if matches_pending {
                     let subscription_id = self.accepted_id(payload.subscription_id.as_ref())?;
                     if let Some(pending) = self.timeline_pending.take() {
+                        if let Some((generation, cursor)) = self.checking.take()
+                            && let Some(id) = pending.agent_ids.first()
+                            && payload.timelines.as_ref().and_then(|map| map.get(id))
+                                == Some(&TimelineFreshness::Current)
+                        {
+                            self.confirmed = Some(ConfirmedTimeline {
+                                agent_id: id.clone(),
+                                generation,
+                                cursor,
+                                snapshot: payload
+                                    .agents
+                                    .as_ref()
+                                    .and_then(|agents| agents.get(id))
+                                    .cloned(),
+                            });
+                        }
                         let previous = self.timeline_current.replace(LiveSubscription {
                             request_id: pending.request_id,
                             agent_ids: pending.agent_ids,
@@ -1680,15 +1888,26 @@ impl LiveSubscriptions {
             SessionOutboundMessage::SubscriptionReleaseResponse { payload } => {
                 self.releases.remove(&payload.request_id);
             }
+            SessionOutboundMessage::AgentStream { payload }
+                if matches!(payload.event, AgentStreamEvent::Timeline { .. }) =>
+            {
+                self.observe_timeline_frame(&payload.agent_id, payload.subscription_id.as_ref());
+            }
             SessionOutboundMessage::AgentTimelineReplacement { payload }
-                if self.routes_timeline(payload.subscription_id.as_ref()) =>
+                if self.observe_timeline_frame(
+                    &payload.agent_id,
+                    payload.subscription_id.as_ref(),
+                ) =>
             {
                 actions.refetch = Some(payload.agent_id.clone());
             }
             // Not requested (no `timeline_rewind_operations` capability); a host that sends it
             // anyway is handled like a replacement.
             SessionOutboundMessage::AgentTimelineRewind { payload }
-                if self.routes_timeline(payload.subscription_id.as_ref()) =>
+                if self.observe_timeline_frame(
+                    &payload.agent_id,
+                    payload.subscription_id.as_ref(),
+                ) =>
             {
                 actions.refetch = Some(payload.agent_id.clone());
             }
@@ -1773,6 +1992,9 @@ enum HistoryReplacement {
 /// carries its epoch, so a timeline whose rows were all retired is noticed.
 #[derive(Default)]
 struct TimelineHistory {
+    start_cursor: Option<AgentTimelineCursor>,
+    has_older: bool,
+    reset: bool,
     epoch: Option<String>,
     rows: Vec<HistoricalTimelineRow>,
     /// Set when a catch-up could not resume from the shown rows' cursor in this epoch.
@@ -1794,6 +2016,21 @@ impl TimelineHistory {
             .flat_map(|row| row.covered.iter().map(|&(start, end)| start.max(end)))
             .max();
         Some((epoch, rows_end.max(self.end)?))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OlderRequest {
+    agent_id: String,
+    generation: u64,
+    cursor: AgentTimelineCursor,
+    request_id: u64,
+}
+
+impl OlderRequest {
+    fn still_current(&self, shown: &ShownTimelines) -> bool {
+        shown.generation(&self.agent_id) == self.generation
+            && shown.epochs.get(&self.agent_id) == Some(&self.cursor.epoch)
     }
 }
 
@@ -1965,8 +2202,8 @@ pub(crate) struct PluginRpcControlRequest {
     pub(crate) plugin_id: String,
     pub(crate) operation_id: u64,
     pub(crate) method: String,
-    pub(crate) input: Value,
-    pub(crate) completion: HostCompletion<Result<Value, HostCallError>>,
+    pub(crate) input: Option<Value>,
+    pub(crate) completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) cancellations: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
 }
@@ -1983,16 +2220,17 @@ enum ControlEvent {
         message: String,
     },
     Fetched(Box<ControlFetch>),
+    Older(OlderRequest, Result<TimelineHistory, String>),
+    Window(OlderRequest, Result<TimelineHistory, String>),
     Failed {
         agent_id: String,
         kind: ControlFailureKind,
         message: String,
     },
-    /// A `FetchAgent` read failed; handled like [`Self::Failed`] and ends the read.
+    /// Ends a failed agent read without raising a global operation error.
     FetchFailed {
         agent_id: String,
-        kind: ControlFailureKind,
-        message: String,
+        generation: u64,
     },
     PluginsListed {
         plugins: Vec<DaemonPluginListItem>,
@@ -2080,6 +2318,24 @@ pub(crate) enum ControlCommand {
         cached_client_bundles: Vec<PluginCatalogCachedClientBundle>,
     },
     InvokePluginRpc(PluginRpcControlRequest),
+    SubscribePluginRpc {
+        plugin_id: String,
+        invocation: RpcInvocation,
+        events: RpcEventSink,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    },
+    FetchOlder(OlderRequest),
+    FetchWindow(OlderRequest),
+    SearchTimeline {
+        agent_id: String,
+        request_id: u64,
+        query: String,
+        cursor: Option<u64>,
+    },
+    ListTimelinePrompts {
+        agent_id: String,
+        request_id: u64,
+    },
     FetchAgent {
         agent_id: String,
         /// The agent's [`ShownTimelines::generation`] when the fetch was requested.
@@ -2101,6 +2357,17 @@ pub(crate) enum ControlCommand {
         response: AgentPermissionResponse,
     },
     ListPlugins,
+    LoadPluginSettings,
+    InstallPlugin {
+        source: PluginInstallSource,
+        enable_first: bool,
+    },
+    RemovePlugin {
+        plugin_id: String,
+    },
+    SetPluginsEnabled {
+        enabled: bool,
+    },
     EnablePlugin {
         plugin_id: String,
     },
@@ -2643,6 +2910,74 @@ fn drain_disconnected_commands(
             Ok(BridgeCommand::SelectAgent { agent_id }) => {
                 *desired_agent = Some(agent_id);
             }
+            Ok(BridgeCommand::RetryTimeline { agent_id }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::AgentTimelineFailed {
+                        agent_id,
+                        older_request: None,
+                    },
+                );
+            }
+            Ok(BridgeCommand::FetchOlderTimeline {
+                agent_id,
+                request_id,
+                ..
+            }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::AgentTimelineFailed {
+                        agent_id,
+                        older_request: Some(request_id),
+                    },
+                );
+            }
+            Ok(BridgeCommand::SearchTimeline {
+                agent_id,
+                request_id,
+                ..
+            }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::TimelineSearchFinished {
+                        agent_id,
+                        request_id,
+                        result: Err("Host disconnected".into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::ListTimelinePrompts {
+                agent_id,
+                request_id,
+            }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::TimelinePromptsFinished {
+                        agent_id,
+                        request_id,
+                        result: None,
+                    },
+                );
+            }
+            Ok(BridgeCommand::FetchTimelineWindow {
+                agent_id,
+                request_id,
+                ..
+            }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::TimelineWindowFinished {
+                        agent_id,
+                        request_id,
+                        result: Err("Host disconnected".into()),
+                    },
+                );
+            }
             Ok(BridgeCommand::DeselectAgent) => {
                 *desired_agent = None;
             }
@@ -2739,7 +3074,21 @@ fn drain_disconnected_commands(
                 | BridgeCommand::WatchProjectHeaders(_)
                 | BridgeCommand::RemoveProject { .. },
             ) => {}
-            Ok(BridgeCommand::SendPrompt { .. })
+            Ok(
+                BridgeCommand::InstallPlugin { .. }
+                | BridgeCommand::RemovePlugin { .. }
+                | BridgeCommand::SetPluginsEnabled { .. },
+            ) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::PluginGallery(PluginGalleryUpdate::Failed(
+                        "The desktop is not connected to the daemon".into(),
+                    )),
+                );
+            }
+            Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
+            | Ok(BridgeCommand::SendPrompt { .. })
             | Ok(BridgeCommand::InterruptAgent { .. })
             | Ok(BridgeCommand::RespondPermission { .. })
             | Ok(BridgeCommand::EnablePlugin { .. })
@@ -3110,7 +3459,8 @@ async fn run_connected(
     ));
     let control_task = tokio::spawn(control_loop(
         control_client,
-        home,
+        checkout_connector.clone(),
+        home.clone(),
         control_command_receiver,
         control_events,
     ));
@@ -3129,25 +3479,31 @@ async fn run_connected(
         );
     }
 
-    let mut plugin_panels =
-        match PluginPanelSupervisor::spawn(control_commands.clone(), events.clone(), waker.clone())
-        {
-            Ok(supervisor) => Some(supervisor),
-            Err(error) => {
-                let _ = emit(
-                    events,
-                    waker,
-                    BridgeEvent::Error {
-                        title: "Plugin panels unavailable".to_owned(),
-                        message: format!("Could not start the plugin panel worker: {error}"),
-                    },
-                );
-                None
-            }
-        };
+    let _ = control_commands.try_send(ControlCommand::LoadPluginSettings);
+    let mut plugin_panels = match PluginPanelSupervisor::spawn(
+        control_commands.clone(),
+        events.clone(),
+        waker.clone(),
+        &home,
+        events_client.server_info().server_id.as_str(),
+    ) {
+        Ok(supervisor) => Some(supervisor),
+        Err(error) => {
+            let _ = emit(
+                events,
+                waker,
+                BridgeEvent::Error {
+                    title: "Plugin panels unavailable".to_owned(),
+                    message: format!("Could not start the plugin panel worker: {error}"),
+                },
+            );
+            None
+        }
+    };
 
     // The agent whose history was requested for the selection, with the generation of that read.
     let mut requested_agent: Option<(String, u64)> = None;
+    let mut older_reads = HashMap::<String, OlderRequest>::new();
     let mut live = LiveSubscriptions::for_client(&events_client);
     let mut sidebar = SidebarRequests::default();
     let mut observed_setup = BTreeSet::new();
@@ -3219,7 +3575,7 @@ async fn run_connected(
     let mut usage_due = usage_supported.then(|| time::Instant::now() + USAGE_POLL_INTERVAL);
     let initial_requests = [
         live.events_request(&events_client),
-        live.timeline_request(desired_agent.as_deref()),
+        live.subscribe_timeline(&events_client, &directory.shown, desired_agent.as_deref()),
         usage_supported.then(|| sidebar.usage_request(false)),
         project_list,
         sidebar.labels.as_mut().map(LabelSubscription::request),
@@ -3243,6 +3599,7 @@ async fn run_connected(
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     // Wait for capacity without blocking delivery of control replies or directory updates.
     let mut archive_batches = VecDeque::new();
+    let mut plugin_list_pending = false;
     let mut control_events_open = true;
     let exit = 'connected: loop {
         // request() consumes unrelated frames. Give each concurrent scan its own
@@ -3270,6 +3627,13 @@ async fn run_connected(
             });
         }
         tokio::select! {
+            permit = control_commands.reserve(), if plugin_list_pending => {
+                let Ok(permit) = permit else {
+                    break 'connected LoopExit::Disconnected("plugin control channel closed".into());
+                };
+                plugin_list_pending = false;
+                permit.send(ControlCommand::ListPlugins);
+            }
             permit = control_commands.reserve(), if !archive_batches.is_empty() => {
                 let Ok(permit) = permit else {
                     break 'connected LoopExit::Disconnected("archive control channel closed".into());
@@ -3321,6 +3685,22 @@ async fn run_connected(
                             )
                         {
                             break 'connected LoopExit::Shutdown;
+                        }
+                        if let SessionOutboundMessage::OtherStatus { payload } = &message
+                            && matches!(payload.status.as_str(), "plugin_catalog_changed" | "plugin_settings_changed" | "daemon_config_changed")
+                        {
+                            let id = payload.str_field("subscriptionId").map(str::to_owned);
+                            if live.routes_event(id.as_ref()) {
+                                // Replacing the list also makes the panel worker re-read the catalog.
+                                plugin_list_pending = true;
+                                if let Some(enabled) = payload.fields.get("config")
+                                    .and_then(|config| config.get("pluginsEnabled"))
+                                    .and_then(Value::as_bool)
+                                {
+                                    emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Config(Some(enabled))));
+                                }
+                            }
+                            continue 'connected;
                         }
                         if let SessionOutboundMessage::CheckoutStatusUpdate { payload } = &message
                             && !live.routes_event(payload.subscription_id.as_ref())
@@ -3415,7 +3795,7 @@ async fn run_connected(
                                 &control_commands,
                                 &mut requested_agent,
                                 &mut directory,
-                                agent_id,
+                                agent_id, &mut live, events, waker,
                             );
                         }
                         if directory.ready()
@@ -3453,7 +3833,7 @@ async fn run_connected(
                                         &control_commands,
                                         &mut requested_agent,
                                         &mut directory,
-                                        agent_id,
+                                        agent_id, &mut live, events, waker,
                                     );
                                 }
                             }
@@ -3512,6 +3892,45 @@ async fn run_connected(
                     directory.note_read_done(agent_id);
                 }
                 match control_event {
+                    Some(ControlEvent::Window(request, result)) => {
+                        if !request.still_current(&directory.shown) {
+                            continue 'connected;
+                        }
+                        let result = result.and_then(|history| navigation::window(&mut directory, &request, history));
+                        if !emit(events, waker, BridgeEvent::TimelineWindowFinished {
+                            agent_id: request.agent_id, request_id: request.request_id, result,
+                        }) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    Some(ControlEvent::Older(request, result)) => {
+                        let agent_id = request.agent_id.clone();
+                        if older_reads.get(&agent_id) != Some(&request) {
+                            continue 'connected;
+                        }
+                        older_reads.remove(&agent_id);
+                        if !request.still_current(&directory.shown) {
+                            continue 'connected;
+                        }
+                        // Never feed a backward page into the contiguous forward watermark.
+                        let older_request = Some(request.request_id);
+                        let event = match result {
+                            Ok(history) if history.reset || history.epoch.as_ref() != Some(&request.cursor.epoch) => {
+                                if !refetch_replaced_timeline(&mut directory, &control_commands, &mut requested_agent, agent_id, events, waker) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                                continue 'connected;
+                            }
+                            Ok(history) => BridgeEvent::AgentTimelineHistory {
+                                entries: history.rows.into_iter().map(|row| historical_timeline_entry(&mut directory, &agent_id, row)).collect(),
+                                agent_id, older_request, start_cursor: history.start_cursor, has_older: history.has_older,
+                            },
+                            Err(_) => BridgeEvent::AgentTimelineFailed { agent_id, older_request },
+                        };
+                        if !emit(events, waker, event) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
                     Some(ControlEvent::Fetched(fetch)) => {
                         let ControlFetch {
                             agent_id,
@@ -3546,6 +3965,9 @@ async fn run_connected(
                         let new_epoch = history.epoch.clone().filter(|epoch| {
                             directory.shown.accept_history_epoch(&agent_id, epoch)
                         });
+                        if new_epoch.is_some() || history.replacement.is_some() {
+                            older_reads.remove(&agent_id);
+                        }
                         if let Some(epoch) = new_epoch {
                             // The shown rows were retired while this bridge was not following the
                             // timeline (unselected or disconnected): replace them with this read.
@@ -3601,7 +4023,7 @@ async fn run_connected(
                                 &agent_id, epoch, covered.as_ref().map_or(0, |(_, end)| *end),
                             );
                         }
-                        let history: Vec<TimelineEntry> = history
+                        let entries: Vec<TimelineEntry> = history
                             .rows
                             .into_iter()
                             .map(|row| historical_timeline_entry(&mut directory, &agent_id, row))
@@ -3619,27 +4041,17 @@ async fn run_connected(
                         if !emit_directory(&mut directory, events, waker) {
                             break 'connected LoopExit::Shutdown;
                         }
-                        if !history.is_empty()
-                            && !emit(
-                                events,
-                                waker,
-                                BridgeEvent::AgentTimelineHistory {
-                                    agent_id: agent_id.clone(),
-                                    entries: history,
-                                },
-                            )
-                        {
+                        let event = if history_error.is_some() {
+                            BridgeEvent::AgentTimelineFailed { agent_id: agent_id.clone(), older_request: None }
+                        } else {
+                            // Empty success is significant: it ends the initial loading state.
+                            BridgeEvent::AgentTimelineHistory {
+                                agent_id: agent_id.clone(), entries, start_cursor: history.start_cursor,
+                                has_older: history.has_older, older_request: None,
+                            }
+                        };
+                        if !emit(events, waker, event) {
                             break 'connected LoopExit::Shutdown;
-                        }
-                        if let Some(message) = history_error {
-                            let _ = emit(
-                                events,
-                                waker,
-                                BridgeEvent::Error {
-                                    title: "Timeline history unavailable".to_owned(),
-                                    message,
-                                },
-                            );
                         }
                         if let Some((epoch, through)) = covered {
                             // Live rows buffered during bootstrap that this read already shows
@@ -3654,18 +4066,12 @@ async fn run_connected(
                         }
                         flush_pending_timeline(&mut directory, &agent_id, events, waker);
                     }
-                    Some(
-                        ControlEvent::Failed {
-                            agent_id,
-                            kind,
-                            message,
+                    Some(ControlEvent::FetchFailed { agent_id, generation }) => {
+                        if directory.shown.generation(&agent_id) == generation {
+                            emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
                         }
-                        | ControlEvent::FetchFailed {
-                            agent_id,
-                            kind,
-                            message,
-                        },
-                    ) => {
+                    }
+                    Some(ControlEvent::Failed { agent_id, kind, message }) => {
                         if requested_agent
                             .as_ref()
                             .is_some_and(|(requested, _)| *requested == agent_id)
@@ -3693,6 +4099,13 @@ async fn run_connected(
                             schedule_initial_plugin_list_retry(&control_commands, delay);
                         } else {
                             initial_plugin_sync = None;
+                            let descriptions = plugins.iter().filter_map(|plugin| {
+                                Some((plugin.id.as_str().to_owned(), plugin.description.clone()?))
+                            }).collect();
+                            emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Descriptions(descriptions)));
+                            if plugins.is_empty() {
+                                emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(BTreeSet::new())));
+                            }
                             let plugins = plugins
                                 .into_iter()
                                 .map(plugin_installation)
@@ -3882,9 +4295,67 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
+                        Ok(BridgeCommand::FetchTimelineWindow { agent_id, cursor, request_id }) => {
+                            let generation = directory.shown.generation(&agent_id);
+                            let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
+                            let error = if !request.still_current(&directory.shown) {
+                                "History changed; search again"
+                            } else if control_commands.try_send(ControlCommand::FetchWindow(request)).is_err() {
+                                "The daemon command queue is full"
+                            } else {
+                                continue;
+                            };
+                            emit(events, waker, BridgeEvent::TimelineWindowFinished {
+                                agent_id, request_id, result: Err(error.into()),
+                            });
+                        }
+                        Ok(BridgeCommand::SearchTimeline { agent_id, query, cursor, request_id }) => {
+                            if control_commands.try_send(ControlCommand::SearchTimeline {
+                                agent_id: agent_id.clone(), request_id, query, cursor,
+                            }).is_err() {
+                                emit(events, waker, BridgeEvent::TimelineSearchFinished {
+                                    agent_id, request_id, result: Err("The daemon command queue is full".into()),
+                                });
+                            }
+                        }
+                        Ok(BridgeCommand::ListTimelinePrompts { agent_id, request_id }) => {
+                            if control_commands.try_send(ControlCommand::ListTimelinePrompts {
+                                agent_id: agent_id.clone(), request_id,
+                            }).is_err() {
+                                emit(events, waker, BridgeEvent::TimelinePromptsFinished {
+                                    agent_id, request_id, result: None,
+                                });
+                            }
+                        }
+                        Ok(BridgeCommand::FetchOlderTimeline { agent_id, cursor, request_id }) => {
+                            let generation = directory.shown.generation(&agent_id);
+                            let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
+                            if directory.shown.epochs.get(&agent_id) == Some(&request.cursor.epoch)
+                                && older_reads.get(&agent_id).is_none_or(|read| read.generation != generation)
+                                && control_commands.try_send(ControlCommand::FetchOlder(request.clone())).is_ok()
+                            {
+                                older_reads.insert(agent_id, request);
+                            } else {
+                                emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: Some(request_id) });
+                            }
+                        }
+                        Ok(BridgeCommand::RetryTimeline { agent_id }) => {
+                            if desired_agent.as_ref() == Some(&agent_id) && directory.ready() && live.timeline_ready_for(&agent_id) {
+                                requested_agent = None;
+                                live.confirmed = None;
+                                request_agent_fetch(&control_commands, &mut requested_agent, &mut directory, agent_id, &mut live, events, waker);
+                            } else {
+                                emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
+                            }
+                        }
                         Ok(BridgeCommand::SelectAgent { agent_id }) => {
+                            // A -> B -> A may supersede B before its subscription is accepted.
+                            // The previous A read cannot answer this new subscription.
+                            if desired_agent.as_ref() != Some(&agent_id) {
+                                requested_agent = None;
+                            }
                             *desired_agent = Some(agent_id.clone());
-                            if let Some(message) = live.timeline_request(Some(&agent_id))
+                            if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, Some(&agent_id))
                                 && let Err(error) = events_client.send(message).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
@@ -3896,14 +4367,14 @@ async fn run_connected(
                                     &control_commands,
                                     &mut requested_agent,
                                     &mut directory,
-                                    agent_id,
+                                    agent_id, &mut live, events, waker,
                                 );
                             }
                         }
                         Ok(BridgeCommand::DeselectAgent) => {
                             *desired_agent = None;
                             requested_agent = None;
-                            if let Some(message) = live.timeline_request(None)
+                            if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, None)
                                 && let Err(error) = events_client.send(message).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
@@ -4064,6 +4535,24 @@ async fn run_connected(
                                 );
                             }
                         }
+                        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed }) => {
+                            if server_id == directory.server_id && let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::SetPluginApprovals(allowed));
+                            }
+                        }
+                        Ok(BridgeCommand::RefreshPlugins) => {
+                            plugin_list_pending = true;
+                            queue_plugin_control_command(&control_commands, ControlCommand::LoadPluginSettings, "Plugin settings unavailable", events, waker);
+                        }
+                        Ok(BridgeCommand::InstallPlugin { source, enable_first }) => {
+                            queue_plugin_control_command(&control_commands, ControlCommand::InstallPlugin { source, enable_first }, "Plugin install not sent", events, waker);
+                        }
+                        Ok(BridgeCommand::SetPluginsEnabled { enabled }) => {
+                            queue_plugin_control_command(&control_commands, ControlCommand::SetPluginsEnabled { enabled }, "Plugin setting not sent", events, waker);
+                        }
+                        Ok(BridgeCommand::RemovePlugin { plugin_id }) => {
+                            queue_plugin_control_command(&control_commands, ControlCommand::RemovePlugin { plugin_id }, "Plugin removal not sent", events, waker);
+                        }
                         Ok(BridgeCommand::EnablePlugin { plugin_id }) => {
                             queue_plugin_control_command(
                                 &control_commands,
@@ -4101,16 +4590,20 @@ async fn run_connected(
                             );
                         }
                         Ok(BridgeCommand::PluginWorkspaceInput {
+                            host_label,
                             workspace_id,
                             workspace_name,
+                            open_panels,
                         }) => {
                             // The UI replays this selection on reconnect and directory changes,
                             // including workspaces without a selected agent or plugin panel.
                             sidebar.select_checkout(directory.workspaces.get(&workspace_id));
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::WorkspaceChanged {
+                                    host_label,
                                     workspace_id,
                                     workspace_name,
+                                    open_panels,
                                 });
                             }
                         }
@@ -4489,6 +4982,14 @@ fn queue_plugin_control_command(
     waker: &BridgeWaker,
 ) {
     let failure_event = match &command {
+        ControlCommand::InstallPlugin { .. }
+        | ControlCommand::RemovePlugin { .. }
+        | ControlCommand::SetPluginsEnabled { .. } => BridgeEvent::PluginGallery(
+            PluginGalleryUpdate::Failed(format!("{title}: The daemon command queue is full")),
+        ),
+        ControlCommand::LoadPluginSettings => BridgeEvent::PluginGallery(
+            PluginGalleryUpdate::LoadFailed("The daemon command queue is full".into()),
+        ),
         ControlCommand::EnablePlugin { plugin_id } => BridgeEvent::PluginActionFinished {
             plugin_id: plugin_id.clone(),
             action: PluginActionKind::Enable,
@@ -4592,9 +5093,9 @@ fn refetch_replaced_timeline(
         let _ = emit(
             events,
             waker,
-            BridgeEvent::Error {
-                title: "Timeline history unavailable".to_owned(),
-                message: "The daemon command queue is full".to_owned(),
+            BridgeEvent::AgentTimelineFailed {
+                agent_id,
+                older_request: None,
             },
         );
     }
@@ -4606,6 +5107,9 @@ fn request_agent_fetch(
     requested_agent: &mut Option<(String, u64)>,
     directory: &mut DirectoryState,
     agent_id: String,
+    live: &mut LiveSubscriptions,
+    events: &Sender<BridgeEvent>,
+    waker: &BridgeWaker,
 ) {
     // Only an agent the directory lists is read: upstream answers exact-id reads of archived
     // agents too, and their snapshot would list the agent again.
@@ -4622,6 +5126,32 @@ fn request_agent_fetch(
         return;
     }
     let resume = directory.shown.resume_cursor(&agent_id);
+    if let Some(confirmed) = live.confirmed.take()
+        && confirmed.agent_id == agent_id
+        && confirmed.generation == generation
+        && resume.as_ref() == Some(&confirmed.cursor)
+    {
+        // A subscription can be acknowledged before bootstrap completes. Only update
+        // a still-listed agent, and don't overwrite a subsequent directory update.
+        if let Some(snapshot) = confirmed.snapshot
+            && let Some(record) = directory.agents.get_mut(&agent_id)
+            && snapshot.id == agent_id
+            && snapshot.updated_at >= record.snapshot.updated_at
+        {
+            record.snapshot = snapshot;
+            emit_directory(directory, events, waker);
+        }
+        if !directory.reads_in_flight.contains_key(&agent_id) {
+            directory.shown.finish_catch_up(&agent_id);
+        }
+        *requested_agent = Some((agent_id.clone(), generation));
+        emit(
+            events,
+            waker,
+            BridgeEvent::AgentTimelineCurrent { agent_id },
+        );
+        return;
+    }
     if control_commands
         .try_send(ControlCommand::FetchAgent {
             generation,
@@ -4631,8 +5161,24 @@ fn request_agent_fetch(
         .is_ok()
     {
         directory.note_read_sent(&agent_id, resume);
-        *requested_agent = Some((agent_id, generation));
+        emit(
+            events,
+            waker,
+            BridgeEvent::AgentTimelineLoading {
+                agent_id: agent_id.clone(),
+            },
+        );
+    } else {
+        emit(
+            events,
+            waker,
+            BridgeEvent::AgentTimelineFailed {
+                agent_id: agent_id.clone(),
+                older_request: None,
+            },
+        );
     }
+    *requested_agent = Some((agent_id, generation));
 }
 
 // Activity errors are delivered to the originating session. Each command socket
@@ -4962,6 +5508,7 @@ async fn fork_context(
 
 async fn control_loop(
     mut client: DaemonClient,
+    connector: ComposerConnector,
     home: PathBuf,
     mut commands: tokio_mpsc::Receiver<ControlCommand>,
     events: tokio_mpsc::Sender<ControlEvent>,
@@ -4990,9 +5537,66 @@ async fn control_loop(
                 .await
                 .into_iter()
                 .collect(),
+            ControlCommand::SubscribePluginRpc {
+                plugin_id,
+                invocation,
+                events,
+                cancel,
+            } => {
+                // recv drives its connection. Keep it independent of the command queue so
+                // even an idle subscription cannot block other RPCs or its own release.
+                let connector = connector.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        drive_plugin_subscription(connector, plugin_id, invocation, &events, cancel)
+                            .await
+                    {
+                        events.send(RpcSubscriptionEvent::Closed(Some(
+                            client_error_parts(error).1,
+                        )));
+                    }
+                });
+                Vec::new()
+            }
             ControlCommand::InvokePluginRpc(request) => {
                 invoke_plugin_rpc_control(&mut client, request).await;
                 Vec::new()
+            }
+            ControlCommand::FetchWindow(request) => {
+                let result = navigation::fetch_window(&mut client, &request).await;
+                vec![ControlEvent::Window(request, result)]
+            }
+            ControlCommand::SearchTimeline {
+                agent_id,
+                request_id,
+                query,
+                cursor,
+            } => {
+                let result = navigation::search(&mut client, &agent_id, &query, cursor).await;
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::TimelineSearchFinished {
+                        agent_id,
+                        request_id,
+                        result,
+                    },
+                ))]
+            }
+            ControlCommand::ListTimelinePrompts {
+                agent_id,
+                request_id,
+            } => {
+                let result = navigation::prompts(&mut client, &agent_id).await;
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::TimelinePromptsFinished {
+                        agent_id,
+                        request_id,
+                        result,
+                    },
+                ))]
+            }
+            ControlCommand::FetchOlder(request) => {
+                let result = fetch_older_history(&mut client, &home, &request).await;
+                vec![ControlEvent::Older(request, result)]
             }
             ControlCommand::FetchAgent {
                 agent_id,
@@ -5001,14 +5605,9 @@ async fn control_loop(
             } => fetch_agent_control_event(&mut client, &home, agent_id, generation, resume)
                 .await
                 .map(|event| match event {
-                    ControlEvent::Failed {
+                    ControlEvent::Failed { agent_id, .. } => ControlEvent::FetchFailed {
                         agent_id,
-                        kind,
-                        message,
-                    } => ControlEvent::FetchFailed {
-                        agent_id,
-                        kind,
-                        message,
+                        generation,
                     },
                     other => other,
                 })
@@ -5085,6 +5684,50 @@ async fn control_loop(
                 .await
             }
             ControlCommand::ListPlugins => list_plugins_control_events(&mut client).await,
+            ControlCommand::LoadPluginSettings => load_plugin_settings(&mut client).await,
+            ControlCommand::SetPluginsEnabled { enabled } => {
+                let result = set_plugins_enabled(&mut client, enabled)
+                    .await
+                    .map(PluginGalleryUpdate::Enabled);
+                finish_gallery_mutation(&mut client, result).await
+            }
+            ControlCommand::InstallPlugin {
+                source,
+                enable_first,
+            } => {
+                if enable_first {
+                    match set_plugins_enabled(&mut client, true).await {
+                        Ok(true) => {
+                            if events
+                                .send(gallery_event(PluginGalleryUpdate::Config(Some(true))))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        result => {
+                            let message = result
+                                .err()
+                                .unwrap_or_else(|| "Plugins are disabled".into());
+                            if events
+                                .send(gallery_event(PluginGalleryUpdate::Failed(message)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let result = install_plugin(&mut client, source).await;
+                finish_gallery_mutation(&mut client, result).await
+            }
+            ControlCommand::RemovePlugin { plugin_id } => {
+                let result = remove_plugin(&mut client, plugin_id).await;
+                finish_gallery_mutation(&mut client, result).await
+            }
             ControlCommand::EnablePlugin { plugin_id } => {
                 plugin_mutation_control_events(&mut client, plugin_id, PluginActionKind::Enable)
                     .await
@@ -5189,6 +5832,49 @@ async fn fetch_plugin_catalog_control_event(
     })
 }
 
+async fn drive_plugin_subscription(
+    connector: ComposerConnector,
+    plugin_id: String,
+    invocation: RpcInvocation,
+    events: &RpcEventSink,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), paseo_client::ClientError> {
+    use paseo_client::PluginRpcEvent;
+    let mut client = connector.connect().await?;
+    if cancel.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty) {
+        events.send(RpcSubscriptionEvent::Closed(None));
+        return Ok(());
+    }
+    let (id, mut receiver) = client
+        .subscribe_plugin_rpc(&plugin_id, &invocation.method, invocation.input)
+        .await?;
+    events.send(RpcSubscriptionEvent::Ready);
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                client.release_subscription(&id).await?;
+                events.send(RpcSubscriptionEvent::Closed(None));
+                return Ok(());
+            }
+            event = receiver.recv(&mut client) => event?,
+        };
+        let output = match event {
+            Some(PluginRpcEvent::Json(value)) => RpcOutput::Json(Some(value)),
+            Some(PluginRpcEvent::Binary(bytes)) => RpcOutput::Binary(bytes),
+            Some(PluginRpcEvent::Closed(reason)) => {
+                events.send(RpcSubscriptionEvent::Closed(reason));
+                return Ok(());
+            }
+            None => {
+                events.send(RpcSubscriptionEvent::Closed(None));
+                return Ok(());
+            }
+        };
+        events.send(RpcSubscriptionEvent::Event(output));
+    }
+}
+
 async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpcControlRequest) {
     let PluginRpcControlRequest {
         plugin_id,
@@ -5200,43 +5886,14 @@ async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpc
         cancellations,
     } = request;
 
-    let result = async {
-        let plugin_id =
-            validated_plugin_id(&plugin_id).map_err(|(_, message)| HostCallError::new(message))?;
-        let method =
-            paseo_protocol::validated::NonEmptyString::new(method).map_err(HostCallError::new)?;
-        let input = if input.is_null() {
-            paseo_protocol::OptionalNullable::Null
-        } else {
-            paseo_protocol::OptionalNullable::Value(input)
-        };
-        let request_id = new_request_id();
-        let response = client
-            .request(
-                SessionInboundMessage::PluginRpcInvoke(Box::new(PluginRpcInvokeRequestPayload {
-                    request_id: request_id.clone(),
-                    plugin_id,
-                    method,
-                    input,
-                })),
-                &request_id,
-            )
-            .await;
-        match response {
-            Ok(SessionOutboundMessage::PluginRpcInvokeResponse { payload }) => {
-                let payload = *payload;
-                Ok(payload.output.into_option().unwrap_or(Value::Null))
-            }
-            Ok(_other) => Err(HostCallError::new(
-                "unexpected daemon response to plugin RPC invocation",
-            )),
-            Err(error) => {
-                let (_, message) = client_error_parts(error);
-                Err(HostCallError::new(message))
-            }
-        }
-    }
-    .await;
+    let result = client
+        .invoke_plugin_rpc_output(&plugin_id, &method, input)
+        .await
+        .map(|output| match output {
+            paseo_client::PluginRpcOutput::Json(value) => RpcOutput::Json(value),
+            paseo_client::PluginRpcOutput::Binary(bytes) => RpcOutput::Binary(bytes),
+        })
+        .map_err(|error| HostCallError::new(client_error_parts(error).1));
 
     {
         let mut cancellations = cancellations
@@ -5250,6 +5907,149 @@ async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpc
         result
     };
     completion.complete(result);
+}
+
+fn gallery_event(update: PluginGalleryUpdate) -> ControlEvent {
+    ControlEvent::Emit(Box::new(BridgeEvent::PluginGallery(update)))
+}
+
+fn plugin_error_message(error: paseo_client::ClientError) -> String {
+    let (code, message) = client_error_parts(error);
+    daemon_error_message(code, message)
+}
+
+async fn load_plugin_settings(client: &mut DaemonClient) -> Vec<ControlEvent> {
+    use PluginGalleryUpdate::{Config, LoadFailed, Registry};
+    let mut events = match client.get_daemon_config().await {
+        Ok(config) => vec![gallery_event(Config(Some(
+            config.plugins_enabled.unwrap_or(false),
+        )))],
+        // Older daemons reject this RPC. Leave the global switch hidden.
+        Err(paseo_client::ClientError::Rpc { .. }) => vec![gallery_event(Config(None))],
+        Err(error) => vec![
+            gallery_event(Config(None)),
+            gallery_event(LoadFailed(plugin_error_message(error))),
+        ],
+    };
+    let supported = client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get("pluginRegistry"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !supported {
+        events.push(gallery_event(Registry(None)));
+        return events;
+    }
+    let request_id = new_request_id();
+    let request = SessionInboundMessage::PluginRegistryList(Box::new(
+        paseo_protocol::PluginRegistryListRequestPayload {
+            request_id: request_id.clone(),
+        },
+    ));
+    let registry = match client.request(request, &request_id).await {
+        Ok(SessionOutboundMessage::PluginRegistryListResponse { payload }) => {
+            Registry(Some(
+                payload
+                    .index
+                    .plugins
+                    .into_iter()
+                    .map(|listing| crate::state::PluginRegistryEntry {
+                        // As in the gallery install sheet, the daemon resolves the listing ID.
+                        source: listing.id.clone(),
+                        id: listing.id,
+                        title: listing.name,
+                        description: listing.description,
+                    })
+                    .collect(),
+            ))
+        }
+        Ok(_) => LoadFailed("Unexpected daemon response to plugin registry list".into()),
+        Err(error) => LoadFailed(plugin_error_message(error)),
+    };
+    events.push(gallery_event(registry));
+    events
+}
+
+async fn set_plugins_enabled(client: &mut DaemonClient, enabled: bool) -> Result<bool, String> {
+    client
+        .set_daemon_config(paseo_protocol::MutableDaemonConfigPatch {
+            plugins_enabled: Some(enabled),
+            ..Default::default()
+        })
+        .await
+        .map(|config| config.plugins_enabled.unwrap_or(false))
+        .map_err(plugin_error_message)
+}
+
+async fn install_plugin(
+    client: &mut DaemonClient,
+    source: PluginInstallSource,
+) -> Result<PluginGalleryUpdate, String> {
+    let request_id = new_request_id();
+    let request = match source {
+        PluginInstallSource::Directory(path) => SessionInboundMessage::PluginDirectoryInstall(
+            Box::new(paseo_protocol::PluginDirectoryInstallRequestPayload {
+                request_id: request_id.clone(),
+                path: paseo_protocol::NonEmptyString::new(path)?,
+                id: None,
+            }),
+        ),
+        PluginInstallSource::Registry(source) => SessionInboundMessage::PluginSourceInstall(
+            Box::new(paseo_protocol::PluginSourceInstallRequestPayload {
+                request_id: request_id.clone(),
+                source: paseo_protocol::NonEmptyString::new(source)?,
+                id: None,
+                r#ref: None,
+                plugin_path: None,
+            }),
+        ),
+    };
+    match client
+        .request(request, &request_id)
+        .await
+        .map_err(plugin_error_message)?
+    {
+        SessionOutboundMessage::PluginSourceInstallResponse { .. }
+        | SessionOutboundMessage::PluginDirectoryInstallResponse { .. } => {
+            Ok(PluginGalleryUpdate::Installed)
+        }
+        _ => Err("Unexpected daemon response to plugin install".into()),
+    }
+}
+
+async fn remove_plugin(
+    client: &mut DaemonClient,
+    plugin_id: String,
+) -> Result<PluginGalleryUpdate, String> {
+    let request_id = new_request_id();
+    let request = SessionInboundMessage::PluginRemove(Box::new(PluginIdRequestPayload {
+        request_id: request_id.clone(),
+        plugin_id: validated_plugin_id(&plugin_id).map_err(|(_, message)| message)?,
+    }));
+    match client
+        .request(request, &request_id)
+        .await
+        .map_err(plugin_error_message)?
+    {
+        SessionOutboundMessage::PluginRemoveResponse { .. } => {
+            Ok(PluginGalleryUpdate::Removed(plugin_id))
+        }
+        _ => Err("Unexpected daemon response to plugin removal".into()),
+    }
+}
+
+async fn finish_gallery_mutation(
+    client: &mut DaemonClient,
+    result: Result<PluginGalleryUpdate, String>,
+) -> Vec<ControlEvent> {
+    let mut events = vec![gallery_event(
+        result.unwrap_or_else(PluginGalleryUpdate::Failed),
+    )];
+    // Enabling before an install may have succeeded even if the install failed.
+    events.extend(list_plugins_control_events(client).await);
+    events
 }
 
 async fn list_plugins_control_events(client: &mut DaemonClient) -> Vec<ControlEvent> {
@@ -5456,7 +6256,14 @@ fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
     let title = name
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| id.clone());
+    let registry_id = installation.and_then(|installation| match installation.identity {
+        PluginSourceIdentity::Git { registry, .. } | PluginSourceIdentity::Npm { registry, .. } => {
+            registry.map(|listing| listing.id)
+        }
+        PluginSourceIdentity::Directory { .. } => None,
+    });
     PluginInstallation {
+        registry_id,
         title,
         version,
         source,
@@ -5469,6 +6276,24 @@ fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
         directory: path,
         error,
         id,
+    }
+}
+
+#[test]
+fn plugin_installation_preserves_registry_listing_id_for_git_and_npm() {
+    for mut identity in [
+        serde_json::json!({"kind":"git", "remote":"repo", "pluginPath":"."}),
+        serde_json::json!({"kind":"npm", "packageName":"pkg", "pluginPath":"."}),
+    ] {
+        identity["registry"] = serde_json::json!({"url":"https://example.org", "id":"listing"});
+        let item = serde_json::from_value(serde_json::json!({
+            "id":"manifest", "path":"plugins/pkg", "enabled":true, "status":"running",
+            "installation":{"identity":identity}
+        }))
+        .unwrap();
+        let plugin = plugin_installation(item);
+        assert_eq!(plugin.id, "manifest");
+        assert_eq!(plugin.registry_id.as_deref(), Some("listing"));
     }
 }
 
@@ -5578,7 +6403,15 @@ async fn fetch_timeline_history(
         return match fetch_timeline_page(client, agent_id, AgentTimelineDirection::Tail, None).await
         {
             Ok(Some(page)) => Ok(timeline_page_history(page, Vec::new())),
-            Ok(None) => fetch_agent_history(home.to_path_buf(), agent_id.to_owned()).await,
+            Ok(None) => {
+                fetch_agent_history(
+                    home.to_path_buf(),
+                    agent_id.to_owned(),
+                    None,
+                    client.supports_whole_turn_timeline(),
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
     };
@@ -5606,9 +6439,14 @@ async fn fetch_timeline_history(
         {
             Some(page) => page,
             None => {
-                return fetch_agent_history(home.to_path_buf(), agent_id.to_owned())
-                    .await
-                    .map(replaced);
+                return fetch_agent_history(
+                    home.to_path_buf(),
+                    agent_id.to_owned(),
+                    None,
+                    client.supports_whole_turn_timeline(),
+                )
+                .await
+                .map(replaced);
             }
         };
         if page.reset || page.epoch != cursor.epoch {
@@ -5639,9 +6477,34 @@ async fn fetch_timeline_history(
     // The forward read went backwards or exceeded the page budget. Read a fresh tail.
     match fetch_timeline_page(client, agent_id, AgentTimelineDirection::Tail, None).await? {
         Some(page) => Ok(replaced(timeline_page_history(page, Vec::new()))),
-        None => fetch_agent_history(home.to_path_buf(), agent_id.to_owned())
-            .await
-            .map(replaced),
+        None => fetch_agent_history(
+            home.to_path_buf(),
+            agent_id.to_owned(),
+            None,
+            client.supports_whole_turn_timeline(),
+        )
+        .await
+        .map(replaced),
+    }
+}
+
+fn timeline_page_options(direction: AgentTimelineDirection, supported: bool) -> (u64, bool) {
+    let limit = if direction == AgentTimelineDirection::Before {
+        OLDER_PAGE_LIMIT
+    } else {
+        TIMELINE_HISTORY_LIMIT
+    };
+    // A stale After cursor is served as a tail with the same wholeTurns flag.
+    (limit, supported)
+}
+
+#[test]
+fn catch_up_requests_whole_turns_for_reset_tails_on_capable_hosts() {
+    for supported in [false, true] {
+        assert_eq!(
+            timeline_page_options(AgentTimelineDirection::After, supported),
+            (TIMELINE_HISTORY_LIMIT, supported)
+        );
     }
 }
 
@@ -5653,31 +6516,19 @@ async fn fetch_timeline_page(
     direction: AgentTimelineDirection,
     cursor: Option<AgentTimelineCursor>,
 ) -> Result<Option<FetchAgentTimelineResponsePayload>, String> {
-    let request_id = new_request_id();
-    let response = client
-        .request(
-            SessionInboundMessage::FetchAgentTimeline(Box::new(FetchAgentTimelineRequestPayload {
-                request_id: request_id.clone(),
-                agent_id: agent_id.to_owned(),
-                direction: Some(direction),
-                cursor,
-                limit: Some(TIMELINE_HISTORY_LIMIT),
-                projection: Some(AgentTimelineProjection::Projected),
-                merge_window: None,
-                whole_turns: None,
-            })),
-            &request_id,
-        )
-        .await;
-    match response {
-        Ok(SessionOutboundMessage::FetchAgentTimelineResponse { payload }) => {
-            let mut payload = *payload;
-            match payload.error.0.take() {
-                Some(error) => Err(error),
-                None => Ok(Some(payload)),
-            }
+    let (limit, whole_turns) =
+        timeline_page_options(direction, client.supports_whole_turn_timeline());
+    match client
+        .fetch_agent_timeline(agent_id, Some(direction), cursor, Some(limit), whole_turns)
+        .await
+    {
+        Ok(payload) if payload.agent_id != agent_id => {
+            Err("timeline response for another agent".to_owned())
         }
-        Ok(_other) => Err("unexpected daemon response to fetch_agent_timeline_request".to_owned()),
+        Ok(mut payload) => match payload.error.0.take() {
+            Some(error) => Err(error),
+            None => Ok(Some(payload)),
+        },
         Err(paseo_client::ClientError::Rpc { .. }) => Ok(None),
         Err(error) => Err(client_error_parts(error).1),
     }
@@ -5695,6 +6546,10 @@ fn timeline_page_history(
     mut rows: Vec<HistoricalTimelineRow>,
 ) -> TimelineHistory {
     let epoch = page.epoch;
+    let start_cursor = page
+        .start_cursor
+        .into_option()
+        .filter(|cursor| cursor.epoch == epoch);
     let end = page
         .end_cursor
         .as_option()
@@ -5735,6 +6590,9 @@ fn timeline_page_history(
     // Every row is of `epoch`: a page of another epoch ends the catch-up.
     rows.sort_by_key(|row| row.seq);
     TimelineHistory {
+        start_cursor,
+        has_older: page.has_older,
+        reset: page.reset || page.stale_cursor,
         epoch: Some(epoch).filter(|epoch| !epoch.is_empty()),
         rows,
         replacement: None,
@@ -5924,14 +6782,55 @@ async fn respond_permission_control_events(
     }
 }
 
-async fn fetch_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory, String> {
-    match tokio::task::spawn_blocking(move || read_agent_history(home, agent_id)).await {
+async fn fetch_older_history(
+    client: &mut DaemonClient,
+    home: &Path,
+    request: &OlderRequest,
+) -> Result<TimelineHistory, String> {
+    let cursor = Some(request.cursor.clone());
+    match fetch_timeline_page(
+        client,
+        &request.agent_id,
+        AgentTimelineDirection::Before,
+        cursor.clone(),
+    )
+    .await?
+    {
+        Some(page) => Ok(timeline_page_history(page, Vec::new())),
+        None => {
+            fetch_agent_history(
+                home.to_path_buf(),
+                request.agent_id.clone(),
+                cursor,
+                client.supports_whole_turn_timeline(),
+            )
+            .await
+        }
+    }
+}
+
+async fn fetch_agent_history(
+    home: PathBuf,
+    agent_id: String,
+    before: Option<AgentTimelineCursor>,
+    whole_turns: bool,
+) -> Result<TimelineHistory, String> {
+    match tokio::task::spawn_blocking(move || {
+        read_agent_history(home, agent_id, before, whole_turns)
+    })
+    .await
+    {
         Ok(result) => result,
         Err(error) => Err(format!("timeline history task failed: {error}")),
     }
 }
 
-fn read_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory, String> {
+fn read_agent_history(
+    home: PathBuf,
+    agent_id: String,
+    before: Option<AgentTimelineCursor>,
+    whole_turns: bool,
+) -> Result<TimelineHistory, String> {
     let database = open_paseo_database(&home, &[TIMELINE_SCHEMA])
         .map_err(|error| format!("failed to open {}: {error}", home.display()))?;
     let backend = create_sqlite_timeline_backend(&database);
@@ -5947,10 +6846,22 @@ fn read_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory
         .fetch(
             &scope,
             &TimelineFetchOptions {
-                direction: Some(TimelineFetchDirection::Tail),
-                cursor: None,
-                limit: Some(200),
-                whole_turns: false,
+                direction: Some(if before.is_some() {
+                    TimelineFetchDirection::Before
+                } else {
+                    TimelineFetchDirection::Tail
+                }),
+                limit: Some(if before.is_some() {
+                    OLDER_PAGE_LIMIT
+                } else {
+                    TIMELINE_HISTORY_LIMIT
+                } as i64),
+                cursor: before.map(|cursor| paseo_core::TimelineCursor {
+                    epoch: cursor.epoch,
+                    seq: cursor.seq as i64,
+                    retirement_count: None,
+                }),
+                whole_turns,
             },
         )
         .map_err(|error| format!("failed to fetch timeline for agent {agent_id}: {error}"))?;
@@ -5997,10 +6908,18 @@ fn read_agent_history(home: PathBuf, agent_id: String) -> Result<TimelineHistory
         })
         .collect();
     Ok(TimelineHistory {
+        start_cursor: page.start_seq.and_then(|seq| {
+            Some(AgentTimelineCursor {
+                epoch: page.epoch.clone(),
+                seq: u64::try_from(seq).ok()?,
+            })
+        }),
+        has_older: page.has_older,
+        reset: page.reset || page.stale_cursor,
         epoch: Some(page.epoch.clone()).filter(|epoch| !epoch.is_empty()),
         rows,
         replacement: None,
-        end: None,
+        end: page.end_seq.and_then(|seq| u64::try_from(seq).ok()),
     })
 }
 
@@ -6027,6 +6946,14 @@ fn historical_timeline_entry(
         };
         positions.remove(&oldest);
     }
+    projected_timeline_entry(directory, agent_id, row)
+}
+
+fn projected_timeline_entry(
+    directory: &mut DirectoryState,
+    agent_id: &str,
+    row: HistoricalTimelineRow,
+) -> TimelineEntry {
     let mut entry = timeline_entry(
         directory,
         agent_id,
@@ -6853,6 +7780,10 @@ fn agent_workspace_id(
 }
 
 fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
+    let title = snapshot
+        .title
+        .as_option()
+        .filter(|title| !title.trim().is_empty());
     let background_count = snapshot
         .background_work
         .as_ref()
@@ -6865,10 +7796,8 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
             .and_then(|r| r.session_id.as_option())
             .or_else(|| snapshot.persistence.as_option().map(|p| &p.session_id))
             .cloned(),
-        title: snapshot
-            .title
-            .as_option()
-            .filter(|title| !title.trim().is_empty())
+        title_is_placeholder: title.is_none(),
+        title: title
             .cloned()
             .unwrap_or_else(|| format!("Agent {}", short_id(&snapshot.id))),
         provider: provider_label(&snapshot.provider),
@@ -7289,6 +8218,17 @@ fn timeline_entry(
             format!("{provider} reasoning"),
             text.clone(),
         ),
+        AgentTimelineItem::ToolCall {
+            agent_message: Some(message),
+            ..
+        } if message.event == paseo_protocol::AgentMessageEvent::Message => {
+            entry.sender = Some(message.sender.clone());
+            (
+                TimelineKind::User,
+                message.sender.id.as_str().to_owned(),
+                message.text.clone(),
+            )
+        }
         AgentTimelineItem::ToolCall {
             call_id,
             name,
@@ -8079,6 +9019,67 @@ mod directory_subscription_tests {
         )
     }
 
+    #[test]
+    fn peer_messages_project_as_prompts_in_live_and_historical_rows() {
+        let mut directory = modern_directory();
+        let item = |event| AgentTimelineItem::ToolCall {
+            agent_message: Some(Box::new(paseo_protocol::AgentMessage {
+                event,
+                sender: serde_json::from_value(
+                    serde_json::json!({"id":"peer","serverId":"remote","title":"Reviewer"}),
+                )
+                .unwrap(),
+                text: "Ready".into(),
+            })),
+            call_id: "call".into(),
+            name: "agent_message".into(),
+            detail: serde_json::from_value(
+                serde_json::json!({"type":"unknown","input":null,"output":null}),
+            )
+            .unwrap(),
+            metadata: None,
+            status: ToolCallStatus::Completed,
+            error: Value::Null,
+        };
+        let place = || RowPlace {
+            timestamp: "2026-12-12T12:00:00Z",
+            epoch: Some("epoch"),
+            seq: Some(1),
+            turn_id: Some("t"),
+        };
+        let prompt = item(paseo_protocol::AgentMessageEvent::Message);
+        let live = timeline_entry(&mut directory, "agent", "claude", &prompt, place());
+        let fetched = historical_timeline_entry(
+            &mut directory,
+            "agent",
+            HistoricalTimelineRow {
+                provider: "claude".into(),
+                item: prompt,
+                timestamp: place().timestamp.into(),
+                epoch: "epoch".into(),
+                seq: 1,
+                seq_end: 1,
+                covered: vec![(1, 1)],
+                turn_metrics: vec![],
+                turn_id: Some("t".into()),
+            },
+        );
+        assert_eq!(live.sender, fetched.sender);
+        for entry in [live, fetched] {
+            assert_eq!(entry.kind, TimelineKind::User);
+            assert_eq!(entry.body, "Ready");
+            assert_eq!(entry.turn_id.as_deref(), Some("t"));
+            assert_eq!(entry.timestamp.as_deref(), Some(place().timestamp));
+            assert!(entry.contains_seq("epoch", 1));
+            assert_eq!(entry.sender.unwrap().server_id.as_deref(), Some("remote"));
+            assert!(entry.tool.is_none());
+        }
+        let finished = item(paseo_protocol::AgentMessageEvent::Finished);
+        let notice = timeline_entry(&mut directory, "agent", "claude", &finished, place());
+        assert_eq!(notice.kind, TimelineKind::Tool);
+        assert!(notice.sender.is_none());
+    }
+
     fn session(message: Value) -> SessionOutboundMessage {
         let frame = serde_json::json!({ "type": "session", "message": message }).to_string();
         match paseo_protocol::decode_ws_outbound(&frame).expect("fixture frame decodes") {
@@ -8342,7 +9343,8 @@ mod live_subscription_tests {
 
     fn timeline_request(live: &mut LiveSubscriptions, agent: Option<&str>) -> (String, Value) {
         let message = live
-            .timeline_request(agent)
+            .begin_timeline_request(agent)
+            .map(|(request, agents)| paseo_client::timeline_subscription_request(&request, agents))
             .expect("a timeline request is sent");
         let request_id = paseo_protocol::request_id(&message)
             .expect("timeline requests carry a request id")
@@ -8378,10 +9380,31 @@ mod live_subscription_tests {
     }
 
     #[test]
+    fn older_reads_require_the_same_agent_epoch_and_generation() {
+        let mut shown = ShownTimelines::default();
+        shown.accept_history_epoch("a", "old");
+        let request = OlderRequest {
+            agent_id: "a".into(),
+            request_id: 42,
+            generation: 0,
+            cursor: AgentTimelineCursor {
+                epoch: "old".into(),
+                seq: 50,
+            },
+        };
+        assert!(request.still_current(&shown));
+        shown.accept_history_epoch("a", "new");
+        assert!(!request.still_current(&shown));
+        shown.replace("a");
+        shown.accept_history_epoch("a", "old");
+        assert!(!request.still_current(&shown));
+    }
+
+    #[test]
     fn the_selected_agent_is_subscribed_and_replaced_make_before_break() {
         let mut live = owned();
         assert!(
-            live.timeline_request(None).is_none(),
+            live.begin_timeline_request(None).is_none(),
             "nothing to shrink yet"
         );
         assert!(!live.timeline_ready_for("agent-a"));
@@ -8391,7 +9414,7 @@ mod live_subscription_tests {
         assert_eq!(json["agentIds"], serde_json::json!(["agent-a"]));
         assert!(json.get("cursors").is_none());
         assert!(
-            live.timeline_request(Some("agent-a")).is_none(),
+            live.begin_timeline_request(Some("agent-a")).is_none(),
             "an already requested agent is not requested again"
         );
         assert!(!live.timeline_ready_for("agent-a"), "not accepted yet");
@@ -8440,7 +9463,7 @@ mod live_subscription_tests {
             .observe(&timeline_response(&cleared, Some("sub-empty")))
             .expect("accepted");
         assert_eq!(actions.release, ["sub-b"]);
-        assert!(live.timeline_request(None).is_none());
+        assert!(live.begin_timeline_request(None).is_none());
     }
 
     #[test]
@@ -8546,7 +9569,7 @@ mod live_subscription_tests {
         assert!(live.owns_request(&request));
         assert_eq!(live.reject(&request), Some(LiveRejection::Fallback));
         assert!(live.timeline_ready_for("agent-a"));
-        assert!(live.timeline_request(Some("agent-b")).is_none());
+        assert!(live.begin_timeline_request(Some("agent-b")).is_none());
 
         live.events_pending = Some(PendingSubscription::new(id("events-1"), Vec::new()));
         assert_eq!(live.reject("events-1"), Some(LiveRejection::Fallback));
@@ -8631,6 +9654,41 @@ mod live_subscription_tests {
             event_stream_error(&directory, &mut live, rejected),
             EventStreamError::SubscriptionFallback
         );
+    }
+
+    #[test]
+    fn early_owned_row_prevents_current_from_skipping_catch_up() {
+        for agent in ["agent-a", "unrelated"] {
+            let mut live = owned();
+            let (request, _) = timeline_request(&mut live, Some("agent-a"));
+            live.checking = Some((
+                0,
+                AgentTimelineCursor {
+                    epoch: id("e"),
+                    seq: 1,
+                },
+            ));
+            let row = decode(serde_json::json!({
+                "type": "agent_stream",
+                "payload": {
+                    "agentId": agent, "subscriptionId": "sub-a",
+                    "timestamp": "2026-01-01T00:00:01.000Z", "epoch": "e", "seq": 2,
+                    "event": { "type": "timeline", "provider": "claude",
+                        "item": { "type": "assistant_message", "text": "early" } }
+                }
+            }));
+            assert!(!live.routes_timeline(Some(&id("sub-a"))));
+            live.observe(&row).unwrap();
+            live.observe(&decode(serde_json::json!({
+                "type": "agent.timeline.set_subscription.response",
+                "payload": { "requestId": request, "subscriptionId": "sub-a",
+                    "agentIds": ["agent-a"], "timelines": { "agent-a": "current" } }
+            })))
+            .unwrap();
+            assert!(live.routes_timeline(Some(&id("sub-a"))));
+            assert!(live.timeline_ready_for("agent-a"));
+            assert_eq!(live.confirmed.is_none(), agent == "agent-a");
+        }
     }
 
     #[test]

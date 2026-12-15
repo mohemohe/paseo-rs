@@ -2,8 +2,9 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    CallExpression, Declaration, ExportDeclaration, Expression, IdentifierReference, Program,
-    Statement, TSImportEqualsDeclaration, TSImportType, TSModuleReference,
+    CallExpression, Declaration, ExportDeclaration, Expression, IdentifierReference,
+    ImportExpression, Program, Statement, TSImportEqualsDeclaration, TSImportType,
+    TSModuleReference,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_codegen::Codegen;
@@ -85,27 +86,7 @@ pub(crate) fn transform_module(
     let mut import_type_scan = InlineImportTypeScan::default();
     import_type_scan.visit_program(&program);
     requested_imports.extend(import_type_scan.requests);
-    requested_imports.sort_by(|left, right| {
-        (left.span.start, left.span.end, &left.specifier).cmp(&(
-            right.span.start,
-            right.span.end,
-            &right.specifier,
-        ))
-    });
-    requested_imports.dedup_by(|left, right| {
-        left.specifier == right.specifier
-            && left.span == right.span
-            && left.is_type == right.is_type
-    });
-
     let mut unsupported_syntax = Vec::new();
-    for dynamic_import in &module_record.dynamic_imports {
-        unsupported_syntax.push(UnsupportedSyntaxUse {
-            kind: UnsupportedModuleKind::DynamicImport,
-            span: span(dynamic_import.span),
-            detail: "dynamic import is unsupported".to_owned(),
-        });
-    }
     let semantic = SemanticBuilder::new_compiler()
         .with_excess_capacity(2.0)
         .with_enum_eval(true)
@@ -123,8 +104,22 @@ pub(crate) fn transform_module(
 
     let scoping = semantic.semantic.into_scoping();
     let type_reclassifiable_targets = collect_type_reclassifiable_import_equals_targets(&program);
-    let mut pre_transform_scan = CommonJsScan::new(&scoping, type_reclassifiable_targets);
+    let mut pre_transform_scan = ModuleSyntaxScan::new(&scoping, type_reclassifiable_targets);
     pre_transform_scan.visit_program(&program);
+    requested_imports.extend(pre_transform_scan.dynamic);
+    requested_imports.sort_by(|left, right| {
+        (left.span.start, left.span.end, &left.specifier).cmp(&(
+            right.span.start,
+            right.span.end,
+            &right.specifier,
+        ))
+    });
+    requested_imports.dedup_by(|left, right| {
+        left.specifier == right.specifier
+            && left.span == right.span
+            && left.is_type == right.is_type
+    });
+
     unsupported_syntax.extend(pre_transform_scan.uses);
 
     let mut options = TransformOptions::default();
@@ -160,7 +155,7 @@ pub(crate) fn transform_module(
     }
     let output_scoping = output_semantic.semantic.into_scoping();
 
-    let mut output_scan = CommonJsScan::new(&output_scoping, Vec::new());
+    let mut output_scan = ModuleSyntaxScan::new(&output_scoping, Vec::new());
     output_scan.visit_program(&program);
     unsupported_syntax.extend(output_scan.uses);
     unsupported_syntax.sort_by_key(|usage| (usage.span.start, usage.span.end));
@@ -169,7 +164,7 @@ pub(crate) fn transform_module(
     });
 
     let has_default_export = has_default_export(&program);
-    let output_specifiers = collect_output_specifiers(&program);
+    let output_specifiers = collect_output_specifiers(&program, output_scan.dynamic);
     let source = Codegen::new().build(&program).code;
     let hash = ContentHash::sha256(source.as_bytes());
 
@@ -349,7 +344,7 @@ fn is_jsx_pragma_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | VT | FF)
 }
 
-fn convert_diagnostics(
+pub(crate) fn convert_diagnostics(
     diagnostics: Diagnostics,
     relative_path: &str,
     phase: DiagnosticPhase,
@@ -396,7 +391,10 @@ fn has_default_export(program: &Program<'_>) -> bool {
     })
 }
 
-fn collect_output_specifiers(program: &Program<'_>) -> Vec<(String, SourceSpan)> {
+fn collect_output_specifiers(
+    program: &Program<'_>,
+    dynamic: Vec<RequestedImport>,
+) -> Vec<(String, SourceSpan)> {
     let mut specifiers = Vec::new();
     for statement in &program.body {
         match statement {
@@ -418,6 +416,11 @@ fn collect_output_specifiers(program: &Program<'_>) -> Vec<(String, SourceSpan)>
             _ => {}
         }
     }
+    specifiers.extend(
+        dynamic
+            .into_iter()
+            .map(|import| (import.specifier, import.span)),
+    );
     specifiers.sort_by_key(|(_, span)| (span.start, span.end));
     specifiers
 }
@@ -485,19 +488,21 @@ impl<'a> Visit<'a> for TypeReclassifiableImportEqualsTargetScan {
     }
 }
 
-struct CommonJsScan<'scoping> {
+struct ModuleSyntaxScan<'scoping> {
+    dynamic: Vec<RequestedImport>,
     uses: Vec<UnsupportedSyntaxUse>,
     scoping: &'scoping Scoping,
     require_call_callees: Vec<ReferenceId>,
     type_reclassifiable_import_equals_targets: Vec<ReferenceId>,
 }
 
-impl<'scoping> CommonJsScan<'scoping> {
+impl<'scoping> ModuleSyntaxScan<'scoping> {
     fn new(
         scoping: &'scoping Scoping,
         type_reclassifiable_import_equals_targets: Vec<ReferenceId>,
     ) -> Self {
         Self {
+            dynamic: Vec::new(),
             uses: Vec::new(),
             scoping,
             require_call_callees: Vec::new(),
@@ -506,7 +511,34 @@ impl<'scoping> CommonJsScan<'scoping> {
     }
 }
 
-impl<'a> Visit<'a> for CommonJsScan<'_> {
+pub(crate) fn dynamic_specifier<'a>(import: &'a ImportExpression<'_>) -> Option<&'a str> {
+    match &import.source {
+        Expression::StringLiteral(value) => value.value.as_str(),
+        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+            template.quasis.first()?.value.cooked.as_ref()?.as_str()
+        }
+        _ => None,
+    }
+}
+
+impl<'a> Visit<'a> for ModuleSyntaxScan<'_> {
+    fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+        if let Some(specifier) = dynamic_specifier(import) {
+            self.dynamic.push(RequestedImport {
+                specifier: specifier.to_owned(),
+                span: span(import.source.span()),
+                is_type: false,
+            });
+        } else {
+            self.uses.push(UnsupportedSyntaxUse {
+                kind: UnsupportedModuleKind::DynamicImport,
+                span: span(import.span),
+                detail: "dynamic import requires a string literal or a template literal without substitutions".to_owned(),
+            });
+        }
+        walk::walk_import_expression(self, import);
+    }
+
     fn visit_call_expression(&mut self, expression: &CallExpression<'a>) {
         if let Expression::Identifier(identifier) = expression.callee.get_inner_expression()
             && is_unresolved_global_runtime_reference(identifier, "require", self.scoping)

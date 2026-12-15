@@ -11,11 +11,10 @@ use paseo_core::timeline::{
 };
 use paseo_protocol::{
     AgentMetric, AgentSnapshot, AgentStatus, AgentTimelineCollapse, AgentTimelineCursor,
-    AgentTimelineDirection, AgentTimelineEntry, AgentTimelineItem, AgentTimelineProjection,
-    AgentTimelineRetirement, AgentTimelineSeqRange, AgentTimelineWindow, AttentionReason,
-    FetchAgentTimelineRequestPayload, FetchAgentTimelineResponsePayload, RequiredNullable,
-    SessionOutboundMessage, WaitForFinishRequestPayload, WaitForFinishResponsePayload,
-    WaitForFinishStatus,
+    AgentTimelineDirection, AgentTimelineEntry, AgentTimelineProjection, AgentTimelineRetirement,
+    AgentTimelineSeqRange, AgentTimelineWindow, AttentionReason, FetchAgentTimelineRequestPayload,
+    FetchAgentTimelineResponsePayload, RequiredNullable, SessionOutboundMessage,
+    WaitForFinishRequestPayload, WaitForFinishResponsePayload, WaitForFinishStatus,
 };
 use serde_json::Value;
 use tokio::time::{self, Instant};
@@ -61,17 +60,21 @@ fn read_cursor(cursor: &AgentTimelineCursor, applies_rewinds: bool) -> TimelineC
     }
 }
 
+// A known agent may have no stored history yet. Keep this distinct from a failed read.
+pub(super) fn history_head(
+    backend: &paseo_core::timeline::SqliteTimelineBackend<'_>,
+    scope: &TimelineScope,
+) -> Result<Option<paseo_core::timeline::TimelineHead>, String> {
+    backend.head(scope).map_err(|error| error.to_string())
+}
+
 pub(super) fn fetch_page(
     database: &super::DaemonDatabase,
     scope: &TimelineScope,
     options: &TimelineFetchOptions,
 ) -> Result<TimelinePage, String> {
     let backend = create_sqlite_timeline_backend(database);
-    if backend
-        .head(scope)
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
+    if history_head(&backend, scope)?.is_none() {
         return Ok(None);
     }
     backend
@@ -81,6 +84,17 @@ pub(super) fn fetch_page(
 }
 
 impl AgentService {
+    pub(super) async fn history_record(
+        &self,
+        agent_id: &str,
+    ) -> Result<super::StoredAgentRecord, String> {
+        load_agent_records(self.inner.clone())
+            .await?
+            .into_iter()
+            .find(|record| record.id == agent_id)
+            .ok_or_else(|| format!("Agent not found: {agent_id}"))
+    }
+
     /// Upstream `handleFetchAgentTimelineRequest`: a projected page of the agent's stored
     /// timeline. An unknown agent (or a failed read) answers `agent: null` with `error`.
     pub(super) async fn handle_fetch_timeline(
@@ -122,10 +136,13 @@ impl AgentService {
                 error: RequiredNullable::value(error),
             },
         };
-        ctx.send_session(SessionOutboundMessage::FetchAgentTimelineResponse {
-            payload: Box::new(payload),
-        })
-        .await;
+        // Stored items may come from a newer provider. Only the receiving client
+        // should prune unknown variants, so keep the JSON through serialization.
+        let response = serde_json::json!({
+            "type": "session",
+            "message": {"type": "fetch_agent_timeline_response", "payload": payload},
+        });
+        ctx.outbound().send_text(response.to_string()).await;
     }
 
     async fn read_timeline_page(
@@ -133,13 +150,9 @@ impl AgentService {
         ctx: &SessionContext,
         request: &FetchAgentTimelineRequestPayload,
         direction: AgentTimelineDirection,
-    ) -> Result<FetchAgentTimelineResponsePayload, String> {
+    ) -> Result<FetchAgentTimelineResponsePayload<Value>, String> {
         let inner = self.inner.clone();
-        let records = load_agent_records(inner.clone()).await?;
-        let record = records
-            .into_iter()
-            .find(|record| record.id == request.agent_id)
-            .ok_or_else(|| format!("Agent not found: {}", request.agent_id))?;
+        let record = self.history_record(&request.agent_id).await?;
         let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
         let options = TimelineFetchOptions {
             direction: Some(match direction {
@@ -188,7 +201,7 @@ fn timeline_page_payload(
     direction: AgentTimelineDirection,
     snapshot: AgentSnapshot,
     page: TimelinePage,
-) -> FetchAgentTimelineResponsePayload {
+) -> FetchAgentTimelineResponsePayload<Value> {
     let merge_window = (request.merge_window == Some(true)).then_some(true);
     let Some(page) = page else {
         // No timeline row was ever stored for the agent: an empty page with no epoch yet.
@@ -231,11 +244,10 @@ fn timeline_page_payload(
             })
             .into()
     };
-    let reasoning_merge = ctx.supports_reasoning_merge_enum();
     let entries = page
         .rows
-        .iter()
-        .filter_map(|row| timeline_entry(row, &snapshot.provider, reasoning_merge))
+        .into_iter()
+        .filter_map(|row| timeline_entry(row, &snapshot.provider, ctx))
         .collect();
     FetchAgentTimelineResponsePayload {
         request_id: request.request_id.clone(),
@@ -276,14 +288,25 @@ fn nonnegative(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-/// One stored projected row as a wire entry. A row whose item this protocol cannot represent
-/// is left out of the page.
+/// Apply capability gates without reinterpreting the provider's item.
 fn timeline_entry(
-    row: &ProjectedTimelineRow,
+    mut row: ProjectedTimelineRow,
     agent_provider: &str,
-    reasoning_merge: bool,
-) -> Option<AgentTimelineEntry> {
-    let item = serde_json::from_value::<AgentTimelineItem>(row.row.item.clone()).ok()?;
+    ctx: &SessionContext,
+) -> Option<AgentTimelineEntry<Value>> {
+    let item = row.row.item.take();
+    if !item.is_object() {
+        tracing::warn!(seq = row.seq_end, "skipping non-object timeline item");
+        return None;
+    }
+    if item
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| !ctx.supports_timeline_item(kind))
+    {
+        return None;
+    }
+    let reasoning_merge = ctx.supports_reasoning_merge_enum();
     let collapsed = row
         .collapsed
         .iter()
@@ -295,18 +318,18 @@ fn timeline_entry(
     let turn_metrics = row
         .row
         .turn_metrics
-        .clone()
+        .take()
         .and_then(|metrics| serde_json::from_value::<Vec<AgentMetric>>(metrics).ok());
     Some(AgentTimelineEntry {
         // A row keeps the provider that wrote it; older rows have none.
         provider: row
             .row
             .provider
-            .clone()
+            .take()
             .unwrap_or_else(|| agent_provider.to_owned()),
         item,
-        turn_id: row.row.turn_id.clone(),
-        timestamp: row.row.timestamp.clone(),
+        turn_id: row.row.turn_id.take(),
+        timestamp: std::mem::take(&mut row.row.timestamp),
         seq_start: u64::try_from(row.seq_start).ok()?,
         seq_end: u64::try_from(row.seq_end).ok()?,
         source_seq_ranges: row

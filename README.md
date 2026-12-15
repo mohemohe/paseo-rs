@@ -10,12 +10,12 @@ The MVP vertical slice for macOS contains:
 
 - a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login (see [External tools and accounts](#external-tools-and-accounts));
 - the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, and plugin operations;
-- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a timeline with Markdown replies, collapsible Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin workspace panels opened as workspace tabs;
+- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a searchable timeline with a prompt outline, Markdown replies, collapsible turns, Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, チャットとペイン with timeline preferences, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
 - daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
-- an in-memory Oxc plugin compiler plus dedicated-thread Boa runtimes for the server and client parts of the pinned upstream `plugin-examples/local-plugin` fixture.
+- an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugin RPCs support subscriptions and binary results and events.
 
-Not implemented: arbitrary npm packages, Node/CommonJS semantics, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, SSH or TLS transport, and non-Claude providers.
+Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, SSH or TLS transport, and non-Claude providers.
 
 ## Dependency pins
 
@@ -46,7 +46,7 @@ export PASEO_HOME=/tmp/paseo-rs-demo
 mkdir -p "$PASEO_HOME"
 ```
 
-Plugin runtimes only start when `pluginsEnabled` is `true` in `config.json`. To try the plugin fixture, write this before starting the daemon:
+Server plugins require `paseo-plugin-host` beside the daemon executable or at `PASEO_PLUGIN_HOST_BIN`. Plugin runtimes only start when `pluginsEnabled` is `true` in `config.json`. To try the plugin fixture, write this before starting the daemon:
 
 ```sh
 printf '%s\n' '{"version":1,"pluginsEnabled":true}' > "$PASEO_HOME/config.json"
@@ -122,7 +122,7 @@ A project's "+" creates a workspace in the shared project directory. 新しい�
 
 Open ⋯ → セットアップを表示 in a worktree header to follow setup progress. Expand a command to read its log. On supported hosts, you can rerun setup and use the header’s スクリプト menu to start or stop scripts defined in `paseo.json`.
 
-To start a Claude agent, type into the composer of a draft 新しいエージェント tab (the tab bar's "+") or of a workspace without agents, pick the model, effort and permission mode below it, and send. With a workspace selected and the fixture plugin running, the tab bar's "+" menu opens the plugin's workspace panel as a tab, and its counter button calls the plugin's server RPC through the daemon. Plugins are managed in Settings (the gear at the bottom of the sidebar) under ホスト → プラグイン.
+To start a Claude agent, type into the composer of a draft 新しいエージェント tab (the tab bar's "+") or of a workspace without agents, pick the model, effort and permission mode below it, and send. Allow the fixture plugin to run on this device under Settings → ホスト → プラグイン. With a workspace selected and the fixture plugin running, the tab bar's "+" menu opens the plugin's workspace panel as a tab, and its counter button calls the plugin's server RPC through the daemon.
 
 Open a project's ⋮ menu to open its folder, rename the project, change its icon on macOS, reset the icon, or remove the project. Confirming removal archives its workspaces and agents and leaves the project files on disk.
 
@@ -130,7 +130,13 @@ Right-click a workspace or open its ⋮ menu to rename it, pin it, change its re
 
 Click a PR or merge request number in the sidebar to open it in your browser. The header’s Git menu offers commit, pull, push, pull-and-push, local merge and update from base as applicable. Choose ワークスペースをアーカイブ at the bottom of that menu to archive the current workspace. On hosts that support them, you can also refresh status manually and choose which files to commit. Leave the message blank to ask the Rust daemon to generate one.
 
-Expand Thinking to read reasoning supplied by the provider. Hover over the chart in a finished turn to see its statistics. Choose メッセージをフォーク to start a draft in a new tab or workspace with a chat history attachment. Sending creates the new agent. Drafts become agent tabs in place, and title changes and completed turns preserve tab order.
+Scroll up to load older messages without losing your place. Choose 再試行 if history fails to load or 下にスクロール to return to the latest message. With two or more prompts, hover over the outline rail to preview a prompt and click to jump to it. Press ⌘F to find text in the conversation, Enter or Shift+Enter to move between matches and Escape to close Find.
+
+Expand Thinking to read reasoning supplied by the provider. By default, a finished turn folds the work before its final answer into one expandable line. In Settings → チャットとペイン, you can show all rows, collapse only tool calls, expand Thinking automatically or hide the outline. Hover over a prompt for its local timestamp or over a turn's duration for its completion time. Hover over the chart for statistics when the provider supplies them.
+
+Choose もっと見る to expand a long prompt. In Markdown replies, hover over a quote to copy it. Mermaid diagrams have a source view, and inline and display math render as formulas.
+
+Choose メッセージをフォーク to start a draft in a new tab or workspace with a chat history attachment. Sending creates the new agent. Drafts become agent tabs in place, and title changes and completed turns preserve tab order.
 
 ### External tools and accounts
 
@@ -183,7 +189,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `agent stop (<id> | --all | --cwd <path>)`, `agent wait <id> [--timeout <duration>]`
 - `permit ls`, `permit allow <agent> (<request-id> | --all) [--input <json>]`, `permit deny <agent> (<request-id> | --all) [--message <text>] [--interrupt]`
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
-- `plugin ls [id]`, `plugin logs <id>`, `plugin install <source> [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
+- `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
 
 `agent ls` lists active agents across directories without filtering by the current directory. `--global` drops the active scope. `--background` includes background agents and agents in background workspaces. `--all` also includes archived agents. Both inclusion flags require the host feature `backgroundWorkspaces`. JSON rows include `background` and, when supplied, `backgroundWork` and `waitingOn`.
 

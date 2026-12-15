@@ -553,6 +553,7 @@ fn wait_for_assistant_timeline_text(events: &Receiver<BridgeEvent>, agent_id: &s
         BridgeEvent::AgentTimelineHistory {
             agent_id: actual,
             entries,
+            ..
         } => actual == agent_id && entries.iter().any(shows),
         _ => false,
     });
@@ -1040,6 +1041,13 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     drain_bridge_events(&bridge.events);
     bridge
         .commands
+        .send(BridgeCommand::SetPluginApprovals {
+            server_id: client.server_info().server_id.as_str().to_owned(),
+            allowed: ["local-example".to_owned()].into(),
+        })
+        .expect("approve the counter on this server");
+    bridge
+        .commands
         .send(BridgeCommand::ReloadPlugin {
             plugin_id: "local-example".to_owned(),
         })
@@ -1063,6 +1071,8 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     bridge
         .commands
         .send(BridgeCommand::PluginWorkspaceInput {
+            host_label: "Fixture host".into(),
+            open_panels: [("local-example".into(), "counter".into(), "workspace".into())].into(),
             workspace_id: workspace_id.clone(),
             workspace_name: workspace_name.clone(),
         })
@@ -1295,7 +1305,9 @@ async fn a_streamed_tool_call_and_its_result_fold_into_one_completed_row() {
                 }
                 timeline::apply_live_row(&mut rows, entry);
             }
-            Ok(BridgeEvent::AgentTimelineHistory { agent_id, entries }) if agent_id == agent.id => {
+            Ok(BridgeEvent::AgentTimelineHistory {
+                agent_id, entries, ..
+            }) if agent_id == agent.id => {
                 timeline::merge_history(&mut rows, entries);
             }
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}

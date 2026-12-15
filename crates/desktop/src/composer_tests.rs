@@ -2483,13 +2483,21 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
             workspace_id: state.selected_workspace.clone(),
             agent_id: String::new(),
             title: "Counter pill".to_owned(),
-            icon: None,
+            icon: Some(paseo_plugin_ui::PluginIcon::Named("Blocks".into())),
             label: Some("Count".to_owned()),
         }],
     }];
     let mut rt = runtime(state);
     rt.frame(0.0);
 
+    assert_eq!(
+        rt.state.plugin_runtime_snapshots[0].composer_pills[0].icon,
+        Some(paseo_plugin_ui::PluginIcon::Named("Blocks".into()))
+    );
+    assert!(
+        rt.find("composer-plugin-icon-local-example-counter-pill")
+            .is_some()
+    );
     rt.click("composer-diff-pill");
     assert_eq!(rt.state.open_menu, Some(crate::state::ShellMenu::Git));
     rt.update(|state, _| crate::state::set_open_menu(state, None));

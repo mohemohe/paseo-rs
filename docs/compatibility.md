@@ -37,7 +37,7 @@ The wire protocol follows upstream's protocol version 1 as of release `0.20.3`. 
 | Shared Rust client → both daemons | Compare `turn_completed.metrics` with the fetched reply’s `turnMetrics`, fork at its projected cursor and create a workspace with an initial agent. Check the fake Claude input blocks for history followed by the new prompt. | `crates/cli/tests/composer_interop.rs` (upstream opt-in) |
 | paseo-rs desktop UI → upstream `0.20.3` daemon | The live app driven by clicks, typing and a file drop: sidebar git data (branch, diff stat), a draft tab's model/effort/mode/Fast choices creating an agent, the user's prompt row, interrupt, live effort/mode/Ultracode/Fast/model changes, a message with a dropped image, a streamed Markdown reply, Thinking, the stats button and a fork into a draft tab | `live_e2e_tests::live_desktop_drives_an_upstream_daemon` in `crates/desktop/src/live_e2e_tests.rs` (opt-in) |
 | upstream `0.20.3` CLI → paseo-rs daemon | `run`, `ls`, `send`, `wait`, `logs`, `inspect` | Manual run against a paseo-rs daemon with the fake Claude CLI |
-| upstream clients → paseo-rs daemon | Owned subscriptions (host-assigned ids, release, tagged delivery, legacy slots), `agent.timeline.set_subscription`, `session.events.set_subscription`, `fetch_agent_timeline`, `wait_for_finish`, `agent_permission_response` replies, `resume_agent_request` → `agent_resumed` and `refresh_agent_request` → `agent_refreshed` status replies, unknown or malformed requests answered like upstream | `crates/daemon/tests/` (for example `owned_delivery.rs`) and `crates/protocol/tests/interop_0203.rs` |
+| upstream clients → paseo-rs daemon | Owned subscriptions (host-assigned ids, release, tagged delivery, legacy slots), `agent.timeline.set_subscription` with cursor freshness checks, `session.events.set_subscription`, `fetch_agent_timeline` with whole-turn tail and before paging (canonical requests also return projected rows), `agent.timeline.search`, `agent.timeline.list_prompts`, `wait_for_finish`, `agent_permission_response` replies, `resume_agent_request` → `agent_resumed` and `refresh_agent_request` → `agent_refreshed` status replies, unknown or malformed requests answered like upstream | `crates/daemon/tests/` (for example `owned_delivery.rs`) and `crates/protocol/tests/interop_0203.rs` |
 
 The protocol crate also models the sidebar and git wire surface of `0.20.3`: the descriptor's `branch`, `baseBranch`, `updatedAt` and a typed `githubRuntime` (pull request, CI checks, review decision; unknown keys and open enum values are kept rather than rejected), `workspace.pin.set.*`, `project.list.*` and the `project.update` event, `usage.list_reports.request`/`.update`/`.response` and the `status` `usage_report_changed` push, `checkout_status_*` and the `checkout_status_update` event, `checkout_pr_status_*`, and the `checkout_commit_*`/`checkout_pull_*`/`checkout_push_*` requests sent by the header’s Git split button. Upstream's "open in editor" button is not a wire request (the Electron main process opens the editor), so none is modelled. The fixtures are in `tests/fixtures/protocol` and are checked by `crates/protocol/tests/sidebar_git.rs`. The paseo-rs daemon decodes and authorizes these requests with upstream's operation permissions and serves them:
 
@@ -89,7 +89,7 @@ The desktop's sidebar uses this surface: it projects each descriptor's title, br
 
 The sidebar falls back to `checkout_pr_status_request` when the descriptor lacks a pull request. Clicking the PR or MR number opens its URL. The header prioritises commit, pull, push, merge locally and update from base in that order. The menu also offers プルしてプッシュ (push only after a successful pull) and, with `checkoutRefresh`, manual refresh. Unavailable actions show the reason without sending a request. The commit dialog lists changed files and allows selection with `checkoutCommitPaths`. Success captions expire after one second in live and headless runs. Header action replies are matched by request id on the bridge's event connection (`crates/desktop/src/bridge_sidebar.rs`). Desktop tests start their daemons with offline integrations (`crates/desktop/tests/support/offline_daemon.rs`), so they never reach the user's forge or Claude login.
 
-The remaining gaps (no password or local-credential auth in the clients, no binary frames other than file uploads, no `agent_attention_required` from the paseo-rs daemon, no timeline freshness check) are listed in [known-limitations.md](known-limitations.md).
+The remaining gaps (no password or local-credential auth in the clients, no binary frames other than file uploads, no `agent_attention_required` from the paseo-rs daemon) are listed in [known-limitations.md](known-limitations.md).
 
 ## Claude Code CLI control protocol
 
@@ -169,6 +169,12 @@ The daemon and the shared client (`paseo-client`) speak upstream v0.20.3's compo
 
 Covered by `crates/daemon/tests/agent_config.rs`, `crates/cli/tests/client_composer.rs`, `crates/protocol/tests/composer.rs` and `crates/cli/tests/composer_interop.rs`. The last runs the same composer flow (catalogue, controls, upload, create with an uploaded image, then live mode/model/thinking/option changes) against the paseo-rs daemon and, opt-in, against upstream's daemon, and checks that both send Claude the same argv flags, content blocks and control requests. It was last run against upstream `0.20.3`.
 
+### Timeline subscriptions and history
+
+- With `timelineFreshnessCheck`, the client can send per-agent `cursors` in `agent.timeline.set_subscription.request`. The response reports `current` or `behind` in `timelines` and includes snapshots of current agents in `agents`.
+- With `wholeTurnTimeline`, the client can request `wholeTurns: true` for tail and `before` pages. Like upstream, the daemon accepts `projection: "canonical"` and returns projected rows. Fetch preserves stored JSON objects the Rust item type cannot decode, including their sequence metadata, subject to client capability filters.
+- `agent.timeline.search.request` pages through conversation matches. `agent.timeline.list_prompts.request` supplies the outline rail when the host advertises `agentTimelinePromptIndex`. Both require `workspace.read`. Offline coverage includes `crates/daemon/tests/agent_fork_metrics.rs` and `crates/desktop/tests/timeline_find.rs`.
+
 ### Fork context and turn metrics
 
 The daemon advertises `agentForkContext` and `agentForkContextCursor`. With `workspace.read`, `agent.fork_context.request` returns a `chat_history` text attachment. It uses the projected timeline through the inclusive `boundaryCursor` (epoch and `seqEnd`), the last assistant reply with the supplied `boundaryMessageId`, or the entire conversation for an in-flight fork. An invalid cursor takes precedence over a matching message id and returns an error. The 100,000 UTF-16 unit budget includes the wrapper and source metadata. The summary omits reasoning, raw external tool input and tool output. `itemCount` counts selected projected rows before filtering and truncation.
@@ -181,7 +187,7 @@ The daemon sends provider-formatted `metrics` on `turn_completed` and stores `tu
 
 The desktop workspace draft lists registered projects, including empty ones. Worktree drafts use `branch_suggestions_request` for the selected repository and `validate_branch_request` for a new name. A selected ref uses `branch-off` or `checkout`. Without a selection, forks retain the local branch and fresh drafts use the daemon default.
 
-The desktop displays the daemon’s metric rows in order, including optional tone, steps and cost. The displayed working time comes from timeline timestamps. Thinking starts collapsed and requires a reasoning item. A completed fork uses the reply cursor when supported, with a message ID fallback on older hosts. The two destinations seed a draft from the source agent’s settings. The tab order survives renames and turn completion during the session.
+The desktop displays the daemon’s metric rows in order, including optional tone, steps and cost. The footer shows elapsed time from timeline timestamps and switches to completion time on hover. With no known start it shows completion time alone. A successful copy shows a check for 1.5 seconds. Prompt timestamps follow the macOS locale and clock preference. Thinking requires a reasoning item and starts collapsed unless automatic expansion is enabled. A completed fork uses the reply cursor when supported, with a message ID fallback on older hosts. The two destinations seed a draft from the source agent’s settings. The tab order survives renames and turn completion during the session.
 
 ### Desktop composer
 
@@ -210,20 +216,20 @@ Covered by `crates/desktop/tests/composer_bridge.rs` (our daemon with the fake C
 | Validation schemas | The fixture's Zod subset: `z.object`, `z.number`, and `z.string` for RPC input/output contracts | `implemented` |
 | Server RPC registration | `PluginServerContext.handle(incrementRpc, increment)` | `implemented` |
 | Server lifecycle | Cleanup function returned by the server contribution | `implemented` |
-| Workspace panels | `PluginClientContext.addWorkspacePanel` with `id`, `title`, `icon`, `context`, `locations`, and `Component` | `partial`: registration and rendering work; the desktop opens a panel as a workspace tab from the tab bar's "+" menu; the `explorer` location and the panel icon are not presented |
+| Workspace panels | `PluginClientContext.addWorkspacePanel` with `id`, `title`, `icon`, `context`, `locations`, and `Component` | `partial`: registration and rendering work; the desktop shows panel icons and supports workspace tabs and the `explorer` area. Agent-targeted panels are unsupported |
 | Command Center | `PluginClientContext.addCommandCenterItem` and `onSelect({ openPanel })` | `partial`: registration and selection work in the runtime; the desktop only lists item titles as text in Settings → プラグイン and cannot select them |
-| Composer pills | `PluginClientContext.addComposerPill`, removal, and press behavior | `partial`: registration, removal, and press work in the runtime; the desktop shows each pill's label above the composer of its workspace (and agent) with its title as tooltip, and pressing it runs the plugin's press handler on the plugin worker; pill icons are not drawn |
-| Panel opening | `PluginClientContext.openPanel("counter", { workspaceId })` | `partial`: the runtime emits an owned open-panel event; the desktop ignores it |
+| Composer pills | `PluginClientContext.addComposerPill`, removal, and press behavior | `partial`: registration, removal, and press work in the runtime; the desktop shows the label and supported icon above the matching composer, with the title as a tooltip |
+| Panel opening | `PluginClientContext.openPanel("counter", { workspaceId })` | `partial`: the desktop opens the registered panel in the requested workspace and supports workspace and explorer locations |
 | Agent observation | `client.paseo.agents.list({ subscribe: {}, signal })`, snapshots, `agent_update` messages, and abort | `implemented` |
 | Client lifecycle | Cleanup function returned by the client contribution, including aborting observation and removing pills | `implemented` |
 | Workspace hook | `useWorkspace(workspaceId, selector)` | `implemented` |
 | RPC hook | `useRpc(incrementRpc)` | `implemented` |
 | Mutation hook | The fixture's `@tanstack/react-query` `useMutation({ mutationFn })` subset (`data`, `error`, `isPending`, `mutate`) | `implemented` |
 | React hooks | The fixture's `react` `useMemo` and `useCallback` | `implemented` |
-| React Native primitives | `react-native` `View`, `Text`, and `Pressable`, including `style`, `accessibilityRole`, `accessibilityLabel`, and `onPress` | `partial`: events and accessibility metadata work; style conversion to Rune covers a subset and is approximate |
-| Host UI components | `@getpaseo/plugin/client/ui` `Markdown` and `ExternalLink` | `partial`: Markdown is shown as plain text with simple markers stripped; `ExternalLink` is shown as text and never opens the URL |
+| React Native primitives | `react-native` `View`, `Text`, and `Pressable`, including `style`, `accessibilityRole`, `accessibilityLabel`, and `onPress` | `partial`: events and accessibility metadata work; Rune supports style arrays, `StyleSheet.create` and a subset of layout and text styles. Per-side border colors and `wrap-reverse` are unsupported |
+| Host UI components | `@getpaseo/plugin/client/ui` `Markdown` and `ExternalLink` | `partial`: Rune renders Markdown. External links open HTTP and HTTPS URLs with the system opener |
 | Panel props | `theme.colors`, `layout.compact`, `workspaceId`, and optional `navigation.openBrowser` | `partial`: theme, layout, and workspace props are supplied; the desktop does not offer `navigation.openBrowser` |
-| Icons | Inline SVG via `{ svg: counterIcon }` and the host icon name `"Blocks"` | `partial`: registered and validated by the runtime; the desktop does not draw them |
+| Icons | Inline SVG via `{ svg: counterIcon }` and the host icon name `"Blocks"` | `partial`: the desktop renders inline SVG and embedded Lucide icons on panels and pills. It does not embed the full Lucide catalog |
 | Console | `console.error` on agent observation failure | `partial`: captured by the runtime as owned console events; the desktop discards them |
 | Runtime intrinsics | `Map`, promise continuations, and a host-provided `AbortController` subset | `implemented` |
 
@@ -236,18 +242,24 @@ Covered by `crates/desktop/tests/composer_bridge.rs` (our daemon with the fake C
 
 ## Compatibility boundaries
 
-Full Node.js, CommonJS, npm, React, and React Native compatibility is out of scope. The MVP provides only the narrow host-owned subsets the pinned `local-plugin` fixture needs. Arbitrary npm packages, community plugins, Node built-ins, CommonJS semantics, a complete React renderer, and the complete React Native API are not targets.
+The desktop requires per-device approval to run client plugins. It can render custom settings screens registered with `addSettingsScreen`. The UI subset lacks text inputs, `settingsRpc`, and translated titles (`PluginMessage` and `defineTranslations`). Full React and React Native compatibility is out of scope.
+
+Each enabled server plugin runs in a separate supervised `paseo-plugin-host` process. The daemon kills a host that exceeds the RPC deadline and retries startup with bounded backoff. Process isolation does not sandbox untrusted code.
 
 The compiler allows only these host imports:
 
 - shared: `@getpaseo/plugin`, `zod`
-- client-only: `@getpaseo/plugin/client`, `@getpaseo/plugin/client/ui`, `react`, `react-native`, `@tanstack/react-query`
+- client-only: `@getpaseo/plugin/client`, `@getpaseo/plugin/client/ui`, `@getpaseo/plugin/client/react-native`, `react`, `react/jsx-runtime`, `react-native`, `@tanstack/react-query`
 - server-only: `@getpaseo/plugin/server`
 
-Client modules cannot import server modules and vice versa. Relative modules must be `.ts`, `.tsx`, `.js`, or `.jsx` files under `client/`, `server/`, or `shared/`. CommonJS (`require`, `module.exports`), dynamic `import()`, Node built-ins, and unknown packages are rejected with compile-time diagnostics.
+Client modules cannot import server modules and vice versa. Relative modules must be `.ts`, `.tsx`, `.js`, or `.jsx` files under `client/`, `server/`, or `shared/`. Dynamic `import()` accepts string literals and template literals without substitutions. The compiler checks these dependencies using the same rules as static imports, and the runtime evaluates them on first use. Computed imports, CommonJS (`require`, `module.exports`), Node built-ins, and unknown packages are rejected with compile-time diagnostics.
 
-TypeScript type-only imports are erased during transformation; there is no type checking. APIs outside the table above are not emulated.
+TypeScript type-only imports are erased during transformation; there is no type checking. The table covers the original fixture. The additional subscription fixture exercises the server APIs described below.
 
-The client bundle served to the Rust desktop is the JSON module-graph envelope `paseo-rs.module-graph.v1`, not upstream's esbuild bundle. Binary plugin/terminal frames, plugin RPC subscriptions, remote plugin sources, and manifest build-command execution are not implemented.
+The daemon sends `clientBundle` as an upstream-style CommonJS factory expression. `clientBundleHash` is the lowercase SHA-256 hex digest of the exact UTF-8 source. The plugin UI runtime accepts these factories, including upstream esbuild output that uses the supported host APIs, and still reads legacy `paseo-rs.module-graph.v1` JSON bundles. Plugin authors write ESM. SVG file imports are unsupported, but inline SVG strings work. Binary terminal frames, remote plugin sources, and manifest build-command execution are not implemented.
+
+The daemon and Rust client also support plugin subscriptions registered with `defineSubscription` and `server.handle`. The server accepts an `event` contract via `defineRpc` and the `server.subscribe` alias. The handler receives `{ paseo, push, signal }`. As in ordinary RPC handlers, `paseo` is currently `null`. The worker validates inputs and events against its Zod subset, including unions and `z.instanceof(Uint8Array)`. The subscription response precedes all pushes, including those made during setup. Release and disconnect abort the signal. Handlers can inspect `signal.reason`, call `signal.throwIfAborted()`, or register an abort listener via `onabort` or `addEventListener`. The loopback tests in `crates/daemon/tests/plugin_runtime.rs` use a separate subscription fixture.
+
+A top-level `Uint8Array` can be a result (`0x21`) or an event (`0x20`). Nested byte arrays are rejected. A client without `plugin_binary_payloads` receives `rpc_error` for a binary invocation result. Binary subscription events use WebSocket binary frames regardless of that capability. The daemon does not accept binary invocation inputs (`0x22`).
 
 This MVP does not claim full Paseo compatibility. Update a status here only when the behavior is implemented and tested.

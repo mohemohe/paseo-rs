@@ -1,6 +1,5 @@
-//! Sessions that own `session.events.set_subscription` subscriptions, for the
-//! daemon-wide session events that are not agent events
-//! (`checkout_status_update`, `project.update`, `status.usage_report_changed`).
+//! Sources for daemon-wide non-agent events, including legacy sessions
+//! that receive project updates or plugin statuses implicitly.
 //!
 //! Upstream emits a subscribed event once per event subscription that selects
 //! it, tagged with that subscription's id for modern (owned-subscription)
@@ -11,7 +10,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use paseo_protocol::{DaemonPermission, SessionEventSubscription};
+use paseo_protocol::{
+    DaemonPermission, OtherStatusPayload, SessionEventSubscription, SessionOutboundMessage,
+};
+use serde_json::Value;
 
 use crate::router::SessionContext;
 
@@ -72,6 +74,28 @@ impl EventSources {
             .collect()
     }
 
+    /// Deliver one status per matching subscription, preserving legacy untagged delivery.
+    pub(super) async fn announce_status(
+        &self,
+        event: SessionEventSubscription,
+        payload: OtherStatusPayload,
+    ) {
+        for (ctx, tags) in self.recipients(event) {
+            for tag in tags {
+                let mut payload = payload.clone();
+                if let Some(tag) = tag {
+                    payload
+                        .fields
+                        .insert("subscriptionId".to_owned(), Value::String(tag));
+                }
+                ctx.send_session(SessionOutboundMessage::OtherStatus {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
+        }
+    }
+
     /// Whether any source currently selects `event`.
     pub(crate) fn any_selects(&self, event: SessionEventSubscription) -> bool {
         self.sources
@@ -103,6 +127,10 @@ fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool 
 fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
     match event {
         SessionEventSubscription::ProjectUpdate => ctx.receives_implicit_project_updates(),
+        // Upstream legacyWantsEvent defaults to true for both plugin statuses,
+        // even when a legacy client advertises explicit_event_subscriptions.
+        SessionEventSubscription::StatusPluginCatalogChanged
+        | SessionEventSubscription::StatusPluginSettingsChanged => !ctx.owned_subscriptions(),
         SessionEventSubscription::CheckoutStatusUpdate => ctx.receives_implicit_checkout_updates(),
         _ => false,
     }

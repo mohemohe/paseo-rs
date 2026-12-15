@@ -213,6 +213,134 @@ fn wait_for_action_success(events: &Receiver<BridgeEvent>, action: PluginActionK
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn catalog_updates_after_install_by_another_client() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin_test_config(&home);
+    let plugin_root = tempfile::tempdir().unwrap();
+    let plugin_path = copy_local_plugin(&plugin_root.path().join("local-example"));
+    let daemon = start_test_daemon(&home).await;
+    let bridge = spawn_test_bridge(&home);
+    // Consume the initial snapshot before the mutation. No desktop command triggers a refresh.
+    wait_for_event(
+        &bridge.events,
+        |event| matches!(event, BridgeEvent::PluginList { plugins } if plugins.is_empty()),
+    );
+    let mut other = bounded(DaemonClient::connect(
+        &daemon.local_addr().to_string(),
+        home.path(),
+        Duration::from_secs(5),
+        &test_identity(),
+    ))
+    .await
+    .unwrap();
+    install_local_plugin(&mut other, &plugin_path).await;
+    let installed = wait_for_local_plugin_list(&bridge.events, |plugin| {
+        plugin.status == PluginStatus::Running
+    });
+    assert_eq!(installed.directory, plugin_path);
+    bounded(other.close()).await;
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn folder_install_approval_global_toggle_and_removal_reach_settings() {
+    use paseo_desktop::State;
+    use rune::{Env, Runtime};
+
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"version":1,"pluginsEnabled":false}"#,
+    )
+    .unwrap();
+    let plugin_root = tempfile::tempdir().unwrap();
+    let folder = plugin_root.path().join("local:example");
+    let plugin_path = copy_local_plugin(&folder);
+    let daemon = start_test_daemon(&home).await;
+    let bridge = spawn_test_bridge(&home);
+    let mut state = State::default();
+    let poll = bridge::composer_test_channels(&mut state, bridge.commands.clone(), bridge.events);
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    let wait = |rt: &mut Runtime<State>, ready: fn(&State) -> bool| {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            rt.update(poll);
+            let state = &rt.state;
+            assert_eq!(state.plugin_error, None);
+            if !state.plugin_busy && ready(state) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "settings timed out: enabled={:?}, plugins={:?}, runtimes={:?}",
+                state.plugins_enabled,
+                state.plugins,
+                state.plugin_runtime_snapshots
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&mut rt, |state| {
+        state.is_connected() && state.plugins_enabled == Some(false)
+    });
+    assert!(rt.state.plugin_registry.is_none());
+    rt.state
+        .install_plugin_from_folder_with(move || Some(folder));
+    wait(&mut rt, |state| {
+        state.plugins_enabled == Some(true)
+            && state.client_plugins.contains("local-example")
+            && state
+                .plugins
+                .iter()
+                .any(|p| p.id == "local-example" && p.status == PluginStatus::Running)
+    });
+    assert_eq!(rt.state.plugins[0].directory, plugin_path);
+    assert_eq!(rt.state.plugin_approval("local-example"), None);
+    assert!(rt.state.plugin_runtime_snapshots.is_empty());
+    rt.state.set_plugin_approval("local-example", true);
+    wait(&mut rt, |state| {
+        state.plugin_runtime_snapshots.iter().any(|runtime| {
+            runtime.plugin_id == "local-example" && !runtime.command_center_items.is_empty()
+        })
+    });
+    rt.state.set_plugin_approval("local-example", false);
+    wait(&mut rt, |state| state.plugin_runtime_snapshots.is_empty());
+
+    rt.state.set_plugins_enabled(false);
+    wait(&mut rt, |state| {
+        state.plugins_enabled == Some(false)
+            && state
+                .plugins
+                .iter()
+                .any(|p| p.enabled && p.status == PluginStatus::Disabled)
+    });
+    rt.state.set_plugins_enabled(true);
+    wait(&mut rt, |state| {
+        state.plugins_enabled == Some(true)
+            && state
+                .plugins
+                .iter()
+                .any(|p| p.enabled && p.status == PluginStatus::Running)
+    });
+    assert_eq!(rt.state.plugin_approval("local-example"), Some(false));
+    rt.state.pending_plugin_removal = Some("local-example".into());
+    rt.state.confirm_plugin_removal();
+    wait(&mut rt, |state| state.plugins.is_empty());
+    assert_eq!(rt.state.plugin_approval("local-example"), None);
+    assert!(Path::new(&plugin_path).is_dir());
+    bridge.commands.send(BridgeCommand::Shutdown).unwrap();
+    bridge.done.recv_timeout(BRIDGE_SHUTDOWN_TIMEOUT).unwrap();
+    shutdown_daemon(daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn bridge_lists_mutates_reloads_and_reads_logs_for_installed_plugin() {
     let home = tempfile::tempdir().expect("temporary daemon home");
     write_plugin_test_config(&home);
