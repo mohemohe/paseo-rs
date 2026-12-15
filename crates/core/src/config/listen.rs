@@ -54,6 +54,20 @@ pub fn resolve_managed_listen_address(persisted: &PersistedConfig) -> String {
     resolve_listen_address(None, |_| None, persisted)
 }
 
+/// Mirror parse_loopback_tcp_listen's invalid-listen checks, without imposing
+/// paseo-rs transport restrictions on a config shared with upstream.
+pub(super) fn validate_listen_syntax(listen: &str) -> Result<(), String> {
+    let entries = crate::split_listen(listen).map_err(|error| error.to_string())?;
+    if let [entry, ..] = entries.as_slice()
+        && let crate::ListenTarget::Tcp { port, .. } =
+            crate::parse_listen_string(entry).map_err(|error| error.to_string())?
+        && (port.fract() != 0.0 || !(0.0..=65_535.0).contains(&port))
+    {
+        return Err(format!("invalid TCP port {port}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -76,6 +90,28 @@ mod tests {
                 ..DaemonConfig::default()
             }),
             ..PersistedConfig::default()
+        }
+    }
+
+    #[test]
+    fn listen_syntax_rejects_invalid_primary_with_extras() {
+        for listen in [
+            "localhost:bad,localhost:6768",
+            "localhost:65536,localhost:6768",
+        ] {
+            assert!(validate_listen_syntax(listen).is_err(), "{listen}");
+        }
+    }
+
+    #[test]
+    fn listen_syntax_accepts_upstream_targets() {
+        for listen in [
+            "0.0.0.0:6767",
+            "/tmp/paseo.sock",
+            "pipe://paseo",
+            "0.0.0.0:6767,localhost:6768,localhost:6769",
+        ] {
+            validate_listen_syntax(listen).unwrap_or_else(|error| panic!("{listen}: {error}"));
         }
     }
 

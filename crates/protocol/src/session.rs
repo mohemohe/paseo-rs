@@ -625,10 +625,22 @@ pub struct GetDaemonConfigRequestPayload {
     pub request_id: String,
 }
 
+// Validate the wire schema while retaining the original JSON for config consumers.
+fn deserialize_daemon_config<'de, T, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    T::deserialize(&value).map_err(serde::de::Error::custom)?;
+    Ok(value)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GetDaemonConfigResponsePayload {
     pub request_id: String,
+    #[serde(deserialize_with = "deserialize_daemon_config::<MutableDaemonConfig, _>")]
     pub config: Value,
 }
 
@@ -636,6 +648,7 @@ pub struct GetDaemonConfigResponsePayload {
 #[serde(rename_all = "camelCase")]
 pub struct SetDaemonConfigRequestPayload {
     pub request_id: String,
+    #[serde(deserialize_with = "deserialize_daemon_config::<MutableDaemonConfigPatch, _>")]
     pub config: Value,
 }
 
@@ -643,6 +656,7 @@ pub struct SetDaemonConfigRequestPayload {
 #[serde(rename_all = "camelCase")]
 pub struct SetDaemonConfigResponsePayload {
     pub request_id: String,
+    #[serde(deserialize_with = "deserialize_daemon_config::<MutableDaemonConfig, _>")]
     pub config: Value,
 }
 
@@ -4664,10 +4678,26 @@ mod daemon_ops {
     }
 
     #[test]
+    fn config_responses_require_full_config() {
+        for kind in ["get_daemon_config_response", "set_daemon_config_response"] {
+            for config in [
+                json!({"future":1}),
+                json!({"mcp":{}}),
+                json!({"mcp":{"injectIntoAgents":true},"pluginsEnabled":null}),
+            ] {
+                let frame = json!({"type":"session","message":{
+                    "type":kind,"payload":{"requestId":"r","config":config}
+                }});
+                assert!(decode_ws_outbound(&frame.to_string()).is_err(), "{frame}");
+            }
+        }
+    }
+
+    #[test]
     fn responses_round_trip() {
         for message in [
-            json!({"type":"get_daemon_config_response","payload":{"requestId":"r","config":{"future":1}}}),
-            json!({"type":"set_daemon_config_response","payload":{"requestId":"r","config":{"future":false}}}),
+            json!({"type":"get_daemon_config_response","payload":{"requestId":"r","config":{"mcp":{"injectIntoAgents":true},"future":1}}}),
+            json!({"type":"set_daemon_config_response","payload":{"requestId":"r","config":{"mcp":{"injectIntoAgents":false},"future":false}}}),
             json!({"type":"daemon.config.reload.response","payload":{"requestId":"r","appliedPaths":["a"],"restartRequiredPaths":["b"],"overrideControlledPaths":["c"]}}),
             json!({"type":"daemon.get_status.response","payload":{
                 "requestId":"r","serverId":"s","pid":1,"nodePath":"node","listen":"localhost:1234","providers":[]

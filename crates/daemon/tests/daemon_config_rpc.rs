@@ -6,6 +6,7 @@ mod workspace_rpc;
 use std::{fs, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
+use paseo_core::config::set_persisted_config_value;
 use paseo_daemon::{DaemonConfig, DaemonLaunchOptions, start_daemon_with_integrations_and_options};
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -98,6 +99,19 @@ async fn empty_home_returns_upstream_defaults_without_writing() {
 }
 
 #[tokio::test]
+async fn first_save_only_applies_the_edited_path() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    assert!(!home.path().join("config.json").exists());
+    let usage = "daemon.usage.enabled";
+    set_persisted_config_value(home.path(), usage, json!(false)).unwrap();
+    reload(&mut client, &[usage], &[], &[]).await;
+    reload(&mut client, &[], &[], &[]).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn patch_merges_latest_file_and_notifies_only_interested_owned_sessions() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;
@@ -183,6 +197,7 @@ async fn concurrent_tool_patches_preserve_each_other_and_sync_legacy_keys() {
 #[tokio::test]
 async fn provider_removal_and_legacy_profile_edits_round_trip() {
     let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("config.json"), "{}").unwrap();
     let daemon = start(home.path()).await;
     let mut client = Client::connect(&daemon, None).await;
     let config = set(&mut client, json!({
@@ -218,7 +233,13 @@ async fn provider_removal_and_legacy_profile_edits_round_trip() {
     assert_eq!(config["providers"], json!({}));
     assert_eq!(config["metadataGeneration"], json!({"providers":[]}));
     assert_eq!(get(&mut client).await, config);
-    reload(&mut client, &[], &[], &[]).await;
+    reload(
+        &mut client,
+        &[],
+        &["agents.metadataGeneration", "daemon.agentProfiles"],
+        &[],
+    )
+    .await;
     daemon.shutdown().await.unwrap();
 }
 
@@ -268,18 +289,31 @@ async fn unrelated_set_preserves_pending_reload_and_compacts_changed_paths() {
         "pluginsEnabled":true
     }).to_string()).unwrap();
     set(&mut client, json!({"appendSystemPrompt":"new"})).await;
+    let pending = &[
+        "agents.metadataGeneration",
+        "daemon.appendSystemPrompt",
+        "daemon.enableTerminalAgentHooks",
+    ];
     reload(
         &mut client,
         &["agents.skills.selection", "worktrees.root"],
-        &[
-            "agents.metadataGeneration",
-            "daemon.enableTerminalAgentHooks",
-            "pluginsEnabled",
-        ],
+        pending,
         &[],
     )
     .await;
-    reload(&mut client, &[], &[], &[]).await;
+    reload(&mut client, &[], pending, &[]).await;
+    fs::write(&path, "{}").unwrap();
+    reload(
+        &mut client,
+        &[
+            "agents.skills.selection",
+            "pluginsEnabled",
+            "worktrees.root",
+        ],
+        &[],
+        &[],
+    )
+    .await;
     daemon.shutdown().await.unwrap();
 }
 
@@ -348,6 +382,17 @@ async fn listen_restart_is_sticky_but_override_is_only_reported_on_change() {
         .await
         .unwrap();
         let mut client = Client::connect(&daemon, None).await;
+        fs::write(
+            &path,
+            r#"{"daemon":{"listen":"localhost:bad"},"pluginsEnabled":true}"#,
+        )
+        .unwrap();
+        let error = client
+            .request(json!({"type":"daemon.config.reload.request"}), "rpc_error")
+            .await;
+        assert_eq!(error["code"], "handler_error");
+        assert!(error["error"].as_str().unwrap().contains("daemon.listen"));
+        fs::write(&path, original.to_string()).unwrap();
         reload(&mut client, &[], &[], &[]).await;
         fs::write(
             &path,
@@ -362,6 +407,18 @@ async fn listen_restart_is_sticky_but_override_is_only_reported_on_change() {
             reload(&mut client, &[], &["daemon.listen"], &[]).await;
             fs::write(&path, original.to_string()).unwrap();
             reload(&mut client, &[], &[], &[]).await;
+        }
+        for listen in [
+            "0.0.0.0:6767",
+            "/tmp/paseo.sock",
+            "127.0.0.1:6767,localhost:6768",
+        ] {
+            fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
+            if listen_override {
+                reload(&mut client, &[], &[], &["daemon.listen"]).await;
+            } else {
+                reload(&mut client, &[], &["daemon.listen"], &[]).await;
+            }
         }
         daemon.shutdown().await.unwrap();
     }
@@ -438,5 +495,115 @@ async fn failed_reload_keeps_snapshot_then_live_reload_notifies_legacy_client() 
         .await;
     assert_eq!(reports["error"], "Usage is off on this host.");
     reload(&mut client, &[], &[], &[]).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_toggle_tracks_applied_state_across_set_and_reload() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"pluginsEnabled":false}"#,
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    set(&mut client, json!({"pluginsEnabled":true})).await;
+    reload(&mut client, &[], &[], &[]).await;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"pluginsEnabled":false}"#,
+    )
+    .unwrap();
+    reload(&mut client, &["pluginsEnabled"], &[], &[]).await;
+    reload(&mut client, &[], &[], &[]).await;
+    set(&mut client, json!({"pluginsEnabled":false})).await;
+    reload(&mut client, &[], &[], &[]).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_replacement_removes_entries_added_since_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let path = home.path().join("config.json");
+    let plugins = json!({"new-plugin":{"source":"directory","path":home.path().join("plugin"),"enabled":false}});
+    set_persisted_config_value(home.path(), "plugins", plugins.clone()).unwrap();
+    assert_eq!(get(&mut client).await["plugins"], plugins);
+    reload(
+        &mut client,
+        &[],
+        &[
+            "plugins.new-plugin.enabled",
+            "plugins.new-plugin.path",
+            "plugins.new-plugin.source",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        set(&mut client, json!({"plugins":{}})).await["plugins"],
+        json!({})
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["plugins"], json!({}));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn disabling_legacy_provider_keeps_command_env_and_unknown_fields() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    let argv = json!(["offline-wrapper", "--test"]);
+    let env = json!({"PROJECT":"demo"});
+    fs::write(
+        &path,
+        json!({"agents":{"providers":{"claude":{
+            "command":{"mode":"replace","argv":argv},"env":env,"future":42
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let config = set(
+        &mut client,
+        json!({"providers":{"claude":{"enabled":false}}}),
+    )
+    .await;
+    assert_eq!(config["providers"]["claude"]["enabled"], false);
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved["agents"]["providers"]["claude"],
+        json!({"command":argv,"env":env,"enabled":false,"future":42})
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn normalized_speech_provider_keeps_credentials_on_model_change() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    fs::write(
+        &path,
+        json!({"features":{"dictation":{"stt":{
+            "provider":" OpenAI ","apiKey":"test-key","baseUrl":"https://example.com"
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    set(
+        &mut client,
+        json!({"features":{"dictation":{"stt":{"provider":"openai","model":"whisper-1"}}}}),
+    )
+    .await;
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let stt = &saved["features"]["dictation"]["stt"];
+    assert_eq!(stt["model"], "whisper-1");
+    assert_eq!(stt["apiKey"], "test-key");
+    assert_eq!(stt["baseUrl"], "https://example.com");
     daemon.shutdown().await.unwrap();
 }

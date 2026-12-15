@@ -24,12 +24,7 @@ pub(super) fn merge(target: &mut Value, patch: Value) {
     }
 }
 
-pub(super) fn apply(
-    raw: &mut Value,
-    patch: &Value,
-    current: &Value,
-    last: &Value,
-) -> Result<(), String> {
+pub(super) fn apply(raw: &mut Value, patch: &Value, current: &Value) -> Result<(), String> {
     object(patch, "config")?;
     for key in [
         "autoArchiveAfterMerge",
@@ -88,7 +83,7 @@ pub(super) fn apply(
         .iter()
         .any(|k| patch.get(k).is_some())
     {
-        apply_providers(raw, patch)?;
+        apply_providers(raw, patch, &current["providers"])?;
     }
     if let Some(profiles) = patch.get("agentProfiles") {
         raw["daemon"]["agentProfiles"] = profiles::patch_profiles(
@@ -101,23 +96,12 @@ pub(super) fn apply(
         raw["pluginsEnabled"] = enabled.clone();
     }
     if let Some(plugins) = patch.get("plugins") {
-        // A replacement from an older view must not delete entries another
-        // writer installed since the last apply.
         let requested = object(plugins, "plugins")?;
-        let previous = object(&last["plugins"], "plugins")?;
-        let mut next = current["plugins"].clone();
-        for id in previous.keys() {
-            if !requested.contains_key(id) {
-                next.as_object_mut().unwrap().remove(id);
-            }
-        }
+        let mut next = json!({});
         for (id, value) in requested {
             let mut source = object(value, "plugins entry")?.clone();
             source.retain(|key, _| matches!(key.as_str(), "source" | "path" | "enabled"));
-            let source = Value::Object(source);
-            if previous.get(id) != Some(&source) {
-                next[id] = source;
-            }
+            next[id] = Value::Object(source);
         }
         raw["plugins"] = next;
     }
@@ -127,7 +111,7 @@ pub(super) fn apply(
     Ok(())
 }
 
-fn apply_providers(raw: &mut Value, patch: &Value) -> Result<(), String> {
+fn apply_providers(raw: &mut Value, patch: &Value, current: &Value) -> Result<(), String> {
     if let Some(providers) = patch.get("providers") {
         for (id, value) in object(providers, "providers")? {
             object(value, "provider")?;
@@ -141,6 +125,13 @@ fn apply_providers(raw: &mut Value, patch: &Value) -> Result<(), String> {
                 continue;
             }
             let target = &mut raw["agents"]["providers"][id];
+            // Use the loader's migrated command without rewriting unrelated fields.
+            if target["command"]["mode"].is_string() {
+                target.as_object_mut().unwrap().remove("command");
+                if let Some(command) = current[id].get("command") {
+                    target["command"] = command.clone();
+                }
+            }
             if let Some(models) = fields.get_mut("shownModels").and_then(Value::as_array_mut) {
                 let mut seen = HashSet::new();
                 models.retain(|model| seen.insert(model.clone()));

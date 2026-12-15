@@ -188,7 +188,11 @@ fn edit(home: &Path, path: &str, value: Option<Value>) -> Result<(), ConfigPathE
     // Validate through the store, but retain unmodified legacy keys and values
     // that would otherwise be transformed by typed serialization.
     let data = serde_json::to_string_pretty(&config).map_err(ConfigPathError::new)? + "\n";
-    parse_persisted_config_str(&data).map_err(ConfigPathError::new)?;
+    let persisted = parse_persisted_config_str(&data).map_err(ConfigPathError::new)?;
+    if let Some(listen) = persisted.daemon.and_then(|daemon| daemon.listen) {
+        super::listen::validate_listen_syntax(&listen)
+            .map_err(|reason| ConfigPathError::new(format!("Invalid daemon.listen: {reason}")))?;
+    }
     let file = home.join("config.json");
     write_private_file_atomic(&file, data).map_err(|e| {
         ConfigPathError::new(format!("[Config] Failed to write {}: {e}", file.display()))
@@ -217,6 +221,40 @@ mod tests {
         assert_eq!(get(path), None);
         set_persisted_config_value(home, "daemon.appendSystemPrompt", json!("true")).unwrap();
         assert_eq!(get("daemon.appendSystemPrompt"), Some(json!("true")));
+    }
+
+    #[test]
+    fn malformed_listen_leaves_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let original = r#"{"version":1,"daemon":{"listen":"0"}}"#;
+        fs::write(&file, original).unwrap();
+        for listen in ["127.0.0.1:70000", "invalid", "localhost:bad"] {
+            for (path, value) in [
+                ("daemon.listen", json!(listen)),
+                ("daemon", json!({"listen": listen})),
+            ] {
+                let error = set_persisted_config_value(dir.path(), path, value).unwrap_err();
+                assert!(error.message.contains("daemon.listen"));
+                assert_eq!(fs::read_to_string(&file).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_upstream_listen_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        for listen in [
+            "0.0.0.0:6767",
+            "/tmp/paseo.sock",
+            "127.0.0.1:6767,localhost:6768",
+        ] {
+            set_persisted_config_value(dir.path(), "daemon.listen", json!(listen)).unwrap();
+            assert_eq!(
+                get_persisted_config_value(dir.path(), Some("daemon.listen")).unwrap(),
+                Some(json!(listen))
+            );
+        }
     }
 
     #[test]

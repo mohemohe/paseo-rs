@@ -428,12 +428,10 @@ impl AgentService {
             return Vec::new();
         };
         let (available, error) = match available_launch(&self.inner, &provider) {
-            Ok(Some((launch, _))) => {
-                if config::probe_claude(&self.inner, &launch).await.is_err() {
-                    return Vec::new();
-                }
-                (true, OptionalNullable::Null)
-            }
+            Ok(Some((launch, _))) => match config::probe_claude(&self.inner, &launch).await {
+                Ok(_) => (true, OptionalNullable::Null),
+                Err(error) => (false, OptionalNullable::Value(error)),
+            },
             Ok(None) => (false, OptionalNullable::Null),
             Err(error) => (false, OptionalNullable::Value(error)),
         };

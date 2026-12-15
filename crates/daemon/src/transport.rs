@@ -1021,6 +1021,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            ("daemonStatusRpc".to_owned(), Value::Bool(true)),
+            ("daemonConfigReload".to_owned(), Value::Bool(true)),
             ("plugins".to_owned(), Value::Bool(true)),
             ("pluginSubscriptions".to_owned(), Value::Bool(true)),
             ("projectSuggestions".to_owned(), Value::Bool(true)),

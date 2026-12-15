@@ -75,6 +75,7 @@ impl OperationError {
 }
 
 pub(crate) struct PluginService {
+    daemon_config: super::daemon_config::DaemonConfigStore,
     paseo_home: PathBuf,
     config_lifecycle: AsyncMutex<()>,
     plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -110,8 +111,13 @@ impl EventSources {
 }
 
 impl PluginService {
-    pub(crate) fn new(paseo_home: PathBuf, events: Arc<EventSources>) -> Self {
+    pub(crate) fn new(
+        paseo_home: PathBuf,
+        events: Arc<EventSources>,
+        daemon_config: super::daemon_config::DaemonConfigStore,
+    ) -> Self {
         Self {
+            daemon_config,
             paseo_home,
             config_lifecycle: AsyncMutex::new(()),
             plugin_lifecycles: StdMutex::new(HashMap::new()),
@@ -633,6 +639,9 @@ impl PluginService {
                     .unwrap_or_else(|| format!("Plugin failed to start: {plugin_id}")),
             ));
         }
+        self.daemon_config
+            .plugin_applied(&plugin_id, Some(&source))
+            .await;
         Ok(item)
     }
 
@@ -694,12 +703,16 @@ impl PluginService {
             self.runtime.events.catalog_changed(plugin_id).await;
         }
         let manifest = self.read_manifest_for_list(&source.path).await;
-        self.list_item_for(
+        let item = self.list_item_for(
             plugin_id,
             &source,
             config.plugins_enabled == Some(true),
             manifest.as_ref(),
-        )
+        )?;
+        self.daemon_config
+            .plugin_applied(plugin_id, Some(&source))
+            .await;
+        Ok(item)
     }
 
     async fn disable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
@@ -724,12 +737,16 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
         self.runtime.clear_failure(plugin_id);
         let manifest = self.read_manifest_for_list(&source.path).await;
-        self.list_item_for(
+        let item = self.list_item_for(
             plugin_id,
             &source,
             config.plugins_enabled == Some(true),
             manifest.as_ref(),
-        )
+        )?;
+        self.daemon_config
+            .plugin_applied(plugin_id, Some(&source))
+            .await;
+        Ok(item)
     }
 
     async fn remove_plugin(&self, plugin_id: &str) -> Result<(), OperationError> {
@@ -752,7 +769,9 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
         self.runtime.clear_failure(plugin_id);
         self.runtime.clear_logs(plugin_id);
-        self.remove_plugin_settings(plugin_id).await
+        self.remove_plugin_settings(plugin_id).await?;
+        self.daemon_config.plugin_applied(plugin_id, None).await;
+        Ok(())
     }
 
     async fn reload_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
@@ -772,12 +791,16 @@ impl PluginService {
         self.start_plugin_runtime(plugin_id, Path::new(&source.path))
             .await?;
         let manifest = self.read_manifest_for_list(&source.path).await;
-        self.list_item_for(
+        let item = self.list_item_for(
             plugin_id,
             &source,
             config.plugins_enabled == Some(true),
             manifest.as_ref(),
-        )
+        )?;
+        self.daemon_config
+            .plugin_applied(plugin_id, Some(&source))
+            .await;
+        Ok(item)
     }
 
     async fn invoke_plugin_rpc(

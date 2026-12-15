@@ -135,6 +135,11 @@ impl DaemonServices {
         );
         workspace.agents = Some(agent.clone());
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
+        let daemon_config = daemon_config::DaemonConfigStore::new(
+            paseo_home.clone(),
+            config_gate.clone(),
+            events.clone(),
+        );
         Self {
             launch,
             started: std::time::Instant::now(),
@@ -145,16 +150,12 @@ impl DaemonServices {
                 skills_home,
                 config_gate.clone(),
             ),
-            daemon_config: daemon_config::DaemonConfigStore::new(
-                paseo_home.clone(),
-                config_gate.clone(),
-                events.clone(),
-            ),
+            daemon_config: daemon_config.clone(),
             config_gate,
             workspace,
             agent,
             provider_installation,
-            plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events)),
+            plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events), daemon_config),
             usage,
             events,
             paseo_home,

@@ -344,7 +344,27 @@ async fn global_toggle_reconciles_running_plugins_and_persists_config() {
         other => panic!("expected successful install, received {other:?}"),
     }
 
+    let mut disk = read_config(&home);
+    disk["pluginsEnabled"] = json!(false);
+    write_config(&home, disk.clone());
+    send_catalog_mutation(
+        &handle,
+        &mut client,
+        plugin_request("daemon.config.reload.request", "reload"),
+    )
+    .await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::DaemonConfigReloadResponse { payload } => {
+            assert_eq!(payload.applied_paths, ["pluginsEnabled"]);
+            assert!(payload.restart_required_paths.is_empty(), "{payload:?}");
+        }
+        other => panic!("expected reload response, received {other:?}"),
+    }
+    // A same-value set must still restart the stopped worker.
+    disk["pluginsEnabled"] = json!(true);
+    write_config(&home, disk);
     for (enabled, status, last_log) in [
+        (true, PluginStatus::Running, "[paseo] Plugin ready"),
         (false, PluginStatus::Disabled, "[paseo] Plugin stopped"),
         (true, PluginStatus::Running, "[paseo] Plugin ready"),
     ] {

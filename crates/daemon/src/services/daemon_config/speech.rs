@@ -63,6 +63,10 @@ fn set_field(target: &mut Value, key: &str, value: &Value) {
     }
 }
 
+fn provider_name(value: &Value) -> String {
+    value.as_str().unwrap_or("local").trim().to_lowercase()
+}
+
 pub(super) fn apply(raw: &mut Value, features: &Value) -> Result<(), String> {
     patch::object(features, "features")?;
     for name in ["dictation", "voiceMode"] {
@@ -90,7 +94,7 @@ pub(super) fn apply(raw: &mut Value, features: &Value) -> Result<(), String> {
             if speech
                 && site
                     .get("provider")
-                    .is_some_and(|v| v != merged.get("provider").unwrap_or(&json!("local")))
+                    .is_some_and(|v| provider_name(v) != provider_name(&merged["provider"]))
             {
                 merged = json!({});
             }

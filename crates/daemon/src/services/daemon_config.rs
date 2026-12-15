@@ -26,6 +26,7 @@ use super::plugin::PluginService;
 use crate::router::SessionContext;
 use view::wire_config;
 
+#[derive(Clone)]
 pub(crate) struct DaemonConfigStore {
     home: PathBuf,
     state: Arc<Mutex<Snapshots>>,
@@ -34,6 +35,7 @@ pub(crate) struct DaemonConfigStore {
 }
 
 struct Snapshots {
+    plugins_enabled: bool,
     startup: PersistedConfig,
     last: Value,
     view: Value,
@@ -58,13 +60,12 @@ impl Document {
     }
 
     fn missing() -> Self {
-        // First write seeds the normal defaults. Until then there are no
-        // persisted leaves for reload to report as removed.
+        // Match the defaults seeded by the first config save on either side of a reload.
         let defaults = default_persisted_config();
         Self {
             raw: json!(defaults),
-            persisted: PersistedConfig::default(),
             view: wire_config(&defaults),
+            persisted: defaults,
         }
     }
 }
@@ -87,12 +88,36 @@ impl DaemonConfigStore {
         Self {
             home,
             state: Arc::new(Mutex::new(Snapshots {
+                plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
                 last: json!(initial.persisted),
                 startup: initial.persisted,
                 view: initial.view,
             })),
             config_gate,
             events,
+        }
+    }
+
+    // The caller holds the config gate and the lifecycle lock for this ID.
+    pub(super) async fn plugin_applied(
+        &self,
+        id: &str,
+        source: Option<&paseo_core::config::PluginSourceConfig>,
+    ) {
+        let mut state = self.state.lock().await;
+        let plugins = state.startup.plugins.get_or_insert_with(Default::default);
+        if let Some(source) = source {
+            plugins.insert(id.to_owned(), source.clone());
+            state.last["plugins"][id] = json!(source);
+            state.view["plugins"][id] = json!(source);
+        } else {
+            plugins.remove(id);
+            if let Some(last) = state.last["plugins"].as_object_mut() {
+                last.remove(id);
+            }
+            if let Some(view) = state.view["plugins"].as_object_mut() {
+                view.remove(id);
+            }
         }
     }
 
@@ -111,8 +136,14 @@ impl DaemonConfigStore {
             .await;
     }
 
-    pub(crate) async fn reload(&self, ctx: &SessionContext, id: String, listen_override: bool) {
-        self.handle(ctx, id, Operation::Reload { listen_override }, None)
+    pub(crate) async fn reload(
+        &self,
+        ctx: &SessionContext,
+        id: String,
+        listen_override: bool,
+        plugin: &PluginService,
+    ) {
+        self.handle(ctx, id, Operation::Reload { listen_override }, Some(plugin))
             .await;
     }
 
@@ -128,18 +159,17 @@ impl DaemonConfigStore {
             Operation::Set(_) => "set_daemon_config_request",
             Operation::Reload { .. } => "daemon.config.reload.request",
         };
-        let mut state = self.state.clone().lock_owned().await;
-        // Coordinate read-modify-write with the plugin and skill writers too.
-        // Move both guards to the blocking task so disconnect cannot unlock a save.
-        let gate = if matches!(op, Operation::Set(_)) {
+        // Plugin mutations hold the gate while recording their applied entries.
+        // Always acquire it before snapshots and retain it through reconciliation.
+        let gate = if !matches!(op, Operation::Get) {
             Some(self.config_gate.clone().write_owned().await)
         } else {
             None
         };
+        let mut state = self.state.clone().lock_owned().await;
         let home = self.home.clone();
         let request_id = id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let _gate = gate;
             let doc = Document::read(&home)?;
             let mut toggle = false;
             let (response, changed) = match op {
@@ -153,9 +183,12 @@ impl DaemonConfigStore {
                     false,
                 ),
                 Operation::Set(patch) => {
-                    let enabled = doc.view["pluginsEnabled"].clone();
                     let (config, changed) = state.set(&home, doc, patch)?;
-                    toggle = enabled != config["pluginsEnabled"];
+                    toggle = state.plugins_enabled
+                        != config["pluginsEnabled"].as_bool().unwrap_or(false);
+                    if toggle {
+                        state.view = config.clone();
+                    }
                     (
                         Response::SetDaemonConfigResponse {
                             payload: Box::new(SetDaemonConfigResponsePayload {
@@ -167,6 +200,17 @@ impl DaemonConfigStore {
                     )
                 }
                 Operation::Reload { listen_override } => {
+                    if let Some(listen) = doc
+                        .persisted
+                        .daemon
+                        .as_ref()
+                        .and_then(|d| d.listen.as_deref())
+                    {
+                        paseo_core::config::validate_listen_syntax(listen)
+                            .map_err(|reason| format!("Invalid daemon.listen: {reason}"))?;
+                    }
+                    toggle =
+                        state.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false);
                     let changed = state.view != doc.view;
                     let payload = state.reload(request_id, doc, listen_override);
                     (
@@ -177,23 +221,23 @@ impl DaemonConfigStore {
                     )
                 }
             };
-            Ok((state, response, changed, toggle))
+            Ok((state, response, changed, toggle, gate))
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|result| result);
         match result {
-            Ok((state, response, changed, toggle)) => {
+            Ok((mut state, response, changed, toggle, _gate)) => {
                 // Retain mutation order through response and notification delivery.
-                if let Some(plugin) = plugin.filter(|_| toggle)
-                    && let Err(error) = plugin.reconcile_plugins(&state.view).await
-                {
-                    self.broadcast(&state.view).await;
-                    ctx.send_handler_error(id, kind, &error).await;
-                    return;
+                if let Some(plugin) = plugin.filter(|_| toggle) {
+                    if let Err(error) = plugin.reconcile_plugins(&state.view).await {
+                        ctx.send_handler_error(id, kind, &error).await;
+                        return;
+                    }
+                    state.plugins_enabled = !state.plugins_enabled;
                 }
                 ctx.send_session(response).await;
-                if changed {
+                if changed || toggle {
                     self.broadcast(&state.view).await;
                 }
             }
@@ -237,7 +281,7 @@ impl Snapshots {
         mut doc: Document,
         patch: Value,
     ) -> Result<(Value, bool), String> {
-        patch::apply(&mut doc.raw, &patch, &doc.view, &self.view)?;
+        patch::apply(&mut doc.raw, &patch, &doc.view)?;
         let data = serde_json::to_string_pretty(&doc.raw).map_err(|e| e.to_string())? + "\n";
         let parsed = parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
         let next = wire_config(&parsed);
@@ -273,48 +317,46 @@ impl Snapshots {
         let mut controlled = Vec::new();
         let mut paths = Vec::new();
         let persisted = json!(doc.persisted);
+        if self.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false) {
+            applied.insert("pluginsEnabled".to_owned());
+        }
         diff(&self.last, &persisted, "", &mut paths);
         for path in paths {
-            // Persisted path                 Consumer                         Policy
-            // daemon.listen                  TCP listener                    startup/override
-            // daemon.usage.enabled           UsageService::list_reports      live
-            // agents.skills.selection        AgentSkills::run                live
-            // agents.providers.claude        launch, config and catalog      live fields below
-            // worktrees.root                 workspace ownership/creation   live
-            // plugins*, remaining settings   startup or no runtime reader   restart
-            match path.as_str() {
-                "$schema" | "version" => {}
-                "daemon.listen" => {
-                    if listen_override {
-                        controlled.push(path);
-                    }
-                }
-                "daemon.usage.enabled"
-                    if self.last["daemon"]["usage"]["enabled"]
+            if path == "daemon.listen" && listen_override {
+                controlled.push(path);
+            } else if let Some(owner) = live_owner(&path) {
+                if path == "daemon.usage.enabled"
+                    && self.last["daemon"]["usage"]["enabled"]
                         .as_bool()
                         .unwrap_or(true)
-                        == doc.view["usage"]["enabled"] => {}
-                "daemon.usage.enabled" | "worktrees.root" => {
-                    applied.insert(path);
+                        == doc.view["usage"]["enabled"]
+                {
+                    continue;
                 }
-                _ if belongs(&path, "agents.skills.selection") => {
-                    applied.insert("agents.skills.selection".to_owned());
-                }
-                _ if live_provider_field(&path) => {
-                    applied.insert("agents.providers".to_owned());
-                }
-                _ => {
-                    let owner = [
-                        "agents.providers",
-                        "agents.metadataGeneration",
-                        "features.dictation",
-                        "features.voiceMode",
-                    ]
-                    .into_iter()
-                    .find(|owner| belongs(&path, owner));
-                    restart.insert(owner.unwrap_or(&path).to_owned());
-                }
+                applied.insert(owner.to_owned());
             }
+        }
+
+        // A save or reload cannot advance the baseline for startup-only settings.
+        let mut pending = Vec::new();
+        diff(&json!(self.startup), &persisted, "", &mut pending);
+        for path in pending {
+            if matches!(
+                path.as_str(),
+                "$schema" | "version" | "daemon.listen" | "pluginsEnabled"
+            ) || live_owner(&path).is_some()
+            {
+                continue;
+            }
+            let owner = [
+                "agents.providers",
+                "agents.metadataGeneration",
+                "features.dictation",
+                "features.voiceMode",
+            ]
+            .into_iter()
+            .find(|owner| belongs(&path, owner));
+            restart.insert(owner.unwrap_or(&path).to_owned());
         }
         if !listen_override
             && resolve_managed_listen_address(&doc.persisted)
@@ -332,6 +374,15 @@ impl Snapshots {
             restart_required_paths: restart.into_iter().collect(),
             override_controlled_paths: controlled,
         }
+    }
+}
+
+fn live_owner(path: &str) -> Option<&str> {
+    match path {
+        "daemon.usage.enabled" | "worktrees.root" => Some(path),
+        _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
+        _ if live_provider_field(path) => Some("agents.providers"),
+        _ => None,
     }
 }
 

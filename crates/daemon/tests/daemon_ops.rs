@@ -9,7 +9,16 @@ use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[tokio::test]
-async fn managed_status_and_shutdown_ack_before_teardown() {
+async fn standalone_status_and_shutdown_ack_before_teardown() {
+    check_daemon_ops(false).await;
+}
+
+#[tokio::test]
+async fn desktop_managed_rejects_shutdown() {
+    check_daemon_ops(true).await;
+}
+
+async fn check_daemon_ops(desktop_managed: bool) {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join("config.json"),
@@ -22,7 +31,7 @@ async fn managed_status_and_shutdown_ack_before_teardown() {
             listen: "0".to_owned(),
         },
         DaemonLaunchOptions {
-            desktop_managed: true,
+            desktop_managed,
             listen_override: false,
         },
         offline_daemon::integrations(),
@@ -31,13 +40,12 @@ async fn managed_status_and_shutdown_ack_before_teardown() {
     .unwrap();
     let path = home.path().join("paseo.pid");
     let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(record["desktopManaged"], true);
+    assert_eq!(
+        record["desktopManaged"].as_bool(),
+        desktop_managed.then_some(true)
+    );
     let addr = handle.local_addr();
     let (client, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
-    let owner = async move {
-        handle.wait_shutdown_request().await;
-        handle.shutdown().await.unwrap();
-    };
     let session = async {
         let (mut tx, mut rx) = client.split();
         let mut receive = async || loop {
@@ -101,16 +109,46 @@ async fn managed_status_and_shutdown_ack_before_teardown() {
             send(json!({"type":"daemon.get_status.request","requestId":"failed","includeProviders":true})).await;
             let failed = receive().await;
             assert_eq!(failed["type"], "daemon.get_status.response");
-            assert_eq!(failed["payload"]["providers"], json!([]));
+            let providers = failed["payload"]["providers"].as_array().unwrap();
+            assert_eq!(providers.len(), 1);
+            assert_eq!(providers[0]["provider"], "claude");
+            assert_eq!(providers[0]["available"], false);
+            assert!(!providers[0]["error"].as_str().unwrap().is_empty());
         }
         send(json!({"type":"shutdown_server_request","requestId":"stop"})).await;
+        if desktop_managed {
+            let error = receive().await;
+            assert_eq!(error["type"], "rpc_error");
+            assert_eq!(error["payload"]["requestId"], "stop");
+            assert_eq!(error["payload"]["requestType"], "shutdown_server_request");
+            assert_eq!(error["payload"]["code"], "handler_error");
+            assert_eq!(
+                error["payload"]["error"],
+                "Request failed: this daemon runs inside the Paseo.rs desktop app; quit the app to stop it"
+            );
+            send(json!({"type":"daemon.get_status.request","requestId":"alive","includeProviders":false})).await;
+            assert_eq!(receive().await["payload"]["requestId"], "alive");
+            return;
+        }
         assert_eq!(
             receive().await,
             json!({"type":"status","payload":{"status":"shutdown_requested","clientId":"ops-test","requestId":"stop"}})
         );
     };
     timeout(Duration::from_secs(10), async {
-        tokio::join!(owner, session)
+        if desktop_managed {
+            tokio::select! {
+                () = handle.wait_shutdown_request() => panic!("unexpected shutdown"),
+                () = session => {}
+            }
+            handle.shutdown().await.unwrap();
+        } else {
+            let owner = async move {
+                handle.wait_shutdown_request().await;
+                handle.shutdown().await.unwrap();
+            };
+            tokio::join!(owner, session);
+        }
     })
     .await
     .expect("daemon ops timed out");
