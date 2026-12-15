@@ -146,6 +146,41 @@ fn limit(n: Option<u64>) -> Result<Nullable<u64>, String> {
     }
     Ok(n.into())
 }
+fn normalize(value: &mut String, field: &str) -> Result<(), String> {
+    *value = trimmed(std::mem::take(value)).ok_or_else(|| format!("{field} cannot be empty"))?;
+    Ok(())
+}
+
+fn normalize_config(config: &mut paseo_protocol::ScheduleNewAgentConfig) -> Result<(), String> {
+    normalize(&mut config.provider, "provider")?;
+    normalize(&mut config.cwd, "cwd")?;
+    for (value, field) in [
+        (&mut config.model, "model"),
+        (&mut config.mode_id, "modeId"),
+        (&mut config.thinking_option_id, "thinkingOptionId"),
+    ] {
+        if let Some(value) = value {
+            normalize(value, field)?;
+        }
+    }
+    Ok(())
+}
+
+fn admit_cadence(c: &mut Cadence, now: i64) -> Result<String, String> {
+    if let Cadence::Cron {
+        expression,
+        timezone,
+    } = c
+    {
+        normalize(expression, "expression")?;
+        if let Some(zone) = timezone {
+            normalize(zone, "timezone")?;
+        }
+    }
+    cron::validate(c)?;
+    next(c, now)
+}
+
 fn patch_config(target: &mut ScheduleTarget, p: ScheduleNewAgentConfigPatch) -> Result<(), String> {
     let ScheduleTarget::NewAgent { config } = target else {
         return Err(
@@ -153,10 +188,10 @@ fn patch_config(target: &mut ScheduleTarget, p: ScheduleNewAgentConfigPatch) -> 
         );
     };
     if let Some(v) = p.provider {
-        config.provider = trimmed(v).ok_or("provider cannot be empty")?;
+        config.provider = v;
     }
     if let Some(v) = p.cwd {
-        config.cwd = trimmed(v).ok_or("cwd cannot be empty")?;
+        config.cwd = v;
     }
     for (field, value) in [
         (&mut config.model, p.model),
@@ -164,7 +199,7 @@ fn patch_config(target: &mut ScheduleTarget, p: ScheduleNewAgentConfigPatch) -> 
         (&mut config.thinking_option_id, p.thinking_option_id),
     ] {
         if !value.is_missing() {
-            *field = value.into_option().and_then(trimmed);
+            *field = value.into_option();
         }
     }
     if p.archive_on_finish.is_some() {
@@ -173,7 +208,7 @@ fn patch_config(target: &mut ScheduleTarget, p: ScheduleNewAgentConfigPatch) -> 
     if p.isolation.is_some() {
         config.isolation = p.isolation;
     }
-    Ok(())
+    normalize_config(config)
 }
 fn check_open(s: &StoredSchedule) -> Result<(), String> {
     if s.status == Status::Completed {
@@ -272,23 +307,22 @@ impl ScheduleService {
     }
     pub(super) async fn create(
         &self,
-        p: ScheduleCreateRequestPayload,
+        mut p: ScheduleCreateRequestPayload,
     ) -> Result<ScheduleSummary, String> {
         let now = (self.clock)();
         self.disk(move |store| {
             let prompt = prompt(p.prompt)?;
-            cron::validate(&p.cadence)?;
+            let future = admit_cadence(&mut p.cadence, now)?;
             let immediate = p
                 .run_on_create
                 .unwrap_or(matches!(p.cadence, Cadence::Every { .. }));
             let stamp = iso(now)?;
-            let cursor = if immediate {
-                stamp.clone()
-            } else {
-                next(&p.cadence, now)?
-            };
+            let cursor = if immediate { stamp.clone() } else { future };
             let target = match p.target {
-                ScheduleCreateTarget::NewAgent { config } => ScheduleTarget::NewAgent { config },
+                ScheduleCreateTarget::NewAgent { mut config } => {
+                    normalize_config(&mut config)?;
+                    ScheduleTarget::NewAgent { config }
+                }
                 ScheduleCreateTarget::Agent { agent_id }
                 | ScheduleCreateTarget::SelfAgent { agent_id } => {
                     ScheduleTarget::Agent { agent_id }
@@ -333,11 +367,12 @@ impl ScheduleService {
     pub(super) async fn resume(&self, id: String) -> Result<ScheduleSummary, String> {
         self.mutate(id, |s, now| {
             check_open(s)?;
+            let future = next(&s.cadence, now)?;
             if s.status != Status::Active {
                 s.status = Status::Active;
                 s.paused_at = Nullable::null();
                 s.updated_at = iso(now)?;
-                s.next_run_at = Nullable::value(next(&s.cadence, now)?);
+                s.next_run_at = Nullable::value(future);
             }
             Ok(())
         })
@@ -362,11 +397,8 @@ impl ScheduleService {
                 {
                     timezone.clone_from(old);
                 }
-                cron::validate(&c)?;
-                s.next_run_at = (s.status == Status::Active)
-                    .then(|| next(&c, now))
-                    .transpose()?
-                    .into();
+                let future = admit_cadence(&mut c, now)?;
+                s.next_run_at = (s.status == Status::Active).then_some(future).into();
                 s.cadence = c;
             }
             if let Some(patch) = p.new_agent_config {
@@ -385,7 +417,7 @@ impl ScheduleService {
     }
     pub(crate) async fn recover(&self) -> Result<(), String> {
         for record in self.disk(Store::list).await? {
-            self.mutate(record.id, |s, now| {
+            if let Err(error) = self.mutate(record.id.clone(), |s, now| {
                 let interrupted = s.runs.iter_mut().find(|r| r.status == RunStatus::Running);
                 let dirty = interrupted.is_some();
                 if let Some(run) = interrupted {
@@ -400,15 +432,30 @@ impl ScheduleService {
                     return complete(s, now);
                 }
                 if s.status == Status::Active
-                    && let Some(cursor) = &mut s.next_run_at.0
-                    && millis(cursor)? <= now
+                    && let Some(cursor) = &s.next_run_at.0
                 {
-                    *cursor = advance(&s.cadence, cursor, now)?;
+                    let recovered = millis(cursor).and_then(|at| {
+                        if at > now {
+                            next(&s.cadence, now).map(|_| cursor.clone())
+                        } else {
+                            advance(&s.cadence, cursor, now)
+                        }
+                    });
+                    match recovered {
+                        Ok(next) if next == *cursor => return Ok(()),
+                        Ok(next) => s.next_run_at = Nullable::value(next),
+                        Err(error) => {
+                            tracing::warn!(%error, id=%s.id, "Could not advance schedule during recovery");
+                            s.next_run_at = Nullable::null();
+                        }
+                    }
                     s.updated_at = iso(now)?;
                 }
                 Ok(())
             })
-            .await?;
+            .await {
+                tracing::warn!(%error, id=%record.id, "Could not recover schedule");
+            }
         }
         Ok(())
     }
@@ -465,6 +512,15 @@ impl ScheduleService {
     }
 
     async fn dispatch(&self, id: &str, manual: bool) -> Result<(), String> {
+        // The blocking claim may commit even if the RPC is dropped while awaiting it.
+        let service = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move { service.execute(&id, manual).await })
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    async fn execute(&self, id: &str, manual: bool) -> Result<(), String> {
         if !self.running.lock().unwrap().insert(id.into()) {
             return if manual {
                 Err(format!("Schedule {id} is already running"))
@@ -630,6 +686,130 @@ mod tests {
         fields["scheduleId"] = json!(id);
         serde_json::from_value(fields).unwrap()
     }
+    #[tokio::test]
+    async fn dropped_manual_request_still_finishes() {
+        let (_dir, svc, runner) = setup();
+        let id = svc
+            .create(create(json!({"prompt":"block"})))
+            .await
+            .unwrap()
+            .id;
+        tokio::select! {
+            _ = runner.started.notified() => {}
+            result = svc.run_once(id.clone()) => panic!("unexpected early completion: {result:?}"),
+        }
+        runner.finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let record = svc.inspect(id.clone()).await.unwrap();
+                if record.runs[0].status != RunStatus::Running {
+                    assert_eq!(record.runs[0].status, RunStatus::Succeeded);
+                    assert!(!record.runs[0].ended_at.is_null());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn impossible_cadence_is_rejected_and_recovery_is_isolated() {
+        let (_dir, svc, clock) = setup();
+        let bad = json!({"type":"cron","expression":"0 0 31 2 *","timezone":"UTC"});
+        assert!(
+            svc.create(create(json!({"cadence":bad,"runOnCreate":true})))
+                .await
+                .is_err()
+        );
+        assert!(svc.list().await.unwrap().is_empty());
+        let id = svc.create(create(json!({}))).await.unwrap().id;
+        svc.pause(id.clone()).await.unwrap();
+        assert!(
+            svc.update(patch(&id, json!({"cadence":bad})))
+                .await
+                .is_err()
+        );
+        svc.resume(id.clone()).await.unwrap();
+        svc.mutate(id.clone(), move |s, now| {
+            claim(s, now, true, "interrupted".into())?;
+            s.cadence = serde_json::from_value(bad).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let healthy = svc.create(create(json!({}))).await.unwrap();
+        clock.now.store(1500, SeqCst);
+        svc.recover().await.unwrap();
+        let record = svc.inspect(id.clone()).await.unwrap();
+        assert!(record.next_run_at.is_null());
+        assert_eq!(record.runs[0].status, RunStatus::Failed);
+        assert_eq!(
+            svc.inspect(healthy.id).await.unwrap().next_run_at.0,
+            Some(iso(2000).unwrap())
+        );
+        svc.pause(id.clone()).await.unwrap();
+        assert!(svc.resume(id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn normalize_schedule_strings() {
+        let (_dir, svc, _) = setup();
+        let config = json!({"provider":" claude ","cwd":" /tmp ","model":" m ","modeId":" a ","thinkingOptionId":" b "});
+        let cadence = json!({"type":"cron","expression":" 0 9 * * * ","timezone":" Asia/Tokyo "});
+        let created = svc
+            .create(create(
+                json!({"target":{"type":"new-agent","config":config},"cadence":cadence}),
+            ))
+            .await
+            .unwrap();
+        let id = created.id;
+        let first = svc.inspect(id.clone()).await.unwrap();
+        let second = svc
+            .update(patch(
+                &id,
+                json!({"newAgentConfig":config,"cadence":cadence}),
+            ))
+            .await
+            .unwrap();
+        for record in [first, second] {
+            assert_eq!(
+                serde_json::to_value(record.target).unwrap()["config"],
+                json!({"provider":"claude","cwd":"/tmp","model":"m","modeId":"a","thinkingOptionId":"b"})
+            );
+            assert_eq!(
+                serde_json::to_value(record.cadence).unwrap(),
+                json!({"type":"cron","expression":"0 9 * * *","timezone":"Asia/Tokyo"})
+            );
+        }
+        for key in ["provider", "cwd", "model", "modeId", "thinkingOptionId"] {
+            let mut invalid = config.clone();
+            invalid[key] = json!(" ");
+            assert!(
+                svc.create(create(
+                    json!({"target":{"type":"new-agent","config":invalid}})
+                ))
+                .await
+                .is_err()
+            );
+            assert!(
+                svc.update(patch(&id, json!({"newAgentConfig":invalid})))
+                    .await
+                    .is_err()
+            );
+        }
+        for key in ["expression", "timezone"] {
+            let mut invalid = cadence.clone();
+            invalid[key] = json!(" ");
+            assert!(
+                svc.update(patch(&id, json!({"cadence":invalid})))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn defaults_and_patches() {
         let (_dir, svc, clock) = setup();

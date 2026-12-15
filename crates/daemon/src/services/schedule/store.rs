@@ -107,17 +107,32 @@ impl Store {
         let mut records = Vec::new();
         let mut invalid = HashMap::new();
         for entry in fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(%error, "Skipping unreadable schedule directory entry");
+                    continue;
+                }
+            };
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "json")
-                || !entry.file_type().map_err(|e| e.to_string())?.is_file()
-            {
+            if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
+            }
+            match entry.file_type() {
+                Ok(kind) if !kind.is_file() => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    invalid.insert(path, error.to_string());
+                    continue;
+                }
             }
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.to_string()),
+                Err(error) => {
+                    invalid.insert(path, error.to_string());
+                    continue;
+                }
             };
             match parse(&bytes) {
                 Ok(record) => records.push(record),
