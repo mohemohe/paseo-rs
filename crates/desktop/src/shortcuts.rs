@@ -115,6 +115,7 @@ pub(crate) fn help_rows() -> Vec<(&'static str, &'static str, String)> {
     ];
     for (chord, action) in BINDINGS.iter() {
         let (section, label) = match action {
+            Find => (GENERAL, "タイムラインを検索"),
             Settings => (GENERAL, "設定を切り替え"),
             Theme => (GENERAL, "テーマを順に切り替え"),
             Project => (WORKSPACES, "プロジェクトを開く"),
