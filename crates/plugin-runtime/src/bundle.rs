@@ -125,12 +125,14 @@ impl RuntimeModuleSpecifier {
     }
 }
 
-/// RPC method metadata exported by initialization. Outputs are deliberately not
-/// validated inside the plugin worker; callers use this schema metadata for
-/// client-side validation, matching upstream's ownership split.
+/// RPC and subscription metadata exported by initialization.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcMethodDescriptor {
     pub name: String,
     pub input: PluginSchemaShape,
+    /// RPC output schema (validated by the caller) or subscription event
+    /// schema (also checked in the worker on every push).
     pub output: PluginSchemaShape,
+    #[serde(default)]
+    pub subscription: bool,
 }

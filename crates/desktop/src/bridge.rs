@@ -25,7 +25,10 @@ use paseo_daemon::{
     DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations, DaemonLaunchOptions,
     start_daemon_with_integrations_and_options,
 };
-use paseo_plugin_ui::{HostCallError, HostCompletion, PluginAgent};
+use paseo_plugin_ui::{
+    HostCallError, HostCompletion, PluginAgent, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent,
+};
 use paseo_protocol::workspace::{WorkspaceDescriptor, WorkspaceProjectDescriptor};
 use paseo_protocol::{
     AgentMetric, AgentPermissionResponse, AgentSnapshot, AgentStreamEvent, AgentTimelineCursor,
@@ -34,11 +37,10 @@ use paseo_protocol::{
     FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, PluginCatalogCachedClientBundle,
     PluginCatalogEntry, PluginCatalogGetRequestPayload, PluginIdRequestPayload,
     PluginListItem as DaemonPluginListItem, PluginListRequestPayload,
-    PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload,
-    PluginRpcInvokeRequestPayload, PluginSourceIdentity, PluginStatus as DaemonPluginStatus,
-    ProjectPlacement, ProjectUpdatePayload, SessionEventSubscription, SessionInboundMessage,
-    SessionOutboundMessage, SubscribeRequest, TextAttachment, TimelineFreshness, ToolCallDetail,
-    ToolCallStatus, WorkspaceUpdateKind,
+    PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload, PluginSourceIdentity,
+    PluginStatus as DaemonPluginStatus, ProjectPlacement, ProjectUpdatePayload,
+    SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, SubscribeRequest,
+    TextAttachment, TimelineFreshness, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
 };
 use paseo_protocol::{CompactionStatus, CompactionTrigger, NotificationLevel};
 use serde_json::Value;
@@ -97,7 +99,7 @@ const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
 /// Session events the desktop renders, owned through
 /// `session.events.set_subscription.request` (a subset of upstream's
 /// `session-context.tsx` set). A modern daemon delivers them only through it.
-const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 7] = [
+const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 10] = [
     // Upstream's directory sync observes `project.update` (renames, adds and removals of
     // projects, including those without workspaces).
     SessionEventSubscription::ProjectUpdate,
@@ -106,6 +108,9 @@ const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 7] = [
     SessionEventSubscription::AgentPermissionResolved,
     SessionEventSubscription::AgentAttentionRequired,
     SessionEventSubscription::StatusUsageReportChanged,
+    SessionEventSubscription::StatusPluginCatalogChanged,
+    SessionEventSubscription::StatusPluginSettingsChanged,
+    SessionEventSubscription::StatusDaemonConfigChanged,
     SessionEventSubscription::ActivityLog,
 ];
 /// How often the footer's usage is read again (upstream `USAGE_POLL_INTERVAL_MS`).
@@ -161,6 +166,12 @@ pub enum ProjectAction {
     Rename(Option<String>),
     SetIcon(paseo_protocol::ProjectIconSource),
     GetIcon,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginInstallSource {
+    Registry(String),
+    Directory(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -460,6 +471,21 @@ pub enum BridgeCommand {
         permission_id: String,
         response: AgentPermissionResponse,
     },
+    RefreshPlugins,
+    InstallPlugin {
+        source: PluginInstallSource,
+        enable_first: bool,
+    },
+    RemovePlugin {
+        plugin_id: String,
+    },
+    SetPluginsEnabled {
+        enabled: bool,
+    },
+    SetPluginApprovals {
+        server_id: String,
+        allowed: BTreeSet<String>,
+    },
     /// Enable one installed plugin after an explicit user action.
     EnablePlugin {
         plugin_id: String,
@@ -478,8 +504,10 @@ pub enum BridgeCommand {
     },
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
+        host_label: String,
         workspace_id: String,
         workspace_name: String,
+        open_panels: BTreeSet<(String, String, String)>,
     },
     /// Dispatch one press against an exact previously rendered plugin tree revision.
     DispatchPluginUiEvent {
@@ -632,6 +660,17 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("agent_id", agent_id)
                 .field("permission_id", permission_id)
                 .finish_non_exhaustive(),
+            Self::RefreshPlugins => formatter.write_str("RefreshPlugins"),
+            Self::InstallPlugin { .. } => formatter.write_str("InstallPlugin"),
+            Self::RemovePlugin { plugin_id } => formatter
+                .debug_tuple("RemovePlugin")
+                .field(plugin_id)
+                .finish(),
+            Self::SetPluginsEnabled { enabled } => formatter
+                .debug_tuple("SetPluginsEnabled")
+                .field(enabled)
+                .finish(),
+            Self::SetPluginApprovals { .. } => formatter.write_str("SetPluginApprovals"),
             Self::EnablePlugin { plugin_id } => formatter
                 .debug_struct("EnablePlugin")
                 .field("plugin_id", plugin_id)
@@ -771,6 +810,21 @@ impl std::fmt::Debug for BridgeCommand {
     }
 }
 
+/// Read snapshots are distinct from mutation acknowledgments so a background
+/// refresh cannot complete an unrelated pending install or toggle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PluginGalleryUpdate {
+    Config(Option<bool>),
+    Registry(Option<Vec<crate::state::PluginRegistryEntry>>),
+    Descriptions(BTreeMap<String, String>),
+    Clients(BTreeSet<String>),
+    Enabled(bool),
+    Installed,
+    Removed(String),
+    Failed(String),
+    LoadFailed(String),
+}
+
 /// A detached jump page. Neither cursor changes the live subscription's resume point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimelineWindow {
@@ -906,6 +960,7 @@ pub enum BridgeEvent {
         agent_id: String,
         permission_id: String,
     },
+    PluginGallery(PluginGalleryUpdate),
     /// Full installed-plugin projection for the settings list. Consumers replace their list.
     PluginList {
         plugins: Vec<PluginInstallation>,
@@ -928,6 +983,13 @@ pub enum BridgeEvent {
         message: String,
     },
     /// Owned UI-safe projection for all live plugin client runtimes and workspace panels.
+    OpenPluginPanel {
+        plugin_id: String,
+        panel_id: String,
+        workspace_id: Option<String>,
+        agent_id: Option<String>,
+        location: String,
+    },
     PluginPanelsUpdated {
         plugins: Vec<PluginRuntimeSnapshot>,
     },
@@ -2144,8 +2206,8 @@ pub(crate) struct PluginRpcControlRequest {
     pub(crate) plugin_id: String,
     pub(crate) operation_id: u64,
     pub(crate) method: String,
-    pub(crate) input: Value,
-    pub(crate) completion: HostCompletion<Result<Value, HostCallError>>,
+    pub(crate) input: Option<Value>,
+    pub(crate) completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) cancellations: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
 }
@@ -2260,6 +2322,12 @@ pub(crate) enum ControlCommand {
         cached_client_bundles: Vec<PluginCatalogCachedClientBundle>,
     },
     InvokePluginRpc(PluginRpcControlRequest),
+    SubscribePluginRpc {
+        plugin_id: String,
+        invocation: RpcInvocation,
+        events: RpcEventSink,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    },
     FetchOlder(OlderRequest),
     FetchWindow(OlderRequest),
     SearchTimeline {
@@ -2293,6 +2361,17 @@ pub(crate) enum ControlCommand {
         response: AgentPermissionResponse,
     },
     ListPlugins,
+    LoadPluginSettings,
+    InstallPlugin {
+        source: PluginInstallSource,
+        enable_first: bool,
+    },
+    RemovePlugin {
+        plugin_id: String,
+    },
+    SetPluginsEnabled {
+        enabled: bool,
+    },
     EnablePlugin {
         plugin_id: String,
     },
@@ -2999,7 +3078,21 @@ fn drain_disconnected_commands(
                 | BridgeCommand::WatchProjectHeaders(_)
                 | BridgeCommand::RemoveProject { .. },
             ) => {}
-            Ok(BridgeCommand::SendPrompt { .. })
+            Ok(
+                BridgeCommand::InstallPlugin { .. }
+                | BridgeCommand::RemovePlugin { .. }
+                | BridgeCommand::SetPluginsEnabled { .. },
+            ) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::PluginGallery(PluginGalleryUpdate::Failed(
+                        "The desktop is not connected to the daemon".into(),
+                    )),
+                );
+            }
+            Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
+            | Ok(BridgeCommand::SendPrompt { .. })
             | Ok(BridgeCommand::InterruptAgent { .. })
             | Ok(BridgeCommand::RespondPermission { .. })
             | Ok(BridgeCommand::EnablePlugin { .. })
@@ -3371,7 +3464,8 @@ async fn run_connected(
     ));
     let control_task = tokio::spawn(control_loop(
         control_client,
-        home,
+        checkout_connector.clone(),
+        home.clone(),
         control_command_receiver,
         control_events,
     ));
@@ -3390,22 +3484,27 @@ async fn run_connected(
         );
     }
 
-    let mut plugin_panels =
-        match PluginPanelSupervisor::spawn(control_commands.clone(), events.clone(), waker.clone())
-        {
-            Ok(supervisor) => Some(supervisor),
-            Err(error) => {
-                let _ = emit(
-                    events,
-                    waker,
-                    BridgeEvent::Error {
-                        title: "Plugin panels unavailable".to_owned(),
-                        message: format!("Could not start the plugin panel worker: {error}"),
-                    },
-                );
-                None
-            }
-        };
+    let _ = control_commands.try_send(ControlCommand::LoadPluginSettings);
+    let mut plugin_panels = match PluginPanelSupervisor::spawn(
+        control_commands.clone(),
+        events.clone(),
+        waker.clone(),
+        &home,
+        events_client.server_info().server_id.as_str(),
+    ) {
+        Ok(supervisor) => Some(supervisor),
+        Err(error) => {
+            let _ = emit(
+                events,
+                waker,
+                BridgeEvent::Error {
+                    title: "Plugin panels unavailable".to_owned(),
+                    message: format!("Could not start the plugin panel worker: {error}"),
+                },
+            );
+            None
+        }
+    };
 
     // The agent whose history was requested for the selection, with the generation of that read.
     let mut requested_agent: Option<(String, u64)> = None;
@@ -3505,6 +3604,7 @@ async fn run_connected(
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     // Wait for capacity without blocking delivery of control replies or directory updates.
     let mut archive_batches = VecDeque::new();
+    let mut plugin_list_pending = false;
     let mut control_events_open = true;
     let exit = 'connected: loop {
         // request() consumes unrelated frames. Give each concurrent scan its own
@@ -3532,6 +3632,13 @@ async fn run_connected(
             });
         }
         tokio::select! {
+            permit = control_commands.reserve(), if plugin_list_pending => {
+                let Ok(permit) = permit else {
+                    break 'connected LoopExit::Disconnected("plugin control channel closed".into());
+                };
+                plugin_list_pending = false;
+                permit.send(ControlCommand::ListPlugins);
+            }
             permit = control_commands.reserve(), if !archive_batches.is_empty() => {
                 let Ok(permit) = permit else {
                     break 'connected LoopExit::Disconnected("archive control channel closed".into());
@@ -3583,6 +3690,22 @@ async fn run_connected(
                             )
                         {
                             break 'connected LoopExit::Shutdown;
+                        }
+                        if let SessionOutboundMessage::OtherStatus { payload } = &message
+                            && matches!(payload.status.as_str(), "plugin_catalog_changed" | "plugin_settings_changed" | "daemon_config_changed")
+                        {
+                            let id = payload.str_field("subscriptionId").map(str::to_owned);
+                            if live.routes_event(id.as_ref()) {
+                                // Replacing the list also makes the panel worker re-read the catalog.
+                                plugin_list_pending = true;
+                                if let Some(enabled) = payload.fields.get("config")
+                                    .and_then(|config| config.get("pluginsEnabled"))
+                                    .and_then(Value::as_bool)
+                                {
+                                    emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Config(Some(enabled))));
+                                }
+                            }
+                            continue 'connected;
                         }
                         if let SessionOutboundMessage::CheckoutStatusUpdate { payload } = &message
                             && !live.routes_event(payload.subscription_id.as_ref())
@@ -3981,6 +4104,13 @@ async fn run_connected(
                             schedule_initial_plugin_list_retry(&control_commands, delay);
                         } else {
                             initial_plugin_sync = None;
+                            let descriptions = plugins.iter().filter_map(|plugin| {
+                                Some((plugin.id.as_str().to_owned(), plugin.description.clone()?))
+                            }).collect();
+                            emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Descriptions(descriptions)));
+                            if plugins.is_empty() {
+                                emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(BTreeSet::new())));
+                            }
                             let plugins = plugins
                                 .into_iter()
                                 .map(plugin_installation)
@@ -4410,6 +4540,24 @@ async fn run_connected(
                                 );
                             }
                         }
+                        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed }) => {
+                            if server_id == directory.server_id && let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::SetPluginApprovals(allowed));
+                            }
+                        }
+                        Ok(BridgeCommand::RefreshPlugins) => {
+                            plugin_list_pending = true;
+                            queue_plugin_control_command(&control_commands, ControlCommand::LoadPluginSettings, "Plugin settings unavailable", events, waker);
+                        }
+                        Ok(BridgeCommand::InstallPlugin { source, enable_first }) => {
+                            queue_plugin_control_command(&control_commands, ControlCommand::InstallPlugin { source, enable_first }, "Plugin install not sent", events, waker);
+                        }
+                        Ok(BridgeCommand::SetPluginsEnabled { enabled }) => {
+                            queue_plugin_control_command(&control_commands, ControlCommand::SetPluginsEnabled { enabled }, "Plugin setting not sent", events, waker);
+                        }
+                        Ok(BridgeCommand::RemovePlugin { plugin_id }) => {
+                            queue_plugin_control_command(&control_commands, ControlCommand::RemovePlugin { plugin_id }, "Plugin removal not sent", events, waker);
+                        }
                         Ok(BridgeCommand::EnablePlugin { plugin_id }) => {
                             queue_plugin_control_command(
                                 &control_commands,
@@ -4447,16 +4595,20 @@ async fn run_connected(
                             );
                         }
                         Ok(BridgeCommand::PluginWorkspaceInput {
+                            host_label,
                             workspace_id,
                             workspace_name,
+                            open_panels,
                         }) => {
                             // The UI replays this selection on reconnect and directory changes,
                             // including workspaces without a selected agent or plugin panel.
                             sidebar.select_checkout(directory.workspaces.get(&workspace_id));
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::WorkspaceChanged {
+                                    host_label,
                                     workspace_id,
                                     workspace_name,
+                                    open_panels,
                                 });
                             }
                         }
@@ -4835,6 +4987,14 @@ fn queue_plugin_control_command(
     waker: &BridgeWaker,
 ) {
     let failure_event = match &command {
+        ControlCommand::InstallPlugin { .. }
+        | ControlCommand::RemovePlugin { .. }
+        | ControlCommand::SetPluginsEnabled { .. } => BridgeEvent::PluginGallery(
+            PluginGalleryUpdate::Failed(format!("{title}: The daemon command queue is full")),
+        ),
+        ControlCommand::LoadPluginSettings => BridgeEvent::PluginGallery(
+            PluginGalleryUpdate::LoadFailed("The daemon command queue is full".into()),
+        ),
         ControlCommand::EnablePlugin { plugin_id } => BridgeEvent::PluginActionFinished {
             plugin_id: plugin_id.clone(),
             action: PluginActionKind::Enable,
@@ -5353,6 +5513,7 @@ async fn fork_context(
 
 async fn control_loop(
     mut client: DaemonClient,
+    connector: ComposerConnector,
     home: PathBuf,
     mut commands: tokio_mpsc::Receiver<ControlCommand>,
     events: tokio_mpsc::Sender<ControlEvent>,
@@ -5381,6 +5542,27 @@ async fn control_loop(
                 .await
                 .into_iter()
                 .collect(),
+            ControlCommand::SubscribePluginRpc {
+                plugin_id,
+                invocation,
+                events,
+                cancel,
+            } => {
+                // recv drives its connection. Keep it independent of the command queue so
+                // even an idle subscription cannot block other RPCs or its own release.
+                let connector = connector.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        drive_plugin_subscription(connector, plugin_id, invocation, &events, cancel)
+                            .await
+                    {
+                        events.send(RpcSubscriptionEvent::Closed(Some(
+                            client_error_parts(error).1,
+                        )));
+                    }
+                });
+                Vec::new()
+            }
             ControlCommand::InvokePluginRpc(request) => {
                 invoke_plugin_rpc_control(&mut client, request).await;
                 Vec::new()
@@ -5507,6 +5689,50 @@ async fn control_loop(
                 .await
             }
             ControlCommand::ListPlugins => list_plugins_control_events(&mut client).await,
+            ControlCommand::LoadPluginSettings => load_plugin_settings(&mut client).await,
+            ControlCommand::SetPluginsEnabled { enabled } => {
+                let result = set_plugins_enabled(&mut client, enabled)
+                    .await
+                    .map(PluginGalleryUpdate::Enabled);
+                finish_gallery_mutation(&mut client, result).await
+            }
+            ControlCommand::InstallPlugin {
+                source,
+                enable_first,
+            } => {
+                if enable_first {
+                    match set_plugins_enabled(&mut client, true).await {
+                        Ok(true) => {
+                            if events
+                                .send(gallery_event(PluginGalleryUpdate::Config(Some(true))))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        result => {
+                            let message = result
+                                .err()
+                                .unwrap_or_else(|| "Plugins are disabled".into());
+                            if events
+                                .send(gallery_event(PluginGalleryUpdate::Failed(message)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let result = install_plugin(&mut client, source).await;
+                finish_gallery_mutation(&mut client, result).await
+            }
+            ControlCommand::RemovePlugin { plugin_id } => {
+                let result = remove_plugin(&mut client, plugin_id).await;
+                finish_gallery_mutation(&mut client, result).await
+            }
             ControlCommand::EnablePlugin { plugin_id } => {
                 plugin_mutation_control_events(&mut client, plugin_id, PluginActionKind::Enable)
                     .await
@@ -5611,6 +5837,49 @@ async fn fetch_plugin_catalog_control_event(
     })
 }
 
+async fn drive_plugin_subscription(
+    connector: ComposerConnector,
+    plugin_id: String,
+    invocation: RpcInvocation,
+    events: &RpcEventSink,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), paseo_client::ClientError> {
+    use paseo_client::PluginRpcEvent;
+    let mut client = connector.connect().await?;
+    if cancel.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty) {
+        events.send(RpcSubscriptionEvent::Closed(None));
+        return Ok(());
+    }
+    let (id, mut receiver) = client
+        .subscribe_plugin_rpc(&plugin_id, &invocation.method, invocation.input)
+        .await?;
+    events.send(RpcSubscriptionEvent::Ready);
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                client.release_subscription(&id).await?;
+                events.send(RpcSubscriptionEvent::Closed(None));
+                return Ok(());
+            }
+            event = receiver.recv(&mut client) => event?,
+        };
+        let output = match event {
+            Some(PluginRpcEvent::Json(value)) => RpcOutput::Json(Some(value)),
+            Some(PluginRpcEvent::Binary(bytes)) => RpcOutput::Binary(bytes),
+            Some(PluginRpcEvent::Closed(reason)) => {
+                events.send(RpcSubscriptionEvent::Closed(reason));
+                return Ok(());
+            }
+            None => {
+                events.send(RpcSubscriptionEvent::Closed(None));
+                return Ok(());
+            }
+        };
+        events.send(RpcSubscriptionEvent::Event(output));
+    }
+}
+
 async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpcControlRequest) {
     let PluginRpcControlRequest {
         plugin_id,
@@ -5622,43 +5891,14 @@ async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpc
         cancellations,
     } = request;
 
-    let result = async {
-        let plugin_id =
-            validated_plugin_id(&plugin_id).map_err(|(_, message)| HostCallError::new(message))?;
-        let method =
-            paseo_protocol::validated::NonEmptyString::new(method).map_err(HostCallError::new)?;
-        let input = if input.is_null() {
-            paseo_protocol::OptionalNullable::Null
-        } else {
-            paseo_protocol::OptionalNullable::Value(input)
-        };
-        let request_id = new_request_id();
-        let response = client
-            .request(
-                SessionInboundMessage::PluginRpcInvoke(Box::new(PluginRpcInvokeRequestPayload {
-                    request_id: request_id.clone(),
-                    plugin_id,
-                    method,
-                    input,
-                })),
-                &request_id,
-            )
-            .await;
-        match response {
-            Ok(SessionOutboundMessage::PluginRpcInvokeResponse { payload }) => {
-                let payload = *payload;
-                Ok(payload.output.into_option().unwrap_or(Value::Null))
-            }
-            Ok(_other) => Err(HostCallError::new(
-                "unexpected daemon response to plugin RPC invocation",
-            )),
-            Err(error) => {
-                let (_, message) = client_error_parts(error);
-                Err(HostCallError::new(message))
-            }
-        }
-    }
-    .await;
+    let result = client
+        .invoke_plugin_rpc_output(&plugin_id, &method, input)
+        .await
+        .map(|output| match output {
+            paseo_client::PluginRpcOutput::Json(value) => RpcOutput::Json(value),
+            paseo_client::PluginRpcOutput::Binary(bytes) => RpcOutput::Binary(bytes),
+        })
+        .map_err(|error| HostCallError::new(client_error_parts(error).1));
 
     {
         let mut cancellations = cancellations
@@ -5672,6 +5912,149 @@ async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpc
         result
     };
     completion.complete(result);
+}
+
+fn gallery_event(update: PluginGalleryUpdate) -> ControlEvent {
+    ControlEvent::Emit(Box::new(BridgeEvent::PluginGallery(update)))
+}
+
+fn plugin_error_message(error: paseo_client::ClientError) -> String {
+    let (code, message) = client_error_parts(error);
+    daemon_error_message(code, message)
+}
+
+async fn load_plugin_settings(client: &mut DaemonClient) -> Vec<ControlEvent> {
+    use PluginGalleryUpdate::{Config, LoadFailed, Registry};
+    let mut events = match client.get_daemon_config().await {
+        Ok(config) => vec![gallery_event(Config(Some(
+            config.plugins_enabled.unwrap_or(false),
+        )))],
+        // Older daemons reject this RPC. Leave the global switch hidden.
+        Err(paseo_client::ClientError::Rpc { .. }) => vec![gallery_event(Config(None))],
+        Err(error) => vec![
+            gallery_event(Config(None)),
+            gallery_event(LoadFailed(plugin_error_message(error))),
+        ],
+    };
+    let supported = client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get("pluginRegistry"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !supported {
+        events.push(gallery_event(Registry(None)));
+        return events;
+    }
+    let request_id = new_request_id();
+    let request = SessionInboundMessage::PluginRegistryList(Box::new(
+        paseo_protocol::PluginRegistryListRequestPayload {
+            request_id: request_id.clone(),
+        },
+    ));
+    let registry = match client.request(request, &request_id).await {
+        Ok(SessionOutboundMessage::PluginRegistryListResponse { payload }) => {
+            Registry(Some(
+                payload
+                    .index
+                    .plugins
+                    .into_iter()
+                    .map(|listing| crate::state::PluginRegistryEntry {
+                        // As in the gallery install sheet, the daemon resolves the listing ID.
+                        source: listing.id.clone(),
+                        id: listing.id,
+                        title: listing.name,
+                        description: listing.description,
+                    })
+                    .collect(),
+            ))
+        }
+        Ok(_) => LoadFailed("Unexpected daemon response to plugin registry list".into()),
+        Err(error) => LoadFailed(plugin_error_message(error)),
+    };
+    events.push(gallery_event(registry));
+    events
+}
+
+async fn set_plugins_enabled(client: &mut DaemonClient, enabled: bool) -> Result<bool, String> {
+    client
+        .set_daemon_config(paseo_protocol::MutableDaemonConfigPatch {
+            plugins_enabled: Some(enabled),
+            ..Default::default()
+        })
+        .await
+        .map(|config| config.plugins_enabled.unwrap_or(false))
+        .map_err(plugin_error_message)
+}
+
+async fn install_plugin(
+    client: &mut DaemonClient,
+    source: PluginInstallSource,
+) -> Result<PluginGalleryUpdate, String> {
+    let request_id = new_request_id();
+    let request = match source {
+        PluginInstallSource::Directory(path) => SessionInboundMessage::PluginDirectoryInstall(
+            Box::new(paseo_protocol::PluginDirectoryInstallRequestPayload {
+                request_id: request_id.clone(),
+                path: paseo_protocol::NonEmptyString::new(path)?,
+                id: None,
+            }),
+        ),
+        PluginInstallSource::Registry(source) => SessionInboundMessage::PluginSourceInstall(
+            Box::new(paseo_protocol::PluginSourceInstallRequestPayload {
+                request_id: request_id.clone(),
+                source: paseo_protocol::NonEmptyString::new(source)?,
+                id: None,
+                r#ref: None,
+                plugin_path: None,
+            }),
+        ),
+    };
+    match client
+        .request(request, &request_id)
+        .await
+        .map_err(plugin_error_message)?
+    {
+        SessionOutboundMessage::PluginSourceInstallResponse { .. }
+        | SessionOutboundMessage::PluginDirectoryInstallResponse { .. } => {
+            Ok(PluginGalleryUpdate::Installed)
+        }
+        _ => Err("Unexpected daemon response to plugin install".into()),
+    }
+}
+
+async fn remove_plugin(
+    client: &mut DaemonClient,
+    plugin_id: String,
+) -> Result<PluginGalleryUpdate, String> {
+    let request_id = new_request_id();
+    let request = SessionInboundMessage::PluginRemove(Box::new(PluginIdRequestPayload {
+        request_id: request_id.clone(),
+        plugin_id: validated_plugin_id(&plugin_id).map_err(|(_, message)| message)?,
+    }));
+    match client
+        .request(request, &request_id)
+        .await
+        .map_err(plugin_error_message)?
+    {
+        SessionOutboundMessage::PluginRemoveResponse { .. } => {
+            Ok(PluginGalleryUpdate::Removed(plugin_id))
+        }
+        _ => Err("Unexpected daemon response to plugin removal".into()),
+    }
+}
+
+async fn finish_gallery_mutation(
+    client: &mut DaemonClient,
+    result: Result<PluginGalleryUpdate, String>,
+) -> Vec<ControlEvent> {
+    let mut events = vec![gallery_event(
+        result.unwrap_or_else(PluginGalleryUpdate::Failed),
+    )];
+    // Enabling before an install may have succeeded even if the install failed.
+    events.extend(list_plugins_control_events(client).await);
+    events
 }
 
 async fn list_plugins_control_events(client: &mut DaemonClient) -> Vec<ControlEvent> {
@@ -5878,7 +6261,14 @@ fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
     let title = name
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| id.clone());
+    let registry_id = installation.and_then(|installation| match installation.identity {
+        PluginSourceIdentity::Git { registry, .. } | PluginSourceIdentity::Npm { registry, .. } => {
+            registry.map(|listing| listing.id)
+        }
+        PluginSourceIdentity::Directory { .. } => None,
+    });
     PluginInstallation {
+        registry_id,
         title,
         version,
         source,
@@ -5891,6 +6281,24 @@ fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
         directory: path,
         error,
         id,
+    }
+}
+
+#[test]
+fn plugin_installation_preserves_registry_listing_id_for_git_and_npm() {
+    for mut identity in [
+        serde_json::json!({"kind":"git", "remote":"repo", "pluginPath":"."}),
+        serde_json::json!({"kind":"npm", "packageName":"pkg", "pluginPath":"."}),
+    ] {
+        identity["registry"] = serde_json::json!({"url":"https://example.org", "id":"listing"});
+        let item = serde_json::from_value(serde_json::json!({
+            "id":"manifest", "path":"plugins/pkg", "enabled":true, "status":"running",
+            "installation":{"identity":identity}
+        }))
+        .unwrap();
+        let plugin = plugin_installation(item);
+        assert_eq!(plugin.id, "manifest");
+        assert_eq!(plugin.registry_id.as_deref(), Some("listing"));
     }
 }
 

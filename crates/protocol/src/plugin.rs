@@ -3,6 +3,7 @@
 use crate::validated::{IsoDateTimeString, PluginId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn deserialize_nonnegative_js_safe_u64<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -357,14 +358,16 @@ pub struct PluginRpcInvokeRequestPayload {
     pub input: crate::json::OptionalNullable<Value>,
 }
 
-/// Upstream requires the subscribe `input` key to be present even though its
-/// JSON value is arbitrary and may be null. Invoke input/output remain optional.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginRpcSubscribeRequestPayload {
     pub request_id: String,
     pub plugin_id: PluginId,
     pub method: crate::validated::NonEmptyString,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::json::OptionalNullable::is_missing"
+    )]
     pub input: crate::json::OptionalNullable<Value>,
 }
 
@@ -423,4 +426,175 @@ pub struct PluginMutationResponsePayload {
 #[serde(rename_all = "camelCase")]
 pub struct PluginRemoveResponsePayload {
     pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryListRequestPayload {
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryGetRequestPayload {
+    pub request_id: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryListResponsePayload {
+    pub request_id: String,
+    pub index: PluginListingIndex,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryGetResponsePayload {
+    pub request_id: String,
+    pub plugin: PluginListingDetail,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListingIndex {
+    pub schema_version: i64,
+    pub registry: PluginRegistryInfo,
+    pub categories: Vec<PluginListingCategory>,
+    pub plugins: Vec<PluginListing>,
+    pub featured: Vec<String>,
+    pub generated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryInfo {
+    pub name: String,
+    pub url: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_policy_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListingCategory {
+    pub slug: String,
+    pub label: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<String>,
+}
+
+/// The registry permits artifact kinds unknown to the app.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListingArtifact {
+    pub kind: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub version: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub commit: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListingAuthor {
+    pub github: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub npm: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bio: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub website: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListingRepository {
+    pub url: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub commit: Option<String>,
+}
+
+/// Optional translations, links, funding, scorecards and review metadata pass through in extra.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListing {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub categories: Vec<String>,
+    pub author: PluginListingAuthor,
+    pub repository: PluginListingRepository,
+    pub artifact: PluginListingArtifact,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub icon: Option<String>,
+    pub media: Vec<String>,
+    pub submitted_at: String,
+    pub reviewed_at: String,
+    pub updated_at: String,
+    pub published_at: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub installs: Option<u64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListingDetail {
+    pub readme: String,
+    #[serde(flatten)]
+    pub listing: PluginListing,
 }

@@ -230,7 +230,9 @@ pub(crate) fn inline_code_ranges(src: &str) -> Vec<Range<usize>> {
 
 /// Whether a link target opens in the browser rather than as a file.
 pub(crate) fn is_web_link(target: &str) -> bool {
-    target.starts_with("https://") || target.starts_with("http://")
+    target.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+    })
 }
 
 /// Upstream `safeDecodeURIComponent`: `%XX` escapes decoded as UTF-8, or `value` unchanged
@@ -479,6 +481,9 @@ mod tests {
         );
         assert_eq!(file_link_path("file://remote.example/dir/test.rs"), None);
         assert!(is_web_link("https://example.com"));
+        assert!(is_web_link("HTTPS://Example.com"));
+        assert!(is_web_link("hTtP://Example.com"));
+        assert!(!is_web_link("file://example.com"));
         assert!(!is_web_link("src/a.rs"));
     }
 

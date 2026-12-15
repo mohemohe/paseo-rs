@@ -161,6 +161,26 @@ fn codec_handles_byte_boundaries_and_multiple_lines_per_chunk() {
     assert_eq!(one_chunk.len(), 2);
     assert!(matches!(&one_chunk[0], ClaudeInboundFrame::Assistant(_)));
     assert!(matches!(&one_chunk[1], ClaudeInboundFrame::Result(_)));
+    assert_eq!(byte_at_a_time, one_chunk);
+}
+
+#[test]
+fn codec_keeps_partial_lines_across_multi_line_reads() {
+    let mut codec = ClaudeWireCodec::new();
+    assert!(codec.feed_chunk(br#"{"type":"fir"#).unwrap().is_empty());
+    let frames = codec
+        .feed_chunk(b"st\"}\r\n\n{\"type\":\"second\"}\n{\"type\":\"thi")
+        .unwrap();
+    assert!(matches!(
+        frames.as_slice(),
+        [ClaudeInboundFrame::UnknownMessage(a), ClaudeInboundFrame::UnknownMessage(b)]
+            if a["type"] == "first" && b["type"] == "second"
+    ));
+    let frames = codec.feed_chunk(b"rd\"}\n").unwrap();
+    assert!(matches!(
+        frames.as_slice(),
+        [ClaudeInboundFrame::UnknownMessage(c)] if c["type"] == "third"
+    ));
 }
 
 #[test]

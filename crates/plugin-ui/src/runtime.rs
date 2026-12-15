@@ -7,10 +7,11 @@ use crate::host::{
 use crate::loader::ClientModuleLoader;
 use crate::render::neutralize_root;
 use crate::types::{
-    HostCallError, NeutralUiTree, PanelRenderInput, PluginAgentSubscriptionEvent, PluginClientHost,
-    PluginContributions, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
-    SharedPluginState, SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
+    HostCallError, NeutralNode, NeutralUiTree, PanelRenderInput, PluginAgentSubscriptionEvent,
+    PluginClientHost, PluginContributions, PluginUiDiagnostic, PluginUiDiagnosticKind,
+    PluginUiEvent, SharedPluginState, SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
 };
+use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent};
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::error::{EngineError, RuntimeLimitError};
 use boa_engine::job::JobExecutor;
@@ -19,9 +20,8 @@ use boa_engine::object::{JsObject, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsError, JsNativeError, JsString, JsValue, NativeFunction, js_string};
 use paseo_plugin_compiler::CompiledPlugin;
-use paseo_plugin_runtime::{PluginError, PluginJobExecutor, validate_schema_value};
+use paseo_plugin_runtime::{PluginError, PluginJobExecutor, PluginSchemaShape};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,9 +41,14 @@ pub struct PluginUiShutdownReport {
     pub contributions_removed: bool,
 }
 
+pub(crate) enum RenderTarget {
+    WorkspacePanel(String),
+    SettingsScreen(String),
+}
+
 pub(crate) enum WorkerCommand {
     RenderPanel {
-        panel_id: String,
+        target: RenderTarget,
         input: PanelRenderInput,
         respond: Sender<Result<NeutralUiTree, PluginError>>,
     },
@@ -60,9 +65,14 @@ pub(crate) enum WorkerCommand {
         pill_key: String,
         respond: Sender<Result<(), PluginError>>,
     },
+    UnmountPanel(u64),
+    SubscriptionEvent {
+        operation_id: u64,
+        sink: RpcEventSink,
+    },
     RpcCompleted {
         operation_id: u64,
-        result: Result<Value, HostCallError>,
+        result: Result<RpcOutput, HostCallError>,
     },
     AgentsListCompleted {
         operation_id: u64,
@@ -121,7 +131,11 @@ impl PluginUiRuntime {
         let worker_shared = shared.clone();
         let worker_commands = commands.clone();
 
-        let worker = thread::Builder::new()
+        let worker = thread::Builder::new();
+        // Nested JS callbacks need more native stack in unoptimized builds.
+        #[cfg(debug_assertions)]
+        let worker = worker.stack_size(8 * 1024 * 1024);
+        let worker = worker
             .name(format!("paseo-plugin-ui-{plugin_id}"))
             .spawn(move || {
                 worker_main(
@@ -188,9 +202,29 @@ impl PluginUiRuntime {
         panel_id: &str,
         input: PanelRenderInput,
     ) -> Result<NeutralUiTree, PluginError> {
+        self.render_component(RenderTarget::WorkspacePanel(panel_id.to_owned()), input)
+    }
+
+    /// Settings screens are installation-scoped, independent of any workspace.
+    pub fn render_settings_screen(
+        &self,
+        screen_id: &str,
+        mut input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        input.workspace_id.clear();
+        input.workspace_name.clear();
+        input.location = "settings".into();
+        self.render_component(RenderTarget::SettingsScreen(screen_id.to_owned()), input)
+    }
+
+    fn render_component(
+        &self,
+        target: RenderTarget,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
         let (respond, response) = channel();
         self.send_control(WorkerCommand::RenderPanel {
-            panel_id: panel_id.to_owned(),
+            target,
             input,
             respond,
         })?;
@@ -199,8 +233,13 @@ impl PluginUiRuntime {
         })?
     }
 
-    /// Dispatches a UI event handler from a specific render revision. Stale
-    /// revisions and unknown handler IDs are rejected instead of touching JS.
+    /// Retire one mounted panel or settings screen and its hook subscriptions on the worker.
+    pub fn unmount_workspace_panel(&self, instance_id: u64) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::UnmountPanel(instance_id))
+    }
+
+    /// Dispatches a UI event handler from a specific render revision. An unchanged
+    /// control also accepts the immediately preceding revision.
     pub fn dispatch_ui_event(
         &self,
         revision: u64,
@@ -361,11 +400,11 @@ fn worker_main(
     for command in commands {
         match command {
             WorkerCommand::RenderPanel {
-                panel_id,
+                target,
                 input,
                 respond,
             } => {
-                let _ = respond.send(worker.render_panel(&panel_id, input));
+                let _ = respond.send(worker.render_panel(&target, input));
             }
             WorkerCommand::DispatchUiEvent {
                 revision,
@@ -379,6 +418,14 @@ fn worker_main(
             }
             WorkerCommand::PressComposerPill { pill_key, respond } => {
                 let _ = respond.send(worker.press_composer_pill(&pill_key));
+            }
+            WorkerCommand::UnmountPanel(id) => {
+                worker.state.0.borrow_mut().unmount_instance(id);
+            }
+            WorkerCommand::SubscriptionEvent { operation_id, sink } => {
+                if let Some(event) = sink.dequeue() {
+                    worker.subscription_event(operation_id, event);
+                }
             }
             WorkerCommand::RpcCompleted {
                 operation_id,
@@ -489,10 +536,10 @@ impl ClientWorker {
 
     fn render_panel(
         &mut self,
-        panel_id: &str,
+        target: &RenderTarget,
         input: PanelRenderInput,
     ) -> Result<NeutralUiTree, PluginError> {
-        let result = self.render_panel_inner(panel_id, input);
+        let result = self.render_panel_inner(target, input);
         if let Err(error) = &result {
             record_error(
                 &self.state,
@@ -506,25 +553,41 @@ impl ClientWorker {
 
     fn render_panel_inner(
         &mut self,
-        panel_id: &str,
+        target: &RenderTarget,
         input: PanelRenderInput,
     ) -> Result<NeutralUiTree, PluginError> {
-        let (component, existing) = {
+        let (panel_id, registration_id, component, existing) = {
             let state = self.state.0.borrow();
-            let Some(panel) = state.workspace_panels.get(panel_id) else {
-                return Err(PluginError::ContributionValidation {
-                    message: format!("unknown workspace panel {panel_id:?}"),
-                });
+            let (panel_id, registration_id, component) = match target {
+                RenderTarget::WorkspacePanel(id) => {
+                    let panel = state.workspace_panels.get(id).ok_or_else(|| {
+                        PluginError::ContributionValidation {
+                            message: format!("unknown workspace panel {id:?}"),
+                        }
+                    })?;
+                    (id, panel.registration_id, panel.component.clone())
+                }
+                RenderTarget::SettingsScreen(id) => {
+                    let screen = state
+                        .settings_screens
+                        .values()
+                        .find(|screen| screen.metadata.id == *id)
+                        .ok_or_else(|| PluginError::ContributionValidation {
+                            message: format!("unknown settings screen {id:?}"),
+                        })?;
+                    (id, screen.registration_id, screen.component.clone())
+                }
             };
             let existing = state
                 .instances
                 .values()
                 .find(|instance| {
-                    instance.panel_id == panel_id
+                    instance.registration_id == registration_id
                         && instance.input.workspace_id == input.workspace_id
+                        && instance.input.location == input.location
                 })
                 .map(|instance| instance.id);
-            (panel.component.clone(), existing)
+            (panel_id, registration_id, component, existing)
         };
         let instance_id = if let Some(instance_id) = existing {
             let mut state = self.state.0.borrow_mut();
@@ -540,21 +603,44 @@ impl ClientWorker {
                 instance_id,
                 ComponentInstance {
                     id: instance_id,
+                    registration_id,
                     panel_id: panel_id.to_owned(),
                     component,
                     input,
                     revision: 0,
                     hook_slots: Vec::new(),
+                    retained_handlers: Default::default(),
                     event_handlers: BTreeMap::new(),
                     last_tree: None,
                 },
             );
             instance_id
         };
-        self.render_instance(instance_id)
+        let mut result = self.render_instance(instance_id, false);
+        // An async device migration can settle during the render's job pump.
+        // Publish its result without waiting for an unrelated UI event.
+        if result.is_ok()
+            && self
+                .state
+                .0
+                .borrow_mut()
+                .dirty_instances
+                .remove(&instance_id)
+        {
+            result = self.render_instance(instance_id, false);
+        }
+        // A failed first render never hands the host an instance ID to unmount.
+        if result.is_err() && existing.is_none() {
+            self.state.0.borrow_mut().unmount_instance(instance_id);
+        }
+        result
     }
 
-    fn render_instance(&mut self, instance_id: u64) -> Result<NeutralUiTree, PluginError> {
+    fn render_instance(
+        &mut self,
+        instance_id: u64,
+        subscription: bool,
+    ) -> Result<NeutralUiTree, PluginError> {
         let (component, input, panel_id, hook_snapshot) = {
             let mut state = self.state.0.borrow_mut();
             let (component, revision_input, panel_id, hook_snapshot) = {
@@ -609,12 +695,14 @@ impl ClientWorker {
                 },
             )
         })();
-        let root = match render_result {
+        let mut root = match render_result {
             Ok(root) => root,
             Err(error) => {
                 let mut state = self.state.0.borrow_mut();
                 if let Some(instance) = state.instances.get_mut(&instance_id) {
-                    instance.hook_slots = hook_snapshot;
+                    let failed = std::mem::replace(&mut instance.hook_slots, hook_snapshot);
+                    let restored = instance.hook_slots.clone();
+                    crate::host::cancel_removed_subscriptions(&failed, &restored, &mut state);
                 }
                 return Err(error);
             }
@@ -628,7 +716,29 @@ impl ClientWorker {
                     format!("component instance {instance_id} is unavailable"),
                 ));
             };
-            let revision = instance.revision + 1;
+            if let Some(previous) = &instance.last_tree {
+                retain_control_ids(&previous.root, &mut root, &mut event_handlers);
+            }
+            let unchanged = subscription
+                && instance
+                    .last_tree
+                    .as_ref()
+                    .is_some_and(|old| old.root == root);
+            let same_controls = subscription
+                && !event_handlers.is_empty()
+                && event_handlers.keys().eq(instance.event_handlers.keys());
+            // The desktop checks the event revision before forwarding a press.
+            // Streaming text alone must not retire a still-displayed set of controls.
+            let revision = if unchanged || same_controls {
+                instance.revision
+            } else {
+                instance.retained_handlers = event_handlers
+                    .keys()
+                    .filter(|id| instance.event_handlers.contains_key(id))
+                    .copied()
+                    .collect();
+                instance.revision + 1
+            };
             let tree = NeutralUiTree {
                 panel_id,
                 instance_id,
@@ -640,6 +750,11 @@ impl ClientWorker {
             instance.revision = revision;
             instance.event_handlers = event_handlers;
             instance.last_tree = Some(published_tree);
+            let current = instance.hook_slots.clone();
+            crate::host::cancel_removed_subscriptions(&hook_snapshot, &current, &mut state);
+            if unchanged {
+                return Ok(tree);
+            }
             tree
         };
         let shared = self.state.0.borrow().shared.clone();
@@ -649,6 +764,7 @@ impl ClientWorker {
 
     fn render_dirty_instances(
         &mut self,
+        subscription: bool,
     ) -> (BTreeMap<u64, NeutralUiTree>, BTreeMap<u64, PluginError>) {
         let dirty = {
             let mut state = self.state.0.borrow_mut();
@@ -657,7 +773,7 @@ impl ClientWorker {
         let mut rendered = BTreeMap::new();
         let mut failures = BTreeMap::new();
         for instance_id in dirty {
-            match self.render_instance(instance_id) {
+            match self.render_instance(instance_id, subscription) {
                 Ok(tree) => {
                     rendered.insert(instance_id, tree);
                 }
@@ -705,20 +821,20 @@ impl ClientWorker {
             let mut found = None;
             for instance in state.instances.values() {
                 if let Some(handler) = instance.event_handlers.get(&handler_id) {
-                    found = Some((instance.id, instance.revision, handler.clone()));
+                    if instance.revision == revision
+                        || (revision.checked_add(1) == Some(instance.revision)
+                            && instance.retained_handlers.contains(&handler_id))
+                    {
+                        found = Some((instance.id, handler.clone()));
+                    }
                     break;
                 }
             }
-            let Some((instance_id, current_revision, handler)) = found else {
+            let Some((instance_id, handler)) = found else {
                 return Err(DispatchError::Unrecorded(stale_event_error(
                     revision, handler_id,
                 )));
             };
-            if current_revision != revision {
-                return Err(DispatchError::Unrecorded(stale_event_error(
-                    revision, handler_id,
-                )));
-            }
             (instance_id, handler)
         };
         let result = handler
@@ -730,7 +846,7 @@ impl ClientWorker {
             })?;
         observe_returned_promise(&result, "UI event dispatch", &mut self.context);
         pump_jobs(&mut self.context, &self.executor, "UI event dispatch")?;
-        let (rendered, render_failures) = self.render_dirty_instances();
+        let (rendered, render_failures) = self.render_dirty_instances(false);
         if let Some(tree) = rendered.get(&instance_id) {
             return Ok(tree.clone());
         }
@@ -782,7 +898,7 @@ impl ClientWorker {
             &self.executor,
             "command-center selection",
         )?;
-        self.render_dirty_instances();
+        self.render_dirty_instances(false);
         Ok(())
     }
 
@@ -805,11 +921,30 @@ impl ClientWorker {
             })?;
         observe_returned_promise(&result, "composer pill press", &mut self.context);
         pump_jobs(&mut self.context, &self.executor, "composer pill press")?;
-        self.render_dirty_instances();
+        self.render_dirty_instances(false);
         Ok(())
     }
 
-    fn complete_rpc(&mut self, operation_id: u64, result: Result<Value, HostCallError>) {
+    fn subscription_event(
+        &mut self,
+        operation_id: u64,
+        event: Result<RpcSubscriptionEvent, &'static str>,
+    ) {
+        const PHASE: &str = "RPC subscription";
+        if let Err(error) =
+            crate::host::deliver_subscription(operation_id, event, &mut self.context)
+        {
+            let error =
+                js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message));
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+        }
+        if let Err(error) = pump_jobs(&mut self.context, &self.executor, PHASE) {
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+        }
+        self.render_dirty_instances(true);
+    }
+
+    fn complete_rpc(&mut self, operation_id: u64, result: Result<RpcOutput, HostCallError>) {
         let operation = {
             let mut state = self.state.0.borrow_mut();
             state.pending_operations.remove(&operation_id)
@@ -823,18 +958,8 @@ impl ClientWorker {
             return;
         };
         let settle = match result {
-            Ok(value) => match validate_schema_value(&output, &value, "$") {
-                Ok(validated) => JsValue::from_json(&validated, &mut self.context)
-                    .map(|value| (true, value))
-                    .unwrap_or_else(|error| {
-                        (
-                            false,
-                            native_error_value(
-                                format!("failed to convert validated RPC output: {error}"),
-                                &mut self.context,
-                            ),
-                        )
-                    }),
+            Ok(value) => match rpc_js_value(&output, value, &mut self.context) {
+                Ok(value) => (true, value),
                 Err(message) => (
                     false,
                     native_error_value(
@@ -871,7 +996,7 @@ impl ClientWorker {
                 &error,
             );
         }
-        self.render_dirty_instances();
+        self.render_dirty_instances(false);
     }
 
     fn complete_agents_list(&mut self, operation_id: u64, result: Result<(), HostCallError>) {
@@ -942,7 +1067,7 @@ impl ClientWorker {
                 &error,
             );
         }
-        self.render_dirty_instances();
+        self.render_dirty_instances(false);
     }
 
     fn agent_subscription_event(&mut self, operation_id: u64, event: PluginAgentSubscriptionEvent) {
@@ -1001,7 +1126,7 @@ impl ClientWorker {
                 &error,
             );
         }
-        self.render_dirty_instances();
+        self.render_dirty_instances(false);
     }
 
     fn shutdown(&mut self) -> Result<PluginUiShutdownReport, PluginError> {
@@ -1103,6 +1228,37 @@ fn async_rejection_diagnostic(
     Ok(JsValue::undefined())
 }
 
+pub(crate) fn accepts_bytes(schema: &PluginSchemaShape) -> bool {
+    use PluginSchemaShape::*;
+    match schema {
+        Uint8Array | Unknown => true,
+        Optional { inner } | Nullable { inner } => accepts_bytes(inner),
+        Union { options } => options.iter().any(accepts_bytes),
+        _ => false,
+    }
+}
+pub(crate) fn rpc_js_value(
+    schema: &PluginSchemaShape,
+    value: RpcOutput,
+    context: &mut Context,
+) -> boa_engine::JsResult<JsValue> {
+    match value {
+        RpcOutput::Binary(bytes) if accepts_bytes(schema) => {
+            Ok(boa_engine::object::builtins::JsUint8Array::from_iter(bytes, context)?.into())
+        }
+        RpcOutput::Binary(_) => Err(JsNativeError::typ()
+            .with_message("unexpected binary RPC output")
+            .into()),
+        RpcOutput::Json(value) => match schema
+            .validate_input(value.as_ref())
+            .map_err(|message| JsNativeError::typ().with_message(message))?
+        {
+            Some(value) => JsValue::from_json(&value, context),
+            None => Ok(JsValue::undefined()),
+        },
+    }
+}
+
 fn cancel_pending_operations(state: &HostStateHandle, context: &mut Context) {
     let (host, operations) = {
         let mut state = state.0.borrow_mut();
@@ -1128,6 +1284,23 @@ fn cancel_pending_operations(state: &HostStateHandle, context: &mut Context) {
                 let _ = resolvers
                     .reject
                     .call(&JsValue::undefined(), &[value], context);
+            }
+            PendingOperation::Releasing(waiter) => {
+                if let Some((_, resolvers)) = waiter {
+                    let reason =
+                        native_error_value("plugin client runtime stopped".into(), context);
+                    let _ = resolvers
+                        .reject
+                        .call(&JsValue::undefined(), &[reason], context);
+                }
+            }
+            PendingOperation::Subscription(operation) => {
+                host.cancel_rpc(operation_id);
+                if let Some(ready) = operation.ready {
+                    let reason =
+                        native_error_value("plugin client runtime stopped".into(), context);
+                    let _ = ready.reject.call(&JsValue::undefined(), &[reason], context);
+                }
             }
             PendingOperation::Agents(mut operation) => {
                 host.cancel_agents_list(operation_id);
@@ -1173,7 +1346,28 @@ fn create_panel_props(
             input.layout.compact,
             Attribute::all(),
         );
+        // The SDK uses the web platform for desktop hosts.
+        layout.property(js_string!("platform"), js_string!("web"), Attribute::all());
         layout.build()
+    };
+    let host = {
+        let mut host = ObjectInitializer::new(context);
+        host.property(
+            js_string!("id"),
+            JsString::from(input.host_id.as_str()),
+            Attribute::all(),
+        );
+        let label = if input.host_label.is_empty() {
+            &input.host_id
+        } else {
+            &input.host_label
+        };
+        host.property(
+            js_string!("label"),
+            JsString::from(label.as_str()),
+            Attribute::all(),
+        );
+        host.build()
     };
     let navigation = input.browser_available.then(|| {
         let mut navigation = ObjectInitializer::new(context);
@@ -1186,11 +1380,19 @@ fn create_panel_props(
     });
 
     let mut props = ObjectInitializer::new(context);
+    if !input.workspace_id.is_empty() {
+        props.property(
+            js_string!("workspaceId"),
+            JsString::from(input.workspace_id.as_str()),
+            Attribute::all(),
+        );
+    }
     props.property(
-        js_string!("workspaceId"),
-        JsString::from(input.workspace_id.as_str()),
+        js_string!("location"),
+        JsString::from(input.location.as_str()),
         Attribute::all(),
     );
+    props.property(js_string!("host"), host, Attribute::all());
     props.property(js_string!("theme"), theme, Attribute::all());
     props.property(js_string!("layout"), layout, Attribute::all());
     if let Some(navigation) = navigation {
@@ -1259,7 +1461,9 @@ fn initialize_contribution(
             message: "default export is not callable".to_owned(),
         });
     };
-    let client_context = create_client_context(context);
+    let client_context = create_client_context(context).map_err(|error| {
+        js_error_as_plugin("client context", &error, contribution_validation_error)
+    })?;
     let cleanup_value = contribution
         .call(&JsValue::undefined(), &[client_context.into()], context)
         .map_err(|error| {
@@ -1491,4 +1695,61 @@ fn describe_js_value(value: &JsValue, context: &mut Context) -> String {
         .to_string(context)
         .map(|string| string.to_std_string_escaped())
         .unwrap_or_else(|_| format!("{value:?}"))
+}
+
+// Match mounted controls by path and key. A changed button (including its
+// visible text) gets fresh IDs. Always dispatch through the latest closure.
+fn retain_control_ids(
+    old: &NeutralNode,
+    new: &mut NeutralNode,
+    handlers: &mut BTreeMap<u64, JsFunction>,
+) {
+    let (
+        NeutralNode::Element {
+            component,
+            key,
+            children,
+            events,
+            props,
+            accessibility_label,
+            accessibility_role,
+            style,
+        },
+        NeutralNode::Element {
+            component: next,
+            key: next_key,
+            children: next_children,
+            events: next_events,
+            props: next_props,
+            accessibility_label: next_label,
+            accessibility_role: next_role,
+            style: next_style,
+        },
+    ) = (old, new)
+    else {
+        return;
+    };
+    if component != next || key != next_key {
+        return;
+    }
+    for (before, after) in children.iter().zip(next_children.iter_mut()) {
+        retain_control_ids(before, after, handlers);
+    }
+    if events.is_empty()
+        || props != next_props
+        || accessibility_label != next_label
+        || accessibility_role != next_role
+        || style != next_style
+        || children != next_children
+    {
+        return;
+    }
+    for (name, id) in next_events {
+        if let Some(previous) = events.get(name)
+            && let Some(callback) = handlers.remove(id)
+        {
+            *id = *previous;
+            handlers.insert(*id, callback);
+        }
+    }
 }

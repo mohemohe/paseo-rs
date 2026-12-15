@@ -15,6 +15,10 @@ cargo build --workspace --locked
 
 `Cargo.lock`, the dependency pins in `Cargo.toml`, and `rust-toolchain.toml` (Rust `1.99.1` with `clippy` and `rustfmt`) are part of the compatibility contract. Do not change them in unrelated work. All crates inherit the workspace lint `unsafe_code = "deny"`. Fix lint findings in code instead of adding `#[allow(...)]`.
 
+## Plugin host
+
+Before running daemon, CLI, or desktop tests with server plugins, build the worker in the same profile with `mbxl build -j 3 -p paseo-plugin-runtime --bin paseo-plugin-host`. Ship `paseo-plugin-host` beside the CLI and desktop executables or set `PASEO_PLUGIN_HOST_BIN` to its absolute path. If the worker is missing, the server plugin reports a failed status with the paths searched. Install the worker and reload the plugin to retry. Only daemon unit tests can select an in-process worker.
+
 ## Test homes and isolation
 
 Tests must never read or write the developer's real `~/.paseo`.
@@ -211,10 +215,10 @@ scripts/build_macos_debug.sh  # debug
 Both scripts are thin wrappers around `scripts/lib/macos_app.sh`. They run only on macOS, can be started from any directory, and take no arguments. Each one:
 
 1. refuses to run if `dist/`, `dist/macos/`, `dist/macos/<profile>/` or the bundle path is a symlink, so it never creates or deletes a bundle outside the repository;
-2. reads Cargo's target directory and the workspace version with `cargo metadata --format-version 1 --no-deps --locked` (parsed with the stock `plutil`);
-3. runs `cargo build --locked --message-format=json-render-diagnostics -p paseo-desktop -p paseo-cli` (plus `--release` for the release script) from the workspace root and takes the `paseo-desktop` and `paseo-rs` paths from Cargo's `compiler-artifact` messages (each candidate line parsed with `plutil`), so a custom `build.target-dir` or `CARGO_TARGET_DIR` works and only binaries of this build are packaged. An explicit target (`CARGO_BUILD_TARGET` or `build.target`) must be the host triple from `rustc -vV`; any other target is rejected;
-4. deletes the previous bundle of the same profile only, then assembles `dist/macos/<profile>/Paseo.rs.app` (`dist/` is git-ignored);
-5. ad-hoc signs the bundle, or signs it with `PASEO_RS_CODESIGN_IDENTITY` when set, and checks it with `codesign --verify --deep --strict`;
+2. reads the target directory and workspace version with `mbx metadata --format-version 1 --no-deps --locked` and parses the output with macOS's `plutil`.
+3. runs `mbx build -j 3 --locked --message-format=json-render-diagnostics` for all three binaries from the workspace root. The release script adds `--release`. Both scripts use `plutil` to read executable paths from Cargo's `compiler-artifact` messages, so only binaries from this build are packaged, including when using a custom `build.target-dir` or `CARGO_TARGET_DIR`. An explicit target (`CARGO_BUILD_TARGET` or `build.target`) must match the host triple from `rustc -vV`.
+4. deletes the previous bundle of the same profile only, then assembles `dist/macos/<profile>/Paseo.rs.app` (`dist/` is git-ignored).
+5. signs the three binaries before signing the bundle and verifies the result with `codesign --verify --deep --strict`. Signing uses `PASEO_RS_CODESIGN_IDENTITY` when set and ad-hoc signing otherwise.
 6. prints the bundle path and an `open` command.
 
 Bundle contents:
@@ -225,6 +229,7 @@ Bundle contents:
 | `Contents/MacOS/Paseo.rs` | launcher script (`CFBundleExecutable`), copied from `scripts/lib/macos_app_launcher.sh` |
 | `Contents/MacOS/paseo-desktop` | the Rune desktop binary |
 | `Contents/MacOS/paseo-rs` | the CLI, usable as `Paseo.rs.app/Contents/MacOS/paseo-rs ...` |
+| `Contents/MacOS/paseo-plugin-host` | supervised plugin worker discovered beside the desktop and CLI executables |
 | `Contents/PkgInfo` | standard bundle signature |
 | `Contents/Resources/AppIcon.icns` | original Paseo.rs icon (`CFBundleIconFile` set to `AppIcon`) |
 

@@ -12,22 +12,25 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use paseo_plugin_compiler::SemverRequirement;
-use paseo_plugin_runtime::RuntimeModuleGraph;
 use paseo_plugin_ui::{
     AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
     NeutralNode, PanelRenderInput, PluginAgent, PluginAgentUpdate, PluginClientHost, PluginUiEvent,
-    PluginUiRuntime, RpcInvocation,
+    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
-use paseo_protocol::{PluginCatalogCachedClientBundle, PluginCatalogEntry, PluginRequirements};
+use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::plugin_bundle_cache::BundleCache;
+use crate::preferences::PreferenceStore;
 use crate::state::{
     PluginActionKind, PluginActionOutcome, PluginInstallation, PluginRuntimeSnapshot, PluginStatus,
     PluginWorkspacePanelSnapshot,
 };
 
-use crate::bridge::{BridgeEvent, BridgeWaker, ControlCommand, PluginRpcControlRequest, emit};
+use crate::bridge::{
+    BridgeEvent, BridgeWaker, ControlCommand, PluginGalleryUpdate, PluginRpcControlRequest, emit,
+};
 
 /// Upstream app version implemented by the desktop plugin host.
 pub const PLUGIN_APP_COMPATIBILITY_VERSION: &str = "0.21.1";
@@ -77,13 +80,30 @@ fn check_app_requirements(
     ))
 }
 
+pub(crate) fn resolve_panel_location<'a>(
+    locations: &'a [String],
+    requested: Option<&str>,
+) -> &'a str {
+    locations
+        .iter()
+        .find(|location| Some(location.as_str()) == requested)
+        .or_else(|| {
+            locations
+                .iter()
+                .find(|location| location.as_str() == "workspace")
+        })
+        .or_else(|| locations.first())
+        .map(String::as_str)
+        .unwrap_or("workspace")
+}
+
 const EVENT_POLL: Duration = Duration::from_millis(20);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(650);
 const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(900);
-const CLIENT_BUNDLE_FORMAT: &str = "paseo-rs.module-graph.v1";
 
 pub(crate) enum PluginPanelCommand {
     PluginsReplaced(Vec<PluginInstallation>),
+    SetPluginApprovals(BTreeSet<String>),
     PluginActionFinished {
         plugin_id: String,
         action: PluginActionKind,
@@ -96,8 +116,10 @@ pub(crate) enum PluginPanelCommand {
     },
     AgentsChanged(Vec<PluginAgent>),
     WorkspaceChanged {
+        host_label: String,
         workspace_id: String,
         workspace_name: String,
+        open_panels: BTreeSet<(String, String, String)>,
     },
     DispatchUiEvent {
         plugin_id: String,
@@ -126,13 +148,22 @@ impl PluginPanelSupervisor {
         control_commands: tokio_mpsc::Sender<ControlCommand>,
         events: Sender<BridgeEvent>,
         waker: BridgeWaker,
+        home: &std::path::Path,
+        server_id: &str,
     ) -> io::Result<Self> {
+        let home = home.to_owned();
+        let server_id = server_id.to_owned();
         let (commands, command_receiver) = channel();
         let (done, done_receiver) = channel();
         let thread = thread::Builder::new()
             .name("paseo-desktop-plugin-panels".to_owned())
             .spawn(move || {
-                let supervisor = SupervisorState::new(control_commands, events, waker);
+                let mut supervisor = SupervisorState::new(control_commands, events, waker);
+                supervisor.catalog_cache = BundleCache::load(&home, &server_id);
+                supervisor.server_id = server_id;
+                supervisor.settings = Arc::new(Mutex::new(PreferenceStore::load(
+                    home.join("desktop/plugin-settings.json"),
+                )));
                 supervisor.run(command_receiver);
                 let _ = done.send(());
             })?;
@@ -165,11 +196,6 @@ impl Drop for PluginPanelSupervisor {
     }
 }
 
-struct CachedClientBundle {
-    hash: String,
-    bundle: ClientPluginBundle,
-}
-
 struct ActivePanelInstance {
     instance_id: u64,
     workspace_id: String,
@@ -182,8 +208,8 @@ struct RuntimeEntry {
     host: Option<Arc<DesktopPluginHost>>,
     runtime: Option<PluginUiRuntime>,
     pending_start: Option<ClientPluginBundle>,
-    panels: BTreeMap<String, PluginWorkspacePanelSnapshot>,
-    active_panel_instances: BTreeMap<String, ActivePanelInstance>,
+    panels: BTreeMap<(String, String), PluginWorkspacePanelSnapshot>,
+    active_panel_instances: BTreeMap<(String, String), ActivePanelInstance>,
 }
 
 impl RuntimeEntry {
@@ -202,19 +228,25 @@ impl RuntimeEntry {
 }
 
 struct SupervisorState {
+    server_id: String,
+    settings: Arc<Mutex<PreferenceStore>>,
     control_commands: tokio_mpsc::Sender<ControlCommand>,
     events: Sender<BridgeEvent>,
     waker: BridgeWaker,
     plugins: BTreeMap<String, PluginInstallation>,
+    approved_plugins: BTreeSet<String>,
     entries: BTreeMap<String, RuntimeEntry>,
     // A removed plugin can be reinstalled before its previous worker exits.
     pending_shutdowns: BTreeMap<String, PendingShutdown>,
-    catalog_cache: BTreeMap<String, CachedClientBundle>,
+    catalog_cache: BundleCache,
+    catalog_retry: bool,
     restart_pending: BTreeSet<String>,
     catalog_in_flight: bool,
     catalog_stale: bool,
     agents: Vec<PluginAgent>,
     workspace_input: Option<PanelRenderInput>,
+    // (plugin id, panel id, location) in the selected workspace.
+    open_panels: BTreeSet<(String, String, String)>,
 }
 
 impl SupervisorState {
@@ -227,15 +259,20 @@ impl SupervisorState {
             control_commands,
             events,
             waker,
+            server_id: String::new(),
+            settings: Arc::default(),
             plugins: BTreeMap::new(),
+            approved_plugins: BTreeSet::new(),
             entries: BTreeMap::new(),
             pending_shutdowns: BTreeMap::new(),
-            catalog_cache: BTreeMap::new(),
+            catalog_cache: BundleCache::default(),
+            catalog_retry: false,
             restart_pending: BTreeSet::new(),
             catalog_in_flight: false,
             catalog_stale: false,
             agents: Vec::new(),
             workspace_input: None,
+            open_panels: BTreeSet::new(),
         }
     }
 
@@ -261,6 +298,12 @@ impl SupervisorState {
     fn process_command(&mut self, command: PluginPanelCommand) {
         match command {
             PluginPanelCommand::PluginsReplaced(plugins) => self.replace_plugins(plugins),
+            PluginPanelCommand::SetPluginApprovals(approved) => {
+                if self.approved_plugins != approved {
+                    self.approved_plugins = approved;
+                    self.reconcile_plugins();
+                }
+            }
             PluginPanelCommand::PluginActionFinished {
                 plugin_id,
                 action,
@@ -295,14 +338,17 @@ impl SupervisorState {
             }
             PluginPanelCommand::AgentsChanged(agents) => self.replace_agents(agents),
             PluginPanelCommand::WorkspaceChanged {
+                host_label,
                 workspace_id,
                 workspace_name,
+                open_panels,
             } => {
-                if workspace_id.is_empty() {
-                    return;
-                }
-                let input = PanelRenderInput::new(workspace_id, workspace_name);
-                if self.workspace_input.as_ref() != Some(&input) {
+                let mut input = PanelRenderInput::new(workspace_id, workspace_name);
+                input.host_id.clone_from(&self.server_id);
+                input.host_label = host_label;
+                if self.workspace_input.as_ref() != Some(&input) || self.open_panels != open_panels
+                {
+                    self.open_panels = open_panels;
                     self.workspace_input = Some(input);
                     self.render_all_panels();
                     self.emit_snapshot();
@@ -325,7 +371,11 @@ impl SupervisorState {
     fn desired_plugin_ids(&self) -> Vec<String> {
         self.plugins
             .values()
-            .filter(|plugin| plugin.enabled && plugin.status == PluginStatus::Running)
+            .filter(|plugin| {
+                plugin.enabled
+                    && plugin.status == PluginStatus::Running
+                    && self.approved_plugins.contains(&plugin.id)
+            })
             .map(|plugin| plugin.id.clone())
             .collect()
     }
@@ -335,6 +385,10 @@ impl SupervisorState {
             .into_iter()
             .map(|plugin| (plugin.id.clone(), plugin))
             .collect();
+        self.reconcile_plugins();
+    }
+
+    fn reconcile_plugins(&mut self) {
         let desired = self
             .desired_plugin_ids()
             .into_iter()
@@ -355,9 +409,8 @@ impl SupervisorState {
                 .entry(plugin_id.clone())
                 .or_insert_with(RuntimeEntry::empty);
         }
-        self.catalog_cache
-            .retain(|plugin_id, _| desired.contains(plugin_id));
-        if desired.is_empty() {
+        // Even before approval, settings needs the catalog to identify client plugins.
+        if self.plugins.is_empty() && self.catalog_cache.is_empty() && !self.catalog_in_flight {
             self.emit_snapshot();
             return;
         }
@@ -370,18 +423,16 @@ impl SupervisorState {
             self.catalog_stale = true;
             return;
         }
-        let desired = self.desired_plugin_ids();
-        let cached = desired
-            .iter()
-            .filter_map(|plugin_id| {
-                let cached = self.catalog_cache.get(plugin_id)?;
-                let id = paseo_protocol::PluginId::new(plugin_id.clone()).ok()?;
-                Some(PluginCatalogCachedClientBundle {
-                    id,
-                    client_bundle_hash: cached.hash.clone(),
-                })
-            })
-            .collect::<Vec<_>>();
+        self.fetch_catalog(false);
+    }
+
+    fn fetch_catalog(&mut self, retry: bool) {
+        self.catalog_retry = retry;
+        let cached = if retry {
+            Vec::new()
+        } else {
+            self.catalog_cache.advertised()
+        };
         if self
             .control_commands
             .try_send(ControlCommand::FetchPluginCatalog {
@@ -397,7 +448,7 @@ impl SupervisorState {
         }
     }
 
-    fn catalog_loaded(&mut self, catalog: Vec<PluginCatalogEntry>) {
+    fn catalog_loaded(&mut self, mut catalog: Vec<PluginCatalogEntry>) {
         self.catalog_in_flight = false;
         if self.catalog_stale {
             self.catalog_stale = false;
@@ -405,6 +456,26 @@ impl SupervisorState {
             return;
         }
 
+        if !self.catalog_cache.reconcile(&mut catalog) && !self.catalog_retry {
+            self.fetch_catalog(true);
+            return;
+        }
+        // Hash-only responses can resolve to either an empty or a real client bundle.
+        let clients = catalog
+            .iter()
+            .filter(|entry| {
+                entry
+                    .client_bundle
+                    .as_ref()
+                    .is_some_and(|raw| !raw.is_empty())
+            })
+            .map(|entry| entry.id.as_str().to_owned())
+            .collect();
+        let _ = emit(
+            &self.events,
+            &self.waker,
+            BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(clients)),
+        );
         let catalog = catalog
             .into_iter()
             .map(|entry| (entry.id.as_str().to_owned(), entry))
@@ -425,6 +496,15 @@ impl SupervisorState {
     fn reconcile_catalog_entry(&mut self, plugin_id: &str, catalog_entry: &PluginCatalogEntry) {
         let hash = catalog_entry.client_bundle_hash.clone();
         let force_restart = self.restart_pending.remove(plugin_id);
+        if let (Some(expected), Some(raw)) = (&hash, &catalog_entry.client_bundle)
+            && crate::plugin_bundle_cache::digest(raw) != *expected
+        {
+            if let Some(entry) = self.stop_runtime(plugin_id) {
+                entry.bundle_hash = None;
+                entry.error = Some("Plugin client bundle SHA-256 mismatch".into());
+            }
+            return;
+        }
         // An omitted bundle can refer to a cached client. Only an explicit empty
         // bundle means the plugin is server-only.
         if catalog_entry.client_bundle.as_deref() == Some("") {
@@ -449,7 +529,18 @@ impl SupervisorState {
             return;
         }
 
-        let bundle = match self.resolve_client_bundle(plugin_id, catalog_entry) {
+        let bundle = match catalog_entry
+            .client_bundle
+            .as_deref()
+            .ok_or_else(|| {
+                "The daemon omitted the plugin client bundle after a full catalog request"
+                    .to_owned()
+            })
+            .and_then(ClientPluginBundle::from_catalog_source)
+            .map(|client| ClientPluginBundle {
+                plugin_id: plugin_id.to_owned(),
+                client,
+            }) {
             Ok(bundle) => bundle,
             Err(message) => {
                 if let Some(entry) = self.stop_runtime(plugin_id) {
@@ -466,49 +557,6 @@ impl SupervisorState {
             entry.pending_start = Some(bundle);
             self.start_pending_runtime(plugin_id);
         }
-    }
-
-    fn resolve_client_bundle(
-        &mut self,
-        plugin_id: &str,
-        catalog_entry: &PluginCatalogEntry,
-    ) -> Result<ClientPluginBundle, String> {
-        let hash = catalog_entry.client_bundle_hash.clone();
-        if let Some(raw) = catalog_entry.client_bundle.as_deref() {
-            let graph = decode_client_bundle(raw)?;
-            let bundle = ClientPluginBundle {
-                plugin_id: plugin_id.to_owned(),
-                client: graph,
-            };
-            if let Some(hash) = hash {
-                self.catalog_cache.insert(
-                    plugin_id.to_owned(),
-                    CachedClientBundle {
-                        hash,
-                        bundle: bundle.clone(),
-                    },
-                );
-            }
-            return Ok(bundle);
-        }
-
-        let Some(hash) = hash else {
-            return Err(
-                "The daemon omitted the plugin client bundle without supplying its hash".to_owned(),
-            );
-        };
-        let Some(cached) = self.catalog_cache.get(plugin_id) else {
-            return Err(
-                "The daemon omitted the plugin client bundle, but no cached copy exists".to_owned(),
-            );
-        };
-        if cached.hash != hash {
-            return Err(format!(
-                "The daemon omitted the plugin client bundle for hash {hash}, but the cache holds {}",
-                cached.hash
-            ));
-        }
-        Ok(cached.bundle.clone())
     }
 
     fn stop_runtime(&mut self, plugin_id: &str) -> Option<&mut RuntimeEntry> {
@@ -563,6 +611,7 @@ impl SupervisorState {
             return;
         };
         let host = Arc::new(DesktopPluginHost::new(
+            self.settings.clone(),
             plugin_id.to_owned(),
             self.control_commands.clone(),
         ));
@@ -587,72 +636,106 @@ impl SupervisorState {
     }
 
     fn render_entry_panels(&mut self, plugin_id: &str) {
-        let Some(input) = self.workspace_input.clone() else {
-            return;
-        };
+        let input = self
+            .workspace_input
+            .clone()
+            .unwrap_or_else(|| PanelRenderInput::new("", ""));
         let Some(entry) = self.entries.get_mut(plugin_id) else {
             return;
         };
         let Some(runtime) = entry.runtime.as_ref() else {
             return;
         };
-        let contributions = runtime
-            .contributions()
-            .workspace_panels
-            .into_iter()
-            .filter(|panel| {
-                panel.locations.is_empty()
-                    || panel
-                        .locations
-                        .iter()
-                        .any(|location| location == "workspace")
-            })
-            .collect::<Vec<_>>();
+        let registered = runtime.contributions();
+        let mut contributions = registered.workspace_panels;
+        contributions.extend(registered.settings_screens.into_iter().map(|screen| {
+            paseo_plugin_ui::WorkspacePanelContribution {
+                id: screen.id,
+                title: screen.title,
+                icon: screen.icon,
+                locations: vec!["settings".into()],
+                context: "settings".into(),
+            }
+        }));
         let valid = contributions
             .iter()
-            .map(|panel| panel.id.clone())
+            .flat_map(|panel| {
+                panel
+                    .locations
+                    .iter()
+                    .map(|location| (panel.id.clone(), location.clone()))
+            })
             .collect::<BTreeSet<_>>();
-        entry.panels.retain(|panel_id, _| valid.contains(panel_id));
-        entry
-            .active_panel_instances
-            .retain(|panel_id, _| valid.contains(panel_id));
-        for contribution in contributions {
-            let panel_id = contribution.id.clone();
-            let panel = entry.panels.entry(panel_id.clone()).or_insert_with(|| {
-                PluginWorkspacePanelSnapshot {
-                    plugin_id: plugin_id.to_owned(),
-                    panel_id: panel_id.clone(),
-                    workspace_id: input.workspace_id.clone(),
-                    title: contribution.title.clone(),
-                    tree: None,
-                    error: None,
-                }
-            });
-            panel.title = contribution.title.clone();
-            let workspace_changed = entry
-                .active_panel_instances
-                .get(&panel_id)
-                .is_none_or(|active| active.workspace_id != input.workspace_id);
-            if workspace_changed {
-                entry.active_panel_instances.remove(&panel_id);
-                panel.tree = None;
-                panel.workspace_id = input.workspace_id.clone();
+        entry.panels.retain(|key, _| valid.contains(key));
+        let requested = |(id, location): &(String, String)| {
+            self.open_panels
+                .contains(&(plugin_id.to_owned(), id.clone(), location.clone()))
+        };
+        entry.active_panel_instances.retain(|key, active| {
+            if (key.1 == "settings" || active.workspace_id == input.workspace_id)
+                && valid.contains(key)
+                && requested(key)
+            {
+                return true;
             }
-            match runtime.render_workspace_panel(&panel_id, input.clone()) {
-                Ok(tree) => {
-                    let instance_id = tree.instance_id;
-                    panel.tree = Some(tree);
-                    panel.error = None;
-                    entry.active_panel_instances.insert(
-                        panel_id.clone(),
-                        ActivePanelInstance {
-                            instance_id,
-                            workspace_id: input.workspace_id.clone(),
-                        },
-                    );
+            let _ = runtime.unmount_workspace_panel(active.instance_id);
+            false
+        });
+        for contribution in contributions {
+            for location in &contribution.locations {
+                let panel_id = contribution.id.clone();
+                let key = (panel_id.clone(), location.clone());
+                let mut input = input.clone();
+                if location == "settings" {
+                    input.workspace_id.clear();
+                    input.workspace_name.clear();
                 }
-                Err(error) => {
-                    panel.error = Some(format!("Plugin panel render failed: {error}"));
+                input.location.clone_from(location);
+                let panel = entry.panels.entry(key.clone()).or_insert_with(|| {
+                    PluginWorkspacePanelSnapshot {
+                        plugin_id: plugin_id.to_owned(),
+                        location: location.clone(),
+                        locations: contribution.locations.clone(),
+                        panel_id: panel_id.clone(),
+                        workspace_id: input.workspace_id.clone(),
+                        title: contribution.title.clone(),
+                        icon: contribution.icon.clone(),
+                        tree: None,
+                        error: None,
+                    }
+                });
+                panel.locations.clone_from(&contribution.locations);
+                panel.title = contribution.title.clone();
+                panel.icon.clone_from(&contribution.icon);
+                panel.workspace_id.clone_from(&input.workspace_id);
+                if !entry.active_panel_instances.contains_key(&key) {
+                    panel.tree = None;
+                    panel.error = None;
+                }
+                if !requested(&key) {
+                    continue;
+                }
+                let result = if location == "settings" {
+                    runtime.render_settings_screen(&panel_id, input.clone())
+                } else {
+                    runtime.render_workspace_panel(&panel_id, input.clone())
+                };
+                match result {
+                    Ok(tree) => {
+                        let instance_id = tree.instance_id;
+                        panel.tree = Some(tree);
+                        panel.error = None;
+                        entry.active_panel_instances.insert(
+                            key,
+                            ActivePanelInstance {
+                                instance_id,
+                                workspace_id: input.workspace_id.clone(),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        panel.error = Some(format!("Plugin panel render failed: {error}"));
+                    }
                 }
             }
         }
@@ -671,30 +754,28 @@ impl SupervisorState {
         let Some(runtime) = entry.runtime.as_ref() else {
             return;
         };
-        let (active_instance, active_revision) = {
-            let Some(active_instance) = entry
-                .active_panel_instances
-                .get(panel_id)
-                .map(|active| active.instance_id)
-            else {
-                return;
-            };
-            let Some(panel) = entry.panels.get(panel_id) else {
-                return;
-            };
-            let Some(tree) = panel.tree.as_ref() else {
-                return;
-            };
-            if tree.instance_id != active_instance
-                || tree.revision != revision
-                || !node_has_handler(&tree.root, handler_id)
-            {
-                return;
-            }
-            (active_instance, tree.revision)
+        // Handler ids are unique across instances, including simultaneous locations.
+        let Some((key, panel)) = entry.panels.iter_mut().find(|(_, panel)| {
+            panel.panel_id == panel_id
+                && panel.tree.as_ref().is_some_and(|tree| {
+                    tree.revision == revision && node_has_handler(&tree.root, handler_id)
+                })
+        }) else {
+            return;
         };
-        let result = runtime.dispatch_ui_event(active_revision, handler_id);
-        if let Some(panel) = entry.panels.get_mut(panel_id) {
+        let Some(active_instance) = entry
+            .active_panel_instances
+            .get(key)
+            .map(|active| active.instance_id)
+        else {
+            return;
+        };
+        if panel
+            .tree
+            .as_ref()
+            .is_some_and(|tree| tree.instance_id == active_instance)
+        {
+            let result = runtime.dispatch_ui_event(revision, handler_id);
             match result {
                 Ok(tree) if tree.instance_id == active_instance => {
                     panel.tree = Some(tree);
@@ -749,11 +830,11 @@ impl SupervisorState {
                     }
                     PluginUiEvent::PanelRendered { tree } => {
                         if let Some(entry) = self.entries.get_mut(&plugin_id)
-                            && entry
+                            && let Some((key, _)) = entry
                                 .active_panel_instances
-                                .get(&tree.panel_id)
-                                .is_some_and(|active| active.instance_id == tree.instance_id)
-                            && let Some(panel) = entry.panels.get_mut(&tree.panel_id)
+                                .iter()
+                                .find(|(_, active)| active.instance_id == tree.instance_id)
+                            && let Some(panel) = entry.panels.get_mut(key)
                         {
                             panel.tree = Some(tree);
                             panel.error = None;
@@ -763,9 +844,47 @@ impl SupervisorState {
                     PluginUiEvent::Diagnostic { .. } => {
                         changed = true;
                     }
-                    PluginUiEvent::Console { .. }
-                    | PluginUiEvent::OpenPanelRequested { .. }
-                    | PluginUiEvent::OpenBrowserRequested { .. } => {}
+                    PluginUiEvent::OpenPanelRequested {
+                        panel_id,
+                        workspace_id,
+                        agent_id,
+                        location,
+                    } => {
+                        let Some(runtime) = self
+                            .entries
+                            .get(&plugin_id)
+                            .and_then(|entry| entry.runtime.as_ref())
+                        else {
+                            continue;
+                        };
+                        let Some(panel) = runtime
+                            .contributions()
+                            .workspace_panels
+                            .into_iter()
+                            .find(|panel| panel.id == panel_id)
+                        else {
+                            continue;
+                        };
+                        let location =
+                            resolve_panel_location(&panel.locations, location.as_deref())
+                                .to_owned();
+                        let _ = emit(
+                            &self.events,
+                            &self.waker,
+                            BridgeEvent::OpenPluginPanel {
+                                plugin_id: plugin_id.clone(),
+                                panel_id,
+                                workspace_id,
+                                agent_id,
+                                location,
+                            },
+                        );
+                    }
+                    PluginUiEvent::Console {
+                        stream: paseo_plugin_ui::ConsoleStream::Stderr,
+                        message,
+                    } => eprintln!("paseo-desktop: plugin {plugin_id}: {message}"),
+                    PluginUiEvent::Console { .. } | PluginUiEvent::OpenBrowserRequested { .. } => {}
                 }
             }
             if render_contributions {
@@ -820,7 +939,16 @@ impl SupervisorState {
                             .map(previous_cleanup_issue)
                     }),
                     last_shutdown_cleanup_invoked: entry.last_shutdown_cleanup_invoked,
-                    panels: entry.panels.values().cloned().collect(),
+                    // Keep settings tabs in registration order.
+                    panels: entry
+                        .panels
+                        .values()
+                        .filter(|p| p.location != "settings")
+                        .chain(contributions.settings_screens.iter().filter_map(|screen| {
+                            entry.panels.get(&(screen.id.clone(), "settings".into()))
+                        }))
+                        .cloned()
+                        .collect(),
                     diagnostics,
                     command_center_items: contributions.command_center_items,
                     composer_pills: contributions.composer_pills,
@@ -863,26 +991,6 @@ fn node_has_handler(node: &NeutralNode, handler_id: u64) -> bool {
                     .any(|child| node_has_handler(child, handler_id))
         }
     }
-}
-
-fn decode_client_bundle(raw: &str) -> Result<RuntimeModuleGraph, String> {
-    let value = serde_json::from_str::<Value>(raw)
-        .map_err(|error| format!("Plugin client bundle is not valid JSON: {error}"))?;
-    let format = value
-        .get("format")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if format != CLIENT_BUNDLE_FORMAT {
-        return Err(format!(
-            "Unsupported plugin client bundle format {format:?}; expected {CLIENT_BUNDLE_FORMAT:?}"
-        ));
-    }
-    let graph = value
-        .get("graph")
-        .cloned()
-        .ok_or_else(|| "Plugin client bundle does not contain a module graph".to_owned())?;
-    serde_json::from_value::<RuntimeModuleGraph>(graph)
-        .map_err(|error| format!("Plugin client module graph is invalid: {error}"))
 }
 
 fn previous_cleanup_issue(error: impl std::fmt::Display) -> String {
@@ -956,22 +1064,34 @@ impl PendingShutdown {
 }
 
 struct DesktopPluginHost {
+    settings: Arc<Mutex<PreferenceStore>>,
     plugin_id: String,
     control_commands: tokio_mpsc::Sender<ControlCommand>,
     agents: Arc<Mutex<BTreeMap<String, PluginAgent>>>,
     subscribers: Arc<Mutex<BTreeMap<u64, AgentEventSink>>>,
     cancellations: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
+    subscriptions: Mutex<BTreeMap<u64, tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl DesktopPluginHost {
-    fn new(plugin_id: String, control_commands: tokio_mpsc::Sender<ControlCommand>) -> Self {
+    fn new(
+        settings: Arc<Mutex<PreferenceStore>>,
+        plugin_id: String,
+        control_commands: tokio_mpsc::Sender<ControlCommand>,
+    ) -> Self {
         Self {
+            settings,
             plugin_id,
             control_commands,
             agents: Arc::new(Mutex::new(BTreeMap::new())),
             subscribers: Arc::new(Mutex::new(BTreeMap::new())),
             cancellations: Arc::new(Mutex::new(BTreeMap::new())),
+            subscriptions: Mutex::default(),
         }
+    }
+
+    fn settings_key(&self, id: &str) -> String {
+        serde_json::json!([self.plugin_id, id]).to_string()
     }
 
     fn replace_agents(&self, agents: Vec<PluginAgent>) {
@@ -1021,10 +1141,36 @@ impl DesktopPluginHost {
 }
 
 impl PluginClientHost for DesktopPluginHost {
+    fn read_device_settings(&self, id: &str) -> Result<Option<Value>, String> {
+        Ok(lock(&self.settings).get(&self.settings_key(id)).cloned())
+    }
+
+    fn write_device_settings(&self, id: &str, value: Value) -> Result<(), String> {
+        lock(&self.settings).save_device_setting(self.settings_key(id), value)
+    }
+
     fn invoke_rpc(
         &self,
         invocation: RpcInvocation,
         completion: HostCompletion<Result<Value, HostCallError>>,
+    ) {
+        self.invoke_rpc_output(
+            invocation,
+            HostCompletion::new(move |result: Result<RpcOutput, HostCallError>| {
+                completion
+                    .clone()
+                    .complete(result.and_then(|output| match output {
+                        RpcOutput::Json(value) => Ok(value.unwrap_or(Value::Null)),
+                        RpcOutput::Binary(_) => Err(HostCallError::new("expected JSON RPC output")),
+                    }));
+            }),
+        );
+    }
+
+    fn invoke_rpc_output(
+        &self,
+        invocation: RpcInvocation,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     ) {
         let operation_id = invocation.operation_id;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1058,7 +1204,33 @@ impl PluginClientHost for DesktopPluginHost {
         }
     }
 
+    fn subscribe_rpc(&self, invocation: RpcInvocation, events: RpcEventSink) {
+        let (sender, cancel) = tokio::sync::oneshot::channel();
+        let mut subscriptions = lock(&self.subscriptions);
+        subscriptions.retain(|_, sender| !sender.is_closed());
+        let id = invocation.operation_id;
+        if self
+            .control_commands
+            .try_send(ControlCommand::SubscribePluginRpc {
+                plugin_id: self.plugin_id.clone(),
+                invocation,
+                events: events.clone(),
+                cancel,
+            })
+            .is_ok()
+        {
+            subscriptions.insert(id, sender);
+        } else {
+            events.send(RpcSubscriptionEvent::Closed(Some(
+                "the daemon command queue is unavailable".into(),
+            )));
+        }
+    }
+
     fn cancel_rpc(&self, operation_id: u64) {
+        if let Some(sender) = lock(&self.subscriptions).remove(&operation_id) {
+            let _ = sender.send(());
+        }
         if let Some(cancelled) = lock(&self.cancellations).get(&operation_id) {
             cancelled.store(true, Ordering::SeqCst);
         }
@@ -1096,11 +1268,37 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn device_preferences_survive_reopen_and_are_scoped_to_plugin_and_definition() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("desktop/plugin-settings.json");
+        let (commands, _receiver) = tokio_mpsc::channel(1);
+        let open = |plugin: &str| {
+            DesktopPluginHost::new(
+                Arc::new(Mutex::new(PreferenceStore::load(path.clone()))),
+                plugin.into(),
+                commands.clone(),
+            )
+        };
+        let value = serde_json::json!({"version":1,"values":{"enabled":true}});
+        open("plugin")
+            .write_device_settings("display", value.clone())
+            .unwrap();
+        assert_eq!(
+            open("plugin").read_device_settings("display").unwrap(),
+            Some(value)
+        );
+        for (plugin, id) in [("other", "display"), ("plugin", "other")] {
+            assert_eq!(open(plugin).read_device_settings(id).unwrap(), None);
+        }
+    }
+
     const ID: &str = "slow-plugin";
 
     fn plugin() -> PluginInstallation {
         PluginInstallation {
             id: ID.into(),
+            registry_id: None,
             title: ID.into(),
             version: "1".into(),
             source: "local".into(),
@@ -1119,7 +1317,7 @@ mod tests {
         }"#
         .replace("HASH", hash);
         let bundle = serde_json::json!({
-            "format": CLIENT_BUNDLE_FORMAT,
+            "format": "paseo-rs.module-graph.v1",
             "graph": {
                 "entry": "client.js",
                 "modules": { "client.js": { "source": source, "resolved_imports": {}, "hash": hash } }
@@ -1128,7 +1326,7 @@ mod tests {
         PluginCatalogEntry {
             id: paseo_protocol::PluginId::new(ID.to_owned()).unwrap(),
             client_bundle: Some(bundle.to_string()),
-            client_bundle_hash: Some(hash.to_owned()),
+            client_bundle_hash: Some(crate::plugin_bundle_cache::digest(&bundle.to_string())),
             requirements: Some(PluginRequirements {
                 app: Some(">=0.21.0".into()),
                 paseo: None,
@@ -1145,13 +1343,140 @@ mod tests {
     }
 
     #[test]
+    fn client_requires_approval_and_revocation_stops_an_active_runtime() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.replace_plugins(vec![plugin()]);
+        state.catalog_loaded(vec![catalog_entry("unreviewed")]);
+        assert!(state.entries.is_empty());
+
+        state.process_command(PluginPanelCommand::SetPluginApprovals(BTreeSet::from([
+            ID.into()
+        ])));
+        state.catalog_loaded(vec![catalog_entry("allowed")]);
+        assert!(state.entries[ID].runtime.is_some());
+
+        state.process_command(PluginPanelCommand::SetPluginApprovals(BTreeSet::new()));
+        assert!(state.pending_shutdowns.contains_key(ID));
+        state.catalog_loaded(vec![catalog_entry("denied")]);
+        assert!(state.entries.is_empty());
+        assert!(
+            matches!(updates.try_iter().last(), Some(BridgeEvent::PluginPanelsUpdated { plugins }) if plugins.is_empty())
+        );
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn mismatched_bundle_is_neither_started_nor_cached() {
+        let temp = tempfile::tempdir().unwrap();
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.catalog_cache = BundleCache::load(temp.path(), "server");
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut entry = catalog_entry("received");
+        entry.client_bundle_hash = catalog_entry("expected").client_bundle_hash;
+        state.catalog_loaded(vec![entry]);
+        let entry = &state.entries[ID];
+        assert!(entry.runtime.is_none());
+        assert!(entry.pending_start.is_none());
+        assert!(entry.error.as_deref().unwrap().contains("SHA-256 mismatch"));
+        assert!(state.catalog_cache.is_empty());
+        assert!(BundleCache::load(temp.path(), "server").is_empty());
+    }
+
+    #[test]
+    fn gallery_classifies_clients_from_resolved_bundles_before_approval() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.replace_plugins(vec![plugin()]);
+        for raw in ["", "nonempty"] {
+            let mut entry = catalog_entry("test");
+            entry.client_bundle = Some(raw.into());
+            entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(raw));
+            for _ in 0..2 {
+                state.catalog_loaded(vec![entry.clone()]);
+                assert!(updates.try_iter().any(|event| matches!(
+                    event, BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(ids))
+                        if ids.contains(ID) != raw.is_empty()
+                )));
+                entry.client_bundle = None;
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_starts_runtime_from_hash_only_catalog() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut entry = catalog_entry("cached");
+        let hash = crate::plugin_bundle_cache::digest(entry.client_bundle.as_ref().unwrap());
+        entry.client_bundle_hash = Some(hash.clone());
+        assert!(BundleCache::load(temp.path(), "server").reconcile(&mut [entry.clone()]));
+
+        let (control, mut requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.catalog_cache = BundleCache::load(temp.path(), "server");
+        state.replace_plugins(vec![plugin()]);
+        let ControlCommand::FetchPluginCatalog {
+            cached_client_bundles,
+        } = requests.try_recv().unwrap()
+        else {
+            panic!("expected catalog request");
+        };
+        assert_eq!(cached_client_bundles[0].id, entry.id);
+        assert_eq!(cached_client_bundles[0].client_bundle_hash, hash);
+        entry.client_bundle = None;
+        state.catalog_loaded(vec![entry]);
+        assert!(state.entries[ID].runtime.is_some());
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn missing_bundle_retries_once_without_cached_hashes() {
+        let (control, mut requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        let mut entry = catalog_entry("empty");
+        entry.client_bundle = Some(String::new());
+        entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(""));
+        assert!(state.catalog_cache.reconcile(&mut [entry.clone()]));
+        state.replace_plugins(vec![plugin()]);
+        assert!(
+            matches!(requests.try_recv(), Ok(ControlCommand::FetchPluginCatalog { cached_client_bundles }) if cached_client_bundles.len() == 1)
+        );
+        entry.client_bundle = None;
+        entry.client_bundle_hash = Some("different".into());
+        state.catalog_loaded(vec![entry.clone()]);
+        assert!(
+            matches!(requests.try_recv(), Ok(ControlCommand::FetchPluginCatalog { cached_client_bundles }) if cached_client_bundles.is_empty())
+        );
+        state.catalog_loaded(vec![entry]);
+        assert!(requests.try_recv().is_err());
+        assert!(
+            state.entries[ID]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("omitted")
+        );
+    }
+
+    #[test]
     fn server_only_plugin_skips_incompatible_app_requirement() {
         let (control, _requests) = tokio_mpsc::channel(8);
         let (events, _updates) = channel();
         let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
         state.replace_plugins(vec![plugin()]);
         let mut entry = catalog_entry("empty");
         entry.client_bundle = Some(String::new());
+        entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(""));
         entry.requirements = Some(PluginRequirements {
             app: None,
             paseo: Some("<0.20.0".into()),
@@ -1169,6 +1494,7 @@ mod tests {
         let (control, _requests) = tokio_mpsc::channel(8);
         let (events, updates) = channel();
         let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
         state.replace_plugins(vec![plugin()]);
         state.catalog_loaded(vec![catalog_entry("old")]);
         let host = state.entries[ID].host.clone().unwrap();
@@ -1189,14 +1515,13 @@ mod tests {
         let (commands, receiver) = channel();
         let supervisor = thread::spawn(move || state.run(receiver));
         let deadline = Instant::now() + Duration::from_secs(5);
-        let next_snapshot = || {
+        let next_snapshot = || loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let BridgeEvent::PluginPanelsUpdated { mut plugins } =
-                updates.recv_timeout(remaining).unwrap()
-            else {
-                panic!("expected plugin snapshot");
-            };
-            plugins.pop().unwrap()
+            match updates.recv_timeout(remaining).unwrap() {
+                BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(_)) => continue,
+                BridgeEvent::PluginPanelsUpdated { mut plugins } => break plugins.pop().unwrap(),
+                _ => panic!("expected plugin snapshot"),
+            }
         };
         loop {
             let snapshot = next_snapshot();
@@ -1225,6 +1550,7 @@ mod tests {
         let (control, _requests) = tokio_mpsc::channel(8);
         let (events, _updates) = channel();
         let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
         state.replace_plugins(vec![plugin()]);
         state.catalog_loaded(vec![catalog_entry("old")]);
         let host = state.entries[ID].host.clone().unwrap();
@@ -1232,12 +1558,17 @@ mod tests {
         state.replace_plugins(vec![]);
         assert!(!state.entries.contains_key(ID));
         assert!(state.pending_shutdowns.contains_key(ID));
+        // Complete the catalog refresh that prunes the removed plugin's cached bundle.
+        state.catalog_loaded(vec![]);
         state.replace_plugins(vec![plugin()]);
 
         let mut invalid = catalog_entry("invalid");
-        invalid.client_bundle = Some("invalid".into());
+        // Non-JSON sources are JavaScript factories evaluated after shutdown.
+        invalid.client_bundle = Some(r#"{"format":"unsupported"}"#.into());
+        invalid.client_bundle_hash = None;
         let mut empty = catalog_entry("empty");
         empty.client_bundle = Some(String::new());
+        empty.client_bundle_hash = None;
         let mut incompatible = catalog_entry("incompatible");
         incompatible.requirements = None;
         for catalog in [vec![], vec![invalid], vec![empty], vec![incompatible]] {

@@ -12,8 +12,8 @@ const MAX_JOBS_PER_PUMP: usize = 10_000;
 ///
 /// Promise jobs are drained in FIFO order. Native async jobs are polled once;
 /// a job that is not immediately ready is reported instead of blocking the
-/// plugin thread indefinitely. Timeout, interval, and finalization-registry
-/// jobs are unsupported by this server runtime and fail explicitly.
+/// plugin thread indefinitely. The worker schedules timer globals separately
+/// so it can wake on deadlines and cancel callbacks by subscription.
 #[derive(Default)]
 pub struct PluginJobExecutor {
     promise_jobs: RefCell<VecDeque<PromiseJob>>,
@@ -73,9 +73,7 @@ impl JobExecutor for PluginJobExecutor {
             if unsupported_job.is_some() {
                 self.clear();
                 return Err(JsNativeError::typ()
-                    .with_message(
-                        "timeout, interval, and finalization-registry jobs are unsupported in the plugin server runtime",
-                    )
+                    .with_message("unsupported Boa job in the plugin server runtime")
                     .into());
             }
             return Ok(());

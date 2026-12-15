@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub const WS_PROTOCOL_VERSION: i64 = 1;
+pub const PLUGIN_REGISTRY_FEATURE: &str = "pluginRegistry";
+pub const PLUGIN_REGISTRY_SCORECARDS_FEATURE: &str = "pluginRegistryScorecards";
 pub const WORKSPACE_LABELS_FEATURE: &str = "workspaceLabels";
 pub const WORKSPACE_MARK_UNREAD_FEATURE: &str = "workspaceMarkUnread";
 pub const WORKSPACE_ARCHIVE_LIST_FEATURE: &str = "workspaceArchiveList";
@@ -969,6 +971,10 @@ pub enum SessionInboundMessage {
     WaitForFinish(Box<WaitForFinishRequestPayload>),
     #[serde(rename = "plugin.catalog.get.request")]
     PluginCatalogGet(Box<PluginCatalogGetRequestPayload>),
+    #[serde(rename = "plugin.registry.list.request")]
+    PluginRegistryList(Box<PluginRegistryListRequestPayload>),
+    #[serde(rename = "plugin.registry.get.request")]
+    PluginRegistryGet(Box<PluginRegistryGetRequestPayload>),
     #[serde(rename = "plugin.list.request")]
     PluginList(Box<PluginListRequestPayload>),
     #[serde(rename = "plugin.logs.get.request")]
@@ -1470,6 +1476,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "plugin.catalog.get.response")]
     PluginCatalogGetResponse {
         payload: Box<PluginCatalogGetResponsePayload>,
+    },
+    #[serde(rename = "plugin.registry.list.response")]
+    PluginRegistryListResponse {
+        payload: Box<PluginRegistryListResponsePayload>,
+    },
+    #[serde(rename = "plugin.registry.get.response")]
+    PluginRegistryGetResponse {
+        payload: Box<PluginRegistryGetResponsePayload>,
     },
     #[serde(rename = "plugin.list.response")]
     PluginListResponse {
@@ -2440,8 +2454,8 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "pluginGitManagement"
             | "pluginSourceInstallation"
             | "pluginSourceUpdates"
-            | "pluginRegistry"
-            | "pluginRegistryScorecards"
+            | PLUGIN_REGISTRY_FEATURE
+            | PLUGIN_REGISTRY_SCORECARDS_FEATURE
             | "pluginThemes"
             | "pluginSettings"
             | "pluginTimelineItems"
@@ -3952,6 +3966,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "fetch_agent_timeline_request"
                         | "wait_for_finish_request"
                         | "plugin.catalog.get.request"
+                        | "plugin.registry.list.request"
+                        | "plugin.registry.get.request"
                         | "plugin.list.request"
                         | "plugin.logs.get.request"
                         | "plugin.directory.install.request"
@@ -4124,6 +4140,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "agent_attention_required"
                     | "wait_for_finish_response"
                     | "plugin.catalog.get.response"
+                    | "plugin.registry.list.response"
+                    | "plugin.registry.get.response"
                     | "plugin.list.response"
                     | "plugin.logs.get.response"
                     | "plugin.directory.install.response"
@@ -4520,6 +4538,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::FetchWorkspaces(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginRegistryList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginRegistryGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginList(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginLogsGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginDirectoryInstall(payload) => Some(&payload.request_id),
@@ -4572,6 +4592,49 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileUpload(payload) => Some(&payload.request_id),
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutableMcpConfig {
+    pub inject_into_agents: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// The other mutable daemon fields (relay, providers, plugins, profiles, etc.) pass through verbatim.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutableDaemonConfig {
+    pub mcp: MutableMcpConfig,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plugins_enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// A partial patch may omit MCP entirely or supply only part of it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutableDaemonConfigPatch {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plugins_enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[cfg(test)]

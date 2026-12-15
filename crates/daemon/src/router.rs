@@ -34,6 +34,7 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(crate) enum OutboundFrame {
     Text(String),
+    Binary(Vec<u8>),
     RestartAck(RestartRequestedAck),
     ShutdownAck(paseo_protocol::ShutdownRequestedAck),
     Close { code: u16, reason: &'static str },
@@ -57,6 +58,10 @@ impl OutboundSender {
 
     pub(crate) async fn send_text(&self, text: String) -> bool {
         self.send_frame(OutboundFrame::Text(text), false).await
+    }
+
+    pub(crate) async fn send_binary(&self, bytes: Vec<u8>) -> bool {
+        self.send_frame(OutboundFrame::Binary(bytes), false).await
     }
 
     pub(crate) async fn send_close(&self, code: u16, reason: &'static str) -> bool {
@@ -241,10 +246,10 @@ impl SubscriptionRegistry {
     }
 }
 
-/// Hello capabilities that change what agent events and timeline pages a
-/// source receives (upstream `CLIENT_CAPS`).
+/// Hello capabilities that shape delivery to a source (upstream `CLIENT_CAPS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliveryCapabilities {
+    pub(crate) plugin_binary_payloads: bool,
     pub(crate) background_agents: bool,
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
@@ -339,6 +344,10 @@ impl SessionContext {
 
     pub(crate) fn supports_background_agents(&self) -> bool {
         self.delivery_capabilities().background_agents
+    }
+
+    pub(crate) fn supports_plugin_binary_payloads(&self) -> bool {
+        self.delivery_capabilities().plugin_binary_payloads
     }
 
     pub(crate) fn supports_agent_active_turn_behaviors(&self) -> bool {
@@ -824,6 +833,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ShutdownServer(_)
         | SessionInboundMessage::RestartServer { .. }
         | SessionInboundMessage::DaemonUpdate { .. }
+        | SessionInboundMessage::PluginRegistryList(_)
+        | SessionInboundMessage::PluginRegistryGet(_)
         | SessionInboundMessage::PluginCatalogGet(_)
         | SessionInboundMessage::PluginList(_)
         | SessionInboundMessage::PluginLogsGet(_)
@@ -1017,6 +1028,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::AgentTimelineListPrompts(_) => "agent.timeline.list_prompts.request",
         SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
         SessionInboundMessage::WaitForFinish(_) => "wait_for_finish_request",
+        SessionInboundMessage::PluginRegistryList(_) => "plugin.registry.list.request",
+        SessionInboundMessage::PluginRegistryGet(_) => "plugin.registry.get.request",
         SessionInboundMessage::PluginCatalogGet(_) => "plugin.catalog.get.request",
         SessionInboundMessage::PluginList(_) => "plugin.list.request",
         SessionInboundMessage::PluginLogsGet(_) => "plugin.logs.get.request",
@@ -1145,6 +1158,10 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::WaitForFinish(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::GetDaemonConfig(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::SetDaemonConfig(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginRegistryList(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginRegistryGet(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginList(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginLogsGet(payload) => Some(payload.request_id.as_str()),
@@ -1198,6 +1215,16 @@ fn installation_result<T>(
     }
 }
 
+// Keep the largest handler's future out of every connection's read loop.
+// Each arm has its own poll function, and only the selected arm is boxed.
+macro_rules! boxed_handlers {
+    ($message:expr, $($pattern:pat => $body:block)*) => {
+        match $message {
+            $($pattern => Box::pin(async move $body),)*
+        }
+    };
+}
+
 pub(crate) async fn dispatch(
     services: Arc<DaemonServices>,
     ctx: SessionContext,
@@ -1208,7 +1235,17 @@ pub(crate) async fn dispatch(
         return;
     }
 
-    match message {
+    request_handler(services, ctx, message).await;
+}
+
+// In unoptimized builds the match can reserve stack space for temporaries
+// from every arm. Return before polling the handler so it gets that space back.
+fn request_handler(
+    services: Arc<DaemonServices>,
+    ctx: SessionContext,
+    message: SessionInboundMessage,
+) -> futures_util::future::BoxFuture<'static, ()> {
+    boxed_handlers! { message,
         SessionInboundMessage::Ping {
             request_id,
             client_sent_at,
@@ -1512,6 +1549,30 @@ pub(crate) async fn dispatch(
             services
                 .workspace
                 .handle(&ctx, WorkspaceRequest::Fetch(payload))
+                .await;
+        }
+        SessionInboundMessage::PluginRegistryList(payload) => {
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::UnsupportedRegistry(
+                        "plugin.registry.list.request",
+                        payload.request_id,
+                    ),
+                )
+                .await;
+        }
+        SessionInboundMessage::PluginRegistryGet(payload) => {
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::UnsupportedRegistry(
+                        "plugin.registry.get.request",
+                        payload.request_id,
+                    ),
+                )
                 .await;
         }
         SessionInboundMessage::PluginCatalogGet(payload) => {
@@ -2026,7 +2087,7 @@ pub(crate) async fn dispatch(
         SessionInboundMessage::SetDaemonConfig(payload) => {
             services
                 .daemon_config
-                .set(&ctx, payload.request_id, payload.config)
+                .set(&ctx, payload.request_id, payload.config, &services.plugin)
                 .await;
         }
         SessionInboundMessage::DaemonConfigReload(payload) => {

@@ -12,6 +12,7 @@ mod daemon_config;
 mod daemon_lifecycle;
 pub mod permit;
 pub mod plugin;
+mod plugin_scaffold;
 pub mod project;
 pub mod provider;
 pub mod workspace;

@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 
 use super::events::EventSources;
+use super::plugin::PluginService;
 use crate::router::SessionContext;
 use view::wire_config;
 
@@ -96,19 +97,32 @@ impl DaemonConfigStore {
     }
 
     pub(crate) async fn get(&self, ctx: &SessionContext, id: String) {
-        self.handle(ctx, id, Operation::Get).await;
+        self.handle(ctx, id, Operation::Get, None).await;
     }
 
-    pub(crate) async fn set(&self, ctx: &SessionContext, id: String, config: Value) {
-        self.handle(ctx, id, Operation::Set(config)).await;
-    }
-
-    pub(crate) async fn reload(&self, ctx: &SessionContext, id: String, listen_override: bool) {
-        self.handle(ctx, id, Operation::Reload { listen_override })
+    pub(crate) async fn set(
+        &self,
+        ctx: &SessionContext,
+        id: String,
+        config: Value,
+        plugin: &PluginService,
+    ) {
+        self.handle(ctx, id, Operation::Set(config), Some(plugin))
             .await;
     }
 
-    async fn handle(&self, ctx: &SessionContext, id: String, op: Operation) {
+    pub(crate) async fn reload(&self, ctx: &SessionContext, id: String, listen_override: bool) {
+        self.handle(ctx, id, Operation::Reload { listen_override }, None)
+            .await;
+    }
+
+    async fn handle(
+        &self,
+        ctx: &SessionContext,
+        id: String,
+        op: Operation,
+        plugin: Option<&PluginService>,
+    ) {
         let kind = match op {
             Operation::Get => "get_daemon_config_request",
             Operation::Set(_) => "set_daemon_config_request",
@@ -127,6 +141,7 @@ impl DaemonConfigStore {
         let result = tokio::task::spawn_blocking(move || {
             let _gate = gate;
             let doc = Document::read(&home)?;
+            let mut toggle = false;
             let (response, changed) = match op {
                 Operation::Get => (
                     Response::GetDaemonConfigResponse {
@@ -138,7 +153,9 @@ impl DaemonConfigStore {
                     false,
                 ),
                 Operation::Set(patch) => {
+                    let enabled = doc.view["pluginsEnabled"].clone();
                     let (config, changed) = state.set(&home, doc, patch)?;
+                    toggle = enabled != config["pluginsEnabled"];
                     (
                         Response::SetDaemonConfigResponse {
                             payload: Box::new(SetDaemonConfigResponsePayload {
@@ -160,14 +177,21 @@ impl DaemonConfigStore {
                     )
                 }
             };
-            Ok((state, response, changed))
+            Ok((state, response, changed, toggle))
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|result| result);
         match result {
-            Ok((state, response, changed)) => {
+            Ok((state, response, changed, toggle)) => {
                 // Retain mutation order through response and notification delivery.
+                if let Some(plugin) = plugin.filter(|_| toggle)
+                    && let Err(error) = plugin.reconcile_plugins(&state.view).await
+                {
+                    self.broadcast(&state.view).await;
+                    ctx.send_handler_error(id, kind, &error).await;
+                    return;
+                }
                 ctx.send_session(response).await;
                 if changed {
                     self.broadcast(&state.view).await;

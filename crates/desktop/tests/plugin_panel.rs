@@ -365,6 +365,7 @@ async fn start_counter_bridge(
     install_local_plugin(&mut installer, plugin_path).await;
     let workspace_path = home.path().join("workspace");
     let (workspace_id, workspace_name) = create_workspace(&mut installer, &workspace_path).await;
+    let server_id = installer.server_info().server_id.as_str().to_owned();
     bounded(installer.close()).await;
 
     let bridge = spawn_test_bridge(home);
@@ -377,10 +378,37 @@ async fn start_counter_bridge(
     bridge
         .commands
         .send(BridgeCommand::PluginWorkspaceInput {
+            host_label: "Fixture host".into(),
+            open_panels: [("local-example".into(), "counter".into(), "workspace".into())].into(),
             workspace_id,
             workspace_name: workspace_name.clone(),
         })
         .expect("send plugin workspace input");
+
+    // Wait for the installed client to be catalogued before checking the runtime snapshot.
+    wait_for_event(&bridge.events, |event| {
+        matches!(event, BridgeEvent::PluginGallery(bridge::PluginGalleryUpdate::Clients(ids))
+            if ids.contains("local-example"))
+    });
+    wait_for_event(&bridge.events, |event| {
+        let BridgeEvent::PluginPanelsUpdated { plugins } = event else {
+            return false;
+        };
+        assert!(
+            plugins
+                .iter()
+                .all(|plugin| plugin.plugin_id != "local-example"),
+            "an unapproved client must not start even with its panel open"
+        );
+        true
+    });
+    bridge
+        .commands
+        .send(BridgeCommand::SetPluginApprovals {
+            server_id,
+            allowed: ["local-example".to_owned()].into(),
+        })
+        .expect("approve the counter on this server");
 
     (daemon, bridge, workspace_name)
 }
@@ -498,7 +526,7 @@ async fn app_requirements_gate_client_evaluation() {
         )
         .unwrap();
     };
-    write_requirements(serde_json::json!({"paseo": "<0.20.0", "app": ">=99.0.0"}));
+    write_requirements(serde_json::json!({"paseo": "<0.21.0", "app": ">=99.0.0"}));
     let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path).await;
 
     let expect_blocked = |expected: &str| {
@@ -530,17 +558,65 @@ async fn app_requirements_gate_client_evaluation() {
         r#"Plugin "local-example" requires Paseo app >=99.0.0. Your app is 0.21.1. Use a compatible plugin version or update the app."#,
     );
 
-    // The daemon accepts <0.20.0. An explicit app range overrides it on desktop.
-    write_requirements(serde_json::json!({"paseo": "<0.20.0", "app": ">=0.21.0"}));
+    // The daemon accepts <0.21.0. An explicit app range overrides it on desktop.
+    write_requirements(serde_json::json!({"paseo": "<0.21.0", "app": ">=0.21.0"}));
     reload();
     let running = wait_for_counter_plugin(&bridge.events, "RPC counter: 0", false);
     assert!(running.error.is_none());
 
-    write_requirements(serde_json::json!({"paseo": "<0.20.0"}));
+    write_requirements(serde_json::json!({"paseo": "<0.21.0"}));
     reload();
     expect_blocked(
-        r#"Plugin "local-example" requires Paseo <0.20.0. Your app is 0.21.1. Use a compatible plugin version or update the app."#,
+        r#"Plugin "local-example" requires Paseo <0.21.0. Your app is 0.21.1. Use a compatible plugin version or update the app."#,
     );
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_subscription_triggers_binary_rpc_and_panel_render() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin_test_config(&home);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local-example");
+    let plugin_path = copy_local_plugin(&path);
+    fs::write(
+        path.join("index.server.ts"),
+        include_str!("../../daemon/tests/fixtures/subscriptions/index.server.ts"),
+    )
+    .unwrap();
+    fs::write(
+        path.join("index.client.tsx"),
+        r#"
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { useMutation } from "@tanstack/react-query";
+import { Text } from "react-native";
+import { z } from "zod";
+const bytes = defineRpc({name:"bytes", input:z.object({}), output:z.instanceof(Uint8Array)});
+const watch = defineSubscription({name:"watch", input:z.string(), event:z.unknown()});
+export default function contribute(client) {
+  let log = "";
+  client.addWorkspacePanel({
+    id:"counter", title:"Binary", context:"workspace", locations:["workspace"],
+    Component() {
+      const {mutate, data} = useMutation({mutationFn:useRpc(bytes)});
+      const state = useSubscription(watch, "mixed", value => {
+        if (value instanceof Uint8Array) {
+          log += value.join(",");
+          mutate({});
+        } else log += value;
+      });
+      return <Text>{state.status + ":" + log + ":" + (data instanceof Uint8Array ? data.join(",") : "")}</Text>;
+    },
+  });
+  return () => {};
+}
+"#,
+    )
+    .unwrap();
+    let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path).await;
+    wait_for_counter_plugin(&bridge.events, "live:mixed1,0,254readylive:0,255", false);
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;
 }

@@ -14,7 +14,9 @@ use paseo_plugin_compiler::{
 };
 use paseo_plugin_runtime::{
     PluginLogEntry as RuntimePluginLogEntry, PluginLogStream as RuntimePluginLogStream,
+    PluginOutput,
 };
+use paseo_protocol::binary_frames::encode_plugin_output_frame;
 use paseo_protocol::{
     IsoDateTimeString, OptionalNullable, PluginCatalogEntry, PluginCatalogGetRequestPayload,
     PluginCatalogGetResponsePayload, PluginDirectoryInspectRequestPayload,
@@ -30,15 +32,21 @@ use paseo_protocol::{
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::events::EventSources;
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
+use paseo_protocol::{OtherStatusPayload, SessionEventSubscription};
 
 mod runtime_controller;
+mod subscriptions;
+mod supervisor;
 use runtime_controller::{PluginRuntimeController, PluginRuntimeStatus};
+use subscriptions::SubscriptionRelease;
 
 const MVP_SOURCE_UNSUPPORTED: &str = "not supported by paseo-rs MVP";
-const PLUGIN_DAEMON_COMPATIBILITY_VERSION: &str = "0.19.3";
+const PLUGIN_DAEMON_COMPATIBILITY_VERSION: &str = "0.20.3";
 
 pub(crate) enum PluginRequest {
+    UnsupportedRegistry(&'static str, String),
     List(Box<PluginListRequestPayload>),
     LogsGet(Box<PluginLogsGetRequestPayload>),
     DirectoryInstall(Box<PluginDirectoryInstallRequestPayload>),
@@ -74,19 +82,55 @@ pub(crate) struct PluginService {
     shutting_down: AtomicBool,
 }
 
+impl EventSources {
+    async fn catalog_changed(&self, plugin_id: &str) {
+        self.announce_status(
+            SessionEventSubscription::StatusPluginCatalogChanged,
+            OtherStatusPayload {
+                status: "plugin_catalog_changed".into(),
+                fields: BTreeMap::from([("pluginId".into(), plugin_id.into())]),
+            },
+        )
+        .await;
+    }
+
+    async fn settings_changed(&self, plugin_id: &str, settings_id: String) {
+        self.announce_status(
+            SessionEventSubscription::StatusPluginSettingsChanged,
+            OtherStatusPayload {
+                status: "plugin_settings_changed".into(),
+                fields: BTreeMap::from([
+                    ("pluginId".into(), plugin_id.into()),
+                    ("settingsId".into(), settings_id.into()),
+                ]),
+            },
+        )
+        .await;
+    }
+}
+
 impl PluginService {
-    pub(crate) fn new(paseo_home: PathBuf) -> Self {
+    pub(crate) fn new(paseo_home: PathBuf, events: Arc<EventSources>) -> Self {
         Self {
             paseo_home,
             config_lifecycle: AsyncMutex::new(()),
             plugin_lifecycles: StdMutex::new(HashMap::new()),
-            runtime: PluginRuntimeController::default(),
+            runtime: PluginRuntimeController::new(events),
             shutting_down: AtomicBool::new(false),
         }
     }
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: PluginRequest) {
         match message {
+            PluginRequest::UnsupportedRegistry(kind, request_id) => {
+                send_operation_error(
+                    ctx,
+                    kind,
+                    &request_id,
+                    OperationError::upstream(MVP_SOURCE_UNSUPPORTED),
+                )
+                .await;
+            }
             PluginRequest::List(payload) => {
                 let request_id = payload.request_id.clone();
                 match self.list_plugins().await {
@@ -296,28 +340,10 @@ impl PluginService {
                 }
             }
             PluginRequest::RpcInvoke(payload) => {
-                let plugin_id = payload.plugin_id.to_string();
-                let method = payload.method.as_str().to_owned();
-                let input = payload.input.clone().into_option();
-                match self.invoke_plugin_rpc(&plugin_id, &method, input).await {
-                    Ok(output) => {
-                        ctx.send_session(SessionOutboundMessage::PluginRpcInvokeResponse {
-                            payload: Box::new(PluginRpcInvokeResponsePayload {
-                                request_id: payload.request_id.clone(),
-                                output: protocol_invoke_output(output),
-                            }),
-                        })
+                let request_id = payload.request_id.clone();
+                if let Err(error) = self.invoke_plugin_rpc(ctx, *payload).await {
+                    send_operation_error(ctx, "plugin.rpc.invoke.request", &request_id, error)
                         .await;
-                    }
-                    Err(error) => {
-                        send_operation_error(
-                            ctx,
-                            "plugin.rpc.invoke.request",
-                            &payload.request_id,
-                            error,
-                        )
-                        .await;
-                    }
                 }
             }
             PluginRequest::CatalogGet(payload) => match self.catalog_plugins(&payload) {
@@ -341,19 +367,31 @@ impl PluginService {
                 }
             },
             PluginRequest::RpcSubscribe(payload) => {
-                let error = self.runtime.unsupported_subscription_error(
-                    payload.plugin_id.as_str(),
-                    payload.method.as_str(),
-                );
-                send_operation_error(
-                    ctx,
-                    "plugin.rpc.subscribe.request",
-                    &payload.request_id,
-                    OperationError::upstream(error),
-                )
-                .await;
+                let request_id = payload.request_id.clone();
+                if let Err(error) = self.subscribe_plugin_rpc(ctx, *payload).await {
+                    send_operation_error(ctx, "plugin.rpc.subscribe.request", &request_id, error)
+                        .await;
+                }
             }
         }
+    }
+
+    pub(crate) async fn reconcile_plugins(&self, config: &serde_json::Value) -> Result<(), String> {
+        if config["pluginsEnabled"] == true {
+            self.start_configured_plugins().await;
+        } else if let Some(plugins) = config["plugins"].as_object() {
+            // Individual stops allow a later re-enable, unlike stop_all.
+            let stops = futures_util::future::join_all(plugins.keys().map(|id| async move {
+                let lifecycle = self.plugin_lifecycle(id);
+                let _operation = lifecycle.lock().await;
+                self.runtime.stop(id).await
+            }))
+            .await;
+            for stop in stops {
+                stop?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn start_configured_plugins(&self) {
@@ -516,8 +554,15 @@ impl PluginService {
 
     async fn inspect_directory(&self, path: &str) -> Result<String, OperationError> {
         let directory = resolve_path_string(path);
-        let compiled = compile_plugin(&directory).await?;
-        Ok(compiled.manifest.id.to_string())
+        tokio::task::spawn_blocking(move || {
+            paseo_plugin_compiler::read_directory_manifest(Path::new(&directory), None)
+        })
+        .await
+        .map_err(|error| {
+            OperationError::upstream(format!("plugin inspection task failed: {error}"))
+        })?
+        .map(|manifest| manifest.id.to_string())
+        .map_err(|error| OperationError::upstream(error.to_string()))
     }
 
     async fn install_directory(
@@ -570,6 +615,8 @@ impl PluginService {
         if config.plugins_enabled == Some(true) {
             self.start_plugin_runtime(&plugin_id, Path::new(&directory))
                 .await?;
+        } else {
+            self.runtime.events.catalog_changed(&plugin_id).await;
         }
 
         let manifest = self.read_manifest_for_list(&directory).await;
@@ -644,6 +691,7 @@ impl PluginService {
                 .await?;
         } else {
             self.runtime.clear_failure(plugin_id);
+            self.runtime.events.catalog_changed(plugin_id).await;
         }
         let manifest = self.read_manifest_for_list(&source.path).await;
         self.list_item_for(
@@ -734,24 +782,53 @@ impl PluginService {
 
     async fn invoke_plugin_rpc(
         &self,
-        plugin_id: &str,
-        method: &str,
-        input: Option<Value>,
-    ) -> Result<Option<Value>, OperationError> {
-        self.runtime
-            .invoke(plugin_id, method, input)
+        ctx: &SessionContext,
+        request: PluginRpcInvokeRequestPayload,
+    ) -> Result<(), OperationError> {
+        let PluginRpcInvokeRequestPayload {
+            request_id,
+            plugin_id,
+            method,
+            input,
+        } = request;
+        let output = self
+            .runtime
+            .invoke(plugin_id.as_str(), method.as_str(), rpc_input(input))
             .await
-            .map_err(OperationError::upstream)
+            .map_err(OperationError::upstream)?;
+        match output {
+            PluginOutput::Json(value) => {
+                ctx.send_session(SessionOutboundMessage::PluginRpcInvokeResponse {
+                    payload: Box::new(PluginRpcInvokeResponsePayload {
+                        request_id,
+                        output: protocol_output(value),
+                    }),
+                })
+                .await;
+            }
+            PluginOutput::Binary(bytes) => {
+                if !ctx.supports_plugin_binary_payloads() {
+                    return Err(OperationError::upstream(format!(
+                        "Update Paseo to receive the binary output of plugin RPC {plugin_id}.{}",
+                        method.as_str()
+                    )));
+                }
+                let frame = encode_plugin_output_frame(&request_id, &bytes)
+                    .map_err(OperationError::upstream)?;
+                ctx.outbound().send_binary(frame).await;
+            }
+        }
+        Ok(())
     }
 
     async fn remove_plugin_settings(&self, plugin_id: &str) -> Result<(), OperationError> {
         let root = self.paseo_home.join("plugin-settings");
         let path = root.join(plugin_id);
         let display = path.display().to_string();
-        tokio::task::spawn_blocking(move || {
+        let removed = tokio::task::spawn_blocking(move || {
             let root_metadata = match std::fs::symlink_metadata(&root) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(error) => return Err(error),
             };
             if !root_metadata.file_type().is_dir() {
@@ -765,13 +842,26 @@ impl PluginService {
             }
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(error) => return Err(error),
             };
             if metadata.file_type().is_dir() {
-                std::fs::remove_dir_all(&path)
+                // Upstream stores one file per settings definition, <settingsId>.json.
+                let ids = std::fs::read_dir(&path)?
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()?
+                            .strip_suffix(".json")
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                std::fs::remove_dir_all(&path)?;
+                Ok(ids)
             } else {
-                std::fs::remove_file(&path)
+                std::fs::remove_file(&path)?;
+                Ok(Vec::new())
             }
         })
         .await
@@ -782,7 +872,14 @@ impl PluginService {
             OperationError::upstream(format!(
                 "failed to remove plugin settings directory {display}: {error}"
             ))
-        })
+        })?;
+        for settings_id in removed {
+            self.runtime
+                .events
+                .settings_changed(plugin_id, settings_id)
+                .await;
+        }
+        Ok(())
     }
 
     async fn read_manifest_for_list(&self, path: &str) -> Option<PluginManifest> {
@@ -1130,7 +1227,15 @@ fn comparator_matches(comparator: &str, version: &SemverVersion) -> bool {
     }
 }
 
-fn protocol_invoke_output(output: Option<Value>) -> OptionalNullable<Value> {
+fn rpc_input(input: OptionalNullable<Value>) -> Option<Value> {
+    match input {
+        OptionalNullable::Missing => None,
+        OptionalNullable::Null => Some(Value::Null),
+        OptionalNullable::Value(value) => Some(value),
+    }
+}
+
+fn protocol_output(output: Option<Value>) -> OptionalNullable<Value> {
     match output {
         Some(Value::Null) => OptionalNullable::Null,
         Some(value) => OptionalNullable::Value(value),
