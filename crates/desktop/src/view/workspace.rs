@@ -1307,7 +1307,7 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
             };
             (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
-        WorkspaceTab::Setup => ("セットアップ".into(), &icons::SETTINGS),
+        WorkspaceTab::Setup => ("セットアップ".into(), TabGlyph::Static(&icons::SETTINGS)),
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
