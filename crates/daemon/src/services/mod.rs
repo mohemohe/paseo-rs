@@ -70,6 +70,7 @@ pub(crate) struct DaemonServices {
     pub(crate) clients: Arc<()>,
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
+    pub(crate) schedule: schedule::service::ScheduleService,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     /// Plugin mutations share this gate and serialize internally. Skill config writes
@@ -128,6 +129,10 @@ impl DaemonServices {
             config_gate,
             workspace,
             agent,
+            schedule: schedule::service::ScheduleService::new(
+                paseo_home.clone(),
+                Arc::new(schedule::service::UnavailableRunner),
+            ),
             provider_installation,
             plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events)),
             usage,

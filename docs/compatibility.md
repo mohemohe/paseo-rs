@@ -91,6 +91,22 @@ The sidebar falls back to `checkout_pr_status_request` when the descriptor lacks
 
 The remaining gaps (no password or local-credential auth in the clients, no binary frames other than file uploads, no `agent_attention_required` from the paseo-rs daemon) are listed in [known-limitations.md](known-limitations.md).
 
+## Schedule RPCs
+
+All nine requests require `automation.manage`, including reads. Success replies append `/response` to the request type and include `requestId` and `error: null` in the payload. Service errors use `rpc_error` with code `schedule_request_failed`. The daemon stores each record and its run history in `$PASEO_HOME/schedules/<id>.json`.
+
+| Message | Daemon behaviour |
+| --- | --- |
+| `schedule/list` | Returns summaries without runs, oldest first, including paused and completed schedules. |
+| `schedule/create` | Creates a schedule and returns its summary. By default, interval schedules are due immediately and cron schedules wait for the next occurrence. |
+| `schedule/inspect` | Returns the full stored record, including runs. |
+| `schedule/logs` | Returns all runs ordered by start time. |
+| `schedule/pause` | Clears the next occurrence and returns a summary. A run in progress continues. |
+| `schedule/resume` | Resumes a paused schedule at the next occurrence after now and returns a summary. |
+| `schedule/update` | Applies supplied fields and returns the full record. Explicit null clears the name, run limit or expiry. |
+| `schedule/delete` | Removes the record and history and returns the requested ID, even if already absent. |
+| `schedule/run-once` | Waits for a manual run on an active or paused schedule and returns the full record. The placeholder runner records a failed run until agent execution is connected. |
+
 ## Claude Code CLI control protocol
 
 `paseo-agent` speaks the stream-json protocol of Claude Agent SDK `0.3.326` directly, without the SDK. The request shapes below were read from that SDK's `sdk.mjs` (`Query.setPermissionMode`, `setModel`, `applyFlagSettings` and `ProcessTransport.initialize`) and match how upstream Paseo's Claude provider (`providers/claude/agent.ts`, `model-manifest.ts`, `feature-definitions.ts`) uses them.
@@ -140,7 +156,12 @@ The daemon and the shared client (`paseo-client`) speak upstream v0.20.3's compo
 | `provider.installation.update.request` | `daemon.manage`. Starts the configured Claude command with `update` appended or returns the running operation. The update survives requester disconnect. Success invalidates cached inspection and update checks. |
 | `provider.installation.update.subscribe.request` | `daemon.read`, requires owned subscriptions. Returns the latest update snapshot if present, then sends `provider.installation.update.progress` for state and output changes. An inspect or check with `refresh: true` clears a retained failure and emits `provider.installation.update.cleared`. |
 | `provider.controls.list.request` | `claude_option_controls` for the draft model (Fast `zap`, Ultracode `Workflow` from Claude Code 2.1.284) and the draft's options. |
-| `file_explorer_request` | `workspace.read`, mode `file` only. Inline replies even for `acceptBinary: true` (upstream legacy fallback), with base64 images, UTF-8 text or binary metadata. Reads stay within `cwd` and respect `maxBytes` and a 50 MiB cap. Other modes return a payload error. |
+| `file_explorer_request` | `workspace.read`. Mode `list` returns immediate children including dotfiles, newest first with name as tiebreaker. Mode `file` returns inline base64 images, UTF-8 text or binary metadata even for `acceptBinary: true`. Reads respect `maxBytes` and a 50 MiB cap. Paths are scoped to `cwd`. |
+| `fs.entry.create.request` | `workspace.write`. Creates a new file or directory under an existing parent. |
+| `fs.entry.rename.request` | `workspace.write`. Renames within the same directory using `git mv` for tracked entries. |
+| `fs.entry.duplicate.request` | `workspace.write`. Copies to a free sibling name, recursively for directories, preserving symlinks. |
+| `fs.entry.delete.request` | `workspace.write`. Removes directories recursively and unlinks symlinks without deleting their targets. |
+| `fs.file.write.request` | `workspace.write`. Replaces regular files via a sibling temporary file using UTF-8 or base64 (1 MiB limit on both versions). A nonempty revision takes precedence over the modification time. Missing or stale targets return conflicts. |
 | `file.upload.request` + binary frames | Upstream `FileUploadStore`: `FileBegin` (0x10) / `FileChunk` (0x11) / `FileEnd` (0x12) frames carrying the request id; stored as `<PASEO_HOME>/uploads/upload_<uuid>/<sanitized name>`; replies `file.upload.response` with an `uploaded_file` attachment or upstream's error text (declared-size overflow or mismatch, chunks before begin). Unlike upstream, which takes uploads of any size, a declared size over 50 MiB fails the upload at its begin frame (`Upload is too large: …`), the desktop's and the client's own limit. A repeated request id replaces the earlier upload; pending uploads are dropped on disconnect, and one idle for 10 minutes is dropped with its partial file, like upstream's per-upload timeout. |
 
 - Installation operations support Claude only. For other providers, inspect, check and update return null results.

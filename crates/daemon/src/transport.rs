@@ -165,6 +165,7 @@ impl Error for DaemonError {
 }
 
 struct DaemonTasks {
+    scheduler: JoinHandle<()>,
     accept_task: Option<JoinHandle<()>>,
     heartbeat: Option<PidLockHeartbeat>,
 }
@@ -254,6 +255,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
 
     let (accept_task, heartbeat) = {
         let mut tasks = runtime.tasks.lock().await;
+        let _ = (&mut tasks.scheduler).await;
         (tasks.accept_task.take(), tasks.heartbeat.take())
     };
 
@@ -486,6 +488,10 @@ async fn start_daemon_with_options(
             return Err(DaemonError::Internal { message });
         }
     };
+    if let Err(message) = services.schedule.recover().await {
+        cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+        return Err(DaemonError::Internal { message });
+    }
     let update_home = home.clone();
     let update_listen = format_actual_listen(local_addr);
     let update_server_id = acquisition.server_id.clone();
@@ -520,6 +526,7 @@ async fn start_daemon_with_options(
         teardown_complete_tx,
         teardown_once: OnceCell::new(),
         tasks: AsyncMutex::new(DaemonTasks {
+            scheduler: services.schedule.start(shutdown_rx.clone()),
             accept_task: None,
             heartbeat: None,
         }),
@@ -921,6 +928,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("timelineFreshnessCheck".to_owned(), Value::Bool(true)),
             ("wholeTurnTimeline".to_owned(), Value::Bool(true)),
             (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
+            ("workspaceFileEditing".to_owned(), Value::Bool(true)),
+            ("fileByteWrites".to_owned(), Value::Bool(true)),
+            ("fsEntryOps".to_owned(), Value::Bool(true)),
+            ("fsEntryDuplicate".to_owned(), Value::Bool(true)),
             ("workspaceSetupObservation".to_owned(), Value::Bool(true)),
             ("workspaceSetupRun".to_owned(), Value::Bool(true)),
             ("workspaceScriptManagement".to_owned(), Value::Bool(true)),
