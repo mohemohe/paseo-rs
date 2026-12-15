@@ -870,13 +870,53 @@ pub struct TimelineWindow {
     pub has_older: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AttentionClear {
+    Live,
+    Stored,
+}
+
+fn attention_clear_result(
+    id: &str,
+    response: paseo_protocol::ClearAgentAttentionResponsePayload,
+) -> Result<AttentionClear, String> {
+    if response.agents.is_empty()
+        && matches!(response.agent_id, paseo_protocol::AgentIds::One(ref target) if target == id)
+    {
+        // Stored agents have no live snapshot. The directory supplies their new state.
+        Ok(AttentionClear::Stored)
+    } else if response
+        .agents
+        .iter()
+        .any(|a| a.id == id && !a.requires_attention.unwrap_or(false))
+    {
+        Ok(AttentionClear::Live)
+    } else {
+        Err("未読状態を解除できませんでした".into())
+    }
+}
+
+#[test]
+fn attention_stored_reply_must_match_requested_agent() {
+    let reply = paseo_protocol::ClearAgentAttentionResponsePayload {
+        request_id: "request".into(),
+        agent_id: paseo_protocol::AgentIds::One("stored".into()),
+        agents: vec![],
+    };
+    assert!(attention_clear_result("other", reply.clone()).is_err());
+    assert_eq!(
+        attention_clear_result("stored", reply),
+        Ok(AttentionClear::Stored)
+    );
+}
+
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
     Attention(Box<paseo_protocol::AgentAttentionRequiredPayload>),
     AttentionCleared {
         agent_id: String,
-        result: Result<(), String>,
+        result: Result<AttentionClear, String>,
     },
     Track(TrackEvent),
     AgentArchiveFinished {
@@ -5625,17 +5665,7 @@ async fn run_composer_command(
                 .clear_agent_attention(paseo_protocol::AgentIds::One(agent_id.clone()))
                 .await
                 .map_err(|error| client_error_parts(error).1)
-                .and_then(|response| {
-                    if response
-                        .agents
-                        .iter()
-                        .any(|a| a.id == agent_id && !a.requires_attention.unwrap_or(false))
-                    {
-                        Ok(())
-                    } else {
-                        Err("未読状態を解除できませんでした".into())
-                    }
-                });
+                .and_then(|response| attention_clear_result(&agent_id, response));
             vec![ControlEvent::Emit(Box::new(
                 BridgeEvent::AttentionCleared { agent_id, result },
             ))]

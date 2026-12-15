@@ -829,6 +829,12 @@ async fn attention_notifies_away_then_clears_on_focus() {
     rt.update(poll);
     rt.frame(0.016);
     assert_eq!(rt.state.selected_agent, agent_id);
+    let history = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::AgentTimelineHistory { agent_id: id, older_request: None, .. }
+            | BridgeEvent::AgentTimelineCurrent { agent_id: id } if *id == agent_id)
+    });
+    incoming.send(history).unwrap();
+    rt.update(poll);
     let cleared = wait_for_event(
         &fixture.bridge.events,
         |event| matches!(event, BridgeEvent::AttentionCleared { agent_id: id, .. } if *id == agent_id),

@@ -1,5 +1,5 @@
 //! Presence, per-agent read receipts and daemon-selected desktop alerts.
-use crate::bridge::BridgeCommand;
+use crate::bridge::{AttentionClear, BridgeCommand};
 use crate::locale_time::iso8601_now;
 use crate::state::{ActiveTab, Page, State};
 use paseo_protocol::{
@@ -17,6 +17,7 @@ pub(crate) struct Attention {
     last_activity: String,
     focused: Option<String>,
     input_focused: bool,
+    pending_focus: bool,
 
     next: Option<Instant>,
     clearing: HashSet<String>,
@@ -33,6 +34,7 @@ impl Default for Attention {
             last_activity: now,
             focused: None,
             input_focused: false,
+            pending_focus: false,
 
             next: None,
             clearing: HashSet::new(),
@@ -49,7 +51,11 @@ impl Attention {
     pub(crate) fn activity(&mut self) {
         self.last_activity = iso8601_now();
     }
+    pub(crate) fn request_focus(&mut self) {
+        self.pending_focus = true;
+    }
     pub(crate) fn disconnected(&mut self) {
+        self.focused = None;
         self.next = None;
         self.clearing.clear();
     }
@@ -67,6 +73,7 @@ pub(crate) fn window_focus(state: &mut State, visible: bool, tx: &mut rune::Tx) 
         state.attention.visible = visible;
         if visible {
             state.attention.activity();
+            state.attention.request_focus();
         }
         state.attention.visibility_changed = iso8601_now();
         state.attention.next = None;
@@ -85,15 +92,19 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
     let input = state.composer.focused;
     let entered = input && !state.attention.input_focused;
     state.attention.input_focused = input;
-    // Keep the initial focus pending until both the connection and agent snapshot are ready.
+    if changed || entered {
+        state.attention.request_focus();
+    }
+    if !state.attention.visible || state.attention.focused.is_none() {
+        state.attention.pending_focus = false;
+    }
     if !state.is_connected() {
         state.attention.next = None;
         return;
     }
     let now = Instant::now();
     let a = &mut state.attention;
-    let focus = changed || a.next.is_none();
-    if focus || a.next.is_some_and(|next| now >= next) {
+    if changed || a.next.is_none_or(|next| now >= next) {
         let payload = ClientHeartbeatPayload {
             device_type: ClientDeviceType::Web,
             focused_agent_id: a.focused.clone().into(),
@@ -113,7 +124,13 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
             next.saturating_duration_since(now),
         );
     }
-    if focus || entered {
+    if a.pending_focus
+        && state
+            .timeline_pages
+            .get(&state.selected_agent)
+            .is_some_and(|page| page.history_ready && page.load == crate::state::TimelineLoad::Idle)
+    {
+        a.pending_focus = false;
         acknowledge(state);
     }
 }
@@ -145,9 +162,9 @@ pub(crate) fn acknowledge(state: &mut State) {
     }
 }
 
-pub(crate) fn cleared(state: &mut State, id: &str, result: Result<(), String>) {
+pub(crate) fn cleared(state: &mut State, id: &str, result: Result<AttentionClear, String>) {
     if state.attention.clearing.remove(id)
-        && result.is_ok()
+        && result == Ok(AttentionClear::Live)
         && let Some(agent) = state
             .workspaces
             .iter_mut()
@@ -336,18 +353,37 @@ mod tests {
         rt.update(poll);
         heartbeat(&rx);
         let clear = BridgeCommand::ClearAgentAttention(id.clone());
+        assert!(rx.try_recv().is_err());
+        let page = rt.state.timeline_pages.entry(id.clone()).or_default();
+        page.failed(None);
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        heartbeat(&rx);
+        assert!(rx.try_recv().is_err());
+        rt.state
+            .timeline_pages
+            .get_mut(&id)
+            .unwrap()
+            .finish(None, None, false);
+        rt.update(poll);
         assert_eq!(rx.try_recv().unwrap(), clear);
         acknowledge(&mut rt.state);
         assert!(rx.try_recv().is_err());
-        cleared(&mut rt.state, &id, Ok(()));
+        cleared(&mut rt.state, &id, Ok(AttentionClear::Live));
         assert!(!rt.state.selected_agent().unwrap().requires_attention);
         unread(&mut rt.state, "error");
         rt.update(poll);
         assert!(rx.try_recv().is_err());
+        let workspace = rt.state.selected_workspace.clone();
+        crate::state::select_agent(&mut rt.state, &workspace, &id);
+        rt.update(poll);
+        assert!(rx.try_iter().any(|cmd| cmd == clear));
+        cleared(&mut rt.state, &id, Ok(AttentionClear::Stored));
+        assert!(rt.state.selected_agent().unwrap().requires_attention);
         rt.state.composer.focused = true;
         rt.update(poll);
         assert_eq!(rx.try_recv().unwrap(), clear);
-        cleared(&mut rt.state, &id, Ok(()));
+        cleared(&mut rt.state, &id, Ok(AttentionClear::Live));
         unread(&mut rt.state, "permission");
         rt.update(|s, tx| window_focus(s, false, tx));
         rt.update(|s, tx| window_focus(s, true, tx));

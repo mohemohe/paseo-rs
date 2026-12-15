@@ -1159,6 +1159,7 @@ pub(crate) struct TimelinePage {
     pub older_request: Option<u64>,
     requested_start: Option<AgentTimelineCursor>,
     pub load: TimelineLoad,
+    pub(crate) history_ready: bool,
     pub away: bool,
     pub viewport: Rc<Cell<Option<TimelineViewport>>>,
     pub layout: std::cell::RefCell<Option<crate::view::session::TimelineLayout>>,
@@ -1203,6 +1204,7 @@ impl TimelinePage {
                 return false;
             }
         } else {
+            self.history_ready = true;
             self.load = TimelineLoad::Idle;
             // An 'after' response describes the right edge, not the oldest loaded page.
             if self.start_cursor.is_none() {
@@ -1811,6 +1813,7 @@ impl State {
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
         for page in self.timeline_pages.values_mut() {
+            page.history_ready = false;
             page.jump = None;
             page.prompt_request = None;
             page.older_request = None;
@@ -3632,6 +3635,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists && !state.pending_archives.contains_key(agent_id) {
+        state.attention.request_focus();
         state.selected_project = None;
         state.compose.pending_selection = None;
         // An explicit history selection can open a background agent.

@@ -4525,17 +4525,35 @@ fn rewind_menu_sends_wire_message_id_once_and_unlocks_on_error() {
 #[test]
 fn rewind_restores_only_empty_conversation_composers_after_retirement() {
     use paseo_protocol::AgentRewindMode::*;
-    for (mode, draft, expected) in [
-        (Conversation, "", "row 5"),
-        (Both, "", "row 5"),
-        (Both, " ", " "),
-        (Files, "", ""),
+    for (mode, draft, attached, expected) in [
+        (Conversation, "", false, "row 5"),
+        (Both, "", false, "row 5"),
+        (Both, " ", false, " "),
+        (Both, "", true, ""),
+        (Files, "", false, ""),
     ] {
         let mut state = rewind_state();
         let (commands, _received) = std::sync::mpsc::channel();
         state.bridge_commands = Some(commands);
         state.rewind_prompt("agent-claude-e-5", mode);
         state.composer.replace_text(draft.to_owned());
+        let key = state.selected_composer_key().unwrap();
+        if attached {
+            use crate::composer::{AttachmentKind, ComposerAttachment, UploadStatus};
+            state.compose.attachments.insert(
+                key.clone(),
+                vec![ComposerAttachment {
+                    id: 1,
+                    name: "draft.txt".into(),
+                    size: 1,
+                    mime_type: "text/plain".into(),
+                    kind: AttachmentKind::File {
+                        path: "draft.txt".into(),
+                        status: UploadStatus::Uploading,
+                    },
+                }],
+            );
+        }
         state
             .agent_by_id_mut("agent-claude")
             .unwrap()
@@ -4547,5 +4565,8 @@ fn rewind_restores_only_empty_conversation_composers_after_retirement() {
         rt.frame(0.0);
         assert_eq!(rt.state.composer.text, expected);
         assert_eq!(rt.state.composer.focused, expected == "row 5");
+        if attached {
+            assert_eq!(rt.state.compose.attachments[&key][0].name, "draft.txt");
+        }
     }
 }

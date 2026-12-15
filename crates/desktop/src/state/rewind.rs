@@ -120,9 +120,7 @@ impl State {
         }
         if let Err(message) = result {
             self.rewind_error(message);
-        } else if pending.mode != AgentRewindMode::Files
-            && self.composer_text(&pending.key).is_empty()
-        {
+        } else if pending.mode != AgentRewindMode::Files && self.composer_is_empty(&pending.key) {
             self.set_composer_text(&pending.key, pending.text);
             if self.selected_composer_key().as_ref() == Some(&pending.key) {
                 tx.scroll_to_bottom("timeline-scroll");
