@@ -43,6 +43,8 @@ struct FakeClaude {
     credentials: Option<ClaudeCredentials>,
     responses: Mutex<Vec<Result<ClaudeHttpResponse, String>>>,
     fetches: AtomicUsize,
+    profiles: Mutex<Vec<Result<ClaudeHttpResponse, String>>>,
+    profile_fetches: AtomicUsize,
 }
 
 impl FakeClaude {
@@ -54,6 +56,8 @@ impl FakeClaude {
             credentials,
             responses: Mutex::new(responses),
             fetches: AtomicUsize::new(0),
+            profiles: Mutex::new(Vec::new()),
+            profile_fetches: AtomicUsize::new(0),
         })
     }
 }
@@ -64,10 +68,14 @@ impl ClaudeUsageBackend for FakeClaude {
     }
 
     fn fetch(&self, path: &str, access_token: &str) -> Result<ClaudeHttpResponse, String> {
-        assert_eq!(path, "usage");
         assert_eq!(access_token, "test-token");
-        self.fetches.fetch_add(1, Ordering::SeqCst);
-        let mut responses = self.responses.lock().expect("responses");
+        let (calls, script) = match path {
+            "profile" => (&self.profile_fetches, &self.profiles),
+            "usage" => (&self.fetches, &self.responses),
+            _ => panic!("unexpected OAuth path {path}"),
+        };
+        calls.fetch_add(1, Ordering::SeqCst);
+        let mut responses = script.lock().expect("responses");
         if responses.is_empty() {
             return Err("no scripted response".to_owned());
         }
@@ -1113,6 +1121,96 @@ async fn list_usage(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_profile_resolves_missing_ids_and_survives_forced_refresh() {
+    let home = tempfile::tempdir().expect("home");
+    let login = ClaudeCredentials {
+        account_uuid: None,
+        organization_uuid: None,
+        ..credentials(None)
+    };
+    let claude = FakeClaude::new(
+        Some(login),
+        vec![
+            http(200, json!({"five_hour":{"utilization":10}})),
+            http(200, json!({"five_hour":{"utilization":20}})),
+            http(429, json!({})),
+        ],
+    );
+    claude.profiles.lock().expect("profiles").push(http(
+        200,
+        json!({
+            "account": {"uuid": "remote", "email": "user@example.org"},
+            "organization": {
+                "uuid": "team",
+                "organization_type": " claude_max ",
+                "rate_limit_tier": "default_claude_max_5x"
+            }
+        }),
+    ));
+    let handle = start(
+        &home,
+        integrations(home.path().join("no-gh"), claude.clone()),
+    )
+    .await;
+    let mut client = connect(&handle).await;
+    for (id, force) in [
+        ("initial", false),
+        ("cached", false),
+        ("refresh", true),
+        ("deferred", true),
+    ] {
+        let (reports, _) = list_usage(&mut client, id, force).await;
+        let report = &reports[0];
+        assert_eq!(report["id"], "claude:remote.team");
+        assert_eq!(report["account"]["label"], "user@example.org");
+        assert_eq!(report["report"]["planLabel"], "Max 5x");
+        assert_eq!(report["refreshDeferred"].is_object(), id == "deferred");
+    }
+    assert_eq!(claude.profile_fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(claude.fetches.load(Ordering::SeqCst), 3);
+    shutdown(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_profile_failure_keeps_locator_and_profile_429_blocks_both_endpoints() {
+    let home = tempfile::tempdir().expect("home");
+    let login = ClaudeCredentials {
+        account_uuid: None,
+        organization_uuid: None,
+        ..credentials(None)
+    };
+    let claude = FakeClaude::new(
+        Some(login),
+        vec![http(200, json!({"five_hour":{"utilization":15}}))],
+    );
+    claude
+        .profiles
+        .lock()
+        .expect("profiles")
+        .extend([Err("offline".into()), http(429, json!({}))]);
+    let handle = start(
+        &home,
+        integrations(home.path().join("no-gh"), claude.clone()),
+    )
+    .await;
+    let mut client = connect(&handle).await;
+    let (reports, _) = list_usage(&mut client, "offline", true).await;
+    assert_eq!(
+        reports[0]["id"],
+        "claude:6b8bec29e85029d6d60326b04f0b97b8a5d461069ff3633e0da53dc46e7831fa"
+    );
+    assert_eq!(reports[0]["account"], json!({}));
+    assert_eq!(reports[0]["report"]["planLabel"], "Max 20x");
+    for id in ["limited", "waiting"] {
+        let (reports, _) = list_usage(&mut client, id, true).await;
+        assert!(reports[0]["refreshDeferred"].is_object(), "{reports:?}");
+    }
+    assert_eq!(claude.profile_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(claude.fetches.load(Ordering::SeqCst), 1);
+    shutdown(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_reports_map_claude_windows_and_cache_for_fifteen_minutes() {
     let home = tempfile::tempdir().expect("home");
     let claude = FakeClaude::new(
@@ -1230,7 +1328,15 @@ async fn usage_reports_surface_expired_rejected_and_rate_limited_logins() {
     )
     .await;
     let mut client = connect(&handle).await;
+    claude.profiles.lock().expect("profiles").push(http(
+        200,
+        json!({
+            "account":{"uuid":"acct","email":"user@example.org"},
+            "organization":{"uuid":"org"}
+        }),
+    ));
     let (reports, _) = list_usage(&mut client, "rejected", true).await;
+    assert_eq!(reports[0]["account"]["label"], "user@example.org");
     assert_eq!(reports[0]["report"]["problem"]["kind"], "rejected");
     assert_eq!(reports[0]["report"]["problem"]["status"], 401);
     let (reports, response) = list_usage(&mut client, "limited", true).await;

@@ -9,7 +9,7 @@
 //! The login and the HTTP calls go through [`ClaudeUsageBackend`], so tests
 //! inject a fake and never read real credentials or reach the network.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +27,7 @@ use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::events::EventSources;
-use crate::integrations::{ClaudeCredentials, ClaudeUsageBackend, sha256_hex};
+use crate::integrations::{ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, sha256_hex};
 use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
 use crate::services::workspace::iso8601_to_unix_ms;
 
@@ -73,6 +73,8 @@ struct UsageState {
     successful: HashMap<String, UsageLastSuccessful>,
     failures: HashMap<String, u32>,
     backoff: HashMap<String, Backoff>,
+    profiles: VecDeque<CachedProfile>,
+    known: HashMap<String, Profile>,
     waits: HashMap<String, LoginWait>,
 }
 
@@ -91,6 +93,8 @@ pub(crate) struct UsageService {
 
 /// One discovered login (upstream `UsageAccount` + its credentials).
 struct Login {
+    account: UsageAccount,
+    plan: Option<String>,
     id: String,
     cache_key: String,
     login_key: String,
@@ -163,20 +167,22 @@ impl UsageService {
         let Some(credentials) = credentials else {
             return Ok(());
         };
-        let login = discover_login(credentials, unix_time_ms());
+        // Serialize discovery too, so concurrent refreshes share a profile request.
+        let guard = self.inner.fetch_lock.lock().await;
+        let login = self.discover_login(credentials).await;
         if let Some(ids) = report_ids
             && !ids.iter().any(|id| id == &login.id)
         {
             return Ok(());
         }
         let entry = self.fetch_entry(&login, force_refresh).await;
+        drop(guard);
         on_report(entry);
         Ok(())
     }
 
     /// Upstream `fetchId` for one login.
     async fn fetch_entry(&self, login: &Login, force_refresh: bool) -> UsageReportEntry {
-        let _guard = self.inner.fetch_lock.lock().await;
         let now = unix_time_ms();
         {
             let mut state = self.state();
@@ -184,7 +190,14 @@ impl UsageService {
                 && let Some(cached) = state.cache.get(&login.cache_key)
                 && now < cached.stale_at_ms
             {
-                return cached.entry.clone();
+                let mut entry = cached.entry.clone();
+                entry.account = login.account.clone();
+                if let UsageEntryReport::Available(report) = &mut entry.report
+                    && login.plan.is_some()
+                {
+                    report.plan_label.clone_from(&login.plan);
+                }
+                return entry;
             }
             if !force_refresh
                 && let Some(backoff) = state.backoff.get(&login.cache_key)
@@ -194,6 +207,7 @@ impl UsageService {
                 let retry_at_ms = backoff.retry_at_ms;
                 let promoted = failed_entry(
                     &login.id,
+                    &login.account,
                     iso8601_utc_from_unix_ms(now),
                     backoff.report.clone(),
                     state.successful.get(&login.cache_key).cloned(),
@@ -242,15 +256,22 @@ impl UsageService {
                 }),
                 ..base_entry(
                     &login.id,
+                    &login.account,
                     fetched_at,
                     UsageEntryReport::Available(prior.report.report),
                 )
             },
             None if matches!(report, UsageEntryReport::Available(_)) => UsageReportEntry {
                 successful_at: Some(completed_at.clone()),
-                ..base_entry(&login.id, fetched_at, report.clone())
+                ..base_entry(&login.id, &login.account, fetched_at, report.clone())
             },
-            None => failed_entry(&login.id, fetched_at, report.clone(), prior_successful),
+            None => failed_entry(
+                &login.id,
+                &login.account,
+                fetched_at,
+                report.clone(),
+                prior_successful,
+            ),
         };
 
         if !transient && let UsageEntryReport::Available(available) = &report {
@@ -338,6 +359,7 @@ impl UsageService {
                 let retry_at_ms = backoff.retry_at_ms;
                 let promoted = failed_entry(
                     &deferred.id,
+                    &deferred.account,
                     iso8601_utc_from_unix_ms(now),
                     backoff.report.clone(),
                     state.successful.get(&cache_key).cloned(),
@@ -394,28 +416,13 @@ impl UsageService {
                 },
             };
         }
-        if let Some(wait) = self.state().waits.get(&login.login_key)
-            && wait.until_ms > now
-        {
-            return rate_limited(wait.until_ms);
-        }
-        let backend = self.inner.backend.clone();
-        let token = credentials.access_token.clone();
-        let response = tokio::task::spawn_blocking(move || backend.fetch("usage", &token))
+        let response = match self
+            .fetch_oauth("usage", &login.login_key, &credentials.access_token)
             .await
-            .unwrap_or_else(|error| Err(error.to_string()));
-        let response = match response {
+        {
             Ok(response) => response,
-            Err(error) => return error_report(error),
+            Err(report) => return report,
         };
-        if response.status == 429 {
-            let until = self.record_rate_limit(
-                &login.login_key,
-                response.retry_after.as_deref(),
-                unix_time_ms(),
-            );
-            return rate_limited(until);
-        }
         if response.status == 401 || response.status == 403 {
             return UsageEntryReport::Unavailable {
                 problem: UsageProblem::Rejected {
@@ -436,10 +443,12 @@ impl UsageService {
         };
         match parse_usage_response(&body) {
             Ok(usage) => UsageEntryReport::Available(AvailableUsageReport {
-                plan_label: build_claude_plan(
-                    credentials.subscription_type.as_deref(),
-                    credentials.rate_limit_tier.as_deref(),
-                ),
+                plan_label: login.plan.clone().or_else(|| {
+                    build_claude_plan(
+                        credentials.subscription_type.as_deref(),
+                        credentials.rate_limit_tier.as_deref(),
+                    )
+                }),
                 observed_at: None,
                 windows: usage_windows(&usage),
                 balances: Some(extra_usage_balances(usage.extra_usage.as_ref())),
@@ -449,8 +458,35 @@ impl UsageService {
         }
     }
 
-    /// Upstream `recordRateLimit` (without jitter): the time the login may
-    /// call the OAuth API again.
+    async fn fetch_oauth(
+        &self,
+        path: &'static str,
+        login: &str,
+        token: &str,
+    ) -> Result<ClaudeHttpResponse, UsageEntryReport> {
+        let now = unix_time_ms();
+        if let Some(wait) = self.state().waits.get(login)
+            && wait.until_ms > now
+        {
+            return Err(rate_limited(wait.until_ms));
+        }
+        let backend = self.inner.backend.clone();
+        let token = token.to_owned();
+        let response = tokio::task::spawn_blocking(move || backend.fetch(path, &token))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return Err(error_report(error)),
+        };
+        if response.status == 429 {
+            let until =
+                self.record_rate_limit(login, response.retry_after.as_deref(), unix_time_ms());
+            return Err(rate_limited(until));
+        }
+        Ok(response)
+    }
+
     fn record_rate_limit(&self, login: &str, retry_after: Option<&str>, now: i64) -> i64 {
         let mut state = self.state();
         let strikes = state
@@ -459,11 +495,8 @@ impl UsageService {
             .map_or(0, |wait| wait.strikes)
             .saturating_add(1)
             .min(RATE_LIMIT_WAIT_FLOOR_MS.len());
-        let floor = RATE_LIMIT_WAIT_FLOOR_MS[strikes - 1];
-        let wait = floor
-            .max(retry_after_ms(retry_after, now))
-            .min(RATE_LIMIT_MAX_WAIT_MS);
-        let until_ms = now + wait;
+        let sample = f64::from(uuid::Uuid::new_v4().as_fields().0) / f64::from(u32::MAX);
+        let until_ms = now + rate_limit_delay(strikes, retry_after_ms(retry_after, now), sample);
         state
             .waits
             .insert(login.to_owned(), LoginWait { until_ms, strikes });
@@ -482,6 +515,13 @@ impl UsageService {
             state.waits.remove(login);
         }
     }
+}
+
+fn rate_limit_delay(strikes: usize, retry_ms: i64, sample: f64) -> i64 {
+    let floor = RATE_LIMIT_WAIT_FLOOR_MS[strikes.clamp(1, RATE_LIMIT_WAIT_FLOOR_MS.len()) - 1];
+    let base = retry_ms.clamp(floor, RATE_LIMIT_MAX_WAIT_MS);
+    let jitter = ((base as f64 * 0.2).min(120_000.0) * sample.clamp(0.0, 1.0)).round() as i64;
+    (base + jitter).min(RATE_LIMIT_MAX_WAIT_MS)
 }
 
 fn iso(ms: i64) -> IsoDateTimeString {
@@ -542,29 +582,128 @@ fn parse_http_date_ms(value: &str) -> Option<i64> {
     iso8601_to_unix_ms(&format!("{year:04}-{month:02}-{day:02}T{time}Z"))
 }
 
-/// Upstream `discover` for the local login: identified by its account and
-/// organization when the credentials carry them, otherwise by its locator.
-fn discover_login(credentials: ClaudeCredentials, now: i64) -> Login {
-    let fallback_key = sha256_hex(credentials.route.as_bytes());
-    let expired = credentials
-        .expires_at_ms
-        .is_some_and(|expires_at| expires_at <= now);
-    let local_key = match (&credentials.account_uuid, &credentials.organization_uuid) {
-        (Some(account), Some(organization)) if !expired => {
-            Some(format!("{account}.{organization}"))
+#[derive(Clone)]
+struct Profile {
+    key: String,
+    label: Option<String>,
+    plan: Option<String>,
+}
+
+struct CachedProfile {
+    token_hash: String,
+    at: i64,
+    profile: Profile,
+}
+
+fn parse_profile(body: &str) -> Option<Profile> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    let account = &body["account"];
+    let org = &body["organization"];
+    let uuid = account["uuid"].as_str().filter(|s| !s.is_empty())?;
+    let organization = org["uuid"].as_str().filter(|s| !s.is_empty())?;
+    Some(Profile {
+        key: format!("{uuid}.{organization}"),
+        label: account["email"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        plan: build_claude_plan(
+            org["organization_type"]
+                .as_str()
+                .and_then(|s| s.trim().strip_prefix("claude_")),
+            org["rate_limit_tier"].as_str(),
+        ),
+    })
+}
+
+impl UsageService {
+    async fn read_profile(&self, login: &str, token: &str, now: i64) -> Option<Profile> {
+        const TTL_MS: i64 = 24 * 60 * 60_000;
+        const LIMIT: usize = 128;
+        let token_hash = sha256_hex(token.as_bytes());
+        {
+            let mut state = self.state();
+            state.profiles.retain(|entry| now - entry.at < TTL_MS);
+            if let Some(entry) = state
+                .profiles
+                .iter()
+                .find(|entry| entry.token_hash == token_hash)
+            {
+                return Some(entry.profile.clone());
+            }
         }
-        _ => None,
-    };
-    let key = local_key.clone().unwrap_or(fallback_key);
-    let id = format!("{SOURCE_ID}:{key}");
-    // Upstream `loginKey`: the locator with sorted keys.
-    let login_key = sha256_hex(canonical_json(&credentials.route).as_bytes());
-    let cache_key = format!("{id}:{}", sha256_hex(credentials.route.as_bytes()));
-    Login {
-        id,
-        cache_key,
-        login_key,
-        credentials,
+        let response = self.fetch_oauth("profile", login, token).await.ok()?;
+        if !(200..300).contains(&response.status) {
+            return None;
+        }
+        let profile = parse_profile(&response.body)?;
+        let mut state = self.state();
+        if state.profiles.len() >= LIMIT {
+            state.profiles.pop_front();
+        }
+        state.profiles.push_back(CachedProfile {
+            token_hash,
+            at: now,
+            profile: profile.clone(),
+        });
+        Some(profile)
+    }
+
+    async fn discover_login(&self, credentials: ClaudeCredentials) -> Login {
+        let login_key = sha256_hex(canonical_json(&credentials.route).as_bytes());
+        let now = unix_time_ms();
+        let (local, profile) = if credentials.expires_at_ms.is_some_and(|at| at <= now) {
+            (None, None)
+        } else {
+            let local = credentials
+                .account_uuid
+                .as_ref()
+                .zip(credentials.organization_uuid.as_ref())
+                .map(|(account, org)| format!("{account}.{org}"));
+            (
+                local,
+                self.read_profile(&login_key, &credentials.access_token, now)
+                    .await,
+            )
+        };
+        let matches_local = |p: &Profile| local.as_ref().is_none_or(|key| key == &p.key);
+        let mut state = self.state();
+        let identity = profile
+            .filter(matches_local)
+            .or_else(|| {
+                state
+                    .known
+                    .get(&login_key)
+                    .filter(|p| matches_local(p))
+                    .cloned()
+            })
+            .or_else(|| {
+                local.map(|key| Profile {
+                    key,
+                    label: None,
+                    plan: None,
+                })
+            });
+        let locator = sha256_hex(credentials.route.as_bytes());
+        let mut account = UsageAccount::default();
+        let mut plan = None;
+        let key = if let Some(identity) = identity {
+            state.known.insert(login_key.clone(), identity.clone());
+            account.label = identity.label;
+            plan = identity.plan;
+            identity.key
+        } else {
+            locator.clone()
+        };
+        let id = format!("{SOURCE_ID}:{key}");
+        Login {
+            cache_key: format!("{id}:{locator}"),
+            id,
+            login_key,
+            credentials,
+            account,
+            plan,
+        }
     }
 }
 
@@ -575,10 +714,15 @@ fn canonical_json(route: &str) -> String {
     }
 }
 
-fn base_entry(id: &str, fetched_at: String, report: UsageEntryReport) -> UsageReportEntry {
+fn base_entry(
+    id: &str,
+    account: &UsageAccount,
+    fetched_at: String,
+    report: UsageEntryReport,
+) -> UsageReportEntry {
     UsageReportEntry {
         id: id.to_owned(),
-        account: UsageAccount::default(),
+        account: account.clone(),
         fetched_at,
         source_id: SOURCE_ID.to_owned(),
         source_label: SOURCE_LABEL.to_owned(),
@@ -597,6 +741,7 @@ fn base_entry(id: &str, fetched_at: String, report: UsageEntryReport) -> UsageRe
 /// failure as `report` and in `loginErrors`, plus the last success.
 fn failed_entry(
     id: &str,
+    account: &UsageAccount,
     fetched_at: String,
     report: UsageEntryReport,
     last_successful: Option<UsageLastSuccessful>,
@@ -616,7 +761,7 @@ fn failed_entry(
                 report,
             }]
         }),
-        ..base_entry(id, fetched_at, report)
+        ..base_entry(id, account, fetched_at, report)
     }
 }
 
@@ -1079,6 +1224,19 @@ fn extra_usage_details(extra: Option<&ExtraUsage>) -> Vec<UsageDetail> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rate_limit_delay_bounds() {
+        for (strike, floor) in [(1, 300_000), (2, 900_000), (3, 1_800_000), (4, 3_600_000)] {
+            assert_eq!(rate_limit_delay(strike, 0, 0.0), floor);
+        }
+        assert_eq!(rate_limit_delay(1, 0, 1.0), 360_000);
+        assert_eq!(rate_limit_delay(1, 400_003, 1.0), 480_004);
+        assert_eq!(rate_limit_delay(2, 0, 2.0), 1_020_000);
+        assert_eq!(rate_limit_delay(1, 700_000, -1.0), 700_000);
+        assert_eq!(rate_limit_delay(1, 3_550_000, 1.0), 3_600_000);
+        assert_eq!(rate_limit_delay(5, i64::MAX, 0.0), 3_600_000);
+    }
 
     #[test]
     fn plan_labels_follow_upstream() {
