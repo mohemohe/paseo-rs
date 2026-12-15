@@ -2,14 +2,16 @@
 //! messages upstream's `DaemonClient` sends (`packages/client/src/daemon-client-core.ts`).
 
 use paseo_protocol::{
-    AgentConfigApply, AgentConfigApplyRequestPayload, AgentPersistenceHandle, AgentTimelineCursor,
-    AgentTimelineDirection, CheckoutCommitRequestPayload, CheckoutDiffCompare,
-    CheckoutDiffGetRequestPayload, CheckoutMergeFromBaseRequestPayload,
+    AgentConfigApply, AgentConfigApplyRequestPayload, AgentIds, AgentPersistenceHandle,
+    AgentRewindMode, AgentTimelineCursor, AgentTimelineDirection, CheckoutCommitRequestPayload,
+    CheckoutDiffCompare, CheckoutDiffGetRequestPayload, CheckoutMergeFromBaseRequestPayload,
     CheckoutMergeRequestPayload, CheckoutMergeStrategy, CheckoutSwitchBranchRequestPayload,
-    CreationKind, CreationSubscribeRequest, DirectorySyncRequest, EntityMetadata,
+    ClientHeartbeatPayload, CreationKind, CreationSubscribeRequest, DirectorySyncRequest,
+    EntityMetadata, FetchRecentProviderSessionsOptions, FetchRecentProviderSessionsRequestPayload,
     FetchWorkspaceRequest, FetchWorkspacesRequestPayload, GetProvidersSnapshotRequestPayload,
-    ListProviderCatalogRequestPayload, ProjectIconGetRequest, ProjectIconRequest,
-    ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest, ProjectRenameRequest,
+    ImportAgentOptions, ImportAgentRequestPayload, ListProviderCatalogRequestPayload,
+    NotificationPreferences, ProjectIconGetRequest, ProjectIconRequest, ProjectIconSetRequest,
+    ProjectIconSource, ProjectRemoveRequest, ProjectRenameRequest,
     ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload, ProviderDraftConfig,
     ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
     ProviderInstallationUpdateRequestPayload, ProviderInstallationUpdateSubscribeRequestPayload,
@@ -307,6 +309,73 @@ pub fn resume_agent_request(
         overrides: None,
         request_id: request_id.to_owned(),
     }))
+}
+
+pub fn agent_rewind_request(
+    request_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    mode: AgentRewindMode,
+) -> SessionInboundMessage {
+    SessionInboundMessage::AgentRewind {
+        request_id: request_id.into(),
+        agent_id: agent_id.into(),
+        message_id: message_id.into(),
+        mode,
+    }
+}
+
+pub fn fetch_recent_provider_sessions_request(
+    request_id: &str,
+    options: FetchRecentProviderSessionsOptions,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FetchRecentProviderSessions(Box::new(
+        FetchRecentProviderSessionsRequestPayload {
+            request_id: request_id.into(),
+            options,
+        },
+    ))
+}
+
+pub fn import_agent_request(
+    request_id: &str,
+    options: ImportAgentOptions,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ImportAgent(Box::new(ImportAgentRequestPayload {
+        request_id: request_id.into(),
+        options,
+    }))
+}
+
+pub fn client_heartbeat(payload: ClientHeartbeatPayload) -> SessionInboundMessage {
+    SessionInboundMessage::ClientHeartbeat(Box::new(payload))
+}
+
+pub fn register_push_token(
+    token: &str,
+    preferences: Option<NotificationPreferences>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::RegisterPushToken {
+        token: token.into(),
+        preferences,
+    }
+}
+
+pub fn clear_agent_attention_request(
+    request_id: &str,
+    agent_id: AgentIds,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ClearAgentAttention {
+        request_id: Some(request_id.into()),
+        agent_id,
+    }
+}
+
+pub fn push_unregister_request(request_id: &str, token: &str) -> SessionInboundMessage {
+    SessionInboundMessage::PushUnregister {
+        request_id: request_id.into(),
+        token: token.into(),
+    }
 }
 
 /// Omit both boundaries to fork an in-flight turn.

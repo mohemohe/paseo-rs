@@ -772,7 +772,14 @@ fn required_permission_for_inbound(
         SessionInboundMessage::GetDaemonConfig(_) | SessionInboundMessage::Ping { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
+        SessionInboundMessage::AgentRewind { .. }
+        | SessionInboundMessage::FetchRecentProviderSessions(_)
+        | SessionInboundMessage::ImportAgent(_)
+        | SessionInboundMessage::ClientHeartbeat(_)
+        | SessionInboundMessage::ClearAgentAttention { .. }
+        | SessionInboundMessage::RegisterPushToken { .. }
+        | SessionInboundMessage::PushUnregister { .. }
+        | SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
         | SessionInboundMessage::SendAgentMessage(_)
@@ -1040,6 +1047,15 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PluginDisable(_) => "plugin.disable.request",
         SessionInboundMessage::PluginRemove(_) => "plugin.remove.request",
         SessionInboundMessage::WorkspacePinSet { .. } => "workspace.pin.set.request",
+        SessionInboundMessage::AgentRewind { .. } => "agent.rewind.request",
+        SessionInboundMessage::FetchRecentProviderSessions(_) => {
+            "fetch_recent_provider_sessions_request"
+        }
+        SessionInboundMessage::ImportAgent(_) => "import_agent_request",
+        SessionInboundMessage::ClientHeartbeat(_) => "client_heartbeat",
+        SessionInboundMessage::ClearAgentAttention { .. } => "clear_agent_attention",
+        SessionInboundMessage::RegisterPushToken { .. } => "register_push_token",
+        SessionInboundMessage::PushUnregister { .. } => "push.unregister.request",
         SessionInboundMessage::AgentForkContext { .. } => "agent.fork_context.request",
         SessionInboundMessage::WorkspaceTitleSet { .. } => "workspace.title.set.request",
         SessionInboundMessage::WorkspaceClearAttention { .. } => {
@@ -1238,6 +1254,27 @@ fn request_handler(
     message: SessionInboundMessage,
 ) -> futures_util::future::BoxFuture<'static, ()> {
     boxed_handlers! { message,
+        // Preserve the unsupported-request reply until the session handlers land.
+        request @ (SessionInboundMessage::AgentRewind { .. }
+        | SessionInboundMessage::FetchRecentProviderSessions(_)
+        | SessionInboundMessage::ImportAgent(_)
+        | SessionInboundMessage::ClientHeartbeat(_)
+        | SessionInboundMessage::ClearAgentAttention { .. }
+        | SessionInboundMessage::RegisterPushToken { .. }
+        | SessionInboundMessage::PushUnregister { .. }) => {
+            if let Some(id) = paseo_protocol::request_id(&request) {
+                ctx.send_rpc_error(id, Some(inbound_message_type(&request).to_owned()),
+                    format!("Unknown request, try upgrading the daemon (currently v{})", env!("CARGO_PKG_VERSION")),
+                    Some("unknown_schema".to_owned())).await;
+            } else {
+                ctx.send_session(SessionOutboundMessage::OtherStatus {
+                    payload: Box::new(paseo_protocol::OtherStatusPayload {
+                        status: "error".to_owned(),
+                        fields: [("message".to_owned(), format!("Invalid message: unknown message variant `{}`", inbound_message_type(&request)).into())].into(),
+                    }),
+                }).await;
+            }
+        }
         SessionInboundMessage::Ping {
             request_id,
             client_sent_at,

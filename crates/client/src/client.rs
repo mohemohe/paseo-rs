@@ -12,18 +12,22 @@ use paseo_core::{
 };
 use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame};
 use paseo_protocol::{
-    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AgentTimelineCursor,
-    AgentTimelineDirection, ClientType, DaemonUpdatePhase, DaemonUpdateResult, FileBeginMetadata,
-    FileTransferEncodeError, FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities,
-    HelloClientInfo, HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead,
-    ProviderUsageListResponse, RestartRequestedAck, RpcErrorPayload, ServerInfoStatusPayload,
-    SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage,
-    SessionOutboundMessage, SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest,
-    UploadedFileAttachment, UsageListReportsRequestPayload, UsageReportEntry,
-    WORKSPACE_ARCHIVE_UNDO_FEATURE, WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE,
-    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WorkspaceLabelListResponsePayload,
-    WorkspaceLabelSyncCursor, decode_ws_outbound, encode_file_begin, encode_file_chunk,
-    encode_file_end, encode_ws_inbound, is_response_message_type, read_ws_outbound_lenient,
+    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AgentCreateFailedStatusPayload,
+    AgentIds, AgentResumedStatusPayload, AgentRewindMode, AgentRewindResponsePayload,
+    AgentSnapshot, AgentTimelineCursor, AgentTimelineDirection, ClearAgentAttentionResponsePayload,
+    ClientHeartbeatPayload, ClientType, DaemonUpdatePhase, DaemonUpdateResult,
+    FetchRecentProviderSessionsOptions, FetchRecentProviderSessionsResponsePayload,
+    FileBeginMetadata, FileTransferEncodeError, FileTransferEncoding, FileUploadRequestPayload,
+    HelloCapabilities, HelloClientInfo, HelloClientPlatform, ImportAgentOptions, MaxUtf16String,
+    NonEmptyString, NotificationPreferences, OutboundRead, ProviderUsageListResponse,
+    RestartRequestedAck, RpcErrorPayload, ServerInfoStatusPayload, SessionEventSubscription,
+    SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage, SessionOutboundMessage,
+    SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest, UploadedFileAttachment,
+    UsageListReportsRequestPayload, UsageReportEntry, WORKSPACE_ARCHIVE_UNDO_FEATURE,
+    WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE, WS_PROTOCOL_VERSION, WSInboundMessage,
+    WSOutboundMessage, WorkspaceLabelListResponsePayload, WorkspaceLabelSyncCursor,
+    decode_ws_outbound, encode_file_begin, encode_file_chunk, encode_file_end, encode_ws_inbound,
+    is_response_message_type, read_ws_outbound_lenient,
 };
 use paseo_protocol::{
     OptionalNullable, PluginId, PluginRpcInvokeRequestPayload, PluginRpcSubscribeRequestPayload,
@@ -92,6 +96,8 @@ pub struct ClientIdentity {
     pub app_kind: String,
     pub app_version: String,
     pub client_id_file_name: String,
+    /// Opt in only when the consumer applies agent.timeline.rewind deltas.
+    pub timeline_rewind_operations: bool,
 }
 
 impl ClientIdentity {
@@ -106,6 +112,7 @@ impl ClientIdentity {
             app_kind: app_kind.into(),
             app_version: app_version.into(),
             client_id_file_name: client_id_file_name.into(),
+            timeline_rewind_operations: false,
         }
     }
 }
@@ -730,6 +737,162 @@ impl DaemonClient {
 
     pub fn supports_workspace_archive_undo(&self) -> bool {
         server_feature(&self.server_info, WORKSPACE_ARCHIVE_UNDO_FEATURE)
+    }
+
+    pub async fn rewind_agent(
+        &mut self,
+        agent_id: &str,
+        message_id: &str,
+        mode: AgentRewindMode,
+    ) -> Result<AgentRewindResponsePayload, ClientError> {
+        let id = new_request_id();
+        let request = crate::agent_rewind_request(&id, agent_id, message_id, mode);
+        let SessionOutboundMessage::AgentRewindResponse { payload } =
+            self.request(request, &id).await?
+        else {
+            return Err(ClientError::protocol("expected agent.rewind.response"));
+        };
+        if !payload.ok {
+            return Err(ClientError::protocol(
+                payload
+                    .error
+                    .into_option()
+                    .unwrap_or_else(|| "Agent rewind failed".into()),
+            ));
+        }
+        Ok(*payload)
+    }
+
+    pub async fn fetch_recent_provider_sessions(
+        &mut self,
+        options: FetchRecentProviderSessionsOptions,
+    ) -> Result<FetchRecentProviderSessionsResponsePayload, ClientError> {
+        let id = new_request_id();
+        let request = crate::fetch_recent_provider_sessions_request(&id, options);
+        let SessionOutboundMessage::FetchRecentProviderSessionsResponse { payload } =
+            self.request(request, &id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fetch_recent_provider_sessions_response",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn import_agent(
+        &mut self,
+        options: ImportAgentOptions,
+    ) -> Result<AgentSnapshot, ClientError> {
+        let id = new_request_id();
+        let request = crate::import_agent_request(&id, options);
+        let SessionOutboundMessage::OtherStatus { payload } = self.request(request, &id).await?
+        else {
+            return Err(ClientError::protocol("expected import status"));
+        };
+        match payload.status.as_str() {
+            "agent_resumed" => {
+                serde_json::from_value::<AgentResumedStatusPayload>(payload.to_value())
+                    .map(|result| *result.agent)
+                    .map_err(|err| {
+                        ClientError::protocol(format!("invalid agent_resumed status: {err}"))
+                    })
+            }
+            "agent_create_failed" => {
+                let failure =
+                    serde_json::from_value::<AgentCreateFailedStatusPayload>(payload.to_value())
+                        .map_err(|err| {
+                            ClientError::protocol(format!(
+                                "invalid agent_create_failed status: {err}"
+                            ))
+                        })?;
+                Err(ClientError::protocol(failure.error))
+            }
+            _ => Err(ClientError::protocol(
+                "expected agent_resumed or agent_create_failed status",
+            )),
+        }
+    }
+
+    pub async fn send_client_heartbeat(
+        &mut self,
+        payload: ClientHeartbeatPayload,
+    ) -> Result<(), ClientError> {
+        self.send(crate::client_heartbeat(payload)).await
+    }
+
+    pub async fn register_push_token(
+        &mut self,
+        token: &str,
+        preferences: Option<NotificationPreferences>,
+    ) -> Result<(), ClientError> {
+        self.send(crate::register_push_token(token, preferences))
+            .await
+    }
+
+    pub async fn clear_agent_attention(
+        &mut self,
+        ids: AgentIds,
+    ) -> Result<ClearAgentAttentionResponsePayload, ClientError> {
+        let id = new_request_id();
+        let request = crate::clear_agent_attention_request(&id, ids);
+        let SessionOutboundMessage::ClearAgentAttentionResponse { payload } =
+            self.request(request, &id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected clear_agent_attention_response",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn unregister_push_token(&mut self, token: &str) -> Result<(), ClientError> {
+        let id = new_request_id();
+        let request = crate::push_unregister_request(&id, token);
+        let SessionOutboundMessage::PushUnregisterResponse { .. } =
+            self.request(request, &id).await?
+        else {
+            return Err(ClientError::protocol("expected push.unregister.response"));
+        };
+        Ok(())
+    }
+
+    pub fn supports_rewind(&self) -> bool {
+        server_feature(&self.server_info, paseo_protocol::REWIND_FEATURE)
+    }
+
+    pub fn supports_timeline_rewind_operations(&self) -> bool {
+        server_feature(
+            &self.server_info,
+            paseo_protocol::TIMELINE_REWIND_OPERATIONS_FEATURE,
+        )
+    }
+
+    pub fn supports_import_session_workspace_target(&self) -> bool {
+        server_feature(
+            &self.server_info,
+            paseo_protocol::IMPORT_SESSION_WORKSPACE_TARGET_FEATURE,
+        )
+    }
+
+    pub fn supports_import_session_search(&self) -> bool {
+        server_feature(
+            &self.server_info,
+            paseo_protocol::IMPORT_SESSION_SEARCH_FEATURE,
+        )
+    }
+
+    pub fn supports_push_token_revocation(&self) -> bool {
+        server_feature(
+            &self.server_info,
+            paseo_protocol::PUSH_TOKEN_REVOCATION_FEATURE,
+        )
+    }
+
+    pub fn supports_push_notification_preferences(&self) -> bool {
+        server_feature(
+            &self.server_info,
+            paseo_protocol::PUSH_NOTIFICATION_PREFERENCES_FEATURE,
+        )
     }
 
     pub fn supports_agent_fork_context(&self) -> bool {
@@ -1793,6 +1956,8 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
         // Upstream waits for queued checkout and teardown until the response or disconnect.
         SessionInboundMessage::ArchiveWorkspace { .. } => None,
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
+        SessionInboundMessage::FetchRecentProviderSessions(_) => Some(Duration::from_secs(100)),
+        SessionInboundMessage::PushUnregister { .. } => Some(Duration::from_secs(2)),
         SessionInboundMessage::DaemonUpdate { .. } => Some(Duration::from_secs(300)),
         _ => Some(default),
     }
@@ -2050,7 +2215,7 @@ fn upstream_hello(client_id: &str, identity: &ClientIdentity) -> WSInboundMessag
         auth: None,
         app_version: Some(identity.app_version.clone()),
         client_info: Some(Box::new(client_info(identity))),
-        capabilities: Some(Box::new(default_capabilities())),
+        capabilities: Some(Box::new(default_capabilities(identity))),
     }
 }
 
@@ -2105,7 +2270,7 @@ fn os_name() -> Option<&'static str> {
     }
 }
 
-fn default_capabilities() -> HelloCapabilities {
+fn default_capabilities(identity: &ClientIdentity) -> HelloCapabilities {
     let mut extra = BTreeMap::new();
     for key in [
         "plugin_binary_payloads",
@@ -2133,10 +2298,8 @@ fn default_capabilities() -> HelloCapabilities {
         compact_provider_snapshots: Some(true),
         provider_snapshot_references: Some(true),
         timeline_replacement_invalidation: Some(true),
-        // Without this capability the host sends `agent.timeline.replacement`
-        // (refetch) instead of `agent.timeline.rewind`, which this client does
-        // not apply.
-        timeline_rewind_operations: None,
+        // Keep replacement/refetch behavior until the caller handles rewind deltas.
+        timeline_rewind_operations: identity.timeline_rewind_operations.then_some(true),
         timeline_notifications: Some(true),
         plugin_timeline_items: Some(true),
         timeline_provider_switches: Some(true),
@@ -2933,6 +3096,151 @@ mod tests {
 
     fn session_frame(message: Value) -> String {
         serde_json::json!({ "type": "session", "message": message }).to_string()
+    }
+
+    #[test]
+    fn enhanced_session_hello_and_timeouts() {
+        let mut identity = ClientIdentity::new(ClientType::Browser, "desktop", "1", "desktop-id");
+        assert!(
+            hello_json(&identity)["capabilities"]
+                .get("timeline_rewind_operations")
+                .is_none()
+        );
+        identity.timeline_rewind_operations = true;
+        assert_eq!(
+            hello_json(&identity)["capabilities"]["timeline_rewind_operations"],
+            true
+        );
+        assert_eq!(
+            response_timeout(
+                &crate::fetch_recent_provider_sessions_request("r", Default::default()),
+                TEST_TIMEOUT
+            ),
+            Some(Duration::from_secs(100))
+        );
+        assert_eq!(
+            response_timeout(&crate::push_unregister_request("r", "t"), TEST_TIMEOUT),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn enhanced_session_requests_correlate_and_preserve_events_and_errors() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let snapshot: Value = serde_json::from_str(
+            &fs::read_to_string(
+                crate::test_paths::manifest_dir()
+                    .join("../../tests/fixtures/protocol/agent_snapshot.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, move |request| {
+            let (kind, id) = request_message(request);
+            let msg = &request["message"];
+            if matches!(kind, "client_heartbeat" | "register_push_token") {
+                assert!(msg.get("requestId").is_none());
+                return vec![];
+            }
+            assert!(!id.is_empty());
+            let reply = match kind {
+                "agent.rewind.request" => {
+                    assert_eq!(msg["messageId"], "m");
+                    let ok = msg["mode"] == "conversation";
+                    return vec![
+                        session_frame(json!({"type":"agent.timeline.rewind","payload":{
+                            "subscriptionId":"sub","agentId":"a","epoch":"e","seq":12,"retireFromSeq":7
+                        }})),
+                        session_frame(json!({"type":"agent.rewind.response","payload":{
+                            "requestId":"other","agentId":"a","ok":false,"error":"unrelated"
+                        }})),
+                        session_frame(json!({"type":"agent.rewind.response","payload":{
+                            "requestId":id,"agentId":"a","ok":ok,"error":(!ok).then_some("no checkpoint")
+                        }})),
+                    ];
+                }
+                "fetch_recent_provider_sessions_request" => {
+                    assert_eq!(msg["query"], "q");
+                    json!({"type":"fetch_recent_provider_sessions_response",
+                           "payload":{"requestId":id,"entries":[]}})
+                }
+                "import_agent_request" if msg["providerHandleId"] == "s" => {
+                    json!({"type":"status","payload":{
+                        "requestId":id,"status":"agent_resumed","agentId":"agt_1","agent":snapshot
+                    }})
+                }
+                "import_agent_request" => json!({"type":"status","payload":{
+                    "requestId":id,"status":"agent_create_failed","error":"already imported"
+                }}),
+                "clear_agent_attention" => json!({"type":"clear_agent_attention_response",
+                    "payload":{"requestId":id,"agentId":msg["agentId"],"agents":[]}}),
+                "push.unregister.request" => {
+                    assert_eq!(msg["token"], "t");
+                    json!({"type":"push.unregister.response","payload":{"requestId":id}})
+                }
+                _ => panic!("unexpected request {request}"),
+            };
+            vec![session_frame(reply)]
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        client.register_push_token("t", None).await.unwrap();
+        client
+            .send_client_heartbeat(ClientHeartbeatPayload {
+                device_type: paseo_protocol::ClientDeviceType::Web,
+                focused_agent_id: None.into(),
+                focused_terminal_id: paseo_protocol::OptionalNullable::Null,
+                last_activity_at: "now".into(),
+                app_visible: true,
+                app_visibility_changed_at: None,
+            })
+            .await
+            .unwrap();
+        client.unregister_push_token("t").await.unwrap();
+        let ids = AgentIds::Many(vec!["a".into()]);
+        assert_eq!(
+            client
+                .clear_agent_attention(ids.clone())
+                .await
+                .unwrap()
+                .agent_id,
+            ids
+        );
+        assert!(
+            client
+                .rewind_agent("a", "m", AgentRewindMode::Conversation)
+                .await
+                .unwrap()
+                .ok
+        );
+        assert!(matches!(
+            client.next_session_message().await.unwrap(),
+            SessionOutboundMessage::AgentTimelineRewind { .. }
+        ));
+        assert!(
+            matches!(client.rewind_agent("a","m",AgentRewindMode::Files).await,Err(ClientError::Protocol{message}) if message=="no checkpoint")
+        );
+        assert!(
+            client
+                .fetch_recent_provider_sessions(FetchRecentProviderSessionsOptions {
+                    query: Some("q".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let options = ImportAgentOptions {
+            provider_handle_id: Some("s".into()),
+            ..Default::default()
+        };
+        assert_eq!(client.import_agent(options).await.unwrap().id, "agt_1");
+        assert!(
+            matches!(client.import_agent(Default::default()).await,Err(ClientError::Protocol{message}) if message=="already imported")
+        );
+        client.close().await;
+        assert_eq!(server.await.unwrap().len(), 9);
     }
 
     #[tokio::test]

@@ -34,6 +34,293 @@ pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
 pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
 pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
 
+pub const REWIND_FEATURE: &str = "rewind";
+pub const TIMELINE_REWIND_OPERATIONS_FEATURE: &str = "timelineRewindOperations";
+pub const IMPORT_SESSION_WORKSPACE_TARGET_FEATURE: &str = "importSessionWorkspaceTarget";
+pub const IMPORT_SESSION_SEARCH_FEATURE: &str = "importSessionSearch";
+pub const PUSH_TOKEN_REVOCATION_FEATURE: &str = "pushTokenRevocation";
+pub const PUSH_NOTIFICATION_PREFERENCES_FEATURE: &str = "pushNotificationPreferences";
+
+#[derive(Clone, Copy, Eq, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRewindMode {
+    Conversation,
+    Files,
+    Both,
+}
+
+#[derive(Clone, Copy, Eq, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientDeviceType {
+    Web,
+    Mobile,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum AgentIds {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRewindResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub ok: bool,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchRecentProviderSessionsOptions {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub providers: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub since: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<crate::validated::PageLimit>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub query: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchRecentProviderSessionsRequestPayload {
+    pub request_id: String,
+    #[serde(flatten)]
+    pub options: FetchRecentProviderSessionsOptions,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAgentOptions {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_handle_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub new_workspace: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAgentRequestPayload {
+    pub request_id: String,
+    #[serde(flatten)]
+    pub options: ImportAgentOptions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProviderSessionDescriptor {
+    pub provider_id: String,
+    pub provider_label: String,
+    pub provider_handle_id: String,
+    pub cwd: String,
+    pub title: RequiredNullable<String>,
+    pub first_prompt_preview: RequiredNullable<String>,
+    pub last_prompt_preview: RequiredNullable<String>,
+    pub last_activity_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProviderSessionError {
+    pub provider: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchRecentProviderSessionsResponsePayload {
+    pub request_id: String,
+    pub entries: Vec<RecentProviderSessionDescriptor>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filtered_already_imported_count: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_errors: Option<Vec<RecentProviderSessionError>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientHeartbeatPayload {
+    pub device_type: ClientDeviceType,
+    pub focused_agent_id: RequiredNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub focused_terminal_id: OptionalNullable<String>,
+    pub last_activity_at: String,
+    pub app_visible: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub app_visibility_changed_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearAgentAttentionResponsePayload {
+    pub request_id: String,
+    pub agent_id: AgentIds,
+    pub agents: Vec<AgentSnapshot>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPreferences {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub events: Option<NotificationEventsPreferences>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plugins: Option<NotificationPluginsPreferences>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationEventsPreferences {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_permission: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_error: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_finished: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminal_needs_input: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminal_finished: Option<bool>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPluginsPreferences {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub muted: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PushUnregisterResponsePayload {
+    pub request_id: String,
+}
+
 const MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -805,6 +1092,41 @@ pub enum SessionInboundMessage {
     AgentTimelineSearch(Box<AgentTimelineSearchRequestPayload>),
     #[serde(rename = "agent.timeline.list_prompts.request")]
     AgentTimelineListPrompts(Box<AgentTimelineListPromptsRequestPayload>),
+    #[serde(rename = "agent.rewind.request")]
+    AgentRewind {
+        agent_id: String,
+        message_id: String,
+        mode: AgentRewindMode,
+        request_id: String,
+    },
+    #[serde(rename = "fetch_recent_provider_sessions_request")]
+    FetchRecentProviderSessions(Box<FetchRecentProviderSessionsRequestPayload>),
+    #[serde(rename = "import_agent_request")]
+    ImportAgent(Box<ImportAgentRequestPayload>),
+    #[serde(rename = "client_heartbeat")]
+    ClientHeartbeat(Box<ClientHeartbeatPayload>),
+    #[serde(rename = "clear_agent_attention")]
+    ClearAgentAttention {
+        agent_id: AgentIds,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        request_id: Option<String>,
+    },
+    #[serde(rename = "register_push_token")]
+    RegisterPushToken {
+        token: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        preferences: Option<NotificationPreferences>,
+    },
+    #[serde(rename = "push.unregister.request")]
+    PushUnregister { token: String, request_id: String },
     #[serde(rename = "agent.fork_context.request")]
     AgentForkContext {
         agent_id: String,
@@ -1391,6 +1713,22 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "plugin.remove.response")]
     PluginRemoveResponse {
         payload: Box<PluginRemoveResponsePayload>,
+    },
+    #[serde(rename = "agent.rewind.response")]
+    AgentRewindResponse {
+        payload: Box<AgentRewindResponsePayload>,
+    },
+    #[serde(rename = "fetch_recent_provider_sessions_response")]
+    FetchRecentProviderSessionsResponse {
+        payload: Box<FetchRecentProviderSessionsResponsePayload>,
+    },
+    #[serde(rename = "clear_agent_attention_response")]
+    ClearAgentAttentionResponse {
+        payload: Box<ClearAgentAttentionResponsePayload>,
+    },
+    #[serde(rename = "push.unregister.response")]
+    PushUnregisterResponse {
+        payload: Box<PushUnregisterResponsePayload>,
     },
     #[serde(rename = "agent.fork_context.response")]
     AgentForkContextResponse {
@@ -2287,8 +2625,8 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "daemonPasswordManagement"
             | "speechSettings"
             | "relayConfig"
-            | "pushTokenRevocation"
-            | "pushNotificationPreferences"
+            | PUSH_TOKEN_REVOCATION_FEATURE
+            | PUSH_NOTIFICATION_PREFERENCES_FEATURE
             | "plugins"
             | "pluginManagement"
             | "pluginLogs"
@@ -2314,8 +2652,8 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "terminal-size-ownership"
             | "terminal-palette-ownership"
             | "terminal-grapheme-widths"
-            | "rewind"
-            | "timelineRewindOperations"
+            | REWIND_FEATURE
+            | TIMELINE_REWIND_OPERATIONS_FEATURE
             | "providerSwitching"
             | "agentTimelinePromptIndex"
             | "agentHistorySearch"
@@ -2361,8 +2699,8 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "fxProvider"
             | "gooseProvider"
             | "hermesProvider"
-            | "importSessionWorkspaceTarget"
-            | "importSessionSearch"
+            | IMPORT_SESSION_WORKSPACE_TARGET_FEATURE
+            | IMPORT_SESSION_SEARCH_FEATURE
             | "forgeProviders"
             | "selectiveAgentTimeline"
             | "timelineFreshnessCheck"
@@ -3792,6 +4130,13 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "workspace.label.assignment.set.request"
                         | "archive_workspace_request"
                         | "workspace.archive.undo.request"
+                        | "agent.rewind.request"
+                        | "fetch_recent_provider_sessions_request"
+                        | "import_agent_request"
+                        | "client_heartbeat"
+                        | "clear_agent_attention"
+                        | "register_push_token"
+                        | "push.unregister.request"
                         | "agent.fork_context.request"
                         | "project.list.request"
                         | "restart_server_request"
@@ -3968,6 +4313,10 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "workspace.label.assignment.set.response"
                     | "archive_workspace_response"
                     | "workspace.archive.undo.response"
+                    | "agent.rewind.response"
+                    | "fetch_recent_provider_sessions_response"
+                    | "clear_agent_attention_response"
+                    | "push.unregister.response"
                     | "agent.fork_context.response"
                     | "project.list.response"
                     | "project.update"
@@ -4248,6 +4597,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::WorkspaceLabelAssignmentSet { request_id, .. }
         | SessionInboundMessage::ArchiveWorkspace { request_id, .. }
         | SessionInboundMessage::WorkspaceArchiveUndo { request_id, .. }
+        | SessionInboundMessage::AgentRewind { request_id, .. }
+        | SessionInboundMessage::PushUnregister { request_id, .. }
         | SessionInboundMessage::AgentForkContext { request_id, .. }
         | SessionInboundMessage::RestartServer { request_id, .. }
         | SessionInboundMessage::DaemonUpdate { request_id }
@@ -4278,7 +4629,12 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::ListBackgroundWork { request_id, .. }
         | SessionInboundMessage::StopBackgroundWork { request_id, .. }
         | SessionInboundMessage::UpdateAgent { request_id, .. } => Some(request_id),
-        SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
+        SessionInboundMessage::FetchRecentProviderSessions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ImportAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ClientHeartbeat(_)
+        | SessionInboundMessage::RegisterPushToken { .. } => None,
+        SessionInboundMessage::ClearAgentAttention { request_id, .. }
+        | SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::ValidateBranch(payload) => Some(&payload.request_id),
