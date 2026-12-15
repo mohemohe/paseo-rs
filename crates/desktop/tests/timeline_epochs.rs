@@ -27,8 +27,8 @@ use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, Brid
 use paseo_desktop::state::{ConnectionStatus, TimelineEntry, TimelineKind};
 use paseo_desktop::timeline;
 use paseo_protocol::{
-    AgentCreateFields, AgentCreateRequest, AgentSessionConfig, OptionalNullable,
-    SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
+    AgentCreateFields, AgentCreateRequest, AgentSessionConfig, AgentTimelineRetirement,
+    OptionalNullable, SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
     WorkspaceCreateSource,
 };
 use serde_json::{Value, json};
@@ -140,6 +140,9 @@ struct Script {
     answered: Vec<(String, Option<u64>)>,
     /// Replaces the rows of `host` at these seqs.
     host_rows: BTreeMap<u64, Value>,
+    /// The host's retirement operations and provider segment boundary.
+    retirements: Vec<AgentTimelineRetirement>,
+    active_segment_start_seq: Option<u64>,
     /// Holds every daemon frame containing one of these texts instead of forwarding it.
     hold_containing: Vec<String>,
 }
@@ -169,6 +172,7 @@ impl HostTimeline {
         cursor: Option<&(String, u64)>,
         limit: u64,
         rows: &BTreeMap<u64, Value>,
+        retirements: &[AgentTimelineRetirement],
     ) -> Value {
         let stale = cursor.is_some_and(|(epoch, _)| *epoch != self.epoch);
         let gap = !stale
@@ -187,6 +191,12 @@ impl HostTimeline {
         let mut carried = Vec::new();
         let mut entries = Vec::new();
         for seq in start..=end {
+            if retirements
+                .iter()
+                .any(|cut| (cut.retire_from_seq..=cut.seq).contains(&seq))
+            {
+                continue;
+            }
             match rows.get(&seq) {
                 Some(row) if row["seqStart"].as_u64().is_some_and(|anchor| anchor < seq) => {
                     if row["seqStart"]
@@ -202,6 +212,11 @@ impl HostTimeline {
         }
         carried.append(&mut entries);
         let entries = carried;
+        let retirements: Vec<_> = retirements
+            .iter()
+            .filter(|cut| (start..=end).contains(&cut.seq))
+            .collect();
+        let empty = entries.is_empty() && retirements.is_empty();
         let cursor_at = |seq: u64| json!({ "epoch": self.epoch, "seq": seq });
         json!({
             "direction": direction,
@@ -210,11 +225,12 @@ impl HostTimeline {
             "staleCursor": stale,
             "gap": gap,
             "window": { "minSeq": self.first, "maxSeq": self.last, "nextSeq": self.last + 1 },
-            "startCursor": if entries.is_empty() { Value::Null } else { cursor_at(start) },
-            "endCursor": if entries.is_empty() { Value::Null } else { cursor_at(end) },
+            "startCursor": if empty { Value::Null } else { cursor_at(start) },
+            "endCursor": if empty { Value::Null } else { cursor_at(end) },
             "hasOlder": start > self.first,
             "hasNewer": end < self.last,
             "entries": entries,
+            "retirements": retirements,
             "error": null
         })
     }
@@ -529,7 +545,16 @@ fn relay_daemon_to_client(
                 .as_str()
                 .and_then(|id| script.timeline_requests.get(id).cloned());
             let (direction, cursor, limit) = request.expect("a recorded timeline request");
-            let page = host.page(&direction, cursor.as_ref(), limit, &script.host_rows);
+            let page = host.page(
+                &direction,
+                cursor.as_ref(),
+                limit,
+                &script.host_rows,
+                &script.retirements,
+            );
+            if let Some(start) = script.active_segment_start_seq {
+                payload["activeSegmentStartSeq"] = json!(start);
+            }
             if let (Some(payload), Value::Object(page)) = (payload.as_object_mut(), page) {
                 payload.extend(page);
             }
@@ -2042,6 +2067,171 @@ fn set_host_end(harness: &Harness, last: u64) {
             last,
         });
     });
+}
+
+fn live_rewind(agent_id: &str, seq: u64, retire_from_seq: u64) -> Value {
+    json!({
+        "type": "agent.timeline.rewind",
+        "payload": { "agentId": agent_id, "epoch": "epoch-a", "seq": seq, "retireFromSeq": retire_from_seq }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_rewind_retires_anchors_once_and_a_gap_reloads_the_tail() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let harness = Harness::start(&fake, false, Duration::from_secs(5)).await;
+    let agent_id = harness.create_agent().await;
+    set_host_end(&harness, 5);
+    harness.relay.edit(|script| {
+        let mut tool = timeline_row(2, "");
+        tool["item"] = tool_call_item("completed");
+        tool["seqEnd"] = json!(5);
+        tool["sourceSeqRanges"] = json!([
+            {"startSeq":2, "endSeq":2}, {"startSeq":5, "endSeq":5}
+        ]);
+        script.host_rows.insert(2, tool.clone());
+        script.host_rows.insert(5, tool);
+        let mut prompt = timeline_row(4, "");
+        prompt["item"] = json!({
+            "type":"user_message", "text":"rewind me", "messageId":"public", "clientMessageId":"local"
+        });
+        script.host_rows.insert(4, prompt);
+    });
+    harness.command(BridgeCommand::SelectAgent {
+        agent_id: agent_id.clone(),
+    });
+    let BridgeEvent::AgentTimelineHistory { entries, .. } = harness
+        .wait_for("initial history", |event| {
+            history_ids(event, &agent_id).is_some()
+        })
+    else {
+        unreachable!()
+    };
+    let mut rows = Vec::new();
+    timeline::merge_history(&mut rows, entries);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3].message_id.as_deref(), Some("public"));
+    assert_eq!(rows[3].client_message_id.as_deref(), Some("local"));
+    rows.push(TimelineEntry {
+        id: "pending".into(),
+        kind: TimelineKind::User,
+        ..Default::default()
+    });
+    harness.relay.edit(|script| script.answered.clear());
+
+    harness.relay.inject_event(live_rewind(&agent_id, 6, 4));
+    let BridgeEvent::AgentTimelineRewind { epoch, seq, retire_from_seq, .. } = harness.wait_for("ordered rewind", |event| {
+        matches!(event, BridgeEvent::AgentTimelineRewind { agent_id: id, .. } if *id == agent_id)
+    }) else { unreachable!() };
+    assert_eq!((epoch.as_str(), seq, retire_from_seq), ("epoch-a", 6, 4));
+    timeline::apply_rewind(&mut rows, &epoch, seq, retire_from_seq);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1].position.as_ref().unwrap().seq_end, 5);
+    assert_eq!(rows[2].body, "host row 3");
+    assert_eq!(rows[3].id, "pending");
+
+    // The next live row is a barrier for duplicate delivery on the same connection.
+    harness.relay.inject_event(live_rewind(&agent_id, 6, 4));
+    harness
+        .relay
+        .inject_event(live_timeline_row(&agent_id, 7, assistant_item("next")));
+    harness.wait_for("row after duplicate", |event| {
+        assert!(!matches!(event, BridgeEvent::AgentTimelineRewind { .. }));
+        assert!(!is_reset(event, &agent_id));
+        live_entry(event, &agent_id).is_some_and(|entry| entry.body == "next")
+    });
+    set_host_end(&harness, 10);
+    harness.relay.edit(|script| {
+        assert!(
+            script.answered.is_empty(),
+            "contiguous rewind needs no read"
+        );
+        script.host_rows.clear();
+        script.retirements.push(AgentTimelineRetirement {
+            seq: 9,
+            retire_from_seq: 2,
+        });
+    });
+    // No event for 8. The rewind cannot be applied to this incomplete timeline.
+    harness.relay.inject_event(live_rewind(&agent_id, 9, 2));
+    let history = harness.wait_for("tail after rewind gap", |event| {
+        assert!(!matches!(event, BridgeEvent::AgentTimelineRewind { .. }));
+        history_ids(event, &agent_id).is_some()
+    });
+    assert_eq!(history_seqs(&history, &agent_id), Some(vec![1, 10]));
+    harness
+        .relay
+        .edit(|script| assert_eq!(script.answered, vec![("tail".to_owned(), None)]));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_only_page_removes_rows_and_advances_the_cursor() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let harness = Harness::start(&fake, false, Duration::from_secs(5)).await;
+    let agent_id = harness.create_agent().await;
+    let select = || {
+        harness.command(BridgeCommand::SelectAgent {
+            agent_id: agent_id.clone(),
+        });
+        harness.wait_for("history", |event| {
+            assert!(!is_reset(event, &agent_id));
+            history_ids(event, &agent_id).is_some()
+        })
+    };
+    set_host_end(&harness, 4);
+    harness.relay.edit(|script| {
+        for seq in 1..=4 {
+            let mut row = timeline_row(seq, &format!("host row {seq}"));
+            row["item"]["messageId"] = json!(format!("message-{seq}"));
+            script.host_rows.insert(seq, row);
+        }
+    });
+    let BridgeEvent::AgentTimelineHistory { entries, .. } = select() else {
+        unreachable!()
+    };
+    let mut rows = Vec::new();
+    timeline::merge_history(&mut rows, entries);
+    harness.command(BridgeCommand::DeselectAgent);
+    set_host_end(&harness, 5);
+    let cut = AgentTimelineRetirement {
+        seq: 5,
+        retire_from_seq: 3,
+    };
+    harness.relay.edit(|script| {
+        script.answered.clear();
+        script.retirements.push(cut);
+        script.active_segment_start_seq = Some(1);
+    });
+    let BridgeEvent::AgentTimelineHistory {
+        entries,
+        retirements,
+        active_segment_start_seq,
+        ..
+    } = select()
+    else {
+        unreachable!()
+    };
+    assert_eq!(active_segment_start_seq, Some(1));
+    assert_eq!(retirements, [cut]);
+    assert!(entries.is_empty());
+    for cut in retirements {
+        timeline::apply_rewind(&mut rows, "epoch-a", cut.seq, cut.retire_from_seq);
+    }
+    timeline::merge_history(&mut rows, entries);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].body, "host row 2");
+
+    harness.command(BridgeCommand::DeselectAgent);
+    set_host_end(&harness, 6);
+    assert_eq!(history_seqs(&select(), &agent_id), Some(vec![6]));
+    harness.relay.edit(|script| {
+        assert_eq!(
+            script.answered,
+            vec![("after".to_owned(), Some(4)), ("after".to_owned(), Some(5))]
+        )
+    });
+    harness.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -67,7 +67,7 @@ fn projected_history_and_replayed_stream_events_carry_turn_metrics() {
              "item":{"type":"assistant_message","text":"answer","messageId":"m"},"turnMetrics":metrics}
         ]
     })).unwrap();
-    let history = timeline_page_history(page, vec![]);
+    let history = timeline_page_history(page, TimelineHistory::default());
     let mut rows = history
         .rows
         .into_iter()

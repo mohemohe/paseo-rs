@@ -100,6 +100,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.restart_deadline = None;
                 }
                 state.fail_pending_fork();
+                state.fail_pending_rewinds();
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
                 state.permission_responses.clear();
@@ -124,12 +125,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         match event {
             BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
+                supports_rewind,
                 agent_history_search,
                 archived_agents_filter,
                 server_id,
                 endpoint,
             } => {
                 state.connect_layout(&server_id, &endpoint);
+                state.supports_rewind = supports_rewind;
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
             }
@@ -214,6 +217,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     composer::ensure_draft_controls(state);
                 } else if let Some(reason) = disconnected_reason {
                     state.fail_pending_fork();
+                    state.fail_pending_rewinds();
                     composer::fail_in_flight(state, &reason);
                     state.fail_in_flight_plugin_requests(&format!(
                         "The daemon connection was lost before a response arrived: {reason}"
@@ -329,7 +333,28 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     .or_default()
                     .failed(older_request);
             }
+            BridgeEvent::RewindFinished { agent_id, result } => {
+                state.finish_rewind(&agent_id, result, tx);
+            }
+            BridgeEvent::AgentTimelineRewind {
+                agent_id,
+                epoch,
+                seq,
+                retire_from_seq,
+            } => {
+                state.apply_timeline_retirements(
+                    &agent_id,
+                    &epoch,
+                    &[paseo_protocol::AgentTimelineRetirement {
+                        seq,
+                        retire_from_seq,
+                    }],
+                );
+            }
             BridgeEvent::AgentTimelineHistory {
+                epoch,
+                retirements,
+                active_segment_start_seq,
                 agent_id,
                 entries,
                 start_cursor,
@@ -341,6 +366,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if !page.finish(older_request, start_cursor, has_older) {
                     continue;
                 }
+                // A delayed older page must not reopen prompts from a previous segment.
+                page.active_segment_start_seq =
+                    page.active_segment_start_seq.max(active_segment_start_seq);
                 // Automatic anchoring skips both offset zero and active scrolling.
                 // A gap can be inside the timeline, so hold the first visible message.
                 if older_request.is_some()
@@ -354,6 +382,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     && state.child_timeline().is_none()
                 {
                     tx.keep_on_screen(key);
+                }
+                if let Some(epoch) = epoch {
+                    state.apply_timeline_retirements(&agent_id, &epoch, &retirements);
                 }
                 composer::load_message_thumbnails(state, &entries);
                 let prompts = entries.iter().any(|entry| entry.kind == TimelineKind::User);

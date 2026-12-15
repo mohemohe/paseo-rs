@@ -1,4 +1,4 @@
-//! The footer's fork menu and provider-reported turn metrics.
+//! Prompt and footer actions and provider-reported turn metrics.
 
 use paseo_protocol::{AgentMetric, AgentMetricTone};
 use rune::{Align, El, Icon, Tx, col, el, icon, row, text};
@@ -93,6 +93,74 @@ pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>
         }
     }
     menu.build(&theme::kit(t.dark), layer)
+}
+
+pub(super) fn rewind_menu(
+    state: &State,
+    entry: &crate::state::TimelineEntry,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    use paseo_protocol::AgentRewindMode;
+    const REWIND: &str = "このメッセージに巻き戻す";
+
+    let modes = state.rewind_modes(entry);
+    if modes.is_empty() {
+        return None;
+    }
+    let key = format!("timeline-entry-{}-rewind", entry.id);
+    let open = matches!(&state.turn_overlay, TurnOverlay::Rewind(active) if active == &entry.id);
+    let pending = state
+        .pending_rewinds
+        .get(&state.selected_agent)
+        .map(|request| request.mode);
+    let mut button = trigger(key.clone(), REWIND, &icons::ROTATE_CCW_CLOCK, open, t);
+    if pending.is_some() {
+        button = button.disabled(true).opacity(0.5);
+    } else {
+        let id = entry.id.clone();
+        button = button.on_press(move |state: &mut State| {
+            state.turn_overlay = if open {
+                TurnOverlay::Closed
+            } else {
+                TurnOverlay::Rewind(id.clone())
+            };
+        });
+        if !open {
+            button = button.help(REWIND).help_above().help_delay(0.25);
+        }
+    }
+    let mut menu = Menu::new(format!("{key}-menu"))
+        .label(REWIND)
+        .trigger(button)
+        .open(open)
+        .min_width(248.0)
+        .placement(Placement::BottomEnd)
+        .on_close(|state: &mut State| {
+            if !state.pending_rewinds.contains_key(&state.selected_agent) {
+                state.turn_overlay.dismiss();
+            }
+        });
+    if open {
+        menu = menu.item(MenuItem::new("この操作は元に戻せません").disabled(true));
+        for mode in modes {
+            let (suffix, label) = match mode {
+                AgentRewindMode::Conversation => ("conversation", "会話を巻き戻す"),
+                AgentRewindMode::Files => ("files", "ファイルを巻き戻す"),
+                AgentRewindMode::Both => ("both", "会話とファイルを巻き戻す"),
+            };
+            let id = entry.id.clone();
+            let mut item = MenuItem::new(label)
+                .key(format!("{key}-{suffix}"))
+                .disabled(pending.is_some())
+                .on_select(move |state: &mut State| state.rewind_prompt(&id, mode));
+            if pending == Some(mode) {
+                item = item.lead(synced_loader(metrics::ICON_SM, t.foreground));
+            }
+            menu = menu.item(item);
+        }
+    }
+    Some(menu.build(&theme::kit(t.dark), layer))
 }
 
 pub(super) fn stats_button(

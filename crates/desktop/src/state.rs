@@ -28,6 +28,7 @@ use crate::timeline;
 
 mod fork;
 mod navigation;
+mod rewind;
 mod setup;
 pub(crate) mod turn_overlay;
 mod workspace_layout;
@@ -94,6 +95,9 @@ pub struct AgentSession {
     pub provider: String,
     pub status: AgentStatus,
     pub timeline: Vec<TimelineEntry>,
+    pub supports_rewind_conversation: bool,
+    pub supports_rewind_files: bool,
+    pub supports_rewind_both: bool,
     pub pending_permissions: PendingPermissions,
     /// Upstream `requiresAttention`: an unread finish, error or permission notification.
     pub requires_attention: bool,
@@ -1147,6 +1151,9 @@ impl TimelineViewport {
 
 #[derive(Default)]
 pub(crate) struct TimelinePage {
+    pub(crate) active_segment_start_seq: Option<u64>,
+    // A page requested before a rewind can arrive after the live operation.
+    retirements: BTreeMap<(String, u64), u64>,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
     pub older_request: Option<u64>,
@@ -1165,6 +1172,14 @@ pub(crate) struct TimelinePage {
 }
 
 impl TimelinePage {
+    fn retired(&self, entry: &TimelineEntry) -> bool {
+        entry.position.as_ref().is_some_and(|at| {
+            self.retirements
+                .iter()
+                .any(|((epoch, seq), from)| at.retired_by(epoch, *seq, *from))
+        })
+    }
+
     fn trimmed(&mut self, cursor: Option<AgentTimelineCursor>) {
         if let Some(cursor) = cursor {
             self.advance_tail(cursor);
@@ -1354,6 +1369,8 @@ pub struct State {
     pub(crate) timeline_copy: crate::view::session::CopyFeedback,
     pub(crate) turn_overlay: turn_overlay::TurnOverlay,
     pub(crate) pending_fork: Option<PendingFork>,
+    pub(crate) supports_rewind: bool,
+    pub(crate) pending_rewinds: BTreeMap<String, rewind::PendingRewind>,
     /// Completions that raced the first page or the agent directory.
     pending_metrics: std::collections::VecDeque<(String, String, Vec<AgentMetric>)>,
     /// Same-epoch replacement tails may lack live metrics. Keep them by cursor until the page arrives.
@@ -1698,6 +1715,8 @@ impl Default for State {
             timeline_copy: Default::default(),
             turn_overlay: Default::default(),
             pending_fork: None,
+            supports_rewind: false,
+            pending_rewinds: BTreeMap::new(),
             pending_metrics: Default::default(),
             replaced_metrics: Default::default(),
             elapsed_second: 0,
@@ -2548,6 +2567,45 @@ impl State {
         }
     }
 
+    pub(crate) fn apply_timeline_retirements(
+        &mut self,
+        agent_id: &str,
+        epoch: &str,
+        cuts: &[paseo_protocol::AgentTimelineRetirement],
+    ) {
+        let page = self.timeline_pages.entry(agent_id.to_owned()).or_default();
+        if page
+            .start_cursor
+            .as_ref()
+            .is_some_and(|at| at.epoch != epoch)
+        {
+            return;
+        }
+        let mut new = Vec::new();
+        for cut in cuts {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                page.retirements.entry((epoch.to_owned(), cut.seq))
+            {
+                slot.insert(cut.retire_from_seq);
+                new.push(*cut);
+            }
+        }
+        if new.is_empty() {
+            return;
+        }
+        page.prompts.clear();
+        page.prompt_request = None;
+        page.jump = None;
+        page.outline.reset();
+        page.viewport.set(None);
+        self.find.history_reset(agent_id);
+        if let Some(rows) = self.agent_timeline_mut(agent_id) {
+            for cut in new {
+                timeline::apply_rewind(rows, epoch, cut.seq, cut.retire_from_seq);
+            }
+        }
+    }
+
     /// Merges bridge-produced historical rows (in timeline order) into the rows already present
     /// (see [`timeline::merge_history`]). Returns true when they belong to the selected agent.
     pub(crate) fn merge_live_agent_history(
@@ -2556,6 +2614,9 @@ impl State {
         mut entries: Vec<TimelineEntry>,
         prepend: bool,
     ) -> bool {
+        if let Some(page) = self.timeline_pages.get(agent_id) {
+            entries.retain(|entry| !page.retired(entry));
+        }
         // A replacement tail can be shorter than the window the user paged in.
         // Consume each cursor only when its page arrives, preferring persisted data.
         if let Some(saved) = self.replaced_metrics.get_mut(agent_id) {
@@ -2617,16 +2678,18 @@ impl State {
         }
         timeline::retain_after(rows, keep_epoch, keep_after);
         self.find.history_reset(agent_id);
-        let mut outline = self
-            .timeline_pages
-            .remove(agent_id)
-            .unwrap_or_default()
-            .outline;
+        let TimelinePage {
+            mut outline,
+            mut retirements,
+            ..
+        } = self.timeline_pages.remove(agent_id).unwrap_or_default();
+        retirements.retain(|(epoch, _), _| Some(epoch.as_str()) == keep_epoch);
         outline.reset();
         self.timeline_pages.insert(
             agent_id.to_owned(),
             TimelinePage {
                 outline,
+                retirements,
                 load: TimelineLoad::Loading,
                 ..Default::default()
             },
@@ -2646,11 +2709,11 @@ impl State {
     /// [`timeline::apply_live_row`]). Returns true when it belongs to the selected agent and the
     /// caller can update the visible viewport.
     pub(crate) fn append_live_agent_entry(&mut self, agent_id: &str, entry: TimelineEntry) -> bool {
-        let retention = self
-            .timeline_pages
-            .get(agent_id)
-            .map(|p| p.retention)
-            .unwrap_or_default();
+        let page = self.timeline_pages.get(agent_id);
+        if page.is_some_and(|page| page.retired(&entry)) {
+            return false;
+        }
+        let retention = page.map(|p| p.retention).unwrap_or_default();
         let Some(rows) = self.agent_timeline_mut(agent_id) else {
             return false;
         };
