@@ -184,7 +184,7 @@ fn diagram_support_distinguishes_source_fallback() {
 
 #[test]
 fn markdown_reply_snapshot() {
-    use std::{fs, path::Path};
+    use std::fs;
     let mut spec = crate::spec();
     // A taller viewport keeps all six headings and the nested list in the snapshot.
     spec.size = (1280.0, 1140.0);
@@ -232,7 +232,7 @@ fn markdown_reply_snapshot() {
         }
         panic!("markdown-reply: {error}");
     }
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/markdown-reply.png");
+    let golden = crate::test_paths::manifest_dir().join("tests/golden/markdown-reply.png");
     let bytes = fs::read(out).unwrap();
     let (w, h, actual) = rune::image::png_rgba_bytes(&bytes).unwrap();
     assert_eq!((w, h), (1280, 1140));

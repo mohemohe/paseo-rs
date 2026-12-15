@@ -18,6 +18,7 @@ use crate::{editors, icons, sidebar_labels};
 
 #[derive(Default)]
 pub(crate) struct RowActions {
+    pub(crate) archived_agents_filter: bool,
     pub(crate) labels: bool,
     pub(crate) pinning: bool,
     mark_unread: bool,

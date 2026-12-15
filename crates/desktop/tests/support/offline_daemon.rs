@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use paseo_daemon::integrations::OfflineCommitMessageGenerator;
 use paseo_daemon::{ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations};
 
 struct NoClaudeLogin;
@@ -24,6 +25,9 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 pub fn integrations() -> DaemonIntegrations {
     DaemonIntegrations {
         gh_program: PathBuf::from("/nonexistent/paseo-desktop-tests/gh"),
+        commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
+        ssh_program: PathBuf::from("/nonexistent/paseo-desktop-tests/ssh"),
+        glab_program: PathBuf::from("/nonexistent/paseo-desktop-tests/glab"),
         claude_usage: Arc::new(NoClaudeLogin),
         ..DaemonIntegrations::default()
     }

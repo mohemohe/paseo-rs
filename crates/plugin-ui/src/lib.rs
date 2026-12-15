@@ -27,3 +27,7 @@ pub use types::{
     PluginAgentUpdate, PluginClientHost, PluginContributions, PluginIcon, PluginUiDiagnostic,
     PluginUiDiagnosticKind, PluginUiEvent, RpcInvocation, WorkspacePanelContribution,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

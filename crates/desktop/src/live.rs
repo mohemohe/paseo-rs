@@ -70,7 +70,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
 /// blocks rendering on network, agent, daemon, or plugin work.
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
-        return false;
+        return sidebar_actions::poll_history(state, tx);
     }
     let mut changed = composer::drain_picked_files(state);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
@@ -122,10 +122,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         match event {
             BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
+                agent_history_search,
+                archived_agents_filter,
                 server_id,
                 endpoint,
             } => {
                 state.connect_layout(&server_id, &endpoint);
+                state.history_controls.search_supported = agent_history_search;
+                state.row_actions.archived_agents_filter = archived_agents_filter;
             }
             BridgeEvent::ServerInfo(info) => crate::state::apply_server_info(state, info),
             BridgeEvent::DaemonRestart(result) => {
@@ -206,6 +210,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
                 composer::select_pending_agent(state);
+                sidebar_actions::reconcile_history_open(state, None);
                 composer::ensure_draft_controls(state);
                 state.notify_plugin_workspace();
             }
@@ -228,11 +233,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::WorkspaceCreateFailed { message } => {
                 sidebar_actions::workspace_create_failed(state, message);
             }
-            BridgeEvent::History { entries } => {
-                sidebar_actions::finish_history(state, Ok(entries));
-            }
-            BridgeEvent::HistoryFailed { message } => {
-                sidebar_actions::finish_history(state, Err(message));
+            BridgeEvent::History {
+                request_id,
+                entries,
+                next,
+            } => sidebar_actions::finish_history(state, &request_id, entries, next),
+            BridgeEvent::HistoryFailed {
+                request_id,
+                message,
+            } => sidebar_actions::history_failed(state, &request_id, message),
+            BridgeEvent::HistoryRefreshed { request_id } => {
+                sidebar_actions::reconcile_history_open(state, Some(&request_id))
             }
             BridgeEvent::UsageReports { reports } => {
                 state.usage_reports = reports;
@@ -240,6 +251,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::UsageFailed { message } => {
                 state.usage_error = Some(message);
+            }
+            BridgeEvent::CommitDiff { request_id, result } => {
+                crate::commit::receive(state, &request_id, result);
             }
             BridgeEvent::GitActionFinished {
                 workspace_id,
@@ -501,6 +515,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= poll_editors(state, tx);
+    // Apply queued directory updates before expiring pending history opens.
+    changed |= sidebar_actions::poll_history(state, tx);
     // Rune's stick_bottom follows only while pinned. Sending and the down button
     // explicitly re-arm it; incoming history or live chunks never force a jump.
     changed |= state.poll_navigation(tx);

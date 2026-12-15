@@ -1,3 +1,6 @@
+#[path = "support/binary.rs"]
+mod binary;
+
 use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Stdio, time::Duration};
@@ -35,7 +38,7 @@ async fn setup(script: &str) -> (TempDir, DaemonHandle, String) {
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_paseo-rs"));
+    let mut cmd = Command::new(binary::paseo_rs());
     cmd.arg("--home")
         .arg(home)
         .args(args)

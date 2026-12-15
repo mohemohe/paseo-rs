@@ -6,18 +6,18 @@
 //! `messages.wire-compat.test.ts`, `tests/validation/ws-outbound.test.ts` and
 //! `tests/validation/evolvability.test.ts` (v0.20.3) unless noted.
 
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use paseo_protocol::*;
 use serde_json::{Value, json};
 
 /// The shared agent snapshot fixture in its canonical (re-encoded) form, so
 /// frames embedding it round-trip byte-for-byte.
 fn snapshot_fixture() -> Value {
-    let path = format!(
-        "{}/../../tests/fixtures/protocol/agent_snapshot.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+    let path = test_paths::manifest_dir().join("../../tests/fixtures/protocol/agent_snapshot.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let snapshot: AgentSnapshot = serde_json::from_str(&text).expect("agent snapshot fixture");
     serde_json::to_value(snapshot).expect("agent snapshot encodes")
 }
@@ -58,10 +58,8 @@ fn assert_outbound_roundtrip(message: Value) -> SessionOutboundMessage {
 }
 
 fn action_fixture(name: &str) -> Value {
-    let path = format!(
-        "{}/../../tests/fixtures/protocol/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path =
+        test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}.json"));
     serde_json::from_str(&std::fs::read_to_string(path).expect(name)).expect(name)
 }
 
@@ -1456,4 +1454,58 @@ fn workspace_directory_optional_counts_and_removals() {
     }))
     .unwrap();
     assert!(removal.removed_workspace_ids.is_empty());
+}
+
+#[test]
+fn agent_delete_metadata_and_history_frames() {
+    for frame in [
+        json!({"type":"delete_agent_request","requestId":"r","agentId":"a"}),
+        json!({"type":"agent.metadata.update.request","requestId":"r","agentId":"a",
+            "patch":{"issue":null,"details":{"tags":["bug"]}}}),
+        json!({"type":"fetch_agent_history_request","requestId":"r"}),
+        json!({"type":"fetch_agent_history_request","requestId":"r","filter":{"workspaceId":"w"},
+            "search":"bug","sort":[{"key":"updated_at","direction":"desc"}],
+            "page":{"limit":200,"cursor":"next"}}),
+    ] {
+        assert_eq!(request_id(&assert_inbound_roundtrip(frame)), Some("r"));
+    }
+    assert_outbound_roundtrip(json!({"type":"agent_deleted","payload":{"agentId":"a","requestId":"r"}}));
+    for payload in [
+        json!({"agentId":"a","requestId":"r","accepted":true,"metadata":{"issue":42},"error":null}),
+        json!({"agentId":"a","requestId":"r","accepted":false,"metadata":null,"error":"missing"}),
+    ] {
+        assert_outbound_roundtrip(json!({"type":"agent.metadata.update.response","payload":payload}));
+    }
+    let mut payload = json!({"requestId":"r","entries":[],
+        "pageInfo":{"nextCursor":null,"prevCursor":null,"hasMore":false}});
+    assert_outbound_roundtrip(json!({"type":"fetch_agent_history_response","payload":payload}));
+    payload["pageInfo"]["totalCount"] = json!(0);
+    payload["searchTruncated"] = json!(false);
+    assert_outbound_roundtrip(json!({"type":"fetch_agent_history_response","payload":payload}));
+}
+
+#[test]
+fn archived_directory_filters_and_sort_0211() {
+    for tag in ["fetch_agents_request", "fetch_agent_history_request"] {
+        assert_inbound_roundtrip(json!({"type":tag,"requestId":"r",
+            "filter":{"archivedOnly":true,"excludeSubagents":false},
+            "sort":[{"key":"archived_at","direction":"desc"}]}));
+    }
+}
+
+#[test]
+fn agent_history_rejects_invalid_pages_and_null_options() {
+    for fields in [
+        json!({"page":{"limit":0}}),
+        json!({"page":{"limit":201}}),
+        json!({"page":{"limit":1,"cursor":""}}),
+        json!({"search":null}),
+        json!({"filter":{"archivedOnly":null}}),
+        json!({"filter":{"excludeSubagents":null}}),
+    ] {
+        let mut frame = fields;
+        frame["type"] = json!("fetch_agent_history_request");
+        frame["requestId"] = json!("r");
+        assert!(decode_ws_inbound(&session(frame).to_string()).is_err());
+    }
 }

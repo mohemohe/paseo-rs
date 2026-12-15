@@ -154,3 +154,9 @@ frames, plus `workspace_create_with_agent.json`, are derived from Paseo 0.20.3
 (`8fab148489763598fcc7fbf32ec7c0b035861592`), `packages/protocol/src/messages.ts`
 and `workspace-labels.ts`. IDs, names, error strings and chat history content are
 illustrative. Both branches of `WorkspaceLabelUpdateSchema` are included.
+
+The checkout refresh, switch branch, merge, merge from base, diff get,
+stash save/pop/list and workspace base branch set request/response pairs
+follow Paseo v0.20.3 `packages/protocol/src/messages.ts` at the same
+`8fab1484` revision. Paths, IDs, diff contents and errors are illustrative.
+The optional commit `paths` extension is tested separately in Rust.

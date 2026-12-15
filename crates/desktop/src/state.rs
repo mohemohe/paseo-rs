@@ -136,7 +136,7 @@ pub enum WorkspaceKind {
 }
 
 /// The git facts the header's git actions read from the descriptor and checkout status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitSummary {
     pub is_dirty: bool,
     /// Commits the upstream branch does not have (`aheadOfOrigin`); none without an upstream.
@@ -145,6 +145,11 @@ pub struct GitSummary {
     pub behind: Option<u64>,
     /// Commits ahead of the base branch (`aheadBehind.ahead`).
     pub ahead_of_base: u64,
+    pub behind_of_base: u64,
+    /// Exact ref from checkout status, with the legacy display ref as fallback.
+    pub base_ref: Option<String>,
+    pub on_base: bool,
+    pub can_merge_locally: bool,
     /// The checkout has an origin remote (`remoteUrl`).
     pub has_remote: bool,
     pub is_paseo_owned_worktree: bool,
@@ -393,6 +398,38 @@ pub enum GitAction {
     Push,
     /// `checkout_pull_request`, then `checkout_push_request` once the pull succeeded.
     PullAndPush,
+    UpdateFromBase,
+    MergeLocally,
+    Refresh,
+}
+
+/// Fully specified operation, captured before handing control to the bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitRequest {
+    Commit {
+        message: Option<String>,
+        paths: Option<Vec<String>>,
+    },
+    Pull,
+    Push,
+    PullAndPush,
+    UpdateFromBase(String),
+    MergeLocally(String),
+    Refresh,
+}
+
+impl GitRequest {
+    pub fn action(&self) -> GitAction {
+        match self {
+            Self::Commit { .. } => GitAction::Commit,
+            Self::Pull => GitAction::Pull,
+            Self::Push => GitAction::Push,
+            Self::PullAndPush => GitAction::PullAndPush,
+            Self::UpdateFromBase(_) => GitAction::UpdateFromBase,
+            Self::MergeLocally(_) => GitAction::MergeLocally,
+            Self::Refresh => GitAction::Refresh,
+        }
+    }
 }
 
 impl GitAction {
@@ -402,6 +439,9 @@ impl GitAction {
             Self::Pull => "pull",
             Self::Push => "push",
             Self::PullAndPush => "pull-and-push",
+            Self::UpdateFromBase => "update-from-base",
+            Self::MergeLocally => "merge-locally",
+            Self::Refresh => "refresh",
         }
     }
 
@@ -412,6 +452,9 @@ impl GitAction {
             Self::Pull => "プル",
             Self::Push => "プッシュ",
             Self::PullAndPush => "プルしてプッシュ",
+            Self::UpdateFromBase => "ベースから更新",
+            Self::MergeLocally => "ローカルでマージ",
+            Self::Refresh => "更新",
         }
     }
 
@@ -421,6 +464,9 @@ impl GitAction {
             Self::Pull => "プル中...",
             Self::Push => "プッシュ中...",
             Self::PullAndPush => "プルしてプッシュ中...",
+            Self::UpdateFromBase => "更新中...",
+            Self::MergeLocally => "マージ中...",
+            Self::Refresh => "更新中...",
         }
     }
 
@@ -430,6 +476,9 @@ impl GitAction {
             Self::Pull => "プルしました",
             Self::Push => "プッシュしました",
             Self::PullAndPush => "プルしてプッシュしました",
+            Self::UpdateFromBase => "更新しました",
+            Self::MergeLocally => "マージしました",
+            Self::Refresh => "更新しました",
         }
     }
 
@@ -439,6 +488,9 @@ impl GitAction {
             Self::Pull => "プルに失敗しました",
             Self::Push => "プッシュに失敗しました",
             Self::PullAndPush => "プルしてプッシュに失敗しました",
+            Self::UpdateFromBase => "ベースからの更新に失敗しました",
+            Self::MergeLocally => "マージに失敗しました",
+            Self::Refresh => "更新に失敗しました",
         }
     }
 }
@@ -507,9 +559,10 @@ pub struct EditorTarget {
     pub label: String,
 }
 
-/// One row of the 履歴 list: an agent, archived or not (`fetch_agents` with archived).
+/// One row of the 履歴 list: an agent, archived or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
+    pub has_workspace_placement: bool,
     pub agent_id: String,
     pub workspace_id: Option<String>,
     pub title: String,
@@ -519,7 +572,7 @@ pub struct HistoryEntry {
     pub archived: bool,
     /// Where the agent ran.
     pub cwd: String,
-    /// When it last changed, for display.
+    /// Original updatedAt, including its time zone.
     pub updated: String,
 }
 
@@ -531,6 +584,40 @@ pub enum HistoryState {
     Loading,
     Loaded(Vec<HistoryEntry>),
     Failed(String),
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryControls {
+    pub search_supported: bool,
+    pub scene_now_ms: Option<i64>,
+    pub query: TextEdit,
+    pub due: Option<std::time::Instant>,
+    pub request: Option<String>,
+    pub next: Option<String>,
+    pub offset_minutes: i64,
+    pub archived_workspace: Option<String>,
+    pub archived_request: Option<String>,
+    pub archived: HistoryState,
+    pub reopening: Option<HistoryOpen>,
+}
+
+pub(crate) enum HistoryPhase {
+    Restoring {
+        workspace_id: String,
+        acknowledged: bool,
+    },
+    Refreshing,
+    AwaitingUpsert(String),
+    Refreshed,
+}
+
+pub(crate) struct HistoryOpen {
+    pub phase: HistoryPhase,
+    pub has_workspace_placement: bool,
+    pub request_id: String,
+    pub agent_id: String,
+
+    pub deadline: std::time::Instant,
 }
 
 /// The 検索 quick switcher (upstream command center) while it is open.
@@ -887,9 +974,13 @@ pub enum MockOutgoingAction {
     },
     /// プロジェクトを追加: the live app asks for a folder first.
     AddProjectRequested,
+    CommitDiffRequested {
+        cwd: String,
+        request_id: String,
+    },
     GitActionRequested {
         workspace_id: String,
-        action: GitAction,
+        request: GitRequest,
     },
     OpenInEditorRequested {
         editor_id: String,
@@ -1175,6 +1266,8 @@ pub struct State {
     pub usage_error: Option<String>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
+    pub(crate) commit_dialog: Option<crate::commit::DialogState>,
+    pub(crate) commit_message: TextEdit,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
     pub server_info: Option<ServerInfoView>,
@@ -1197,6 +1290,7 @@ pub struct State {
     pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
     next_timeline_request: u64,
     pub(crate) find: crate::find::Find,
+    pub(crate) history_controls: HistoryControls,
     /// The 検索 overlay, while open.
     pub command_center: Option<CommandCenter>,
     /// Sent prompt bodies measured taller than the preview limit.
@@ -1502,6 +1596,8 @@ impl Default for State {
             usage_reports: mock_usage_reports(),
             usage_error: None,
             git_actions: BTreeMap::new(),
+            commit_dialog: None,
+            commit_message: TextEdit::new(""),
             editors: mock_editors(),
             server_info: None,
             host_name: TextEdit::new(""),
@@ -1520,6 +1616,7 @@ impl Default for State {
             timeline_pages: BTreeMap::new(),
             next_timeline_request: 0,
             find: Default::default(),
+            history_controls: Default::default(),
             command_center: None,
             overflowing_prompts: BTreeSet::new(),
             timeline_expanded: BTreeSet::new(),
@@ -1593,9 +1690,11 @@ impl State {
         self.usage_reports.clear();
         self.usage_error = None;
         self.git_actions.clear();
+        crate::commit::close(self);
         self.history = HistoryState::NotLoaded;
         self.timeline_pages.clear();
         self.find = Default::default();
+        self.history_controls = Default::default();
         self.command_center = None;
         self.compose.reset_for_live();
     }
@@ -1615,11 +1714,22 @@ impl State {
                 page.load = TimelineLoad::Idle;
             }
         }
+        crate::commit::close(self);
         self.pin_pending.clear();
         if self.creating_workspace.take().is_some() {
             self.visible_error = Some(VisibleError {
                 title: "ワークスペースを作成できませんでした".to_owned(),
                 message: format!("The daemon connection was lost: {reason}"),
+            });
+        }
+        self.history_controls.request = None;
+        self.history_controls.due = None;
+        self.history_controls.archived_request = None;
+        self.history_controls.archived_workspace = None;
+        if self.history_controls.reopening.take().is_some() {
+            self.visible_error = Some(VisibleError {
+                title: "エージェントを開けませんでした".into(),
+                message: reason.to_owned(),
             });
         }
         if matches!(self.history, HistoryState::Loading) {
@@ -2441,6 +2551,12 @@ impl State {
             .filter(move |editor| editor.id != "xcode" || xcode)
     }
 
+    pub(crate) fn host_supports(&self, feature: &str) -> bool {
+        self.server_info
+            .as_ref()
+            .is_some_and(|server| server.features.contains(feature))
+    }
+
     pub fn selected_workspace(&self) -> Option<&Workspace> {
         self.workspaces
             .iter()
@@ -3033,6 +3149,7 @@ fn entry(
 /// clearing the agent selection when the workspace has no agents. Selecting the workspace that
 /// is already selected keeps its agent and active tab.
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
+    state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
         state.layout.explicit = true;
         if workspace_id == state.selected_workspace {
@@ -3056,6 +3173,7 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
 
 /// Selects an agent session after verifying that it belongs to its workspace.
 pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str) {
+    state.history_controls.reopening = None;
     let exists = state
         .workspaces
         .iter()
@@ -3574,6 +3692,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     }
     state.server_info = Some(info);
     if changed_host {
+        crate::commit::close(state);
         state.confirm_restart = false;
         state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
         state.host_providers = None;
@@ -3653,6 +3772,7 @@ pub(crate) fn request_host_providers(state: &mut State) {
 /// `/settings` route redirects to `general` on desktop.
 pub(crate) fn open_settings(state: &mut State) {
     state.confirm_restart = false;
+    state.history_controls.reopening = None;
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
     state.page = Page::Settings;
@@ -3706,10 +3826,12 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
     state.confirm_restart = false;
+    state.history_controls.reopening = None;
     state.page = Page::Workspace;
 }
 
 fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
+    state.history_controls.reopening = None;
     state.open_menu = None;
     if state.selected_workspace().is_none() {
         return;
@@ -3760,6 +3882,7 @@ pub(crate) fn open_plugin_panel_tab(state: &mut State, plugin_id: &str, panel_id
 
 /// Activates one of the selected workspace's non-agent tabs.
 pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
+    state.history_controls.reopening = None;
     if state
         .selected_workspace_tabs()
         .contains(&WorkspaceTabSlot::Other(tab.clone()))

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"stash_pop_response","payload":{"cwd":"/repo","success":true,"error":null,"requestId":"req-stash_pop"}}}

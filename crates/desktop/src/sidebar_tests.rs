@@ -7,8 +7,8 @@ use crate::bridge::BridgeCommand;
 use crate::sidebar_actions::{self, CommandResult};
 use crate::sidebar_model::{StatusBucket, effective_status, sidebar_groups};
 use crate::state::{
-    ActiveTab, ConnectionStatus, GitAction, GitActionStatus, HistoryState, MockOutgoingAction,
-    Page, SettingsSection, State, WorkspaceTab,
+    ActiveTab, ConnectionStatus, GitAction, GitActionStatus, GitRequest, HistoryState,
+    MockOutgoingAction, Page, SettingsSection, State, WorkspaceTab,
 };
 use crate::view;
 
@@ -124,6 +124,33 @@ fn mock_sidebar_groups_like_the_screenshot() {
         .find(|workspace| workspace.id == "ws-plugins")
         .unwrap();
     assert_eq!(effective_status(running), StatusBucket::Running);
+}
+
+#[test]
+fn pr_press_opens_only_https_without_selecting_the_workspace() {
+    for scheme in ["https", "http"] {
+        let mut state = State::default();
+        let url = format!("{scheme}://gitlab.example/org/repo/-/merge_requests/7");
+        let workspace = state
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == "ws-awayuki-spec")
+            .unwrap();
+        workspace.pull_request.as_mut().unwrap().url = url.clone();
+        let selected = state.selected_workspace.clone();
+        assert_ne!(selected, "ws-awayuki-spec");
+        let mut rt = runtime(state);
+        rt.click("workspace-ws-awayuki-spec-pr");
+        assert_eq!(rt.state.selected_workspace, selected);
+        if scheme == "https" {
+            assert_eq!(
+                rt.state.outgoing_actions,
+                [MockOutgoingAction::ExternalUrlRequested { url }]
+            );
+        } else {
+            assert!(rt.state.outgoing_actions.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -334,14 +361,408 @@ fn history_lists_agents_including_archived_ones() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
     rt.click("sidebar-history");
-    assert!(matches!(
-        received.try_recv(),
-        Ok(BridgeCommand::FetchHistory)
-    ));
+    let Ok(BridgeCommand::FetchHistoryPage(payload)) = received.try_recv() else {
+        panic!("history request")
+    };
     assert_eq!(rt.state.history, HistoryState::Loading);
-    rt.update(|state, _| sidebar_actions::finish_history(state, Err("boom".to_owned())));
+    rt.update(|state, _| {
+        sidebar_actions::history_failed(state, &payload.request_id, "boom".into())
+    });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("history-error").is_some());
+}
+
+fn history_fixture(id: &str) -> crate::state::HistoryEntry {
+    crate::state::HistoryEntry {
+        has_workspace_placement: false,
+        agent_id: id.into(),
+        title: id.into(),
+        workspace_id: None,
+        provider: "Claude Code".into(),
+        status_label: "クローズ".into(),
+        archived: true,
+        cwd: "/repo".into(),
+        updated: "2026-12-01T00:00:00Z".into(),
+    }
+}
+
+#[test]
+fn history_search_input_schedules_one_debounced_read() {
+    let (mut state, received) = live_state();
+    state.history_controls.search_supported = true;
+    let mut rt = runtime(state);
+    rt.click("sidebar-history");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::FetchHistoryPage(_))
+    ));
+    rt.click("history-search");
+    type_text(&mut rt, "abc");
+    assert_eq!(rt.state.history_controls.query.text, "abc");
+    assert!(rt.state.history_controls.due.is_some());
+    assert!(received.try_recv().is_err());
+}
+
+#[test]
+fn history_search_drops_stale_and_appends_unique_rows() {
+    let (mut state, received) = live_state();
+    sidebar_actions::open_history(&mut state);
+    let Ok(BridgeCommand::FetchHistoryPage(first)) = received.try_recv() else {
+        panic!()
+    };
+    let mut tx = rune::Tx::default();
+    state.history_controls.query = rune::TextEdit::new("  review  ");
+    sidebar_actions::history_changed(&mut state, &mut tx);
+    assert!(!sidebar_actions::poll_history(&mut state, &mut tx));
+    sidebar_actions::finish_history(
+        &mut state,
+        &first.request_id,
+        vec![history_fixture("old")],
+        Some("old".into()),
+    );
+    assert_eq!(state.history, HistoryState::Loading);
+    state.history_controls.due = Some(std::time::Instant::now());
+    assert!(sidebar_actions::poll_history(&mut state, &mut tx));
+    let Ok(BridgeCommand::FetchHistoryPage(search)) = received.try_recv() else {
+        panic!()
+    };
+    assert_eq!(search.search.as_deref(), Some("review"));
+    assert!(search.cursor.is_none());
+    sidebar_actions::history_failed(&mut state, &first.request_id, "stale".into());
+    sidebar_actions::finish_history(
+        &mut state,
+        &search.request_id,
+        vec![history_fixture("a")],
+        Some("cursor".into()),
+    );
+    let mut rt = runtime(state);
+    rt.click("history-more");
+    let Ok(BridgeCommand::FetchHistoryPage(more)) = received.try_recv() else {
+        panic!()
+    };
+    assert_eq!(more.search, search.search);
+    assert_eq!(more.cursor.as_deref(), Some("cursor"));
+    rt.update(|s, _| {
+        sidebar_actions::finish_history(
+            s,
+            &more.request_id,
+            vec![history_fixture("a"), history_fixture("b")],
+            None,
+        )
+    });
+    rt.frame(0.01);
+    assert_eq!(
+        rt.state.history,
+        HistoryState::Loaded(vec![history_fixture("a"), history_fixture("b")])
+    );
+    assert!(rt.find("history-more").is_none());
+}
+
+#[test]
+fn history_workspace_submenu_hidden_without_filter_support() {
+    let (state, _) = live_state();
+    let mut rt = runtime(state);
+    rt.click("workspace-menu-button");
+    assert!(rt.find("workspace-menu-focus").is_some());
+    assert!(rt.find("workspace-menu-archived").is_none());
+}
+
+#[test]
+fn history_workspace_submenu_requests_and_reopens_archived_agent() {
+    let (mut state, received) = live_state();
+    state.row_actions.archived_agents_filter = true;
+    let mut rt = runtime(state);
+    rt.click("workspace-menu-button");
+    rt.click("workspace-menu-archived");
+    let Ok(BridgeCommand::FetchHistoryPage(query)) = received.try_recv() else {
+        panic!("workspace history request")
+    };
+    assert_eq!(query.workspace_id.as_deref(), Some("ws-paseo"));
+    rt.update(|state, _| {
+        sidebar_actions::finish_history(
+            state,
+            &query.request_id,
+            vec![history_fixture("old")],
+            None,
+        );
+    });
+    rt.frame(0.01);
+    rt.click("workspace-archived-old");
+    let Ok(BridgeCommand::RefreshHistoryAgent {
+        request_id,
+        agent_id,
+    }) = received.try_recv()
+    else {
+        panic!("refresh request")
+    };
+    assert_eq!(agent_id, "old");
+    rt.update(|state, _| sidebar_actions::history_failed(state, &request_id, "failed".into()));
+    assert_eq!(rt.state.visible_error.as_ref().unwrap().message, "failed");
+    assert!(rt.state.history_controls.reopening.is_none());
+}
+
+#[test]
+fn history_unlisted_active_agent_does_not_refresh() {
+    let (mut state, received) = live_state();
+    state.page = Page::History;
+    let mut entry = history_fixture("unlisted");
+    entry.archived = false;
+    state.history = HistoryState::Loaded(vec![entry]);
+    let mut rt = runtime(state);
+    rt.click("history-entry-unlisted");
+    assert!(received.try_recv().is_err());
+    assert!(rt.state.history_controls.reopening.is_none());
+    assert_eq!(rt.state.page, Page::History);
+    let notice = rt.state.visible_error.as_ref().unwrap();
+    assert!(notice.message.contains("サイドバー"));
+}
+
+#[test]
+fn history_restores_workspace_before_refresh_in_either_event_order() {
+    use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+    for ack_first in [true, false] {
+        let (mut state, received) = live_state();
+        state.page = Page::History;
+        let mut workspace = state.workspaces.remove(0);
+        let agent = workspace.agents.remove(0);
+        let mut entry = history_fixture(&agent.id);
+        entry.workspace_id = Some(workspace.id.clone());
+        entry.has_workspace_placement = true;
+        state.history = HistoryState::Loaded(vec![entry]);
+        sidebar_actions::open_history_entry(&mut state, &agent.id, true);
+        assert!(
+            matches!(received.try_recv(), Ok(BridgeCommand::WorkspaceAction(
+            WorkspaceAction::Undo {workspace_id}
+        )) if workspace_id == workspace.id)
+        );
+        let event = WorkspaceActionEvent::Undone {
+            workspace_id: workspace.id.clone(),
+            error: None,
+        };
+        if ack_first {
+            crate::sidebar_archive::handle(&mut state, event.clone());
+        }
+        assert!(received.try_recv().is_err());
+        state.workspaces.push(workspace);
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        if !ack_first {
+            assert!(received.try_recv().is_err());
+            crate::sidebar_archive::handle(&mut state, event);
+        }
+        let Ok(BridgeCommand::RefreshHistoryAgent {
+            request_id,
+            agent_id,
+        }) = received.try_recv()
+        else {
+            panic!("expected agent refresh after restore");
+        };
+        assert_eq!(agent.id, agent_id);
+        sidebar_actions::reconcile_history_open(&mut state, Some(&request_id));
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        assert!(state.history_controls.reopening.is_some());
+        state.workspaces.last_mut().unwrap().agents.push(agent);
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        assert_eq!(state.page, Page::Workspace);
+        assert_eq!(state.selected_agent, agent_id);
+        assert!(state.history_controls.reopening.is_none());
+    }
+}
+
+#[test]
+fn history_archived_workspace_without_undo_has_distinct_notice() {
+    let (mut state, received) = live_state();
+    state.page = Page::History;
+    state.row_actions.undo = false;
+    let mut entry = history_fixture("old");
+    entry.workspace_id = Some("archived".into());
+    entry.has_workspace_placement = true;
+    state.history = HistoryState::Loaded(vec![entry]);
+    sidebar_actions::open_history_entry(&mut state, "old", true);
+    assert!(received.try_recv().is_err());
+    assert!(
+        state
+            .visible_error
+            .unwrap()
+            .message
+            .contains("アーカイブされています")
+    );
+}
+
+#[test]
+fn history_navigation_cancels_late_selection() {
+    for navigate in [
+        crate::state::open_settings as fn(&mut State),
+        |s| sidebar_actions::open_workspace(s, "ws-plugins"),
+        |s| crate::state::select_agent(s, "ws-paseo", "agent-review"),
+        sidebar_actions::open_history,
+    ] {
+        let (mut state, received) = live_state();
+        state.page = Page::History;
+        let target = state.workspaces[0].agents[0].id.clone();
+        sidebar_actions::open_history_entry(&mut state, &target, true);
+        let Ok(BridgeCommand::RefreshHistoryAgent { request_id, .. }) = received.try_recv() else {
+            panic!("expected refresh");
+        };
+        navigate(&mut state);
+        let before = (
+            state.page,
+            state.selected_workspace.clone(),
+            state.selected_agent.clone(),
+        );
+        assert!(state.history_controls.reopening.is_none());
+        sidebar_actions::reconcile_history_open(&mut state, Some(&request_id));
+        sidebar_actions::reconcile_history_open(&mut state, None);
+        assert_eq!(
+            before,
+            (state.page, state.selected_workspace, state.selected_agent)
+        );
+    }
+}
+
+#[test]
+fn history_detached_click_shows_notice_without_refresh() {
+    let (mut state, received) = live_state();
+    state.page = Page::History;
+    let mut entry = history_fixture("detached");
+    entry.workspace_id = Some("removed".into());
+    state.history = HistoryState::Loaded(vec![entry]);
+    let mut rt = runtime(state);
+    rt.click("history-entry-detached");
+    assert!(received.try_recv().is_err());
+    assert_history_workspace_missing(&rt.state);
+}
+
+fn assert_history_workspace_missing(state: &State) {
+    assert_eq!(state.page, Page::History);
+    assert!(state.history_controls.reopening.is_none());
+    assert_eq!(
+        state.visible_error.as_ref().unwrap().message,
+        "このエージェントのワークスペースが見つからないため開けません"
+    );
+}
+
+#[test]
+fn history_detached_refresh_ends_on_next_directory_or_timeout() {
+    for timeout in [false, true] {
+        let (mut state, _received) = live_state();
+        state.page = Page::History;
+        state.history = HistoryState::Loaded(vec![history_fixture("detached")]);
+        let mut rt = runtime(state);
+        rt.click("history-entry-detached");
+        rt.update(|state, tx| {
+            let id = state
+                .history_controls
+                .reopening
+                .as_ref()
+                .unwrap()
+                .request_id
+                .clone();
+            sidebar_actions::reconcile_history_open(state, None);
+            sidebar_actions::reconcile_history_open(state, Some(&id));
+            assert!(state.history_controls.reopening.is_some());
+            if timeout {
+                state.history_controls.reopening.as_mut().unwrap().deadline =
+                    std::time::Instant::now();
+                assert!(sidebar_actions::poll_history(state, tx));
+            } else {
+                sidebar_actions::reconcile_history_open(state, None);
+            }
+        });
+        assert_history_workspace_missing(&rt.state);
+    }
+}
+
+#[test]
+fn legacy_history_hides_search() {
+    let (state, _received) = live_state();
+    let mut rt = runtime(state);
+    rt.click("sidebar-history");
+    assert!(rt.find("history-search").is_none());
+}
+
+#[test]
+fn missing_history_upsert_preserves_refresh_error() {
+    for timeout in [false, true] {
+        let (mut state, _received) = live_state();
+        state.page = Page::History;
+        state.history = HistoryState::Loaded(vec![history_fixture("reopen")]);
+        sidebar_actions::open_history_entry(&mut state, "reopen", true);
+        let id = state
+            .history_controls
+            .reopening
+            .as_ref()
+            .unwrap()
+            .request_id
+            .clone();
+        sidebar_actions::history_failed(&mut state, &id, "lacks persistence".into());
+        assert!(state.visible_error.is_none());
+        if timeout {
+            state.history_controls.reopening.as_mut().unwrap().deadline = std::time::Instant::now();
+            assert!(sidebar_actions::poll_history(
+                &mut state,
+                &mut rune::Tx::default()
+            ));
+        } else {
+            sidebar_actions::reconcile_history_open(&mut state, None);
+        }
+        assert!(state.history_controls.reopening.is_none());
+        assert_eq!(state.visible_error.unwrap().message, "lacks persistence");
+    }
+}
+
+#[test]
+fn history_archived_click_waits_for_refresh_and_directory() {
+    use crate::bridge::BridgeEvent;
+    for (ack_first, lacks) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut state, received) = live_state();
+        let (sender, events) = std::sync::mpsc::channel();
+        state.bridge_events = Some(events);
+        state.page = Page::History;
+        state.history = HistoryState::Loaded(vec![history_fixture("reopen")]);
+        let mut workspaces = state.workspaces.clone();
+        let mut agent = workspaces
+            .iter()
+            .flat_map(|w| &w.agents)
+            .next()
+            .unwrap()
+            .clone();
+        agent.id = "reopen".into();
+        workspaces[0].agents.push(agent);
+        let mut rt = runtime(state);
+        rt.click("history-entry-reopen");
+        let Ok(BridgeCommand::RefreshHistoryAgent {
+            request_id,
+            agent_id,
+        }) = received.try_recv()
+        else {
+            panic!()
+        };
+        assert_eq!(agent_id, "reopen");
+        let mut replies = [
+            if lacks {
+                BridgeEvent::HistoryFailed {
+                    request_id,
+                    message: "Agent reopen cannot be refreshed because it lacks persistence".into(),
+                }
+            } else {
+                BridgeEvent::HistoryRefreshed { request_id }
+            },
+            BridgeEvent::Directory { workspaces },
+        ];
+        if !ack_first {
+            replies.reverse();
+        }
+        for reply in replies {
+            assert_eq!(rt.state.page, Page::History);
+            sender.send(reply).unwrap();
+            rt.update(|state, tx| {
+                crate::live::poll(state, 0.0, tx);
+            });
+        }
+        assert_eq!(rt.state.page, Page::Workspace);
+        assert_eq!(rt.state.selected_agent, "reopen");
+        assert!(rt.state.visible_error.is_none());
+    }
 }
 
 #[test]
@@ -518,7 +939,7 @@ fn git_split_button_runs_the_primary_action_and_menu_actions() {
             .outgoing_actions
             .contains(&MockOutgoingAction::GitActionRequested {
                 workspace_id: "ws-paseo".to_owned(),
-                action: GitAction::Push,
+                request: GitRequest::Push,
             })
     );
     assert_eq!(
@@ -551,11 +972,11 @@ fn git_split_button_runs_the_primary_action_and_menu_actions() {
         Ok(BridgeCommand::GitAction {
             workspace_id,
             cwd,
-            action,
+            request,
         }) => {
             assert_eq!(workspace_id, "ws-paseo");
             assert_eq!(cwd, "/workspaces/awayuki-desktop");
-            assert_eq!(action, GitAction::Push);
+            assert_eq!(request, GitRequest::Push);
         }
         other => panic!("expected a git command, got {other:?}"),
     }
@@ -626,9 +1047,9 @@ fn primary_git_action_follows_upstream_policy() {
         has_remote: true,
         ..GitSummary::default()
     };
-    // No checkout, or nothing to do: no split button.
+    // No checkout, or nothing to do: no primary action.
     assert_eq!(primary(None), None);
-    assert_eq!(primary(Some(tracked)), None);
+    assert_eq!(primary(Some(tracked.clone())), None);
     // No remote: nothing to pull or push even with local commits.
     assert_eq!(
         primary(Some(GitSummary {
@@ -640,7 +1061,7 @@ fn primary_git_action_follows_upstream_policy() {
     assert_eq!(
         primary(Some(GitSummary {
             ahead: Some(1),
-            ..tracked
+            ..tracked.clone()
         })),
         Some(GitAction::Push)
     );
@@ -648,7 +1069,7 @@ fn primary_git_action_follows_upstream_policy() {
         primary(Some(GitSummary {
             ahead: Some(1),
             behind: Some(2),
-            ..tracked
+            ..tracked.clone()
         })),
         Some(GitAction::Pull)
     );
@@ -656,7 +1077,7 @@ fn primary_git_action_follows_upstream_policy() {
         primary(Some(GitSummary {
             is_dirty: true,
             behind: Some(2),
-            ..tracked
+            ..tracked.clone()
         })),
         Some(GitAction::Commit)
     );
@@ -673,7 +1094,7 @@ fn primary_git_action_follows_upstream_policy() {
     let behind_and_ahead = GitSummary {
         ahead: Some(1),
         behind: Some(1),
-        ..tracked
+        ..tracked.clone()
     };
     assert_eq!(
         sidebar_actions::git_action_unavailable(&behind_and_ahead, GitAction::Push),
@@ -708,10 +1129,10 @@ fn git_sync_remotes_are_independent() {
         }),
         ..Default::default()
     };
-    assert_eq!(git_primary_for(tracked), Some(GitAction::Push));
+    assert_eq!(git_primary_for(tracked.clone()), Some(GitAction::Push));
     let diverged = GitSummary {
         behind: Some(1),
-        ..tracked
+        ..tracked.clone()
     };
     assert_eq!(
         git_action_unavailable(&diverged, GitAction::PullAndPush),
@@ -722,14 +1143,20 @@ fn git_sync_remotes_are_independent() {
         let ahead = GitSummary {
             has_remote: true,
             sync_remotes: Some(GitSyncRemotes { pull, push: !pull }),
-            ..tracked
+            ..tracked.clone()
         };
         let both = GitSummary {
             behind: Some(1),
-            ..ahead
+            ..ahead.clone()
         };
-        assert_eq!(git_primary_for(ahead), (!pull).then_some(GitAction::Push));
-        assert_eq!(git_primary_for(both), pull.then_some(GitAction::Pull));
+        assert_eq!(
+            git_primary_for(ahead.clone()),
+            (!pull).then_some(GitAction::Push)
+        );
+        assert_eq!(
+            git_primary_for(both.clone()),
+            pull.then_some(GitAction::Pull)
+        );
         assert_eq!(
             git_action_unavailable(&ahead, GitAction::Push).is_some(),
             pull
@@ -753,7 +1180,7 @@ fn git_deleted_upstream_only_republishes_owned_worktrees_ahead_of_base() {
         has_remote: true,
         ..Default::default()
     };
-    assert_eq!(git_primary_for(gone), None);
+    assert_eq!(git_primary_for(gone.clone()), None);
     assert_eq!(
         sidebar_actions::git_action_unavailable(&gone, GitAction::Push),
         Some("このブランチが追跡しているブランチが存在しないため、プッシュは利用できません")
@@ -763,7 +1190,7 @@ fn git_deleted_upstream_only_republishes_owned_worktrees_ahead_of_base() {
         ahead: None,
         ..gone
     };
-    assert_eq!(git_primary_for(owned), Some(GitAction::Push));
+    assert_eq!(git_primary_for(owned.clone()), Some(GitAction::Push));
     assert_eq!(
         git_primary_for(GitSummary {
             ahead_of_base: 0,
@@ -783,12 +1210,12 @@ fn git_first_push_fallback_requires_remote_and_first_push_support() {
         has_remote: true,
         ..Default::default()
     };
-    assert_eq!(git_primary_for(first), None);
+    assert_eq!(git_primary_for(first.clone()), None);
     let supported = GitSummary {
         has_first_push_remote: true,
         ..first
     };
-    assert_eq!(git_primary_for(supported), Some(GitAction::Push));
+    assert_eq!(git_primary_for(supported.clone()), Some(GitAction::Push));
     assert_eq!(
         git_primary_for(GitSummary {
             has_remote: false,
@@ -1371,4 +1798,332 @@ fn usage_long_report_list_scrolls_below_options() {
     rt.frame(0.0);
     assert_eq!(rt.scroll_at_bottom("usage-report-scroll"), Some(true));
     assert_eq!(rt.find("usage-remaining"), Some(options));
+}
+
+fn git_workspace(features: &[&str]) -> State {
+    let mut state = State::default();
+    state.workspaces[0].git = Some(Default::default());
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: features
+            .iter()
+            .map(|feature| (*feature).to_owned())
+            .collect(),
+        ..Default::default()
+    });
+    state
+}
+
+#[test]
+fn git_menu_without_primary_gates_refresh_and_expires_mock_success() {
+    for supported in [false, true] {
+        let mut rt = runtime(git_workspace(if supported {
+            &["checkoutRefresh"]
+        } else {
+            &[]
+        }));
+        rt.poll = crate::spec().poll;
+        assert!(rt.find("changes-primary-cta").is_none());
+        rt.click("changes-primary-cta-caret");
+        assert!(rt.find("changes-menu-pull").is_some());
+        assert_eq!(rt.find("changes-menu-refresh").is_some(), supported);
+        if supported {
+            rt.click("changes-menu-refresh");
+            assert!(matches!(
+                rt.state.outgoing_actions.last(),
+                Some(MockOutgoingAction::GitActionRequested {
+                    request: GitRequest::Refresh,
+                    ..
+                })
+            ));
+            rt.frame(0.01);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("更新しました"))
+            );
+            rt.frame(0.5);
+            assert!(rt.state.git_actions.contains_key("ws-paseo"));
+            rt.frame(0.6);
+            assert!(rt.state.git_actions.is_empty());
+            assert!(rt.find("changes-primary-cta").is_none());
+            assert!(rt.find("changes-primary-cta-caret").is_some());
+        }
+    }
+}
+
+#[test]
+fn git_menu_uses_base_counts_and_disallows_dirty_or_same_branch_merges() {
+    use crate::sidebar_actions::git_action_unavailable;
+    use crate::state::GitSummary;
+    let base = "refs/remotes/origin/main";
+    let mut git = GitSummary {
+        can_merge_locally: true,
+        ahead_of_base: 1,
+        behind_of_base: 2,
+        ..Default::default()
+    };
+    for action in [GitAction::MergeLocally, GitAction::UpdateFromBase] {
+        assert!(git_action_unavailable(&git, action).is_some());
+    }
+    git.base_ref = Some(base.to_owned());
+    for action in [GitAction::MergeLocally, GitAction::UpdateFromBase] {
+        assert_eq!(git_action_unavailable(&git, action), None);
+        git.is_dirty = true;
+        assert!(git_action_unavailable(&git, action).is_some());
+        git.is_dirty = false;
+        git.on_base = true;
+        assert!(git_action_unavailable(&git, action).is_some());
+        git.on_base = false;
+    }
+    assert_eq!(git_primary_for(git.clone()), Some(GitAction::MergeLocally));
+    git.ahead_of_base = 0;
+    assert_eq!(
+        git_primary_for(git.clone()),
+        Some(GitAction::UpdateFromBase)
+    );
+    git.behind_of_base = 0;
+    assert_eq!(git_primary_for(git.clone()), None);
+    git.ahead_of_base = 2;
+    git.behind_of_base = 1;
+    for request in [
+        GitRequest::MergeLocally(base.into()),
+        GitRequest::UpdateFromBase(base.into()),
+    ] {
+        let mut state = git_workspace(&[]);
+        state.workspaces[0].git = Some(git.clone());
+        let mut rt = runtime(state);
+        rt.click("changes-primary-cta-caret");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("mainから更新"))
+        );
+        rt.click(&format!("changes-menu-{}", request.action().key()));
+        assert_eq!(
+            rt.state.outgoing_actions.last(),
+            Some(&MockOutgoingAction::GitActionRequested {
+                workspace_id: "ws-paseo".into(),
+                request,
+            })
+        );
+    }
+}
+
+fn open_commit(selectable: bool, menu: bool) -> Runtime<State> {
+    let mut state = git_workspace(if selectable {
+        &["checkoutCommitPaths"]
+    } else {
+        &[]
+    });
+    state.workspaces[0].git.as_mut().unwrap().is_dirty = true;
+    let mut rt = runtime(state);
+    if menu {
+        rt.click("changes-primary-cta-caret");
+        rt.click("changes-menu-commit");
+    } else {
+        rt.click("changes-primary-cta");
+    }
+    assert!(rt.find("commit-loading").is_some());
+    assert_eq!(rt.state.outgoing_actions.len(), 1);
+    rt
+}
+
+fn answer_diff(rt: &mut Runtime<State>) {
+    use crate::bridge::BridgeEvent;
+    use crate::bridge_sidebar::SidebarRequests;
+    use paseo_protocol::SessionInboundMessage;
+    use serde_json::json;
+    let Some(MockOutgoingAction::CommitDiffRequested { request_id, cwd }) =
+        rt.state.outgoing_actions.last()
+    else {
+        panic!("expected a diff read");
+    };
+    let mut requests = SidebarRequests::default();
+    let request = requests.commit_diff_request(cwd.clone(), request_id.clone());
+    assert!(
+        matches!(request, SessionInboundMessage::CheckoutDiffGet(payload)
+        if payload.cwd == *cwd && payload.compare.mode == paseo_protocol::checkout::CheckoutDiffMode::Uncommitted)
+    );
+    let response = serde_json::from_value(json!({
+        "type":"checkout.diff.get.response",
+        "payload":{"cwd":cwd,"requestId":request_id,"error":null,"diffTooLarge":true,"files":[
+            {"path":"src/main.rs","status":"too_large","isNew":false,"isDeleted":false,"additions":7,"deletions":3,"hunks":[]},
+            {"path":"CHANGELOG.md","status":"binary","isNew":true,"isDeleted":false,"additions":4,"deletions":0,"hunks":[]}
+        ]}
+    })).unwrap();
+    let BridgeEvent::CommitDiff { request_id, result } =
+        requests.observe(&response).unwrap().events.pop().unwrap()
+    else {
+        panic!("expected a diff reply");
+    };
+    rt.update(|state, _| crate::commit::receive(state, &request_id, result));
+    rt.frame(0.02);
+}
+
+#[test]
+fn commit_dialog_selects_paths_and_trims_multiline_message() {
+    let mut rt = open_commit(true, false);
+    answer_diff(&mut rt);
+    for label in ["src/main.rs", "M", "+7", "−3", "CHANGELOG.md", "A"] {
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some(label)),
+            "{label}"
+        );
+    }
+    rt.click("commit-select-all");
+    rt.click("commit-submit");
+    assert_eq!(rt.state.outgoing_actions.len(), 1);
+    rt.click("commit-select-all");
+    rt.click("commit-file-1");
+    rt.click("commit-message");
+    type_text(&mut rt, "  Title");
+    press(&mut rt, Key::Enter);
+    type_text(&mut rt, "Body  ");
+    rt.click("commit-submit");
+    assert!(rt.state.commit_dialog.is_none());
+    assert_eq!(
+        rt.state.outgoing_actions.last(),
+        Some(&MockOutgoingAction::GitActionRequested {
+            workspace_id: "ws-paseo".into(),
+            request: GitRequest::Commit {
+                message: Some("Title\nBody".into()),
+                paths: Some(vec!["src/main.rs".into()])
+            },
+        })
+    );
+}
+
+#[test]
+fn commit_all_omits_blank_message_and_only_omits_paths_on_legacy_hosts() {
+    for selectable in [true, false] {
+        let mut rt = open_commit(selectable, true);
+        answer_diff(&mut rt);
+        assert_eq!(rt.find("commit-file-0").is_some(), selectable);
+        assert_eq!(rt.find("commit-all-note").is_some(), !selectable);
+        rt.click("commit-message");
+        type_text(&mut rt, "  ");
+        rt.click("commit-submit");
+        assert!(matches!(
+            rt.state.outgoing_actions.last(),
+            Some(MockOutgoingAction::GitActionRequested {
+                request: GitRequest::Commit {
+                    message: None,
+                    paths
+                },
+                ..
+            }) if *paths == selectable.then(|| vec!["src/main.rs".into(), "CHANGELOG.md".into()])
+        ));
+    }
+}
+
+#[test]
+fn commit_cancel_ignores_late_diff_and_shows_current_failure() {
+    let mut rt = open_commit(true, false);
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.commit_dialog.is_none());
+    rt.click("changes-primary-cta");
+    rt.update(|state, _| crate::commit::receive(state, "mock-diff-0", Ok(vec![])));
+    rt.frame(0.02);
+    assert!(rt.find("commit-loading").is_some());
+    rt.update(|state, _| crate::commit::receive(state, "mock-diff-1", Err("failed".into())));
+    rt.frame(0.02);
+    assert!(rt.find("commit-error").is_some());
+    rt.click("commit-cancel");
+    assert!(rt.state.commit_dialog.is_none());
+    assert_eq!(rt.state.outgoing_actions.len(), 2);
+}
+
+#[test]
+fn live_commit_waits_for_the_matching_response_and_blocks_repeat_submits() {
+    use crate::bridge::BridgeEvent;
+    let (mut state, received) = live_state();
+    let (events, incoming) = std::sync::mpsc::channel();
+    state.server_info = git_workspace(&["checkoutCommitPaths"]).server_info;
+    state.bridge_events = Some(incoming);
+    state.workspaces[0].git.as_mut().unwrap().is_dirty = true;
+    let mut rt = runtime(state);
+    rt.click("changes-primary-cta");
+    let BridgeCommand::CommitDiff { cwd, request_id } = received.try_recv().unwrap() else {
+        panic!("commit must read the diff first");
+    };
+    assert_eq!(cwd, "/workspaces/awayuki-desktop");
+    events
+        .send(BridgeEvent::CommitDiff {
+            request_id,
+            result: Ok(vec![
+                crate::commit::File::from(&paseo_protocol::checkout::ParsedDiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: Some("old.rs".into()),
+                    is_new: false,
+                    is_deleted: false,
+                    additions: 1.0,
+                    deletions: 2.0,
+                    hunks: vec![],
+                    status: None,
+                }),
+                crate::commit::File {
+                    path: "other".into(),
+                    old_path: None,
+                    marker: 'M',
+                    additions: 0,
+                    deletions: 0,
+                    selected: true,
+                },
+            ]),
+        })
+        .unwrap();
+    let poll = |rt: &mut Runtime<State>| {
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.02);
+    };
+    poll(&mut rt);
+    rt.click("commit-file-1");
+    rt.click("commit-message");
+    type_text(&mut rt, "draft");
+    let expected = GitRequest::Commit {
+        message: Some("draft".into()),
+        paths: Some(vec!["old.rs".into(), "src/lib.rs".into()]),
+    };
+    rt.click("commit-submit");
+    assert!(
+        matches!(received.try_recv(), Ok(BridgeCommand::GitAction {request,..}) if request == expected)
+    );
+    assert!(sidebar_actions::git_pending(&rt.state, "ws-paseo"));
+    rt.click("commit-submit");
+    assert!(received.try_recv().is_err());
+    events
+        .send(BridgeEvent::GitActionFinished {
+            workspace_id: "ws-paseo".into(),
+            action: GitAction::Commit,
+            error: Some("nothing to commit".into()),
+        })
+        .unwrap();
+    poll(&mut rt);
+    assert!(!sidebar_actions::git_pending(&rt.state, "ws-paseo"));
+    assert_eq!(rt.state.commit_message.text, "draft");
+    assert!(rt.find("commit-error").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("nothing to commit"))
+    );
+    rt.click("commit-submit");
+    assert!(
+        matches!(received.try_recv(), Ok(BridgeCommand::GitAction {request,..}) if request == expected)
+    );
+    assert!(rt.find("commit-error").is_none());
+    events
+        .send(BridgeEvent::GitActionFinished {
+            workspace_id: "ws-paseo".into(),
+            action: GitAction::Commit,
+            error: None,
+        })
+        .unwrap();
+    poll(&mut rt);
+    assert!(rt.state.commit_dialog.is_none());
+    assert!(rt.state.commit_message.text.is_empty());
 }

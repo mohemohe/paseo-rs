@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"stash_list_response","payload":{"cwd":"/repo","entries":[{"index":0,"message":"WIP","branch":null,"isPaseo":false}],"error":null,"requestId":"req-stash_list"}}}

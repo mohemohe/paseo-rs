@@ -11,6 +11,7 @@
 pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
+pub mod commit;
 pub mod composer;
 mod editors;
 mod file_links;
@@ -79,7 +80,10 @@ pub fn spec() -> AppSpec<State> {
     AppSpec::<State> {
         scenes: scenes::SCENES,
         on_key: Some(on_key),
-        poll: Some(poll_ui),
+        poll: Some(|state, seconds, tx| {
+            let expired = sidebar_actions::expire_git_successes(state, seconds, tx);
+            poll_ui(state, seconds, tx) || expired
+        }),
         families: (SANS_FAMILIES, "ui-monospace"),
         ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
     }
@@ -122,6 +126,13 @@ pub fn titlebar() -> Titlebar {
 /// focuses the composer (`paseo/message-input.focus`) and Escape interrupts the selected agent
 /// (`paseo/agent.interrupt`), as upstream's do.
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.commit_dialog.is_some() {
+        if event.key == Key::Escape {
+            commit::close(state);
+            return true;
+        }
+        return shortcuts::on_key(state, event, tx);
+    }
     if event.key == Key::Escape && (state.open_menu.is_some() || state.command_center.is_some()) {
         return false;
     }
@@ -195,3 +206,7 @@ mod offline_daemon;
 mod sidebar_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

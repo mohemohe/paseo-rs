@@ -598,6 +598,8 @@ fn directory_filter(include_archived: bool) -> AgentDirectoryFilter {
         project_keys: None,
         statuses: None,
         include_archived: include_archived.then_some(true),
+        archived_only: None,
+        exclude_subagents: None,
         requires_attention: None,
         thinking_option_id: OptionalNullable::Missing,
         include_internal: None,

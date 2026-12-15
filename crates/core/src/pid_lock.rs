@@ -924,7 +924,6 @@ mod tests {
     use std::collections::HashSet;
     use std::fs;
     use std::io::ErrorKind;
-    use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
@@ -1007,7 +1006,7 @@ mod tests {
 
     fn pid_fixture(name: &str) -> String {
         fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
+            crate::test_paths::manifest_dir()
                 .join("../../tests/fixtures/state/pid")
                 .join(name),
         )

@@ -54,7 +54,15 @@ async fn connect_with_hello(handle: &DaemonHandle) -> ClientWebSocket {
         } => {
             let features = payload.features.expect("server_info features");
             assert_eq!(features.get("workspaceRequestReceipts"), Some(&json!(true)));
-            assert!(!features.contains_key("creationLifecycle"));
+            for key in [
+                "creationLifecycle",
+                "entityMetadata",
+                "directorySync",
+                "agentHistorySearch",
+                "archivedAgentsFilter",
+            ] {
+                assert_eq!(features.get(key), Some(&json!(true)), "{key}");
+            }
             assert!(!features.contains_key("agentRequestReceipts"));
         }
         other => panic!("expected server_info status first, received {other:?}"),

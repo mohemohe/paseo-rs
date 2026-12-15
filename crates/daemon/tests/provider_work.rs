@@ -7,7 +7,7 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
-    DaemonIntegrations, start_daemon_with_integrations,
+    DaemonIntegrations, integrations::OfflineCommitMessageGenerator, start_daemon_with_integrations,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -32,6 +32,9 @@ async fn start(home: &Path) -> DaemonHandle {
         },
         DaemonIntegrations {
             gh_program: home.join("missing-gh"),
+            glab_program: home.join("missing-glab"),
+            ssh_program: home.join("missing-ssh"),
+            commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
             git_poll_interval: Duration::from_secs(60),
             claude_usage: Arc::new(Offline),
         },

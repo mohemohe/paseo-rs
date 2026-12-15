@@ -1,3 +1,6 @@
+#[path = "support/binary.rs"]
+mod binary;
+
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -61,7 +64,7 @@ fn write_fake_claude_config_with_env(
 }
 
 fn cli_command(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_paseo-rs"));
+    let mut command = Command::new(binary::paseo_rs());
     command
         .arg("--home")
         .arg(home)

@@ -55,11 +55,10 @@ struct PreparedImages {
     uploaded: Vec<AgentAttachment>,
 }
 
-/// How many sends, and separately how many creations, whose outcome is unknown keep their
-/// prepared images.
+/// Bound retained upload references separately for sends and creations.
 const MAX_PREPARED: usize = 8;
 
-/// The uploaded images of sends and creations not yet accepted: a resend under the same message
+/// The uploaded images of pending sends and recent creations: a resend under the same message
 /// id, or an unchanged draft sent again, carries the same uploaded references, so the host's
 /// receipt or creation fingerprint still matches the first attempt's. Images sent inline need
 /// no keeping (encoded again, they are the same), and a creation's are kept apart from the
@@ -264,13 +263,9 @@ pub(crate) async fn send_message_request(
 
 /// `agent.create.request` for a draft; the outcome names the draft so the UI can close it.
 ///
-/// Every attempt of one unchanged draft is the same creation (`request.agent_id`, upstream
-/// `draftCreationKey`): a host with `creationLifecycle` gets it as the `idempotencyKey`, so a
-/// resend resumes, answers or retries the first attempt instead of claiming the agent id again
-/// (upstream keeps an agent id claimed by the first attempt's key for good); any other host
-/// gets it as the `agentId`, so it never creates the agent twice. The initial message id and the
-/// prepared images stay the same between attempts, as the host compares each attempt with the
-/// first.
+/// In an existing workspace the composer looks for the requested agent id after a lost
+/// reply. Lifecycle hosts also get that id as the idempotency key so an unchanged resend
+/// joins or replays the same creation. Keep the initial message id and images stable too.
 pub(crate) async fn create_agent(
     client: &mut DaemonClient,
     mut request: NewAgentRequest,
@@ -281,19 +276,15 @@ pub(crate) async fn create_agent(
     let draft_id = request.draft_id.clone();
     let requested_id = request.agent_id.clone();
     let lifecycle = client.supports_creation_lifecycle();
-    let agent_id = if lifecycle {
-        None
-    } else {
-        match UuidString::new(requested_id.clone()) {
-            Ok(agent_id) => Some(agent_id),
-            Err(error) => {
-                return BridgeEvent::AgentCreateFailed {
-                    workspace_id,
-                    draft_id,
-                    message: format!("Invalid agent id {requested_id}: {error}"),
-                    agent_id_spent: true,
-                };
-            }
+    let agent_id = match UuidString::new(requested_id.clone()) {
+        Ok(agent_id) => agent_id,
+        Err(error) => {
+            return BridgeEvent::AgentCreateFailed {
+                workspace_id,
+                draft_id,
+                message: format!("Invalid agent id {requested_id}: {error}"),
+                agent_id_spent: true,
+            };
         }
     };
     let failed = |message: String| BridgeEvent::AgentCreateFailed {
@@ -329,6 +320,7 @@ pub(crate) async fn create_agent(
         setup.map(|setup| *setup),
         images,
         agent_id,
+        lifecycle,
         request_id.clone(),
     );
     let outcome = match client
@@ -386,10 +378,11 @@ pub(crate) async fn create_agent(
         Ok(_) => failed("unexpected daemon response to agent creation".to_owned()),
         Err(error) => failed(error.to_string()),
     };
-    if matches!(
-        outcome,
-        BridgeEvent::AgentCreated { .. } | BridgeEvent::ForkWorkspaceCreated { .. }
-    ) {
+    // A lifecycle reply can be lost between the bridge and the draft. Keep its uploaded
+    // references in the bounded cache so replay sends the same creation fingerprint.
+    if matches!(outcome, BridgeEvent::ForkWorkspaceCreated { .. })
+        || (!lifecycle && matches!(outcome, BridgeEvent::AgentCreated { .. }))
+    {
         lock()
             .by_creation
             .retain(|(creation_id, _)| *creation_id != requested_id);
@@ -403,7 +396,8 @@ fn creation_message(
     request: NewAgentRequest,
     setup: Option<ForkSetup>,
     images: PreparedImages,
-    agent_id: Option<UuidString>,
+    agent_id: UuidString,
+    lifecycle: bool,
     request_id: String,
 ) -> SessionInboundMessage {
     let PreparedImages {
@@ -480,7 +474,7 @@ fn creation_message(
             agent: Some(WorkspaceInitialAgent {
                 fields,
                 attachments,
-                agent_id,
+                agent_id: (!lifecycle).then_some(agent_id),
             }),
             subscribe: None,
             request_id,
@@ -495,14 +489,14 @@ fn creation_message(
         }));
     }
     SessionInboundMessage::AgentCreate(Box::new(AgentCreateRequest {
-        idempotency_key: agent_id.is_none().then_some(request.agent_id),
+        idempotency_key: lifecycle.then_some(request.agent_id),
         fields,
         workspace_id: Some(request.workspace_id),
         worktree_name: None,
         git: None,
         worktree: None,
         attachments,
-        agent_id,
+        agent_id: Some(agent_id),
         subscribe: None,
         request_id,
     }))
@@ -952,10 +946,11 @@ mod tests {
             Some(WorkspaceIsolation::Directory),
             Some(WorkspaceIsolation::Worktree),
         ] {
+            let creation_id = new_request_id();
             let request = NewAgentRequest {
                 workspace_id: "source".to_owned(),
                 draft_id: "draft:5".to_owned(),
-                agent_id: "creation-key".to_owned(),
+                agent_id: creation_id.clone(),
                 cwd: "/repo/subdirectory".to_owned(),
                 model: Some("custom".to_owned()),
                 mode_id: Some("plan".to_owned()),
@@ -988,11 +983,12 @@ mod tests {
                 request,
                 Some(setup),
                 PreparedImages::default(),
-                None,
+                UuidString::new(creation_id.clone()).unwrap(),
+                true,
                 "request".to_owned(),
             );
             let json = serde_json::to_value(message).unwrap();
-            assert_eq!(json["idempotencyKey"], "creation-key");
+            assert_eq!(json["idempotencyKey"], creation_id);
             let agent = if let Some(isolation) = isolation {
                 assert_eq!(json["type"], "workspace.create.request");
                 let source = match isolation {
@@ -1010,6 +1006,7 @@ mod tests {
                 &json["agent"]
             } else {
                 assert_eq!(json["type"], "agent.create.request");
+                assert_eq!(json["agentId"], creation_id);
                 assert_eq!(json["workspaceId"], "source");
                 &json
             };

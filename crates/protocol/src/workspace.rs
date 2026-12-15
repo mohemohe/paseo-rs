@@ -1599,3 +1599,21 @@ fn creation_subscription_requires_one_to_512_utf16_units() {
     assert_eq!(parse(&max).unwrap().idempotency_key, max);
     assert!(parse(&format!("{max}x")).is_err());
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBaseBranchSetRequestPayload {
+    pub workspace_id: String,
+    pub base_ref: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBaseBranchSetResponsePayload {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub accepted: bool,
+    pub base_ref: RequiredNullable<String>,
+    pub error: RequiredNullable<String>,
+}

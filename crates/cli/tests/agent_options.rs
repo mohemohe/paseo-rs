@@ -1,3 +1,6 @@
+#[path = "support/binary.rs"]
+mod binary;
+
 use std::{
     fs,
     path::Path,
@@ -55,7 +58,7 @@ async fn shutdown(daemon: DaemonHandle) {
 async fn cli(home: &Path, args: &[&str], exit: i32) -> Output {
     let output = timeout(
         Duration::from_secs(20),
-        Command::new(env!("CARGO_BIN_EXE_paseo-rs"))
+        Command::new(binary::paseo_rs())
             .arg("--home")
             .arg(home)
             .args(args)

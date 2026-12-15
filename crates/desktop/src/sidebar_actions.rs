@@ -7,17 +7,17 @@ use rune::{PointerPress, Tx};
 use crate::bridge::{BridgeCommand, WorkspaceAction};
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
-    AgentStatus, CommandCenter, GitAction, GitActionState, GitActionStatus, GitSummary,
-    HistoryEntry, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection, ShellMenu,
-    State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings, select_agent,
-    select_settings_section, select_workspace,
+    AgentStatus, CommandCenter, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary,
+    HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection,
+    ShellMenu, State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings,
+    select_agent, select_settings_section, select_workspace,
 };
 use crate::{editors, file_links};
 
 /// The group key of the pinned section in `expanded_groups`.
 pub(crate) const PINNED_GROUP: &str = "pinned";
 
-fn send(state: &State, command: BridgeCommand) -> bool {
+pub(crate) fn send(state: &State, command: BridgeCommand) -> bool {
     state
         .bridge_commands
         .as_ref()
@@ -357,30 +357,127 @@ pub(crate) fn workspace_create_failed(state: &mut State, message: String) {
     });
 }
 
-/// 履歴: shows the agent history page and reads it (`fetch_agents` including archived agents).
+/// Read the local UTC offset once per visit, outside the render loop.
+fn local_offset_minutes() -> Option<i64> {
+    let output = std::process::Command::new("/bin/date")
+        .arg("+%z")
+        .output()
+        .ok()?;
+    let hhmm = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    Some(hhmm / 100 * 60 + hhmm % 100)
+}
+
 pub(crate) fn open_history(state: &mut State) {
     state.row_menu = None;
     state.open_menu = None;
+    state.history_controls.reopening = None;
     state.page = Page::History;
-    if state.live_mode {
-        if matches!(state.history, HistoryState::Loading) {
-            return;
-        }
-        if !state.is_connected() {
-            state.history = HistoryState::Failed("デーモンに接続されていません".to_owned());
-            return;
-        }
-        state.history = if send(state, BridgeCommand::FetchHistory) {
-            HistoryState::Loading
+    state.history_controls.offset_minutes = local_offset_minutes().unwrap_or_default();
+    state.history_controls.due = None;
+    state.history_controls.next = None;
+    state.history = HistoryState::Loading;
+    request_history(state);
+}
+
+pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
+    // Invalidate even before the debounced request goes out.
+    state.history_controls.request = None;
+    state.history_controls.next = None;
+    state.history = HistoryState::Loading;
+    let delay = std::time::Duration::from_millis(200);
+    state.history_controls.due = Some(std::time::Instant::now() + delay);
+    tx.wake_after(delay);
+}
+
+pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
+    // A refresh may produce no directory push when the sidebar stays unchanged.
+    let mut expired = false;
+    if let Some(open) = &state.history_controls.reopening {
+        let remaining = open
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            if matches!(open.phase, HistoryPhase::AwaitingUpsert(_)) {
+                reconcile_history_open(state, None);
+            } else if matches!(open.phase, HistoryPhase::Restoring { .. }) {
+                history_workspace_archived(state);
+            } else {
+                history_workspace_missing(state);
+            }
+            expired = true;
         } else {
-            HistoryState::Failed("The daemon bridge is not available".to_owned())
-        };
+            tx.wake_after(remaining);
+        }
+    }
+    let Some(due) = state.history_controls.due else {
+        return expired;
+    };
+    let delay = due.saturating_duration_since(std::time::Instant::now());
+    if !delay.is_zero() {
+        tx.wake_after(delay);
+        return expired;
+    }
+    state.history_controls.due = None;
+    if state.page != Page::History {
+        return expired;
+    }
+    request_history(state);
+    true
+}
+
+pub(crate) fn load_more(state: &mut State) {
+    if state.history_controls.next.is_some() && state.history_controls.request.is_none() {
+        request_history(state);
+    }
+}
+
+fn request_history(state: &mut State) {
+    let controls = &state.history_controls;
+    let search = controls.query.text.trim();
+    if !state.live_mode {
+        let mut entries = mock_history(state);
+        let needle = search.to_lowercase();
+        entries.retain(|e| e.title.to_lowercase().contains(&needle));
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::HistoryRequested);
+        state.history = HistoryState::Loaded(entries);
         return;
     }
-    state
-        .outgoing_actions
-        .push(MockOutgoingAction::HistoryRequested);
-    state.history = HistoryState::Loaded(mock_history(state));
+    let payload = crate::bridge::HistoryQuery::new(search, controls.next.clone(), None);
+    let id = payload.request_id.clone();
+    state.history_controls.request = Some(id.clone());
+    if !state.is_connected() || !send(state, BridgeCommand::FetchHistoryPage(payload)) {
+        history_failed(state, &id, "デーモンに接続されていません".into());
+    }
+}
+
+pub(crate) fn archived_menu(state: &mut State, workspace: &str, open: bool) {
+    let controls = &mut state.history_controls;
+    if !open {
+        controls.archived_workspace = None;
+        controls.archived_request = None;
+        return;
+    }
+    if controls.archived_workspace.as_deref() == Some(workspace) {
+        return;
+    }
+    controls.archived_workspace = Some(workspace.to_owned());
+    if !state.live_mode {
+        controls.archived = HistoryState::Loaded(vec![]);
+        return;
+    }
+    let payload = crate::bridge::HistoryQuery::new("", None, Some(workspace.to_owned()));
+    let id = payload.request_id.clone();
+    controls.archived_request = Some(id.clone());
+    controls.archived = HistoryState::Loading;
+    if !state.is_connected() || !send(state, BridgeCommand::FetchHistoryPage(payload)) {
+        history_failed(state, &id, "デーモンに接続されていません".into());
+    }
 }
 
 fn mock_history(state: &State) -> Vec<HistoryEntry> {
@@ -389,6 +486,7 @@ fn mock_history(state: &State) -> Vec<HistoryEntry> {
         .iter()
         .flat_map(|workspace| {
             workspace.agents.iter().map(move |agent| HistoryEntry {
+                has_workspace_placement: true,
                 agent_id: agent.id.clone(),
                 workspace_id: Some(workspace.id.clone()),
                 title: agent.title.clone(),
@@ -401,6 +499,7 @@ fn mock_history(state: &State) -> Vec<HistoryEntry> {
         })
         .collect();
     entries.push(HistoryEntry {
+        has_workspace_placement: false,
         agent_id: "agent-archived".to_owned(),
         workspace_id: None,
         title: "Investigate bookmarks pagination".to_owned(),
@@ -413,9 +512,6 @@ fn mock_history(state: &State) -> Vec<HistoryEntry> {
     entries.sort_by(|left, right| {
         sidebar_model::iso_millis(&right.updated).cmp(&sidebar_model::iso_millis(&left.updated))
     });
-    for entry in &mut entries {
-        entry.updated = display_timestamp(&entry.updated);
-    }
     entries
 }
 
@@ -436,25 +532,257 @@ pub(crate) fn display_timestamp(value: &str) -> String {
     }
 }
 
-pub(crate) fn finish_history(state: &mut State, result: Result<Vec<HistoryEntry>, String>) {
-    state.history = match result {
-        Ok(entries) => HistoryState::Loaded(entries),
-        Err(message) => HistoryState::Failed(message),
-    };
+pub(crate) fn finish_history(
+    state: &mut State,
+    id: &str,
+    entries: Vec<HistoryEntry>,
+    next: Option<String>,
+) {
+    let controls = &mut state.history_controls;
+    if controls.archived_request.as_deref() == Some(id) {
+        controls.archived_request = None;
+        controls.archived = HistoryState::Loaded(
+            entries
+                .into_iter()
+                .filter(|entry| entry.archived)
+                .take(5)
+                .collect(),
+        );
+        return;
+    }
+    if controls.request.as_deref() != Some(id) {
+        return;
+    }
+    controls.request = None;
+    controls.next = next;
+    if !matches!(state.history, HistoryState::Loaded(_)) {
+        state.history = HistoryState::Loaded(Vec::new());
+    }
+    if let HistoryState::Loaded(rows) = &mut state.history {
+        let mut seen: std::collections::HashSet<_> =
+            rows.iter().map(|e| e.agent_id.clone()).collect();
+        rows.extend(
+            entries
+                .into_iter()
+                .filter(|e| seen.insert(e.agent_id.clone())),
+        );
+    }
 }
 
-/// Opens a history entry's agent when its workspace is listed; archived agents only show.
-pub(crate) fn open_history_entry(state: &mut State, agent_id: &str) {
-    let target = state.workspaces.iter().find_map(|workspace| {
-        workspace
-            .agents
-            .iter()
-            .any(|agent| agent.id == agent_id)
-            .then(|| workspace.id.clone())
+pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
+    let controls = &mut state.history_controls;
+    if controls.archived_request.as_deref() == Some(id) {
+        controls.archived_request = None;
+        controls.archived = HistoryState::Failed(message);
+    } else if controls.request.as_deref() == Some(id) {
+        controls.request = None;
+        if controls.next.is_some() {
+            state.visible_error = Some(VisibleError {
+                title: "履歴を読み込めませんでした".into(),
+                message,
+            });
+        } else {
+            state.history = HistoryState::Failed(message);
+        }
+    } else if let Some(open) = controls.reopening.as_mut().filter(|r| r.request_id == id) {
+        // Upstream can publish the unarchive before rejecting refresh.
+        if matches!(open.phase, HistoryPhase::Refreshing) && message.contains("lacks persistence") {
+            let agent = open.agent_id.clone();
+            open.phase = HistoryPhase::AwaitingUpsert(message);
+            open.deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            if select_listed(state, &agent) {
+                state.history_controls.reopening = None;
+            }
+            return;
+        }
+        controls.reopening = None;
+        state.visible_error = Some(VisibleError {
+            title: "エージェントを開けませんでした".into(),
+            message,
+        });
+    }
+}
+
+fn select_listed(state: &mut State, agent_id: &str) -> bool {
+    let target = state
+        .workspaces
+        .iter()
+        .find(|w| w.agents.iter().any(|a| a.id == agent_id))
+        .map(|w| w.id.clone());
+    let Some(workspace) = target else {
+        return false;
+    };
+    state.page = Page::Workspace;
+    select_agent(state, &workspace, agent_id);
+    true
+}
+
+fn history_workspace_missing(state: &mut State) {
+    state.history_controls.reopening = None;
+    state.visible_error = Some(VisibleError {
+        title: "エージェントを開けませんでした".into(),
+        message: "このエージェントのワークスペースが見つからないため開けません".into(),
     });
-    if let Some(workspace_id) = target {
-        state.page = Page::Workspace;
-        select_agent(state, &workspace_id, agent_id);
+}
+
+pub(crate) fn open_history_entry(state: &mut State, agent_id: &str, archived: bool) {
+    state.history_controls.reopening = None;
+    if !archived {
+        if !select_listed(state, agent_id) {
+            state.visible_error = Some(VisibleError {
+                title: "エージェントを開けませんでした".into(),
+                message: "このエージェントはサイドバーに表示されていないため開けません".into(),
+            });
+        }
+        return;
+    }
+    let mut phase = HistoryPhase::Refreshing;
+    let entry = match &state.history {
+        HistoryState::Loaded(entries) if state.page == Page::History => {
+            entries.iter().find(|entry| entry.agent_id == agent_id)
+        }
+        _ => None,
+    };
+    let has_workspace_placement = entry.is_some_and(|entry| entry.has_workspace_placement);
+    if let Some(workspace_id) = entry.and_then(|entry| entry.workspace_id.as_ref())
+        && !state.workspaces.iter().any(|w| &w.id == workspace_id)
+    {
+        // Detached records use a cwd fallback with no project.workspaceName.
+        if !has_workspace_placement {
+            history_workspace_missing(state);
+            return;
+        }
+        if !state.row_actions.undo {
+            history_workspace_archived(state);
+            return;
+        }
+        phase = HistoryPhase::Restoring {
+            workspace_id: workspace_id.clone(),
+            acknowledged: false,
+        };
+    }
+    let id = paseo_client::new_request_id();
+    let sent = match &phase {
+        HistoryPhase::Restoring { workspace_id, .. } => {
+            crate::sidebar_archive::restore_for_history(state, workspace_id)
+        }
+        _ => refresh_history_agent(state, &id, agent_id),
+    };
+    state.history_controls.reopening = Some(crate::state::HistoryOpen {
+        request_id: id.clone(),
+        agent_id: agent_id.into(),
+        phase,
+        has_workspace_placement,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+    });
+    if !sent {
+        history_failed(state, &id, "デーモンに接続されていません".into());
+    }
+}
+
+fn history_workspace_archived(state: &mut State) {
+    state.history_controls.reopening = None;
+    state.visible_error = Some(VisibleError {
+        title: "エージェントを開けませんでした".into(),
+        message: "このエージェントのワークスペースはアーカイブされています。ワークスペースを復元してから開いてください".into(),
+    });
+}
+
+fn refresh_history_agent(state: &State, id: &str, agent: &str) -> bool {
+    state.is_connected()
+        && send(
+            state,
+            BridgeCommand::RefreshHistoryAgent {
+                request_id: id.into(),
+                agent_id: agent.into(),
+            },
+        )
+}
+
+pub(crate) fn history_workspace_restored(state: &mut State, workspace: &str, error: Option<&str>) {
+    let Some(open) = &mut state.history_controls.reopening else {
+        return;
+    };
+    let HistoryPhase::Restoring {
+        workspace_id,
+        acknowledged,
+    } = &mut open.phase
+    else {
+        return;
+    };
+    if workspace_id != workspace {
+        return;
+    }
+    if let Some(message) = error {
+        let id = open.request_id.clone();
+        history_failed(
+            state,
+            &id,
+            format!("ワークスペースを復元できませんでした（{message}）"),
+        );
+        return;
+    }
+    *acknowledged = true;
+    reconcile_history_open(state, None);
+}
+
+// Directory pushes can arrive before or after either acknowledgement.
+pub(crate) fn reconcile_history_open(state: &mut State, ack: Option<&str>) {
+    let Some(open) = &mut state.history_controls.reopening else {
+        return;
+    };
+    if let HistoryPhase::Restoring {
+        workspace_id,
+        acknowledged,
+    } = &open.phase
+    {
+        if !acknowledged
+            || !state
+                .workspaces
+                .iter()
+                .any(|w| &w.id == workspace_id && w.archiving_at.is_none())
+        {
+            return;
+        }
+        let agent = open.agent_id.clone();
+        let id = open.request_id.clone();
+        open.phase = HistoryPhase::Refreshing;
+        if !select_listed(state, &agent) && !refresh_history_agent(state, &id, &agent) {
+            history_failed(state, &id, "デーモンに接続されていません".into());
+        }
+        return;
+    }
+    if let HistoryPhase::AwaitingUpsert(message) = &open.phase {
+        if ack.is_none() {
+            let (agent, id, message) = (
+                open.agent_id.clone(),
+                open.request_id.clone(),
+                message.clone(),
+            );
+            if select_listed(state, &agent) {
+                state.history_controls.reopening = None;
+            } else {
+                history_failed(state, &id, message);
+            }
+        }
+        return;
+    }
+    if let Some(id) = ack {
+        if id != open.request_id {
+            return;
+        }
+        open.phase = HistoryPhase::Refreshed;
+    }
+    if !matches!(open.phase, HistoryPhase::Refreshed) {
+        return;
+    }
+    // A restored workspace and its agents can arrive in separate directory updates.
+    let detached = !open.has_workspace_placement;
+    let agent = open.agent_id.clone();
+    if select_listed(state, &agent) {
+        state.history_controls.reopening = None;
+    } else if detached && ack.is_none() {
+        history_workspace_missing(state);
     }
 }
 
@@ -694,9 +1022,7 @@ fn can_push(git: &GitSummary) -> bool {
     has_push_remote(git) && has_pushable_commits(git) && git.behind.unwrap_or(0) == 0
 }
 
-/// The action the split button's primary half runs (upstream `getPrimaryActionId`, limited to
-/// the actions this desktop supports): commit when dirty, pull when behind, push when there is
-/// something to push. `None` hides the split button, as upstream renders none without a primary.
+/// Upstream primary priority for the actions supported by this desktop.
 pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
     let git = workspace.git.as_ref()?;
     if git.is_dirty {
@@ -706,20 +1032,52 @@ pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
     } else if can_push(git) {
         Some(GitAction::Push)
     } else {
-        None
+        [GitAction::MergeLocally, GitAction::UpdateFromBase]
+            .into_iter()
+            .find(|action| git_action_unavailable(git, *action).is_none())
     }
 }
 
-/// The split button's menu (upstream `REMOTE_ACTION_IDS`; the feature and archive actions are
-/// not offered here).
-pub(crate) const SECONDARY_GIT_ACTIONS: [GitAction; 3] =
-    [GitAction::Pull, GitAction::Push, GitAction::PullAndPush];
+pub(crate) fn secondary_git_actions(
+    state: &State,
+    git: &GitSummary,
+) -> impl Iterator<Item = GitAction> {
+    use GitAction::*;
+    [
+        Some(Pull),
+        Some(Push),
+        Some(PullAndPush),
+        (!git.on_base).then_some(UpdateFromBase),
+        (!git.on_base && git.can_merge_locally).then_some(MergeLocally),
+        git.is_dirty.then_some(Commit),
+        state.host_supports("checkoutRefresh").then_some(Refresh),
+    ]
+    .into_iter()
+    .flatten()
+}
 
 /// Why an action cannot run now (upstream `get*UnavailableMessage`, ja copy). The menu shows such
 /// actions muted, and choosing one shows the message instead of running it.
 pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Option<&'static str> {
     match action {
-        GitAction::Commit => None,
+        GitAction::Commit | GitAction::Refresh => None,
+        GitAction::MergeLocally | GitAction::UpdateFromBase => {
+            if git.base_ref.is_none() {
+                Some("ベースブランチを取得できません")
+            } else if git.on_base {
+                Some("現在のブランチはベースブランチです")
+            } else if git.is_dirty {
+                Some("先にローカルの変更をコミットまたはスタッシュしてください")
+            } else if action == GitAction::MergeLocally {
+                if !git.can_merge_locally {
+                    Some("このベースブランチにはローカルでマージできません")
+                } else {
+                    (git.ahead_of_base == 0).then_some("マージするコミットがありません")
+                }
+            } else {
+                (git.behind_of_base == 0).then_some("ベースブランチから取り込む変更がありません")
+            }
+        }
         GitAction::Pull => {
             let no_remote =
                 "このブランチはまだリモートに接続されていないため、プルはここでは利用できません";
@@ -784,39 +1142,71 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
 /// instead (upstream `useGitActionRunner`).
 pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
     state.open_menu = None;
-    let Some((workspace_id, cwd, git)) = state
-        .selected_workspace()
-        .and_then(|workspace| Some((workspace.id.clone(), workspace.path.clone(), workspace.git?)))
-    else {
+    let Some(workspace) = state.selected_workspace() else {
         return;
     };
-    if state
-        .git_actions
-        .get(&workspace_id)
-        .is_some_and(|entry| entry.status == GitActionStatus::Pending)
-    {
+    let Some(git) = workspace.git.as_ref() else {
+        return;
+    };
+    if state.commit_dialog.is_some() || git_pending(state, &workspace.id) {
         return;
     }
-    if let Some(message) = git_action_unavailable(&git, action) {
+    if let Some(message) = git_action_unavailable(git, action) {
         state.visible_error = Some(VisibleError {
             title: action.label().to_owned(),
             message: message.to_owned(),
         });
         return;
     }
-    if state.live_mode {
-        if !state.is_connected() {
-            bridge_unavailable(state, action.failure_title());
+    let request = match action {
+        GitAction::Commit => {
+            crate::commit::open(state);
             return;
         }
-        if !send(
-            state,
-            BridgeCommand::GitAction {
-                workspace_id: workspace_id.clone(),
-                cwd,
-                action,
-            },
-        ) {
+        GitAction::Pull => GitRequest::Pull,
+        GitAction::Push => GitRequest::Push,
+        GitAction::PullAndPush => GitRequest::PullAndPush,
+        GitAction::MergeLocally | GitAction::UpdateFromBase => {
+            let Some(base) = git.base_ref.clone() else {
+                return;
+            };
+            if action == GitAction::MergeLocally {
+                GitRequest::MergeLocally(base)
+            } else {
+                GitRequest::UpdateFromBase(base)
+            }
+        }
+        GitAction::Refresh if state.host_supports("checkoutRefresh") => GitRequest::Refresh,
+        GitAction::Refresh => return,
+    };
+    dispatch_git(state, workspace.id.clone(), workspace.path.clone(), request);
+}
+
+pub(crate) fn git_pending(state: &State, workspace_id: &str) -> bool {
+    state
+        .git_actions
+        .get(workspace_id)
+        .is_some_and(|entry| entry.status == GitActionStatus::Pending)
+}
+
+pub(crate) fn dispatch_git(
+    state: &mut State,
+    workspace_id: String,
+    cwd: String,
+    request: GitRequest,
+) {
+    let action = request.action();
+    if state.live_mode {
+        if !state.is_connected()
+            || !send(
+                state,
+                BridgeCommand::GitAction {
+                    workspace_id: workspace_id.clone(),
+                    cwd,
+                    request,
+                },
+            )
+        {
             bridge_unavailable(state, action.failure_title());
             return;
         }
@@ -828,22 +1218,15 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
                 shown_until: None,
             },
         );
-        return;
+    } else {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::GitActionRequested {
+                workspace_id: workspace_id.clone(),
+                request,
+            });
+        finish_git_action(state, &workspace_id, action, None);
     }
-    state
-        .outgoing_actions
-        .push(MockOutgoingAction::GitActionRequested {
-            workspace_id: workspace_id.clone(),
-            action,
-        });
-    state.git_actions.insert(
-        workspace_id,
-        GitActionState {
-            action,
-            status: GitActionStatus::Succeeded,
-            shown_until: None,
-        },
-    );
 }
 
 /// How long a success caption shows (upstream `SUCCESS_DISPLAY_MS`).
@@ -857,6 +1240,17 @@ pub(crate) fn finish_git_action(
     action: GitAction,
     error: Option<String>,
 ) {
+    if action == GitAction::Commit
+        && let Some(dialog) = &mut state.commit_dialog
+        && dialog.workspace_id == workspace_id
+    {
+        if error.is_some() {
+            dialog.submit_error = error;
+            state.git_actions.remove(workspace_id);
+            return;
+        }
+        crate::commit::close(state);
+    }
     match error {
         Some(message) => {
             state.git_actions.remove(workspace_id);

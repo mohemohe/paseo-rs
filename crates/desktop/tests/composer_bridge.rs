@@ -39,7 +39,7 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
-#[path = "support/fake_claude.rs"]
+#[path = "../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
 
 fn png_bytes() -> Vec<u8> {
@@ -103,7 +103,7 @@ impl Fixture {
                 "env": {
                     "PASEO_FAKE_CLAUDE_RECORD_DIR": record_dir.to_string_lossy(),
                     "PASEO_FAKE_CLAUDE_PARTIAL": "0",
-                    "PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS": "0",
+                    "PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS": if script == "initialize-delayed" { "1000" } else { "0" },
                     "PASEO_FAKE_CLAUDE_SCRIPT": script,
                 },
             }}},
@@ -205,6 +205,18 @@ impl Fixture {
             workspace_path,
             record_dir,
         })
+    }
+
+    fn another_bridge(&self) -> BridgeHandle {
+        bridge::spawn(
+            BridgeOptions {
+                daemon_integrations: offline_daemon::integrations(),
+                usage_reports: false,
+                ..BridgeOptions::for_home(self.home.path(), false)
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap()
     }
 
     fn send(&self, command: BridgeCommand) {
@@ -403,7 +415,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
         file.path
     );
 
-    let agent_id = fixture.create_agent(NewAgentRequest {
+    let draft = NewAgentRequest {
         workspace_id: fixture.workspace_id.clone(),
         draft_id: "draft:1".to_owned(),
         agent_id: new_request_id(),
@@ -418,7 +430,9 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
             source: ImageSource::Bytes(Arc::from(png_bytes())),
         }],
         attachments: vec![file.clone()],
-    });
+    };
+    let agent_id = fixture.create_agent(draft.clone());
+    assert_eq!(agent_id, draft.agent_id);
 
     // Claude was launched with the draft's model, effort and permission mode.
     let argv = wait_until(|| Some(fixture.argv()).filter(|argv| !argv.is_empty()));
@@ -464,31 +478,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
 
     // The same draft sent again after its answer was lost asks for the same agent: the daemon
     // creates no second one, and the draft becomes the agent it already created.
-    fixture.send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
-        workspace_id: fixture.workspace_id.clone(),
-        draft_id: "draft:1".to_owned(),
-        agent_id: agent_id.clone(),
-        cwd: fixture.cwd(),
-        model: Some("claude-opus-5-5".to_owned()),
-        mode_id: Some("acceptEdits".to_owned()),
-        thinking_option_id: Some("high".to_owned()),
-        options: BTreeMap::from([("fast_mode".to_owned(), true)]),
-        prompt: "look at these".to_owned(),
-        images: Vec::new(),
-        attachments: Vec::new(),
-    })));
-    match wait_for_event(&fixture.bridge.events, |event| {
-        matches!(
-            event,
-            BridgeEvent::AgentCreated { draft_id, .. }
-                | BridgeEvent::AgentCreateFailed { draft_id, .. } if draft_id == "draft:1"
-        )
-    }) {
-        BridgeEvent::AgentCreated {
-            agent_id: created, ..
-        } => assert_eq!(created, agent_id),
-        other => panic!("the resend should resolve to the created agent: {other:?}"),
-    }
+    assert_eq!(fixture.create_agent(draft), agent_id);
     assert_eq!(
         fixture.user_frames().len(),
         1,
@@ -711,7 +701,10 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     bytes.resize(11 * 1024 * 1024 + 1, 0);
     std::fs::write(&large, bytes).unwrap();
     let large = large.to_string_lossy().into_owned();
-    assert_eq!(fetch(&large), BridgeEvent::MessageImageFailed { path: large });
+    assert_eq!(
+        fetch(&large),
+        BridgeEvent::MessageImageFailed { path: large }
+    );
     assert_eq!(
         fetch(&path),
         BridgeEvent::MessageImageLoaded {
@@ -1001,5 +994,134 @@ async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
         _ => unreachable!(),
     }
 
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn draft_retry_joins_creation_during_provider_startup() {
+    let Some(fixture) = Fixture::start_with_script("initialize-delayed").await else {
+        return;
+    };
+    let draft = NewAgentRequest {
+        workspace_id: fixture.workspace_id.clone(),
+        draft_id: "draft:1".into(),
+        agent_id: new_request_id(),
+        cwd: fixture.cwd(),
+        model: None,
+        mode_id: None,
+        thinking_option_id: None,
+        options: BTreeMap::new(),
+        prompt: "start once".into(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+    };
+    fixture.send(BridgeCommand::CreateAgent(Box::new(draft.clone())));
+    wait_until(|| (!fixture.argv().is_empty()).then_some(()));
+    // A new connection bypasses the first bridge's per-draft command queue.
+    let retry = fixture.another_bridge();
+    wait_for_event(&retry.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. })
+        )
+    });
+    assert!(fixture.user_frames().is_empty());
+    retry
+        .commands
+        .send(BridgeCommand::CreateAgent(Box::new(draft)))
+        .unwrap();
+    let result = |handle: &BridgeHandle| {
+        wait_for_event(&handle.events, |event| {
+            matches!(
+                event,
+                BridgeEvent::AgentCreated { .. } | BridgeEvent::AgentCreateFailed { .. }
+            )
+        })
+    };
+    let joined = result(&retry);
+    assert!(
+        matches!(joined, BridgeEvent::AgentCreated { .. }),
+        "{joined:?}"
+    );
+    assert_eq!(joined, result(&fixture.bridge));
+    wait_until(|| (!fixture.user_frames().is_empty()).then_some(()));
+    assert_eq!(fixture.user_frames().len(), 1);
+    retry.commands.send(BridgeCommand::Shutdown).unwrap();
+    retry.done.recv_timeout(BRIDGE_SHUTDOWN_TIMEOUT).unwrap();
+    fixture.shutdown().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bridge_history_reopens_an_archived_agent() {
+    use paseo_desktop::state::{ActiveTab, HistoryState, Page, State};
+    use rune::{Env, Runtime};
+
+    let Some(fixture) = Fixture::start().await else {
+        return;
+    };
+    let id = fixture.empty_agent("draft:history");
+    // Cold refresh needs the provider session handle established by the first turn.
+    fixture.send(BridgeCommand::SendPrompt {
+        agent_id: id.clone(),
+        text: "remember this".into(),
+    });
+    wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::Directory { workspaces } if workspaces.iter()
+            .flat_map(|ws| &ws.agents)
+            .any(|agent| agent.id == id && agent.provider_session_id.is_some() && !agent.turn_open))
+    });
+    fixture.send(BridgeCommand::ArchiveAgents(vec![id.clone()]));
+    let archived = wait_for_event(&fixture.bridge.events, |event| {
+        matches!(event, BridgeEvent::AgentArchiveFinished { .. })
+    });
+    assert_eq!(
+        archived,
+        BridgeEvent::AgentArchiveFinished {
+            agent_id: id.clone(),
+            error: None
+        }
+    );
+
+    // Start with an empty desktop cache so only the history RPC can supply the row.
+    let handle = fixture.another_bridge();
+    let mut state = State::default();
+    let poll = bridge::composer_test_channels(&mut state, handle.commands.clone(), handle.events);
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    let start = Instant::now();
+    let pump = |rt: &mut Runtime<State>| {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{:?} {:?}",
+            rt.state.history,
+            rt.state.visible_error
+        );
+        rt.update(poll);
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    while !matches!(rt.state.connection, ConnectionStatus::Connected { .. }) {
+        pump(&mut rt);
+    }
+    rt.click("sidebar-history");
+    assert_eq!(rt.state.history, HistoryState::Loading);
+    let row = format!("history-entry-{id}");
+    while rt.find(&row).is_none() {
+        pump(&mut rt);
+    }
+    assert!(matches!(&rt.state.history, HistoryState::Loaded(entries)
+        if entries.iter().any(|entry| entry.agent_id == id && entry.archived)));
+    rt.click(&row);
+    while rt.state.page != Page::Workspace || rt.state.selected_agent != id {
+        pump(&mut rt);
+    }
+    assert_eq!(rt.state.active_tab, ActiveTab::Agent);
+    handle.commands.send(BridgeCommand::Shutdown).unwrap();
+    handle.done.recv_timeout(Duration::from_secs(5)).unwrap();
     fixture.shutdown().await;
 }
