@@ -6,18 +6,18 @@
 //! `messages.wire-compat.test.ts`, `tests/validation/ws-outbound.test.ts` and
 //! `tests/validation/evolvability.test.ts` (v0.20.3) unless noted.
 
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use paseo_protocol::*;
 use serde_json::{Value, json};
 
 /// The shared agent snapshot fixture in its canonical (re-encoded) form, so
 /// frames embedding it round-trip byte-for-byte.
 fn snapshot_fixture() -> Value {
-    let path = format!(
-        "{}/../../tests/fixtures/protocol/agent_snapshot.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+    let path = test_paths::manifest_dir().join("../../tests/fixtures/protocol/agent_snapshot.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let snapshot: AgentSnapshot = serde_json::from_str(&text).expect("agent snapshot fixture");
     serde_json::to_value(snapshot).expect("agent snapshot encodes")
 }
@@ -58,10 +58,8 @@ fn assert_outbound_roundtrip(message: Value) -> SessionOutboundMessage {
 }
 
 fn action_fixture(name: &str) -> Value {
-    let path = format!(
-        "{}/../../tests/fixtures/protocol/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path =
+        test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}.json"));
     serde_json::from_str(&std::fs::read_to_string(path).expect(name)).expect(name)
 }
 

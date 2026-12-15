@@ -1,15 +1,16 @@
 //! Sidebar, git, GitHub and usage wire types against upstream-shaped frames
 //! (`tests/fixtures/protocol`, see PROVENANCE.md).
 
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use paseo_protocol::*;
 use serde_json::{Value, json};
 
 fn fixture(name: &str) -> String {
-    let path = format!(
-        "{}/../../tests/fixtures/protocol/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("failed to read {path}: {error}"))
+    let path = test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
 }
 
 /// JSON numbers compared by value: `f64` wire fields re-serialize `11` as `11.0`.
@@ -602,5 +603,90 @@ fn new_responses_correlate_with_their_requests() {
     ] {
         let frame: Value = serde_json::from_str(&fixture(name)).unwrap();
         assert!(correlated_response_identity(&frame).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn checkout_actions_roundtrip_and_correlate() {
+    for (req, res) in [
+        (
+            "checkout_refresh_request.json",
+            "checkout_refresh_response.json",
+        ),
+        (
+            "checkout_switch_branch_request.json",
+            "checkout_switch_branch_response.json",
+        ),
+        ("stash_save_request.json", "stash_save_response.json"),
+        ("stash_pop_request.json", "stash_pop_response.json"),
+        ("stash_list_request.json", "stash_list_response.json"),
+        (
+            "checkout_merge_request.json",
+            "checkout_merge_response.json",
+        ),
+        (
+            "checkout_merge_from_base_request.json",
+            "checkout_merge_from_base_response.json",
+        ),
+        (
+            "workspace_base_branch_set_request.json",
+            "workspace_base_branch_set_response.json",
+        ),
+        (
+            "checkout_diff_get_request.json",
+            "checkout_diff_get_response.json",
+        ),
+    ] {
+        let message = inbound(req);
+        let response = outbound(res);
+        let frame: Value = serde_json::from_str(&fixture(res)).unwrap();
+        let identity = correlated_response_identity(&frame).unwrap();
+        assert_eq!(
+            request_id(&message),
+            Some(identity.request_id.as_str()),
+            "{req}"
+        );
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["type"],
+            identity.response_type
+        );
+    }
+}
+
+#[test]
+fn checkout_request_options_preserve_presence_and_reject_null() {
+    for message in [
+        json!({"type":"checkout_commit_request","cwd":"/repo","requestId":"r","paths":[]}),
+        json!({"type":"checkout_merge_request","cwd":"/repo","requestId":"r","strategy":"future"}),
+        json!({"type":"stash_list_request","cwd":"/repo","requestId":"r"}),
+    ] {
+        let decoded = decode_ws_inbound(&session_frame(message.clone())).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap()["message"], message);
+    }
+    for message in [
+        json!({"type":"checkout_commit_request","cwd":"/repo","requestId":"r","paths":null}),
+        json!({"type":"stash_list_request","cwd":"/repo","requestId":"r","paseoOnly":null}),
+        json!({"type":"stash_pop_request","cwd":"/repo","requestId":"r","stashIndex":-1}),
+    ] {
+        assert!(decode_ws_inbound(&session_frame(message)).is_err());
+    }
+}
+
+#[test]
+fn checkout_nullable_response_fields_are_required() {
+    for (name, pointer, key) in [
+        ("workspace_base_branch_set_response.json", "", "baseRef"),
+        ("workspace_base_branch_set_response.json", "", "error"),
+        ("stash_list_response.json", "/entries/0", "branch"),
+        (
+            "checkout_diff_get_response.json",
+            "/files/0/hunks/0/lines/0/tokens/0",
+            "style",
+        ),
+    ] {
+        let mut frame: Value = serde_json::from_str(&fixture(name)).unwrap();
+        let object = frame["message"]["payload"].pointer_mut(pointer).unwrap();
+        object.as_object_mut().unwrap().remove(key).unwrap();
+        assert!(decode_ws_outbound(&frame.to_string()).is_err(), "{key}");
     }
 }

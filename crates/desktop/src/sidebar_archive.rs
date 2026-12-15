@@ -343,7 +343,7 @@ fn begin(state: &mut State, ids: Vec<String>) {
         }
         // Cached Git data is only a fixture in deterministic scenes; live decisions always
         // use the checkout_status response. A diff count alone never authorizes force.
-        let mock_git = row.git.filter(|_| worktree && !state.live_mode);
+        let mock_git = row.git.as_ref().filter(|_| worktree && !state.live_mode);
         plan.targets.push(Target {
             id,
             name: row.name.clone(),

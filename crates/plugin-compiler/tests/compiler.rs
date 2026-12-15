@@ -1,3 +1,6 @@
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -9,8 +12,7 @@ use paseo_plugin_compiler::{
 };
 
 fn fixture_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/upstream/plugin-examples/local-plugin")
+    test_paths::manifest_dir().join("../../tests/fixtures/upstream/plugin-examples/local-plugin")
 }
 
 #[test]

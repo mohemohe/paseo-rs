@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"checkout.diff.get.request","cwd":"/repo","compare":{"mode":"base","baseRef":"main","ignoreWhitespace":false},"requestId":"req-checkout_diff_get"}}

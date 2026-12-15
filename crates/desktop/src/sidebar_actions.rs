@@ -7,7 +7,7 @@ use rune::{PointerPress, Tx};
 use crate::bridge::{BridgeCommand, WorkspaceAction};
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
-    AgentStatus, GitAction, GitActionState, GitActionStatus, GitSummary, HistoryEntry,
+    AgentStatus, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary, HistoryEntry,
     HistoryPhase, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection, ShellMenu,
     State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings, select_agent,
     select_settings_section, select_workspace,
@@ -17,7 +17,7 @@ use crate::{editors, file_links};
 /// The group key of the pinned section in `expanded_groups`.
 pub(crate) const PINNED_GROUP: &str = "pinned";
 
-fn send(state: &State, command: BridgeCommand) -> bool {
+pub(crate) fn send(state: &State, command: BridgeCommand) -> bool {
     state
         .bridge_commands
         .as_ref()
@@ -869,9 +869,7 @@ fn can_push(git: &GitSummary) -> bool {
     has_push_remote(git) && has_pushable_commits(git) && git.behind.unwrap_or(0) == 0
 }
 
-/// The action the split button's primary half runs (upstream `getPrimaryActionId`, limited to
-/// the actions this desktop supports): commit when dirty, pull when behind, push when there is
-/// something to push. `None` hides the split button, as upstream renders none without a primary.
+/// Upstream primary priority for the actions supported by this desktop.
 pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
     let git = workspace.git.as_ref()?;
     if git.is_dirty {
@@ -881,20 +879,52 @@ pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
     } else if can_push(git) {
         Some(GitAction::Push)
     } else {
-        None
+        [GitAction::MergeLocally, GitAction::UpdateFromBase]
+            .into_iter()
+            .find(|action| git_action_unavailable(git, *action).is_none())
     }
 }
 
-/// The split button's menu (upstream `REMOTE_ACTION_IDS`; the feature and archive actions are
-/// not offered here).
-pub(crate) const SECONDARY_GIT_ACTIONS: [GitAction; 3] =
-    [GitAction::Pull, GitAction::Push, GitAction::PullAndPush];
+pub(crate) fn secondary_git_actions(
+    state: &State,
+    git: &GitSummary,
+) -> impl Iterator<Item = GitAction> {
+    use GitAction::*;
+    [
+        Some(Pull),
+        Some(Push),
+        Some(PullAndPush),
+        (!git.on_base).then_some(UpdateFromBase),
+        (!git.on_base && git.can_merge_locally).then_some(MergeLocally),
+        git.is_dirty.then_some(Commit),
+        state.host_supports("checkoutRefresh").then_some(Refresh),
+    ]
+    .into_iter()
+    .flatten()
+}
 
 /// Why an action cannot run now (upstream `get*UnavailableMessage`, ja copy). The menu shows such
 /// actions muted, and choosing one shows the message instead of running it.
 pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Option<&'static str> {
     match action {
-        GitAction::Commit => None,
+        GitAction::Commit | GitAction::Refresh => None,
+        GitAction::MergeLocally | GitAction::UpdateFromBase => {
+            if git.base_ref.is_none() {
+                Some("ベースブランチを取得できません")
+            } else if git.on_base {
+                Some("現在のブランチはベースブランチです")
+            } else if git.is_dirty {
+                Some("先にローカルの変更をコミットまたはスタッシュしてください")
+            } else if action == GitAction::MergeLocally {
+                if !git.can_merge_locally {
+                    Some("このベースブランチにはローカルでマージできません")
+                } else {
+                    (git.ahead_of_base == 0).then_some("マージするコミットがありません")
+                }
+            } else {
+                (git.behind_of_base == 0).then_some("ベースブランチから取り込む変更がありません")
+            }
+        }
         GitAction::Pull => {
             let no_remote =
                 "このブランチはまだリモートに接続されていないため、プルはここでは利用できません";
@@ -959,39 +989,71 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
 /// instead (upstream `useGitActionRunner`).
 pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
     state.open_menu = None;
-    let Some((workspace_id, cwd, git)) = state
-        .selected_workspace()
-        .and_then(|workspace| Some((workspace.id.clone(), workspace.path.clone(), workspace.git?)))
-    else {
+    let Some(workspace) = state.selected_workspace() else {
         return;
     };
-    if state
-        .git_actions
-        .get(&workspace_id)
-        .is_some_and(|entry| entry.status == GitActionStatus::Pending)
-    {
+    let Some(git) = workspace.git.as_ref() else {
+        return;
+    };
+    if state.commit_dialog.is_some() || git_pending(state, &workspace.id) {
         return;
     }
-    if let Some(message) = git_action_unavailable(&git, action) {
+    if let Some(message) = git_action_unavailable(git, action) {
         state.visible_error = Some(VisibleError {
             title: action.label().to_owned(),
             message: message.to_owned(),
         });
         return;
     }
-    if state.live_mode {
-        if !state.is_connected() {
-            bridge_unavailable(state, action.failure_title());
+    let request = match action {
+        GitAction::Commit => {
+            crate::commit::open(state);
             return;
         }
-        if !send(
-            state,
-            BridgeCommand::GitAction {
-                workspace_id: workspace_id.clone(),
-                cwd,
-                action,
-            },
-        ) {
+        GitAction::Pull => GitRequest::Pull,
+        GitAction::Push => GitRequest::Push,
+        GitAction::PullAndPush => GitRequest::PullAndPush,
+        GitAction::MergeLocally | GitAction::UpdateFromBase => {
+            let Some(base) = git.base_ref.clone() else {
+                return;
+            };
+            if action == GitAction::MergeLocally {
+                GitRequest::MergeLocally(base)
+            } else {
+                GitRequest::UpdateFromBase(base)
+            }
+        }
+        GitAction::Refresh if state.host_supports("checkoutRefresh") => GitRequest::Refresh,
+        GitAction::Refresh => return,
+    };
+    dispatch_git(state, workspace.id.clone(), workspace.path.clone(), request);
+}
+
+pub(crate) fn git_pending(state: &State, workspace_id: &str) -> bool {
+    state
+        .git_actions
+        .get(workspace_id)
+        .is_some_and(|entry| entry.status == GitActionStatus::Pending)
+}
+
+pub(crate) fn dispatch_git(
+    state: &mut State,
+    workspace_id: String,
+    cwd: String,
+    request: GitRequest,
+) {
+    let action = request.action();
+    if state.live_mode {
+        if !state.is_connected()
+            || !send(
+                state,
+                BridgeCommand::GitAction {
+                    workspace_id: workspace_id.clone(),
+                    cwd,
+                    request,
+                },
+            )
+        {
             bridge_unavailable(state, action.failure_title());
             return;
         }
@@ -1003,22 +1065,15 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
                 shown_until: None,
             },
         );
-        return;
+    } else {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::GitActionRequested {
+                workspace_id: workspace_id.clone(),
+                request,
+            });
+        finish_git_action(state, &workspace_id, action, None);
     }
-    state
-        .outgoing_actions
-        .push(MockOutgoingAction::GitActionRequested {
-            workspace_id: workspace_id.clone(),
-            action,
-        });
-    state.git_actions.insert(
-        workspace_id,
-        GitActionState {
-            action,
-            status: GitActionStatus::Succeeded,
-            shown_until: None,
-        },
-    );
 }
 
 /// How long a success caption shows (upstream `SUCCESS_DISPLAY_MS`).
@@ -1032,6 +1087,17 @@ pub(crate) fn finish_git_action(
     action: GitAction,
     error: Option<String>,
 ) {
+    if action == GitAction::Commit
+        && let Some(dialog) = &mut state.commit_dialog
+        && dialog.workspace_id == workspace_id
+    {
+        if error.is_some() {
+            dialog.submit_error = error;
+            state.git_actions.remove(workspace_id);
+            return;
+        }
+        crate::commit::close(state);
+    }
     match error {
         Some(message) => {
             state.git_actions.remove(workspace_id);

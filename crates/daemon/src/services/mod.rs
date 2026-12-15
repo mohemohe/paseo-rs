@@ -78,11 +78,14 @@ impl DaemonServices {
     ) -> Self {
         let registries = SharedRegistries::new(&paseo_home);
         let events = Arc::new(EventSources::default());
-        let git = GitRuntimeService::new(
+        let git = GitRuntimeService::with_programs(
             paseo_home.clone(),
             integrations.gh_program.clone(),
+            integrations.ssh_program.clone(),
+            integrations.glab_program.clone(),
             integrations.git_poll_interval,
             Arc::clone(&events),
+            integrations.commit_message_generator,
         );
         let usage = UsageService::new(
             paseo_home.clone(),

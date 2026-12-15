@@ -269,16 +269,275 @@ pub struct CheckoutCommitRequestPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub add_all: Option<bool>,
+    /// paseo-rs extension for hosts advertising checkoutCommitPaths.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paths: Option<Vec<String>>,
     pub request_id: String,
 }
 
-/// `checkout_commit_response`, `checkout_pull_response` and
-/// `checkout_push_response` payloads.
+/// Shared response for checkout mutations, refresh and stash save/pop.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckoutMutationResponsePayload {
     pub cwd: String,
     pub success: bool,
     pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
+open_string_enum! {
+    pub enum CheckoutMergeStrategy {
+        Merge => "merge",
+        Squash => "squash",
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutSwitchBranchRequestPayload {
+    pub cwd: String,
+    pub branch: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashSaveRequestPayload {
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub branch: Option<String>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashPopRequestPayload {
+    pub cwd: String,
+    pub stash_index: u32,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashListRequestPayload {
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paseo_only: Option<bool>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutMergeRequestPayload {
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_ref: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub strategy: Option<CheckoutMergeStrategy>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub require_clean_target: Option<bool>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutMergeFromBaseRequestPayload {
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_ref: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub require_clean_target: Option<bool>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutDiffGetRequestPayload {
+    pub cwd: String,
+    pub compare: CheckoutDiffCompare,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutSwitchBranchSource {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutSwitchBranchResponsePayload {
+    pub cwd: String,
+    pub success: bool,
+    pub branch: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<CheckoutSwitchBranchSource>,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    pub index: u32,
+    pub message: String,
+    pub branch: RequiredNullable<String>,
+    pub is_paseo: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashListResponsePayload {
+    pub cwd: String,
+    pub entries: Vec<StashEntry>,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutDiffMode {
+    Uncommitted,
+    Base,
+    All,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutDiffCompare {
+    pub mode: CheckoutDiffMode,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_ref: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_whitespace: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineType {
+    Add,
+    Remove,
+    Context,
+    Header,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightToken {
+    pub text: String,
+    pub style: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub r#type: DiffLineType,
+    pub content: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tokens: Option<Vec<HighlightToken>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub old_start: f64,
+    pub old_count: f64,
+    pub new_start: f64,
+    pub new_count: f64,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileStatus {
+    Ok,
+    TooLarge,
+    Binary,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedDiffFile {
+    pub path: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub old_path: Option<String>,
+    pub is_new: bool,
+    pub is_deleted: bool,
+    pub additions: f64,
+    pub deletions: f64,
+    pub hunks: Vec<DiffHunk>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status: Option<DiffFileStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutDiffGetResponsePayload {
+    pub cwd: String,
+    pub files: Vec<ParsedDiffFile>,
+    pub error: RequiredNullable<CheckoutError>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub diff_too_large: Option<bool>,
     pub request_id: String,
 }

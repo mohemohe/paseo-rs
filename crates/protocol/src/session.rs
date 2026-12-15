@@ -911,6 +911,24 @@ pub enum SessionInboundMessage {
     CheckoutPrStatus { cwd: String, request_id: String },
     #[serde(rename = "checkout_commit_request")]
     CheckoutCommit(Box<CheckoutCommitRequestPayload>),
+    #[serde(rename = "checkout.refresh.request")]
+    CheckoutRefresh { cwd: String, request_id: String },
+    #[serde(rename = "checkout_switch_branch_request")]
+    CheckoutSwitchBranch(Box<CheckoutSwitchBranchRequestPayload>),
+    #[serde(rename = "stash_save_request")]
+    StashSave(Box<StashSaveRequestPayload>),
+    #[serde(rename = "stash_pop_request")]
+    StashPop(Box<StashPopRequestPayload>),
+    #[serde(rename = "stash_list_request")]
+    StashList(Box<StashListRequestPayload>),
+    #[serde(rename = "checkout_merge_request")]
+    CheckoutMerge(Box<CheckoutMergeRequestPayload>),
+    #[serde(rename = "checkout_merge_from_base_request")]
+    CheckoutMergeFromBase(Box<CheckoutMergeFromBaseRequestPayload>),
+    #[serde(rename = "workspace.base_branch.set.request")]
+    WorkspaceBaseBranchSet(Box<WorkspaceBaseBranchSetRequestPayload>),
+    #[serde(rename = "checkout.diff.get.request")]
+    CheckoutDiffGet(Box<CheckoutDiffGetRequestPayload>),
     #[serde(rename = "checkout_pull_request")]
     CheckoutPull { cwd: String, request_id: String },
     #[serde(rename = "checkout_push_request")]
@@ -1312,6 +1330,42 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout_commit_response")]
     CheckoutCommitResponse {
         payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout.refresh.response")]
+    CheckoutRefreshResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout_switch_branch_response")]
+    CheckoutSwitchBranchResponse {
+        payload: Box<CheckoutSwitchBranchResponsePayload>,
+    },
+    #[serde(rename = "stash_save_response")]
+    StashSaveResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "stash_pop_response")]
+    StashPopResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "stash_list_response")]
+    StashListResponse {
+        payload: Box<StashListResponsePayload>,
+    },
+    #[serde(rename = "checkout_merge_response")]
+    CheckoutMergeResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout_merge_from_base_response")]
+    CheckoutMergeFromBaseResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "workspace.base_branch.set.response")]
+    WorkspaceBaseBranchSetResponse {
+        payload: Box<WorkspaceBaseBranchSetResponsePayload>,
+    },
+    #[serde(rename = "checkout.diff.get.response")]
+    CheckoutDiffGetResponse {
+        payload: Box<CheckoutDiffGetResponsePayload>,
     },
     #[serde(rename = "checkout_pull_response")]
     CheckoutPullResponse {
@@ -2073,6 +2127,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "agentHistorySearch"
             | "archivedAgentsFilter"
             | "checkoutRefresh"
+            | "checkoutCommitPaths"
             | "workspaceMultiplicity"
             | "projectRemove"
             | "projectAdd"
@@ -3522,6 +3577,15 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "checkout_status_request"
                         | "checkout_pr_status_request"
                         | "checkout_commit_request"
+                        | "checkout.refresh.request"
+                        | "checkout_switch_branch_request"
+                        | "stash_save_request"
+                        | "stash_pop_request"
+                        | "stash_list_request"
+                        | "checkout_merge_request"
+                        | "checkout_merge_from_base_request"
+                        | "workspace.base_branch.set.request"
+                        | "checkout.diff.get.request"
                         | "checkout_pull_request"
                         | "checkout_push_request"
                         | "set_agent_mode_request"
@@ -3661,6 +3725,15 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "checkout_status_update"
                     | "checkout_pr_status_response"
                     | "checkout_commit_response"
+                    | "checkout.refresh.response"
+                    | "checkout_switch_branch_response"
+                    | "stash_save_response"
+                    | "stash_pop_response"
+                    | "stash_list_response"
+                    | "checkout_merge_response"
+                    | "checkout_merge_from_base_response"
+                    | "workspace.base_branch.set.response"
+                    | "checkout.diff.get.response"
                     | "checkout_pull_response"
                     | "checkout_push_response"
                     | "agent.skills.get_status.response"
@@ -3927,9 +4000,18 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::ProjectList { request_id, .. }
         | SessionInboundMessage::CheckoutStatus { request_id, .. }
         | SessionInboundMessage::CheckoutPrStatus { request_id, .. }
+        | SessionInboundMessage::CheckoutRefresh { request_id, .. }
         | SessionInboundMessage::CheckoutPull { request_id, .. }
         | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id),
         SessionInboundMessage::UsageListReports(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutSwitchBranch(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StashSave(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StashPop(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StashList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutMerge(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutMergeFromBase(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),

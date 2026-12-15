@@ -53,10 +53,10 @@ use crate::composer::{
 use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
 use crate::state::{
-    AgentSession, AgentStatus, ConnectionStatus, GitAction, HistoryEntry, MAX_PLUGIN_LOG_ENTRIES,
-    PendingPermission, PluginActionKind, PluginActionOutcome, PluginInstallation, PluginLogEntry,
-    PluginLogStream, PluginRuntimeSnapshot, PluginStatus, TimelineEntry, TimelineKind,
-    TimelinePosition, Workspace,
+    AgentSession, AgentStatus, ConnectionStatus, GitAction, GitRequest, HistoryEntry,
+    MAX_PLUGIN_LOG_ENTRIES, PendingPermission, PluginActionKind, PluginActionOutcome,
+    PluginInstallation, PluginLogEntry, PluginLogStream, PluginRuntimeSnapshot, PluginStatus,
+    TimelineEntry, TimelineKind, TimelinePosition, Workspace,
 };
 use crate::timeline::{
     self, MessageImage, NoticeLevel, TimelineMarker, ToolCallView, ToolKind, ToolStatus,
@@ -461,11 +461,16 @@ pub enum BridgeCommand {
     RefreshUsage {
         force: bool,
     },
+    /// Load the uncommitted files for one instance of the commit dialog.
+    CommitDiff {
+        cwd: String,
+        request_id: String,
+    },
     /// Run a git action on a workspace's checkout.
     GitAction {
         workspace_id: String,
         cwd: String,
-        action: GitAction,
+        request: GitRequest,
     },
     /// Send a composer message (text, images and uploaded files) to an existing agent.
     SendMessage(Box<OutgoingMessage>),
@@ -607,14 +612,15 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("RefreshUsage")
                 .field("force", force)
                 .finish(),
+            Self::CommitDiff { .. } => formatter.write_str("CommitDiff"),
             Self::GitAction {
                 workspace_id,
-                action,
+                request,
                 ..
             } => formatter
                 .debug_struct("GitAction")
                 .field("workspace_id", workspace_id)
-                .field("action", action)
+                .field("action", &request.action())
                 .finish_non_exhaustive(),
             Self::SendMessage(message) => {
                 formatter.debug_tuple("SendMessage").field(message).finish()
@@ -827,6 +833,10 @@ pub enum BridgeEvent {
     },
     UsageFailed {
         message: String,
+    },
+    CommitDiff {
+        request_id: String,
+        result: Result<Vec<crate::commit::File>, String>,
     },
     /// The daemon answered a git action; `error` when it failed.
     GitActionFinished {
@@ -1147,6 +1157,7 @@ impl TimelineRead {
 }
 
 struct DirectoryState {
+    prs: crate::bridge_sidebar::SidebarPrs,
     checkouts: BTreeMap<String, CheckoutFacts>,
     workspaces: BTreeMap<String, WorkspaceDescriptor>,
     agents: BTreeMap<String, BridgeAgentRecord>,
@@ -1188,6 +1199,7 @@ impl DirectoryState {
         agent_subscription: DirectorySubscription,
     ) -> Self {
         Self {
+            prs: Default::default(),
             checkouts: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             agents: BTreeMap::new(),
@@ -1224,7 +1236,7 @@ impl DirectoryState {
                 return false;
             }
             let base = descriptor_facts(workspace).git;
-            projected_git(workspace, base, previous)
+            projected_git(workspace, base.clone(), previous)
                 != projected_git(workspace, base, next.as_ref())
         });
         if let Some(facts) = next {
@@ -2654,6 +2666,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshHistoryAgent { .. })
             | Ok(BridgeCommand::RefreshUsage { .. })
+            | Ok(BridgeCommand::CommitDiff { .. })
             | Ok(BridgeCommand::GitAction { .. }) => {}
             Ok(BridgeCommand::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 return true;
@@ -3144,6 +3157,11 @@ async fn run_connected(
     let exit = 'connected: loop {
         // request() consumes unrelated frames. Give each concurrent scan its own
         // socket, leaving control reads and the events socket's archive preflight alone.
+        while let Some(request) = directory.prs.next_request() {
+            if let Err(error) = events_client.send(request).await {
+                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+            }
+        }
         if let Some((cwd, request_id)) = sidebar.checkout_request() {
             let connector = checkout_connector.clone();
             checkout_tasks.spawn(async move {
@@ -3225,8 +3243,19 @@ async fn run_connected(
                             }
                             continue 'connected;
                         }
+                        if let SessionOutboundMessage::CheckoutPrStatusResponse { payload } = &message {
+                            if directory.prs.reply(payload) && directory.ready()
+                                && !emit_directory(&mut directory, events, waker)
+                            {
+                                break 'connected LoopExit::Shutdown;
+                            }
+                            continue 'connected;
+                        }
                         if let Some(status) = sidebar.checkout_status(&message) {
-                            if directory.update_checkout(status) && directory.ready()
+                            let pr_changed = matches!(&message,
+                                SessionOutboundMessage::CheckoutStatusUpdate { payload }
+                                    if directory.prs.update(payload));
+                            if (directory.update_checkout(status) || pr_changed) && directory.ready()
                                 && !emit_directory(&mut directory, events, waker)
                             {
                                 break 'connected LoopExit::Shutdown;
@@ -4159,12 +4188,18 @@ async fn run_connected(
                                 }
                             }
                         }
+                        Ok(BridgeCommand::CommitDiff { cwd, request_id }) => {
+                            let message = sidebar.commit_diff_request(cwd, request_id);
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
                         Ok(BridgeCommand::GitAction {
                             workspace_id,
                             cwd,
-                            action,
+                            request,
                         }) => {
-                            let message = sidebar.git_request(workspace_id, cwd, action);
+                            let message = sidebar.git_request(workspace_id, cwd, request);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
                                     error,
@@ -6462,6 +6497,7 @@ fn emit_directory(
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> bool {
+    directory.prs.observe(&directory.workspaces);
     let workspaces = directory_snapshot(directory);
     // The UI drops the timeline of an agent that leaves the list (e.g. archived); forget what
     // the bridge showed for it, so a restored agent reads its history again instead of only
@@ -6479,8 +6515,8 @@ fn projected_git(
     mut git: Option<crate::state::GitSummary>,
     checkout: Option<&CheckoutFacts>,
 ) -> Option<crate::state::GitSummary> {
-    if let (Some(git), Some(checkout)) = (&mut git, checkout) {
-        checkout.apply(workspace, git);
+    if let Some(checkout) = checkout {
+        checkout.apply(workspace, &mut git);
     }
     git
 }
@@ -6522,6 +6558,7 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                     .map(crate::composer::ForkProject::from);
             }
             let mut facts = descriptor_facts(workspace);
+            directory.prs.project(workspace, &mut facts);
             facts.git = projected_git(
                 workspace,
                 facts.git,
@@ -8731,10 +8768,8 @@ mod sidebar_projection_tests {
     }
 
     fn git_runtime_descriptor() -> Value {
-        let path = format!(
-            "{}/../../tests/fixtures/protocol/workspace_update_git_runtime.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let path = crate::test_paths::manifest_dir()
+            .join("../../tests/fixtures/protocol/workspace_update_git_runtime.json");
         let frame: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         frame["message"]["payload"]["workspace"].clone()
     }
@@ -8860,12 +8895,10 @@ mod sidebar_projection_tests {
     }
 
     fn protocol_fixture(name: &str) -> SessionOutboundMessage {
-        let path = format!(
-            "{}/../../tests/fixtures/protocol/{name}",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let frame =
-            std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let path =
+            crate::test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}"));
+        let frame = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         match paseo_protocol::decode_ws_outbound(&frame).expect("frame decodes") {
             paseo_protocol::WSOutboundMessage::Session { message } => message,
             other => panic!("expected a session frame, got {other:?}"),
@@ -9055,13 +9088,15 @@ mod sidebar_projection_tests {
         assert!(sidebar.checkout_request().is_none());
         assert_eq!(cwd, workspace.workspace_directory);
         directory.workspaces.insert(workspace.id.clone(), workspace);
-        let git = |directory: &DirectoryState| directory_snapshot(directory)[0].git.unwrap();
+        let git =
+            |directory: &DirectoryState| directory_snapshot(directory)[0].git.clone().unwrap();
         let original = git(&directory);
         let frame: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/protocol/checkout_status_response_git.json"
         ))
         .unwrap();
         let mut message = frame["message"].clone();
+        message["payload"]["aheadBehind"]["behind"] = json!(4);
         message["payload"]["pullRemote"] = Value::Null;
         message["payload"]["pushRemote"] = json!("fork");
         message["payload"]["upstreamState"] = json!("gone");
@@ -9088,6 +9123,11 @@ mod sidebar_projection_tests {
         assert_eq!(summary.behind, None);
         assert_eq!(summary.ahead, None);
         assert_eq!(summary.ahead_of_base, 3);
+        assert_eq!(summary.behind_of_base, 4);
+        assert_eq!(
+            summary.base_ref.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
         assert_eq!(
             crate::sidebar_actions::primary_git_action(&directory_snapshot(&directory)[0]),
             Some(GitAction::Push)
@@ -9207,7 +9247,7 @@ mod sidebar_projection_tests {
         assert_eq!(pull_request.number, Some(366));
         assert_eq!(pull_request.state, PrState::Merged);
         assert_eq!(pull_request.checks, Some(CheckSummary::Passed));
-        assert!(workspace.git.expect("git").is_dirty);
+        assert!(workspace.git.as_ref().expect("git").is_dirty);
         assert!(!workspace.background);
     }
 

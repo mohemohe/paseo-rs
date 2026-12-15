@@ -367,6 +367,12 @@ impl SessionContext {
         !self.owned_subscriptions() && caps.project_updates && !caps.explicit_event_subscriptions
     }
 
+    /// Upstream legacyWantsEvent keeps checkout status implicit even when
+    /// other events require explicit subscriptions.
+    pub(crate) fn receives_implicit_checkout_updates(&self) -> bool {
+        !self.owned_subscriptions() && self.has_any_permission(&[DaemonPermission::WorkspaceRead])
+    }
+
     /// Upstream skips `attention_required` stream events for modern and
     /// `selective_agent_timeline` sources; they get `agent_attention_required`.
     pub(crate) fn receives_attention_stream_events(&self) -> bool {
@@ -839,11 +845,20 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProjectIconGet(_)
         | SessionInboundMessage::ProjectIcon(_)
         | SessionInboundMessage::WorkspaceLabelDeleteInspect(_)
+        | SessionInboundMessage::CheckoutRefresh { .. }
+        | SessionInboundMessage::CheckoutDiffGet(_)
+        | SessionInboundMessage::StashList(_)
         | SessionInboundMessage::CheckoutStatus { .. }
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::CheckoutCommit(_)
+        | SessionInboundMessage::CheckoutSwitchBranch(_)
+        | SessionInboundMessage::StashSave(_)
+        | SessionInboundMessage::StashPop(_)
+        | SessionInboundMessage::CheckoutMerge(_)
+        | SessionInboundMessage::CheckoutMergeFromBase(_)
+        | SessionInboundMessage::WorkspaceBaseBranchSet(_)
         | SessionInboundMessage::CheckoutPull { .. }
         | SessionInboundMessage::CheckoutPush { .. }
         | SessionInboundMessage::SetAgentMode(_)
@@ -964,6 +979,15 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
         SessionInboundMessage::CheckoutPrStatus { .. } => "checkout_pr_status_request",
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
+        SessionInboundMessage::CheckoutRefresh { .. } => "checkout.refresh.request",
+        SessionInboundMessage::CheckoutSwitchBranch(_) => "checkout_switch_branch_request",
+        SessionInboundMessage::StashSave(_) => "stash_save_request",
+        SessionInboundMessage::StashPop(_) => "stash_pop_request",
+        SessionInboundMessage::StashList(_) => "stash_list_request",
+        SessionInboundMessage::CheckoutMerge(_) => "checkout_merge_request",
+        SessionInboundMessage::CheckoutMergeFromBase(_) => "checkout_merge_from_base_request",
+        SessionInboundMessage::WorkspaceBaseBranchSet(_) => "workspace.base_branch.set.request",
+        SessionInboundMessage::CheckoutDiffGet(_) => "checkout.diff.get.request",
         SessionInboundMessage::CheckoutPull { .. } => "checkout_pull_request",
         SessionInboundMessage::CheckoutPush { .. } => "checkout_push_request",
         SessionInboundMessage::SetAgentMode(_) => "set_agent_mode_request",
@@ -1644,6 +1668,64 @@ pub(crate) async fn dispatch(
                 .workspace
                 .git()
                 .handle_pr_status_request(&ctx, cwd, request_id)
+                .await;
+        }
+        SessionInboundMessage::CheckoutRefresh { cwd, request_id } => {
+            services
+                .workspace
+                .git()
+                .handle_refresh(&ctx, cwd, request_id)
+                .await;
+        }
+        SessionInboundMessage::CheckoutSwitchBranch(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_switch(&ctx, *payload, services.workspace.update_publisher())
+                .await;
+        }
+        SessionInboundMessage::StashList(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_stash_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::CheckoutDiffGet(payload) => {
+            services.workspace.git().handle_diff(&ctx, *payload).await;
+        }
+        SessionInboundMessage::StashSave(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::StashSave(payload))
+                .await;
+        }
+        SessionInboundMessage::StashPop(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::StashPop(payload))
+                .await;
+        }
+        SessionInboundMessage::CheckoutMerge(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::Merge(payload))
+                .await;
+        }
+        SessionInboundMessage::CheckoutMergeFromBase(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::MergeFromBase(payload))
+                .await;
+        }
+        SessionInboundMessage::WorkspaceBaseBranchSet(payload) => {
+            services
+                .workspace
+                .handle_base_branch_set(&ctx, *payload)
                 .await;
         }
         SessionInboundMessage::CheckoutCommit(payload) => {

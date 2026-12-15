@@ -12,6 +12,7 @@ pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
 mod command_center;
+pub mod commit;
 pub mod composer;
 mod diagnostics;
 mod editors;
@@ -85,7 +86,10 @@ pub fn spec() -> AppSpec<State> {
     AppSpec::<State> {
         scenes: scenes::SCENES,
         on_key: Some(on_key),
-        poll: Some(workspace_switcher::poll),
+        poll: Some(|state, seconds, tx| {
+            let expired = sidebar_actions::expire_git_successes(state, seconds, tx);
+            workspace_switcher::poll(state, seconds, tx) || expired
+        }),
         families: (SANS_FAMILIES, "ui-monospace"),
         ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
     }
@@ -133,6 +137,13 @@ fn support_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.support.dialog.is_some() {
         return support_key(state, event, tx);
+    }
+    if state.commit_dialog.is_some() {
+        if event.key == Key::Escape {
+            commit::close(state);
+            return true;
+        }
+        return shortcuts::on_key(state, event, tx);
     }
     if event.key == Key::Escape && (state.open_menu.is_some() || state.command_center.is_some()) {
         return false;
@@ -210,3 +221,7 @@ mod offline_daemon;
 mod sidebar_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

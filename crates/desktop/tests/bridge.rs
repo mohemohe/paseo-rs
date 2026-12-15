@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
 use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
-use paseo_desktop::state::{ConnectionStatus, GitAction};
+use paseo_desktop::state::{ConnectionStatus, GitAction, GitRequest};
 use paseo_protocol::{
     AgentCreateFields, AgentCreateRequest, AgentSessionConfig, OptionalNullable,
     SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
@@ -317,7 +317,7 @@ async fn bridge_runs_sidebar_requests_against_the_daemon() {
         .send(BridgeCommand::GitAction {
             workspace_id: workspace_id.clone(),
             cwd: workspace_path.to_string_lossy().into_owned(),
-            action: GitAction::Push,
+            request: GitRequest::Push,
         })
         .expect("bridge accepts commands");
     let finished = wait_for_event(&bridge.events, |event| {

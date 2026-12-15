@@ -117,7 +117,12 @@ impl CommandCenter {
         let mut archives = self.rendered_archives.borrow_mut();
         archives.clear();
         for result in results {
-            if let CommandResult::Archived { workspace_id, entry, .. } = result {
+            if let CommandResult::Archived {
+                workspace_id,
+                entry,
+                ..
+            } = result
+            {
                 archives.insert(workspace_id.clone(), entry.clone());
             } else if let CommandResult::Workspace {
                 workspace_id,
@@ -146,9 +151,18 @@ pub(crate) fn choose_active_command(state: &mut State, tx: &mut Tx) {
         .find(|result| result.key() == key)
     {
         // A later page may have replaced this workspace's representative before paint.
-        if let CommandResult::Archived { workspace_id, entry, .. } = &mut result {
+        if let CommandResult::Archived {
+            workspace_id,
+            entry,
+            ..
+        } = &mut result
+        {
             let Some(rendered) = state.command_center.as_ref().and_then(|center| {
-                center.rendered_archives.borrow().get(workspace_id.as_str()).cloned()
+                center
+                    .rendered_archives
+                    .borrow()
+                    .get(workspace_id.as_str())
+                    .cloned()
             }) else {
                 return;
             };
@@ -1063,7 +1077,11 @@ impl CommandHistory {
             let Some(archive) = &entry.archive else {
                 continue;
             };
-            if entry.workspace_id.as_ref().is_none_or(|id| id.trim().is_empty()) {
+            if entry
+                .workspace_id
+                .as_ref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
                 continue;
             }
             // The bridge marks null workspaceName as detached. For palette restores
@@ -1425,10 +1443,7 @@ mod tests {
         let fields = ["awayuki", "project · main"];
         assert!(workspace_match(w, &["review", "author"], &fields).is_none());
         let agent = |tokens: &[&str], fields: &[&str; 2]| {
-            workspace_match(w, tokens, fields)
-                .unwrap()
-                .1
-                .map(|a| a.id)
+            workspace_match(w, tokens, fields).unwrap().1.map(|a| a.id)
         };
         assert_eq!(
             agent(&["main", "review"], &fields).as_deref(),

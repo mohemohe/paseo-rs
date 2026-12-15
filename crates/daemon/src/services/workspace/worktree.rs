@@ -489,7 +489,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> io::Result<Output> {
     crate::services::process::run_bounded_raw("git", args, cwd, WORKTREE_GIT_TIMEOUT)
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let output = run_git(cwd, args)?;
     if !output.status.success() {
         return Err(io::Error::other(
@@ -573,7 +573,7 @@ impl RefSnapshot {
             .cloned()
     }
 
-    fn remote_for_branch(&self, branch: &str) -> Option<String> {
+    pub(super) fn remote_for_branch(&self, branch: &str) -> Option<String> {
         let cached = |remote: &str| {
             let reference = format!("refs/remotes/{remote}/{branch}");
             self.refs.contains(&reference).then_some(reference)

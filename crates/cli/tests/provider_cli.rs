@@ -1,3 +1,6 @@
+#[path = "support/binary.rs"]
+mod binary;
+
 use std::{collections::BTreeSet, fs, path::Path, process::Stdio, time::Duration};
 
 use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
@@ -34,7 +37,7 @@ async fn setup(script: &str) -> (TempDir, DaemonHandle) {
 async fn cli(home: &Path, args: &[&str], exit: i32) -> String {
     let output = timeout(
         Duration::from_secs(20),
-        Command::new(env!("CARGO_BIN_EXE_paseo-rs"))
+        Command::new(binary::paseo_rs())
             .arg("--home")
             .arg(home)
             .arg("provider")

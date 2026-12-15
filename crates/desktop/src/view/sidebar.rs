@@ -809,10 +809,20 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
             .map(|number| number.to_string())
             .unwrap_or_default();
         let label = format!("{number}{}", pull_request.state.badge_suffix());
+        let url = pull_request.url.clone();
         items.push(
             row()
                 .key(format!("workspace-{}-pr", workspace.id))
-                .role("text")
+                .role("link")
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .radius(4.0)
+                .hover_fill(t.interaction_highlight)
+                .on_press(move |state: &mut State| {
+                    if url.starts_with("https://") {
+                        sidebar_actions::open_help_link(state, &url);
+                    }
+                })
                 .label(format!(
                     "プルリクエスト {number} {}",
                     pull_request.state.label(pull_request.draft)

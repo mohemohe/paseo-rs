@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"checkout_merge_response","payload":{"cwd":"/repo","success":false,"error":{"code":"MERGE_CONFLICT","message":"Conflict"},"requestId":"req-checkout_merge"}}}

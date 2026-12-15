@@ -1292,6 +1292,10 @@ mod tests {
             pr_number_from_url("https://gitlab.com/o/r/-/merge_requests/7?x=1"),
             Some(7)
         );
+        assert_eq!(
+            pr_number_from_url("https://forge.example/o/r/pulls/9"),
+            Some(9)
+        );
         assert_eq!(pr_number_from_url("https://github.com/o/r/issues/3"), None);
         assert_eq!(
             check_summary(&[CheckStatus::Success, CheckStatus::Skipped], None),

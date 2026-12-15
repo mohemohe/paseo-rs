@@ -1709,7 +1709,8 @@ fn thumbnail_glyph_only_appears_for_failed_decodes() {
     let mut valid = tiny_png();
     // Complete the fixture's PNG header with a one-pixel IDAT and IEND.
     valid.extend_from_slice(&[
-        0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137,
+        153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ]);
     for (bytes, failed) in [(valid, false), (b"garbage".to_vec(), true)] {
         let (mut state, _) = live_state();
@@ -1720,7 +1721,9 @@ fn thumbnail_glyph_only_appears_for_failed_decodes() {
         let mut rt = runtime(state);
         rt.frame(0.0);
         assert_eq!(
-            rt.elements().iter().any(|el| el.label.as_deref() == Some("画像を読み込めません")),
+            rt.elements()
+                .iter()
+                .any(|el| el.label.as_deref() == Some("画像を読み込めません")),
             failed
         );
     }
@@ -1741,12 +1744,18 @@ fn message_images_deduplicate_and_retry_after_disconnect() {
     }];
     load_message_thumbnails(&mut state, &entries);
     load_message_thumbnails(&mut state, &entries);
-    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
     fail_in_flight(&mut state, "offline");
     finish_message_image(&mut state, path.clone(), None);
     assert!(state.compose.message_thumbnails.is_empty());
     retry_message_images(&mut state);
-    assert!(matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { .. }]));
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
     finish_message_image(&mut state, path.clone(), None);
     let thumbnail = &state.compose.message_thumbnails[&path];
     assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
@@ -1763,11 +1772,20 @@ fn poll_rebuilds_a_rendered_thumbnail_on_decode_failure_once() {
     let key = state.selected_composer_key().unwrap();
     let id = state.compose.attachments[&key][0].id;
     // Hold the decode result back until the first frame, independent of worker speed.
-    let image = state.compose.thumbnails.get_mut(&id).unwrap().image.take().unwrap();
+    let image = state
+        .compose
+        .thumbnails
+        .get_mut(&id)
+        .unwrap()
+        .image
+        .take()
+        .unwrap();
     let mut rt = runtime(state);
-    let glyph = |rt: &Runtime<State>| rt.elements().iter().any(|e| {
-        e.label.as_deref() == Some("画像を読み込めません")
-    });
+    let glyph = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("画像を読み込めません"))
+    };
     rt.frame(0.0);
     assert!(!glyph(&rt));
     assert!(image.wait().is_err());
@@ -1834,9 +1852,11 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
             .any(|element| element.label.as_deref() == Some("shot.png")),
         "the image's thumbnail"
     );
-    assert!(inside("image-only")
-        .iter()
-        .any(|element| element.label.as_deref() == Some("画像を読み込めません")));
+    assert!(
+        inside("image-only")
+            .iter()
+            .any(|element| element.label.as_deref() == Some("画像を読み込めません"))
+    );
     assert!(
         inside("files-only")
             .iter()
@@ -2040,7 +2060,9 @@ fn idle_escape_withdraws_before_new_input_without_interrupting() {
     rt.update(move |state, _| {
         assert!(state.compose.pending_sends[&first].dispatch.withdrawn());
         assert!(state.compose.pending_sends[&second].dispatch.withdrawn());
-        state.selected_composer_mut().replace_text("newer".to_owned());
+        state
+            .selected_composer_mut()
+            .replace_text("newer".to_owned());
         add_image_bytes(state, Arc::from(&b"png"[..]));
         let key = state.selected_composer_key().unwrap();
         state.compose.attachments.get_mut(&key).unwrap().push(a);
@@ -2048,11 +2070,14 @@ fn idle_escape_withdraws_before_new_input_without_interrupting() {
             message_send_finished(state, id, false);
         }
     });
-    assert_eq!(rt.state.composer.text, "first
+    assert_eq!(
+        rt.state.composer.text,
+        "first
 
 second
 
-newer");
+newer"
+    );
     assert_eq!(rt.state.composer.anchor, rt.state.composer.text.len());
     assert_eq!(rt.state.composer.focus, rt.state.composer.anchor);
     let list = &rt.state.compose.attachments[&key];
@@ -2418,7 +2443,9 @@ fn missing_context_usage_frees_toolbar_space_for_agent_settings() {
 
 #[test]
 fn folded_model_menu_keeps_agent_settings_reachable() {
-    for width in [360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0] {
+    for width in [
+        360.0, 310.0, 300.0, 214.0, 180.0, 150.0, 148.0, 147.0, 116.0, 68.0,
+    ] {
         let mut state = State::default();
         stream_selected(&mut state);
         // Isolate toolbar breakpoints from the sidebar's adaptive width.
@@ -2447,7 +2474,12 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
             let model = rect("composer-model");
             assert!(model[0] + model[2] <= controls[0] + controls[2]);
         }
-        for key in ["composer-attach", "composer-model", "interrupt", "composer-context"] {
+        for key in [
+            "composer-attach",
+            "composer-model",
+            "interrupt",
+            "composer-context",
+        ] {
             if key == "composer-context" && row[2] < 128.0 {
                 continue;
             }
@@ -2555,10 +2587,9 @@ fn mode_labels_are_sentence_cased_like_upstream() {
     assert_eq!(thinking_label("max", ""), "Max");
 }
 
-/// A clean, pushed feature branch still differs from its base: its diff pill shows, but the
-/// header has no git menu to open, so the pill is a plain status.
+/// A clean, pushed feature branch can still open the Git menu without a primary action.
 #[test]
-fn the_diff_pill_of_a_pushed_branch_opens_nothing() {
+fn the_diff_pill_of_a_pushed_branch_opens_git_actions() {
     let (mut state, _received) = live_state();
     let workspace_id = state.selected_workspace.clone();
     let workspace = state
@@ -2585,7 +2616,8 @@ fn the_diff_pill_of_a_pushed_branch_opens_nothing() {
 
     assert!(rt.find("composer-diff-pill").is_some(), "the diff shows");
     rt.click("composer-diff-pill");
-    assert_eq!(rt.state.open_menu, None, "no menu is left open");
+    assert_eq!(rt.state.open_menu, Some(crate::state::ShellMenu::Git));
+    assert!(rt.find("changes-menu-pull").is_some());
 }
 
 /// While a draft's agent is being created, its controls keep what it was sent with.

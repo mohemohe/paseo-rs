@@ -394,7 +394,13 @@ async fn selected_checkout_projects_remote_availability() {
         workspace_id: id.clone(),
         workspace_name: "workspace".into(),
     });
-    let remotes_for = |rows: &[Workspace]| rows.iter().find(|row| row.id == id)?.git?.sync_remotes;
+    let remotes_for = |rows: &[Workspace]| {
+        rows.iter()
+            .find(|row| row.id == id)?
+            .git
+            .as_ref()?
+            .sync_remotes
+    };
     let remotes = remotes_for(&latest).unwrap_or_else(|| {
         wait_for(&bridge, |event| match event {
             BridgeEvent::Directory { workspaces } => remotes_for(&workspaces),
