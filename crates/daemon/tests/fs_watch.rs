@@ -55,15 +55,17 @@ async fn missing_create_delete_and_legacy_unsubscribe() {
     let reply = legacy_request(
         &mut ws,
         json!({"type":"fs.file.subscribe.request","requestId":"watch",
-        "subscriptionId":"mine","cwd":dir.path(),"path":"new.txt"}),
+        "subscriptionId":"mine","cwd":dir.path(),"path":"./new.txt"}),
         "fs.file.subscribe.response",
     )
     .await;
     assert_eq!(reply["initial"]["status"], "missing", "{reply}");
+    assert_eq!(reply["initial"]["path"], "./new.txt");
     fs::write(&file, "created").unwrap();
     let update = receive(&mut ws, UPDATE).await;
     assert_eq!(update["subscriptionId"], "mine");
     assert_eq!(update["version"]["status"], "ready");
+    assert_eq!(update["version"]["path"], "./new.txt");
     assert_eq!(update["version"]["size"], 7);
     fs::remove_file(&file).unwrap();
     let update = receive(&mut ws, UPDATE).await;
@@ -95,19 +97,19 @@ async fn shared_target_retains_per_listener_paths_and_modern_release() {
     let sub = dir.path().join("sub");
     fs::create_dir(&sub).unwrap();
     let file = sub.join("item");
-    fs::write(&file, "first").unwrap();
+    fs::write(&file, format!("{}界", "a".repeat(8191))).unwrap();
     let daemon = start(home.path()).await;
     let mut first = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
     let mut second = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
     let mut ids = Vec::new();
     let mut revisions = Vec::new();
-    for (client, cwd, path) in [
-        (&mut first, dir.path(), "sub/item"),
-        (&mut second, sub.as_path(), "item"),
+    for (client, cwd, requested, path) in [
+        (&mut first, dir.path(), file.to_str().unwrap(), "sub/item"),
+        (&mut second, sub.as_path(), "./item", "item"),
     ] {
         let reply = client
             .request(
-                json!({"type":"fs.file.subscribe.request","cwd":cwd,"path":path}),
+                json!({"type":"fs.file.subscribe.request","cwd":cwd,"path":requested}),
                 "fs.file.subscribe.response",
             )
             .await;
@@ -117,6 +119,7 @@ async fn shared_target_retains_per_listener_paths_and_modern_release() {
         ids.push(id.to_owned());
         let initial = &reply["initial"];
         assert_eq!(initial["status"], "ready", "{reply}");
+        assert_eq!(initial["kind"], "text");
         assert_eq!(initial["cwd"], json!(cwd));
         assert_eq!(initial["path"], path);
         revisions.push(initial["revision"].as_str().unwrap().to_owned());

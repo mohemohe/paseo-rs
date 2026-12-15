@@ -268,6 +268,12 @@ pub(crate) fn file_version(cwd: &str, path: &str) -> FileVersion {
         let (file, meta) = open_regular(&target)?;
         let mut sample = Vec::new();
         file.take(8192).read_to_end(&mut sample)?;
+        // A sniff sample can end mid-character. Complete reads stay strict.
+        if let Err(err) = std::str::from_utf8(&sample)
+            && err.error_len().is_none()
+        {
+            sample.truncate(err.valid_up_to());
+        }
         let (kind, _, mime, _) = classify(&extension(&target), sample);
         Ok(FileVersion::Ready {
             cwd: root.to_string_lossy().into_owned(),

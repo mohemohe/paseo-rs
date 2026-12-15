@@ -131,19 +131,18 @@ impl FileRequest {
             if let Err(err) = file.target() {
                 return file.error(err);
             }
-            let mut version = file_version(&file.cwd, &file.path);
-            match &mut version {
-                FileVersion::Ready { cwd, path, .. }
-                | FileVersion::Missing { cwd, path }
-                | FileVersion::Error { cwd, path, .. } => {
-                    cwd.clone_from(&file.cwd);
-                    path.clone_from(&file.path);
-                }
-            }
-            version
+            file_version(&file.cwd, &file.path)
         })
         .await
         .unwrap_or_else(|err| self.error(err))
+    }
+}
+
+fn identity(version: &mut FileVersion) -> (&mut String, &mut String) {
+    match version {
+        FileVersion::Ready { cwd, path, .. }
+        | FileVersion::Missing { cwd, path }
+        | FileVersion::Error { cwd, path, .. } => (cwd, path),
     }
 }
 
@@ -177,6 +176,21 @@ pub(crate) async fn subscribe(
     services: &DaemonServices,
     request: FsFileSubscribeRequestPayload,
 ) {
+    subscribe_file(
+        ctx,
+        services.paseo_home.clone(),
+        services.file_observers.clone(),
+        request,
+    )
+    .await;
+}
+
+async fn subscribe_file(
+    ctx: &SessionContext,
+    home: PathBuf,
+    observers: Observers,
+    request: FsFileSubscribeRequestPayload,
+) {
     let ids = match ctx.begin_subscription(&request.request_id, request.subscription_id.as_deref())
     {
         Ok(ids) => ids,
@@ -188,11 +202,10 @@ pub(crate) async fn subscribe(
     };
     let subscription_id = ids.response_id.clone();
     let file = Arc::new(FileRequest {
-        home: services.paseo_home.clone(),
+        home,
         cwd: request.cwd,
         path: request.path,
     });
-    let observers = services.file_observers.clone();
     let bootstrap = file.clone();
     let listener = tokio::task::spawn_blocking(move || {
         bootstrap.target().map(|target| observers.listen(target))
@@ -208,15 +221,25 @@ pub(crate) async fn subscribe(
             let mut previous = initial.clone();
             let outbound = ctx.subscription_outbound(&ids.id);
             let id = subscription_id.clone();
+            let mut disconnect = ctx.disconnect_watch();
             let task = tokio::spawn(async move {
                 if ready.await.is_err() {
                     return;
                 }
-                while changes.changed().await.is_ok() {
-                    let version = file.version().await;
+                loop {
+                    tokio::select! {
+                        _ = disconnect.wait_for(|closed| *closed) => return,
+                        result = changes.changed() => if result.is_err() { return; },
+                    }
+                    let mut version = file.version().await;
                     if unchanged(&previous, &version) {
                         continue;
                     }
+                    // Upstream pins each listener's initial identity across status changes.
+                    let (cwd, path) = identity(&mut previous);
+                    let (next_cwd, next_path) = identity(&mut version);
+                    next_cwd.clone_from(cwd);
+                    next_path.clone_from(path);
                     previous = version.clone();
                     if !outbound
                         .send_session(SessionOutboundMessage::FsFileUpdate {
@@ -275,4 +298,41 @@ pub(crate) async fn unsubscribe(
         }),
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fs_watch_disconnect_drops_idle_observer() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let observers = Observers::default();
+        let (disconnect, closed) = watch::channel(false);
+        let (outbound, _frames) = crate::router::outbound_channel(4, closed.clone());
+        let ctx = SessionContext::new(1, outbound, closed);
+        subscribe_file(
+            &ctx,
+            home.path().into(),
+            observers.clone(),
+            FsFileSubscribeRequestPayload {
+                request_id: "watch".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                path: "idle.txt".into(),
+                subscription_id: None,
+            },
+        )
+        .await;
+        assert_eq!(observers.0.lock().unwrap().len(), 1);
+        disconnect.send_replace(true);
+        drop(ctx);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !observers.0.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle observer survived disconnect");
+    }
 }
