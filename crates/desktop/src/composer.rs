@@ -1254,6 +1254,11 @@ impl ComposerStore {
         id
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_test_catalogs(&mut self) {
+        self.catalogs.clear();
+    }
+
     /// Clears what live mode must not inherit from the mock state.
     pub(crate) fn reset_for_live(&mut self) {
         self.completion = Default::default();

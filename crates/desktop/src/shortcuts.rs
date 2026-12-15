@@ -123,6 +123,9 @@ pub(crate) fn help_rows() -> Vec<(&'static str, &'static str, String)> {
     ];
     for (chord, action) in BINDINGS.iter() {
         let (section, label) = match action {
+            ModelMenu => (INPUT, "モデルメニューを切り替え"),
+            CycleThinking => (INPUT, "推論レベルを順に切り替え"),
+            CycleMode => (INPUT, "モードを順に切り替え"),
             Find => (GENERAL, "タイムラインを検索"),
             Settings => (GENERAL, "設定を切り替え"),
             Theme => (GENERAL, "テーマを順に切り替え"),

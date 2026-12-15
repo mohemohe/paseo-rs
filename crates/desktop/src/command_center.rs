@@ -1301,7 +1301,7 @@ mod tests {
         assert!(command_results(&state).iter().any(|r| matches!(r,
             CommandResult::Action(action) if action.id == "model-claude-haiku-5-5" && action.checked == Some(true)
         )));
-        state.compose.catalog = None;
+        state.compose.clear_test_catalogs();
         assert!(!actions(&state).iter().any(|a| a.id == "switch-model"));
     }
 
