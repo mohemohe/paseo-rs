@@ -20,8 +20,7 @@ use paseo_protocol::{
     AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentOptionControl,
     AgentSessionConfig, AgentSnapshot, ImageAttachment, NormalizedAttachments, OptionalNullable,
     ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus,
-    SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage,
-    UploadedFileRole, UuidString,
+    SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage, UuidString,
 };
 use serde_json::Value;
 
@@ -50,7 +49,7 @@ const MAX_INLINE_IMAGE_BASE64_BYTES: usize = 90 * 1024 * 1024;
 
 /// A message's images, as the host takes them: uploaded files with `role: "image"` when it
 /// advertises `uploadedImageAttachments` (upstream `prepareImageAttachmentsForSend`), else
-/// inline base64 `images[]`.
+/// inline base64 `images[]` for Claude formats and ordinary uploads for BMP/TIFF.
 #[derive(Clone, Default)]
 struct PreparedImages {
     inline: Vec<ImageAttachment>,
@@ -104,8 +103,12 @@ async fn prepare_images(
     dispatch: Option<&SendDispatch>,
 ) -> Result<(), String> {
     let upload = client.supports_uploaded_image_attachments();
-    let mut inline_bytes = 0_usize;
-    for image in images.into_iter().skip(prepared.uploaded.len()) {
+    // A retry can resume a mixed prefix of inline images and ordinary uploads.
+    let mut inline_bytes: usize = prepared.inline.iter().map(|image| image.data.len()).sum();
+    for image in images
+        .into_iter()
+        .skip(prepared.uploaded.len() + prepared.inline.len())
+    {
         if dispatch.is_some_and(SendDispatch::withdrawn) {
             break;
         }
@@ -125,7 +128,9 @@ async fn prepare_images(
         if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES {
             return Err(format!("{file_name} is larger than 50 MB"));
         }
-        if upload {
+        if let composer::ImageDelivery::Upload(role) =
+            composer::image_delivery(&image.mime_type, upload)
+        {
             let file = client
                 .upload_file(&file_name, &image.mime_type, &bytes, None)
                 .await
@@ -136,7 +141,7 @@ async fn prepare_images(
                 mime_type: file.mime_type,
                 size: file.size,
                 path: file.path,
-                role: Some(UploadedFileRole::Image),
+                role,
             });
             #[cfg(debug_assertions)]
             if prepared.uploaded.len() == 1

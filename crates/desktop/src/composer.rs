@@ -45,8 +45,8 @@ pub(crate) const FAILED_TO_SEND: &str = "メッセージの送信に失敗しま
 pub const PROVIDER_CLAUDE: &str = "claude";
 /// Upstream `attachments/upload-limit.ts`: 50 MB per file.
 pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
-/// Image types Claude accepts as image blocks.
-pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+/// Picker formats, including images the daemon transcodes for Claude.
+pub const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
 /// The attachment pill's thumbnail edge, in points.
 pub(crate) const THUMBNAIL_POINTS: f32 = 48.0;
 const THUMBNAIL_SCALE: f32 = 2.0;
@@ -2353,6 +2353,8 @@ pub fn mime_for_path(path: &Path) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
         "pdf" => "application/pdf",
         "json" => "application/json",
         "csv" => "text/csv",
@@ -2364,6 +2366,25 @@ pub fn mime_for_path(path: &Path) -> &'static str {
 }
 
 fn is_image_mime(mime: &str) -> bool {
+    supports_inline(mime) || matches!(mime, "image/bmp" | "image/tiff")
+}
+
+pub(crate) enum ImageDelivery {
+    Inline,
+    Upload(Option<paseo_protocol::UploadedFileRole>),
+}
+
+pub(crate) fn image_delivery(mime: &str, uploaded_images: bool) -> ImageDelivery {
+    if uploaded_images {
+        ImageDelivery::Upload(Some(paseo_protocol::UploadedFileRole::Image))
+    } else if supports_inline(mime) {
+        ImageDelivery::Inline
+    } else {
+        ImageDelivery::Upload(None)
+    }
+}
+
+fn supports_inline(mime: &str) -> bool {
     matches!(
         mime,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -2482,7 +2503,10 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
         } else if images_only {
             state.visible_error = Some(VisibleError {
                 title: "画像を添付できませんでした".to_owned(),
-                message: format!("{} is not a PNG, JPEG, GIF or WebP image", file_name(path)),
+                message: format!(
+                    "{} is not a PNG, JPEG, GIF, WebP, BMP or TIFF image",
+                    file_name(path)
+                ),
             });
         } else {
             add_file(state, &key, path, size, mime_type);
@@ -2575,20 +2599,32 @@ fn add_file(state: &mut State, key: &ComposerDraftKey, path: &Path, size: u64, m
     );
 }
 
-/// Adds pasted PNG bytes as an image attachment.
-pub(crate) fn add_image_bytes(state: &mut State, png: Arc<[u8]>) {
+/// Adds pasted image bytes as an image attachment.
+pub(crate) fn add_image_bytes(state: &mut State, bytes: Arc<[u8]>) {
     let Some(key) = state
         .selected_composer_key()
         .filter(|key| !state.compose.creating.contains_key(key))
     else {
         return;
     };
+    let (name, mime) = match bytes.as_ref() {
+        [b'B', b'M', ..] => ("image.bmp", "image/bmp"),
+        [b'I', b'I', 42 | 43, 0, ..] | [b'M', b'M', 0, 42 | 43, ..] => ("image.tiff", "image/tiff"),
+        _ => ("image.png", "image/png"),
+    };
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        state.visible_error = Some(VisibleError {
+            title: "画像を添付できませんでした".to_owned(),
+            message: format!("{name} is larger than 50 MB"),
+        });
+        return;
+    }
     let id = state.compose.next_attachment_id();
     let image =
         state
             .compose
             .image_cache
-            .load_scaled(png.clone(), THUMBNAIL_POINTS, THUMBNAIL_SCALE);
+            .load_scaled(bytes.clone(), THUMBNAIL_POINTS, THUMBNAIL_SCALE);
     state.compose.thumbnails.insert(
         id,
         Thumbnail {
@@ -2602,12 +2638,12 @@ pub(crate) fn add_image_bytes(state: &mut State, png: Arc<[u8]>) {
         &key,
         ComposerAttachment {
             id,
-            name: "image.png".to_owned(),
-            size: png.len() as u64,
-            mime_type: "image/png".to_owned(),
+            name: name.to_owned(),
+            size: bytes.len() as u64,
+            mime_type: mime.to_owned(),
             kind: AttachmentKind::Image(ComposerImage {
-                mime_type: "image/png".to_owned(),
-                source: ImageSource::Bytes(png),
+                mime_type: mime.to_owned(),
+                source: ImageSource::Bytes(bytes),
             }),
         },
     );

@@ -42,6 +42,12 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 #[path = "../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
 
+// One blue pixel, 24-bit BMP with a padded scanline.
+const BMP: &[u8] = &[
+    66, 77, 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0,
+    0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0,
+];
+
 fn png_bytes() -> Vec<u8> {
     // Decode the fixed fixture independently of the bridge.
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -495,10 +501,16 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
         thinking_option_id: Some("high".to_owned()),
         options: BTreeMap::from([("fast_mode".to_owned(), true)]),
         prompt: "look at these".to_owned(),
-        images: vec![ComposerImage {
-            mime_type: "image/png".to_owned(),
-            source: ImageSource::Bytes(Arc::from(png_bytes())),
-        }],
+        images: vec![
+            ComposerImage {
+                mime_type: "image/png".to_owned(),
+                source: ImageSource::Bytes(Arc::from(png_bytes())),
+            },
+            ComposerImage {
+                mime_type: "image/bmp".to_owned(),
+                source: ImageSource::Bytes(Arc::from(BMP)),
+            },
+        ],
         attachments: vec![
             file.clone().into(),
             serde_json::from_value(json!({
@@ -530,6 +542,18 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
     let frames = wait_until(|| Some(fixture.user_frames()).filter(|frames| !frames.is_empty()));
     let blocks = content_blocks(&frames[0]);
     assert!(blocks.contains(&image_block()), "{blocks:?}");
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|block| block["type"] == "image"
+                && block["source"]["media_type"] == "image/png"
+                && block["source"]["data"]
+                    .as_str()
+                    .is_some_and(|data| data.starts_with("iVBOR") && data != PNG_BASE64))
+            .count(),
+        1,
+        "{blocks:?}"
+    );
     assert!(has_text(&blocks, "look at these"), "{blocks:?}");
     assert!(has_text(&blocks, "Issue #42: Crash"), "{blocks:?}");
     assert!(has_text(&blocks, "Reproduction steps"), "{blocks:?}");

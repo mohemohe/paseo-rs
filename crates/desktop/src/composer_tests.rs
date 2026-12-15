@@ -774,6 +774,50 @@ fn disconnect_reverts_pending_changes_and_retries_uploads_once() {
 }
 
 #[test]
+fn bmp_and_tiff_use_image_uploads_or_ordinary_files_on_inline_hosts() {
+    let (mut state, received) = live_state();
+    let key = state.selected_composer_key().expect("key");
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["bmp", "tif", "tiff"] {
+        assert!(IMAGE_EXTENSIONS.contains(&ext));
+        let path = dir
+            .path()
+            .join(format!("shot.{}", ext.to_ascii_uppercase()));
+        std::fs::write(&path, b"fixture").unwrap();
+        add_paths_to(&mut state, key.clone(), &[path], ext != "tif");
+    }
+    for header in [b"BM00", b"II*\0", b"MM\0*"] {
+        add_image_bytes(&mut state, Arc::from(header.as_slice()));
+    }
+    assert!(state.visible_error.is_none());
+    let mut rt = runtime(state);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::SendMessage(message)] = commands.as_slice() else {
+        panic!("expected one send without eager uploads");
+    };
+    assert_eq!(message.images.len(), 6);
+    for (image, mime) in message.images.iter().zip(
+        ["image/bmp", "image/tiff", "image/tiff"]
+            .into_iter()
+            .cycle(),
+    ) {
+        assert_eq!(image.mime_type, mime);
+        assert!(matches!(
+            image_delivery(mime, true),
+            ImageDelivery::Upload(Some(paseo_protocol::UploadedFileRole::Image))
+        ));
+        assert!(matches!(
+            image_delivery(mime, false),
+            ImageDelivery::Upload(None)
+        ));
+    }
+    for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+        assert!(matches!(image_delivery(mime, false), ImageDelivery::Inline));
+    }
+}
+
+#[test]
 fn attachment_lifecycle_upload_send_and_clear() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
