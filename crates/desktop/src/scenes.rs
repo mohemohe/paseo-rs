@@ -322,6 +322,44 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     open_plugin_panel_tab(state, "local-example", "counter");
 }
 
+fn schedules_empty(state: &mut State) {
+    default_scene(state);
+    state.page = crate::state::Page::Schedules;
+    state.schedules.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
+    state.schedules.list = crate::schedules::ScheduleList::Loaded(vec![]);
+}
+
+pub(crate) fn schedules_list(state: &mut State) {
+    schedules_empty(state);
+    let cwd = state.selected_workspace().unwrap().path.clone();
+    let rows = [
+        ("review", "Review open pull requests", "active", "0 * * * *"),
+        ("tests", "Summarize flaky tests", "paused", "0 9 * * 1-5"),
+        ("audit", "Check dependencies", "completed", "0 9 * * 1"),
+        ("pulse", "Release heartbeat", "active", "* * * * *"),
+    ].into_iter().map(|(id,name,status,expression)| {
+        let target = if id == "pulse" { json!({"type":"agent","agentId":"agent-claude"}) }
+        else { json!({"type":"new-agent","config":{"provider":"claude","cwd":cwd,"archiveOnFinish":true,"isolation":"local"}}) };
+        serde_json::from_value(json!({
+            "id":id,"name":name,"prompt":name,"target":target,"status":status,
+            "cadence":{"type":"cron","expression":expression,"timezone":"UTC"},
+            "createdAt":"2026-12-10T12:00:00Z","updatedAt":"2026-12-15T11:00:00Z",
+            "lastRunAt":"2026-12-15T11:00:00Z","nextRunAt":(id=="review").then_some("2026-12-15T13:00:00Z"),
+            "pausedAt":(status=="paused").then_some("2026-12-15T11:30:00Z"),
+            "expiresAt":(id=="pulse").then_some("2026-12-15T11:59:00Z"),"maxRuns":null
+        })).expect("schedule scene")
+    }).collect();
+    state.schedules.list = crate::schedules::ScheduleList::Loaded(rows);
+}
+
+fn schedules_form(state: &mut State) {
+    schedules_empty(state);
+    state.schedules_open_create();
+    state.schedules_set_name("Daily review".into());
+    state.schedules_set_prompt("Review open pull requests and summarize changes.".into());
+    state.schedules_set_cadence_preset(crate::schedules::CadencePreset::Weekdays9);
+}
+
 /// 履歴 beside the sidebar, read from the mock agents.
 pub(crate) fn history_scene(state: &mut State) {
     default_scene(state);
@@ -873,6 +911,9 @@ pub(crate) static SCENES: SceneTable = &[
     ("settings", settings_scene),
     ("settings-plugins", settings_plugins_scene),
     ("history", history_scene),
+    ("schedules-empty", schedules_empty),
+    ("schedules-list", schedules_list),
+    ("schedules-form", schedules_form),
     ("command-center", command_center_scene),
     ("composer-attachments", composer_attachments_scene),
     ("model-menu", model_menu_scene),

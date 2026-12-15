@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 39] = [
+const SCENES: [&str; 42] = [
     "default",
     "explorer-files",
     "explorer-rename",
@@ -51,6 +51,9 @@ const SCENES: [&str; 39] = [
     "settings",
     "settings-plugins",
     "history",
+    "schedules-empty",
+    "schedules-list",
+    "schedules-form",
     "command-center",
     "composer-attachments",
     "model-menu",
@@ -69,7 +72,8 @@ const SCENES: [&str; 39] = [
 ];
 
 /// Scenes also rendered in the light theme, as `<scene>-light.png`.
-const LIGHT_SCENES: [&str; 4] = [
+const LIGHT_SCENES: [&str; 5] = [
+    "schedules-list",
     "default",
     "explorer-files",
     "timeline-tools",

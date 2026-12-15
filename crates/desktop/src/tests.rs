@@ -961,6 +961,9 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "settings",
             "settings-plugins",
             "history",
+            "schedules-empty",
+            "schedules-list",
+            "schedules-form",
             "command-center",
             "composer-attachments",
             "model-menu",
@@ -1014,6 +1017,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name.starts_with("schedules-") {
+            assert!(rt.find("schedules-pane").is_some());
+            continue;
+        }
         if name == "history" {
             assert!(rt.find("history-pane").is_some(), "{name} renders 履歴");
             assert!(rt.find("history-list").is_some());

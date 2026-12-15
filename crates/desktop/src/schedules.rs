@@ -178,13 +178,18 @@ pub struct Schedules {
     pub busy: BTreeSet<String>,
     pub error: Option<String>,
     pub form: Option<ScheduleForm>,
+    pub scene_now_ms: Option<i64>,
+    pub name_edit: rune::TextEdit,
+    pub prompt_edit: rune::TextEdit,
+    pub cron_edit: rune::TextEdit,
+    pub max_edit: rune::TextEdit,
     generation: u64,
     // Keep each row independent so concurrent mutations can settle in any order.
     optimistic: BTreeMap<String, (ScheduleSummary, Option<ScheduleStatus>)>,
 }
 
 impl Schedules {
-    fn get(&self, id: &str) -> Option<&ScheduleSummary> {
+    pub(crate) fn get(&self, id: &str) -> Option<&ScheduleSummary> {
         let ScheduleList::Loaded(rows) = &self.list else {
             return None;
         };
@@ -234,8 +239,6 @@ impl Schedules {
     }
 }
 
-// The sidebar and form controls are wired in the next view change.
-#[allow(dead_code)]
 impl State {
     pub(crate) fn open_schedules(&mut self) {
         self.row_menu = None;
@@ -292,6 +295,10 @@ impl State {
             return;
         }
         self.schedules.open_row_menu = None;
+        self.schedules.name_edit = rune::TextEdit::new(form.name.clone());
+        self.schedules.prompt_edit = rune::TextEdit::new(form.prompt.clone());
+        self.schedules.cron_edit = rune::TextEdit::new(form.cron_expression.clone());
+        self.schedules.max_edit = rune::TextEdit::new(form.max_runs.clone());
         self.schedules.form = Some(form);
         composer::ensure_catalog(self);
     }
@@ -324,9 +331,15 @@ impl State {
         }
     }
     pub(crate) fn schedules_set_name(&mut self, v: String) {
+        if self.schedules.name_edit.text != v {
+            self.schedules.name_edit = rune::TextEdit::new(v.clone());
+        }
         self.schedules_change(|f| f.name = v)
     }
     pub(crate) fn schedules_set_prompt(&mut self, v: String) {
+        if self.schedules.prompt_edit.text != v {
+            self.schedules.prompt_edit = rune::TextEdit::new(v.clone());
+        }
         self.schedules_change(|f| f.prompt = v)
     }
     pub(crate) fn schedules_set_cwd(&mut self, v: String) {
@@ -345,12 +358,21 @@ impl State {
         self.schedules_change(|f| f.archive_on_finish = v)
     }
     pub(crate) fn schedules_set_cadence_preset(&mut self, v: CadencePreset) {
-        self.schedules_change(|f| f.set_preset(v))
+        self.schedules_change(|f| f.set_preset(v));
+        if let Some(f) = &self.schedules.form {
+            self.schedules.cron_edit = rune::TextEdit::new(f.cron_expression.clone());
+        }
     }
     pub(crate) fn schedules_set_cron_expression(&mut self, v: String) {
+        if self.schedules.cron_edit.text != v {
+            self.schedules.cron_edit = rune::TextEdit::new(v.clone());
+        }
         self.schedules_change(|f| f.set_expression(v))
     }
     pub(crate) fn schedules_set_max_runs(&mut self, v: String) {
+        if self.schedules.max_edit.text != v {
+            self.schedules.max_edit = rune::TextEdit::new(v.clone());
+        }
         self.schedules_change(|f| f.max_runs = v)
     }
 

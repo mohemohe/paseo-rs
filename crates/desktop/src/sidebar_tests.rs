@@ -1422,15 +1422,11 @@ fn help_button_opens_the_help_menu_and_its_links() {
 }
 
 #[test]
-fn schedules_row_is_disabled() {
-    let rt = runtime(State::default());
-    let elements = rt.elements();
-    let schedules = elements
-        .iter()
-        .find(|element| element.key.as_deref() == Some("sidebar-schedules"))
-        .expect("schedules row");
-    assert!(!schedules.focusable);
-    assert_eq!(rt.state.page, Page::Workspace);
+fn schedules_row_opens_page() {
+    let mut rt = runtime(State::default());
+    rt.click("sidebar-schedules");
+    assert_eq!(rt.state.page, Page::Schedules);
+    assert!(rt.find("schedules-pane").is_some());
 }
 
 #[test]
@@ -2629,4 +2625,75 @@ fn live_commit_waits_for_the_matching_response_and_blocks_repeat_submits() {
     poll(&mut rt);
     assert!(rt.state.commit_dialog.is_none());
     assert!(rt.state.commit_message.text.is_empty());
+}
+
+fn schedules_runtime() -> Runtime<State> {
+    let mut state = State::default();
+    crate::scenes::schedules_list(&mut state);
+    runtime(state)
+}
+
+#[test]
+fn schedules_segment_and_target_menus() {
+    let mut rt = schedules_runtime();
+    assert!(rt.find("schedule-row-audit").is_none());
+    rt.click("schedule-kebab-review");
+    for action in ["edit", "pause", "run", "delete"] {
+        assert!(rt.find(&format!("schedule-menu-{action}-review")).is_some());
+    }
+    rt.click("schedule-menu-delete-review");
+    rt.click("schedule-cancel-delete");
+    rt.click("schedule-kebab-tests");
+    assert!(rt.find("schedule-menu-resume-tests").is_some());
+    rt.click("schedule-menu-edit-tests");
+    assert!(rt.find("schedule-prompt").is_some());
+    rt.click("schedule-cancel");
+    rt.click("segment1");
+    assert_eq!(rt.state.schedules.segment, crate::schedules::Segment::Ended);
+    assert!(rt.find("schedule-row-review").is_none());
+    assert!(rt.find("schedule-row-audit").is_some());
+    rt.click("schedule-kebab-pulse");
+    for action in ["pause", "resume", "run"] {
+        assert!(rt.find(&format!("schedule-menu-{action}-pulse")).is_none());
+    }
+    assert!(rt.find("schedule-menu-delete-pulse").is_some());
+    rt.click("schedule-menu-edit-pulse");
+    assert!(rt.find("schedule-cron").is_some());
+    assert!(rt.find("schedule-Cadence").is_some());
+    for key in [
+        "schedule-name",
+        "schedule-prompt",
+        "schedule-Project",
+        "schedule-max",
+    ] {
+        assert!(rt.find(key).is_none());
+    }
+}
+
+#[test]
+fn schedules_create_and_edit_fields() {
+    let mut rt = schedules_runtime();
+    rt.click("schedules-new");
+    for key in [
+        "schedule-name",
+        "schedule-prompt",
+        "schedule-Project",
+        "schedule-Model",
+        "schedule-Mode",
+        "schedule-Isolation",
+        "schedule-archive",
+        "schedule-max",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    rt.click("schedule-Cadence");
+    rt.click("schedule-Cadence-2");
+    assert_eq!(rt.state.schedules.cron_edit.text, "0 9 * * *");
+    rt.click("schedule-cancel");
+    rt.click("schedule-row-review");
+    assert_eq!(
+        rt.state.schedules.name_edit.text,
+        "Review open pull requests"
+    );
+    assert!(rt.find("schedule-max").is_some());
 }
