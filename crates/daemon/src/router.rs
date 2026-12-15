@@ -1169,12 +1169,11 @@ fn installation_result<T>(
 // Keep the largest handler's future out of every connection's read loop.
 // Each arm has its own poll function, and only the selected arm is boxed.
 macro_rules! boxed_handlers {
-    ($message:expr, $($pattern:pat => $body:block)*) => {{
-        let handler: futures_util::future::BoxFuture<'_, ()> = match $message {
+    ($message:expr, $($pattern:pat => $body:block)*) => {
+        match $message {
             $($pattern => Box::pin(async move $body),)*
-        };
-        handler.await
-    }};
+        }
+    };
 }
 
 pub(crate) async fn dispatch(
@@ -1187,6 +1186,16 @@ pub(crate) async fn dispatch(
         return;
     }
 
+    request_handler(services, ctx, message).await;
+}
+
+// In unoptimized builds the match can reserve stack space for temporaries
+// from every arm. Return before polling the handler so it gets that space back.
+fn request_handler(
+    services: Arc<DaemonServices>,
+    ctx: SessionContext,
+    message: SessionInboundMessage,
+) -> futures_util::future::BoxFuture<'static, ()> {
     boxed_handlers! { message,
         SessionInboundMessage::Ping {
             request_id,
