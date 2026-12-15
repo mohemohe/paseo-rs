@@ -65,6 +65,31 @@ pub(super) fn head(workspace: &WorkspaceRecord) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+// Match upstream ensureLocalBranch: try a fresh origin fetch before using a
+// unique remote-tracking ref, which can also be available offline.
+fn recover_remote_branch(repo: &Path, refs: &RefSnapshot, branch: &str) -> io::Result<bool> {
+    git(repo, &["check-ref-format", "--branch", branch])?;
+    let local = format!("refs/heads/{branch}");
+    if refs.remotes.iter().any(|remote| remote == "origin")
+        && git(repo, &["fetch", "origin", &format!("{local}:{local}")]).is_ok()
+    {
+        return Ok(true);
+    }
+    let mut candidates = refs
+        .remotes
+        .iter()
+        .map(|remote| format!("refs/remotes/{remote}/{branch}"))
+        .filter(|reference| refs.refs.contains(reference));
+    let Some(remote) = candidates.next() else {
+        return Ok(false);
+    };
+    if candidates.next().is_some() {
+        return Ok(false);
+    }
+    git(repo, &["branch", "--track", branch, &remote])?;
+    Ok(true)
+}
+
 /// Recovery accepts a surviving directory. Undo retains its stricter identity checks.
 pub(super) fn recover(
     paseo_home: &Path,
@@ -79,6 +104,7 @@ pub(super) fn recover(
     let refs = RefSnapshot::read(repo)?;
     if let Some(branch) = super::recovery::branch(workspace)
         && !refs.refs.contains(&format!("refs/heads/{branch}"))
+        && !recover_remote_branch(repo, &refs, branch)?
     {
         // A symbolic HEAD does not also store a commit.
         target.head = None;
@@ -293,7 +319,7 @@ impl ArchiveCheckout {
     }
 }
 
-fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<ArchiveCheckout> {
+fn inspect(root: &Path, workspace: &WorkspaceRecord) -> io::Result<ArchiveCheckout> {
     let head = head(workspace).ok_or_else(|| io::Error::other("Missing worktree HEAD"))?;
     let commit = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?
         .trim()
@@ -303,6 +329,15 @@ fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<
             .ok_or_else(|| io::Error::other("Git could not check the upstream branch."))?,
         None => 0,
     };
+    Ok(ArchiveCheckout {
+        head,
+        commit,
+        ahead,
+        teardown_cwds: Vec::new(),
+    })
+}
+
+fn assert_clean(root: &Path) -> io::Result<()> {
     // Match upstream assertCleanWorktree, including Git's exclusion of ignored files.
     let status = git(
         root,
@@ -314,15 +349,10 @@ fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<
         ],
     )
     .map_err(|_| io::Error::other("Git could not check the worktree for uncommitted changes."))?;
-    if !force && !status.is_empty() {
+    if !status.is_empty() {
         return Err(io::Error::other("The worktree has uncommitted changes."));
     }
-    Ok(ArchiveCheckout {
-        head,
-        commit,
-        ahead,
-        teardown_cwds: Vec::new(),
-    })
+    Ok(())
 }
 
 /// Only a proven, last-reference checkout can be removed. Validate it before
@@ -331,7 +361,7 @@ pub(super) fn preflight(
     paseo_home: &Path,
     workspaces: &WorkspaceRegistry,
     workspace: &WorkspaceRecord,
-    force: bool,
+    check_clean_early: bool,
     observed: Option<&CheckoutObservation>,
 ) -> io::Result<Option<ArchiveCheckout>> {
     if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
@@ -348,7 +378,15 @@ pub(super) fn preflight(
     }) {
         return Ok(None);
     }
-    let checkout = inspect(&root, workspace, force)?;
+    let checkout = inspect(&root, workspace)?;
+    // Preserve single-workspace preflight when there is no teardown to run.
+    // Worktree-wide operations defer this until all records have archived.
+    if check_clean_early
+        && paseo_core::paseo_config::load_paseo_config(Path::new(&workspace.cwd))?
+            .is_none_or(|config| config.worktree.teardown.is_empty())
+    {
+        assert_clean(&root)?;
+    }
     // The 0.20.3 wire has no separate confirmation bit for unpushed commits.
     // An ahead-only confirmation sends force=false. Reject a changed warning.
     if checkout.ahead > 0
@@ -435,7 +473,7 @@ fn remove(
     }) {
         return Err(io::Error::other("The checkout still has active agents."));
     }
-    let checkout = inspect(&root, workspace, force)?;
+    let checkout = inspect(&root, workspace)?;
     let Some(expected) = expected.filter(|saved| saved.same_revision(&checkout)) else {
         return Err(io::Error::other("The worktree changed during archive."));
     };
@@ -450,12 +488,15 @@ fn remove(
         Teardown::Failed => return Ok(Some(false)),
         Teardown::Completed => {
             // Lifecycle scripts can modify the checkout or create a nested worktree.
-            if !checkout.same_revision(&inspect(&root, workspace, force)?) {
+            if !checkout.same_revision(&inspect(&root, workspace)?) {
                 return Err(io::Error::other("The worktree changed during archive."));
             }
             assert_no_nested_linked_worktrees(&root)?;
         }
         Teardown::Skipped => {}
+    }
+    if !force {
+        assert_clean(&root)?;
     }
     // Status and traversal can take time. Recheck the registration and its
     // marker even if a replacement has the same HEAD and branch.
@@ -567,7 +608,7 @@ mod tests {
         let canceled = AtomicBool::new(false);
         workspace.head = head(&workspace);
         let attempt = || {
-            let expected = preflight(home.path(), &records, &workspace, true, None).unwrap();
+            let expected = preflight(home.path(), &records, &workspace, false, None).unwrap();
             remove_if_unreferenced(
                 home.path(),
                 &records,

@@ -1,3 +1,5 @@
+#[path = "../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
 #[path = "support/workspace_rpc.rs"]
 mod workspace_rpc;
 
@@ -47,7 +49,7 @@ async fn create(client: &mut Client, source: Value) -> Value {
     result["workspace"].clone()
 }
 
-async fn worktree(client: &mut Client, root: &Path) -> Value {
+async fn subscribe(client: &mut Client) {
     // This client advertises owned subscriptions without dedicated setup observation.
     let reply = client
         .request(
@@ -56,6 +58,10 @@ async fn worktree(client: &mut Client, root: &Path) -> Value {
         )
         .await;
     assert!(reply["subscriptionId"].is_string(), "{reply}");
+}
+
+async fn worktree(client: &mut Client, root: &Path) -> Value {
+    subscribe(client).await;
     create(
         client,
         json!({"kind":"worktree","cwd":root,"worktreeSlug":"topic"}),
@@ -178,6 +184,38 @@ async fn streams_worktree_setup_and_updates_the_descriptor() {
     }
     assert_eq!(Path::new(env[2]), cwd);
     assert!(env[3].parse::<u16>().unwrap() > 0);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_worktree_setup_runs_once_across_receipt_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = fake_claude::find().unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        json!({"agents":{"providers":{"claude":{"command":[fake]}}}}).to_string(),
+    )
+    .unwrap();
+    let repo = repository(Some(json!("echo setup >> runs")));
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    subscribe(&mut client).await;
+    let request = json!({
+        "type":"agent.create.request","idempotencyKey":"agent-setup",
+        "config":{"provider":"claude","cwd":repo.path(),"model":"claude-sonnet-4-5"},
+        "worktree":{"mode":"branch-off","newBranch":"agent-topic","base":"main"}
+    });
+    let created = client
+        .request(request.clone(), "agent.create.response")
+        .await;
+    let id = &created["agent"]["workspaceId"];
+    assert!(id.is_string(), "{created}");
+    let completed = finish(&mut client, id, "completed").await;
+    let replay = client.request(request, "agent.create.response").await;
+    assert_eq!(replay["agent"]["workspaceId"], *id);
+    assert_eq!(status(&mut client, id).await, completed);
+    let cwd = Path::new(completed["detail"]["worktreePath"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(cwd.join("runs")).unwrap(), "setup\n");
     daemon.shutdown().await.unwrap();
 }
 

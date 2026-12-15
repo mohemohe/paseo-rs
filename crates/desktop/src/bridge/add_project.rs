@@ -2,8 +2,9 @@
 use std::collections::BTreeSet;
 
 use paseo_protocol::{
-    DirectorySuggestionKind, GithubSearchResult, ProjectSuggestion, SessionInboundMessage,
-    SessionOutboundMessage, TrimmedNonEmptyString, WorkspaceProjectDescriptor,
+    DirectorySuggestionKind, GithubSearchResult, ProjectGithubCloneProtocol, ProjectSuggestion,
+    SessionInboundMessage, SessionOutboundMessage, TrimmedNonEmptyString,
+    WorkspaceProjectDescriptor,
 };
 
 /// Hosts without project.add still need a directory workspace to register a project.
@@ -57,7 +58,8 @@ impl AddProjectAction {
                 paseo_client::project_github_clone_request(
                     id,
                     &repo,
-                    None,
+                    (!repo.contains(':') && repo.matches('/').count() == 1)
+                        .then_some(ProjectGithubCloneProtocol::Https),
                     TrimmedNonEmptyString::new(target_directory)?,
                 )
             }
@@ -70,7 +72,7 @@ pub enum AddProjectResult {
     Added(String),
     Recent(Vec<ProjectSuggestion>),
     Directories(Vec<String>),
-    Repositories(Vec<String>),
+    Repositories(Vec<(String, String)>),
 }
 
 impl AddProjectResult {
@@ -126,7 +128,7 @@ impl AddProjectResult {
                         payload
                             .repositories
                             .iter()
-                            .map(|repo| repo.name_with_owner.clone())
+                            .map(|repo| (repo.name_with_owner.clone(), repo.clone_url.clone()))
                             .collect(),
                     )),
                     GithubSearchResult::Error { error, .. }
@@ -200,6 +202,10 @@ mod tests {
             panic!("missing clone request");
         };
         assert_eq!(request.repo, "owner/repo");
+        assert_eq!(
+            request.clone_protocol,
+            Some(ProjectGithubCloneProtocol::Https)
+        );
         assert_eq!(request.target_directory.as_str(), "/projects");
     }
 }

@@ -201,6 +201,77 @@ fn repository() -> tempfile::TempDir {
     repo
 }
 
+async fn assert_teardown_removes_checkout(command: &str, dirty: bool) {
+    let repo = repository();
+    std::fs::write(
+        repo.path().join("paseo.json"),
+        json!({"worktree":{"teardown":command}}).to_string(),
+    )
+    .unwrap();
+    git(repo.path(), &["add", "paseo.json"]);
+    commit(repo.path());
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let ws = client
+        .create(json!({"kind":"worktree","cwd":repo.path(),"worktreeSlug":"cleanup"}))
+        .await;
+    let root = Path::new(ws["workspaceDirectory"].as_str().unwrap());
+    if dirty {
+        std::fs::write(root.join("generated"), "output").unwrap();
+    }
+    let reply = client.archive(&ws["id"]).await;
+    assert_eq!(reply["removedDirectory"], true, "{reply}");
+    assert!(!root.exists());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn teardown_cleans_generated_files_before_nonforced_removal() {
+    assert_teardown_removes_checkout("rm generated", true).await;
+}
+
+#[tokio::test]
+async fn teardown_discards_both_output_streams_at_spawn() {
+    // A capture pipe would fail the character-device checks.
+    assert_teardown_removes_checkout(
+        "test -c /dev/fd/1 && test -c /dev/fd/2 && echo out && echo err >&2",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_fetches_deleted_branch_from_origin_before_base_fallback() {
+    let repo = repository();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--bare"]);
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let ws = client
+        .create(json!({"kind":"worktree","cwd":repo.path(),"worktreeSlug":"remote-topic"}))
+        .await;
+    let root = Path::new(ws["workspaceDirectory"].as_str().unwrap());
+    commit(root);
+    let sha = git(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &["push", remote.path().to_str().unwrap(), "remote-topic"],
+    );
+    assert_eq!(client.archive(&ws["id"]).await["removedDirectory"], true);
+    git(repo.path(), &["branch", "-D", "remote-topic"]);
+    git(
+        repo.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    let reply = client.restore(&ws["id"]).await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(git(root, &["branch", "--show-current"]), "remote-topic");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), sha);
+    daemon.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn worktree_branch_deleted_branch_and_detached_commit() {
     let repo = repository();

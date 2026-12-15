@@ -799,6 +799,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProjectCreateDirectory(_)
         | SessionInboundMessage::ProjectGithubClone(_)
         | SessionInboundMessage::CreatePaseoWorktree(_)
+        | SessionInboundMessage::PaseoWorktreeArchive(_)
         | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
@@ -818,8 +819,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginRemove(_) => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::PaseoWorktreeArchive(_)
-        | SessionInboundMessage::WorkspaceRecoveryRestore(_)
+        SessionInboundMessage::WorkspaceRecoveryRestore(_)
         | SessionInboundMessage::WorkspaceTitleSet { .. }
         | SessionInboundMessage::ArchiveWorkspace { .. }
         | SessionInboundMessage::WorkspaceArchiveUndo { .. } => {
@@ -838,7 +838,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspacePinSet { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::ProjectList { .. } => {
+        SessionInboundMessage::ProjectList { .. }
+        | SessionInboundMessage::WorkspaceRecoveryInspect(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_HUB_EXECUTE)
         }
         SessionInboundMessage::ProviderUsageList { .. }
@@ -856,7 +857,6 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceScriptList(_)
         | SessionInboundMessage::PaseoWorktreeList(_)
         | SessionInboundMessage::WorkspaceArchiveList(_)
-        | SessionInboundMessage::WorkspaceRecoveryInspect(_)
         | SessionInboundMessage::FileExplorer(_)
         | SessionInboundMessage::CreationSubscribe(_)
         | SessionInboundMessage::ProjectIconGet(_)

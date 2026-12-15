@@ -81,8 +81,33 @@ impl WorkspaceService {
         let _guard = self.inner.operation_lock.lock().await;
         let inner = self.inner.clone();
         let id = spawn_blocking(move || {
-            for workspace in inner.workspaces.list_active().map_err(|e| e.to_string())? {
-                if !workspace.background && are_equivalent_paths(&workspace.cwd, &cwd) {
+            let existing = inner
+                .workspaces
+                .list_all()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|w| !w.background && are_equivalent_paths(&w.cwd, &cwd))
+                .min_by_key(|w| {
+                    (
+                        w.archived_at.as_option().is_some(),
+                        iso8601_to_unix_ms(&w.created_at),
+                        w.workspace_id.clone(),
+                    )
+                });
+            if let Some(workspace) = existing {
+                if workspace.archived_at.as_option().is_none() {
+                    return Ok(workspace.workspace_id);
+                }
+                if inner
+                    .projects
+                    .get(&workspace.project_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|project| project.archived_at.as_option().is_none())
+                {
+                    inner
+                        .workspaces
+                        .unarchive(&workspace.workspace_id)
+                        .map_err(|e| e.to_string())?;
                     return Ok(workspace.workspace_id);
                 }
             }

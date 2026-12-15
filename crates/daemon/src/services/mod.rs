@@ -35,11 +35,7 @@ fn worktrees_root(paseo_home: &std::path::Path) -> Option<String> {
 }
 
 fn is_paseo_owned_worktree_path(path: &str, paseo_home: &std::path::Path) -> bool {
-    paseo_core::workspace_provisioning::is_paseo_owned_worktree_path(
-        path,
-        paseo_home,
-        worktrees_root(paseo_home).as_deref(),
-    )
+    workspace::worktree::is_owned_checkout(path, paseo_home, worktrees_root(paseo_home).as_deref())
 }
 
 /// Project/workspace registries shared by every service in one daemon.

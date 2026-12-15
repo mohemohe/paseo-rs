@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::future::{BoxFuture, FutureExt, Shared};
-use paseo_core::bounded_command::run_bounded_capturing_output;
+use paseo_core::bounded_command::run_bounded_discarding_output;
 use paseo_core::paseo_config::load_paseo_config;
 use paseo_core::paths::normalize_path_for_identity;
 use paseo_core::registry::{WorkspaceKind, WorkspaceRecord};
@@ -464,7 +464,7 @@ impl WorkspaceService {
                 &inner.paseo_home,
                 &inner.workspaces,
                 &record,
-                force,
+                !force && teardown_cwds.is_empty(),
                 observed.as_ref(),
             );
             // Auto-archive consumes a one-shot turn event. A failed safety check
@@ -970,7 +970,7 @@ fn teardown_at(
         .and_then(|head| head.strip_prefix("refs/heads/"))
         .or(workspace.branch.as_deref())
         .unwrap_or_default();
-    // One deadline covers all commands, including any descendants holding pipes open.
+    // One deadline covers all commands, with output sent directly to the null device.
     let deadline =
         Instant::now() + Duration::from_millis(config.teardown_timeout_ms.unwrap_or(60_000));
     for command in config.teardown {
@@ -989,8 +989,8 @@ fn teardown_at(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero()
-            || !run_bounded_capturing_output(&mut shell, None, remaining)
-                .is_ok_and(|output| output.status.success())
+            || !run_bounded_discarding_output(&mut shell, remaining)
+                .is_ok_and(|status| status.success())
         {
             // Upstream keeps the archived record and suppresses directoryLeftBehind.
             eprintln!(

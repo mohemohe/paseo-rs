@@ -428,13 +428,19 @@ impl WorkspaceService {
         tokio::spawn(async move {
             publisher.script_changed(&w).await;
             let status = tokio::select! {
-                status=child.wait()=>status,
-                _=stop.changed()=>{
-                    let _=Command::new("/bin/kill").arg("-KILL").arg(format!("-{pid}")).status().await;
-                    let _=child.start_kill();
+                status = child.wait() => status,
+                _ = stop.changed() => {
+                    let _ = child.start_kill();
                     child.wait().await
                 }
             };
+            // A shell can exit with background jobs still in its process group.
+            let _ = Command::new("/bin/kill")
+                .arg("-KILL")
+                .arg(format!("-{pid}"))
+                .stderr(Stdio::null())
+                .status()
+                .await;
             {
                 let mut state = publisher.inner.scripts.state();
                 let r = state

@@ -104,6 +104,43 @@ async fn lists_owned_worktrees_for_one_repo_and_rejects_non_git_cwd() {
 }
 
 #[tokio::test]
+async fn registered_checkout_remains_owned_after_root_change() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = repository(json!({}));
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let first = create(&mut client, repo.path(), "original").await;
+    let path = Path::new(first["workspaceDirectory"].as_str().unwrap());
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"worktrees":{"root":"relocated"}}"#,
+    )
+    .unwrap();
+    let reopened = client
+        .request(
+            json!({"type":"workspace.create.request","source":{"kind":"directory","path":path}}),
+            "workspace.create.response",
+        )
+        .await;
+    let records: Vec<Value> =
+        serde_json::from_slice(&fs::read(home.path().join("projects/workspaces.json")).unwrap())
+            .unwrap();
+    let record = records
+        .iter()
+        .find(|record| record["workspaceId"] == reopened["workspace"]["id"])
+        .unwrap();
+    assert_eq!(record["isPaseoOwnedWorktree"], true, "{record}");
+    let next = create(&mut client, path, "next").await;
+    assert!(
+        Path::new(next["workspaceDirectory"].as_str().unwrap())
+            .canonicalize()
+            .unwrap()
+            .starts_with(home.path().canonicalize().unwrap().join("relocated"))
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn worktree_scope_archives_both_workspaces_sharing_the_checkout() {
     let home = tempfile::tempdir().unwrap();
     let repo = repository(json!({}));

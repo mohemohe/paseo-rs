@@ -22,7 +22,8 @@ use paseo_core::registry::{
 };
 use paseo_core::workspace_provisioning::{
     GitClient, SystemProcessRunner, WorktreeSource, create_paseo_worktree_from_source,
-    expand_tilde, is_paseo_owned_worktree_path, slugify, validate_branch_slug,
+    expand_tilde, has_paseo_worktree_metadata, is_paseo_owned_worktree_path, slugify,
+    validate_branch_slug,
 };
 use paseo_protocol::{EntityMetadata, WorktreeAction};
 
@@ -95,6 +96,24 @@ pub(crate) fn change_request_unsupported() -> WorktreeError {
     )
 }
 
+pub(crate) fn is_owned_checkout(path: &str, home: &Path, root: Option<&str>) -> bool {
+    if is_paseo_owned_worktree_path(path, home, root) {
+        return true;
+    }
+    // A changed worktrees.root does not invalidate a marked, registered linked checkout.
+    let cwd = Path::new(path);
+    has_paseo_worktree_metadata(cwd)
+        && git_stdout(cwd, &["worktree", "list", "--porcelain", "-z"]).is_ok_and(|listing| {
+            listing.split("\0\0").skip(1).any(|entry| {
+                entry
+                    .split('\0')
+                    .next()
+                    .and_then(|line| line.strip_prefix("worktree "))
+                    .is_some_and(|registered| are_equivalent_paths(registered, path))
+            })
+        })
+}
+
 /// Create the worktree and register its workspace. A failure after the worktree exists removes
 /// it again, like upstream `rollbackCreatedPaseoWorktree` (paseo-worktree-service.ts:138).
 pub(crate) fn provision_worktree_workspace(
@@ -115,8 +134,7 @@ pub(crate) fn provision_worktree_workspace(
         .checkout(&source_cwd)
         .map_err(|_| WorktreeError::unknown("Create worktree requires a git repository"))?;
     let worktrees_root = crate::services::worktrees_root(paseo_home);
-    let paseo_owned =
-        is_paseo_owned_worktree_path(&checkout.root_path, paseo_home, worktrees_root.as_deref());
+    let paseo_owned = is_owned_checkout(&checkout.root_path, paseo_home, worktrees_root.as_deref());
     let repo_root = if paseo_owned {
         checkout
             .main_repo_root

@@ -32,7 +32,8 @@ pub(crate) struct Form {
     repo: TextEdit,
     recent: Vec<(String, String)>,
     directories: Vec<String>,
-    repositories: Vec<String>,
+    repositories: Vec<(String, String)>,
+    selected_clone_url: Option<String>,
     recent_reply: Option<Reply>,
     directory_reply: Option<Reply>,
     search_reply: Option<Reply>,
@@ -200,6 +201,16 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 impl Form {
+    fn select_repository(&mut self, index: usize, name: &str) {
+        self.repo = TextEdit::new(name);
+        self.selected_clone_url = self
+            .repositories
+            .get(index)
+            .filter(|(owner_repo, _)| owner_repo == name)
+            .map(|(_, url)| url.clone());
+        self.repositories.clear();
+    }
+
     fn action(&self) -> Option<Action> {
         let path = self.path.text.trim().to_owned();
         if path.is_empty() || self.submission.is_some() || self.picker.is_some() {
@@ -219,7 +230,7 @@ impl Form {
                     .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()) =>
             {
                 Some(Action::Clone {
-                    repo: repo.into(),
+                    repo: self.selected_clone_url.as_deref().unwrap_or(repo).into(),
                     target_directory: path,
                 })
             }
@@ -394,6 +405,7 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 .on_change(|s: &mut State, _| {
                     let f = s.add_project_dialog.as_mut().unwrap();
                     f.repositories.clear();
+                    f.selected_clone_url = None;
                     f.search_reply = None;
                 })
                 .build(kit)
@@ -418,11 +430,12 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 body.push_child(choices(
                     t,
                     "add-project-results",
-                    &form.repositories,
-                    |f, _, repo| {
-                        f.repo = TextEdit::new(repo);
-                        f.repositories.clear();
-                    },
+                    &form
+                        .repositories
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect::<Vec<_>>(),
+                    Form::select_repository,
                 ));
             }
         }
@@ -550,4 +563,23 @@ fn add_project_routes_the_selected_folder_by_host_capability() {
         }
         assert!(requests.try_recv().is_err());
     }
+}
+
+#[test]
+fn add_project_github_selection_preserves_search_clone_url() {
+    let url = "git@github.com:owner/repo.git";
+    let mut form = Form {
+        mode: Mode::Github,
+        repositories: vec![("owner/repo".into(), url.into())],
+        ..Default::default()
+    };
+    set_path(&mut form, "/projects");
+    form.select_repository(0, "owner/repo");
+    let paseo_protocol::SessionInboundMessage::ProjectGithubClone(request) =
+        form.action().unwrap().request("clone").unwrap()
+    else {
+        panic!("missing clone request");
+    };
+    assert_eq!(request.repo, url);
+    assert_eq!(request.clone_protocol, None);
 }

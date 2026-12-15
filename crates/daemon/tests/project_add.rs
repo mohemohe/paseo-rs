@@ -166,6 +166,30 @@ async fn register_empty_then_open_twice() {
 }
 
 #[tokio::test]
+async fn opening_retained_directory_reuses_archived_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let open = json!({"type":"open_project_request","cwd":root.path()});
+    let first = client.call(open.clone()).await;
+    let id = &first["workspace"]["id"];
+    assert!(id.is_string(), "{first}");
+    let archived = client
+        .call(json!({"type":"archive_workspace_request","workspaceId":id}))
+        .await;
+    assert!(archived["archivedAt"].is_string(), "{archived}");
+    assert_eq!(client.listing().await["entries"], json!([]));
+    let reopened = client.call(open).await;
+    assert_eq!(reopened["workspace"]["id"], *id, "{reopened}");
+    assert_eq!(
+        client.listing().await["entries"].as_array().unwrap().len(),
+        1
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn directory_creation_validates_and_registers() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();

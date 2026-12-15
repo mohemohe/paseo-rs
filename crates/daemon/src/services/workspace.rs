@@ -631,13 +631,11 @@ async fn run_create_request(
                     }
                     broadcast_created(&inner, &ctx, &update).await;
                     if matches!(payload.source, WorkspaceCreateSource::Worktree { .. }) {
-                        let service = WorkspaceService {
-                            agents: None,
+                        WorkspaceUpdatePublisher {
                             inner: inner.clone(),
-                        };
-                        if let Err(error) = service.start_setup(&descriptor.id).await {
-                            eprintln!("Failed to start workspace setup: {error}");
                         }
+                        .schedule_worktree_setup(&descriptor.id)
+                        .await;
                     }
                 }
             }
@@ -938,6 +936,16 @@ pub(crate) struct WorkspaceUpdatePublisher {
 }
 
 impl WorkspaceUpdatePublisher {
+    pub(crate) async fn schedule_worktree_setup(&self, workspace_id: &str) {
+        let service = WorkspaceService {
+            agents: None,
+            inner: self.inner.clone(),
+        };
+        if let Err(error) = service.start_setup(workspace_id).await {
+            eprintln!("Failed to start workspace setup: {error}");
+        }
+    }
+
     pub(super) fn directory_sync(&self) -> &DirectorySync {
         &self.inner.directory
     }

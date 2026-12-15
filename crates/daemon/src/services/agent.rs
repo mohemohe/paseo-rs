@@ -1036,6 +1036,11 @@ impl AgentService {
             .await;
         if created.is_err() {
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
+        } else {
+            self.inner
+                .workspace_updates
+                .schedule_worktree_setup(&provisioned.workspace.workspace_id)
+                .await;
         }
         created.map_err(Into::into)
     }

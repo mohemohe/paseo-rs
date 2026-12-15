@@ -13,7 +13,7 @@ async fn workspace_scripts() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("paseo.json"),json!({"scripts":{
-        "check":{"command":"test -n \"$PASEO_WORKTREE_PORT\" && test -f paseo.json"},
+        "check":{"command":"sleep 30 & echo $! > worker.pid; test -n \"$PASEO_WORKTREE_PORT\" && test -f paseo.json"},
         "web":{"type":"service","command":"echo $$ $PASEO_PORT $PASEO_SERVICE_WEB_PORT $PASEO_URL > pid; exec sleep 30"}
     }}).to_string()).unwrap();
     let daemon = start(home.path()).await;
@@ -71,6 +71,23 @@ async fn workspace_scripts() {
     let done = observer.event("script_status_update").await;
     assert_eq!(done["scripts"][0]["lifecycle"], "stopped");
     assert_eq!(done["scripts"][0]["exitCode"].as_f64(), Some(0.0));
+    let worker = fs::read_to_string(dir.path().join("worker.pid")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", worker.trim()])
+                .output()
+                .unwrap();
+            // An orphan may briefly be a zombie until its new parent reaps it.
+            let state = String::from_utf8(status.stdout).unwrap();
+            if state.trim().is_empty() || state.trim().starts_with('Z') {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background worker survived shell exit");
     let path = dir.path().join("pid");
     if path.exists() {
         fs::remove_file(&path).unwrap();
