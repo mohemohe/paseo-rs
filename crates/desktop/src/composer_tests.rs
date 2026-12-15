@@ -3107,10 +3107,15 @@ fn provider_cache_is_scoped_persistent_and_ignores_stale_cwd_responses() {
     ensure_catalog(&mut state);
     assert!(view_of(&state).model_loading);
     catalog_update(&mut state, "host", provider_push(None, "new", false));
+    drain(&received);
+    state.selected_workspace.clear();
+    ensure_catalog(&mut state);
+    assert_eq!(
+        state.compose.catalog.as_ref().unwrap().models[0].id,
+        "global"
+    );
     assert!(
-        CatalogKey::new("host", None)
-            .read(&state.provider_cache)
-            .is_none()
+        matches!(drain(&received).as_slice(), [BridgeCommand::FetchProviders {cwd:None, if_none_match:Some(hash), ..}] if hash=="global")
     );
     assert_eq!(
         CatalogKey::new("host", Some("/repo/")),
@@ -3120,4 +3125,42 @@ fn provider_cache_is_scoped_persistent_and_ignores_stale_cwd_responses() {
         CatalogKey::new("host", None),
         CatalogKey::new("other", None)
     );
+}
+
+#[test]
+fn provider_disable_clears_memory_and_disk_while_failure_preserves_both() {
+    let (mut state, received) = live_state();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("storage.json");
+    state.provider_cache = crate::preferences::PreferenceStore::load(path.clone());
+    let key = selected_catalog(&state);
+    catalog_update(
+        &mut state,
+        "",
+        provider_push(key.cwd.as_deref(), "ready", true),
+    );
+    request_catalog(&mut state);
+    let generation = state.compose.catalog_pending.unwrap();
+    catalog_failed(&mut state, generation);
+    assert_eq!(view_of(&state).models[0].id, "ready");
+    assert!(
+        key.read(&crate::preferences::PreferenceStore::load(path.clone()))
+            .is_some()
+    );
+
+    request_catalog(&mut state);
+    let generation = state.compose.catalog_pending.unwrap();
+    catalog_disabled(&mut state, generation);
+    assert!(state.compose.catalog.is_none());
+    assert!(state.compose.catalog_hash.is_none());
+    assert!(view_of(&state).models.is_empty());
+    assert!(!view_of(&state).model_loading);
+    assert!(key.read(&state.provider_cache).is_none());
+    assert!(
+        key.read(&crate::preferences::PreferenceStore::load(path))
+            .is_none()
+    );
+    drain(&received);
+    ensure_catalog(&mut state);
+    assert!(drain(&received).is_empty());
 }

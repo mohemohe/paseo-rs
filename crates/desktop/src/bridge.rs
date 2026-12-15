@@ -1052,6 +1052,9 @@ pub enum BridgeEvent {
         hash: Option<String>,
         catalog: ProviderCatalog,
     },
+    ProvidersDisabled {
+        generation: u64,
+    },
     ProvidersNotModified {
         generation: u64,
         hash: String,

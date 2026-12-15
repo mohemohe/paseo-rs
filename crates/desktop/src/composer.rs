@@ -969,6 +969,7 @@ pub struct ComposerStore {
     catalog_hash: Option<String>,
     // Never reset on disconnect: even a return to the same cwd must reject late replies.
     catalog_generation: u64,
+    catalog_disabled: bool,
     catalog_revalidate: bool,
     catalog_pending: Option<u64>,
     /// The last catalogue request failed; it is asked again on a backoff.
@@ -1021,6 +1022,7 @@ impl Default for ComposerStore {
             catalog_key: None,
             catalog_hash: None,
             catalog_generation: 0,
+            catalog_disabled: false,
             catalog_revalidate: false,
             catalog_pending: None,
             catalog_failed: false,
@@ -1102,6 +1104,7 @@ impl ComposerStore {
         self.attachments.clear();
         self.drafts.clear();
         self.overlays.clear();
+        self.catalog_disabled = false;
         self.catalog = None;
         self.catalog_pending = None;
         self.catalog_key = None;
@@ -1485,6 +1488,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let store = &state.compose;
     let loading = state.live_mode
         && state.is_connected()
+        && !store.catalog_disabled
         && store
             .catalog
             .as_ref()
@@ -1906,6 +1910,7 @@ pub(crate) fn ensure_catalog(state: &mut State) {
     }
     let key = selected_catalog(state);
     if state.compose.catalog_key.as_ref() != Some(&key) {
+        state.compose.catalog_disabled = false;
         let cached = key.read(&state.provider_cache);
         state.compose.catalog_hash = cached.as_ref().and_then(|entry| entry.hash.clone());
         state.compose.catalog = cached.map(|entry| entry.catalog);
@@ -1914,7 +1919,8 @@ pub(crate) fn ensure_catalog(state: &mut State) {
         state.compose.catalog_pending = None;
         state.compose.catalog_failed = false;
         state.compose.catalog_retry.reset();
-    } else if (!state.compose.catalog_revalidate && state.compose.catalog.is_some())
+    } else if (!state.compose.catalog_revalidate
+        && (state.compose.catalog.is_some() || state.compose.catalog_disabled))
         || state.compose.catalog_pending.is_some()
         || state.compose.catalog_failed
     {
@@ -2058,9 +2064,27 @@ pub(crate) fn catalog_loaded(
     }
 }
 
+pub(crate) fn catalog_disabled(state: &mut State, generation: u64) {
+    if current_request(state, generation) {
+        clear_catalog(state);
+    }
+}
+
+fn clear_catalog(state: &mut State) {
+    selected_catalog(state).invalidate(&mut state.provider_cache);
+    state.compose.catalog = None;
+    state.compose.catalog_hash = None;
+    state.compose.catalog_pending = None;
+    state.compose.catalog_disabled = true;
+    state.compose.catalog_revalidate = false;
+    state.compose.catalog_failed = false;
+    state.compose.catalog_retry.reset();
+}
+
 fn install_catalog(state: &mut State, hash: Option<String>, catalog: ProviderCatalog) {
     state.compose.catalog_pending = None;
     state.compose.catalog_revalidate = false;
+    state.compose.catalog_disabled = false;
     state.compose.catalog_failed = catalog.loading;
     if catalog.loading {
         if state.compose.catalog.is_none() {
@@ -2104,15 +2128,10 @@ pub(crate) fn catalog_update(
     let hash = update.snapshot_hash;
     if update.entries.is_empty() && update.compact_snapshot.is_none() {
         let Some(hash) = hash else { return };
-        if current {
-            if state.compose.catalog_hash.as_ref() != Some(&hash) && state.is_connected() {
-                request_catalog(state);
-            }
-        } else if key
-            .read(&state.provider_cache)
-            .is_some_and(|entry| entry.hash.as_ref() != Some(&hash))
-        {
-            key.invalidate(&mut state.provider_cache);
+        // All inactive keys are stale by construction: ensure_catalog revalidates
+        // on every selection using the hash of the body it hydrates.
+        if current && state.compose.catalog_hash.as_ref() != Some(&hash) && state.is_connected() {
+            request_catalog(state);
         }
         return;
     }
@@ -2121,8 +2140,12 @@ pub(crate) fn catalog_update(
         None => Ok(update.entries),
     };
     match entries.and_then(crate::bridge_composer::claude_catalog) {
-        Ok(catalog) if current => install_catalog(state, hash, catalog),
-        Ok(catalog) if !catalog.loading => key.write(&mut state.provider_cache, &hash, &catalog),
+        Ok(None) if current => clear_catalog(state),
+        Ok(None) => key.invalidate(&mut state.provider_cache),
+        Ok(Some(catalog)) if current => install_catalog(state, hash, catalog),
+        Ok(Some(catalog)) if !catalog.loading => {
+            key.write(&mut state.provider_cache, &hash, &catalog)
+        }
         Err(_) if current => state.compose.catalog_failed = true,
         _ => {}
     }

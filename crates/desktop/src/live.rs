@@ -472,6 +472,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ProvidersUpdated { server_id, payload } => {
                 composer::catalog_update(state, &server_id, *payload)
             }
+            BridgeEvent::ProvidersDisabled { generation } => {
+                composer::catalog_disabled(state, generation)
+            }
             BridgeEvent::ProvidersNotModified { generation, hash } => {
                 composer::catalog_not_modified(state, generation, hash)
             }

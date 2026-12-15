@@ -777,7 +777,8 @@ pub(crate) async fn fetch_providers(
         };
     }
     match snapshot.resolved_entries().and_then(claude_catalog) {
-        Ok(catalog) => BridgeEvent::ProvidersLoaded {
+        Ok(None) => BridgeEvent::ProvidersDisabled { generation },
+        Ok(Some(catalog)) => BridgeEvent::ProvidersLoaded {
             generation,
             hash: snapshot.snapshot_hash,
             catalog,
@@ -788,11 +789,12 @@ pub(crate) async fn fetch_providers(
 
 pub(crate) fn claude_catalog(
     entries: Vec<ProviderSnapshotEntry>,
-) -> Result<ProviderCatalog, String> {
+) -> Result<Option<ProviderCatalog>, String> {
     match entries
         .into_iter()
         .find(|entry| entry.provider == PROVIDER_CLAUDE)
     {
+        Some(entry) if !entry.is_enabled() => Ok(None),
         // A provider the daemon could not load is retried like a failed request.
         Some(entry)
             if matches!(
@@ -804,7 +806,7 @@ pub(crate) fn claude_catalog(
                 .error
                 .unwrap_or_else(|| "the Claude provider is unavailable".to_owned()))
         }
-        Some(entry) => Ok(provider_catalog(entry)),
+        Some(entry) => Ok(Some(provider_catalog(entry))),
         None => Err("the daemon lists no Claude provider".to_owned()),
     }
 }
@@ -1034,6 +1036,17 @@ mod tests {
     use super::*;
     use crate::composer::{ForkProject, NewWorkspaceForm, WorkspaceIsolation};
     use serde_json::json;
+
+    #[test]
+    fn provider_explicit_disable_is_distinct_from_transient_unavailability() {
+        let mut entry: ProviderSnapshotEntry = serde_json::from_value(json!({
+            "provider": "claude", "status": "unavailable"
+        }))
+        .unwrap();
+        assert!(claude_catalog(vec![entry.clone()]).is_err());
+        entry.enabled = Some(false);
+        assert!(claude_catalog(vec![entry]).unwrap().is_none());
+    }
 
     #[test]
     fn fork_creation_serializes_the_same_initial_agent_for_both_destinations() {
