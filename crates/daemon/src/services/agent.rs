@@ -458,6 +458,8 @@ struct AgentEventConnection {
 
 #[derive(Clone, Default)]
 struct LiveAgentState {
+    // A provider can observe a queued prompt before its timeline row is committed.
+    queue_publication: Arc<Mutex<()>>,
     slash_commands: Vec<paseo_protocol::AgentSlashCommand>,
     active_turn: Option<AgentActiveTurn>,
     // The Claude init frame can omit the prompt id even when the result includes it.
@@ -6570,6 +6572,17 @@ async fn queue_storage_failure(
     QueueFlushOutcome::Owned
 }
 
+async fn queue_publication(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let publication = {
+        let state = inner.state.lock().await;
+        state.live.get(agent_id)?.queue_publication.clone()
+    };
+    Some(publication.lock_owned().await)
+}
+
 /// Dispatches the next queued message. `ack` answers a send waiting for the actor to take the
 /// queue: it is answered here, before waiting on the provider, when the dispatch must first
 /// interrupt the running turn; otherwise the caller answers it with the returned outcome. A
@@ -6639,23 +6652,15 @@ async fn flush_agent_queue(
             Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
         }
         let text = prompt::combine(&submitted);
-        let mut steered_turn = None;
-        let result = match urgency {
-            Some(QueuedMessageUrgency::Steer) => {
-                steered_turn = steering_turn(&inner, agent_id).await;
-                session.steer(text).await.map_err(|error| error.to_string())
-            }
+        let ready = match urgency {
+            Some(QueuedMessageUrgency::Steer) => Ok(()),
             Some(QueuedMessageUrgency::Interrupt) => {
                 // The dispatching row is this actor's now; the interrupt waits on the provider.
                 if let Some(done) = ack.take() {
                     let _ = done.send(QueueFlushOutcome::Owned);
                 }
                 match session.interrupt(false).await {
-                    Ok(_) => match relaunch_after_interrupt(inner.clone(), agent_id, session).await
-                    {
-                        Ok(()) => submit_turn(&inner, agent_id, session, text).await,
-                        Err(error) => Err(error),
-                    },
+                    Ok(_) => relaunch_after_interrupt(inner.clone(), agent_id, session).await,
                     Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
                         // Cancellation is a stop checkpoint, not a failed dispatch.
                         if let Err(error) =
@@ -6671,23 +6676,37 @@ async fn flush_agent_queue(
                     Err(error) => Err(error.to_string()),
                 }
             }
-            None => match config::relaunch_if_needed(inner.clone(), agent_id, session).await {
-                Ok(()) => submit_turn(&inner, agent_id, session, text).await,
-                Err(error) => Err(error),
-            },
+            None => config::relaunch_if_needed(inner.clone(), agent_id, session).await,
         };
-        return match result {
-            Ok(turn_id) => {
+        // Keep history reads behind submission and persistence, but never behind
+        // an interrupt or process restart.
+        let result = if let Err(error) = ready {
+            Err(error)
+        } else {
+            let _publication = queue_publication(&inner, agent_id).await;
+            let mut steered_turn = None;
+            let result = if urgency == Some(QueuedMessageUrgency::Steer) {
+                steered_turn = steering_turn(&inner, agent_id).await;
+                session.steer(text).await.map_err(|error| error.to_string())
+            } else {
+                submit_turn(&inner, agent_id, session, text).await
+            };
+            if let Ok(turn_id) = &result {
                 for prompt in &submitted {
                     prompt::record_submitted_prompt(
                         inner.clone(),
                         agent_id,
                         prompt,
-                        &turn_id,
+                        turn_id,
                         steered_turn.as_deref(),
                     )
                     .await;
                 }
+            }
+            result
+        };
+        return match result {
+            Ok(turn_id) => {
                 note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
                 let mut receipt_failed = false;
                 for item in &items {
