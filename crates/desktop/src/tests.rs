@@ -2022,9 +2022,98 @@ fn pending_permission_scene_constructor_is_deterministic() {
 }
 
 #[test]
+fn plugin_panel_location_prefers_supported_request_then_workspace_then_first() {
+    use crate::plugin_panel::resolve_panel_location;
+    let both = ["explorer".to_owned(), "workspace".to_owned()];
+    assert_eq!(resolve_panel_location(&both, Some("explorer")), "explorer");
+    assert_eq!(resolve_panel_location(&both, None), "workspace");
+    assert_eq!(resolve_panel_location(&both, Some("unknown")), "workspace");
+    assert_eq!(
+        resolve_panel_location(&both[..1], Some("workspace")),
+        "explorer"
+    );
+    assert_eq!(resolve_panel_location(&[], None), "workspace");
+}
+
+#[test]
+fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    let panels = &mut state.plugin_runtime_snapshots[0].panels;
+    panels[0].locations.push("explorer".into());
+    let mut explorer = panels[0].clone();
+    explorer.location = "explorer".into();
+    panels.push(explorer);
+    assert_eq!(state.available_plugin_panels().len(), 1);
+    assert_eq!(state.explorer_plugin_panels().count(), 1);
+    let (commands, inputs) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mounted = || {
+        inputs
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(open_panels),
+                _ => None,
+            })
+            .last()
+            .expect("panel layout sent")
+    };
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    let mut rt = runtime(state);
+    let open = |rt: &mut Runtime<State>, location: &str, agent_id: Option<&str>| {
+        events
+            .send(BridgeEvent::OpenPluginPanel {
+                plugin_id: "local-example".into(),
+                panel_id: "counter".into(),
+                workspace_id: None,
+                agent_id: agent_id.map(str::to_owned),
+                location: location.into(),
+            })
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    };
+    open(&mut rt, "explorer", None);
+    assert_eq!(mounted().len(), 2);
+    assert!(rt.find("explorer-tab-local-example-counter").is_some());
+    assert!(rt.find("explorer-root-panel-2-increment").is_some());
+    assert!(rt.find("root-panel-2-increment").is_some());
+    rt.click("explorer-tab-local-example-counter");
+    rt.frame(0.016);
+    assert!(rt.find("explorer-root-panel-2-increment").is_none());
+    assert_eq!(
+        mounted(),
+        [("local-example".into(), "counter".into(), "workspace".into())].into()
+    );
+    open(&mut rt, "workspace", Some("agent-counter"));
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    let tab = rt.state.active_tab.clone();
+    assert!(matches!(
+        tab,
+        ActiveTab::Other(crate::state::WorkspaceTab::PluginPanel { .. })
+    ));
+    let count = rt.state.selected_workspace_tabs().len();
+    rt.update(|state, _| select_agent(state, "ws-plugins", "agent-counter"));
+    open(&mut rt, "workspace", None);
+    assert_eq!(rt.state.active_tab, tab);
+    assert_eq!(rt.state.selected_workspace_tabs().len(), count);
+    let ActiveTab::Other(panel) = tab else {
+        unreachable!()
+    };
+    rt.update(|state, _| crate::state::close_workspace_tab(state, &panel));
+    assert!(mounted().is_empty());
+}
+
+#[test]
 fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
+    let glyph = crate::plugin_icons::counter_icon();
+    state.plugin_runtime_snapshots[0].panels[0].icon = Some(glyph.clone());
+    assert_eq!(state.available_plugin_panels()[0].icon, Some(glyph));
     let (events, received) = std::sync::mpsc::channel();
     state.bridge_events = Some(received);
     let paseo_snapshot = state.plugin_runtime_snapshots.clone();
@@ -2033,6 +2122,10 @@ fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
 
     let mut rt = runtime(state);
     rt.frame(0.0);
+    assert!(
+        rt.find("tab-plugin-local-example-counter-plugin-icon")
+            .is_some()
+    );
     assert!(rt.find("live-plugin-panel-local-example-counter").is_some());
     assert!(rt.find("root-panel-2-increment").is_some());
 
@@ -2538,6 +2631,7 @@ mod script_replay {
     fn local_example_installation(version: &str) -> PluginInstallation {
         PluginInstallation {
             id: "local-example".to_owned(),
+            registry_id: None,
             title: "Local example".to_owned(),
             version: version.to_owned(),
             source: "plugin-examples/local-plugin".to_owned(),
@@ -2551,6 +2645,7 @@ mod script_replay {
     fn scratch_notes_installation() -> PluginInstallation {
         PluginInstallation {
             id: "scratch-notes".to_owned(),
+            registry_id: None,
             title: "Scratch notes".to_owned(),
             version: "1.0.0".to_owned(),
             source: "plugins/scratch-notes".to_owned(),
@@ -2831,6 +2926,75 @@ fn the_default_turn_folds_tool_calls_and_ends_in_a_footer() {
     rt.update(|state, _| crate::state::toggle_timeline_row(state, "work-entry-1-edit-a"));
     rt.frame(0.0);
     assert!(rt.find("timeline-entry-entry-1-edit-a").is_none());
+}
+
+#[test]
+fn plugin_external_link_press_only_requests_web_urls() {
+    use crate::plugin_view::{PluginPalette, plugin_panel_tab};
+    use paseo_plugin_ui::{HostComponentKind, NeutralNode};
+    use serde_json::json;
+
+    for live in [false, true] {
+        let mut state = State::default();
+        scenes::live_plugin_panel_scene(&mut state);
+        state.live_mode = live;
+        let panel = &mut state.plugin_runtime_snapshots[0].panels[0];
+        // Use a distinct panel so mock mode also renders the neutral tree.
+        panel.panel_id = "links".to_owned();
+        let tree = panel.tree.as_mut().unwrap();
+        tree.root = NeutralNode::Element {
+            component: HostComponentKind::ExternalLink,
+            key: Some("docs".to_owned()),
+            props: [
+                ("href".to_owned(), json!("http://example.com/docs")),
+                ("label".to_owned(), json!("Docs")),
+            ]
+            .into(),
+            style: Default::default(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: Default::default(),
+            children: vec![],
+        };
+        let mut rt = Runtime::new(
+            state,
+            |state, _| {
+                plugin_panel_tab(
+                    state,
+                    "local-example",
+                    "links",
+                    PluginPalette::new(crate::theme::theme(true)),
+                )
+            },
+            (640.0, 480.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.click("root-docs");
+        rt.update(|state, tx| {
+            for url in [
+                "https://example.com",
+                "mailto:user@example.com",
+                "file:///tmp",
+            ] {
+                crate::sidebar_actions::open_plugin_link(state, tx, url);
+            }
+        });
+        rt.frame(0.0);
+        let urls = ["http://example.com/docs", "https://example.com"];
+        if live {
+            // Headless Rune captures system requests without starting a browser.
+            assert_eq!(rt.take_url_requests(), urls);
+        } else {
+            assert!(rt.take_url_requests().is_empty());
+            assert_eq!(
+                rt.state.outgoing_actions,
+                urls.map(|url| MockOutgoingAction::ExternalUrlRequested {
+                    url: url.to_owned()
+                })
+            );
+        }
+    }
 }
 
 /// Links in a reply: https links ask for the browser and file paths for the editor (mock mode
@@ -3207,4 +3371,205 @@ fn renaming_another_tab_blocks_close_and_focus_shortcuts() {
     }
     assert_eq!(rt.state.selected_workspace_tabs(), tabs);
     assert!(!rt.state.focus_mode());
+}
+
+#[test]
+fn plugin_execution_decisions_survive_restart_and_are_scoped_to_each_host() {
+    use crate::preferences::PreferenceStore;
+
+    let home = tempfile::tempdir().unwrap();
+    let path = PreferenceStore::default_path(home.path());
+    let mut prefs = PreferenceStore::load(path.clone());
+    assert_eq!(prefs.plugin_approval("a", "counter"), None);
+    prefs.set_plugin_approval("a", "counter", Some(true));
+    prefs.set_plugin_approval("b", "counter", Some(false));
+    prefs.set_plugin_approval("a", "notes", Some(false));
+
+    let mut prefs = PreferenceStore::load(path.clone());
+    assert_eq!(prefs.plugin_approval("a", "counter"), Some(true));
+    assert_eq!(prefs.plugin_approval("b", "counter"), Some(false));
+    assert_eq!(prefs.plugin_approval("a", "notes"), Some(false));
+    assert_eq!(prefs.plugin_approval("b", "notes"), None);
+    assert_eq!(prefs.approved_plugin_ids("a"), ["counter".into()].into());
+    assert!(prefs.approved_plugin_ids("b").is_empty());
+
+    prefs.set_plugin_approval("a", "counter", None);
+    let prefs = PreferenceStore::load(path);
+    assert_eq!(prefs.plugin_approval("a", "counter"), None);
+    assert_eq!(prefs.plugin_approval("b", "counter"), Some(false));
+    assert_eq!(prefs.plugin_approval("a", "notes"), Some(false));
+}
+
+#[test]
+fn discover_only_marks_the_installed_registry_listing() {
+    use crate::state::{PluginRegistryEntry, PluginTab};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.plugins[0].registry_id = Some("listing".into());
+    state.plugin_registry = Some(
+        ["listing", &state.plugins[0].id]
+            .into_iter()
+            .map(|id| PluginRegistryEntry {
+                id: id.into(),
+                title: id.into(),
+                description: String::new(),
+                source: state.plugins[0].source.clone(),
+            })
+            .collect(),
+    );
+    state.set_plugin_tab(PluginTab::Discover);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for label in ["listing · インストール済み", "local-example · インストール"] {
+        assert!(elements.iter().any(|e| e.label.as_deref() == Some(label)));
+    }
+}
+
+#[test]
+fn plugin_gallery_filters_both_tabs_with_the_same_search_field() {
+    use crate::state::{PluginRegistryEntry, PluginTab};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state
+        .plugin_descriptions
+        .insert("scratch-notes".into(), "Markdown editor".into());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(rt.state.plugin_tab, PluginTab::Installed);
+    assert!(rt.find("plugin-select-local-example").is_some());
+    rt.click("plugin-search");
+    type_text(&mut rt, "MARKdown");
+    assert!(rt.find("plugin-select-local-example").is_none());
+    assert!(rt.find("plugin-select-scratch-notes").is_some());
+    rt.click("segment1");
+    assert_eq!(rt.state.plugin_tab, PluginTab::Discover);
+    assert!(rt.find("plugin-registry-unavailable").is_some());
+    assert!(rt.find("plugin-install-folder").is_some());
+    assert!(rt.find("plugin-select-scratch-notes").is_none());
+    rt.update(|state, _| {
+        state.plugin_registry = Some(vec![
+            PluginRegistryEntry {
+                id: "preview".into(),
+                title: "Viewer".into(),
+                description: "Markdown preview".into(),
+                source: "preview".into(),
+            },
+            PluginRegistryEntry {
+                id: "timer".into(),
+                title: "Clock".into(),
+                description: "Track elapsed time".into(),
+                source: "timer".into(),
+            },
+        ]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("plugin-install-preview").is_some());
+    assert!(rt.find("plugin-install-timer").is_none());
+    rt.click("segment0");
+    assert_eq!(rt.state.plugin_tab, PluginTab::Installed);
+    for query in ["LOCAL-EX", "Local Ex"] {
+        rt.update(|state, _| state.plugin_search = TextEdit::new(query));
+        rt.frame(0.0);
+        assert!(rt.find("plugin-select-local-example").is_some());
+        assert!(rt.find("plugin-select-scratch-notes").is_none());
+    }
+}
+
+#[test]
+fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_host() {
+    use crate::state::{ConnectionStatus, ServerInfoView};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.server_info = Some(ServerInfoView {
+        server_id: "test-host".into(),
+        hostname: None,
+        version: None,
+        features: Default::default(),
+    });
+    state.client_plugins.insert("local-example".into());
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("plugin-global-toggle").is_none());
+    assert!(rt.find("plugin-deny-local-example").is_some());
+    rt.click("plugin-allow-local-example");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed })
+            if server_id == "test-host" && allowed.contains("local-example")
+    ));
+    rt.click("plugin-deny-local-example");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed })
+            if server_id == "test-host" && allowed.is_empty()
+    ));
+    rt.click("plugin-remove-local-example");
+    rt.click("plugin-remove-cancel");
+    assert!(received.try_recv().is_err());
+    rt.click("plugin-remove-local-example");
+    assert!(received.try_recv().is_err());
+    rt.click("plugin-remove-confirm");
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::RemovePlugin { plugin_id }) if plugin_id == "local-example"
+    ));
+}
+
+#[test]
+fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.selected_workspace.clear();
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut snapshots = state.plugin_runtime_snapshots.clone();
+    let screen = &mut snapshots[0].panels[0];
+    screen.location = "settings".into();
+    screen.locations = vec![screen.location.clone()];
+    screen.workspace_id.clear();
+    state.replace_plugin_runtime_snapshots(snapshots.clone());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("plugin-settings-local-example").is_some());
+    assert!(rt.find("plugin-settings-tabs").is_none());
+    let mounted = || {
+        received
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(
+                    open_panels
+                        .into_iter()
+                        .find(|p| p.2 == "settings")
+                        .map(|p| p.1),
+                ),
+                _ => None,
+            })
+            .last()
+            .unwrap()
+    };
+    assert_eq!(mounted().as_deref(), Some("counter"));
+    let mut second = snapshots[0].panels[0].clone();
+    second.panel_id = "advanced".into();
+    second.title = "Advanced".into();
+    second.tree = None;
+    snapshots[0].panels.push(second);
+    rt.update(move |state, _| state.replace_plugin_runtime_snapshots(snapshots.clone()));
+    rt.frame(0.1);
+    assert!(rt.find("plugin-settings-tabs").is_some());
+    rt.click("plugin-settings-tab-advanced");
+    assert_eq!(mounted().as_deref(), Some("advanced"));
+    rt.update(|state, _| crate::sidebar_actions::open_workspace(state, "workspace"));
+    assert_eq!(mounted(), None);
 }

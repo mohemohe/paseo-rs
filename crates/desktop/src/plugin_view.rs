@@ -13,7 +13,7 @@ use crate::state::{
     MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot, State,
     dispatch_plugin_ui_event, increment_plugin_counter,
 };
-use crate::theme::{Theme, type_scale};
+use crate::theme::{self, Theme, type_scale};
 
 /// The shell colours the plugin panel adapter draws with.
 #[derive(Clone, Copy)]
@@ -170,7 +170,7 @@ fn plugin_runtime_content(
     let panel = plugin
         .panels
         .iter()
-        .find(|panel| panel.panel_id == panel_id);
+        .find(|panel| panel.panel_id == panel_id && panel.location == "workspace");
     let mut messages = Vec::new();
     if let Some(error) = &plugin.error {
         messages.push(error_text(
@@ -269,13 +269,23 @@ fn loading_text(key: String, message: &str, palette: &PluginPalette) -> El {
 }
 
 fn render_neutral_tree(tree: &NeutralUiTree, plugin_id: &str, palette: &PluginPalette) -> El {
+    render_panel_tree(tree, plugin_id, palette, "root")
+}
+
+pub(crate) fn render_panel_tree(
+    tree: &NeutralUiTree,
+    plugin_id: &str,
+    palette: &PluginPalette,
+    path: &str,
+) -> El {
     neutral_node(
         &tree.root,
         NeutralContext {
             tree,
             plugin_id,
             palette,
-            path: "root".to_owned(),
+            path: path.to_owned(),
+            parent_size: [None; 2],
         },
         0,
     )
@@ -286,6 +296,7 @@ struct NeutralContext<'a> {
     plugin_id: &'a str,
     palette: &'a PluginPalette,
     path: String,
+    parent_size: [Option<f32>; 2],
 }
 
 fn neutral_node(node: &NeutralNode, context: NeutralContext<'_>, depth: usize) -> El {
@@ -361,23 +372,48 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
     let tree = context.tree;
     let palette = context.palette;
     let plugin_id = context.plugin_id;
+    let dimensions = [
+        dimension(
+            style,
+            ["width", "minWidth", "maxWidth"],
+            context.parent_size[0],
+        ),
+        dimension(
+            style,
+            ["height", "minHeight", "maxHeight"],
+            context.parent_size[1],
+        ),
+    ];
     let child_context = |index: usize| NeutralContext {
         tree,
         plugin_id,
         palette,
         path: format!("{path}-{index}"),
+        parent_size: dimensions.map(|d| d.points),
     };
 
     let mut element = match component {
         HostComponentKind::Text => {
-            let content = plain_text(children);
+            let mut content = String::new();
+            let mut spans = Vec::new();
             let mut font = text_font(style);
-            let mut rendered = text(content).key(path.clone()).font(font).w_full().wrap();
-            if let Some(color) = style_color(style, "color") {
-                rendered = rendered.color(color);
-            } else {
-                rendered = rendered.color(palette.theme.foreground);
-            }
+            let color = style_color(style, "color").unwrap_or(palette.theme.foreground);
+            collect_runs(
+                children,
+                rune::Span::default()
+                    .color(color)
+                    .weight(font.weight)
+                    .size(font.size),
+                style,
+                &mut content,
+                &mut spans,
+            );
+            let mut rendered = text(content)
+                .key(path.clone())
+                .font(font)
+                .color(color)
+                .spans(spans)
+                .wrap();
             if let Some(align) = text_align(style) {
                 rendered = rendered.align(align);
             }
@@ -390,36 +426,158 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             rendered
         }
         HostComponentKind::Markdown => {
-            let content = markdown_text(&plain_text(children));
-            text(content)
-                .key(path.clone())
-                .font(type_scale::base())
-                .color(palette.theme.foreground)
-                .w_full()
-                .wrap()
+            let kit = theme::kit(palette.theme.dark);
+            let source = plain_text(children);
+            // Rune renders headings as descendants. Keep a standalone heading's
+            // accessible name on the keyed plugin element as well.
+            let heading = source.trim().split_once(' ').and_then(|(prefix, title)| {
+                ((1..=6).contains(&prefix.len())
+                    && prefix.bytes().all(|c| c == b'#')
+                    && !title.contains('\n'))
+                .then(|| title.trim().to_owned())
+            });
+            let rendered = rune_kit::Markdown::new(source)
+                .selectable(true)
+                .copy_source(true)
+                .on_link_tx(|state: &mut State, href, tx| {
+                    crate::sidebar_actions::open_plugin_link(state, tx, href)
+                })
+                .render(&theme::markdown_style(&palette.theme, &kit))
+                .key(path.clone());
+            match heading {
+                Some(title) => rendered.label(title),
+                None => rendered,
+            }
         }
         HostComponentKind::ExternalLink => {
-            let content = plain_text(children);
-            let href = props
-                .get("href")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let mut rendered = text(content)
-                .key(path.clone())
+            static ARROW: rune::Icon = rune::Icon {
+                name: "plugin-arrow-up-right",
+                view: 24.0,
+                body: r#"<path d="M5 19L19 5M6 5H19V18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            };
+            let content = if children.iter().all(|n| matches!(n, NeutralNode::Empty)) {
+                style_string(props, "label").unwrap_or_default().to_owned()
+            } else {
+                plain_text(children)
+            };
+            let href = style_string(props, "href").unwrap_or_default().to_owned();
+            rune_kit::Link::new(content)
                 .font(text_font(style))
                 .color(palette.theme.accent)
-                .w_full()
-                .wrap();
-            if !href.is_empty() {
-                rendered = rendered.label(format!("External link: {href}"));
+                .trailing_icon(&ARROW)
+                .help(href.clone())
+                .on_press_tx(move |state: &mut State, tx| {
+                    crate::sidebar_actions::open_plugin_link(state, tx, &href)
+                })
+                .build(&theme::kit(palette.theme.dark))
+                .key(path.clone())
+        }
+        HostComponentKind::SettingsSection => {
+            let t = &palette.theme;
+            let title = style_string(props, "title").unwrap_or_default();
+            let mut section = crate::view::settings::section(path.clone(), title, t);
+            if let Some(description) =
+                style_string(props, "description").or_else(|| style_string(props, "info"))
+            {
+                section.push_child(
+                    text(description.to_owned())
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted)
+                        .mb(12.0)
+                        .wrap(),
+                );
             }
-            rendered
+            for (index, child) in children.iter().enumerate() {
+                section.push_child(neutral_node(child, child_context(index), depth + 1));
+            }
+            section
+        }
+        HostComponentKind::SettingsAction | HostComponentKind::SettingsSwitch => {
+            let t = &palette.theme;
+            let label = style_string(props, "label").unwrap_or_default();
+            let hint = style_string(props, "hint")
+                .or_else(|| style_string(props, "description"))
+                .map(str::to_owned);
+            let is_switch = component == HostComponentKind::SettingsSwitch;
+            let handler = events
+                .get(if is_switch {
+                    "onValueChange"
+                } else {
+                    "onPress"
+                })
+                .copied();
+            let disabled = handler.is_none() || props.get("disabled") == Some(&Value::Bool(true));
+            let plugin_id = plugin_id.to_owned();
+            let panel_id = tree.panel_id.clone();
+            let revision = tree.revision;
+            let press = move |state: &mut State| {
+                if let Some(id) = handler {
+                    dispatch_plugin_ui_event(state, &plugin_id, &panel_id, revision, id);
+                }
+            };
+            let key = format!("{path}-control");
+            let action_label = style_string(props, "actionLabel");
+            let control = if is_switch {
+                crate::view::settings::switch(
+                    key,
+                    label,
+                    props.get("value") == Some(&Value::Bool(true)),
+                    disabled,
+                    t,
+                    press,
+                )
+            } else {
+                let caption = action_label.unwrap_or(label);
+                let ink = if props.get("destructive") == Some(&Value::Bool(true)) {
+                    t.status_danger
+                } else {
+                    t.foreground
+                };
+                crate::view::action_button(
+                    key,
+                    caption,
+                    caption,
+                    !disabled,
+                    t.surface1,
+                    ink,
+                    move |state, _| press(state),
+                )
+                .border(1.0, t.border)
+            };
+            let mut container = col().key(path.clone()).w_full();
+            if is_switch || action_label.is_some() {
+                container.push_child(crate::view::settings::setting_row(
+                    label,
+                    hint,
+                    Some(control),
+                    t,
+                ));
+            } else {
+                container.push_child(control);
+            }
+            if let Some(error) = style_string(props, "error") {
+                container.push_child(
+                    text(error.to_owned())
+                        .font(type_scale::sm())
+                        .color(t.status_danger)
+                        .wrap(),
+                );
+            }
+            container
         }
         HostComponentKind::View | HostComponentKind::Pressable => {
-            let horizontal = style_string(style, "flexDirection")
-                .is_some_and(|direction| direction.starts_with("row"));
+            let scroll = props.get("scrollEnabled") == Some(&Value::Bool(true));
+            let horizontal_scroll = scroll && props.get("horizontal") == Some(&Value::Bool(true));
+            let horizontal = horizontal_scroll
+                || style_string(style, "flexDirection")
+                    .is_some_and(|direction| direction.starts_with("row"));
             let mut container = if horizontal { row() } else { col() };
-            container = container.key(path.clone()).w_full();
+            container = container.key(path.clone()).items_stretch();
+            if horizontal_scroll {
+                container = container.scroll_x();
+            } else if scroll {
+                container = container.scroll(ScrollSpec::default());
+            }
             for (index, child) in children.iter().enumerate() {
                 let child_element = neutral_node(child, child_context(index), depth + 1);
                 container.push_child(child_element);
@@ -428,16 +586,17 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         }
     };
 
-    if component != HostComponentKind::Text {
-        element = apply_layout_style(element, style);
-    }
+    element = apply_layout_style(element, style, dimensions);
     if let Some(role) = accessibility_role.and_then(static_accessibility_role) {
         element = element.role(role);
     } else {
         element = match component {
             HostComponentKind::Pressable => element.role("button"),
             HostComponentKind::ExternalLink => element.role("link"),
-            HostComponentKind::View => element.role("group"),
+            HostComponentKind::View
+            | HostComponentKind::SettingsSection
+            | HostComponentKind::SettingsAction
+            | HostComponentKind::SettingsSwitch => element.role("group"),
             HostComponentKind::Text | HostComponentKind::Markdown => element.role("text"),
         };
     }
@@ -474,26 +633,109 @@ fn static_accessibility_role(role: &str) -> Option<&'static str> {
     }
 }
 
-fn apply_layout_style(mut element: El, style: &BTreeMap<String, Value>) -> El {
-    if let Some(value) = style_number(style, "flex").or_else(|| style_number(style, "flexGrow"))
-        && value > 0.0
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Dimension {
+    points: Option<f32>,
+    fraction: Option<f32>,
+    min: Option<f32>,
+    max: Option<f32>,
+}
+
+fn dimension(style: &BTreeMap<String, Value>, keys: [&str; 3], parent: Option<f32>) -> Dimension {
+    let [size, min, max] = keys;
+    let percent = |key| {
+        let fraction = style_string(style, key)?
+            .strip_suffix('%')?
+            .parse::<f32>()
+            .ok()?
+            / 100.0;
+        (fraction.is_finite() && fraction >= 0.0).then_some(fraction)
+    };
+    // Rune accepts fractions for sizes but only points for constraints. Resolve against
+    // a known parent. Fluid parents cannot supply point bounds for percentages.
+    let bound = |key| style_number(style, key).or_else(|| Some(parent? * percent(key)?));
+    let points = style_number(style, size);
+    let fraction = percent(size);
+    Dimension {
+        points,
+        fraction,
+        min: bound(min),
+        max: bound(max),
+    }
+}
+
+fn apply_layout_style(
+    mut element: El,
+    style: &BTreeMap<String, Value>,
+    [width, height]: [Dimension; 2],
+) -> El {
+    let flex = signed_number(style, "flex");
+    // Rune grow sets a zero basis and enables shrinking. Preserve the natural
+    // basis for zero/negative flex and apply explicit shrink last.
+    if let Some(value) = style_number(style, "flexGrow")
+        .or(flex)
+        .filter(|&v| v > 0.0)
     {
         element = element.grow(value);
     }
-    if let Some(width) = style_number(style, "width") {
-        element = element.w(width);
+    if let Some(value) =
+        style_number(style, "flexShrink").or_else(|| flex.filter(|&v| v <= 0.0).map(f32::abs))
+    {
+        element = element.shrink_by(value);
     }
-    if let Some(height) = style_number(style, "height") {
-        element = element.h(height);
+    element = match style_string(style, "alignItems") {
+        Some("flex-start") => element.items_start(),
+        Some("flex-end") => element.items_end(),
+        Some("center") => element.items_center(),
+        Some("stretch") => element.items_stretch(),
+        _ => element,
+    };
+    element = match style_string(style, "alignSelf") {
+        Some("flex-start") => element.self_start(),
+        Some("flex-end") => element.self_end(),
+        Some("center") => element.self_center(),
+        Some("stretch") => element.self_stretch(),
+        Some("auto") => element.self_auto(),
+        _ => element,
+    };
+    element = match style_string(style, "justifyContent") {
+        Some("flex-start") => element.justify_start(),
+        Some("flex-end") => element.justify_end(),
+        Some("center") => element.justify_center(),
+        Some("space-around") => element.justify_around(),
+        Some("space-between") => element.justify_between(),
+        Some("space-evenly") => element.justify_evenly(),
+        _ => element,
+    };
+    if style_string(style, "flexWrap") == Some("wrap") {
+        element = element.flex_wrap();
     }
-    if let Some(width) = style_number(style, "maxWidth") {
-        element = element.max_w(width);
+    if let Some(v) = style_number(style, "opacity") {
+        element = element.opacity(v.min(1.0));
     }
-    if let Some(height) = style_number(style, "maxHeight") {
-        element = element.max_h(height);
+    if let Some(v) = width.points {
+        element = element.w(v);
     }
-    if let Some(height) = style_number(style, "minHeight") {
-        element = element.min_h(height);
+    if let Some(v) = width.fraction {
+        element = element.w_frac(v);
+    }
+    if let Some(v) = width.min {
+        element = element.min_w(v);
+    }
+    if let Some(v) = width.max {
+        element = element.max_w(v);
+    }
+    if let Some(v) = height.points {
+        element = element.h(v);
+    }
+    if let Some(v) = height.fraction {
+        element = element.h_frac(v);
+    }
+    if let Some(v) = height.min {
+        element = element.min_h(v);
+    }
+    if let Some(v) = height.max {
+        element = element.max_h(v);
     }
 
     if let Some(padding) = style_number(style, "padding") {
@@ -517,32 +759,32 @@ fn apply_layout_style(mut element: El, style: &BTreeMap<String, Value>) -> El {
     if let Some(padding) = style_number(style, "paddingRight") {
         element = element.pr(padding);
     }
-    if let Some(margin) = style_number(style, "margin") {
+    if let Some(margin) = signed_number(style, "margin") {
         element = element.mx(margin).my(margin);
     }
-    if let Some(margin) = style_number(style, "marginHorizontal") {
+    if let Some(margin) = signed_number(style, "marginHorizontal") {
         element = element.mx(margin);
     }
-    if let Some(margin) = style_number(style, "marginVertical") {
+    if let Some(margin) = signed_number(style, "marginVertical") {
         element = element.my(margin);
     }
-    if let Some(margin) = style_number(style, "marginTop") {
+    if let Some(margin) = signed_number(style, "marginTop") {
         element = element.mt(margin);
     }
-    if let Some(margin) = style_number(style, "marginBottom") {
+    if let Some(margin) = signed_number(style, "marginBottom") {
         element = element.mb(margin);
     }
-    if let Some(margin) = style_number(style, "marginLeft") {
+    if let Some(margin) = signed_number(style, "marginLeft") {
         element = element.ml(margin);
     }
-    if let Some(margin) = style_number(style, "marginRight") {
+    if let Some(margin) = signed_number(style, "marginRight") {
         element = element.mr(margin);
     }
-    if let Some(gap) = style_number(style, "gap") {
-        element = element.gap(gap);
-    }
-    if let Some(gap) = style_number(style, "rowGap") {
-        element = element.gap(gap);
+    let gap = style_number(style, "gap");
+    let row_gap = style_number(style, "rowGap").or(gap);
+    let column_gap = style_number(style, "columnGap").or(gap);
+    if row_gap.is_some() || column_gap.is_some() {
+        element = element.gaps(row_gap.unwrap_or_default(), column_gap.unwrap_or_default());
     }
 
     if let Some(fill) = style_color(style, "backgroundColor") {
@@ -551,19 +793,45 @@ fn apply_layout_style(mut element: El, style: &BTreeMap<String, Value>) -> El {
     if let Some(radius) = style_number(style, "borderRadius") {
         element = element.radius(radius);
     }
-    if let Some(width) = style_number(style, "borderWidth") {
-        let color = style_color(style, "borderColor").unwrap_or(Color::TRANSPARENT);
-        element = element.border(width, color);
+    let all = style_number(style, "borderWidth").unwrap_or_default();
+    let widths = [
+        "borderTopWidth",
+        "borderRightWidth",
+        "borderBottomWidth",
+        "borderLeftWidth",
+    ]
+    .map(|key| style_number(style, key).unwrap_or(all));
+    if widths.iter().any(|&v| v > 0.0) {
+        // Rune draws the entire border with one ink.
+        let color = style_color(style, "borderColor")
+            .or_else(|| {
+                [
+                    "borderTopColor",
+                    "borderRightColor",
+                    "borderBottomColor",
+                    "borderLeftColor",
+                ]
+                .into_iter()
+                .zip(widths)
+                .find_map(|(key, width)| style_color(style, key).filter(|_| width > 0.0))
+            })
+            .unwrap_or(Color::TRANSPARENT);
+        element = element.border_sides(widths, color);
     }
     element
 }
 
 fn style_number(style: &BTreeMap<String, Value>, key: &str) -> Option<f32> {
+    signed_number(style, key).filter(|value| *value >= 0.0)
+}
+
+fn signed_number(style: &BTreeMap<String, Value>, key: &str) -> Option<f32> {
     let value = style.get(key)?;
     value
         .as_f64()
         .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
-        .and_then(|value| (value.is_finite() && value >= 0.0).then_some(value as f32))
+        .map(|value| value as f32)
+        .filter(|value| value.is_finite())
 }
 
 fn style_string<'a>(style: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a str> {
@@ -576,15 +844,18 @@ fn style_color(style: &BTreeMap<String, Value>, key: &str) -> Option<Color> {
 
 fn text_font(style: &BTreeMap<String, Value>) -> rune::TextStyle {
     let size = style_number(style, "fontSize").unwrap_or(type_scale::base().size);
-    let weight = style
-        .get("fontWeight")
-        .and_then(|value| {
-            value
-                .as_f64()
-                .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
-        })
-        .unwrap_or(f64::from(type_scale::base().weight)) as f32;
-    rune::TextStyle::new(size, weight)
+    rune::TextStyle::new(
+        size,
+        font_weight(style).unwrap_or(type_scale::base().weight),
+    )
+}
+
+fn font_weight(style: &BTreeMap<String, Value>) -> Option<f32> {
+    match style_string(style, "fontWeight") {
+        Some("bold") => Some(700.0),
+        Some("normal") => Some(400.0),
+        _ => style_number(style, "fontWeight"),
+    }
 }
 
 fn text_align(style: &BTreeMap<String, Value>) -> Option<Align> {
@@ -611,19 +882,44 @@ fn collect_plain_text(nodes: &[NeutralNode], output: &mut String) {
     }
 }
 
-fn markdown_text(source: &str) -> String {
-    source
-        .replace("**", "")
-        .replace('`', "")
-        .lines()
-        .map(|line| {
-            line.trim_start()
-                .trim_start_matches('#')
-                .trim_start_matches('#')
-                .trim_start()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+// Rune spans index UTF-8 bytes. Carry only inheritable text attributes down the tree.
+fn collect_runs(
+    nodes: &[NeutralNode],
+    mut run: rune::Span,
+    style: &BTreeMap<String, Value>,
+    output: &mut String,
+    spans: &mut Vec<rune::Span>,
+) {
+    run.color = style_color(style, "color").or(run.color);
+    run.size = style_number(style, "fontSize").or(run.size);
+    run.weight = font_weight(style).or(run.weight);
+    if let Some(font_style) = style_string(style, "fontStyle") {
+        run.italic = font_style == "italic";
+    }
+    if let Some(decoration) = style_string(style, "textDecorationLine") {
+        run.underline = run.color.filter(|_| {
+            decoration
+                .split_whitespace()
+                .any(|part| part == "underline")
+        });
+    }
+    for node in nodes {
+        match node {
+            NeutralNode::Text { text } if !text.is_empty() => {
+                let start = output.len();
+                output.push_str(text);
+                spans.push(rune::Span {
+                    start: start as u32,
+                    end: output.len() as u32,
+                    ..run.clone()
+                });
+            }
+            NeutralNode::Element {
+                children, style, ..
+            } => collect_runs(children, run.clone(), style, output, spans),
+            _ => {}
+        }
+    }
 }
 
 /// One line per kind of non-panel contribution a live plugin registered (command-center items,
@@ -664,4 +960,158 @@ fn error_text(key: String, message: String, palette: &PluginPalette) -> El {
         .color(palette.theme.status_danger)
         .w_full()
         .wrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(component: HostComponentKind, style: Value, children: Vec<NeutralNode>) -> NeutralNode {
+        NeutralNode::Element {
+            component,
+            key: None,
+            props: Default::default(),
+            style: serde_json::from_value(style).unwrap(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: Default::default(),
+            children,
+        }
+    }
+
+    fn literal(value: &str) -> NeutralNode {
+        NeutralNode::Text {
+            text: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn percentage_dimensions_and_bounds() {
+        let style = serde_json::from_value(
+            json!({"width":"80%", "maxWidth":"60%", "minWidth":24, "height":"auto"}),
+        )
+        .unwrap();
+        let keys = ["width", "minWidth", "maxWidth"];
+        let fluid = dimension(&style, keys, None);
+        assert_eq!(fluid.fraction, Some(0.8));
+        assert_eq!(fluid.max, None);
+        let mut capped = BTreeMap::from([("maxWidth".to_owned(), json!("100%"))]);
+        assert_eq!(dimension(&capped, keys, None), Dimension::default());
+        capped.insert("width".to_owned(), json!(40));
+        capped.insert("minWidth".to_owned(), json!("10%"));
+        assert_eq!(
+            dimension(&capped, keys, None),
+            Dimension {
+                points: Some(40.0),
+                ..Dimension::default()
+            }
+        );
+        assert_eq!(
+            dimension(&capped, keys, Some(200.0)),
+            Dimension {
+                points: Some(40.0),
+                min: Some(20.0),
+                max: Some(200.0),
+                fraction: None
+            }
+        );
+        assert_eq!(fluid.min, Some(24.0));
+        let fixed = dimension(&style, keys, Some(200.0));
+        assert_eq!(fixed.fraction, Some(0.8));
+        assert!((fixed.max.unwrap() - 120.0).abs() < 0.001);
+        assert_eq!(
+            dimension(&style, ["height", "minHeight", "maxHeight"], None),
+            Dimension::default()
+        );
+    }
+
+    #[test]
+    fn nested_text_inherits_font_and_ink_across_utf8_runs() {
+        let style =
+            serde_json::from_value(json!({"color":"#cc2244","fontSize":18,"fontWeight":"bold"}))
+                .unwrap();
+        let children = [
+            literal("日"),
+            node(
+                HostComponentKind::Text,
+                json!({"fontStyle":"italic","textDecorationLine":"underline"}),
+                vec![literal("本")],
+            ),
+            literal("語"),
+        ];
+        let mut content = String::new();
+        let mut spans = vec![];
+        collect_runs(
+            &children,
+            Default::default(),
+            &style,
+            &mut content,
+            &mut spans,
+        );
+        assert_eq!(content, "日本語");
+        assert_eq!((spans[1].start, spans[1].end), (3, 6));
+        assert_eq!(spans[1].color, rune::color::hex("#cc2244"));
+        assert_eq!(spans[1].weight, Some(700.0));
+        assert_eq!(spans[1].size, Some(18.0));
+        assert_eq!(spans[1].underline, spans[1].color);
+        assert!(spans[1].italic && !spans[2].italic);
+    }
+
+    #[test]
+    fn row_applies_alignment_padding_and_child_dimensions() {
+        let tree = NeutralUiTree {
+            panel_id: "layout".into(),
+            instance_id: 1,
+            revision: 1,
+            root: node(
+                HostComponentKind::View,
+                json!({
+                    "flexDirection":"row","alignItems":"center","justifyContent":"flex-end",
+                    "paddingHorizontal":10,"paddingRight":20,
+                }),
+                vec![node(
+                    HostComponentKind::View,
+                    json!({"width":"50%","height":20,"marginRight":5}),
+                    vec![],
+                )],
+            ),
+        };
+        let mut rt = rune::Runtime::new(
+            tree,
+            |tree, _| render_neutral_tree(tree, "test", &PluginPalette::new(theme::theme(true))),
+            (230.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.presented("root-0").unwrap().0,
+            [105.0, 40.0, 100.0, 20.0]
+        );
+    }
+
+    #[test]
+    fn markdown_node_renders_separate_heading_and_link_label() {
+        let tree = NeutralUiTree {
+            panel_id: "docs".into(),
+            instance_id: 1,
+            revision: 1,
+            root: node(
+                HostComponentKind::Markdown,
+                json!({}),
+                vec![literal("# Heading\n\n[Read more](https://example.com)")],
+            ),
+        };
+        let mut rt = rune::Runtime::new(
+            tree,
+            |tree, _| render_neutral_tree(tree, "test", &PluginPalette::new(theme::theme(true))),
+            (640.0, 480.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for value in ["Heading", "Read more"] {
+            assert!(texts.iter().any(|text| text == value), "{texts:?}");
+        }
+    }
 }

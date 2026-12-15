@@ -28,6 +28,7 @@ rune-kit = { workspace = true }
 semver = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1.50", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 # The composer's "+" menu opens the native macOS Open panel through rfd (the `rfd` that Rune's

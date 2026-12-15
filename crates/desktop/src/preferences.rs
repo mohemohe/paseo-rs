@@ -1,6 +1,6 @@
 //! Desktop preferences share the upstream AsyncStorage keys and JSON value shapes.
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
 pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
 pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
+const PLUGIN_APPROVALS_KEY: &str = "@paseo:plugin-execution-approvals";
 
 pub fn preferred_editor_key(server_id: &str, project_id: &str) -> String {
     let pair = serde_json::to_string(&[server_id, project_id]).expect("strings serialize to JSON");
@@ -25,6 +26,9 @@ pub struct PreferenceStore {
 impl PreferenceStore {
     pub fn default_path(home: &Path) -> PathBuf {
         home.join("desktop/storage.json")
+    }
+    pub(crate) fn cache_dir(home: &Path) -> PathBuf {
+        home.join("desktop/cache")
     }
     pub fn in_memory() -> Self {
         Self::default()
@@ -64,6 +68,20 @@ impl PreferenceStore {
             Err(e) => eprintln!("paseo-desktop: cannot write {}: {e}", path.display()),
         }
     }
+    // The runtime owns a separate preference file so UI writes cannot overwrite plugin edits.
+    pub(crate) fn save_device_setting(&mut self, key: String, value: Value) -> Result<(), String> {
+        if self.corrupt {
+            return Err("Cannot overwrite unreadable plugin settings".into());
+        }
+        let mut next = self.values.clone();
+        next.insert(key, value);
+        if let Some(path) = &self.path {
+            paseo_core::write_json_file_atomic(path, &next).map_err(|e| e.to_string())?;
+        }
+        self.values = next;
+        Ok(())
+    }
+
     pub fn app_settings(&self) -> AppSettings {
         AppSettings::parse(self.get(APP_SETTINGS_KEY).unwrap_or(&Value::Null))
     }
@@ -71,6 +89,92 @@ impl PreferenceStore {
         let mut value = self.get(APP_SETTINGS_KEY).cloned().unwrap_or_default();
         merge(&mut value, settings.to_json());
         self.set(APP_SETTINGS_KEY, value);
+    }
+
+    // Match upstream's per-host decisions. Existing installations without an
+    // explicit decision are unreviewed, just like newly installed plugins.
+    pub fn plugin_approval(&self, server_id: &str, plugin_id: &str) -> Option<bool> {
+        match self.plugin_decisions(server_id)?.get(plugin_id)?.as_str()? {
+            "approved" => Some(true),
+            "declined" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn approved_plugin_ids(&self, server_id: &str) -> BTreeSet<String> {
+        let Some(decisions) = self.plugin_decisions(server_id) else {
+            return BTreeSet::new();
+        };
+        decisions
+            .iter()
+            .filter(|(_, decision)| decision.as_str() == Some("approved"))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn set_plugin_approval(
+        &mut self,
+        server_id: &str,
+        plugin_id: &str,
+        decision: Option<bool>,
+    ) {
+        if server_id.is_empty()
+            || plugin_id.is_empty()
+            || self.plugin_approval(server_id, plugin_id) == decision
+        {
+            return;
+        }
+        let mut decisions = self
+            .plugin_decisions(server_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(allowed) = decision {
+            decisions.insert(
+                plugin_id.to_owned(),
+                Value::from(if allowed { "approved" } else { "declined" }),
+            );
+        } else {
+            decisions.remove(plugin_id);
+        }
+        self.save_plugin_decisions(server_id, decisions);
+    }
+
+    pub fn prune_plugin_approvals(
+        &mut self,
+        server_id: &str,
+        installed: &BTreeSet<String>,
+    ) -> bool {
+        let Some(decisions) = self.plugin_decisions(server_id) else {
+            return false;
+        };
+        if decisions.keys().all(|id| installed.contains(id)) {
+            return false;
+        }
+        let mut remaining = decisions.clone();
+        remaining.retain(|id, _| installed.contains(id));
+        self.save_plugin_decisions(server_id, remaining);
+        true
+    }
+
+    fn plugin_decisions(&self, server_id: &str) -> Option<&Map<String, Value>> {
+        self.get(PLUGIN_APPROVALS_KEY)?.get(server_id)?.as_object()
+    }
+
+    fn save_plugin_decisions(&mut self, server_id: &str, decisions: Map<String, Value>) {
+        let mut hosts = match self.values.remove(PLUGIN_APPROVALS_KEY) {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        if decisions.is_empty() {
+            hosts.remove(server_id);
+        } else {
+            hosts.insert(server_id.to_owned(), Value::Object(decisions));
+        }
+        if !hosts.is_empty() {
+            self.values
+                .insert(PLUGIN_APPROVALS_KEY.to_owned(), Value::Object(hosts));
+        }
+        self.persist_edit();
     }
 }
 

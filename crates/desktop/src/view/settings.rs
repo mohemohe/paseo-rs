@@ -7,6 +7,7 @@ mod about;
 mod appearance;
 mod chat;
 mod daemon;
+mod gallery;
 mod general;
 mod host;
 mod notifications;
@@ -52,7 +53,7 @@ pub(super) fn settings_page(
             appearance::appearance_page(state, t, system_dark, kit, layer)
         }
         SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
-        SettingsSection::Plugins => plugins_page(state, t),
+        SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
     let mut detail = col()
         .key("settings-detail")
@@ -300,7 +301,7 @@ fn page(key: &str, title: &str, description: Option<&str>, t: &Theme) -> El {
 }
 
 /// Upstream `SettingsSection`: a 12 pt muted title over its content, 24 pt below.
-fn section(key: impl Into<String>, title: impl Into<String>, t: &Theme) -> El {
+pub(crate) fn section(key: impl Into<String>, title: impl Into<String>, t: &Theme) -> El {
     col().key(key).w_full().mb(24.0).child(
         text(title.into())
             .font(type_scale::sm())
@@ -328,7 +329,7 @@ fn card(key: impl Into<String>, rows: Vec<El>, t: &Theme) -> El {
 }
 
 /// One settings row: a title and an optional hint on the left, the control on the right.
-fn setting_row(title: &str, hint: Option<String>, control: Option<El>, t: &Theme) -> El {
+pub(crate) fn setting_row(title: &str, hint: Option<String>, control: Option<El>, t: &Theme) -> El {
     row()
         .w_full()
         .padding(16.0)
@@ -368,7 +369,7 @@ fn value_text(key: impl Into<String>, value: impl Into<String>, t: &Theme) -> El
         .wrap()
 }
 
-fn plugins_page(state: &State, t: &Theme) -> El {
+fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let mut page = page(
         "plugin-panel",
         "プラグイン",
@@ -404,52 +405,66 @@ fn plugins_page(state: &State, t: &Theme) -> El {
         );
     }
 
-    let mut installed = section(
-        "plugin-list-section",
-        format!("インストール済み · {}", state.plugins.len()),
-        t,
-    );
-    if state.plugins.is_empty() {
+    page.push_child(gallery::controls(state, t, kit, layer));
+    if state.plugin_tab == crate::state::PluginTab::Discover {
+        return page.child(gallery::discover(state, t));
+    }
+
+    let mut selected = None;
+    let rows: Vec<_> = state
+        .plugins
+        .iter()
+        .filter(|plugin| {
+            let description = state
+                .plugin_descriptions
+                .get(&plugin.id)
+                .map_or("", String::as_str);
+            state.matches_plugin_search(&plugin.id, &plugin.title, description)
+        })
+        .map(|plugin| {
+            let is_selected = state.selected_plugin == plugin.id;
+            if is_selected {
+                selected = Some(plugin);
+            }
+            plugin_row(
+                plugin,
+                compatibility_error(state, plugin),
+                is_selected,
+                state.plugin_actions.get(&plugin.id),
+                state.live_mode,
+                state.is_connected() && !state.plugin_busy,
+                t,
+            )
+        })
+        .collect();
+    let mut installed = col()
+        .key("plugin-list-section")
+        .role("tabpanel")
+        .label("Installed")
+        .w_full()
+        .mb(24.0);
+    if rows.is_empty() {
         installed.push_child(
-            text("設定済みプラグインはありません")
-                .key("plugin-list-empty")
-                .font(type_scale::base())
-                .color(t.foreground_muted)
-                .w_full()
-                .wrap(),
+            text(if state.plugins.is_empty() {
+                "設定済みプラグインはありません"
+            } else {
+                "一致するプラグインはありません"
+            })
+            .key("plugin-list-empty")
+            .font(type_scale::base())
+            .color(t.foreground_muted)
+            .w_full()
+            .wrap(),
         );
     } else {
         installed.push_child(
-            card(
-                "plugin-list",
-                state
-                    .plugins
-                    .iter()
-                    .map(|plugin| {
-                        plugin_row(
-                            plugin,
-                            compatibility_error(state, plugin),
-                            state.selected_plugin == plugin.id,
-                            state.plugin_actions.get(&plugin.id),
-                            state.live_mode,
-                            state.is_connected(),
-                            t,
-                        )
-                    })
-                    .collect(),
-                t,
-            )
-            .role("list")
-            .label("インストール済みプラグイン"),
+            card("plugin-list", rows, t)
+                .role("list")
+                .label("インストール済みプラグイン"),
         );
     }
     page.push_child(installed);
-
-    if let Some(plugin) = state
-        .plugins
-        .iter()
-        .find(|plugin| plugin.id == state.selected_plugin)
-    {
+    if let Some(plugin) = selected {
         page.push_child(plugin_detail(state, plugin, t));
     }
     page
@@ -705,7 +720,7 @@ fn plugin_switch(plugin: &PluginInstallation, disabled: bool, t: &Theme) -> El {
     )
 }
 
-fn switch(
+pub(crate) fn switch(
     key: impl Into<String>,
     label: impl Into<String>,
     enabled: bool,
@@ -741,8 +756,79 @@ fn switch(
 }
 
 /// The selected plugin: its identity, installation details, client runtime and log tail.
+fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme) -> Option<El> {
+    use crate::plugin_view::{PluginPalette, render_panel_tree};
+    if !plugin.enabled || state.plugins_enabled == Some(false) {
+        return None;
+    }
+    let active = state.active_settings_screen()?;
+    let screens = state.plugin_settings_screens();
+    let mut content = section(format!("plugin-settings-{}", plugin.id), "Settings", t);
+    if screens.len() > 1 {
+        let mut tabs = row()
+            .key("plugin-settings-tabs")
+            .role("tablist")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .mb(12.0);
+        for screen in screens {
+            let id = screen.panel_id.clone();
+            let selected = id == active.panel_id;
+            let ink = if selected {
+                t.foreground
+            } else {
+                t.foreground_muted
+            };
+            tabs.push_child(
+                row()
+                    .key(format!("plugin-settings-tab-{id}"))
+                    .role("tab")
+                    .label(screen.title.clone())
+                    .checked(selected)
+                    .focusable(true)
+                    .center_y()
+                    .gap(6.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(if selected {
+                        t.surface_sidebar_selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(t.surface_sidebar_hover)
+                    .child(crate::plugin_icons::glyph(
+                        state,
+                        screen.icon.as_ref(),
+                        16.0,
+                        ink,
+                    ))
+                    .child(
+                        text(screen.title.clone())
+                            .font(type_scale::base())
+                            .color(ink),
+                    )
+                    .on_press(move |s: &mut State| s.select_settings_screen(id.clone())),
+            );
+        }
+        content.push_child(tabs);
+    }
+    if let Some(error) = &active.error {
+        content.push_child(text(error.clone()).color(t.status_danger).w_full().wrap());
+    } else if let Some(tree) = &active.tree {
+        content.push_child(render_panel_tree(
+            tree,
+            &plugin.id,
+            &PluginPalette::new(t),
+            &format!("settings-{}-{}", plugin.id, active.panel_id),
+        ));
+    }
+    Some(content)
+}
+
 fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
-    let header = row()
+    let mut header = row()
         .w_full()
         .gap(12.0)
         .mb(24.0)
@@ -771,6 +857,9 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
                 ),
         );
 
+    if state.live_mode {
+        header.push_child(gallery::remove_button(state, plugin, t));
+    }
     let mut details = vec![
         setting_row(
             "ステータス",
@@ -797,6 +886,9 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             t,
         ),
     ];
+    if state.client_plugins.contains(&plugin.id) || state.plugin_approval(&plugin.id).is_some() {
+        details.push(gallery::approval_row(state, plugin, t));
+    }
     if !plugin.version.is_empty() {
         details.push(setting_row(
             "バージョン",
@@ -865,6 +957,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
         .label(format!("{} の詳細", plugin.title))
         .w_full()
         .child(header)
+        .children(plugin_settings_content(state, plugin, t))
         .child(
             section(format!("plugin-details-section-{}", plugin.id), "詳細", t).child(card(
                 format!("plugin-details-{}", plugin.id),
@@ -915,7 +1008,8 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
         return vec![setting_row(
             "クライアントランタイムは起動していません",
             Some(
-                "プラグインが有効で、デーモンの pluginsEnabled がオンのときに起動します".to_owned(),
+                "このデバイスで許可され、ホストと個別の設定がともに有効なときに起動します"
+                    .to_owned(),
             ),
             None,
             t,
@@ -923,7 +1017,11 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
     };
 
     let mut panel_titles: Vec<&str> = Vec::new();
-    for panel in &runtime.panels {
+    for panel in runtime
+        .panels
+        .iter()
+        .filter(|panel| panel.location != "settings")
+    {
         if !panel_titles.contains(&panel.title.as_str()) {
             panel_titles.push(&panel.title);
         }

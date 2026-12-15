@@ -3532,6 +3532,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "paseo-agent",
+ "paseo-client",
  "paseo-core",
  "paseo-plugin-compiler",
  "paseo-plugin-runtime",
@@ -3564,6 +3565,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -3592,9 +3594,11 @@ dependencies = [
 name = "paseo-plugin-runtime"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "boa_engine",
  "boa_gc",
  "paseo-plugin-compiler",
+ "paseo-protocol",
  "serde",
  "serde_json",
  "tempfile",

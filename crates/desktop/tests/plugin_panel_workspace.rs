@@ -380,6 +380,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
     let (workspace_b_id, workspace_b_name) =
         create_workspace(&mut installer, &workspace_b_path).await;
     assert_ne!(workspace_a_name, workspace_b_name);
+    let server_id = installer.server_info().server_id.as_str().to_owned();
     bounded(installer.close()).await;
 
     let bridge = spawn_test_bridge(&home);
@@ -391,11 +392,47 @@ async fn panel_updates_follow_the_active_workspace_instance() {
     });
     bridge
         .commands
-        .send(BridgeCommand::PluginWorkspaceInput {
-            workspace_id: workspace_a_id.clone(),
-            workspace_name: workspace_a_name.clone(),
+        .send(BridgeCommand::SetPluginApprovals {
+            server_id,
+            allowed: ["local-example".to_owned()].into(),
         })
-        .expect("send first plugin workspace input");
+        .expect("approve the counter on this server");
+    let show_workspace = |id: &str, name: &str, open: bool| {
+        let mut open_panels = std::collections::BTreeSet::new();
+        if open {
+            open_panels.insert(("local-example".into(), "counter".into(), "workspace".into()));
+        }
+        bridge
+            .commands
+            .send(BridgeCommand::PluginWorkspaceInput {
+                host_label: "Fixture host".into(),
+                workspace_id: id.to_owned(),
+                workspace_name: name.to_owned(),
+                open_panels,
+            })
+            .expect("send plugin workspace layout");
+    };
+    let wait_for_metadata = || {
+        wait_for_event(&bridge.events, |event| {
+            let BridgeEvent::PluginPanelsUpdated { plugins } = event else {
+                return false;
+            };
+            plugins.iter().any(|plugin| {
+                plugin.plugin_id == "local-example"
+                    && plugin.panels.iter().any(|panel| {
+                        panel.panel_id == "counter"
+                            && panel.workspace_id == workspace_a_id
+                            && panel.location == "workspace"
+                            && !panel.title.is_empty()
+                            && panel.tree.is_none()
+                            && panel.error.is_none()
+                    })
+            })
+        });
+    };
+    show_workspace(&workspace_a_id, &workspace_a_name, false);
+    wait_for_metadata();
+    show_workspace(&workspace_a_id, &workspace_a_name, true);
 
     let initial_plugin = settle_counter_plugin(
         &bridge.events,
@@ -419,13 +456,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
             handler_id,
         })
         .expect("dispatch counter press in first workspace");
-    bridge
-        .commands
-        .send(BridgeCommand::PluginWorkspaceInput {
-            workspace_id: workspace_b_id,
-            workspace_name: workspace_b_name.clone(),
-        })
-        .expect("switch plugin workspace input before the RPC settles");
+    show_workspace(&workspace_b_id, &workspace_b_name, true);
 
     let visible_b_plugin = settle_visible_counter_plugin(
         &bridge.events,
@@ -451,21 +482,18 @@ async fn panel_updates_follow_the_active_workspace_instance() {
         "workspace A's completed RPC must not overwrite workspace B: {visible_b_text}"
     );
 
-    bridge
-        .commands
-        .send(BridgeCommand::PluginWorkspaceInput {
-            workspace_id: workspace_a_id,
-            workspace_name: workspace_a_name.clone(),
-        })
-        .expect("switch back to the first workspace");
-    let restored_a_plugin = wait_for_counter_plugin(&bridge.events, "RPC counter: 1", false);
+    show_workspace(&workspace_a_id, &workspace_a_name, true);
+    let restored_a_plugin = wait_for_counter_plugin(&bridge.events, "RPC counter: 0", false);
     let restored_a_tree = counter_tree(&restored_a_plugin);
     let restored_a_text = tree_text(restored_a_tree);
-    assert_eq!(restored_a_tree.instance_id, initial_instance_id);
+    assert_ne!(restored_a_tree.instance_id, initial_instance_id);
     assert!(restored_a_text.contains(&workspace_a_name));
     assert!(!restored_a_text.contains(&workspace_b_name));
-    assert!(restored_a_text.contains("plugin subprocess"));
+    assert!(restored_a_text.contains("The RPC has not run yet."));
 
+    show_workspace(&workspace_a_id, &workspace_a_name, false);
+
+    wait_for_metadata();
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;
 }

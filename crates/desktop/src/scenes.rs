@@ -134,12 +134,26 @@ pub(crate) fn settings_scene(state: &mut State) {
     open_settings(state);
 }
 
+fn setup_counter_approval(state: &mut State) {
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "headless-plugin-server".to_owned(),
+        hostname: None,
+        version: None,
+        features: Default::default(),
+    });
+    state
+        .client_plugins
+        .insert(MOCK_COUNTER_PLUGIN_ID.to_owned());
+}
+
 /// Settings → プラグイン with a second plugin that failed to load, and a log tail for the
 /// selected plugin.
 pub(crate) fn settings_plugins_scene(state: &mut State) {
     *state = State::default();
+    setup_counter_approval(state);
     state.plugins.push(PluginInstallation {
         id: "scratch-notes".to_owned(),
+        registry_id: None,
         title: "Scratch notes".to_owned(),
         version: "1.0.0".to_owned(),
         source: "plugins/scratch-notes".to_owned(),
@@ -282,16 +296,21 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     state.connection = ConnectionStatus::Disconnected {
         reason: "headless neutral-tree fixture; no daemon is running".to_owned(),
     };
+    setup_counter_approval(state);
+    state.set_plugin_approval(MOCK_COUNTER_PLUGIN_ID, true);
     let workspace_id = state.selected_workspace.clone();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
         plugin_id: "local-example".to_owned(),
         error: None,
         last_shutdown_cleanup_invoked: false,
         panels: vec![PluginWorkspacePanelSnapshot {
+            locations: vec!["workspace".into()],
+            location: "workspace".into(),
             plugin_id: "local-example".to_owned(),
             panel_id: "counter".to_owned(),
             workspace_id,
             title: "Plugin counter".to_owned(),
+            icon: None,
             tree: Some(live_counter_tree(1, 0, 1)),
             error: None,
         }],

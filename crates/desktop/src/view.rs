@@ -12,7 +12,7 @@ mod header_actions;
 mod history;
 mod onboarding;
 mod session;
-mod settings;
+pub(crate) mod settings;
 mod sidebar;
 mod workspace;
 

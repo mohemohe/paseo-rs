@@ -317,6 +317,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.finish_thought(&agent_id);
                 state.resolve_live_permission(&agent_id, &permission_id);
             }
+            BridgeEvent::PluginGallery(update) => state.apply_plugin_gallery(update),
             BridgeEvent::PluginList { plugins } => {
                 state.replace_live_plugins(plugins);
             }
@@ -336,6 +337,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 message,
             } => {
                 state.fail_plugin_logs(&plugin_id, code, message);
+            }
+            BridgeEvent::OpenPluginPanel {
+                plugin_id,
+                panel_id,
+                workspace_id,
+                agent_id,
+                location,
+            } => {
+                crate::state::open_requested_panel(
+                    state,
+                    &plugin_id,
+                    &panel_id,
+                    workspace_id.as_deref(),
+                    agent_id.as_deref(),
+                    &location,
+                );
             }
             BridgeEvent::PluginPanelsUpdated { plugins } => {
                 state.replace_plugin_runtime_snapshots(plugins);

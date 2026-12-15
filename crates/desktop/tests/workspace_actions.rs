@@ -391,6 +391,8 @@ async fn selected_checkout_projects_remote_availability() {
         _ => None,
     });
     send(BridgeCommand::PluginWorkspaceInput {
+        host_label: "Fixture host".into(),
+        open_panels: Default::default(),
         workspace_id: id.clone(),
         workspace_name: "workspace".into(),
     });

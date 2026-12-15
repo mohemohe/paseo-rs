@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender};
 
 use paseo_plugin_ui::{
-    CommandCenterItemContribution, ComposerPillContribution, NeutralUiTree, PluginUiDiagnostic,
+    CommandCenterItemContribution, ComposerPillContribution, NeutralUiTree, PluginIcon,
+    PluginUiDiagnostic,
 };
 use rune::{PointerPress, TextEdit};
 
-use crate::bridge::{BridgeCommand, BridgeEvent};
+use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
 use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
 use crate::sidebar_model::{
@@ -547,6 +548,7 @@ pub struct RowMenu {
 /// A plugin workspace panel the "+" menu can open as a tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginPanelEntry {
+    pub icon: Option<PluginIcon>,
     pub plugin_id: String,
     pub panel_id: String,
     pub title: String,
@@ -612,6 +614,7 @@ impl PluginStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginInstallation {
     pub id: String,
+    pub registry_id: Option<String>,
     pub title: String,
     pub version: String,
     pub source: String,
@@ -619,6 +622,22 @@ pub struct PluginInstallation {
     pub status: PluginStatus,
     pub directory: String,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginTab {
+    #[default]
+    Installed,
+    Discover,
+}
+
+/// UI projection of a registry listing, including its daemon install source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRegistryEntry {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub source: String,
 }
 
 /// A plugin mutation explicitly requested by the user.
@@ -712,6 +731,9 @@ pub enum PluginLogRequestState {
 /// rendered by the plugin runtime worker; it is never a Boa object or callback.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginWorkspacePanelSnapshot {
+    pub locations: Vec<String>,
+    pub location: String,
+    pub icon: Option<PluginIcon>,
     pub plugin_id: String,
     pub panel_id: String,
     /// Workspace whose render input produced `tree`/`error`. The UI shows and dispatches only
@@ -895,6 +917,7 @@ impl From<&AppSettings> for AppearanceDrafts {
 
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
+    pub(crate) plugin_icons: crate::plugin_icons::GlyphCache,
     /// Agent ID to workspace and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
@@ -913,9 +936,22 @@ pub struct State {
     pub(crate) permission_responses: BTreeSet<(String, String)>,
     pub plugins: Vec<PluginInstallation>,
     pub selected_plugin: String,
+    selected_settings_screen: Option<(String, String)>,
+    mounted_settings_screen: Option<(String, String)>,
+    pub plugin_tab: PluginTab,
+    plugin_tab_chosen: bool,
+    pub plugin_search: TextEdit,
+    pub plugin_descriptions: BTreeMap<String, String>,
+    pub client_plugins: BTreeSet<String>,
+    pub plugin_registry: Option<Vec<PluginRegistryEntry>>,
+    pub plugins_enabled: Option<bool>,
+    pub pending_plugin_removal: Option<String>,
+    pub plugin_busy: bool,
+    pub plugin_error: Option<String>,
     pub plugin_actions: BTreeMap<String, PluginActionState>,
     pub plugin_logs: BTreeMap<String, Vec<PluginLogEntry>>,
     pub plugin_log_states: BTreeMap<String, PluginLogRequestState>,
+    pub(crate) explorer_panels: BTreeMap<String, (String, String)>,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
     pub visible_error: Option<VisibleError>,
@@ -1220,6 +1256,7 @@ impl Default for State {
             permission_responses: BTreeSet::new(),
             plugins: vec![PluginInstallation {
                 id: "local-example".to_owned(),
+                registry_id: None,
                 title: "Local example".to_owned(),
                 version: "0.1.0".to_owned(),
                 source: "plugin-examples/local-plugin".to_owned(),
@@ -1229,9 +1266,23 @@ impl Default for State {
                 error: None,
             }],
             selected_plugin: "local-example".to_owned(),
+            selected_settings_screen: None,
+            mounted_settings_screen: None,
+            plugin_tab: PluginTab::Installed,
+            plugin_tab_chosen: false,
+            plugin_search: TextEdit::new(""),
+            plugin_descriptions: BTreeMap::new(),
+            client_plugins: BTreeSet::new(),
+            plugin_registry: None,
+            plugins_enabled: None,
+            pending_plugin_removal: None,
+            plugin_busy: false,
+            plugin_error: None,
             plugin_actions: BTreeMap::new(),
             plugin_logs: BTreeMap::new(),
             plugin_log_states: BTreeMap::new(),
+            plugin_icons: Default::default(),
+            explorer_panels: BTreeMap::new(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
                 value: 0,
@@ -1347,6 +1398,7 @@ impl State {
         self.plugin_logs.clear();
         self.plugin_log_states.clear();
         self.plugin_runtime_snapshots.clear();
+        self.mounted_settings_screen = None;
         self.counter = PluginCounterState {
             value: 0,
             handled_by: None,
@@ -1422,22 +1474,99 @@ impl State {
         }
     }
 
+    pub(crate) fn plugin_settings_screens(&self) -> Vec<&PluginWorkspacePanelSnapshot> {
+        self.plugin_runtime_snapshots
+            .iter()
+            .filter(|runtime| runtime.plugin_id == self.selected_plugin)
+            .flat_map(|runtime| &runtime.panels)
+            .filter(|panel| panel.location == "settings")
+            .collect()
+    }
+
+    pub(crate) fn active_settings_screen(&self) -> Option<&PluginWorkspacePanelSnapshot> {
+        let screens = self.plugin_settings_screens();
+        screens
+            .iter()
+            .copied()
+            .find(|screen| {
+                self.selected_settings_screen
+                    .as_ref()
+                    .is_some_and(|(plugin, id)| {
+                        plugin == &screen.plugin_id && id == &screen.panel_id
+                    })
+            })
+            .or_else(|| screens.first().copied())
+    }
+
+    pub(crate) fn select_settings_screen(&mut self, id: String) {
+        self.selected_settings_screen = Some((self.selected_plugin.clone(), id));
+        self.sync_settings_screen();
+    }
+
+    pub(crate) fn sync_settings_screen(&mut self) {
+        let visible = self.page == Page::Settings
+            && self.settings_section == SettingsSection::Plugins
+            && self.plugin_tab == PluginTab::Installed
+            && self.plugins_enabled != Some(false)
+            && self.plugins.iter().any(|plugin| {
+                plugin.enabled
+                    && plugin.id == self.selected_plugin
+                    && self.matches_plugin_search(
+                        &plugin.id,
+                        &plugin.title,
+                        self.plugin_descriptions
+                            .get(&plugin.id)
+                            .map_or("", String::as_str),
+                    )
+            });
+        let next = self
+            .active_settings_screen()
+            .filter(|_| visible)
+            .map(|screen| (screen.plugin_id.clone(), screen.panel_id.clone()));
+        if next != self.mounted_settings_screen {
+            self.mounted_settings_screen = next;
+            self.notify_plugin_workspace();
+        }
+    }
+
     /// Sends the selected workspace identity used as plugin-panel render input. This carries
     /// only owned identifiers and is safe to drop while disconnected; connection and directory
     /// events re-send it.
     pub(crate) fn notify_plugin_workspace(&self) {
-        if !self.live_mode || self.selected_workspace.is_empty() {
+        if !self.live_mode {
             return;
         }
-        let Some(workspace) = self.selected_workspace() else {
+        let Some(commands) = &self.bridge_commands else {
             return;
         };
-        if let Some(commands) = &self.bridge_commands {
-            let _ = commands.send(BridgeCommand::PluginWorkspaceInput {
-                workspace_id: workspace.id.clone(),
-                workspace_name: workspace.name.clone(),
-            });
+        let mut open_panels = BTreeSet::new();
+        let mut workspace_id = String::new();
+        let mut workspace_name = String::new();
+        if let Some(workspace) = self.selected_workspace() {
+            workspace_id.clone_from(&workspace.id);
+            workspace_name.clone_from(&workspace.name);
+            for slot in self.selected_workspace_tabs() {
+                if let WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
+                    plugin_id,
+                    panel_id,
+                }) = slot
+                {
+                    open_panels.insert((plugin_id.clone(), panel_id.clone(), "workspace".into()));
+                }
+            }
+            if let Some((plugin, panel)) = self.explorer_panels.get(&workspace.id) {
+                open_panels.insert((plugin.clone(), panel.clone(), "explorer".into()));
+            }
         }
+        if let Some((plugin, screen)) = &self.mounted_settings_screen {
+            open_panels.insert((plugin.clone(), screen.clone(), "settings".into()));
+        }
+        let _ = commands.send(BridgeCommand::PluginWorkspaceInput {
+            host_label: host_display_label(self),
+            workspace_id,
+            workspace_name,
+            open_panels,
+        });
     }
 
     /// Queues one nonblocking log read for a live plugin. The request is UI state only until the
@@ -1470,11 +1599,171 @@ impl State {
         }
     }
 
+    pub fn set_plugin_tab(&mut self, tab: PluginTab) {
+        self.plugin_tab = tab;
+        self.plugin_tab_chosen = true;
+        self.sync_settings_screen();
+        self.pending_plugin_removal = None;
+    }
+
+    pub fn matches_plugin_search(&self, id: &str, title: &str, description: &str) -> bool {
+        let query = self.plugin_search.text.trim().to_lowercase();
+        query.is_empty()
+            || [id, title, description]
+                .iter()
+                .any(|field| field.to_lowercase().contains(&query))
+    }
+
+    pub fn plugin_approval(&self, plugin_id: &str) -> Option<bool> {
+        self.prefs.plugin_approval(host_id(self)?, plugin_id)
+    }
+
+    fn sync_plugin_approvals(&mut self) {
+        let Some(server_id) = host_id(self).map(str::to_owned) else {
+            return;
+        };
+        let allowed = self.prefs.approved_plugin_ids(&server_id);
+        // A revoked plugin must also lose its open panels, including in inactive workspaces.
+        self.plugin_runtime_snapshots
+            .retain(|plugin| allowed.contains(&plugin.plugin_id));
+        self.sync_settings_screen();
+        self.explorer_panels
+            .retain(|_, (id, _)| allowed.contains(id));
+        for tabs in self.workspace_tabs.values_mut() {
+            let previous = tabs.len();
+            tabs.retain(|tab| {
+                !matches!(tab,
+                    WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {plugin_id, ..})
+                    if !allowed.contains(plugin_id)
+                )
+            });
+            self.layout.dirty |= previous != tabs.len();
+        }
+        self.normalize_active_tab();
+        if let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(BridgeCommand::SetPluginApprovals { server_id, allowed });
+        }
+    }
+
+    pub fn set_plugin_approval(&mut self, plugin_id: &str, allowed: bool) {
+        self.update_plugin_approval(plugin_id, Some(allowed));
+    }
+
+    fn update_plugin_approval(&mut self, plugin_id: &str, decision: Option<bool>) {
+        let Some(server_id) = host_id(self).map(str::to_owned) else {
+            return;
+        };
+        self.prefs
+            .set_plugin_approval(&server_id, plugin_id, decision);
+        self.sync_plugin_approvals();
+    }
+
+    fn send_gallery_mutation(&mut self, command: BridgeCommand) {
+        if self.plugin_busy {
+            return;
+        }
+        if self.is_connected()
+            && self
+                .bridge_commands
+                .as_ref()
+                .is_some_and(|commands| commands.send(command).is_ok())
+        {
+            self.plugin_busy = true;
+            self.plugin_error = None;
+        } else {
+            self.plugin_error = Some("The desktop is not connected to the daemon".into());
+        }
+    }
+
+    pub fn set_plugins_enabled(&mut self, enabled: bool) {
+        self.send_gallery_mutation(BridgeCommand::SetPluginsEnabled { enabled });
+    }
+
+    pub fn confirm_plugin_removal(&mut self) {
+        if let Some(plugin_id) = self.pending_plugin_removal.take() {
+            self.send_gallery_mutation(BridgeCommand::RemovePlugin { plugin_id });
+        }
+    }
+
+    pub fn install_plugin(&mut self, source: String) {
+        self.send_gallery_mutation(BridgeCommand::InstallPlugin {
+            source,
+            enable_first: self.plugins_enabled == Some(false),
+        });
+    }
+
+    pub(crate) fn install_plugin_from_folder(&mut self) {
+        if !self.live_mode || self.plugin_busy || rune::is_headless() {
+            return;
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        self.install_plugin_from_folder_with(|| {
+            rfd::FileDialog::new()
+                .set_title("Install from folder")
+                .pick_folder()
+        });
+        #[cfg(test)]
+        self.install_plugin_from_folder_with(|| None);
+        #[cfg(all(not(target_os = "macos"), not(test)))]
+        {
+            self.plugin_error = Some("Folder selection is unavailable on this platform.".into());
+        }
+    }
+
+    /// Inject the chooser so headless tests can exercise the same path validation and install.
+    pub fn install_plugin_from_folder_with(
+        &mut self,
+        pick: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) {
+        let Some(path) = pick() else { return };
+        if let Some(source) = path.to_str().filter(|_| path.is_absolute()) {
+            self.install_plugin(source.to_owned());
+        } else {
+            self.plugin_error = Some("Select an absolute folder path with valid UTF-8.".into());
+        }
+    }
+
+    pub(crate) fn apply_plugin_gallery(&mut self, update: PluginGalleryUpdate) {
+        use PluginGalleryUpdate::*;
+        match update {
+            Config(enabled) => self.plugins_enabled = enabled,
+            Registry(entries) => self.plugin_registry = entries,
+            Descriptions(descriptions) => self.plugin_descriptions = descriptions,
+            Clients(clients) => self.client_plugins = clients,
+            Enabled(enabled) => {
+                self.plugins_enabled = Some(enabled);
+                self.plugin_busy = false;
+            }
+            Installed => self.plugin_busy = false,
+            Removed(id) => {
+                self.plugin_busy = false;
+                self.update_plugin_approval(&id, None);
+                let mut plugins = std::mem::take(&mut self.plugins);
+                plugins.retain(|plugin| plugin.id != id);
+                self.replace_live_plugins(plugins);
+            }
+            Failed(message) => {
+                self.plugin_busy = false;
+                self.plugin_error = Some(message);
+            }
+            LoadFailed(message) => self.plugin_error = Some(message),
+        }
+        self.sync_settings_screen();
+    }
+
     /// Replaces the live plugin settings projection, preserves compatible per-plugin UI state,
     /// and starts the initial log read for the implicitly selected plugin.
     pub(crate) fn replace_live_plugins(&mut self, plugins: Vec<PluginInstallation>) {
         if !self.live_mode {
             return;
+        }
+        // Like the upstream gallery, choose once. Installing from Discover keeps that tab open.
+        if !self.plugin_tab_chosen {
+            self.set_plugin_tab(if plugins.is_empty() {
+                PluginTab::Discover
+            } else {
+                PluginTab::Installed
+            });
         }
         self.plugins = plugins;
         let selection_valid = self
@@ -1498,6 +1787,18 @@ impl State {
             .iter()
             .map(|plugin| plugin.id.clone())
             .collect::<BTreeSet<_>>();
+        if let Some(server_id) = host_id(self).map(str::to_owned)
+            && self.prefs.prune_plugin_approvals(&server_id, &plugin_ids)
+        {
+            self.sync_plugin_approvals();
+        }
+        if self
+            .pending_plugin_removal
+            .as_ref()
+            .is_some_and(|id| !plugin_ids.contains(id))
+        {
+            self.pending_plugin_removal = None;
+        }
         self.plugin_actions
             .retain(|plugin_id, _| plugin_ids.contains(plugin_id));
         self.plugin_logs
@@ -1505,6 +1806,7 @@ impl State {
         self.plugin_log_states
             .retain(|plugin_id, _| plugin_ids.contains(plugin_id));
 
+        self.sync_settings_screen();
         if !self.selected_plugin.is_empty()
             && (selection_changed
                 || (!self.plugin_logs.contains_key(&self.selected_plugin)
@@ -1522,7 +1824,13 @@ impl State {
         snapshots: Vec<PluginRuntimeSnapshot>,
     ) {
         if self.live_mode {
+            // A snapshot queued before a denial must not bring back a panel or pill.
+            let mut snapshots = snapshots;
+            if host_id(self).is_some() {
+                snapshots.retain(|plugin| self.plugin_approval(&plugin.plugin_id) == Some(true));
+            }
             self.plugin_runtime_snapshots = snapshots;
+            self.sync_settings_screen();
             self.retain_selected_workspace_plugin_panels();
         }
     }
@@ -1532,13 +1840,20 @@ impl State {
     fn retain_selected_workspace_plugin_panels(&mut self) {
         let selected = self.selected_workspace.as_str();
         for plugin in &mut self.plugin_runtime_snapshots {
-            plugin.panels.retain(|panel| panel.workspace_id == selected);
+            plugin
+                .panels
+                .retain(|panel| panel.location == "settings" || panel.workspace_id == selected);
         }
     }
 
     /// Marks unacknowledged plugin mutations and log reads as failed when the daemon connection
     /// drops. The refreshed list remains authoritative for the plugin's actual enablement state.
     pub(crate) fn fail_in_flight_plugin_requests(&mut self, message: &str) {
+        self.pending_plugin_removal = None;
+        if self.plugin_busy {
+            self.plugin_busy = false;
+            self.plugin_error = Some(message.to_owned());
+        }
         for action in self.plugin_actions.values_mut() {
             if action.in_flight() {
                 action.status = PluginActionStatus::Failed {
@@ -2019,19 +2334,46 @@ impl State {
                     plugin_id: plugin.id.clone(),
                     panel_id: MOCK_COUNTER_PANEL_ID.to_owned(),
                     title: MOCK_COUNTER_PANEL_TITLE.to_owned(),
+                    icon: None,
                 })
                 .collect();
         }
         self.plugin_runtime_snapshots
             .iter()
             .flat_map(|plugin| plugin.panels.iter())
-            .filter(|panel| panel.workspace_id == self.selected_workspace)
+            .filter(|panel| {
+                panel.workspace_id == self.selected_workspace && panel.location == "workspace"
+            })
             .map(|panel| PluginPanelEntry {
                 plugin_id: panel.plugin_id.clone(),
                 panel_id: panel.panel_id.clone(),
                 title: panel.title.clone(),
+                icon: panel.icon.clone(),
             })
             .collect()
+    }
+
+    pub(crate) fn explorer_plugin_panels(
+        &self,
+    ) -> impl Iterator<Item = &PluginWorkspacePanelSnapshot> {
+        self.plugin_runtime_snapshots
+            .iter()
+            .flat_map(|plugin| &plugin.panels)
+            .filter(|panel| {
+                panel.workspace_id == self.selected_workspace && panel.location == "explorer"
+            })
+    }
+
+    pub(crate) fn plugin_panel(
+        &self,
+        plugin_id: &str,
+        panel_id: &str,
+    ) -> Option<&PluginWorkspacePanelSnapshot> {
+        self.plugin_runtime_snapshots
+            .iter()
+            .filter(|plugin| plugin.plugin_id == plugin_id)
+            .flat_map(|plugin| plugin.panels.iter())
+            .find(|panel| panel.panel_id == panel_id && panel.location == "workspace")
     }
 
     /// The title a plugin panel tab shows: its panel's title, or its plugin's.
@@ -2042,11 +2384,7 @@ impl State {
         {
             return MOCK_COUNTER_PANEL_TITLE.to_owned();
         }
-        self.plugin_runtime_snapshots
-            .iter()
-            .filter(|plugin| plugin.plugin_id == plugin_id)
-            .flat_map(|plugin| plugin.panels.iter())
-            .find(|panel| panel.panel_id == panel_id)
+        self.plugin_panel(plugin_id, panel_id)
             .map(|panel| panel.title.clone())
             .or_else(|| {
                 self.plugins
@@ -2888,7 +3226,9 @@ pub(crate) fn respond_to_permission(state: &mut State, approved: bool) {
 /// bridge for that plugin's bounded log tail.
 pub(crate) fn select_plugin(state: &mut State, plugin_id: &str) {
     if state.plugins.iter().any(|plugin| plugin.id == plugin_id) {
+        state.pending_plugin_removal = None;
         state.selected_plugin = plugin_id.to_owned();
+        state.sync_settings_screen();
         if state.live_mode {
             state.request_plugin_logs(plugin_id);
         }
@@ -3167,6 +3507,7 @@ pub(crate) fn rename_host(state: &mut State) {
     } else {
         state.prefs.set(HOST_LABELS_KEY, labels.into());
     }
+    state.notify_plugin_workspace();
 }
 
 pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
@@ -3198,7 +3539,16 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         state.daemon_action = DaemonAction::Idle;
     }
     state.server_info = Some(info);
+    state.sync_plugin_approvals();
     if changed_host {
+        state.plugin_runtime_snapshots.clear();
+        state.mounted_settings_screen = None;
+        state.plugin_registry = None;
+        state.plugins_enabled = None;
+        state.plugin_descriptions.clear();
+        state.client_plugins.clear();
+        state.pending_plugin_removal = None;
+        state.plugin_tab_chosen = false;
         state.confirm_restart = false;
         state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
         state.host_providers = None;
@@ -3281,6 +3631,7 @@ pub(crate) fn open_settings(state: &mut State) {
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
     state.page = Page::Settings;
+    state.sync_settings_screen();
 }
 
 /// Shows one section of the Settings page.
@@ -3288,7 +3639,15 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     state.confirm_restart = false;
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
+    state.pending_plugin_removal = None;
+    if section == SettingsSection::Plugins
+        && state.is_connected()
+        && let Some(commands) = &state.bridge_commands
+    {
+        let _ = commands.send(BridgeCommand::RefreshPlugins);
+    }
     state.settings_section = section;
+    state.sync_settings_screen();
 }
 
 /// Pins the shell's palette to light or dark, or makes it follow the system again.
@@ -3330,8 +3689,10 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
 
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
+    state.pending_plugin_removal = None;
     state.confirm_restart = false;
     state.page = Page::Workspace;
+    state.sync_settings_screen();
 }
 
 fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
@@ -3372,7 +3733,38 @@ pub(crate) fn open_draft_tab(state: &mut State, draft: Option<composer::DraftCon
     open_workspace_tab(state, state.compose.draft_tab(&key, id));
 }
 
-/// Opens (or activates the already open) tab of a plugin workspace panel.
+/// Agent context takes precedence over an explicit or current workspace.
+pub(crate) fn open_requested_panel(
+    state: &mut State,
+    plugin_id: &str,
+    panel_id: &str,
+    workspace_id: Option<&str>,
+    agent_id: Option<&str>,
+    location: &str,
+) {
+    if host_id(state).is_some() && state.plugin_approval(plugin_id) != Some(true) {
+        return;
+    }
+    let target = state.workspaces.iter().find(|ws| match agent_id {
+        Some(id) => ws.agents.iter().any(|agent| agent.id == id),
+        None => ws.id == workspace_id.unwrap_or(&state.selected_workspace),
+    });
+    let Some(target) = target.map(|ws| ws.id.clone()) else {
+        return;
+    };
+    state.page = Page::Workspace;
+    state.sync_settings_screen();
+    select_workspace(state, &target);
+    if location == "explorer" {
+        state
+            .explorer_panels
+            .insert(target, (plugin_id.into(), panel_id.into()));
+        state.notify_plugin_workspace();
+    } else {
+        open_plugin_panel_tab(state, plugin_id, panel_id);
+    }
+}
+
 pub(crate) fn open_plugin_panel_tab(state: &mut State, plugin_id: &str, panel_id: &str) {
     open_workspace_tab(
         state,
@@ -3381,6 +3773,7 @@ pub(crate) fn open_plugin_panel_tab(state: &mut State, plugin_id: &str, panel_id
             panel_id: panel_id.to_owned(),
         },
     );
+    state.notify_plugin_workspace();
 }
 
 /// Activates one of the selected workspace's non-agent tabs.
@@ -3420,6 +3813,9 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
         state.workspace_tabs.remove(&state.selected_workspace);
     }
     state.sync_composer_owner();
+    if matches!(tab, WorkspaceTab::PluginPanel { .. }) {
+        state.notify_plugin_workspace();
+    }
     // A closed draft's composer is never shown again (draft ids are not reused): its text,
     // attachments and choices go with it, unless its agent is being created from them. Such a
     // creation is marked: its agent is not selected once created, and should it fail the tab

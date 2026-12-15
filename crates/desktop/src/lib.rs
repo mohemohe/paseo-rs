@@ -17,6 +17,8 @@ mod file_links;
 pub mod icons;
 mod live;
 mod notifications;
+mod plugin_bundle_cache;
+mod plugin_icons;
 mod plugin_panel;
 mod plugin_view;
 mod preferences;
@@ -47,6 +49,7 @@ pub use state::State;
 /// Rune routes previews from the root down, stopping at modal boundaries. Give the
 /// sidebar first refusal before the focused composer can interrupt a running agent.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    state.plugin_icons.begin_frame(cx.env().scale);
     view::view(state, cx).on_key_preview(|state: &mut State, event, tx| {
         if shortcuts::on_key(state, event, tx) {
             return true;
