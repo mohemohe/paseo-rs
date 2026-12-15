@@ -800,8 +800,54 @@ fn workspace_scripts_scene(state: &mut State) {
     state.open_menu = Some(ShellMenu::Scripts);
 }
 
+pub(crate) fn explorer_files(s: &mut State) {
+    use crate::explorer::{Entry, Kind, Listing, ROOT};
+    default_scene(s);
+    s.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    s.server_info = Some(crate::state::ServerInfoView {
+        features: ["fsEntryOps".into(), "fsEntryDuplicate".into()].into(),
+        ..Default::default()
+    });
+    s.explorer_open = true;
+    let m = s.explorer_model_mut();
+    let entry = |path: &str, kind| Entry {
+        name: path.rsplit('/').next().unwrap().into(),
+        path: path.into(),
+        kind,
+        size: 0,
+        modified_at: String::new(),
+    };
+    m.listings.insert(
+        ROOT.into(),
+        Listing::Loaded(vec![
+            entry("docs", Kind::Directory),
+            entry("src", Kind::Directory),
+            entry("tests", Kind::Directory),
+            entry(".gitignore", Kind::File),
+            entry("Cargo.toml", Kind::File),
+            entry("README.md", Kind::File),
+        ]),
+    );
+    m.listings.insert(
+        "src".into(),
+        Listing::Loaded(vec![
+            entry("src/lib.rs", Kind::File),
+            entry("src/main.rs", Kind::File),
+        ]),
+    );
+    m.expanded.insert("src".into());
+    m.selected = Some("src/main.rs".into());
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
+    ("explorer-files", explorer_files),
+    ("explorer-rename", |s| {
+        explorer_files(s);
+        s.explorer_begin_rename("src/main.rs");
+    }),
     ("session-streaming", session_streaming_scene),
     ("timeline-history-error", history_error_scene),
     ("timeline-initial-loading", history_loading_scene),

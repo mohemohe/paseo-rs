@@ -244,6 +244,7 @@ pub enum Page {
     Workspace,
     /// 履歴: the agent history list beside the sidebar (upstream's `/sessions` route).
     History,
+    Schedules,
     Settings,
 }
 
@@ -1344,6 +1345,7 @@ pub struct State {
     pub preferred_editor: Option<String>,
     /// The 履歴 page's list.
     pub history: HistoryState,
+    pub schedules: crate::schedules::Schedules,
     pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
     next_timeline_request: u64,
     pub(crate) find: crate::find::Find,
@@ -1694,6 +1696,7 @@ impl Default for State {
             xcode_available: false,
             preferred_editor: Some("vscode".to_owned()),
             history: HistoryState::NotLoaded,
+            schedules: crate::schedules::Schedules::default(),
             timeline_pages: BTreeMap::new(),
             next_timeline_request: 0,
             find: Default::default(),
@@ -4157,7 +4160,7 @@ pub(crate) fn supports_daemon_update(state: &State) -> bool {
         .is_some_and(|info| info.features.contains("daemonSelfUpdate"))
 }
 
-fn send_host_command(state: &State, command: BridgeCommand) -> bool {
+pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
     state.is_connected()
         && state
             .bridge_commands

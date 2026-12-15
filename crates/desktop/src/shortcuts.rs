@@ -44,6 +44,7 @@ enum Action {
     Tab(usize),
     Close,
     Focus,
+    Explorer,
     Find,
 }
 
@@ -71,6 +72,7 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
         ("mod+shift+]", AdjacentTab(1)),
         ("mod+w", Close),
         ("mod+shift+f", Focus),
+        ("mod+e", Explorer),
         ("mod+f", Find),
     ]
     .into_iter()
@@ -132,6 +134,7 @@ pub(crate) fn help_rows() -> Vec<(&'static str, &'static str, String)> {
             Workspace(_) | Tab(_) => continue,
             AdjacentTab(delta) if *delta < 0 => (TABS, "前のタブ"),
             AdjacentTab(_) => (TABS, "次のタブ"),
+            Explorer => (LAYOUT, "サイドパネルを切り替え"),
             Focus => (LAYOUT, "フォーカスモードを切り替え"),
         };
         let mut keys = chord.label();
@@ -154,6 +157,7 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.support.dialog.is_some()
         || state.command_center.is_some()
         || state.commit_dialog.is_some()
+        || tx.focus_within("explorer-delete-layer")
         || tab_confirming(tx)
         || tx.focus_within("tab-rename-dialog-layer")
         || crate::sidebar_archive::confirming(state)
@@ -216,7 +220,7 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Focus => state.toggle_focus_mode(),
         _ if state.page != Page::Workspace => return false,
         Find => return state.open_find(tx),
-        NewTab
+        NewTab | Explorer
             if state.selected_workspace().is_none()
                 || matches!(
                     state.active_tab,
@@ -225,7 +229,8 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         {
             return false;
         }
-        NewTab if tx.key_repeat() => return true,
+        NewTab | Explorer if tx.key_repeat() => return true,
+        Explorer => state.toggle_explorer(),
         NewTab => state::set_open_menu(
             state,
             (state.open_menu != Some(ShellMenu::NewTab)).then_some(ShellMenu::NewTab),

@@ -311,10 +311,11 @@ fn held_close_and_toggle_shortcuts_do_not_repeat() {
     let tabs = rt.state.selected_workspace_tabs().to_vec();
     assert_eq!(tabs.len(), 2);
     let theme = rt.state.theme_preference;
-    for event in [cmd('w'), cmd('P'), cmd(','), cmd('F'), alt('t')] {
+    for event in [cmd('e'), cmd('w'), cmd('P'), cmd(','), cmd('F'), alt('t')] {
         rt.repeat_key(event);
         rt.frame(0.);
     }
+    assert!(!rt.state.explorer_open);
     assert_eq!(rt.state.selected_workspace_tabs(), tabs);
     assert!(rt.state.selected_workspace().unwrap().pinned_at.is_none());
     assert_eq!(rt.state.page, Page::Workspace);
@@ -351,4 +352,17 @@ fn entering_focus_mode_dismisses_only_header_menus() {
     s.open_menu = Some(ShellMenu::NewTab);
     s.toggle_focus_mode();
     assert_eq!(s.open_menu, Some(ShellMenu::NewTab));
+}
+
+#[test]
+fn explorer_toggle_and_shortcut() {
+    let mut rt = runtime(State::default());
+    assert!(rt.find("explorer").is_none());
+    rt.click("explorer-toggle");
+    rt.frame(0.);
+    assert!(rt.state.explorer_open);
+    assert!(rt.find("explorer-tab-files").is_some());
+    press(&mut rt, cmd('e'));
+    assert!(!rt.state.explorer_open);
+    assert!(rt.find("explorer").is_none());
 }

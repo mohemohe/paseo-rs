@@ -103,6 +103,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
                 state.fail_explorer(STOPPED);
+                state.schedules_disconnected(STOPPED);
                 state.permission_responses.clear();
                 state.clear_tracks();
                 state.bridge_events = None;
@@ -214,6 +215,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.confirm_restart = false;
                 }
                 if connected {
+                    if state.page == crate::state::Page::Schedules {
+                        state.schedules_refresh();
+                    }
                     state.onboarding = state.onboarding_decision();
                     composer::retry_message_images(state);
                     state.ensure_explorer_root();
@@ -230,6 +234,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
                     state.fail_explorer(&reason);
+                    state.schedules_disconnected(&reason);
                 }
             }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
@@ -269,6 +274,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::WorkspaceCreateFailed { message } => {
                 sidebar_actions::workspace_create_failed(state, message);
             }
+            BridgeEvent::Schedule(request, result) => state.schedules_received(request, result),
             BridgeEvent::History {
                 request_id,
                 entries,

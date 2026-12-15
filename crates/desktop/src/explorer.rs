@@ -1,6 +1,4 @@
 //! Workspace file trees. Paths are relative to the checkout, with "." for its root.
-//! The Files view is added separately.
-#![allow(dead_code)]
 
 use crate::{
     State,
@@ -54,6 +52,8 @@ pub(crate) struct Model {
     pub(crate) draft: Option<Draft>,
     pub(crate) pending_delete: Option<String>,
     pub(crate) error: Option<String>,
+    pub(crate) menu: Option<(String, rune::PointerPress)>,
+    pub(crate) input: rune::TextEdit,
     requests: BTreeMap<String, u64>,
     mutations: BTreeSet<u64>,
 }
@@ -69,6 +69,8 @@ impl Default for Model {
             draft: None,
             pending_delete: None,
             error: None,
+            menu: None,
+            input: Default::default(),
             requests: BTreeMap::new(),
             mutations: BTreeSet::new(),
         }
@@ -98,7 +100,7 @@ fn under(path: &str, base: &str) -> bool {
 }
 
 impl Model {
-    fn entry(&self, path: &str) -> Option<&Entry> {
+    pub(crate) fn entry(&self, path: &str) -> Option<&Entry> {
         let Listing::Loaded(entries) = self.listings.get(parent(path))? else {
             return None;
         };
@@ -337,6 +339,7 @@ impl State {
         if dir != ROOT {
             m.expanded.insert(dir.into());
         }
+        m.input = Default::default();
         m.draft = Some(Draft::Create {
             parent: dir.into(),
             kind,
@@ -349,9 +352,13 @@ impl State {
         if !self.explorer_can_edit() {
             return;
         }
-        self.explorer_model_mut().draft = Some(Draft::Rename {
+        let text = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let m = self.explorer_model_mut();
+        m.input = rune::TextEdit::new(&text);
+        m.input.set_selection(0, text.len());
+        m.draft = Some(Draft::Rename {
             path: path.into(),
-            text: path.rsplit('/').next().unwrap_or(path).into(),
+            text,
         });
     }
 
