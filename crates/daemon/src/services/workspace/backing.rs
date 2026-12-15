@@ -65,12 +65,61 @@ pub(super) fn head(workspace: &WorkspaceRecord) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Recovery accepts a surviving directory. Undo retains its stricter identity checks.
+pub(super) fn recover(
+    paseo_home: &Path,
+    workspace: &WorkspaceRecord,
+    project_root: &str,
+) -> io::Result<Option<String>> {
+    if Path::new(&workspace.cwd).is_dir() {
+        return Ok(None);
+    }
+    let repo = Path::new(workspace.main_repo_root.as_deref().unwrap_or(project_root));
+    let mut target = workspace.clone();
+    let refs = RefSnapshot::read(repo)?;
+    if let Some(branch) = super::recovery::branch(workspace)
+        && !refs.refs.contains(&format!("refs/heads/{branch}"))
+    {
+        // A symbolic HEAD does not also store a commit.
+        target.head = None;
+        target.branch = None;
+    }
+    if target.head.is_none()
+        && target.branch.is_none()
+        && let Some(base) = &target.base_branch
+        && git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{base}^{{commit}}"),
+            ],
+        )
+        .is_err()
+    {
+        target.base_branch = None;
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+    restore_checkout(paseo_home, &target, project_root, true)?;
+    Ok(head(&target))
+}
+
 /// Recreate the original checkout before publishing any unarchived record.
 /// A branch may have advanced. A detached checkout must use its exact commit.
 pub(super) fn restore(
     paseo_home: &Path,
     workspace: &WorkspaceRecord,
     project_root: &str,
+) -> io::Result<()> {
+    restore_checkout(paseo_home, workspace, project_root, false)
+}
+
+fn restore_checkout(
+    paseo_home: &Path,
+    workspace: &WorkspaceRecord,
+    project_root: &str,
+    recovery: bool,
 ) -> io::Result<()> {
     let cwd = Path::new(&workspace.cwd);
     if workspace.kind != WorkspaceKind::Worktree {
@@ -107,7 +156,7 @@ pub(super) fn restore(
         }
         return Ok(());
     }
-    if !workspace.is_paseo_owned_worktree {
+    if !recovery && !workspace.is_paseo_owned_worktree {
         return Err(io::Error::other("Cannot recreate an external worktree."));
     }
     validate_new_worktree_path(root, repo_path)?;
@@ -122,10 +171,7 @@ pub(super) fn restore(
         Some(base) => Some(base.clone()),
         None => repository_default_base_ref(&RefSnapshot::read(repo)?, repo)?,
     };
-    let branch = match &workspace.head {
-        Some(head) => head.strip_prefix("refs/heads/"),
-        None => workspace.branch.as_deref(),
-    };
+    let branch = super::recovery::branch(workspace);
     if let Some(branch) = branch {
         git(repo, &["check-ref-format", "--branch", branch])?;
         git(
@@ -175,6 +221,9 @@ pub(super) fn restore(
             .as_deref()
             .map(branch_name_from_ref)
             .unwrap_or_else(|| branch.unwrap_or("restored").to_owned());
+        if !workspace.is_paseo_owned_worktree {
+            return Ok(());
+        }
         write_paseo_worktree_metadata(root, &name, base.as_deref())
     };
     if let Err(error) = validate() {

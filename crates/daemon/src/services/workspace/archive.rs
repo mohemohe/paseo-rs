@@ -35,6 +35,7 @@ pub(crate) enum ArchiveAction {
     Archive { force: bool },
     Auto,
     Undo,
+    Recover,
 }
 
 #[derive(Clone)]
@@ -65,6 +66,18 @@ pub(super) struct ArchiveOperations {
 }
 
 impl ArchiveOperations {
+    pub(super) async fn wait_for_archive(&self, id: &str) {
+        let pending = self
+            .pending
+            .lock()
+            .expect("archive queue poisoned")
+            .get(id)
+            .map(|op| op.done.clone());
+        if let Some(done) = pending {
+            let _ = done.await;
+        }
+    }
+
     async fn lock_checkout(&self, record: &WorkspaceRecord) -> Result<OwnedMutexGuard<()>, String> {
         let path = record
             .worktree_root
@@ -153,6 +166,12 @@ impl ArchiveOperations {
             // Workspace lane first, then the normalized backing checkout. Read
             // the target again inside the gate after any sibling operation.
             let result = async {
+                if action == ArchiveAction::Recover
+                    && let paseo_protocol::WorkspaceRecoveryState::Unavailable { message, .. } =
+                        workspace.recovery_state(&key).await
+                {
+                    return Err(message);
+                }
                 let record = workspace.record(&key, true).await?;
                 let _checkout = workspace.inner.archives.lock_checkout(&record).await?;
                 match action {
@@ -168,7 +187,9 @@ impl ArchiveOperations {
                             )
                             .await
                     }
-                    ArchiveAction::Undo => workspace.restore(&agents, &key, interrupted).await,
+                    ArchiveAction::Undo | ArchiveAction::Recover => {
+                        workspace.restore(&agents, &key, interrupted, action).await
+                    }
                 }
             }
             .await;
@@ -327,6 +348,25 @@ impl WorkspaceService {
         response
     }
 
+    pub(super) async fn recover(&self, connection: u64, id: String) -> Result<(), String> {
+        let agents = self.agents.clone().ok_or("Agent service unavailable")?;
+        self.inner
+            .archives
+            .enqueue(
+                WorkspaceService {
+                    agents: None,
+                    inner: self.inner.clone(),
+                },
+                agents,
+                connection,
+                id,
+                ArchiveAction::Recover,
+                Vec::new(),
+            )
+            .await
+            .map(|_| ())
+    }
+
     pub(crate) fn begin_archive(
         &self,
         services: Arc<DaemonServices>,
@@ -349,6 +389,7 @@ impl WorkspaceService {
         tokio::spawn(async move {
             let outcome = done.await;
             let message = match action {
+                ArchiveAction::Recover => unreachable!("recovery uses its own response"),
                 ArchiveAction::Undo => SessionOutboundMessage::WorkspaceArchiveUndoResponse {
                     payload: Box::new(WorkspaceArchiveUndoResponsePayload {
                         request_id,
@@ -730,19 +771,26 @@ impl WorkspaceService {
         agents: &AgentService,
         id: &str,
         interrupted: Option<String>,
+        action: ArchiveAction,
     ) -> Result<Outcome, String> {
         let workspace = self.record(id, true).await?;
         let archived_at = workspace.archived_at.as_option().cloned();
+        let mut recreated_head = None;
         if archived_at.is_some() {
             let inner = Arc::clone(&self.inner);
-            tokio::task::spawn_blocking(move || {
+            recreated_head = tokio::task::spawn_blocking(move || {
                 let project = inner
                     .projects
                     .get(&workspace.project_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Unknown project: {}", workspace.project_id))?;
-                backing::restore(&inner.paseo_home, &workspace, &project.root_path)
-                    .map_err(|e| e.to_string())?;
+                let head = if action == ArchiveAction::Recover {
+                    backing::recover(&inner.paseo_home, &workspace, &project.root_path)
+                } else {
+                    backing::restore(&inner.paseo_home, &workspace, &project.root_path)
+                        .map(|_| None)
+                }
+                .map_err(|e| e.to_string())?;
                 if project.archived_at.as_option().is_some() {
                     inner
                         .projects
@@ -752,7 +800,7 @@ impl WorkspaceService {
                         })
                         .map_err(|e| e.to_string())?;
                 }
-                Ok::<_, String>(())
+                Ok::<_, String>(head)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -769,6 +817,10 @@ impl WorkspaceService {
             let key = id.to_owned();
             tokio::task::spawn_blocking(move || {
                 registry.update_with(&key, |current| {
+                    if let Some(head) = recreated_head {
+                        current.branch = head.strip_prefix("refs/heads/").map(str::to_owned);
+                        current.head = Some(head);
+                    }
                     current.archived_at = None.into();
                     current.updated_at = iso8601_utc_now();
                 })
