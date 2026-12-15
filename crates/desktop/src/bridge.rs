@@ -65,6 +65,8 @@ use crate::timeline::{
 
 mod add_project;
 pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
+mod setup;
+pub use setup::{SetupCommand, SetupUpdate};
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
 mod workspace_actions;
@@ -210,6 +212,8 @@ impl BranchQuery {
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
     Branch(BranchQuery),
+    Setup(SetupCommand),
+    WatchSetup(ProjectReply<SetupUpdate>),
     Track(TrackCommand),
     ArchiveAgents(Vec<String>),
     RenameAgent {
@@ -435,6 +439,8 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("plugin_id", plugin_id)
                 .field("pill_key", pill_key)
                 .finish(),
+            Self::Setup(_) => formatter.write_str("Setup"),
+            Self::WatchSetup(_) => formatter.write_str("WatchSetup"),
             Self::Track(_) => formatter.write_str("Track"),
             Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
@@ -1016,6 +1022,7 @@ struct DirectoryState {
     reads_in_flight: HashMap<String, VecDeque<TimelineRead>>,
     /// Lent by the bridge for the connection's lifetime.
     shown: ShownTimelines,
+    setup_reply: Option<ProjectReply<SetupUpdate>>,
     headers: Option<(ProjectReply<ProjectHeaders>, ProjectHeaders)>,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
     projects: BTreeMap<String, WorkspaceProjectDescriptor>,
@@ -1057,6 +1064,7 @@ impl DirectoryState {
             reads_in_flight: HashMap::new(),
             shown: ShownTimelines::default(),
             projects: BTreeMap::new(),
+            setup_reply: None,
             headers: None,
             server_id: String::new(),
             project_list_request: None,
@@ -1341,6 +1349,12 @@ impl LiveSubscriptions {
         }
         let request_id = new_request_id();
         let mut events = DESKTOP_SESSION_EVENTS.to_vec();
+        if setup::supports(client, "workspaceScriptManagement") {
+            events.push(SessionEventSubscription::ScriptStatusUpdate);
+        }
+        if !setup::supports(client, "workspaceSetupObservation") {
+            events.push(SessionEventSubscription::WorkspaceSetupProgress);
+        }
         tracks::extend_subscriptions(client, &mut events);
         let message = client.events_subscription_request(&request_id, &events, Some(false))?;
         self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
@@ -2485,6 +2499,8 @@ fn drain_disconnected_commands(
             }
             Ok(
                 BridgeCommand::ProjectAction { .. }
+                | BridgeCommand::Setup(_)
+                | BridgeCommand::WatchSetup(_)
                 | BridgeCommand::WatchProjectHeaders(_)
                 | BridgeCommand::RemoveProject { .. },
             ) => {}
@@ -2894,6 +2910,7 @@ async fn run_connected(
     let mut requested_agent: Option<(String, u64)> = None;
     let mut live = LiveSubscriptions::for_client(&events_client);
     let mut sidebar = SidebarRequests::default();
+    let mut observed_setup = BTreeSet::new();
     let mut track_requests = tracks::Requests::default();
     let usage_supported = usage_reports && events_client.supports_usage_reports();
     sidebar.legacy_usage = usage_supported && !events_client.supports_usage_sources();
@@ -3054,6 +3071,9 @@ async fn run_connected(
                         {
                             continue 'connected;
                         }
+                        if directory.setup_message(&message, events, waker) {
+                            continue 'connected;
+                        }
                         if let Some(event) = track_requests.reply(&message, &mut directory) {
                             if !emit(events, waker, BridgeEvent::Track(event)) {
                                 break 'connected LoopExit::Shutdown;
@@ -3110,6 +3130,7 @@ async fn run_connected(
                                 ));
                             }
                             if let Some(workspace) = observed.created_workspace {
+                                directory.setup_descriptor(&workspace, waker);
                                 directory.workspaces.insert(workspace.id.clone(), workspace);
                                 if directory.ready()
                                     && !emit_directory(&mut directory, events, waker)
@@ -3835,6 +3856,19 @@ async fn run_connected(
                                     plugin_id,
                                     pill_key,
                                 });
+                            }
+                        }
+                        Ok(BridgeCommand::WatchSetup(reply)) => {
+                            directory.setup_reply = Some(reply);
+                            for workspace in directory.workspaces.values() {
+                                directory.setup_descriptor(workspace, waker);
+                            }
+                        }
+                        Ok(BridgeCommand::Setup(command)) => {
+                            if let Some(message) = command.request(&events_client, &mut observed_setup)
+                                && let Err(error) = events_client.send(message).await
+                            {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
                         Ok(BridgeCommand::WatchProjectHeaders(reply)) => {
@@ -5609,6 +5643,9 @@ fn process_session_message(
             {
                 return true;
             }
+            for workspace in &payload.entries {
+                directory.setup_descriptor(workspace, waker);
+            }
             directory.workspaces = payload
                 .entries
                 .into_iter()
@@ -5651,6 +5688,7 @@ fn process_session_message(
                     {
                         return true;
                     }
+                    directory.setup_descriptor(&workspace, waker);
                     directory
                         .workspaces
                         .insert(workspace.id.clone(), *workspace);

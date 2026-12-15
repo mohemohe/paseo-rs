@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 24] = [
+const SCENES: [&str; 27] = [
     "default",
     "session-streaming",
     "timeline-tools",
@@ -51,6 +51,9 @@ const SCENES: [&str; 24] = [
     "archive-confirm",
     "commit-dialog",
     "add-project",
+    "setup-completed",
+    "setup-failed",
+    "workspace-scripts",
 ];
 
 /// Scenes also rendered in the light theme, as `<scene>-light.png`.
@@ -376,6 +379,15 @@ fn registered_scenes_match_the_snapshot_list() {
 
 #[test]
 fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
+    check_snapshots(false);
+}
+
+#[test]
+fn desktop_setup_and_scripts_snapshots() {
+    check_snapshots(true);
+}
+
+fn check_snapshots(setup_only: bool) {
     let dir = tempfile::tempdir().expect("temporary snapshot directory");
     let update = update_requested();
     let mut failures = Vec::new();
@@ -390,6 +402,14 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
                 .map(|scene| (*scene, "light", format!("{scene}-light"))),
         );
     for (scene, theme, name) in renders {
+        // Both groups compare against the default scene, but only its own group updates it.
+        let setup = matches!(
+            scene,
+            "setup-completed" | "setup-failed" | "workspace-scripts"
+        );
+        if setup != setup_only && name != "default" {
+            continue;
+        }
         let Some(bytes) = snap(scene, theme, &name, dir.path()) else {
             return;
         };
@@ -404,6 +424,10 @@ fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
         assert_not_blank(&actual, scene);
 
         let golden_path = golden_dir().join(format!("{scene}.png"));
+        if setup_only && scene == "default" {
+            rendered.push((scene.to_owned(), actual));
+            continue;
+        }
         if update {
             std::fs::create_dir_all(golden_dir()).expect("create golden directory");
             std::fs::write(&golden_path, &bytes)

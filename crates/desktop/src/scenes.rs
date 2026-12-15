@@ -471,6 +471,105 @@ fn commit_dialog(state: &mut State) {
     crate::commit::receive(state, &request_id, Ok(files));
 }
 
+fn setup_scene(state: &mut State, failed: bool) {
+    use paseo_protocol::{
+        RequiredNullable, SetupCommandStatus, WorkspaceSetupSnapshot, WorkspaceSetupStatus,
+        WorktreeSetupCommandSnapshot, WorktreeSetupDetail, WorktreeSetupKind,
+    };
+
+    *state = State::default();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceSetupRun".to_owned()].into(),
+        ..Default::default()
+    });
+    let workspace = state.selected_workspace().expect("mock workspace");
+    let install = "Installed 146 packages.\n";
+    let build = if failed {
+        "Compiling application...\nsrc/main.ts:8: Cannot find module './config'.\n"
+    } else {
+        "Compiling application...\nBuild complete.\n"
+    };
+    let snapshot = WorkspaceSetupSnapshot {
+        status: if failed {
+            WorkspaceSetupStatus::Failed
+        } else {
+            WorkspaceSetupStatus::Completed
+        },
+        detail: WorktreeSetupDetail {
+            kind: WorktreeSetupKind,
+            worktree_path: workspace.path.clone(),
+            branch_name: workspace.name.clone(),
+            log: format!("{install}{build}"),
+            commands: vec![
+                WorktreeSetupCommandSnapshot {
+                    index: 1,
+                    command: "npm ci".into(),
+                    cwd: workspace.path.clone(),
+                    log: install.into(),
+                    status: SetupCommandStatus::Completed,
+                    exit_code: RequiredNullable::value(0.0),
+                    duration_ms: Some(2450.0),
+                },
+                WorktreeSetupCommandSnapshot {
+                    index: 2,
+                    command: "npm run build".into(),
+                    cwd: workspace.path.clone(),
+                    log: build.into(),
+                    status: if failed {
+                        SetupCommandStatus::Failed
+                    } else {
+                        SetupCommandStatus::Completed
+                    },
+                    exit_code: RequiredNullable::value(if failed { 1.0 } else { 0.0 }),
+                    duration_ms: Some(870.0),
+                },
+            ],
+            truncated: None,
+        },
+        error: RequiredNullable(failed.then(|| "npm run build exited with code 1".into())),
+        blocked_source: None,
+    };
+    state
+        .setup
+        .snapshots
+        .insert(state.selected_workspace.clone(), snapshot);
+    crate::state::open_setup_tab(state);
+}
+
+fn workspace_scripts_scene(state: &mut State) {
+    use paseo_protocol::{
+        RequiredNullable, WorkspaceScript, WorkspaceScriptLifecycle, WorkspaceScriptType,
+    };
+
+    *state = State::default();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceScriptManagement".to_owned()].into(),
+        ..Default::default()
+    });
+    let script = |name: &str, lifecycle| WorkspaceScript {
+        script_name: name.into(),
+        kind: WorkspaceScriptType::Script,
+        hostname: "localhost".into(),
+        port: RequiredNullable::null(),
+        local_proxy_url: Default::default(),
+        public_proxy_url: Default::default(),
+        proxy_url: None,
+        tunnel: Default::default(),
+        lifecycle,
+        health: RequiredNullable::null(),
+        exit_code: None,
+        terminal_id: None,
+    };
+    state.setup.scripts.insert(
+        state.selected_workspace.clone(),
+        vec![
+            script("dev", WorkspaceScriptLifecycle::Running),
+            script("test", WorkspaceScriptLifecycle::Stopped),
+        ],
+    );
+    state.open_menu = Some(ShellMenu::Scripts);
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
@@ -503,4 +602,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("archive-confirm", archive_confirm),
     ("commit-dialog", commit_dialog),
     ("add-project", crate::view::add_project::scene),
+    ("setup-completed", |state| setup_scene(state, false)),
+    ("setup-failed", |state| setup_scene(state, true)),
+    ("workspace-scripts", workspace_scripts_scene),
 ];

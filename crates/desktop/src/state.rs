@@ -23,12 +23,15 @@ use crate::sidebar_model::{
 use crate::timeline;
 
 mod fork;
+mod setup;
 pub(crate) mod turn_overlay;
 mod workspace_layout;
 pub(crate) use fork::{FORK_FAILED, ForkTarget, PendingFork, fork_turn};
 use paseo_protocol::{
     AgentMetric, AgentPermissionAction, AgentPermissionResponse, PermissionRequestKind,
 };
+pub use setup::SetupState;
+pub(crate) use setup::open_setup_tab;
 
 /// Daemon connectivity as the shell should present it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,6 +300,8 @@ impl ThemePreference {
 /// A tab of the selected workspace other than one of its agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
+    /// The workspace's setup commands and their live output.
+    Setup,
     /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
     /// empty new-agent state.
     NewAgent { id: u32 },
@@ -310,6 +315,7 @@ impl WorkspaceTab {
     /// The stable element key of the tab's chip.
     pub fn key(&self) -> String {
         match self {
+            Self::Setup => "tab-setup".into(),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
             Self::NewWorkspace { id } => format!("tab-new-workspace-{id}"),
             Self::PluginPanel {
@@ -360,6 +366,7 @@ pub enum ShellMenu {
     WorkspaceRef,
     /// The header's "…" workspace menu.
     Workspace,
+    Scripts,
     /// The tab bar's "+" new-tab menu.
     NewTab,
     /// The header's open-in-editor chevron menu.
@@ -1162,6 +1169,7 @@ pub struct State {
     pub(crate) commit_message: TextEdit,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
+    pub setup: SetupState,
     pub server_info: Option<ServerInfoView>,
     pub(crate) host_name: TextEdit,
     pub(crate) confirm_restart: bool,
@@ -1487,6 +1495,7 @@ impl Default for State {
             commit_dialog: None,
             commit_message: TextEdit::new(""),
             editors: mock_editors(),
+            setup: SetupState::default(),
             server_info: None,
             host_name: TextEdit::new(""),
             confirm_restart: false,

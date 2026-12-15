@@ -14,6 +14,7 @@ mod history;
 mod onboarding;
 mod session;
 mod settings;
+mod setup;
 mod sidebar;
 mod tracks;
 mod workspace;

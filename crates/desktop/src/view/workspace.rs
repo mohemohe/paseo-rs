@@ -89,6 +89,7 @@ pub(super) fn main_pane(
             chrome,
             layer,
         ),
+        ActiveTab::Other(WorkspaceTab::Setup) => super::setup::panel(state, t),
         ActiveTab::Other(WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
@@ -635,6 +636,9 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
         }
         bar.push_child(workspace_menu(state, workspace, t, kit, layer));
         bar.push_child(spacer());
+        if let Some(scripts) = header_actions::scripts_button(state, t, kit, layer) {
+            bar.push_child(scripts);
+        }
         if let Some(editor) = header_actions::open_in_editor_button(state, t, kit, layer) {
             bar.push_child(editor);
         }
@@ -740,6 +744,14 @@ fn workspace_menu(
         menu = menu.item(archived.on_submenu(move |s: &mut State, open| {
             archived_menu(s, &workspace_id, open);
         }));
+    }
+    if state.show_setup(workspace) {
+        menu = menu.item(
+            MenuItem::new("セットアップを表示")
+                .key("workspace-header-show-setup")
+                .icon(&icons::SETTINGS)
+                .on_select(crate::state::open_setup_tab),
+        );
     }
     menu.item(
         MenuItem::new("フォーカスモードを切り替え")
@@ -1188,6 +1200,7 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
             };
             (title, &icons::SQUARE_PEN)
         }
+        WorkspaceTab::Setup => ("セットアップ".into(), &icons::SETTINGS),
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,

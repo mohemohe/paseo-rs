@@ -120,6 +120,8 @@ Choose プロジェクトを追加 to pick a folder or enter a path. Depending o
 
 A project's "+" creates a workspace in the shared project directory. 新しいワークスペース (⌘N) and the same action in 検索 do this too unless the selected workspace is a worktree. In that case, they open a form where you can choose the shared directory or a new Git worktree. From a regular Git checkout, hover over 新しいワークスペース and click the branch icon to open the form. Choose a registered project, then select a base and optionally name the new branch, or choose チェックアウト to work on an existing branch. Leave the name empty for automatic naming.
 
+Open ⋯ → セットアップを表示 in a worktree header to follow setup progress. Expand a command to read its log. On supported hosts, you can rerun setup and use the header’s スクリプト menu to start or stop scripts defined in `paseo.json`.
+
 To start a Claude agent, type into the composer of a draft 新しいエージェント tab (the tab bar's "+") or of a workspace without agents, pick the model, effort and permission mode below it, and send. With a workspace selected and the fixture plugin running, the tab bar's "+" menu opens the plugin's workspace panel as a tab, and its counter button calls the plugin's server RPC through the daemon. Plugins are managed in Settings (the gear at the bottom of the sidebar) under ホスト → プラグイン.
 
 Open a project's ⋮ menu to open its folder, rename the project, change its icon on macOS, reset the icon, or remove the project. Confirming removal archives its workspaces and agents and leaves the project files on disk.
