@@ -1380,6 +1380,7 @@ pub struct State {
     pub(crate) mock_clock: u32,
     /// Whether workspace/agent data comes from the live daemon bridge rather than mock state.
     pub live_mode: bool,
+    pub(crate) attention: crate::notifications::Attention,
     /// UI → bridge command channel required by the live desktop bridge.
     pub(crate) bridge_commands: Option<Sender<BridgeCommand>>,
     pub(crate) bridge_events: Option<Receiver<BridgeEvent>>,
@@ -1722,6 +1723,7 @@ impl Default for State {
             elapsed_second: 0,
             mock_clock: 0,
             live_mode: false,
+            attention: Default::default(),
             tracks: Default::default(),
             bridge_commands: None,
             bridge_events: None,

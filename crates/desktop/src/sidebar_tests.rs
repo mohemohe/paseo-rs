@@ -2584,6 +2584,10 @@ fn live_commit_waits_for_the_matching_response_and_blocks_repeat_submits() {
         rt.frame(0.02);
     };
     poll(&mut rt);
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::Heartbeat(_))
+    ));
     rt.click("commit-file-1");
     rt.click("commit-message");
     type_text(&mut rt, "draft");

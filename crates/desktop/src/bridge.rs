@@ -397,6 +397,8 @@ impl DiagnosticsProbe {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    Heartbeat(paseo_protocol::ClientHeartbeatPayload),
+    ClearAgentAttention(String),
     Branch(BranchQuery),
     ListArchivedWorkspaces {
         query: Option<String>,
@@ -776,6 +778,11 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("CreateForkAgent")
                 .field(request)
                 .finish(),
+            Self::Heartbeat(payload) => formatter.debug_tuple("Heartbeat").field(payload).finish(),
+            Self::ClearAgentAttention(id) => formatter
+                .debug_tuple("ClearAgentAttention")
+                .field(id)
+                .finish(),
             Self::Rewind { agent_id, mode, .. } => formatter
                 .debug_struct("Rewind")
                 .field("agent_id", agent_id)
@@ -850,6 +857,11 @@ pub struct TimelineWindow {
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    Attention(Box<paseo_protocol::AgentAttentionRequiredPayload>),
+    AttentionCleared {
+        agent_id: String,
+        result: Result<(), String>,
+    },
     Track(TrackEvent),
     AgentArchiveFinished {
         agent_id: String,
@@ -1769,7 +1781,7 @@ impl LiveSubscriptions {
             events.push(SessionEventSubscription::WorkspaceSetupProgress);
         }
         tracks::extend_subscriptions(client, &mut events);
-        let message = client.events_subscription_request(&request_id, &events, Some(false))?;
+        let message = client.events_subscription_request(&request_id, &events, Some(true))?;
         self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
         Some(message)
     }
@@ -2444,6 +2456,7 @@ pub(crate) enum ControlCommand {
 /// is unbounded: none may fail only because many were asked for at once (one upload per
 /// attached file).
 enum ComposerCommand {
+    ClearAgentAttention(String),
     FetchMessageImage {
         path: String,
     },
@@ -2495,9 +2508,9 @@ impl ComposerCommand {
     fn lane(&self) -> ComposerLane {
         match self {
             Self::SendMessage(message) => ComposerLane::Agent(message.agent_id.clone()),
-            Self::Rewind { agent_id, .. } | Self::SetAgentConfig { agent_id, .. } => {
-                ComposerLane::Agent(agent_id.clone())
-            }
+            Self::ClearAgentAttention(agent_id)
+            | Self::Rewind { agent_id, .. }
+            | Self::SetAgentConfig { agent_id, .. } => ComposerLane::Agent(agent_id.clone()),
             Self::ForkContext { .. } => ComposerLane::Fork,
             Self::CreateAgent(request, _) => ComposerLane::Draft {
                 workspace_id: request.workspace_id.clone(),
@@ -2927,6 +2940,10 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
         BridgeCommand::SendMessage(message) => {
             failed_composer_command_events(ComposerCommand::SendMessage(message), DISCONNECTED)
         }
+        BridgeCommand::ClearAgentAttention(agent_id) => vec![BridgeEvent::AttentionCleared {
+            agent_id,
+            result: Err(DISCONNECTED.into()),
+        }],
         BridgeCommand::Rewind { agent_id, .. } => vec![BridgeEvent::RewindFinished {
             agent_id,
             result: Err("ホストが接続されていません".to_owned()),
@@ -3054,6 +3071,7 @@ fn drain_disconnected_commands(
                 command @ (BridgeCommand::SendMessage(_)
                 | BridgeCommand::CreateAgent(_)
                 | BridgeCommand::CreateForkAgent(..)
+                | BridgeCommand::ClearAgentAttention(_)
                 | BridgeCommand::Rewind { .. }
                 | BridgeCommand::ForkContext { .. }
                 | BridgeCommand::SetAgentConfig { .. }
@@ -3157,7 +3175,8 @@ fn drain_disconnected_commands(
                     )),
                 );
             }
-            Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
+            Ok(BridgeCommand::Heartbeat(_))
+            | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
             | Ok(BridgeCommand::SendPrompt { .. })
             | Ok(BridgeCommand::InterruptAgent { .. })
             | Ok(BridgeCommand::RespondPermission { .. })
@@ -4522,6 +4541,14 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::Heartbeat(payload)) => {
+                            if let Err(error) = events_client.send_client_heartbeat(payload).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(BridgeCommand::ClearAgentAttention(id)) => {
+                            queue_composer_command(&composer_commands, ComposerCommand::ClearAgentAttention(id), events, waker);
+                        }
                         Ok(BridgeCommand::Rewind { agent_id, message_id, mode }) => {
                             queue_composer_command(
                                 &composer_commands,
@@ -5022,6 +5049,10 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
             }
             events
         }
+        ComposerCommand::ClearAgentAttention(agent_id) => vec![BridgeEvent::AttentionCleared {
+            agent_id,
+            result: Err(message.to_owned()),
+        }],
         ComposerCommand::Rewind { agent_id, .. } => vec![BridgeEvent::RewindFinished {
             agent_id,
             result: Err(message.to_owned()),
@@ -5509,6 +5540,26 @@ async fn run_composer_command(
         ComposerCommand::CreateAgent(request, setup) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::create_agent(&mut client, *request, &prepared_sends, setup).await,
         ))],
+        ComposerCommand::ClearAgentAttention(agent_id) => {
+            let result = client
+                .clear_agent_attention(paseo_protocol::AgentIds::One(agent_id.clone()))
+                .await
+                .map_err(|error| client_error_parts(error).1)
+                .and_then(|response| {
+                    if response
+                        .agents
+                        .iter()
+                        .any(|a| a.id == agent_id && !a.requires_attention.unwrap_or(false))
+                    {
+                        Ok(())
+                    } else {
+                        Err("未読状態を解除できませんでした".into())
+                    }
+                });
+            vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::AttentionCleared { agent_id, result },
+            ))]
+        }
         ComposerCommand::Rewind {
             agent_id,
             message_id,
@@ -7436,9 +7487,9 @@ fn process_session_message(
                     events,
                     waker,
                     BridgeEvent::AgentThoughtFinished {
-                        agent_id: payload.agent_id,
+                        agent_id: payload.agent_id.clone(),
                     },
-                )
+                ) && emit(events, waker, BridgeEvent::Attention(payload))
         }
         SessionOutboundMessage::AgentPermissionRequest { payload } => {
             let payload = *payload;
@@ -7557,8 +7608,36 @@ fn process_session_message(
                 | AgentStreamEvent::ProviderSubagentUpserted { .. }
                 | AgentStreamEvent::ProviderSubagentTimeline { .. }
                 | AgentStreamEvent::BackgroundWorkChanged { .. } => {}
+                AgentStreamEvent::AttentionRequired {
+                    reason,
+                    timestamp,
+                    should_notify,
+                    notification,
+                    ..
+                } => {
+                    let agent_id = payload.agent_id;
+                    return emit(
+                        events,
+                        waker,
+                        BridgeEvent::AgentThoughtFinished {
+                            agent_id: agent_id.clone(),
+                        },
+                    ) && emit(
+                        events,
+                        waker,
+                        BridgeEvent::Attention(Box::new(
+                            paseo_protocol::AgentAttentionRequiredPayload {
+                                agent_id,
+                                reason,
+                                timestamp,
+                                should_notify,
+                                notification,
+                                subscription_id: payload.subscription_id,
+                            },
+                        )),
+                    );
+                }
                 AgentStreamEvent::ThreadStarted { .. }
-                | AgentStreamEvent::AttentionRequired { .. }
                 | AgentStreamEvent::TurnStarted { .. }
                 | AgentStreamEvent::TurnCompleted { .. }
                 | AgentStreamEvent::TurnFailed { .. }

@@ -119,12 +119,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.surface0)
         .child(body);
-    rune_kit::root(root, layer).on_window_focus(|_: &mut State, focused, tx| {
-        crate::notifications::set_focused(focused);
-        // Notification delivery reads this flag outside the view. Rebuilding here
-        // would repaint newly autofocused fields during the initial window focus.
-        tx.live_only();
-    })
+    rune_kit::root(root, layer)
+        .on_wheel(|state: &mut State, _, _| {
+            state.attention.activity();
+            false
+        })
+        .on_any_press(|state: &mut State, _, _, _| state.attention.activity())
+        .on_window_focus(|state: &mut State, focused, tx| {
+            crate::notifications::window_focus(state, focused, tx);
+            // Notification delivery reads this flag outside the view. Rebuilding here
+            // would repaint newly autofocused fields during the initial window focus.
+            tx.live_only();
+        })
 }
 
 /// What the window's own controls take of the titlebar band.

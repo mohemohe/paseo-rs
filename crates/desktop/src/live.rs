@@ -35,6 +35,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
         return;
     }
     state.enter_live_mode();
+    state.attention.enable_os_notifications();
     state.compose.set_waker(waker.clone());
     state.editors.clear();
     state.preferred_editor = None;
@@ -90,6 +91,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => break,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 const STOPPED: &str = "daemon bridge stopped unexpectedly";
+                state.attention.disconnected();
                 state.support.disconnected();
                 state.connection = ConnectionStatus::Disconnected {
                     reason: STOPPED.to_owned(),
@@ -116,13 +118,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
         };
         changed = true;
-        let before = match &event {
-            BridgeEvent::Directory { .. } | BridgeEvent::AgentPermissionRequested { .. } => {
-                crate::notifications::snapshot(state)
-            }
-            _ => None,
-        };
         match event {
+            BridgeEvent::Attention(payload) => crate::notifications::deliver(state, &payload),
+            BridgeEvent::AttentionCleared { agent_id, result } => {
+                crate::notifications::cleared(state, &agent_id, result)
+            }
             BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
                 supports_rewind,
@@ -206,6 +206,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
+                    state.attention.disconnected();
                     state.support.disconnected();
                     state.confirm_restart = false;
                 }
@@ -565,9 +566,6 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 );
             }
         }
-        if let Some(before) = before {
-            before.notify(state);
-        }
     }
     if let Some(deadline) = state.restart_deadline {
         if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
@@ -610,6 +608,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::sidebar_archive::tick(state, tx);
+    crate::notifications::poll(state, tx);
     state.flush_layout();
     changed
 }

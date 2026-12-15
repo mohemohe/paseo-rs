@@ -224,6 +224,10 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
         },
     );
     check_buttons(&mut rt, true);
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::Heartbeat(_))
+    ));
     rt.click("permission-deny-12:agent-claude-perm-001");
     assert!(matches!(
         received.try_recv(),
@@ -856,6 +860,7 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
         older_request: None,
     });
     assert!(rt.find("agent-initial-fill").is_none());
+    assert!(matches!(sent.try_recv(), Ok(BridgeCommand::Heartbeat(_))));
     rt.click("agent-timeline-sync-retry");
     assert_eq!(
         sent.try_recv().unwrap(),
@@ -4202,6 +4207,7 @@ mod permission_cards {
             crate::live::poll(s, 0., tx);
         });
         rt.frame(0.);
+        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Heartbeat(_))));
         assert!(rt.find("permission-error-12:agent-claude-a").is_some());
         assert!(rt.find("permission-error-12:agent-claude-b").is_none());
         rt.click("permission-action-1-12:agent-claude-a");

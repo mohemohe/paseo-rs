@@ -763,6 +763,90 @@ async fn bridge_uploads_many_attachments_picked_at_once() {
     fixture.shutdown().await;
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn attention_notifies_away_then_clears_on_focus() {
+    use paseo_desktop::state::State;
+    use paseo_protocol::AttentionReason;
+    use rune::{Env, Runtime};
+
+    let Some(fixture) = Fixture::start().await else {
+        return;
+    };
+    // Keep the UI on an empty screen until the turn has finished. Its heartbeat must
+    // reach the daemon on the connection that owns the attention subscription.
+    let (incoming, events) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    let poll = bridge::composer_test_channels(&mut state, fixture.bridge.commands.clone(), events);
+    state.connection = ConnectionStatus::Connected {
+        endpoint: fixture.daemon.as_ref().unwrap().local_addr().to_string(),
+    };
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.update(poll);
+    rt.frame(0.0);
+    assert!(rt.state.selected_agent().is_none());
+
+    let agent_id = fixture.empty_agent("draft:attention");
+    fixture.send(BridgeCommand::SendPrompt {
+        agent_id: agent_id.clone(),
+        text: "finish this turn".to_owned(),
+    });
+    // Directory updates and the dedicated event can arrive in either order.
+    let mut unread = None;
+    let mut notified = false;
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while !notified || unread.is_none() {
+        let event = fixture
+            .bridge
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("expected an unread agent and a finish notification");
+        match &event {
+            BridgeEvent::Attention(payload) if payload.agent_id == agent_id => {
+                assert_eq!(payload.reason, AttentionReason::Finished);
+                assert!(payload.should_notify);
+                notified = true;
+            }
+            BridgeEvent::Directory { workspaces }
+                if workspaces
+                    .iter()
+                    .flat_map(|ws| &ws.agents)
+                    .any(|agent| agent.id == agent_id && agent.requires_attention) =>
+            {
+                unread = Some(event);
+            }
+            _ => {}
+        }
+    }
+
+    // Hydrating the first tab focuses it through the normal desktop selection path.
+    incoming.send(unread.unwrap()).unwrap();
+    rt.update(poll);
+    rt.frame(0.016);
+    assert_eq!(rt.state.selected_agent, agent_id);
+    let cleared = wait_for_event(
+        &fixture.bridge.events,
+        |event| matches!(event, BridgeEvent::AttentionCleared { agent_id: id, .. } if *id == agent_id),
+    );
+    if let BridgeEvent::AttentionCleared { result, .. } = cleared {
+        result.expect("automatic clear should succeed");
+    }
+    // A fresh subscription proves the daemon changed independently of local UI state.
+    let observer = fixture.another_bridge();
+    wait_for_event(&observer.events, |event| {
+        matches!(event, BridgeEvent::Directory { workspaces } if workspaces.iter()
+            .flat_map(|ws| &ws.agents)
+            .any(|agent| agent.id == agent_id && !agent.requires_attention && agent.attention_reason.is_none()))
+    });
+    assert!(observer.shutdown(BRIDGE_SHUTDOWN_TIMEOUT));
+    fixture.shutdown().await;
+}
+
 /// Stop while the first send is between uploads and the second is waiting in the same lane.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
