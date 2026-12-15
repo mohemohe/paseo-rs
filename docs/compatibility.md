@@ -194,13 +194,17 @@ Full Node.js, CommonJS, npm, React, and React Native compatibility is out of sco
 The compiler allows only these host imports:
 
 - shared: `@getpaseo/plugin`, `zod`
-- client-only: `@getpaseo/plugin/client`, `@getpaseo/plugin/client/ui`, `react`, `react-native`, `@tanstack/react-query`
+- client-only: `@getpaseo/plugin/client`, `@getpaseo/plugin/client/ui`, `@getpaseo/plugin/client/react-native`, `react`, `react/jsx-runtime`, `react-native`, `@tanstack/react-query`
 - server-only: `@getpaseo/plugin/server`
 
-Client modules cannot import server modules and vice versa. Relative modules must be `.ts`, `.tsx`, `.js`, or `.jsx` files under `client/`, `server/`, or `shared/`. CommonJS (`require`, `module.exports`), dynamic `import()`, Node built-ins, and unknown packages are rejected with compile-time diagnostics.
+Client modules cannot import server modules and vice versa. Relative modules must be `.ts`, `.tsx`, `.js`, or `.jsx` files under `client/`, `server/`, or `shared/`. Dynamic `import()` accepts string literals and template literals without substitutions. The compiler checks these dependencies using the same rules as static imports, and the runtime evaluates them on first use. Computed imports, CommonJS (`require`, `module.exports`), Node built-ins, and unknown packages are rejected with compile-time diagnostics.
 
-TypeScript type-only imports are erased during transformation; there is no type checking. APIs outside the table above are not emulated.
+TypeScript type-only imports are erased during transformation; there is no type checking. The table covers the original fixture. The additional subscription fixture exercises the server APIs described below.
 
-The client bundle served to the Rust desktop is the JSON module-graph envelope `paseo-rs.module-graph.v1`, not upstream's esbuild bundle. Binary plugin/terminal frames, plugin RPC subscriptions, remote plugin sources, and manifest build-command execution are not implemented.
+The daemon sends `clientBundle` as an upstream-style CommonJS factory expression. `clientBundleHash` is the lowercase SHA-256 hex digest of the exact UTF-8 source. The plugin UI runtime accepts these factories, including upstream esbuild output that uses the supported host APIs, and still reads legacy `paseo-rs.module-graph.v1` JSON bundles. Plugin authors write ESM. SVG file imports are unsupported, but inline SVG strings work. Binary terminal frames, remote plugin sources, and manifest build-command execution are not implemented.
+
+The daemon and Rust client also support plugin subscriptions registered with `defineSubscription` and `server.handle`. The server accepts an `event` contract via `defineRpc` and the `server.subscribe` alias. The handler receives `{ paseo, push, signal }`. As in ordinary RPC handlers, `paseo` is currently `null`. The worker validates inputs and events against its Zod subset, including unions and `z.instanceof(Uint8Array)`. The subscription response precedes all pushes, including those made during setup. Release and disconnect abort the signal. The loopback tests in `crates/daemon/tests/plugin_runtime.rs` use a separate subscription fixture.
+
+A top-level `Uint8Array` can be a result (`0x21`) or an event (`0x20`). Nested byte arrays are rejected. A client without `plugin_binary_payloads` receives `rpc_error` for a binary result and a stream closure for a binary event. The daemon does not accept binary invocation inputs (`0x22`).
 
 This MVP does not claim full Paseo compatibility. Update a status here only when the behavior is implemented and tested.
