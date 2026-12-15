@@ -4248,30 +4248,48 @@ fn forge_picker_sends_issue_and_change_request_on_existing_and_new_agents() {
     }
 }
 
-#[test]
-fn plugin_picker_sends_text_and_external_resource_metadata() {
-    use serde_json::json;
-
-    let (mut state, received) = live_state();
+fn pick_plugin_task(state: &mut State, received: &Receiver<BridgeCommand>, id: &str, title: &str) {
     let source = paseo_plugin_ui::AttachmentSourceContribution {
-        id: "tasks".into(),
-        title: "Tasks".into(),
+        id: id.into(),
+        title: title.into(),
         icon: None,
         picker_title: "Choose task".into(),
         search_placeholder: "Search tasks".into(),
         method: "tasks.search".into(),
+        output: None,
     };
-    let item = serde_json::from_value(json!({
+    let item = serde_json::from_value(serde_json::json!({
         "id": "7", "identifier": "T-7", "title": "Launch", "subtitle": "Open",
         "url": "https://example.org/7", "text": "Task details", "resourceType": "task"
     }))
     .unwrap();
     pick_search_result(
-        &mut state,
-        &received,
-        search::Source::Plugin("tracker".into(), source),
+        state,
+        received,
+        search::Source::Plugin("tracker".into(), Box::new(source)),
         search::Items::Plugin(vec![item]),
     );
+}
+
+#[test]
+fn plugin_picker_distinguishes_sources_with_identical_titles_and_items() {
+    let (mut state, received) = live_state();
+    let key = state.selected_composer_key().unwrap();
+    pick_plugin_task(&mut state, &received, "first", "Tasks");
+    pick_plugin_task(&mut state, &received, "second", "Tasks");
+    assert_eq!(state.compose.attachments[&key].len(), 2);
+    let second = state.compose.attachments[&key][1].id;
+    pick_plugin_task(&mut state, &received, "first", "Renamed");
+    assert_eq!(state.compose.attachments[&key].len(), 1);
+    assert_eq!(state.compose.attachments[&key][0].id, second);
+}
+
+#[test]
+fn plugin_picker_sends_text_and_external_resource_metadata() {
+    use serde_json::json;
+
+    let (mut state, received) = live_state();
+    pick_plugin_task(&mut state, &received, "tasks", "Tasks");
     let mut rt = runtime(state);
     drain(&received);
     rt.update(submit);
@@ -4292,10 +4310,53 @@ fn plugin_picker_sends_text_and_external_resource_metadata() {
 }
 
 #[test]
+fn forge_search_follows_the_active_checkout_and_its_git_status() {
+    let mut state = State::default();
+    let source = state.selected_workspace.clone();
+    let id = state.selected_agent.clone();
+    assert_eq!(
+        forge_cwd(&state),
+        Some(state.selected_workspace().unwrap().path.as_str())
+    );
+    let config = &mut state.agent_by_id_mut(&id).unwrap().config;
+    config.cwd = "/agent/subdir".into();
+    config.project = Some(ForkProject {
+        id: "project".into(),
+        name: "Project".into(),
+        checkout: "/project".into(),
+        is_git: false,
+        branch: None,
+    });
+    assert_eq!(forge_cwd(&state), None);
+    let config = &mut state.agent_by_id_mut(&id).unwrap().config;
+    config.project.as_mut().unwrap().is_git = true;
+    let mut fork = config.clone();
+    assert_eq!(forge_cwd(&state), Some("/agent/subdir"));
+    open_fork_draft(&mut state, &source, fork.clone(), fork_history(), false);
+    assert_eq!(forge_cwd(&state), Some("/agent/subdir"));
+    open_fork_draft(&mut state, &source, fork.clone(), fork_history(), true);
+    assert_eq!(forge_cwd(&state), Some("/project"));
+    fork.project.as_mut().unwrap().is_git = false;
+    open_fork_draft(&mut state, &source, fork.clone(), fork_history(), false);
+    assert_eq!(forge_cwd(&state), None);
+    open_fork_draft(&mut state, &source, fork, fork_history(), true);
+    assert_eq!(forge_cwd(&state), None);
+}
+
+#[test]
 fn plus_menu_opens_forge_search_and_discards_superseded_results() {
     let (mut state, received) = live_state();
     state.forge_search = true;
-    let cwd = state.selected_workspace().unwrap().path.clone();
+    let workspace = state
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == state.selected_workspace)
+        .unwrap();
+    workspace.path = "/checkout".into();
+    workspace.forge = Some("gitlab".into());
+    let cwd = format!("{}/subdir", workspace.path);
+    let id = state.selected_agent.clone();
+    state.agent_by_id_mut(&id).unwrap().config.cwd = cwd.clone();
     let mut rt = runtime(state);
     rt.frame(0.);
     rt.click("composer-attach");
@@ -4306,7 +4367,10 @@ fn plus_menu_opens_forge_search_and_discards_superseded_results() {
     let request = drain(&received)
         .into_iter()
         .find_map(|command| match command {
-            BridgeCommand::SearchAttachments(search::Search::Forge(r)) => Some(r),
+            BridgeCommand::SearchAttachments(search::Search::Forge(r, forge)) => {
+                assert_eq!(forge.as_deref(), Some("gitlab"));
+                Some(r)
+            }
             _ => None,
         })
         .unwrap();

@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Search {
-    Forge(ForgeSearchRequest),
+    Forge(ForgeSearchRequest, Option<String>),
     Plugin {
         plugin_id: String,
         method: String,
+        output: Option<paseo_plugin_ui::PluginSchemaShape>,
         query: String,
         request_id: String,
     },
@@ -17,7 +18,7 @@ pub enum Search {
 impl Search {
     pub(crate) fn id(&self) -> &str {
         match self {
-            Self::Forge(r) => &r.request_id,
+            Self::Forge(r, _) => &r.request_id,
             Self::Plugin { request_id, .. } => request_id,
         }
     }
@@ -32,7 +33,7 @@ pub enum Items {
 #[derive(Clone)]
 pub(crate) enum Source {
     Forge(String),
-    Plugin(String, AttachmentSourceContribution),
+    Plugin(String, Box<AttachmentSourceContribution>),
 }
 
 pub(crate) struct Resources {
@@ -104,16 +105,25 @@ fn dispatch(state: &mut State) {
     let request_id = paseo_client::new_request_id();
     r.pending = Some(request_id.clone());
     let search = match &r.source {
-        Source::Forge(cwd) => Search::Forge(ForgeSearchRequest {
-            cwd: cwd.clone(),
-            query,
-            limit: Some(20),
-            kinds: None,
-            request_id,
-        }),
+        Source::Forge(cwd) => Search::Forge(
+            ForgeSearchRequest {
+                cwd: cwd.clone(),
+                query,
+                limit: Some(20),
+                kinds: None,
+                request_id,
+            },
+            state
+                .workspaces
+                .iter()
+                .filter(|w| !w.path.is_empty() && std::path::Path::new(cwd).starts_with(&w.path))
+                .max_by_key(|w| w.path.len())
+                .and_then(|w| w.forge.clone()),
+        ),
         Source::Plugin(plugin_id, source) => Search::Plugin {
             plugin_id: plugin_id.clone(),
             method: source.method.clone(),
+            output: source.output.clone(),
             query,
             request_id,
         },
@@ -146,7 +156,7 @@ impl Resources {
             .get(&self.owner)?
             .iter()
             .find_map(|a| {
-                let AttachmentKind::Restored(value) = &a.kind else {
+                let AttachmentKind::Restored { value, source_id } = &a.kind else {
                     return None;
                 };
                 let matches = match (
@@ -179,7 +189,7 @@ impl Resources {
                         },
                     ) => {
                         meta.provider == *id
-                            && meta.provider_label == source.title
+                            && source_id.as_ref() == Some(&source.id)
                             && meta.id == items.get(index)?.id
                     }
                     _ => false,
@@ -215,8 +225,10 @@ pub(crate) fn select(state: &mut State, index: usize) {
             let Some(item) = items.get(index).cloned() else {
                 return;
             };
-            let (id, title) = (id.clone(), source.title.clone());
-            attach_plugin(state, &key, &id, &title, item);
+            let plugin_id = id.clone();
+            let source_id = source.id.clone();
+            let title = source.title.clone();
+            attach_plugin(state, &key, plugin_id, source_id, title, item);
         }
         _ => return,
     }

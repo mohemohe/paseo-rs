@@ -183,6 +183,7 @@ pub struct Workspace {
     pub project_root_path: String,
     /// The host project kind, independent of this particular checkout.
     pub git_project: bool,
+    pub forge: Option<String>,
     pub path: String,
     /// The descriptor's `title` (an agent-written summary); the sidebar prefers it to `name`.
     pub title: Option<String>,

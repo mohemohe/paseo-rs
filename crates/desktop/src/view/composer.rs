@@ -476,11 +476,13 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
     // Upstream ja `composer.attachments.removeImage` / `removeFile`.
     let remove_label = match attachment.kind {
         AttachmentKind::Image(_) => "画像添付ファイルを削除",
-        AttachmentKind::File { .. } | AttachmentKind::Restored(_) => "ファイル添付ファイルを削除",
+        AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => {
+            "ファイル添付ファイルを削除"
+        }
     };
     let body = match &attachment.kind {
         AttachmentKind::Image(_) => image_thumbnail(state.compose.thumbnails.get(&id), t),
-        AttachmentKind::Restored(_) => sent_attachment(state, attachment, t),
+        AttachmentKind::Restored { .. } => sent_attachment(state, attachment, t),
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
                 UploadStatus::Waiting => ("再接続を待っています…".to_owned(), t.foreground_muted),
@@ -589,7 +591,7 @@ fn resource_label(
 /// The thumbnail or file label of an attachment shown read-only (in a sent message).
 pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
     use paseo_protocol::AgentAttachment;
-    if let AttachmentKind::Restored(value) = &attachment.kind {
+    if let AttachmentKind::Restored { value, .. } = &attachment.kind {
         let resource = match value.as_ref() {
             AgentAttachment::ForgeIssue { .. } => Some((&icons::CIRCLE_DOT, "イシュー")),
             AgentAttachment::ForgeChangeRequest { .. } => Some((&icons::GIT_PULL_REQUEST, "PR")),
@@ -613,7 +615,7 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
         AttachmentKind::Image(_) => {
             image_thumbnail(state.compose.thumbnails.get(&attachment.id), t)
         }
-        AttachmentKind::File { .. } | AttachmentKind::Restored(_) => file_label(
+        AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => file_label(
             &attachment.name,
             file_type_label(&attachment.name),
             t.foreground_muted,
@@ -1084,11 +1086,9 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .on_select(|state: &mut State| composer::open_file_picker(state, false)),
         );
     if state.forge_search
-        && let Some(workspace) = state.selected_workspace()
-        && (workspace.kind != crate::state::WorkspaceKind::Directory || workspace.git.is_some())
-        && !workspace.path.trim().is_empty()
+        && let Some(cwd) = composer::forge_cwd(state)
     {
-        let cwd = workspace.path.clone();
+        let cwd = cwd.to_owned();
         menu = menu.item(
             MenuItem::new("イシューまたはPRを追加")
                 .key("composer-attach-forge")
@@ -1101,7 +1101,7 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     }
     for plugin in &state.plugin_runtime_snapshots {
         for source in &plugin.attachment_sources {
-            let entry = Source::Plugin(plugin.plugin_id.clone(), source.clone());
+            let entry = Source::Plugin(plugin.plugin_id.clone(), Box::new(source.clone()));
             menu = menu.item(
                 MenuItem::new(format!("{}を添付", source.title))
                     .key(format!(

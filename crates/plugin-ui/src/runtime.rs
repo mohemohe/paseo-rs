@@ -19,7 +19,7 @@ use boa_engine::object::{JsObject, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsError, JsNativeError, JsString, JsValue, NativeFunction, js_string};
 use paseo_plugin_compiler::CompiledPlugin;
-use paseo_plugin_runtime::{PluginError, PluginJobExecutor, validate_schema_value};
+use paseo_plugin_runtime::{PluginError, PluginJobExecutor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -823,7 +823,7 @@ impl ClientWorker {
             return;
         };
         let settle = match result {
-            Ok(value) => match validate_schema_value(&output, &value, "$") {
+            Ok(value) => match output.validate(&value) {
                 Ok(validated) => JsValue::from_json(&validated, &mut self.context)
                     .map(|value| (true, value))
                     .unwrap_or_else(|error| {

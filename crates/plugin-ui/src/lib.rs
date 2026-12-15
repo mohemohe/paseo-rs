@@ -14,12 +14,14 @@ mod host;
 mod loader;
 mod render;
 mod runtime;
+mod schema;
 #[cfg(test)]
 mod tests;
 mod types;
 
 pub use bundle::ClientPluginBundle;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
+pub use schema::PluginSchemaShape;
 pub use types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
     CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCallError,

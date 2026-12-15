@@ -1,3 +1,4 @@
+use crate::PluginSchemaShape;
 use crate::runtime::WorkerCommand;
 use crate::types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
@@ -17,7 +18,6 @@ use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue,
     NativeFunction, Trace, js_string,
 };
-use paseo_plugin_runtime::{PluginSchemaShape, validate_schema_value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -49,6 +49,10 @@ struct ZodSchemaData {
 enum ZodSchemaKind {
     Number,
     String,
+    Url,
+    Array(JsObject),
+    Optional(JsObject),
+    Default(JsObject, #[unsafe_ignore_trace] serde_json::Value),
     Object(BTreeMap<String, JsObject>),
 }
 
@@ -1199,7 +1203,7 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         )),
         HOST_ZOD => Ok(create_synthetic_module(
             specifier,
-            &["z", "object", "number", "string", "default"],
+            &["z", "object", "array", "number", "string", "default"],
             init_zod_module,
             context,
         )),
@@ -1361,6 +1365,7 @@ fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<
     module.set_export(&js_string!("default"), z.into())?;
     for (name, function) in [
         ("object", z_object as NativeCallback),
+        ("array", z_array as NativeCallback),
         ("number", z_number as NativeCallback),
         ("string", z_string as NativeCallback),
     ] {
@@ -1395,6 +1400,11 @@ fn create_z_namespace(context: &mut Context) -> JsObject {
         1,
     );
     z.function(
+        NativeFunction::from_copy_closure(z_array),
+        js_string!("array"),
+        1,
+    );
+    z.function(
         NativeFunction::from_copy_closure(z_number),
         js_string!("number"),
         0,
@@ -1408,7 +1418,25 @@ fn create_z_namespace(context: &mut Context) -> JsObject {
 }
 
 fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
+    let is_string = matches!(kind, ZodSchemaKind::String);
     let mut schema = ObjectInitializer::with_native_data(ZodSchemaData { kind }, context);
+    if is_string {
+        schema.function(
+            NativeFunction::from_copy_closure(z_url),
+            js_string!("url"),
+            0,
+        );
+    }
+    schema.function(
+        NativeFunction::from_copy_closure(z_optional),
+        js_string!("optional"),
+        0,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_default),
+        js_string!("default"),
+        1,
+    );
     schema.function(
         NativeFunction::from_copy_closure(zod_parse),
         js_string!("parse"),
@@ -1448,6 +1476,42 @@ fn z_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         fields.insert(name, schema_object);
     }
     Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+
+fn z_schema_object(value: &JsValue) -> JsResult<JsObject> {
+    value
+        .as_object()
+        .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+        .ok_or_else(|| type_error("expected a supported zod schema"))
+}
+
+fn z_array(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let item = args
+        .first()
+        .ok_or_else(|| type_error("z.array expects an item schema"))?;
+    Ok(create_zod_schema(ZodSchemaKind::Array(z_schema_object(item)?), context).into())
+}
+
+fn z_optional(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Optional(z_schema_object(this)?), context).into())
+}
+
+fn z_default(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let default = args
+        .first()
+        .cloned()
+        .unwrap_or_else(JsValue::undefined)
+        .to_json(context)?
+        .ok_or_else(|| type_error("default expects a JSON value"))?;
+    Ok(create_zod_schema(
+        ZodSchemaKind::Default(z_schema_object(this)?, default),
+        context,
+    )
+    .into())
+}
+
+fn z_url(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Url, context).into())
 }
 
 fn z_number(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1496,9 +1560,10 @@ fn parse_zod_input(
     let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
     let json = input
         .to_json(context)
-        .map_err(|error| type_error(format!("zod input is not JSON-compatible: {error}")))?
-        .ok_or_else(|| type_error("zod input must not be undefined"))?;
-    let normalized = shape.validate(&json).map_err(type_error)?;
+        .map_err(|error| type_error(format!("zod input is not JSON-compatible: {error}")))?;
+    let Some(normalized) = shape.parse(json.as_ref(), "$").map_err(type_error)? else {
+        return Ok((JsValue::undefined(), shape));
+    };
     let normalized = JsValue::from_json(&normalized, context)
         .map_err(|error| type_error(format!("could not convert zod output: {error}")))?;
     Ok((normalized, shape))
@@ -1518,6 +1583,17 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
     match &data.kind {
         ZodSchemaKind::Number => Ok(PluginSchemaShape::Number),
         ZodSchemaKind::String => Ok(PluginSchemaShape::String),
+        ZodSchemaKind::Url => Ok(PluginSchemaShape::Url),
+        ZodSchemaKind::Array(item) => Ok(PluginSchemaShape::Array(Box::new(
+            schema_shape_from_object(item)?,
+        ))),
+        ZodSchemaKind::Optional(inner) => Ok(PluginSchemaShape::Optional(Box::new(
+            schema_shape_from_object(inner)?,
+        ))),
+        ZodSchemaKind::Default(inner, value) => Ok(PluginSchemaShape::Default(
+            Box::new(schema_shape_from_object(inner)?),
+            value.clone(),
+        )),
         ZodSchemaKind::Object(fields) => {
             let mut shape = BTreeMap::new();
             for (name, object) in fields {
@@ -2503,6 +2579,10 @@ fn add_attachment_source(
     if !valid_rpc_name(&method) {
         return Err(type_error(format!("Invalid plugin RPC method: {method}")));
     }
+    let output = search.get(js_string!("output"), context)?;
+    let output = (!output.is_undefined())
+        .then(|| schema_shape_from_value(&output).map_err(type_error))
+        .transpose()?;
     let mut label = |key| {
         let text = required_string(&source, key, context)?.trim().to_owned();
         if text.is_empty() {
@@ -2511,6 +2591,7 @@ fn add_attachment_source(
         Ok(text)
     };
     let metadata = AttachmentSourceContribution {
+        output,
         id,
         title: label("title")?,
         picker_title: label("pickerTitle")?,
@@ -3376,7 +3457,7 @@ fn call_rpc_contract(
         .to_json(context)
         .map_err(|error| type_error(format!("RPC input is not JSON-compatible: {error}")))?
         .ok_or_else(|| type_error("RPC input must not be undefined"))?;
-    let input_json = validate_schema_value(&input_schema, &input_json, "$").map_err(type_error)?;
+    let input_json = input_schema.validate(&input_json).map_err(type_error)?;
     let (promise, resolvers) = JsPromise::new_pending(context);
     let state = HostStateHandle::get(context)?;
     let (operation_id, host, commands) = {

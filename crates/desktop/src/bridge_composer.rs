@@ -1091,6 +1091,7 @@ mod tests {
         ] {
             let request = draft_request("claude");
             let setup = ForkSetup {
+                source_is_git: None,
                 provider: "codex".to_owned(),
                 cwd: request.cwd.clone(),
                 options: BTreeMap::from([

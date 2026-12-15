@@ -155,7 +155,9 @@ impl State {
             .attachments
             .unwrap_or_default()
             .into_iter()
-            .map(|value| ComposerAttachment::from_wire(self.compose.next_attachment_id(), value))
+            .map(|value| {
+                ComposerAttachment::from_wire(self.compose.next_attachment_id(), value, None)
+            })
             .collect();
         put_back(self, &key, item.text, attachments, true);
     }

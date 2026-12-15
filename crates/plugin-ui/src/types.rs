@@ -49,7 +49,7 @@ pub struct ComposerPillContribution {
     pub label: Option<String>,
 }
 
-/// Owned picker labels and search RPC name. The contract's JS schemas stay in Boa.
+/// Owned picker metadata and the serializable shape used by the search RPC.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AttachmentSourceContribution {
     pub id: String,
@@ -58,6 +58,7 @@ pub struct AttachmentSourceContribution {
     pub picker_title: String,
     pub search_placeholder: String,
     pub method: String,
+    pub output: Option<crate::PluginSchemaShape>,
 }
 
 /// Current active contribution snapshot maintained by the worker.

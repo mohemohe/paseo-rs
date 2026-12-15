@@ -148,6 +148,8 @@ impl NewWorkspaceForm {
 /// Submission data for a seeded draft. Removing history keeps the destination and settings.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ForkSetup {
+    /// The source agent's checkout status survives a fork in the same workspace.
+    pub source_is_git: Option<bool>,
     pub provider: String,
     pub cwd: String,
     pub options: ProviderOptions,
@@ -289,7 +291,11 @@ pub enum UploadStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttachmentKind {
     /// Already in wire form, from a picker or a restored queue item.
-    Restored(Box<AgentAttachment>),
+    Restored {
+        value: Box<AgentAttachment>,
+        /// Local picker identity. The wire format only carries the source label.
+        source_id: Option<String>,
+    },
     Image(ComposerImage),
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
     File {
@@ -535,6 +541,7 @@ pub(crate) fn open_fork_draft(
     } else {
         config.cwd
     };
+    let source_is_git = config.project.as_ref().map(|project| project.is_git);
     let form = new_workspace.then(|| {
         let mut project = config.project.unwrap_or_else(|| ForkProject {
             id: workspace.project_id.clone(),
@@ -567,6 +574,7 @@ pub(crate) fn open_fork_draft(
             .filter_map(|(key, value)| value.as_bool().map(|v| (key.clone(), v)))
             .collect(),
         fork: Some(Box::new(ForkSetup {
+            source_is_git,
             provider: config.provider,
             cwd,
             options: config.options,
@@ -589,6 +597,7 @@ pub(crate) fn open_workspace_form(state: &mut State) {
     let workspace_id = workspace.id.clone();
     let draft = DraftConfig {
         fork: Some(Box::new(ForkSetup {
+            source_is_git: None,
             provider: PROVIDER_CLAUDE.to_owned(),
             cwd: project.root_path.clone(),
             options: ProviderOptions::new(),
@@ -1445,6 +1454,43 @@ fn model_label(model: Option<&ModelChoice>, id: Option<&str>, loading: bool) -> 
         (None, Some(id)) => id.to_owned(),
         (None, None) => "既定のモデル".to_owned(),
     }
+}
+
+/// A new workspace searches its source checkout until the new one exists.
+pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
+    let key = state.selected_composer_key()?;
+    let workspace = state.selected_workspace()?;
+    let (cwd, is_git) = if key.is_draft() {
+        match state
+            .compose
+            .drafts
+            .get(&key)
+            .and_then(|d| d.fork.as_deref())
+        {
+            Some(setup) => match &setup.new_workspace {
+                Some(form) => (&form.project.checkout, Some(form.project.is_git)),
+                None => (&setup.cwd, setup.source_is_git),
+            },
+            None => (&workspace.path, None),
+        }
+    } else {
+        let config = &state.selected_agent()?.config;
+        (&config.cwd, config.project.as_ref().map(|p| p.is_git))
+    };
+    let cwd = if cwd.trim().is_empty() {
+        &workspace.path
+    } else {
+        cwd
+    };
+    let is_git = is_git.unwrap_or_else(|| {
+        let target = state
+            .workspaces
+            .iter()
+            .find(|w| w.path == *cwd)
+            .unwrap_or(workspace);
+        target.kind != crate::state::WorkspaceKind::Directory || target.git.is_some()
+    });
+    (is_git && !cwd.trim().is_empty()).then_some(cwd)
 }
 
 /// The selected composer's controls, or `None` without a composer.
@@ -2793,7 +2839,7 @@ fn outgoing_attachments(
                 status: UploadStatus::Uploaded(file),
                 ..
             } => ready.push(file.clone().into()),
-            AttachmentKind::Restored(value) => ready.push((**value).clone()),
+            AttachmentKind::Restored { value, .. } => ready.push((**value).clone()),
             AttachmentKind::File { .. } => {}
         }
     }

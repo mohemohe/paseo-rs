@@ -4746,17 +4746,95 @@ async fn fetch_plugin_catalog_control_event(
     })
 }
 
+fn forge_auth_guidance(forge: Option<&str>, state: Option<&str>) -> Option<&'static str> {
+    Some(match (forge, state?) {
+        (Some("gitlab"), "unauthenticated") => "glab auth login で GitLab にログインしてください。",
+        (Some("gitlab"), "cli_missing") => "GitLab CLI (glab) をインストールしてください。",
+        (Some("github"), "unauthenticated") => "gh auth login で GitHub にログインしてください。",
+        (Some("github"), "cli_missing") => "GitHub CLI (gh) をインストールしてください。",
+        (_, "unauthenticated") => "リポジトリのホスティングサービスにログインしてください。",
+        (_, "cli_missing") => {
+            "リポジトリのホスティングサービス用の CLI をインストールしてください。"
+        }
+        _ => return None,
+    })
+}
+
+fn decode_plugin_search(
+    schema: Option<&paseo_plugin_ui::PluginSchemaShape>,
+    output: Value,
+) -> Result<Items, String> {
+    #[derive(serde::Deserialize)]
+    struct Output {
+        items: Vec<crate::composer::PluginAttachmentItem>,
+    }
+    let normalized = match schema {
+        Some(schema) => schema.validate(&output)?,
+        None => output,
+    };
+    serde_json::from_value::<Output>(normalized)
+        .map(|o| Items::Plugin(o.items))
+        .map_err(|_| "プラグインの検索結果を読み込めませんでした。".into())
+}
+
+#[test]
+fn forge_guidance_distinguishes_providers_and_unknown_hosts() {
+    for (state, command) in [
+        ("unauthenticated", "glab auth login"),
+        ("cli_missing", "glab"),
+    ] {
+        let guidance = |forge| forge_auth_guidance(forge, Some(state)).unwrap();
+        assert!(guidance(Some("gitlab")).contains(command));
+        assert!(guidance(Some("github")).contains("GitHub"));
+        assert_eq!(guidance(None), guidance(Some("other")));
+        assert!(!guidance(None).contains("GitHub"));
+    }
+    assert_eq!(
+        forge_auth_guidance(Some("gitlab"), Some("authenticated")),
+        None
+    );
+}
+
+#[test]
+fn plugin_search_applies_item_defaults_before_deserialization() {
+    use paseo_plugin_ui::PluginSchemaShape as Schema;
+    let mut fields = ["id", "identifier", "title", "url", "text"]
+        .into_iter()
+        .map(|name| (name.to_owned(), Schema::String))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    fields.insert(
+        "resourceType".into(),
+        Schema::Default(Box::new(Schema::String), serde_json::json!("issue")),
+    );
+    let schema = Schema::Object {
+        fields: [(
+            "items".into(),
+            Schema::Array(Box::new(Schema::Object { fields })),
+        )]
+        .into(),
+    };
+    let raw = serde_json::json!({"items":[{"id":"1","identifier":"A-1","title":"Title","url":"https://example.org","text":"Body"}]});
+    assert!(decode_plugin_search(None, raw.clone()).is_err());
+    let Ok(Items::Plugin(items)) = decode_plugin_search(Some(&schema), raw) else {
+        panic!("default resource type should make the item valid");
+    };
+    assert_eq!(items[0].resource_type, "issue");
+}
+
 async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result<Items, String> {
     match search {
-        Search::Forge(request) => {
+        Search::Forge(request, forge) => {
             let response = client
                 .forge_search(request)
                 .await
                 .map_err(|e| client_error_parts(e).1)?;
-            match response.auth_state.as_deref() {
-                Some("unauthenticated") => return Err("GitHub にログインしてください。".into()),
-                Some("cli_missing") => return Err("GitHub CLI が見つかりません。".into()),
-                _ => {}
+            let provider = response
+                .items
+                .iter()
+                .find_map(|item| item.forge.as_deref())
+                .or(forge.as_deref());
+            if let Some(message) = forge_auth_guidance(provider, response.auth_state.as_deref()) {
+                return Err(message.into());
             }
             if let Some(error) = response.error.into_option() {
                 return Err(error);
@@ -4768,11 +4846,8 @@ async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result
             method,
             query,
             request_id,
+            output: schema,
         } => {
-            #[derive(serde::Deserialize)]
-            struct Output {
-                items: Vec<crate::composer::PluginAttachmentItem>,
-            }
             let output = plugin_rpc(
                 client,
                 plugin_id,
@@ -4782,9 +4857,7 @@ async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result
             )
             .await
             .map_err(|e| e.message)?;
-            serde_json::from_value::<Output>(output)
-                .map(|o| Items::Plugin(o.items))
-                .map_err(|_| "プラグインの検索結果を読み込めませんでした。".into())
+            decode_plugin_search(schema.as_ref(), output)
         }
     }
 }
@@ -6306,6 +6379,7 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 id: workspace.id.clone(),
                 name: workspace.name.clone(),
                 project_name: facts.project_name,
+                forge: workspace.forge.clone(),
                 git_project: workspace.project_kind == paseo_protocol::workspace::ProjectKind::Git,
                 project_id: workspace.project_id.clone(),
                 project_root_path: workspace.project_root_path.clone(),

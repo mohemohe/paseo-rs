@@ -19,7 +19,7 @@ pub struct PluginAttachmentItem {
 }
 
 impl ComposerAttachment {
-    pub(super) fn from_wire(id: u64, value: AgentAttachment) -> Self {
+    pub(super) fn from_wire(id: u64, value: AgentAttachment, source_id: Option<String>) -> Self {
         let (name, size, mime_type) = match &value {
             AgentAttachment::UploadedFile {
                 file_name,
@@ -54,14 +54,26 @@ impl ComposerAttachment {
             name,
             size,
             mime_type,
-            kind: AttachmentKind::Restored(Box::new(value)),
+            kind: AttachmentKind::Restored {
+                value: Box::new(value),
+                source_id,
+            },
         }
     }
 }
 
-fn attach(state: &mut State, key: &ComposerDraftKey, value: AgentAttachment) {
+fn attach(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    value: AgentAttachment,
+    source_id: Option<String>,
+) {
     let id = state.compose.next_attachment_id();
-    push_attachment(state, key, ComposerAttachment::from_wire(id, value));
+    push_attachment(
+        state,
+        key,
+        ComposerAttachment::from_wire(id, value, source_id),
+    );
 }
 
 /// Upstream buildForgeAttachmentFromSearchItem omits empty optional strings.
@@ -96,14 +108,15 @@ pub(crate) fn attach_forge(state: &mut State, key: &ComposerDraftKey, item: Forg
             head_ref_name: optional(item.head_ref_name.into_option()),
         },
     };
-    attach(state, key, value);
+    attach(state, key, value, None);
 }
 
 pub(crate) fn attach_plugin(
     state: &mut State,
     key: &ComposerDraftKey,
-    plugin_id: &str,
-    source_title: &str,
+    plugin_id: String,
+    source_id: String,
+    source_title: String,
     item: PluginAttachmentItem,
 ) {
     let value = AgentAttachment::Text {
@@ -112,8 +125,8 @@ pub(crate) fn attach_plugin(
         title: OptionalNullable::Value(format!("{} {}", item.identifier, item.title)),
         text: item.text,
         external_resource: Some(ExternalResourceAttachmentMetadata {
-            provider: plugin_id.into(),
-            provider_label: source_title.into(),
+            provider: plugin_id,
+            provider_label: source_title,
             resource_type: item.resource_type,
             id: item.id,
             identifier: item.identifier,
@@ -121,5 +134,5 @@ pub(crate) fn attach_plugin(
             url: item.url,
         }),
     };
-    attach(state, key, value);
+    attach(state, key, value, Some(source_id));
 }
