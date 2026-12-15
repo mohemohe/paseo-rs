@@ -2746,7 +2746,7 @@ mod tests {
     async fn plugin_json_preserves_null_and_omitted_output() {
         use serde_json::json;
         let home = tempfile::tempdir().unwrap();
-        let (listen, server) = scripted_daemon(SERVER_INFO_FRAME, |request| {
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
             let (_, id) = request_message(request);
             let mut payload = json!({"requestId":id});
             if let Some(input) = request["message"].get("input") {
