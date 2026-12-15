@@ -72,7 +72,7 @@ pub(crate) struct DaemonServices {
     pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
-    pub(crate) schedule: schedule::service::ScheduleService,
+    pub(crate) schedule: Arc<schedule::service::ScheduleService>,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     /// Plugin mutations share this gate and serialize internally. Skill config writes
@@ -118,6 +118,14 @@ impl DaemonServices {
             workspace.update_publisher(),
         );
         workspace.agents = Some(agent.clone());
+        let schedule = Arc::new(schedule::service::ScheduleService::new(
+            paseo_home.clone(),
+            Arc::new(schedule::runner::AgentRunner::new(
+                agent.clone(),
+                workspace.update_publisher(),
+            )),
+        ));
+        agent.set_schedule_service(Arc::downgrade(&schedule));
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         Self {
             started: std::time::Instant::now(),
@@ -133,10 +141,7 @@ impl DaemonServices {
             config_gate,
             workspace,
             agent,
-            schedule: schedule::service::ScheduleService::new(
-                paseo_home.clone(),
-                Arc::new(schedule::service::UnavailableRunner),
-            ),
+            schedule,
             provider_installation,
             plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events)),
             usage,

@@ -38,23 +38,6 @@ pub struct ScheduleRunError {
     pub message: String,
     pub target_gone: bool,
 }
-pub(crate) struct UnavailableRunner;
-impl ScheduleRunner for UnavailableRunner {
-    fn run(
-        &self,
-        _: StoredSchedule,
-        _: String,
-        _: RunProgress,
-    ) -> Pin<Box<dyn Future<Output = Result<ScheduleRunOutcome, ScheduleRunError>> + Send + '_>>
-    {
-        Box::pin(async {
-            Err(ScheduleRunError {
-                message: "Schedule execution is not available".into(),
-                target_gone: false,
-            })
-        })
-    }
-}
 
 #[derive(Clone)]
 pub struct ScheduleService {
@@ -80,8 +63,6 @@ pub struct RunProgress {
     run_id: String,
 }
 
-// The placeholder runner does not yet associate agents or workspaces.
-#[allow(dead_code)]
 impl RunProgress {
     pub async fn set_workspace_id(&self, id: String) {
         self.record(move |run| run.workspace_id = OptionalNullable::Value(id))
@@ -258,6 +239,21 @@ impl ScheduleService {
     pub(super) async fn list(&self) -> Result<Vec<ScheduleSummary>, String> {
         self.disk(|store| Ok(store.list()?.into_iter().map(Into::into).collect()))
             .await
+    }
+    pub(crate) async fn agent_archived(&self, agent_id: &str) -> Result<(), String> {
+        let target = ScheduleTarget::Agent {
+            agent_id: agent_id.to_owned(),
+        };
+        let now = (self.clock)();
+        self.disk(move |store| {
+            for record in store.list()? {
+                if record.target == target && record.status != Status::Completed {
+                    store.update(&record.id, |s| complete(s, now))?;
+                }
+            }
+            Ok(())
+        })
+        .await
     }
     pub(super) async fn inspect(&self, id: String) -> Result<StoredSchedule, String> {
         self.disk(move |store| store.get(&id)).await

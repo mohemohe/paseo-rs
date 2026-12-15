@@ -335,6 +335,40 @@ impl WorkspaceAgentReceipt {
 }
 
 impl WorkspaceUpdatePublisher {
+    pub(in crate::services) async fn create_schedule_workspace(
+        &self,
+        request: paseo_protocol::WorkspaceCreateRequestPayload,
+    ) -> Result<Box<paseo_protocol::WorkspaceDescriptor>, String> {
+        let identity = identity_for("workspace", &request.request_id);
+        let _receipt = self.inner.receipt_locks.lock(identity.clone()).await;
+        let _provisioning = self.inner.operation_lock.lock().await;
+        let worktree = matches!(
+            request.source,
+            paseo_protocol::WorkspaceCreateSource::Worktree { .. }
+        );
+        let inner = self.inner.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            super::run_create_flow(&inner, &request, &identity, false, false)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.message)?;
+        let workspace = outcome.snapshot.workspace.ok_or_else(|| {
+            outcome
+                .snapshot
+                .error
+                .0
+                .unwrap_or_else(|| "Workspace creation failed".into())
+        })?;
+        if outcome.created {
+            self.publish_upsert(&workspace.id).await;
+            if worktree {
+                self.schedule_worktree_setup(&workspace.id).await;
+            }
+        }
+        Ok(workspace)
+    }
+
     pub(in crate::services) async fn create_standalone_agent(
         &self,
         agents: AgentService,

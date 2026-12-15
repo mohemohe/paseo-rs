@@ -224,7 +224,7 @@ impl ArchiveOperations {
 }
 
 impl super::WorkspaceUpdatePublisher {
-    pub(crate) async fn auto_archive_worktree(&self, agents: AgentService, id: String) {
+    pub(crate) async fn auto_archive_workspace(&self, agents: AgentService, id: String) {
         let workspace = WorkspaceService {
             agents: None,
             inner: self.inner.clone(),
@@ -242,10 +242,14 @@ impl super::WorkspaceUpdatePublisher {
             )
             .await
         {
-            Err(error) => eprintln!("Failed to auto-archive worktree {id}: {error}"),
+            Err(error) => {
+                tracing::warn!(%error, workspace_id = %id, "Failed to auto-archive workspace")
+            }
             Ok(Outcome::Archived {
                 left: Some(left), ..
-            }) => eprintln!("Auto-archive left worktree {id} on disk: {}", left.reason),
+            }) => {
+                tracing::warn!(workspace_id = %id, reason = %left.reason, "Auto-archive left worktree on disk")
+            }
             _ => {}
         }
     }
