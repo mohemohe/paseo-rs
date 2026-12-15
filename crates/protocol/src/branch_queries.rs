@@ -4,27 +4,6 @@ use serde::{Deserialize, Serialize};
 wire_literal!(BranchRefMode, "exact");
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum DirectoryMatchMode {
-    Fuzzy,
-    Suffix,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum DirectorySuggestionKind {
-    File,
-    Directory,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectorySuggestion {
-    pub path: String,
-    pub kind: DirectorySuggestionKind,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchDetail {
     pub name: String,
@@ -109,53 +88,6 @@ pub struct BranchSuggestionsResponsePayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub branch_details: Option<Vec<BranchDetail>>,
-    pub error: RequiredNullable<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectorySuggestionsRequestPayload {
-    pub request_id: String,
-    pub query: String,
-    #[serde(
-        default,
-        deserialize_with = "opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub cwd: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub include_files: Option<bool>,
-    #[serde(
-        default,
-        deserialize_with = "opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub include_directories: Option<bool>,
-    #[serde(
-        default,
-        deserialize_with = "opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub match_mode: Option<DirectoryMatchMode>,
-    #[serde(
-        default,
-        deserialize_with = "suggestion_limit::<100, _>",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub limit: Option<u32>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectorySuggestionsResponsePayload {
-    pub request_id: String,
-    pub directories: Vec<String>,
-    #[serde(default)]
-    pub entries: Vec<DirectorySuggestion>,
     pub error: RequiredNullable<String>,
 }
 

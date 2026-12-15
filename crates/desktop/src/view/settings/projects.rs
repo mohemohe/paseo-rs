@@ -14,7 +14,7 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
 
     // Sidebar groups move pinned workspaces out of their project. Count by host ID instead.
     let mut counts = HashMap::new();
-    for workspace in &state.workspaces {
+    for workspace in state.visible_workspaces() {
         *counts
             .entry(workspace.project_id.as_str())
             .or_insert(0usize) += 1;

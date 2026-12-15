@@ -1,26 +1,33 @@
-//! 検索: the quick switcher (upstream command center, ⌘K). Typing filters the workspaces, their
-//! agents and the new-workspace actions; ↑/↓ move the highlight, Return opens it, Escape closes.
+//! 検索 (⌘K). The query retains keyboard focus while the scope or highlighted row changes.
 
-use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Dialog, Kit, TextInput};
 
-use crate::icons;
-use crate::sidebar_actions::{
-    CommandResult, active_command_index, close_command_center, command_center_key,
-    command_query_changed, command_results, run_command,
+use crate::command_center::{
+    ActionKind, CommandResult, CommandTab, Sublist, WorkspaceAction, active_command_index,
+    close_command_center, command_center_key, command_query_changed, command_results, run_command,
+    select_tab,
 };
+use crate::icons;
 use crate::state::State;
 use crate::theme::{Theme, metrics, type_scale};
+
+const QUERY_KEY: &str = "command-center-query";
 
 pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let Some(center) = &state.command_center else {
         return;
     };
     let results = command_results(state);
+    center.remember_targets(&results);
     let active = active_command_index(state, &results);
     let active_key = active.map(|index| results[index].key());
     let input = TextInput::new(&center.query)
-        .placeholder("ワークスペースとアクションを検索...")
+        .placeholder(if center.sublist.is_some() {
+            "検索..."
+        } else {
+            "ワークスペースとアクションを検索..."
+        })
         .label("検索")
         .leading_icon(&icons::SEARCH)
         .plain()
@@ -28,9 +35,10 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
         .active_descendant(active_key)
         .autofocus()
         .on_edit(|state: &mut State| &mut state.command_center.get_or_insert_default().query)
-        .on_change(|state: &mut State, _| command_query_changed(state))
+        .on_change(command_query_changed)
         .on_key(command_center_key)
-        .build(kit);
+        .build(kit)
+        .key(QUERY_KEY);
     let mut list = col()
         .key("command-center-results")
         .role("listbox")
@@ -39,7 +47,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
         .gap(2.0);
     if results.is_empty() {
         list.push_child(
-            text("一致なし")
+            text(center.empty_message())
                 .key("command-center-empty")
                 .font(type_scale::base())
                 .color(t.foreground_muted)
@@ -50,9 +58,15 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
     let mut last_section = "";
     for (index, result) in results.iter().enumerate() {
         let section = match result {
+            CommandResult::Workspace { .. }
+                if center.tab == CommandTab::All && center.query.text.trim().is_empty() =>
+            {
+                "最近のワークスペース"
+            }
             CommandResult::Workspace { .. } => "ワークスペース",
-            CommandResult::Agent { .. } => "エージェント",
-            CommandResult::NewWorkspace | CommandResult::AddProject => "アクション",
+            CommandResult::Archived { .. } => "アーカイブ済みのワークスペース",
+            CommandResult::Action(_) if center.sublist.is_some() => "",
+            CommandResult::Action(_) => "アクション",
         };
         if section != last_section {
             last_section = section;
@@ -78,6 +92,14 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                 .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
                 .child(input),
         )
+        .child(match center.sublist {
+            Some(sublist) => text(sublist.title())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .px(12.0)
+                .py(6.0),
+            None => tab_strip(center.tab, t),
+        })
         .child(
             col()
                 .key("command-center-scroll")
@@ -98,21 +120,140 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
         .build(kit, layer);
 }
 
+fn tab_strip(selected: CommandTab, t: &Theme) -> El {
+    let mut tabs = row()
+        .key("command-center-tabs")
+        .role("tablist")
+        .label("検索対象")
+        .w_full()
+        .gap(4.0)
+        .padding(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border);
+    for (tab, key, label) in [
+        (CommandTab::All, "command-center-tab-all", "すべて"),
+        (
+            CommandTab::Workspaces,
+            "command-center-tab-workspaces",
+            "ワークスペース",
+        ),
+        (
+            CommandTab::Actions,
+            "command-center-tab-actions",
+            "アクション",
+        ),
+    ] {
+        let active = selected == tab;
+        tabs.push_child(
+            row()
+                .key(key)
+                .role("tab")
+                .label(label)
+                .checked(active)
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if active {
+                    t.surface_selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if active {
+                    t.surface_selected
+                } else {
+                    t.surface_hover
+                })
+                .child(text(label).font(type_scale::sm()).color(if active {
+                    t.foreground
+                } else {
+                    t.foreground_muted
+                }))
+                .on_press_tx(move |state: &mut State, tx| {
+                    select_tab(state, tab, tx);
+                    tx.focus(QUERY_KEY, false);
+                }),
+        );
+    }
+    tabs
+}
+
 fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
-    let (glyph, title, subtitle): (&'static Icon, String, Option<String>) = match result {
+    let (glyph, title, subtitle, agent) = match result {
         CommandResult::Workspace {
+            title,
+            subtitle,
+            agent,
+            ..
+        } => (
+            &icons::FOLDER,
+            title.as_str(),
+            subtitle.as_str(),
+            agent.as_ref(),
+        ),
+        CommandResult::Archived {
             title, subtitle, ..
-        } => (&icons::FOLDER, title.clone(), Some(subtitle.clone())),
-        CommandResult::Agent {
-            title, subtitle, ..
-        } => (&icons::BOT, title.clone(), Some(subtitle.clone())),
-        CommandResult::NewWorkspace => (&icons::PLUS, "新しいワークスペース".to_owned(), None),
-        CommandResult::AddProject => (&icons::FOLDER_PLUS, "プロジェクトを追加".to_owned(), None),
+        } => (&icons::ARCHIVE, title.as_str(), subtitle.as_str(), None),
+        CommandResult::Action(action) => {
+            let glyph = match &action.kind {
+                ActionKind::Settings => &icons::SETTINGS,
+                ActionKind::Sidebar => &icons::PANEL_LEFT,
+                ActionKind::Sublist(Sublist::Models) | ActionKind::Model(_) => &icons::BOT,
+                ActionKind::Sublist(Sublist::Themes) | ActionKind::Theme(_) => &icons::SETTINGS_2,
+                ActionKind::Sublist(Sublist::Files) => &icons::SEARCH,
+                ActionKind::File(_) => &icons::FILE,
+                ActionKind::Workspace(kind) => match kind {
+                    WorkspaceAction::NewAgent => &icons::PLUS,
+                    WorkspaceAction::Pin(true) => &icons::PIN,
+                    WorkspaceAction::Pin(false) => &icons::PIN_OFF,
+                    WorkspaceAction::Rename => &icons::PENCIL,
+                    WorkspaceAction::CopyPath | WorkspaceAction::CopyBranch => &icons::COPY,
+                    WorkspaceAction::Label(_) => &icons::TAG,
+                    WorkspaceAction::Archive => &icons::ARCHIVE,
+                },
+                ActionKind::NewWorkspace => &icons::PLUS,
+                ActionKind::AddProject => &icons::FOLDER_PLUS,
+            };
+            (glyph, action.label.as_str(), "", None)
+        }
     };
+    let mut content = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(title.to_owned())
+            .font(type_scale::base())
+            .color(t.foreground)
+            .truncate(),
+    );
+    let mut label = title.to_owned();
+    if !subtitle.is_empty() {
+        label.push_str(" · ");
+        label.push_str(subtitle);
+        content.push_child(
+            text(subtitle.to_owned())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .truncate(),
+        );
+    }
+    if let Some(agent) = agent {
+        label.push_str(" · ");
+        label.push_str(&agent.title);
+        content.push_child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(icon(&icons::BOT, metrics::ICON_SM).color(t.foreground_muted))
+                .child(
+                    text(agent.title.clone())
+                        .font(type_scale::sm())
+                        .color(t.foreground)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
     let mut line = row()
         .key(result.key())
         .role("option")
-        .label(title.clone())
+        .label(label)
         .checked(active)
         .w_full()
         .min_h(32.0)
@@ -132,24 +273,16 @@ fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
                 .center()
                 .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted)),
         )
-        .child(
-            text(title)
-                .font(type_scale::base())
-                .color(t.foreground)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    if let Some(subtitle) = subtitle.filter(|subtitle| !subtitle.is_empty()) {
-        line.push_child(
-            text(subtitle)
-                .font(type_scale::sm())
-                .color(t.foreground_muted)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
+        .child(content);
+    if let CommandResult::Action(action) = result
+        && action.checked == Some(true)
+    {
+        line.push_child(icon(&icons::CHECK, metrics::ICON_SM).color(t.foreground));
     }
-    let result = result.clone();
-    line.on_press(move |state: &mut State| run_command(state, &result))
+    let key = result.key();
+    line.on_press_tx(move |state: &mut State, tx| {
+        if let Some(current) = command_results(state).iter().find(|item| item.key() == key) {
+            run_command(state, current, tx);
+        }
+    })
 }

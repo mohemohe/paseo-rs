@@ -7,10 +7,10 @@ use rune::{PointerPress, Tx};
 use crate::bridge::{BridgeCommand, WorkspaceAction};
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
-    AgentStatus, CommandCenter, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary,
-    HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection,
-    ShellMenu, State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings,
-    select_agent, select_settings_section, select_workspace,
+    AgentStatus, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary, HistoryEntry,
+    HistoryPhase, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection, ShellMenu,
+    State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings, select_agent,
+    select_settings_section, select_workspace,
 };
 use crate::{editors, file_links};
 
@@ -152,7 +152,11 @@ pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
     if let Some(workspace) = state.selected_workspace() {
         return Some(project_of(workspace));
     }
-    let groups = sidebar_model::sidebar_groups(&state.workspaces, &state.projects);
+    let groups = sidebar_model::groups_with_background(
+        &state.workspaces,
+        &state.projects,
+        state.sidebar_layout.show_background,
+    );
     groups
         .pinned
         .first()
@@ -258,8 +262,7 @@ pub(crate) fn create_workspace_in_project(state: &mut State, project_id: &str, r
             path: root_path.to_owned(),
         });
     let template = state
-        .workspaces
-        .iter()
+        .visible_workspaces()
         .find(|workspace| sidebar_model::project_key(workspace) == project_id)
         .cloned();
     let project = state
@@ -375,8 +378,8 @@ pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn poll_history_requests(state: &mut State, tx: &mut Tx) -> bool {
+    let mut expired = crate::command_center::poll_command_history(state, tx);
     // A refresh may produce no directory push when the sidebar stays unchanged.
-    let mut expired = false;
     if let Some(open) = &state.history_controls.reopening {
         let remaining = open
             .deadline
@@ -609,23 +612,28 @@ pub(crate) fn archived_menu(state: &mut State, workspace: &str, open: bool) {
 
 fn mock_history(state: &State) -> Vec<HistoryEntry> {
     let mut entries: Vec<HistoryEntry> = state
-        .workspaces
-        .iter()
+        .visible_workspaces()
         .flat_map(|workspace| {
-            workspace.agents.iter().map(move |agent| HistoryEntry {
-                has_workspace_placement: true,
-                agent_id: agent.id.clone(),
-                workspace_id: Some(workspace.id.clone()),
-                title: agent.title.clone(),
-                provider: agent.provider.clone(),
-                status_label: history_status_label(agent.status).to_owned(),
-                archived: false,
-                cwd: workspace.path.clone(),
-                updated: agent.activity_at.clone(),
-            })
+            workspace
+                .agents
+                .iter()
+                .filter(|a| state.sidebar_layout.show_background || !a.background)
+                .map(move |agent| HistoryEntry {
+                    archive: None,
+                    has_workspace_placement: true,
+                    agent_id: agent.id.clone(),
+                    workspace_id: Some(workspace.id.clone()),
+                    title: agent.title.clone(),
+                    provider: agent.provider.clone(),
+                    status_label: history_status_label(agent.status).to_owned(),
+                    archived: false,
+                    cwd: workspace.path.clone(),
+                    updated: agent.activity_at.clone(),
+                })
         })
         .collect();
     entries.push(HistoryEntry {
+        archive: None,
         has_workspace_placement: false,
         agent_id: "agent-archived".to_owned(),
         workspace_id: None,
@@ -665,6 +673,14 @@ pub(crate) fn finish_history(
     entries: Vec<HistoryEntry>,
     next: Option<String>,
 ) {
+    if let Some(history) = crate::command_center::pending_history(state, id) {
+        if history.finish(entries)
+            && let Some(cursor) = next
+        {
+            crate::command_center::fetch_history_page(state, Some(cursor));
+        }
+        return;
+    }
     let controls = &mut state.history_controls;
     if controls.archived_request.as_deref() == Some(id) {
         controls.archived_request = None;
@@ -697,6 +713,10 @@ pub(crate) fn finish_history(
 }
 
 pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
+    if let Some(history) = crate::command_center::pending_history(state, id) {
+        history.finish(Vec::new());
+        return;
+    }
     let controls = &mut state.history_controls;
     if controls.archived_request.as_deref() == Some(id) {
         controls.archived_request = None;
@@ -732,8 +752,7 @@ pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
 
 fn select_listed(state: &mut State, agent_id: &str) -> bool {
     let target = state
-        .workspaces
-        .iter()
+        .visible_workspaces()
         .find(|w| w.agents.iter().any(|a| a.id == agent_id))
         .map(|w| w.id.clone());
     let Some(workspace) = target else {
@@ -763,13 +782,23 @@ pub(crate) fn open_history_entry(state: &mut State, agent_id: &str, archived: bo
         }
         return;
     }
-    let mut phase = HistoryPhase::Refreshing;
     let entry = match &state.history {
         HistoryState::Loaded(entries) if state.page == Page::History => {
             entries.iter().find(|entry| entry.agent_id == agent_id)
         }
         _ => None,
     };
+    let entry = entry.cloned();
+    restore_history_agent(state, agent_id, entry.as_ref());
+}
+
+pub(crate) fn restore_history_entry(state: &mut State, entry: &HistoryEntry) {
+    state.history_controls.reopening = None;
+    restore_history_agent(state, &entry.agent_id, Some(entry));
+}
+
+fn restore_history_agent(state: &mut State, agent_id: &str, entry: Option<&HistoryEntry>) {
+    let mut phase = HistoryPhase::Refreshing;
     let has_workspace_placement = entry.is_some_and(|entry| entry.has_workspace_placement);
     if let Some(workspace_id) = entry.and_then(|entry| entry.workspace_id.as_ref())
         && !state.workspaces.iter().any(|w| &w.id == workspace_id)
@@ -913,189 +942,7 @@ pub(crate) fn reconcile_history_open(state: &mut State, ack: Option<&str>) {
     }
 }
 
-/// One result of the 検索 overlay.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CommandResult {
-    Workspace {
-        workspace_id: String,
-        title: String,
-        subtitle: String,
-    },
-    Agent {
-        workspace_id: String,
-        agent_id: String,
-        title: String,
-        subtitle: String,
-    },
-    NewWorkspace,
-    AddProject,
-}
-
-impl CommandResult {
-    pub(crate) fn key(&self) -> String {
-        match self {
-            Self::Workspace { workspace_id, .. } => {
-                format!("command-center-workspace-{workspace_id}")
-            }
-            Self::Agent { agent_id, .. } => format!("command-center-agent-{agent_id}"),
-            Self::NewWorkspace => "command-center-action-new-workspace".to_owned(),
-            Self::AddProject => "command-center-action-add-project".to_owned(),
-        }
-    }
-}
-
-fn matches_query(query: &str, fields: &[&str]) -> bool {
-    query.is_empty()
-        || fields
-            .iter()
-            .any(|field| field.to_lowercase().contains(query))
-}
-
-/// The overlay's results for its query: workspaces in sidebar order, their agents, then actions.
-pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
-    let query = state
-        .command_center
-        .as_ref()
-        .map(|center| center.query.text.trim().to_lowercase())
-        .unwrap_or_default();
-    let groups = sidebar_model::sidebar_groups(&state.workspaces, &state.projects);
-    let ordered: Vec<&Workspace> = groups
-        .pinned
-        .iter()
-        .copied()
-        .chain(
-            groups
-                .projects
-                .iter()
-                .flat_map(|group| group.workspaces.iter().copied()),
-        )
-        .collect();
-    let mut results = Vec::new();
-    for workspace in &ordered {
-        let title = workspace.display_title().to_owned();
-        let branch = workspace.branch.clone().unwrap_or_default();
-        if matches_query(&query, &[&title, &workspace.project_name, &branch]) {
-            results.push(CommandResult::Workspace {
-                workspace_id: workspace.id.clone(),
-                title,
-                subtitle: workspace.project_name.clone(),
-            });
-        }
-    }
-    for workspace in &ordered {
-        for agent in &workspace.agents {
-            if matches_query(&query, &[&agent.title, &agent.provider]) {
-                results.push(CommandResult::Agent {
-                    workspace_id: workspace.id.clone(),
-                    agent_id: agent.id.clone(),
-                    title: agent.title.clone(),
-                    subtitle: workspace.display_title().to_owned(),
-                });
-            }
-        }
-    }
-    if matches_query(&query, &["新しいワークスペース", "new workspace"]) {
-        results.push(CommandResult::NewWorkspace);
-    }
-    if matches_query(&query, &["プロジェクトを追加", "add project"]) {
-        results.push(CommandResult::AddProject);
-    }
-    results
-}
-
-/// ⌘K and the 検索 row: opens the overlay, or closes it when it is open.
-pub(crate) fn toggle_command_center(state: &mut State) {
-    if state.command_center.is_some() {
-        state.command_center = None;
-        return;
-    }
-    state.row_menu = None;
-    state.open_menu = None;
-    state.command_center = Some(CommandCenter::default());
-}
-
-pub(crate) fn close_command_center(state: &mut State) {
-    state.command_center = None;
-}
-
-/// The query changed: the first result is highlighted again.
-pub(crate) fn command_query_changed(state: &mut State) {
-    if let Some(center) = &mut state.command_center {
-        center.following_first = true;
-        *center.active_key.get_mut() = None;
-    }
-}
-
-/// Resolve against this projection and remember any fallback so a returning item
-/// cannot reclaim the highlight after it disappeared.
-pub(crate) fn active_command_index(state: &State, results: &[CommandResult]) -> Option<usize> {
-    let center = state.command_center.as_ref()?;
-    let mut key = center.active_key.borrow_mut();
-    if !center.following_first
-        && let Some(active) = key.as_ref()
-        && let Some(index) = results.iter().position(|result| result.key() == *active)
-    {
-        return Some(index);
-    }
-    *key = results.first().map(CommandResult::key);
-    key.as_ref().map(|_| 0)
-}
-
-/// Moves the highlight by `delta`, wrapping at both ends.
-pub(crate) fn move_command_selection(state: &mut State, delta: isize) {
-    let results = command_results(state);
-    if let Some(active) = active_command_index(state, &results)
-        && let Some(center) = &mut state.command_center
-    {
-        let next = (active as isize + delta).rem_euclid(results.len() as isize);
-        center.following_first = false;
-        *center.active_key.get_mut() = Some(results[next as usize].key());
-    }
-}
-
-/// Scrolls the highlighted result into the overlay's viewport.
-fn reveal_active_command(state: &State, tx: &mut Tx) {
-    let results = command_results(state);
-    if let Some(active) = active_command_index(state, &results) {
-        tx.scroll_into_view(results[active].key());
-    }
-}
-
-/// Runs the highlighted result (Return).
-pub(crate) fn choose_active_command(state: &mut State) {
-    // Results can change before repaint. Only confirm the last highlighted key.
-    let Some(key) = state
-        .command_center
-        .as_ref()
-        .and_then(|center| center.active_key.borrow().clone())
-    else {
-        return;
-    };
-    if let Some(result) = command_results(state)
-        .iter()
-        .find(|result| result.key() == key)
-    {
-        run_command(state, result);
-    }
-}
-
-/// Runs one result and closes the overlay.
-pub(crate) fn run_command(state: &mut State, result: &CommandResult) {
-    state.command_center = None;
-    match result {
-        CommandResult::Workspace { workspace_id, .. } => open_workspace(state, workspace_id),
-        CommandResult::Agent {
-            workspace_id,
-            agent_id,
-            ..
-        } => {
-            state.page = Page::Workspace;
-            select_agent(state, workspace_id, agent_id);
-        }
-        CommandResult::NewWorkspace => new_workspace(state),
-        CommandResult::AddProject => add_project(state),
-    }
-}
+pub(crate) use crate::command_center::toggle_command_center;
 
 use crate::state::GitUpstreamState;
 
@@ -1528,6 +1375,9 @@ pub(crate) fn poll_editor_launches(state: &mut State) -> bool {
     true
 }
 
+// Upstream changelog/internal/changelog-source.ts fetches main/CHANGELOG.md.
+// Use the rendered public page linked by changelog-sheet.tsx for browser viewing.
+pub(crate) const CHANGELOG_URL: &str = "https://paseo.sh/changelog";
 /// Upstream `sidebar-help-menu.tsx` `DISCORD_URL`.
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/jz8T2uahpH";
 /// Upstream `sidebar-help-menu.tsx` `GITHUB_ISSUE_URL`.
@@ -1633,31 +1483,6 @@ pub(crate) fn refresh_usage(state: &mut State) {
 pub(crate) fn open_hosts(state: &mut State) {
     open_settings(state);
     select_settings_section(state, SettingsSection::Daemon);
-}
-
-/// Keyboard handler of the 検索 field: arrows move, Return runs, Escape closes.
-pub(crate) fn command_center_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    match event.key {
-        rune::Key::Down => {
-            move_command_selection(state, 1);
-            reveal_active_command(state, tx);
-            true
-        }
-        rune::Key::Up => {
-            move_command_selection(state, -1);
-            reveal_active_command(state, tx);
-            true
-        }
-        rune::Key::Enter => {
-            choose_active_command(state);
-            true
-        }
-        rune::Key::Escape => {
-            close_command_center(state);
-            true
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]

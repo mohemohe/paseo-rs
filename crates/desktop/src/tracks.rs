@@ -145,9 +145,9 @@ impl State {
             .flat_map(|p| p.providers.iter())
             .map(provider_row);
         let local = self
-            .workspaces
-            .iter()
+            .visible_workspaces()
             .flat_map(|w| &w.agents)
+            .filter(|a| self.sidebar_layout.show_background || !a.background)
             .filter(|a| a.parent_agent_id.as_ref() == Some(&parent.id))
             .map(|a| ChildRow {
                 id: a.id.clone(),
@@ -260,12 +260,11 @@ impl State {
     pub(crate) fn open_child(&mut self, row: &ChildRow) {
         self.open_menu = None;
         if !row.provider {
-            if let Some(workspace) = self
-                .workspaces
-                .iter()
+            let workspace = self
+                .visible_workspaces()
                 .find(|w| w.agents.iter().any(|a| a.id == row.id))
-                .map(|w| w.id.clone())
-            {
+                .map(|w| w.id.clone());
+            if let Some(workspace) = workspace {
                 select_agent(self, &workspace, &row.id);
             }
         } else if self.tracks.features.timeline {

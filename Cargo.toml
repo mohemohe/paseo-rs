@@ -21,7 +21,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8", features = ["markdown"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8", features = ["markdown", "mermaid", "math"] }
 boa_engine = "=0.22.0"
 oxc_allocator = "=0.161.0"
 oxc_parser = "=0.161.0"
@@ -29,8 +29,28 @@ oxc_semantic = "=0.161.0"
 oxc_transformer = "=0.161.0"
 oxc_span = "=0.161.0"
 oxc_codegen = "=0.161.0"
-clap = "4.5"
 unicode-normalization = "0.1"
+# Shared third-party dependencies with broad feature sets: every crate and
+# every cargo command resolves the same features, so adding a feature later
+# does not invalidate the mbx cache for the whole workspace.
+tokio = { version = "1.50", features = ["full"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = { version = "1.0.156", features = ["preserve_order", "raw_value", "float_roundtrip"] }
+uuid = { version = "1.13", features = ["v4", "v5", "v7", "serde"] }
+futures-util = { version = "0.3", features = ["io", "channel", "sink"] }
+tracing = "0.1"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp"] }
+notify = { version = "9", features = ["serde"] }
+regex = "1"
+time = { version = "0.3", features = ["formatting", "parsing", "std", "macros", "serde"] }
+url = { version = "2.5", features = ["serde"] }
+semver = { version = "1.0", features = ["serde"] }
+sha2 = { version = "0.10", features = ["oid"] }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html", "pulldown-cmark-escape", "simd"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "hooks", "backup", "blob", "functions", "limits", "trace", "window", "column_decltype", "serde_json"] }
+tokio-tungstenite = { version = "0.30", features = ["url"] }
+objc2-foundation = "0.3"
+clap = { version = "4.5", features = ["derive", "env", "string"] }
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8" }

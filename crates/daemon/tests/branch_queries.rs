@@ -2,7 +2,7 @@
 #[path = "support/workspace_rpc.rs"]
 mod workspace_rpc;
 
-use std::{fs, path::Path, process::Command};
+use std::{path::Path, process::Command};
 
 use serde_json::{Value, json};
 use workspace_rpc::{Client, start};
@@ -105,45 +105,5 @@ async fn merged_and_exact_suggestions() {
     assert_eq!(response["branches"], json!(["refs/remotes/other/main"]));
     assert_eq!(response["branchDetails"][0]["hasRemote"], true);
     assert!(response["branchDetails"][0].get("localAhead").is_none());
-    daemon.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn workspace_directory_matches() {
-    let home = tempfile::tempdir().unwrap();
-    let repo = repository();
-    let cwd = repo.path();
-    fs::create_dir_all(cwd.join("src/Example")).unwrap();
-    fs::write(cwd.join("src/Example.rs"), "").unwrap();
-    fs::write(cwd.join("src/OtherExample.rs"), "").unwrap();
-    fs::write(cwd.join(".gitignore"), "ignored/\n").unwrap();
-    fs::create_dir_all(cwd.join("ignored/Example")).unwrap();
-    let daemon = start(home.path()).await;
-    let mut client = Client::connect(&daemon, None).await;
-    let mut request = json!({"type":"directory_suggestions_request","cwd":cwd,"query":"xmpl","matchMode":"fuzzy"});
-    let response = client
-        .request(request.clone(), "directory_suggestions_response")
-        .await;
-    assert_eq!(
-        response["directories"],
-        json!(["src/Example"]),
-        "{response}"
-    );
-    assert_eq!(
-        response["entries"],
-        json!([{"path":"src/Example","kind":"directory"}])
-    );
-    request["includeFiles"] = json!(true);
-    request["includeDirectories"] = json!(false);
-    request["matchMode"] = json!("suffix");
-    request["query"] = json!("example.rs");
-    let response = client
-        .request(request, "directory_suggestions_response")
-        .await;
-    assert_eq!(response["directories"], json!([]));
-    assert_eq!(
-        response["entries"],
-        json!([{"path":"src/Example.rs","kind":"file"}])
-    );
     daemon.shutdown().await.unwrap();
 }

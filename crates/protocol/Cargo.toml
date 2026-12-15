@@ -14,5 +14,5 @@ path = "src/lib.rs"
 workspace = true
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.156", features = ["float_roundtrip"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -471,6 +471,51 @@ pub(crate) struct AgentService {
 }
 
 impl AgentService {
+    // Never execute configured commands or include provider errors, env, or agent text.
+    pub(super) async fn diagnostic_summary(&self) -> String {
+        let availability = match claude_provider(&self.inner).await {
+            Ok(provider) if provider.enabled == Some(false) => "disabled",
+            Ok(provider) => match resolve_claude_launch(&self.inner, &provider, None) {
+                Ok(launch) => {
+                    if tokio::task::spawn_blocking(move || {
+                        ClaudeCliLocator::with_executable(launch.executable)
+                            .locate()
+                            .is_ok()
+                    })
+                    .await
+                    .unwrap_or(false)
+                    {
+                        "available"
+                    } else {
+                        "unavailable"
+                    }
+                }
+                Err(_) => "invalid command",
+            },
+            Err(_) => "unknown",
+        };
+        let agents = match load_agent_records(self.inner.clone()).await {
+            Ok(records) => {
+                let mut counts = BTreeMap::new();
+                for record in &records {
+                    let provider = match record.provider.as_str() {
+                        "claude" | "codex" | "opencode" | "gemini" => record.provider.as_str(),
+                        _ => "other",
+                    };
+                    let status = wire_status_name(wire_status(record.last_status));
+                    *counts.entry((provider, status)).or_insert(0usize) += 1;
+                }
+                let mut lines = vec![format!("Stored agents: {}", records.len())];
+                for ((provider, status), count) in counts {
+                    lines.push(format!("  {provider} / {status}: {count}"));
+                }
+                lines.join("\n")
+            }
+            Err(_) => "Stored agents: unknown".into(),
+        };
+        format!("{agents}\nProviders (CLI discovery)\n  claude: {availability}")
+    }
+
     pub(crate) fn new(
         paseo_home: PathBuf,
         registries: &SharedRegistries,

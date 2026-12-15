@@ -10,10 +10,9 @@ use rune_kit::{Dialog, Kit};
 
 use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
 use crate::icons;
-use crate::sidebar_actions::PINNED_GROUP;
 use crate::sidebar_actions::send_workspace_action;
-use crate::sidebar_model::{DiffStat, group_visibility, sidebar_groups};
-use crate::state::{Page, State, Workspace, WorkspaceKind, WorkspaceTabSlot, select_workspace};
+use crate::sidebar_model::DiffStat;
+use crate::state::{State, Workspace, WorkspaceKind, WorkspaceTabSlot, select_workspace};
 use crate::theme::{Theme, metrics, type_scale};
 use crate::view::action_button;
 
@@ -201,29 +200,12 @@ pub(crate) fn row_busy(state: &State, row: &Workspace) -> bool {
 }
 
 fn visible_order(state: &State) -> Vec<String> {
-    let groups = sidebar_groups(&state.workspaces, &state.projects);
-    let mut ids = Vec::new();
-    let mut append = |rows: &[&Workspace], pinned, key: &str| {
-        let group = group_visibility(
-            rows,
-            pinned,
-            state.expanded_groups.contains(key),
-            &state.selected_workspace,
-        );
-        ids.extend(
-            group
-                .leading
-                .into_iter()
-                .chain(group.visible)
-                .filter(|w| w.archiving_at.is_none() && !state.archive.undoing.contains_key(&w.id))
-                .map(|w| w.id.clone()),
-        );
-    };
-    append(&groups.pinned, true, PINNED_GROUP);
-    for project in groups.projects {
-        append(&project.workspaces, false, &project.key);
-    }
-    ids
+    crate::sidebar_layout::display_blocks(state)
+        .into_iter()
+        .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
+        .filter(|w| w.archiving_at.is_none() && !state.archive.undoing.contains_key(&w.id))
+        .map(|w| w.id.clone())
+        .collect()
 }
 
 /// Returns false only when the press should navigate normally.
@@ -271,10 +253,11 @@ pub(crate) fn press(state: &mut State, id: &str, shift: bool) -> bool {
 pub(crate) fn reconcile(state: &mut State) {
     if let Some(selection) = &mut state.archive.selection {
         let available = |id: &String| {
-            state
-                .workspaces
-                .iter()
-                .any(|w| &w.id == id && !w.background && w.archiving_at.is_none())
+            state.workspaces.iter().any(|w| {
+                &w.id == id
+                    && (state.sidebar_layout.show_background || !w.background)
+                    && w.archiving_at.is_none()
+            })
         };
         selection.ids.retain(available);
         if let Some(base) = &mut selection.base {
@@ -399,9 +382,8 @@ fn redirect(state: &mut State, ids: &BTreeSet<String>) {
     // project, then the first remaining workspace, and leave an empty shell if none remain.
     let project = state.selected_workspace().map(|row| &row.project_id);
     let next = state
-        .workspaces
-        .iter()
-        .filter(|w| !ids.contains(&w.id) && w.archiving_at.is_none() && !w.background)
+        .visible_workspaces()
+        .filter(|w| !ids.contains(&w.id) && w.archiving_at.is_none())
         .min_by_key(|w| Some(&w.project_id) != project)
         .map(|w| w.id.clone());
     if let Some(next) = next {
@@ -771,18 +753,23 @@ pub(crate) fn tick(state: &mut State, tx: &mut Tx) -> bool {
             tx.wake_after_key(WakeKey::new(0x746f6173), toast.expires - now);
         }
     }
-    if selecting(state)
-        && state.archive.plan.is_none()
-        && (!state.sidebar_open || state.page == Page::Settings)
-    {
-        state.archive.selection = None;
-        changed = true;
-    }
-    changed
+    clear_hidden_selection(state, f32::INFINITY) || changed
 }
 
-fn card(t: &Theme) -> El {
+pub(crate) fn clear_hidden_selection(state: &mut State, width: f32) -> bool {
+    selecting(state) && !state.sidebar_visible_at(width) && state.archive.selection.take().is_some()
+}
+
+fn card(state: &State, t: &Theme) -> El {
     let (blur, alpha) = if t.dark { (8.0, 0.20) } else { (16.0, 0.04) };
+    let width = if state.sidebar_visible() {
+        state.visible_sidebar_width()
+    } else {
+        state
+            .sidebar_layout
+            .width
+            .min(State::sidebar_window_width())
+    };
     row()
         .center_y()
         .gap(12.0)
@@ -793,7 +780,7 @@ fn card(t: &Theme) -> El {
         .border(1.0, t.border)
         .border_layout()
         .shadow(4.0, blur, Color::BLACK.alpha(alpha))
-        .max_w(metrics::SIDEBAR_WIDTH - 16.0)
+        .max_w((width - 16.0).max(0.0))
 }
 
 fn button(key: &str, label: &str, t: &Theme, enabled: bool) -> El {
@@ -835,7 +822,7 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
         .on_press(|state: &mut State| {
             escape(state);
         });
-    card(t)
+    card(state, t)
         .key("workspace-selection-toast")
         .role("group")
         .child(
@@ -864,8 +851,8 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
         )
 }
 
-fn notification(t: &Theme, notice: &Toast, archive: bool, undoable: bool) -> El {
-    let mut card = card(t)
+fn notification(state: &State, t: &Theme, notice: &Toast, archive: bool, undoable: bool) -> El {
+    let mut card = card(state, t)
         .key(if archive {
             "workspace-archived-toast"
         } else {
@@ -904,11 +891,12 @@ fn notifications(state: &State, t: &Theme) -> (El, f32) {
         .gap(8.0);
     let mut clearance = 16.0;
     if let Some(notice) = notice {
-        cards.push_child(notification(t, notice, false, false));
+        cards.push_child(notification(state, t, notice, false, false));
         clearance += 64.0;
     }
     if let Some(toast) = &state.archive.toast {
         cards.push_child(notification(
+            state,
             t,
             toast,
             true,
@@ -943,8 +931,7 @@ pub(crate) fn stage(state: &State, t: &Theme, mut list: El) -> El {
 }
 
 pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
-    if (!state.sidebar_open || state.page == Page::Settings)
-        && (state.archive.notice.is_some() || state.archive.toast.is_some())
+    if !state.sidebar_visible() && (state.archive.notice.is_some() || state.archive.toast.is_some())
     {
         layer.push(notifications(state, t).0);
     }
@@ -1049,6 +1036,24 @@ mod tests {
                 result,
             },
         );
+    }
+
+    #[test]
+    fn range_skips_collapsed_sections_in_flat_order() {
+        let mut state = State::default();
+        state.sidebar_layout.grouping = crate::sidebar_layout::Grouping::None;
+        state.sidebar_layout.collapsed.pinned = true;
+        state.sidebar_layout.sort = crate::sidebar_layout::Sort::StatusChange;
+        for (id, day) in [("ws-paseo", 3), ("ws-libesim-317", 2), ("ws-plugins", 1)] {
+            let row = state.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+            row.status_entered_at = Some(format!("2099-01-{day:02}T00:00:00Z"));
+        }
+        let order = visible_order(&state);
+        assert!(!order.iter().any(|id| id == "ws-archlinux"));
+        assert_eq!(&order[..3], ["ws-paseo", "ws-libesim-317", "ws-plugins"]);
+        assert!(press(&mut state, "ws-paseo", true));
+        assert!(press(&mut state, "ws-plugins", true));
+        assert_eq!(state.archive.selection.as_ref().unwrap().ids, order[..3]);
     }
 
     #[test]
@@ -1327,6 +1332,21 @@ mod tests {
                 .iter()
                 .all(|a| matches!(a, WorkspaceAction::Archive { .. }))
         );
+    }
+
+    #[test]
+    fn resize_clears_bulk_selection_only_when_sidebar_disappears() {
+        let mut state = State::default();
+        press(&mut state, "ws-plugins", true);
+        press(&mut state, "ws-paseo", false);
+        let mut rt = rune::Runtime::new(state, crate::view, (600., 800.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert_eq!(rt.state.archive.selection.as_ref().unwrap().ids.len(), 2);
+        rt.set_viewport((599., 800.), 1.);
+        rt.frame(0.016);
+        rt.frame(0.016);
+        assert!(rt.state.sidebar_open);
+        assert!(!selecting(&rt.state));
     }
 
     #[test]

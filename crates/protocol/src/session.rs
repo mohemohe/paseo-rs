@@ -532,6 +532,92 @@ pub struct AgentSkillsImportPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsResponsePayload {
+    pub request_id: String,
+    pub diagnostic: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectorySuggestionMatchMode {
+    Fuzzy,
+    Suffix,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectorySuggestionKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySuggestionEntry {
+    pub path: String,
+    pub kind: DirectorySuggestionKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySuggestionsRequestPayload {
+    pub request_id: String,
+    pub query: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_files: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_directories: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub match_mode: Option<DirectorySuggestionMatchMode>,
+    #[serde(
+        default,
+        deserialize_with = "suggestion_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u8>,
+}
+
+fn suggestion_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let n = deserialize_safe_integer(d)?;
+    if (1..=100).contains(&n) {
+        Ok(Some(n as u8))
+    } else {
+        Err(serde::de::Error::custom("expected limit between 1 and 100"))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySuggestionsResponsePayload {
+    pub request_id: String,
+    pub directories: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<DirectorySuggestionEntry>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum SessionInboundMessage {
     #[serde(rename = "ping")]
@@ -557,8 +643,6 @@ pub enum SessionInboundMessage {
     ValidateBranch(Box<ValidateBranchRequestPayload>),
     #[serde(rename = "branch_suggestions_request")]
     BranchSuggestions(Box<BranchSuggestionsRequestPayload>),
-    #[serde(rename = "directory_suggestions_request")]
-    DirectorySuggestions(Box<DirectorySuggestionsRequestPayload>),
     #[serde(rename = "project.suggestions.request")]
     ProjectSuggestions(Box<ProjectSuggestionsRequestPayload>),
     #[serde(rename = "open_project_request")]
@@ -939,6 +1023,10 @@ pub enum SessionInboundMessage {
     GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
     #[serde(rename = "provider.controls.list.request")]
     ProviderControlsList(Box<crate::provider::ProviderControlsListRequestPayload>),
+    #[serde(rename = "diagnostics.request")]
+    Diagnostics { request_id: String },
+    #[serde(rename = "directory_suggestions_request")]
+    DirectorySuggestions(Box<DirectorySuggestionsRequestPayload>),
     #[serde(rename = "provider_diagnostic_request")]
     ProviderDiagnostic(Box<crate::provider::ProviderDiagnosticRequestPayload>),
     #[serde(rename = "provider.installation.inspect.request")]
@@ -996,10 +1084,6 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "branch_suggestions_response")]
     BranchSuggestionsResponse {
         payload: Box<BranchSuggestionsResponsePayload>,
-    },
-    #[serde(rename = "directory_suggestions_response")]
-    DirectorySuggestionsResponse {
-        payload: Box<DirectorySuggestionsResponsePayload>,
     },
     #[serde(rename = "project.suggestions.response")]
     ProjectSuggestionsResponse {
@@ -1477,6 +1561,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "provider.controls.list.response")]
     ProviderControlsListResponse {
         payload: Box<crate::provider::ProviderControlsListResponsePayload>,
+    },
+    #[serde(rename = "diagnostics.response")]
+    DiagnosticsResponse {
+        payload: Box<DiagnosticsResponsePayload>,
+    },
+    #[serde(rename = "directory_suggestions_response")]
+    DirectorySuggestionsResponse {
+        payload: Box<DirectorySuggestionsResponsePayload>,
     },
     #[serde(rename = "provider_diagnostic_response")]
     ProviderDiagnosticResponse {
@@ -3579,7 +3671,6 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent.create.request"
                         | "validate_branch_request"
                         | "branch_suggestions_request"
-                        | "directory_suggestions_request"
                         | "project.suggestions.request"
                         | "open_project_request"
                         | "project.add.request"
@@ -3687,6 +3778,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent.skills.import_legacy_selection.request"
                         | "get_providers_snapshot_request"
                         | "provider.controls.list.request"
+                        | "diagnostics.request"
+                        | "directory_suggestions_request"
                         | "provider_diagnostic_request"
                         | "provider.installation.inspect.request"
                         | "provider.installation.check_updates.request"
@@ -3728,7 +3821,6 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "agent.create.response"
                     | "validate_branch_response"
                     | "branch_suggestions_response"
-                    | "directory_suggestions_response"
                     | "project.suggestions.response"
                     | "open_project_response"
                     | "project.add.response"
@@ -3855,6 +3947,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "get_providers_snapshot_response"
                     | "providers_snapshot_update"
                     | "provider.controls.list.response"
+                    | "diagnostics.response"
+                    | "directory_suggestions_response"
                     | "provider_diagnostic_response"
                     | "provider.installation.inspect.response"
                     | "provider.installation.check_updates.response"
@@ -4137,7 +4231,6 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::ValidateBranch(payload) => Some(&payload.request_id),
         SessionInboundMessage::BranchSuggestions(payload) => Some(&payload.request_id),
-        SessionInboundMessage::DirectorySuggestions(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProjectSuggestions(payload) => Some(&payload.request_id),
         SessionInboundMessage::OpenProject(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProjectAdd(payload) => Some(&payload.request_id),
@@ -4208,6 +4301,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::Diagnostics { request_id } => Some(request_id),
+        SessionInboundMessage::DirectorySuggestions(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderDiagnostic(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderInstallationInspect(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderInstallationCheckUpdates(payload) => {

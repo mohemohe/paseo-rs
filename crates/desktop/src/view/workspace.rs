@@ -8,7 +8,7 @@ use crate::composer;
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
 
-use super::sidebar::sidebar_toggle;
+use super::sidebar::{connection_status, sidebar_toggle};
 use super::{Chrome, error_banner, header_actions, icon_button, session};
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
 use crate::icons;
@@ -591,7 +591,8 @@ fn ref_picker(
 
 /// The 36 pt header: workspace name, its project in muted text, and the workspace menu.
 fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<El>) -> El {
-    let leading = if state.sidebar_open {
+    let sidebar_visible = state.sidebar_visible();
+    let leading = if sidebar_visible {
         12.0
     } else {
         chrome.content_start()
@@ -609,8 +610,9 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
         .fill(t.surface0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .window_drag();
-    if !state.sidebar_open {
+    if !sidebar_visible {
         bar.push_child(sidebar_toggle(state, t));
+        bar.push_child(connection_status(state, t));
     }
     if let ActiveTab::Other(tab @ WorkspaceTab::NewWorkspace { .. }) = &state.active_tab {
         let tab = tab.clone();

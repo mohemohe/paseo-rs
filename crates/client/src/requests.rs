@@ -763,8 +763,8 @@ pub fn directory_suggestions_request(
     cwd: Option<&str>,
     include_files: Option<bool>,
     include_directories: Option<bool>,
-    match_mode: Option<paseo_protocol::DirectoryMatchMode>,
-    limit: Option<u32>,
+    match_mode: Option<paseo_protocol::DirectorySuggestionMatchMode>,
+    limit: Option<u8>,
 ) -> SessionInboundMessage {
     SessionInboundMessage::DirectorySuggestions(Box::new(
         paseo_protocol::DirectorySuggestionsRequestPayload {

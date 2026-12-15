@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23"
+pulldown-cmark = { workspace = true }
 paseo-client = { version = "0.1.0", path = "../client" }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-daemon = { version = "0.1.0", path = "../daemon" }
@@ -25,14 +26,16 @@ paseo-plugin-ui = { version = "0.1.0", path = "../plugin-ui" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
 rune = { workspace = true, default-features = true }
 rune-kit = { workspace = true }
-semver = "1.0"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1.50", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
 
 # The composer's "+" menu opens the native macOS Open panel through rfd (the `rfd` that Rune's
 # own `native-file-dialog` feature wraps; that feature does not build at the pinned Rune rev).
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { workspace = true }
 rfd = { version = "0.17", default-features = false }
 
 [lints]

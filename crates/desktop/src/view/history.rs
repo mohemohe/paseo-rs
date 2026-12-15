@@ -3,7 +3,7 @@
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 
 use super::Chrome;
-use super::sidebar::sidebar_toggle;
+use super::sidebar::{connection_status, sidebar_toggle};
 use super::workspace::provider_icon;
 use crate::icons;
 use crate::sidebar_actions::{self, open_history_entry};
@@ -45,7 +45,8 @@ fn history_local_date_sections() {
 }
 
 pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
-    let leading = if state.sidebar_open {
+    let sidebar_visible = state.sidebar_visible();
+    let leading = if sidebar_visible {
         12.0
     } else {
         chrome.content_start()
@@ -62,8 +63,9 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .window_drag();
-    if !state.sidebar_open {
+    if !sidebar_visible {
         header.push_child(sidebar_toggle(state, t));
+        header.push_child(connection_status(state, t));
     }
     let header = header
         .child(
