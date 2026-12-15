@@ -281,6 +281,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
         .finish_creations(SHUTDOWN_SOCKET_CLOSE_GRACE)
         .await;
 
+    runtime.services.workspace.shutdown_setups().await;
     runtime.services.workspace.finish_archives().await;
     runtime.services.shutdown_plugins().await;
 
@@ -905,6 +906,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
             ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
             (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
+            ("workspaceSetupObservation".to_owned(), Value::Bool(true)),
+            ("workspaceSetupRun".to_owned(), Value::Bool(true)),
             (
                 SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
                 Value::Bool(true),
@@ -1392,6 +1395,13 @@ async fn handle_text_message(
             if !outbound.send_text(server_info).await {
                 return false;
             }
+            services.workspace.register_setup_source(
+                ctx,
+                capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.extra.get("workspace_setup_observation"))
+                    == Some(&Value::Bool(true)),
+            );
             let checkout = ctx.receives_implicit_checkout_updates();
             if ctx.receives_implicit_project_updates() || checkout {
                 services.events.register(ctx);

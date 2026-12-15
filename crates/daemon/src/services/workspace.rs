@@ -158,6 +158,7 @@ struct WorkspaceServiceInner {
     workspaces: WorkspaceRegistry,
     directory: Arc<DirectorySync>,
     creations: CreationStore,
+    setups: setup::Setups,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
     base_branch_locks: KeyedLocks,
@@ -250,6 +251,7 @@ impl WorkspaceService {
     ) -> Self {
         let service = Self {
             inner: Arc::new(WorkspaceServiceInner {
+                setups: setup::Setups::default(),
                 creations: CreationStore::new(&paseo_home),
                 receipt_locks: KeyedLocks::default(),
                 base_branch_locks: KeyedLocks::default(),
@@ -624,6 +626,14 @@ async fn run_create_request(
                         update.status = paseo_protocol::WorkspaceStatus::Running;
                     }
                     broadcast_created(&inner, &ctx, &update).await;
+                    if matches!(payload.source, WorkspaceCreateSource::Worktree { .. }) {
+                        let service = WorkspaceService {
+                            inner: inner.clone(),
+                        };
+                        if let Err(error) = service.start_setup(&descriptor.id).await {
+                            eprintln!("Failed to start workspace setup: {error}");
+                        }
+                    }
                 }
             }
             drop(provisioning);
@@ -1587,7 +1597,11 @@ fn run_create_flow(
     record.in_flight = None;
 
     let project_ref = project_record.as_ref();
-    let descriptor = describe_workspace_record(&workspace_record, project_ref);
+    let descriptor = describe_workspace_record(
+        &workspace_record,
+        project_ref,
+        inner.setups.status(&workspace_record.workspace_id),
+    );
     creation::publish(
         store,
         identity,
@@ -1916,7 +1930,11 @@ impl WorkspaceServiceInner {
         project: Option<&ProjectRecord>,
         activity: &WorkspaceActivity,
     ) -> WorkspaceDescriptor {
-        let mut descriptor = describe_workspace_record(workspace, project);
+        let mut descriptor = describe_workspace_record(
+            workspace,
+            project,
+            self.setups.status(&workspace.workspace_id),
+        );
         descriptor.archiving_at = self.archives.archiving_at(&workspace.workspace_id);
         let contribution = activity.statuses.get(&workspace.workspace_id);
         if let Some((status, _)) = contribution {

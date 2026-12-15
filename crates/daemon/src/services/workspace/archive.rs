@@ -472,6 +472,7 @@ impl WorkspaceService {
         at: &str,
     ) -> Result<(), String> {
         self.inner.archives.drain_prior_creations(id).await;
+        self.inner.setups.stop(id).await;
         agents.archive_workspace_agents(id, at).await
     }
 

@@ -20,6 +20,7 @@ pub mod config;
 pub mod database;
 pub mod home;
 pub mod listeners;
+pub mod paseo_config;
 pub mod paths;
 pub mod pid_lock;
 pub mod private_files;

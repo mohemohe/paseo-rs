@@ -103,6 +103,7 @@ fn metadata_to_wire(metadata: &paseo_core::registry::JsonObject) -> paseo_protoc
 pub(crate) fn describe_workspace_record(
     workspace: &WorkspaceRecord,
     project: Option<&ProjectRecord>,
+    setup_status: Option<String>,
 ) -> WorkspaceDescriptor {
     let worktree_slug = if workspace.is_paseo_owned_worktree {
         workspace
@@ -131,7 +132,7 @@ pub(crate) fn describe_workspace_record(
             .map(|p| p.root_path.clone())
             .unwrap_or_else(|| workspace.cwd.clone()),
         workspace_directory: workspace.cwd.clone(),
-        setup_status: OptionalNullable::Null,
+        setup_status: optional_nullable(setup_status),
         worktree_slug,
         project_kind,
         workspace_kind: map_workspace_kind(workspace.kind),
