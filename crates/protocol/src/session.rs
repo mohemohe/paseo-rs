@@ -1061,6 +1061,40 @@ pub enum SessionInboundMessage {
     ListProviderModes(Box<crate::provider::ListProviderCatalogRequestPayload>),
     #[serde(rename = "file_explorer_request")]
     FileExplorer(Box<crate::FileExplorerRequest>),
+    #[serde(rename = "fs.file.subscribe.request")]
+    FsFileSubscribe(Box<crate::FsFileSubscribeRequestPayload>),
+    #[serde(rename = "fs.file.unsubscribe.request")]
+    FsFileUnsubscribe(Box<crate::FsFileUnsubscribeRequestPayload>),
+    #[serde(rename = "fs.file.write.request")]
+    FsFileWrite(Box<crate::FsFileWriteRequestPayload>),
+    #[serde(rename = "fs.entry.create.request")]
+    FsEntryCreate(Box<crate::FsEntryCreateRequestPayload>),
+    #[serde(rename = "fs.entry.rename.request")]
+    FsEntryRename(Box<crate::FsEntryRenameRequestPayload>),
+    #[serde(rename = "fs.entry.duplicate.request")]
+    FsEntryDuplicate(Box<crate::FsEntryDuplicateRequestPayload>),
+    #[serde(rename = "fs.entry.delete.request")]
+    FsEntryDelete(Box<crate::FsEntryDeleteRequestPayload>),
+    #[serde(rename = "file_download_token_request")]
+    FileDownloadToken(Box<crate::FileDownloadTokenRequestPayload>),
+    #[serde(rename = "schedule/list")]
+    ScheduleList(Box<crate::ScheduleListRequestPayload>),
+    #[serde(rename = "schedule/create")]
+    ScheduleCreate(Box<crate::ScheduleCreateRequestPayload>),
+    #[serde(rename = "schedule/inspect")]
+    ScheduleInspect(Box<crate::ScheduleInspectRequestPayload>),
+    #[serde(rename = "schedule/logs")]
+    ScheduleLogs(Box<crate::ScheduleLogsRequestPayload>),
+    #[serde(rename = "schedule/pause")]
+    SchedulePause(Box<crate::SchedulePauseRequestPayload>),
+    #[serde(rename = "schedule/resume")]
+    ScheduleResume(Box<crate::ScheduleResumeRequestPayload>),
+    #[serde(rename = "schedule/delete")]
+    ScheduleDelete(Box<crate::ScheduleDeleteRequestPayload>),
+    #[serde(rename = "schedule/run-once")]
+    ScheduleRunOnce(Box<crate::ScheduleRunOnceRequestPayload>),
+    #[serde(rename = "schedule/update")]
+    ScheduleUpdate(Box<crate::ScheduleUpdateRequestPayload>),
     #[serde(rename = "file.upload.request")]
     FileUpload(Box<crate::provider::FileUploadRequestPayload>),
 }
@@ -1649,6 +1683,78 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "file_explorer_response")]
     FileExplorerResponse {
         payload: Box<crate::FileExplorerResponsePayload>,
+    },
+    #[serde(rename = "fs.file.subscribe.response")]
+    FsFileSubscribeResponse {
+        payload: Box<crate::FsFileSubscribeResponsePayload>,
+    },
+    #[serde(rename = "fs.file.unsubscribe.response")]
+    FsFileUnsubscribeResponse {
+        payload: Box<crate::FsFileUnsubscribeResponsePayload>,
+    },
+    #[serde(rename = "fs.file.write.response")]
+    FsFileWriteResponse {
+        payload: Box<crate::FsFileWriteResponsePayload>,
+    },
+    #[serde(rename = "fs.entry.create.response")]
+    FsEntryCreateResponse {
+        payload: Box<crate::FsEntryCreateResponsePayload>,
+    },
+    #[serde(rename = "fs.entry.rename.response")]
+    FsEntryRenameResponse {
+        payload: Box<crate::FsEntryRenameResponsePayload>,
+    },
+    #[serde(rename = "fs.entry.duplicate.response")]
+    FsEntryDuplicateResponse {
+        payload: Box<crate::FsEntryDuplicateResponsePayload>,
+    },
+    #[serde(rename = "fs.entry.delete.response")]
+    FsEntryDeleteResponse {
+        payload: Box<crate::FsEntryDeleteResponsePayload>,
+    },
+    #[serde(rename = "file_download_token_response")]
+    FileDownloadTokenResponse {
+        payload: Box<crate::FileDownloadTokenResponsePayload>,
+    },
+    #[serde(rename = "schedule/list/response")]
+    ScheduleListResponse {
+        payload: Box<crate::ScheduleListResponsePayload>,
+    },
+    #[serde(rename = "schedule/create/response")]
+    ScheduleCreateResponse {
+        payload: Box<crate::ScheduleCreateResponsePayload>,
+    },
+    #[serde(rename = "schedule/inspect/response")]
+    ScheduleInspectResponse {
+        payload: Box<crate::ScheduleInspectResponsePayload>,
+    },
+    #[serde(rename = "schedule/logs/response")]
+    ScheduleLogsResponse {
+        payload: Box<crate::ScheduleLogsResponsePayload>,
+    },
+    #[serde(rename = "schedule/pause/response")]
+    SchedulePauseResponse {
+        payload: Box<crate::SchedulePauseResponsePayload>,
+    },
+    #[serde(rename = "schedule/resume/response")]
+    ScheduleResumeResponse {
+        payload: Box<crate::ScheduleResumeResponsePayload>,
+    },
+    #[serde(rename = "schedule/delete/response")]
+    ScheduleDeleteResponse {
+        payload: Box<crate::ScheduleDeleteResponsePayload>,
+    },
+    #[serde(rename = "schedule/run-once/response")]
+    ScheduleRunOnceResponse {
+        payload: Box<crate::ScheduleRunOnceResponsePayload>,
+    },
+    #[serde(rename = "schedule/update/response")]
+    ScheduleUpdateResponse {
+        payload: Box<crate::ScheduleUpdateResponsePayload>,
+    },
+    #[serde(rename = "fs.file.update")]
+    FsFileUpdate {
+        payload: Box<crate::FsFileUpdatePayload>,
     },
     #[serde(rename = "file.upload.response")]
     FileUploadResponse {
@@ -3834,6 +3940,23 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "list_provider_models_request"
                         | "list_provider_modes_request"
                         | "file_explorer_request"
+                        | "fs.file.subscribe.request"
+                        | "fs.file.unsubscribe.request"
+                        | "fs.file.write.request"
+                        | "fs.entry.create.request"
+                        | "fs.entry.rename.request"
+                        | "fs.entry.duplicate.request"
+                        | "fs.entry.delete.request"
+                        | "file_download_token_request"
+                        | "schedule/list"
+                        | "schedule/create"
+                        | "schedule/inspect"
+                        | "schedule/logs"
+                        | "schedule/pause"
+                        | "schedule/resume"
+                        | "schedule/delete"
+                        | "schedule/run-once"
+                        | "schedule/update"
                         | "file.upload.request",
                     ) => {}
                     Some(other) => return Err(WireDecodeError::unknown(other)),
@@ -4011,6 +4134,24 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "list_provider_models_response"
                     | "list_provider_modes_response"
                     | "file_explorer_response"
+                    | "fs.file.subscribe.response"
+                    | "fs.file.unsubscribe.response"
+                    | "fs.file.write.response"
+                    | "fs.entry.create.response"
+                    | "fs.entry.rename.response"
+                    | "fs.entry.duplicate.response"
+                    | "fs.entry.delete.response"
+                    | "file_download_token_response"
+                    | "schedule/list/response"
+                    | "schedule/create/response"
+                    | "schedule/inspect/response"
+                    | "schedule/logs/response"
+                    | "schedule/pause/response"
+                    | "schedule/resume/response"
+                    | "schedule/delete/response"
+                    | "schedule/run-once/response"
+                    | "schedule/update/response"
+                    | "fs.file.update"
                     | "file.upload.response",
                 ) => {}
                 Some(other) => return Err(WireDecodeError::unknown(other)),
@@ -4372,6 +4513,23 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::ListProviderModels(payload)
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FsFileSubscribe(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FsFileUnsubscribe(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FsFileWrite(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FsEntryCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FsEntryRename(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FsEntryDuplicate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FsEntryDelete(payload) => Some(&payload.request_id),
+        SessionInboundMessage::FileDownloadToken(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleLogs(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SchedulePause(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleResume(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleDelete(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleRunOnce(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ScheduleUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileUpload(payload) => Some(&payload.request_id),
     }

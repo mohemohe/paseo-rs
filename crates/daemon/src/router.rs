@@ -885,6 +885,9 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceScriptList(_)
         | SessionInboundMessage::PaseoWorktreeList(_)
         | SessionInboundMessage::WorkspaceArchiveList(_)
+        | SessionInboundMessage::FsFileSubscribe(_)
+        | SessionInboundMessage::FsFileUnsubscribe(_)
+        | SessionInboundMessage::FileDownloadToken(_)
         | SessionInboundMessage::FileExplorer(_)
         | SessionInboundMessage::CreationSubscribe(_)
         | SessionInboundMessage::ProjectIconGet(_)
@@ -896,6 +899,17 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutStatus { .. }
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
+        }
+        SessionInboundMessage::ScheduleList(_)
+        | SessionInboundMessage::ScheduleCreate(_)
+        | SessionInboundMessage::ScheduleInspect(_)
+        | SessionInboundMessage::ScheduleLogs(_)
+        | SessionInboundMessage::SchedulePause(_)
+        | SessionInboundMessage::ScheduleResume(_)
+        | SessionInboundMessage::ScheduleDelete(_)
+        | SessionInboundMessage::ScheduleRunOnce(_)
+        | SessionInboundMessage::ScheduleUpdate(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::AutomationManage])
         }
         SessionInboundMessage::WriteProjectConfig(_)
         | SessionInboundMessage::WorkspaceSetupRun(_)
@@ -915,6 +929,11 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::SetAgentModel(_)
         | SessionInboundMessage::SetAgentThinking(_)
         | SessionInboundMessage::SetAgentFeature(_)
+        | SessionInboundMessage::FsFileWrite(_)
+        | SessionInboundMessage::FsEntryCreate(_)
+        | SessionInboundMessage::FsEntryRename(_)
+        | SessionInboundMessage::FsEntryDuplicate(_)
+        | SessionInboundMessage::FsEntryDelete(_)
         | SessionInboundMessage::FileUpload(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
@@ -1104,6 +1123,23 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
         SessionInboundMessage::Diagnostics { .. } => "diagnostics.request",
         SessionInboundMessage::DirectorySuggestions(_) => "directory_suggestions_request",
+        SessionInboundMessage::FsFileSubscribe(_) => "fs.file.subscribe.request",
+        SessionInboundMessage::FsFileUnsubscribe(_) => "fs.file.unsubscribe.request",
+        SessionInboundMessage::FsFileWrite(_) => "fs.file.write.request",
+        SessionInboundMessage::FsEntryCreate(_) => "fs.entry.create.request",
+        SessionInboundMessage::FsEntryRename(_) => "fs.entry.rename.request",
+        SessionInboundMessage::FsEntryDuplicate(_) => "fs.entry.duplicate.request",
+        SessionInboundMessage::FsEntryDelete(_) => "fs.entry.delete.request",
+        SessionInboundMessage::FileDownloadToken(_) => "file_download_token_request",
+        SessionInboundMessage::ScheduleList(_) => "schedule/list",
+        SessionInboundMessage::ScheduleCreate(_) => "schedule/create",
+        SessionInboundMessage::ScheduleInspect(_) => "schedule/inspect",
+        SessionInboundMessage::ScheduleLogs(_) => "schedule/logs",
+        SessionInboundMessage::SchedulePause(_) => "schedule/pause",
+        SessionInboundMessage::ScheduleResume(_) => "schedule/resume",
+        SessionInboundMessage::ScheduleDelete(_) => "schedule/delete",
+        SessionInboundMessage::ScheduleRunOnce(_) => "schedule/run-once",
+        SessionInboundMessage::ScheduleUpdate(_) => "schedule/update",
         SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
         SessionInboundMessage::FileUpload(_) => "file.upload.request",
     }
@@ -2227,6 +2263,57 @@ fn request_handler(
             })
             .await;
         }
+        SessionInboundMessage::FsFileSubscribe(request) => {
+            crate::services::fs_watch::subscribe(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::FsFileUnsubscribe(request) => {
+            crate::services::fs_watch::unsubscribe(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::FsFileWrite(request) => {
+            crate::services::fs_entries::write(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::FsEntryCreate(request) => {
+            crate::services::fs_entries::create(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::FsEntryRename(request) => {
+            crate::services::fs_entries::rename(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::FsEntryDuplicate(request) => {
+            crate::services::fs_entries::duplicate(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::FsEntryDelete(request) => {
+            crate::services::fs_entries::delete(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::FileDownloadToken(request) => {
+            crate::services::file_download::token(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleList(request) => {
+            crate::services::schedule::list(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleCreate(request) => {
+            crate::services::schedule::create(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleInspect(request) => {
+            crate::services::schedule::inspect(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleLogs(request) => {
+            crate::services::schedule::logs(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::SchedulePause(request) => {
+            crate::services::schedule::pause(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleResume(request) => {
+            crate::services::schedule::resume(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleDelete(request) => {
+            crate::services::schedule::delete(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleRunOnce(request) => {
+            crate::services::schedule::run_once(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ScheduleUpdate(request) => {
+            crate::services::schedule::update(&ctx, &services, *request).await;
+        }
         SessionInboundMessage::FileExplorer(request) => {
             let payload =
                 crate::services::file_explorer::handle(services.paseo_home.clone(), *request).await;
@@ -2424,6 +2511,62 @@ mod subscription_ownership_tests {
 
     fn noop_release() -> SubscriptionReleaseHandle {
         Box::new(|| -> SubscriptionReleaseFuture { Box::pin(async {}) })
+    }
+
+    #[test]
+    fn explorer_and_schedule_permissions_are_scoped_per_operation() {
+        use DaemonPermission::{AutomationManage, WorkspaceRead, WorkspaceWrite};
+        for (expected, names) in [
+            (
+                WorkspaceRead,
+                &[
+                    "file_explorer_request",
+                    "fs.file.subscribe.request",
+                    "fs.file.unsubscribe.request",
+                    "file_download_token_request",
+                ][..],
+            ),
+            (
+                WorkspaceWrite,
+                &[
+                    "fs.file.write.request",
+                    "fs.entry.create.request",
+                    "fs.entry.rename.request",
+                    "fs.entry.duplicate.request",
+                    "fs.entry.delete.request",
+                ],
+            ),
+            (
+                AutomationManage,
+                &[
+                    "schedule/list",
+                    "schedule/create",
+                    "schedule/inspect",
+                    "schedule/logs",
+                    "schedule/pause",
+                    "schedule/resume",
+                    "schedule/delete",
+                    "schedule/run-once",
+                    "schedule/update",
+                ],
+            ),
+        ] {
+            for &name in names {
+                let request = serde_json::from_value::<SessionInboundMessage>(serde_json::json!({
+                    "type":name,"requestId":"r","cwd":"/","mode":"list","path":"a",
+                    "parentPath":".","kind":"file","name":"b","subscriptionId":"s",
+                    "content":"x","expectedModifiedAt":"now","scheduleId":"s","prompt":"p",
+                    "cadence":{"type":"every","everyMs":1000},"target":{"type":"agent","agentId":"00000000-0000-4000-8000-000000000001"}
+                })).unwrap();
+                assert_eq!(inbound_message_type(&request), name);
+                for permission in [WorkspaceRead, WorkspaceWrite, AutomationManage] {
+                    let ctx = test_context(true);
+                    let allowed = permission == expected;
+                    ctx.set_effective_permissions(vec![permission]);
+                    assert_eq!(ctx.allows_inbound(&request), allowed, "{name}");
+                }
+            }
+        }
     }
 
     #[test]
