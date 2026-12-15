@@ -2,6 +2,9 @@
 # Share unchanged workspace crates across worktrees; crates that read
 # CARGO_MANIFEST_DIR stay keyed to their checkout automatically.
 share_workspace_root = true
+# Store incremental state with cached results so edited crates rebuild
+# incrementally in every worktree.
+shared_incremental = true
 
 [scheduler]
 # Run test binaries under the machine-wide permit pool so parallel

@@ -50,6 +50,9 @@ debug = "line-tables-only"
 debug = false
 
 [profile.test]
+# Without LTO, mbx keeps incremental state for optimized workspace crates too,
+# so shared_incremental in .mbx.toml can reuse it across worktrees.
+lto = "off"
 
 [profile.test.package."*"]
 opt-level = 2
