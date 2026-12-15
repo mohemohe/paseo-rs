@@ -8,8 +8,7 @@
 //! `setModel`, `setThinkingOption` and `applyOptions` (`providers/claude/agent.ts`). A live
 //! Claude session takes each change through its control requests; a change Claude cannot take
 //! while running (thinking off, the default or legacy Ultracode) relaunches the session, resuming
-//! its conversation, before the next prompt. An agent without a live session only has its stored
-//! config updated, which its next launch applies.
+//! its conversation, before the next prompt. Stopped, unarchived agents load their session first.
 
 use super::*;
 use paseo_agent::{
@@ -993,22 +992,21 @@ impl ConfigTarget {
         change: RecordChange,
     ) -> Result<(), String> {
         if !actions.is_empty()
-            && let Some(commands) = self.commands.clone()
+            && let Some(commands) = &self.commands
         {
             let (respond, response) = oneshot::channel();
             let command = SessionCommand::Configure {
                 actions,
-                change: change.clone(),
+                change,
                 respond,
             };
-            if commands.send(command).await.is_ok()
-                && let Ok(result) = response.await
-            {
-                return result;
-            }
-            // The session stopped before it took the step: its next launch reads the stored
-            // config.
-            self.commands = None;
+            commands
+                .send(command)
+                .await
+                .map_err(|_| "Agent session stopped before applying config")?;
+            return response
+                .await
+                .map_err(|_| "Agent session stopped while applying config")?;
         }
         persist_record_change(self.inner.clone(), &self.agent_id, change).await
     }
@@ -1126,6 +1124,16 @@ async fn apply_agent_config(
     let Some(resolved_id) = resolution.resolved else {
         return Err(resolution.error);
     };
+    // The loader takes the lifecycle lock itself. Archived records retain their
+    // existing storage-only path and must never be resumed by a settings change.
+    if records
+        .iter()
+        .any(|record| record.id == resolved_id && record.archived_at.as_option().is_none())
+    {
+        ensure_agent_session(inner.clone(), &resolved_id)
+            .await
+            .map_err(|error| error.message)?;
+    }
     let lifecycle = agent_lifecycle_lock(inner.clone(), &resolved_id).await;
     let guard = lifecycle.lock().await;
     let result = apply_agent_config_locked(
@@ -1181,12 +1189,15 @@ async fn apply_agent_config_locked(
         options: stored_provider_options(&record),
         independent_ultracode,
     };
-    let commands = inner
-        .sessions
-        .lock()
-        .await
-        .get(agent_id)
-        .map(|handle| handle.commands.clone());
+    let commands = match live_session(&inner, agent_id).await {
+        LiveSession::Open(commands) => Some(commands),
+        _ if record.archived_at.as_option().is_some() => None,
+        _ => {
+            return Err(format!(
+                "Agent session stopped before applying config: {agent_id}"
+            ));
+        }
+    };
     // Upstream checks `activeForegroundTurnId`, which is set when a turn is dispatched; the
     // record turns `running` at that point, before Claude reports the turn started.
     let in_turn = record.last_status == paseo_core::agent_storage::AgentStatus::Running

@@ -1044,6 +1044,95 @@ async fn thinking_change_during_a_turn_applies_next_turn() {
 }
 
 #[tokio::test]
+async fn steer_keeps_claude_until_the_next_idle_send() {
+    let Some(fake) = require_fake_claude("steer_keeps_claude_until_the_next_idle_send") else {
+        return;
+    };
+    let mut fixture = Fixture::start(&fake).await;
+    let cwd = fixture.cwd();
+    let agent = fixture
+        .create_agent(json!({
+            "type": "agent.create.request",
+            "requestId": "create-interrupt-restart",
+            "config": {
+                "provider": "claude",
+                "cwd": cwd,
+                "model": "claude-opus-5-5",
+                "thinkingOptionId": "high",
+            },
+            "env": {"PASEO_FAKE_CLAUDE_SCRIPT": "interrupt-late-queue-started"},
+            "initialPrompt": "hold a turn open",
+        }))
+        .await;
+    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+    let record_dir = fixture.record_dir();
+    wait_for_user_frames(&record_dir, 1).await;
+    fixture.wait_for_status(&agent_id, "running").await;
+
+    fixture
+        .send(json!({"type": "set_agent_thinking_request", "requestId": "default", "agentId": agent_id, "thinkingOptionId": null}))
+        .await;
+    let response = fixture
+        .response("set_agent_thinking_response", "default")
+        .await;
+    assert_accepted(&response);
+    assert_eq!(
+        response["notice"]["message"],
+        "Thinking level applies next turn"
+    );
+
+    fixture
+        .send(json!({
+            "type":"send_agent_message_request", "requestId":"steer", "agentId":agent_id,
+            "text":"steered prompt", "activeTurnBehavior":"steer"
+        }))
+        .await;
+    let sent = fixture
+        .response("send_agent_message_response", "steer")
+        .await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    // The fake truncates its frame log on launch. Both prompts must reach one process.
+    let frames = wait_for_user_frames(&record_dir, 2).await;
+    assert_eq!(frames[1]["message"]["content"][0]["text"], "steered prompt");
+    assert!(
+        !recorded_argv(&record_dir)
+            .iter()
+            .any(|arg| arg.starts_with("--resume="))
+    );
+
+    fixture
+        .send(json!({"type":"cancel_agent_request","requestId":"cancel","agentId":agent_id}))
+        .await;
+    fixture.response("cancel_agent_response", "cancel").await;
+    fixture.wait_for_status(&agent_id, "idle").await;
+    fixture
+        .send(json!({
+            "type":"send_agent_message_request", "requestId":"next", "agentId":agent_id,
+            "text":"idle send"
+        }))
+        .await;
+    let sent = fixture
+        .response("send_agent_message_response", "next")
+        .await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    let argv = wait_until(|| {
+        let argv = recorded_argv(&record_dir);
+        argv.iter()
+            .any(|arg| arg.starts_with("--resume="))
+            .then_some(argv)
+    })
+    .await;
+    assert!(
+        !argv.iter().any(|arg| arg.starts_with("--effort=")),
+        "the relaunch uses Claude's default effort: {argv:?}"
+    );
+    let frames = wait_for_user_frames(&record_dir, 1).await;
+    assert_eq!(frames[0]["message"]["content"][0]["text"], "idle send");
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn interrupting_send_applies_a_pending_thinking_restart() {
     let Some(fake) = require_fake_claude("interrupting_send_applies_a_pending_thinking_restart")
     else {
