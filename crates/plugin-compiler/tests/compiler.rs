@@ -400,7 +400,7 @@ fn rejects_unknown_npm_and_node_imports() {
 }
 
 #[test]
-fn rejects_commonjs_and_dynamic_import() {
+fn rejects_commonjs_and_computed_dynamic_import() {
     let temporary = write_plugin(&[
         (
             "index.server.ts",
@@ -417,7 +417,7 @@ fn rejects_commonjs_and_dynamic_import() {
     let temporary = write_plugin(&[
         (
             "index.server.ts",
-            "export async function load() { return import('./server/value'); }\n",
+            "export async function load(path: string) { return import(path); }\n",
         ),
         ("server/value.ts", "export const value = 1;\n"),
     ]);
@@ -1107,4 +1107,235 @@ fn rejects_symlinked_entry_outside_root_before_reading_it() {
         error,
         CompileError::InvalidEntry(entry) if entry.reason.contains("outside the plugin root")
     ));
+}
+
+#[test]
+fn literal_dynamic_imports_are_runtime_dependencies() {
+    let temporary = write_plugin(&[
+        (
+            "index.server.ts",
+            "export default () => [import('./server/a'), import(`./server/b`)];",
+        ),
+        ("server/a.ts", "export const a = 1;"),
+        ("server/b.ts", "export const b = 2;"),
+    ]);
+    let graph = compile_test_plugin(&temporary).unwrap().server.unwrap();
+    for name in ["a", "b"] {
+        let target = ModuleSpecifier::Local(format!("server/{name}.ts"));
+        assert!(graph.modules.contains_key(&target));
+        assert_eq!(
+            graph
+                .entry_module()
+                .unwrap()
+                .resolved_imports
+                .get(&format!("./server/{name}")),
+            Some(&target)
+        );
+    }
+}
+
+#[test]
+fn validates_dynamic_import_targets() {
+    let missing = write_plugin(&[(
+        "index.server.ts",
+        "export default () => import('./server/missing');",
+    )]);
+    assert!(
+        matches!(compile_test_plugin(&missing), Err(CompileError::UnsupportedModule(error)) if error.kind == UnsupportedModuleKind::MissingRelative)
+    );
+    let crossed = write_plugin(&[
+        (
+            "index.client.tsx",
+            "export default () => import(`./server/value`);",
+        ),
+        ("server/value.ts", "export const value = 1;"),
+    ]);
+    assert!(matches!(
+        compile_test_plugin(&crossed),
+        Err(CompileError::BoundaryViolation(_))
+    ));
+}
+
+fn client_factory(files: &[(&str, &str)]) -> String {
+    let plugin = compile_test_plugin(&write_plugin(files)).unwrap();
+    let graph = plugin.client.unwrap();
+    let source = paseo_plugin_compiler::emit_client_bundle(&graph).unwrap();
+    assert_eq!(
+        source,
+        paseo_plugin_compiler::emit_client_bundle(&graph).unwrap()
+    );
+    assert!(source.starts_with("(function(require) {"), "{source}");
+    assert!(source.ends_with("})"));
+    assert!(!source.contains("@paseo/plugin-jsx"));
+    let allocator = oxc_allocator::Allocator::default();
+    let script =
+        oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script()).parse();
+    assert!(!script.diagnostics.has_errors(), "{:?}", script.diagnostics);
+    assert_eq!(script.program.body.len(), 1);
+    source
+}
+
+fn lowered_factory() -> String {
+    client_factory(&[
+        (
+            "index.client.ts",
+            r#"
+            export { openExternal } from "./client/web";
+            class Counter {
+                #value = 1;
+                async next() { this.#value += await Promise.resolve(1); return this.#value; }
+            }
+            async function* values() { yield await new Counter().next(); yield* [3]; }
+            export default async () => {
+                let sum = 0;
+                for await (const value of values()) sum += value;
+                return sum;
+            };
+        "#,
+        ),
+        (
+            "client/web.ts",
+            include_str!("../../cli/src/commands/plugin_templates/client/web.ts"),
+        ),
+    ])
+}
+
+#[test]
+fn lowers_client_async_syntax_and_scopes_helpers_to_factory() {
+    let compiled = compile_directory(&fixture_root(), None).unwrap();
+    let fixture =
+        paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
+    let lowered = lowered_factory();
+    for source in [&fixture, &lowered] {
+        assert!(!source.contains("@oxc-project/runtime"));
+        for token in source.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$') {
+            assert!(!matches!(token, "async" | "await"), "{source}");
+        }
+    }
+    assert!(!lowered.contains("#value"));
+    assert_eq!(lowered.matches("const __helpers =").count(), 1);
+}
+
+fn interop_factory() -> String {
+    client_factory(&[
+        (
+            "index.client.tsx",
+            r#"
+            import React, { useMemo as memo } from 'react';
+            import zod from 'zod';
+            import * as Native from 'react-native';
+            import read, { next, count as current, Box, name, bare } from './client/barrel';
+            import * as all from './client/barrel';
+            import Empty from './client/empty';
+            import Example from './client/example';
+            export { current as counter };
+            export * as state from './client/barrel';
+            export const lazy = () => import('./client/lazy');
+            export const lazyAgain = () => import(`./client/lazy.ts`);
+            export default function setup(client) {
+                const before = current;
+                next();
+                const shadow = (current) => ({current});
+                const __prequire = 'local';
+                client.addWorkspacePanel({
+                   id: 'hello', title: name, Component: () => <Native.Text>{memo(() => read())}</Native.Text>
+                });
+                client.check({ before, current, shadow: shadow(42), local: __prequire, react: React,
+                    zod, bare: bare(), live: all.renamed, box: new Box().value,
+                    empty: new Empty().value, example: new Example().value });
+                return () => next();
+            }
+        "#,
+        ),
+        (
+            "client/barrel.ts",
+            r#"
+            export * from './state';
+            export { count as renamed, default } from './state';
+            export const name = 'Counter';
+        "#,
+        ),
+        (
+            "client/state.ts",
+            r#"
+            export let count = 1;
+            export function next() { count += 1; }
+            export function bare() { return this; }
+            export class Box { value = count; }
+            export const { name } = { name: 'hidden' };
+            export default () => count;
+        "#,
+        ),
+        ("client/empty.ts", "export default class { value = 3; }"),
+        (
+            "client/example.ts",
+            "export default class Example { value = 4; }",
+        ),
+        (
+            "client/lazy.ts",
+            r#"
+            globalThis.lazyRuns ??= 0;
+            globalThis.lazyRuns++;
+            export default function() { return globalThis.lazyRuns; }
+        "#,
+        ),
+    ])
+}
+
+#[test]
+fn emits_script_with_resolved_paths_getters_and_lazy_imports() {
+    let source = interop_factory();
+    assert!(source.contains("react/jsx-runtime"));
+    assert!(source.contains("client/lazy.ts"));
+    assert!(!source.contains("import("));
+    assert!(source.contains("Promise.resolve().then("));
+    assert!(!source.contains("??="));
+    assert!(source.contains("this.value = 3;"));
+    for name in [
+        "default", "count", "next", "Box", "name", "renamed", "counter", "state",
+    ] {
+        assert!(
+            source.contains(&format!("\"{name}\", () =>")),
+            "{name}: {source}"
+        );
+    }
+}
+
+#[test]
+fn default_reexports_and_automatic_jsx_fallback_use_host_modules() {
+    let source = client_factory(&[
+        (
+            "index.client.tsx",
+            "export { default } from './client/view';",
+        ),
+        (
+            "client/view.tsx",
+            r#"
+            import { Text } from 'react-native';
+            import { Fragment } from 'react/jsx-runtime';
+            import { Markdown } from '@getpaseo/plugin/client/react-native';
+            export default (props) => <Fragment><Text {...props} key="a"/><Markdown/></Fragment>;
+        "#,
+        ),
+    ]);
+    assert!(source.contains("\"react\""));
+    assert!(source.contains("\"react/jsx-runtime\""));
+    assert!(source.contains("\"@getpaseo/plugin/client/react-native\""));
+    assert!(source.contains("\"client/view.tsx\""));
+}
+
+#[test]
+#[ignore = "requires Node.js on PATH"]
+fn node_evaluates_client_factories() {
+    let compiled = compile_directory(&fixture_root(), None).unwrap();
+    let fixture =
+        paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
+    let status = std::process::Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/client_factory.cjs"))
+        .arg(interop_factory())
+        .arg(fixture)
+        .arg(lowered_factory())
+        .status()
+        .expect("start Node.js");
+    assert!(status.success());
 }

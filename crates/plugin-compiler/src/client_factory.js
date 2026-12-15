@@ -1,0 +1,35 @@
+const __modules = Object.create(null);
+const __cache = Object.create(null);
+
+function __require(path) {
+    const init = __modules[path];
+    if (!init) return require(path);
+    if (__cache[path]) return __cache[path].exports;
+    const mod = { exports: {} };
+    __cache[path] = mod;
+    Object.defineProperty(mod.exports, "__esModule", { value: true });
+    init(mod, mod.exports, __require);
+    return mod.exports;
+}
+
+function __export(target, key, get) {
+    Object.defineProperty(target, key, { enumerable: true, get });
+}
+function __reExport(target, source) {
+    // Give each lazy getter its own key binding even on Hermes.
+    Object.getOwnPropertyNames(source).forEach(key => {
+        if (key !== "default" && !Object.prototype.hasOwnProperty.call(target, key)) {
+            __export(target, key, () => source[key]);
+        }
+    });
+    return target;
+}
+function __toESM(mod) {
+    if (mod && mod.__esModule) return mod;
+    const ns = { default: mod };
+    return mod == null ? ns : __reExport(ns, mod);
+}
+__require.export = __export;
+__require.star = __reExport;
+__require.esm = __toESM;
+__require.dynamic = path => Promise.resolve().then(() => __toESM(__require(path)));
