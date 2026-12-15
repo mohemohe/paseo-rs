@@ -139,9 +139,16 @@ pub(crate) fn finish_workspace_pin(state: &mut State, workspace_id: &str, error:
     }
 }
 
-/// The project the top "新しいワークスペース" row creates in: the selected workspace's project,
-/// else the first project the sidebar lists.
+fn added_project(state: &State) -> Option<&ProjectInfo> {
+    let id = state.selected_project.as_ref()?;
+    state.projects.iter().find(|p| p.id == *id)
+}
+
+/// Prefer the just-added project until the user selects a workspace.
 pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
+    if let Some(project) = added_project(state) {
+        return Some(project.clone());
+    }
     if let Some(workspace) = state.selected_workspace() {
         return Some(project_of(workspace));
     }
@@ -179,9 +186,10 @@ pub(crate) fn new_workspace(state: &mut State) {
     if state.creating_workspace.is_some() {
         return;
     }
-    if state
-        .selected_workspace()
-        .is_some_and(|ws| ws.kind == WorkspaceKind::Worktree)
+    if added_project(state).is_none()
+        && state
+            .selected_workspace()
+            .is_some_and(|ws| ws.kind == WorkspaceKind::Worktree)
     {
         crate::composer::open_workspace_form(state);
         return;
@@ -192,10 +200,7 @@ pub(crate) fn new_workspace(state: &mut State) {
     }
 }
 
-/// The footer's and 検索's "プロジェクトを追加": asks for a folder (AppleScript `choose
-/// folder`, as the desktop has no native folder picker) and creates a directory workspace
-/// there (`workspace.create.request` without a project id), which registers the folder as a
-/// project on the host. Upstream adds the project alone with `project.add.request`.
+/// Open the host's Add project flow without creating a workspace.
 pub(crate) fn add_project(state: &mut State) {
     state.row_menu = None;
     state.open_menu = None;
@@ -205,47 +210,14 @@ pub(crate) fn add_project(state: &mut State) {
             .push(MockOutgoingAction::AddProjectRequested);
         return;
     }
-    if state.creating_workspace.is_some() {
+    if state.creating_workspace.is_some() || state.add_project_dialog.is_some() {
         return;
     }
-    let Some(commands) = state
-        .bridge_commands
-        .clone()
-        .filter(|_| state.is_connected())
-    else {
+    if !state.is_connected() || state.bridge_commands.is_none() {
         bridge_unavailable(state, "プロジェクトを追加できません");
         return;
-    };
-    std::thread::spawn(move || {
-        // A cancelled chooser adds nothing; the creation's outcome arrives as a bridge event.
-        if let Some(path) = choose_folder("プロジェクトを追加") {
-            let _ = commands.send(BridgeCommand::CreateWorkspace {
-                project_id: None,
-                path,
-            });
-        }
-    });
-}
-
-/// The folder the user picked in macOS's standard folder chooser, or `None` when cancelled.
-fn choose_folder(prompt: &str) -> Option<String> {
-    let script = format!(
-        "POSIX path of (choose folder with prompt \"{}\")",
-        prompt.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    let output = std::process::Command::new("osascript")
-        .args(["-e", &script])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let path = match path.strip_suffix('/') {
-        Some(trimmed) if !trimmed.is_empty() => trimmed.to_owned(),
-        _ => path,
-    };
-    (!path.is_empty()).then_some(path)
+    crate::view::add_project::open(state);
 }
 
 /// Upstream's new-workspace flow with its default "local" isolation: a directory workspace in
@@ -394,6 +366,10 @@ pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
+    crate::view::add_project::poll(state, tx) | poll_history_requests(state, tx)
+}
+
+fn poll_history_requests(state: &mut State, tx: &mut Tx) -> bool {
     // A refresh may produce no directory push when the sidebar stays unchanged.
     let mut expired = false;
     if let Some(open) = &state.history_controls.reopening {

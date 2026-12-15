@@ -1156,6 +1156,8 @@ pub struct State {
     pub usage_error: Option<String>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
+    pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
+    pub(crate) selected_project: Option<String>,
     pub(crate) commit_dialog: Option<crate::commit::DialogState>,
     pub(crate) commit_message: TextEdit,
     /// Editors the header's open-in-editor menu offers.
@@ -1480,6 +1482,8 @@ impl Default for State {
             usage_reports: mock_usage_reports(),
             usage_error: None,
             git_actions: BTreeMap::new(),
+            add_project_dialog: None,
+            selected_project: None,
             commit_dialog: None,
             commit_message: TextEdit::new(""),
             editors: mock_editors(),
@@ -2874,6 +2878,7 @@ fn entry(
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.selected_project = None;
         state.layout.explicit = true;
         if workspace_id == state.selected_workspace {
             state.visit_workspace();
@@ -2903,6 +2908,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists && !state.pending_archives.contains_key(agent_id) {
+        state.selected_project = None;
         state.compose.pending_selection = None;
         // An explicit history selection can open a background agent.
         let tabs = state

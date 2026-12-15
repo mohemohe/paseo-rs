@@ -502,4 +502,5 @@ pub(crate) static SCENES: SceneTable = &[
     ("sidebar-selection", sidebar_selection),
     ("archive-confirm", archive_confirm),
     ("commit-dialog", commit_dialog),
+    ("add-project", crate::view::add_project::scene),
 ];

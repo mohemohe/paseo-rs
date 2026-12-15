@@ -63,6 +63,8 @@ use crate::timeline::{
     UnknownDetail, UnknownValue,
 };
 
+mod add_project;
+pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
 mod workspace_actions;
@@ -280,6 +282,10 @@ pub enum BridgeCommand {
     /// A row action on the events connection, correlated independently of other requests.
     WorkspaceAction(WorkspaceAction),
     WatchProjectHeaders(ProjectReply<ProjectHeaders>),
+    AddProject {
+        action: AddProjectAction,
+        reply: ProjectReply<Result<AddProjectResult, String>>,
+    },
     ProjectAction {
         project_id: String,
         action: ProjectAction,
@@ -433,6 +439,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
+            Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
@@ -2461,6 +2468,10 @@ fn drain_disconnected_commands(
                 };
                 emit(events, waker, event);
             }
+            Ok(BridgeCommand::AddProject { reply, .. }) => {
+                reply.send(Err("ホストが接続されていません".into()));
+                waker();
+            }
             Ok(BridgeCommand::Branch(query)) => {
                 query.reject("ホストが接続されていません");
                 waker();
@@ -3068,6 +3079,14 @@ async fn run_connected(
                             }
                             continue 'connected;
                         }
+                        if sidebar.finish_add_project(&message, |project| {
+                            // Apply the response even if the project.update push has not arrived yet.
+                            directory.projects.insert(project.project_id.clone(), project.clone());
+                            emit_projects(&mut directory, events, waker);
+                        }) {
+                            waker();
+                            continue 'connected;
+                        }
                         if sidebar.finish_project_action(&message) {
                             continue 'connected;
                         }
@@ -3130,7 +3149,7 @@ async fn run_connected(
                             )));
                         }
                     }
-                    Err(ref error) if sidebar.reject_project_remove(error) => {}
+                    Err(ref error) if sidebar.reject_project_request(error) => waker(),
                     Err(error) => match track_requests.rejection(error).or_else(|error| sidebar_rejection(&mut sidebar, error)) {
                         Ok(event) => {
                             if matches!(event, BridgeEvent::UsageFailed { .. }) {
@@ -3826,6 +3845,15 @@ async fn run_connected(
                                 ..Default::default()
                             }));
                             publish_headers(&mut directory, waker);
+                        }
+                        Ok(BridgeCommand::AddProject { action, reply }) => {
+                            let Some(message) = sidebar.add_project_request(action, reply) else {
+                                waker();
+                                continue;
+                            };
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                         }
                         Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
                             let message = sidebar.project_request(project_id, action, reply);

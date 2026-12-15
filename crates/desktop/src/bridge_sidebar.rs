@@ -36,7 +36,10 @@ use paseo_protocol::{
     SessionOutboundMessage, SortDirection,
 };
 
-use crate::bridge::{BridgeEvent, HistoryQuery, LabelSubscription, WorkspaceAction};
+use crate::bridge::{
+    AddProjectAction, AddProjectResult, BridgeEvent, HistoryQuery, LabelSubscription, ProjectReply,
+    WorkspaceAction,
+};
 
 use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
@@ -249,6 +252,7 @@ pub(crate) struct SidebarRequests {
     pub(crate) labels: Option<LabelSubscription>,
     pending: BTreeMap<String, Pending>,
     project_actions: BTreeMap<String, PendingProjectAction>,
+    add_projects: BTreeMap<String, ProjectReply<Result<AddProjectResult, String>>>,
     project_removals: BTreeMap<String, ProjectRemoval>,
     // Keep only the latest header read per cwd, separate from archive preflights.
     checkout_reads: BTreeMap<String, String>,
@@ -274,6 +278,38 @@ struct PendingProjectAction {
 }
 
 impl SidebarRequests {
+    pub(crate) fn add_project_request(
+        &mut self,
+        action: AddProjectAction,
+        reply: ProjectReply<Result<AddProjectResult, String>>,
+    ) -> Option<SessionInboundMessage> {
+        let id = new_request_id();
+        match action.request(&id) {
+            Ok(request) => {
+                self.add_projects.insert(id, reply);
+                Some(request)
+            }
+            Err(error) => {
+                reply.send(Err(error));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn finish_add_project(
+        &mut self,
+        message: &SessionOutboundMessage,
+        register: impl FnOnce(&WorkspaceProjectDescriptor),
+    ) -> bool {
+        let Some(id) = AddProjectResult::response_id(message) else {
+            return false;
+        };
+        if let Some(reply) = self.add_projects.remove(id) {
+            reply.send(AddProjectResult::response(message, register));
+        }
+        true
+    }
+
     pub(crate) fn project_request(
         &mut self,
         project_id: String,
@@ -342,7 +378,7 @@ impl SidebarRequests {
         request
     }
 
-    pub(crate) fn reject_project_remove(&mut self, error: &paseo_client::ClientError) -> bool {
+    pub(crate) fn reject_project_request(&mut self, error: &paseo_client::ClientError) -> bool {
         use paseo_client::ClientError;
         let (ClientError::Rpc {
             request_id,
@@ -357,6 +393,10 @@ impl SidebarRequests {
         else {
             return false;
         };
+        if let Some(reply) = self.add_projects.remove(request_id) {
+            reply.send(Err(message.clone()));
+            return true;
+        }
         if let Some(target) = self.project_actions.remove(request_id) {
             target.reply.send(Err(message.clone()));
             return true;
