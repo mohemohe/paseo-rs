@@ -123,6 +123,26 @@ fn invalid_path_reports_error_without_creating_config() {
 }
 
 #[test]
+fn invalid_listen_is_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = cli_command(dir.path())
+        .args([
+            "config",
+            "set",
+            "daemon.listen",
+            "127.0.0.1:70000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let data: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(data["error"]["code"], "UNKNOWN_ERROR");
+    assert!(data["error"]["message"].as_str().unwrap().contains("70000"));
+    assert!(!dir.path().join("config.json").exists());
+}
+
+#[test]
 fn explicit_reload_requires_a_running_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let output = cli_command(dir.path())
@@ -133,6 +153,21 @@ fn explicit_reload_requires_a_running_daemon() {
     let data: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(data["error"]["code"], "DAEMON_NOT_RUNNING");
     assert!(!dir.path().join("config.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_save_on_empty_home_applies_usage_without_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start_test_daemon(&dir).await;
+    assert!(!dir.path().join("config.json").exists());
+    let usage = "daemon.usage.enabled";
+    assert_eq!(
+        structured(dir.path(), &["set", usage, "false"]),
+        json!({
+            "action":"saved","appliedPaths":[usage],"restartRequiredPaths":[],"overrideControlledPaths":[]
+        })
+    );
+    shutdown_test_daemon(daemon).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -162,6 +197,7 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(data.get("restartCommand").is_none());
     for field in [
         "appliedPaths",
         "restartRequiredPaths",
@@ -175,6 +211,52 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
             "action":"saved","appliedPaths":[],"restartRequiredPaths":["daemon.listen"],"overrideControlledPaths":[]
         })
     );
+    let check_hint = |mut command: Command, key: &str, hint: &str| {
+        command.arg("reload");
+        let human = command.output().unwrap();
+        assert!(human.status.success(), "{human:?}");
+        assert!(
+            String::from_utf8_lossy(&human.stdout).contains(hint),
+            "{human:?}"
+        );
+        let output = command.arg("--json").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data[key], hint, "{data}");
+        assert_eq!(
+            data.get("restartCommand").is_some(),
+            key == "restartCommand"
+        );
+    };
+    let quoted = json!(home.to_string_lossy());
+    check_hint(
+        cli_command(home),
+        "restartCommand",
+        &format!("paseo-rs daemon stop --home {quoted} && paseo-rs daemon start --home {quoted}"),
+    );
+    let mut remote = Command::new(binary::paseo_rs());
+    remote
+        .env("PASEO_HOME", home)
+        .env_remove("PASEO_HOST")
+        .arg("--host")
+        .arg(daemon.local_addr().to_string())
+        .arg("daemon");
+    check_hint(
+        remote,
+        "message",
+        "The daemon must be restarted by its owner.",
+    );
+
+    let pid = home.join("paseo.pid");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&pid).unwrap()).unwrap();
+    record["desktopManaged"] = json!(true);
+    std::fs::write(pid, record.to_string()).unwrap();
+    check_hint(
+        cli_command(home),
+        "message",
+        "Quit and reopen the Paseo.rs app to restart the daemon.",
+    );
+
     std::fs::write(file, "{").unwrap();
     let failed = cli_command(home)
         .args(["reload", "--json"])

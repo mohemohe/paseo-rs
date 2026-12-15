@@ -155,9 +155,20 @@ fn invalid_format_and_json_override() {
     );
 
     let forced = cli(&home, &["--json", "--format", "bogus", "daemon", "status"]);
+    assert_eq!(forced.status.code(), Some(0));
+    assert!(!stderr_text(&forced).contains("INVALID_FORMAT"));
+    let status: Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(status["localDaemon"], "stopped");
+
+    let forced = cli(
+        &home,
+        &["--json", "--format", "bogus", "agent", "wait", "id"],
+    );
     assert_eq!(forced.status.code(), Some(1));
+    assert!(forced.stdout.is_empty());
     assert!(!stderr_text(&forced).contains("INVALID_FORMAT"));
     let error: Value = serde_json::from_slice(&forced.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "DAEMON_NOT_RUNNING");
     assert!(
         error["error"]["message"]
             .as_str()

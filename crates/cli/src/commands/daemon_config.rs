@@ -181,17 +181,30 @@ async fn apply_saved(home: &Path) -> Result<Value, CliError> {
 }
 
 pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
-    let target = match select_daemon_target(global, false)? {
-        DaemonTarget::Instance { home } => format!("--home {}", json!(home.to_string_lossy())),
-        DaemonTarget::Endpoint { host } => format!("--host {}", json!(host)),
-    };
+    let target = select_daemon_target(global, false)?;
     let id = new_request_id();
     let payload = reload_payload(
         super::daemon_request(global, daemon_config_reload_request(&id), &id).await?,
     )?;
-    let restart = format!("paseo-rs daemon restart {target}");
     let mut data = paths(&payload);
-    data["restartCommand"] = json!(restart);
+    if !payload.restart_required_paths.is_empty() {
+        match target {
+            DaemonTarget::Endpoint { .. } => {
+                data["message"] = json!("The daemon must be restarted by its owner.");
+            }
+            DaemonTarget::Instance { home } => {
+                if read_running_lock(&home)?.desktop_managed == Some(true) {
+                    data["message"] =
+                        json!("Quit and reopen the Paseo.rs app to restart the daemon.");
+                } else {
+                    let home = json!(home.to_string_lossy());
+                    data["restartCommand"] = json!(format!(
+                        "paseo-rs daemon stop --home {home} && paseo-rs daemon start --home {home}"
+                    ));
+                }
+            }
+        }
+    }
     print_output(&data, QuietId::Values(vec!["daemon-config".into()]), || {
         println!("Configuration reloaded.");
         if !payload.restart_required_paths.is_empty() {
@@ -199,7 +212,11 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
             for path in &payload.restart_required_paths {
                 println!("  {path}");
             }
-            println!("\nRun: {restart}");
+            if let Some(command) = data["restartCommand"].as_str() {
+                println!("\nRun: {command}");
+            } else if let Some(message) = data["message"].as_str() {
+                println!("\n{message}");
+            }
         }
         if !payload.override_controlled_paths.is_empty() {
             println!("\nWarning: These settings are controlled by daemon launch overrides:");
