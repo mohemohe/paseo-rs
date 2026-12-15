@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use paseo_agent::ObservedUsageWindow;
@@ -25,7 +25,7 @@ use paseo_protocol::{
     UsageWindow,
 };
 use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use super::events::EventSources;
 use crate::integrations::{ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, sha256_hex};
@@ -118,6 +118,7 @@ struct UsageInner {
     events: Arc<EventSources>,
     state: Mutex<UsageState>,
     fetch_lock: AsyncMutex<()>,
+    observations: OnceLock<mpsc::UnboundedSender<Vec<ObservedUsageWindow>>>,
 }
 
 #[derive(Clone)]
@@ -161,6 +162,7 @@ impl UsageService {
                 events,
                 state: Mutex::new(UsageState::default()),
                 fetch_lock: AsyncMutex::new(()),
+                observations: OnceLock::new(),
             }),
         }
     }
@@ -250,8 +252,26 @@ impl UsageService {
             .flatten()
     }
 
+    // One FIFO consumer can wait for a refresh without blocking the agent monitor.
+    pub(crate) fn enqueue_observation(&self, windows: &[ObservedUsageWindow]) {
+        let sender = self.inner.observations.get_or_init(|| {
+            let (sender, mut receiver) = mpsc::unbounded_channel::<Vec<ObservedUsageWindow>>();
+            let service = Arc::downgrade(&self.inner);
+            tokio::spawn(async move {
+                while let Some(windows) = receiver.recv().await {
+                    let Some(inner) = service.upgrade() else {
+                        break;
+                    };
+                    UsageService { inner }.observe_usage(&windows).await;
+                }
+            });
+            sender
+        });
+        let _ = sender.send(windows.to_vec());
+    }
+
     /// Verify the daemon-scoped session offline, without consulting locator history.
-    pub(crate) async fn observe_usage(&self, windows: &[ObservedUsageWindow]) {
+    async fn observe_usage(&self, windows: &[ObservedUsageWindow]) {
         if windows.is_empty() || !self.is_enabled() {
             return;
         }
@@ -340,9 +360,22 @@ impl UsageService {
 
         let fetched_at = iso8601_utc_from_unix_ms(unix_time_ms());
         let report = match discovered {
-            Some((_, true)) => error_report(ACCOUNT_CHANGED.into()),
-            Some((credentials, false)) => self.fetch_usage(login, &credentials).await,
+            Some((_, true)) => Err(ACCOUNT_CHANGED),
+            Some((credentials, false)) => Ok(self.fetch_usage(login, &credentials).await),
             None => self.refresh_login(login).await,
+        };
+        // Login validation belongs to this request, not the account's usage history.
+        let report = match report {
+            Ok(report) => report,
+            Err(message) => {
+                return failed_entry(
+                    &login.id,
+                    &login.account,
+                    fetched_at,
+                    error_report(message.into()),
+                    self.state().successful.get(&login.cache_key).cloned(),
+                );
+            }
         };
         let completed_ms = unix_time_ms();
         let completed_at = iso8601_utc_from_unix_ms(completed_ms);
@@ -482,35 +515,33 @@ impl UsageService {
             .await;
     }
 
-    async fn refresh_login(&self, login: &Login) -> UsageEntryReport {
+    async fn refresh_login(&self, login: &Login) -> Result<UsageEntryReport, &'static str> {
         let Some(credentials) = self.read_credentials().await else {
-            return error_report("Claude login store no longer exists".into());
+            return Err("Claude login store no longer exists");
         };
         if sha256_hex(canonical_json(&credentials.route).as_bytes()) != login.login_key {
-            return error_report(ACCOUNT_CHANGED.into());
+            return Err(ACCOUNT_CHANGED);
         }
         let now = unix_time_ms();
-        if credentials.expires_at_ms.is_none_or(|at| at > now) {
-            if let Some(expected) = &login.identity {
-                let local = local_key(&credentials);
-                if local.as_ref().is_some_and(|key| key != expected) {
-                    return error_report(ACCOUNT_CHANGED.into());
-                }
-                let profile = self
-                    .read_profile(&login.login_key, &credentials.access_token, now)
-                    .await;
-                if profile.as_ref().is_some_and(|p| &p.key != expected)
-                    || (local.is_none()
-                        && profile.is_none()
-                        && sha256_hex(credentials.access_token.as_bytes()) != login.token_hash)
-                {
-                    return error_report(ACCOUNT_CHANGED.into());
-                }
-            } else if sha256_hex(credentials.access_token.as_bytes()) != login.token_hash {
-                return error_report(ACCOUNT_CHANGED.into());
+        if credentials.expires_at_ms.is_none_or(|at| at > now)
+            && let Some(expected) = &login.identity
+        {
+            let local = local_key(&credentials);
+            if local.as_ref().is_some_and(|key| key != expected) {
+                return Err(ACCOUNT_CHANGED);
+            }
+            let profile = self
+                .read_profile(&login.login_key, &credentials.access_token, now)
+                .await;
+            if profile.as_ref().is_some_and(|p| &p.key != expected)
+                || (local.is_none()
+                    && profile.is_none()
+                    && sha256_hex(credentials.access_token.as_bytes()) != login.token_hash)
+            {
+                return Err(ACCOUNT_CHANGED);
             }
         }
-        self.fetch_usage(login, &credentials).await
+        Ok(self.fetch_usage(login, &credentials).await)
     }
 
     /// Upstream `fetchUsage` for a Claude login.

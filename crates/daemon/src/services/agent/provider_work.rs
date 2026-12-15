@@ -100,7 +100,7 @@ pub(super) async fn forward_usage(
     let Some(usage) = inner.upgrade().and_then(|inner| inner.usage.clone()) else {
         return;
     };
-    usage.observe_usage(windows).await;
+    usage.enqueue_observation(windows);
 }
 
 pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: AgentStreamEvent) {

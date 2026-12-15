@@ -24,6 +24,8 @@ struct Backend {
     scenario: AtomicUsize,
     reads: AtomicUsize,
     fetches: AtomicUsize,
+    started: tokio::sync::Notify,
+    gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl ClaudeUsageBackend for Backend {
@@ -56,6 +58,11 @@ impl ClaudeUsageBackend for Backend {
             "profile" => json!({"account":{"email":"test@example.org"}}),
             "usage" => {
                 self.fetches.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = self.gate.lock().unwrap().take() {
+                    self.started.notify_one();
+                    gate.recv_timeout(Duration::from_secs(10))
+                        .expect("turn stalled during refresh");
+                }
                 json!({"five_hour":{"utilization":12},"seven_day":{"utilization":25}})
             }
             _ => panic!("unexpected endpoint {path}"),
@@ -146,23 +153,7 @@ async fn exercise_usage() {
     )
     .await
     .unwrap();
-    let (mut socket, _) = connect_async(format!("ws://{}/ws", daemon.local_addr()))
-        .await
-        .unwrap();
-    socket
-        .send(Message::text(
-            json!({
-                "type":"hello","protocolVersion":1,"clientType":"cli","clientId":"usage-test",
-                "capabilities":{"owned_subscriptions":true}
-            })
-            .to_string(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        next(&mut socket).await["payload"]["features"]["usageReportUpdates"],
-        true
-    );
+    let mut socket = connect(daemon.local_addr(), "usage-test").await;
 
     let report_id = "claude:acct.org";
     assert!(
@@ -222,6 +213,13 @@ async fn exercise_usage() {
     assert_eq!(list(&mut socket, json!({}), None).await, reports);
     assert_eq!(backend.fetches.load(Ordering::SeqCst), 1);
 
+    // Hold the HTTP refresh on a separate session until the agent finishes.
+    let mut other = connect(daemon.local_addr(), "usage-refresh").await;
+    let (release, gate) = std::sync::mpsc::channel();
+    *backend.gate.lock().unwrap() = Some(gate);
+    let refresh =
+        tokio::spawn(async move { list(&mut other, json!({"forceRefresh":true}), None).await });
+    backend.started.notified().await;
     let reads = backend.reads.load(Ordering::SeqCst);
     send(
         &mut socket,
@@ -246,9 +244,8 @@ async fn exercise_usage() {
     // The provider may emit the observation before the send acknowledgement.
     let mut accepted = false;
     let mut completed = false;
-    let mut changed = None;
-    while !accepted || !completed || changed.is_none() {
-        let mut msg = next(&mut socket).await;
+    while !accepted || !completed {
+        let msg = next(&mut socket).await;
         if msg["type"] == "send_agent_message_response" {
             assert_eq!(msg["payload"]["accepted"], true, "{msg}");
             accepted = true;
@@ -257,11 +254,19 @@ async fn exercise_usage() {
             && msg["payload"]["event"]["type"] == "turn_completed"
         {
             completed = true;
-        } else if msg["type"] == "status" && msg["payload"]["status"] == "usage_report_changed" {
-            changed = Some(msg["payload"]["report"].take());
         }
     }
-    let changed = changed.unwrap();
+    release.send(()).expect("refresh must still be blocked");
+    assert_eq!(
+        refresh.await.unwrap()[0]["report"]["windows"][0]["usedPct"],
+        12.0
+    );
+    let changed = loop {
+        let mut msg = next(&mut socket).await;
+        if msg["type"] == "status" && msg["payload"]["status"] == "usage_report_changed" {
+            break msg["payload"]["report"].take();
+        }
+    };
     assert_eq!(changed["id"], report_id);
     let windows = &changed["report"]["windows"];
     assert_eq!(windows[0]["id"], "five_hour");
@@ -270,7 +275,7 @@ async fn exercise_usage() {
     assert_eq!(windows[1], reports[0]["report"]["windows"][1]);
     let selector = json!({"reportIds":["unknown",report_id,report_id]});
     assert_eq!(list(&mut socket, selector, None).await, vec![changed]);
-    assert_eq!(backend.fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.fetches.load(Ordering::SeqCst), 2);
     assert_eq!(backend.reads.load(Ordering::SeqCst), reads + 1);
     backend.scenario.store(1, Ordering::SeqCst);
     let refreshed = list(
@@ -280,25 +285,57 @@ async fn exercise_usage() {
     )
     .await;
     assert_eq!(refreshed[0]["report"]["windows"][0]["usedPct"], 12.0);
-    assert_eq!(backend.fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.fetches.load(Ordering::SeqCst), 3);
     let mismatch = "This Claude login now belongs to a different account. Refresh the usage list.";
     backend.scenario.store(2, Ordering::SeqCst);
     let selected = json!({"reportIds":[report_id],"forceRefresh":true});
     let switched = list(&mut socket, selected.clone(), None).await;
     assert_eq!(switched[0]["report"]["error"], mismatch);
+    backend.scenario.store(1, Ordering::SeqCst);
+    assert_eq!(list(&mut socket, json!({}), None).await, refreshed);
     backend.scenario.store(3, Ordering::SeqCst);
     let contradicted = list(&mut socket, json!({}), None).await;
     assert_eq!(contradicted[0]["report"]["error"], mismatch);
     backend.scenario.store(0, Ordering::SeqCst);
-    let restored = list(&mut socket, json!({"forceRefresh":true}), None).await;
+    let restored = list(&mut socket, json!({}), None).await;
+    assert_eq!(restored[0]["report"]["windows"][0]["usedPct"], 12.0);
     assert_eq!(restored[0]["id"], report_id);
     backend.scenario.store(4, Ordering::SeqCst);
     let expired = list(&mut socket, json!({}), None).await;
     assert_ne!(expired[0]["id"], report_id);
     assert_eq!(expired[0]["report"]["problem"]["kind"], "expired");
     assert_eq!(backend.fetches.load(Ordering::SeqCst), 3);
+    backend.scenario.store(0, Ordering::SeqCst);
+    let renewed = list(
+        &mut socket,
+        json!({"reportIds":[expired[0]["id"]],"forceRefresh":true}),
+        None,
+    )
+    .await;
+    assert_eq!(renewed[0]["id"], expired[0]["id"]);
+    assert_eq!(renewed[0]["report"]["windows"][0]["usedPct"], 12.0);
     backend.scenario.store(5, Ordering::SeqCst);
     assert!(list(&mut socket, json!({}), None).await.is_empty());
     assert!(list(&mut socket, selected, None).await.is_empty());
     daemon.shutdown().await.unwrap();
+}
+
+async fn connect(address: std::net::SocketAddr, client_id: &str) -> Socket {
+    let (mut socket, _) = connect_async(format!("ws://{}/ws", address)).await.unwrap();
+    socket
+        .send(Message::text(
+            json!({
+                "type":"hello","protocolVersion":1,"clientType":"cli","clientId":client_id,
+                "capabilities":{"owned_subscriptions":true}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut socket).await["payload"]["features"]["usageReportUpdates"],
+        true
+    );
+
+    socket
 }
