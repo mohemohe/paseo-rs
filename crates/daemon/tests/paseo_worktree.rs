@@ -235,6 +235,36 @@ async fn custom_root_runs_setup_and_teardown_before_removal() {
 }
 
 #[tokio::test]
+async fn malformed_config_archives_workspace_but_keeps_clean_worktree() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = repository(json!({}));
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let workspace = create(&mut client, repo.path(), "malformed").await;
+    let path = Path::new(workspace["workspaceDirectory"].as_str().unwrap());
+    fs::write(path.join("paseo.json"), "{").unwrap();
+    git(path, &["commit", "-am", "Malformed config"]);
+    assert_eq!(git(path, &["status", "--porcelain"]), "");
+
+    let reply = client
+        .request(
+            json!({"type":"archive_workspace_request","workspaceId":workspace["id"]}),
+            "archive_workspace_response",
+        )
+        .await;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(reply["archivedAt"].is_string(), "{reply}");
+    assert_eq!(reply["removedDirectory"], false, "{reply}");
+    assert_eq!(reply["directoryLeftBehind"]["path"], json!(path), "{reply}");
+    assert!(
+        reply["directoryLeftBehind"]["reason"].is_string(),
+        "{reply}"
+    );
+    assert!(path.is_dir());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_teardown_keeps_directory_even_when_forced() {
     let home = tempfile::tempdir().unwrap();
     let repo = repository(json!({

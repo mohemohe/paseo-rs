@@ -77,10 +77,14 @@ impl WorkspaceService {
         Ok(descriptor)
     }
 
-    async fn open_directory(&self, cwd: String) -> Result<WorkspaceDescriptor, String> {
-        let _guard = self.inner.operation_lock.lock().await;
+    async fn open_directory(
+        &self,
+        ctx: &SessionContext,
+        cwd: String,
+    ) -> Result<WorkspaceDescriptor, String> {
+        let provisioning = self.inner.operation_lock.lock().await;
         let inner = self.inner.clone();
-        let id = spawn_blocking(move || {
+        let (id, recover) = spawn_blocking(move || {
             let existing = inner
                 .workspaces
                 .list_all()
@@ -96,7 +100,7 @@ impl WorkspaceService {
                 });
             if let Some(workspace) = existing {
                 if workspace.archived_at.as_option().is_none() {
-                    return Ok(workspace.workspace_id);
+                    return Ok((workspace.workspace_id, false));
                 }
                 if inner
                     .projects
@@ -104,11 +108,7 @@ impl WorkspaceService {
                     .map_err(|e| e.to_string())?
                     .is_some_and(|project| project.archived_at.as_option().is_none())
                 {
-                    inner
-                        .workspaces
-                        .unarchive(&workspace.workspace_id)
-                        .map_err(|e| e.to_string())?;
-                    return Ok(workspace.workspace_id);
+                    return Ok((workspace.workspace_id, true));
                 }
             }
             provision_directory_workspace(
@@ -123,11 +123,14 @@ impl WorkspaceService {
                 },
                 &generate_workspace_id(),
             )
-            .map(|(workspace, _)| workspace.workspace_id)
+            .map(|(workspace, _)| (workspace.workspace_id, false))
             .map_err(|e| e.message)
         })
         .await
         .map_err(|e| e.to_string())??;
+        if recover {
+            self.recover(ctx.connection_id(), id.clone()).await?;
+        }
         let mut descriptor = self
             .update_publisher()
             .describe(&id)
@@ -135,6 +138,12 @@ impl WorkspaceService {
             .map_err(|e| e.to_string())?
             .ok_or("Workspace not found")?;
         runtime::warm_descriptor(&self.inner.git, &mut descriptor).await;
+        drop(provisioning);
+        // Recovery already published the workspace and its restored agents.
+        if !recover {
+            let _guard = self.inner.publication_lock.lock().await;
+            broadcast_created(&self.inner, ctx, &descriptor).await;
+        }
         Ok(descriptor)
     }
 
@@ -144,12 +153,8 @@ impl WorkspaceService {
         request: OpenProjectRequestPayload,
     ) {
         let (workspace, error, error_code) = match existing_directory(&request.cwd).await {
-            Ok(cwd) => match self.open_directory(cwd).await {
-                Ok(workspace) => {
-                    let _guard = self.inner.publication_lock.lock().await;
-                    broadcast_created(&self.inner, ctx, &workspace).await;
-                    (Some(workspace), None, OptionalNullable::Missing)
-                }
+            Ok(cwd) => match self.open_directory(ctx, cwd).await {
+                Ok(workspace) => (Some(workspace), None, OptionalNullable::Missing),
                 Err(e) => (None, Some(e), OptionalNullable::Missing),
             },
             Err(e) => (

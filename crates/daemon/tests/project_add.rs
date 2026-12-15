@@ -190,6 +190,61 @@ async fn opening_retained_directory_reuses_archived_workspace() {
 }
 
 #[tokio::test]
+async fn reopening_archived_directory_restores_workspace_agents() {
+    use paseo_core::agent_storage::{AgentStorage, StoredAgentRecord};
+
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let open = json!({"type":"open_project_request","cwd":root.path()});
+    let first = client.call(open.clone()).await;
+    let id = &first["workspace"]["id"];
+    daemon.shutdown().await.unwrap();
+
+    let mut agent = StoredAgentRecord::minimal(
+        "history",
+        "claude",
+        first["workspace"]["workspaceDirectory"].as_str().unwrap(),
+        "2026-01-01T00:00:00.000Z",
+    );
+    agent.workspace_id = Some(id.as_str().unwrap().to_owned());
+    AgentStorage::new(home.path().join("agents"))
+        .upsert(agent)
+        .unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let archived = client
+        .call(json!({"type":"archive_workspace_request","workspaceId":id}))
+        .await;
+    assert!(archived["archivedAt"].is_string(), "{archived}");
+    let history = client
+        .call(json!({"type":"fetch_agent_history_request"}))
+        .await;
+    assert_eq!(history["entries"][0]["agent"]["id"], "history", "{history}");
+    client
+        .call(json!({"type":"fetch_workspaces_request","subscribe":{}}))
+        .await;
+    client.events.clear();
+    let reopened = client.call(open).await;
+    assert_eq!(reopened["workspace"]["id"], *id, "{reopened}");
+    let agents = client
+        .call(json!({"type":"fetch_agents_request","scope":"active"}))
+        .await;
+    assert_eq!(agents["entries"][0]["agent"]["id"], "history", "{agents}");
+    assert_eq!(
+        client
+            .events
+            .iter()
+            .filter(|event| event["type"] == "workspace_update"
+                && event["payload"]["workspace"]["id"] == *id)
+            .count(),
+        1
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn directory_creation_validates_and_registers() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();

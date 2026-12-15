@@ -380,10 +380,10 @@ pub(super) fn preflight(
     }
     let checkout = inspect(&root, workspace)?;
     // Preserve single-workspace preflight when there is no teardown to run.
-    // Worktree-wide operations defer this until all records have archived.
+    // Defer config errors to removal so the archived checkout is retained.
     if check_clean_early
-        && paseo_core::paseo_config::load_paseo_config(Path::new(&workspace.cwd))?
-            .is_none_or(|config| config.worktree.teardown.is_empty())
+        && let Ok(config) = paseo_core::paseo_config::load_paseo_config(Path::new(&workspace.cwd))
+        && config.is_none_or(|config| config.worktree.teardown.is_empty())
     {
         assert_clean(&root)?;
     }
