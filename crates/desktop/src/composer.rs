@@ -315,6 +315,20 @@ pub struct ComposerAttachment {
 }
 
 impl ComposerAttachment {
+    pub(crate) fn restored_image_path(&self) -> Option<&str> {
+        let AttachmentKind::Restored { value, .. } = &self.kind else {
+            return None;
+        };
+        match value.as_ref() {
+            AgentAttachment::UploadedFile {
+                role: Some(paseo_protocol::UploadedFileRole::Image),
+                path,
+                ..
+            } => Some(path),
+            _ => None,
+        }
+    }
+
     pub fn is_uploading(&self) -> bool {
         matches!(
             self.kind,
@@ -760,7 +774,10 @@ pub(crate) fn prompt_display<'a>(
         && attachments.iter().all(|a| match &a.kind {
             AttachmentKind::File { .. } => true,
             AttachmentKind::Restored { value, .. } => {
-                matches!(value.as_ref(), AgentAttachment::UploadedFile { .. })
+                matches!(
+                    value.as_ref(),
+                    AgentAttachment::UploadedFile { role: None, .. }
+                )
             }
             AttachmentKind::Image(_) => false,
         })
@@ -3684,6 +3701,14 @@ pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state
             .chain(entries)
             .flat_map(|entry| entry.images.iter())
             .map(|image| image.path.as_str())
+            .chain(
+                state
+                    .compose
+                    .attachments
+                    .values()
+                    .flatten()
+                    .filter_map(ComposerAttachment::restored_image_path),
+            )
             .collect();
         state
             .compose

@@ -475,6 +475,9 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
     let id = attachment.id;
     // Upstream ja `composer.attachments.removeImage` / `removeFile`.
     let remove_label = match attachment.kind {
+        AttachmentKind::Restored { .. } if attachment.restored_image_path().is_some() => {
+            "画像添付ファイルを削除"
+        }
         AttachmentKind::Image(_) => "画像添付ファイルを削除",
         AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => {
             "ファイル添付ファイルを削除"
@@ -650,6 +653,17 @@ fn resource_label(
 pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
     use paseo_protocol::AgentAttachment;
     if let AttachmentKind::Restored { value, .. } = &attachment.kind {
+        if let Some(path) = attachment.restored_image_path() {
+            let path = path.to_owned();
+            return image_thumbnail(state.compose.message_thumbnails.get(&path), t)
+                .key(format!("attachment-image-{}", attachment.id))
+                .role("button")
+                .focusable(true)
+                .label("画像を開く")
+                .on_press(move |state: &mut State| {
+                    composer::open_message_image(state, path.clone())
+                });
+        }
         let resource = match value.as_ref() {
             AgentAttachment::ForgeIssue { .. } => Some((&icons::CIRCLE_DOT, "イシュー")),
             AgentAttachment::ForgeChangeRequest { .. } => Some((&icons::GIT_PULL_REQUEST, "PR")),

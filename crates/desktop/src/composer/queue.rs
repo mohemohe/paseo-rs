@@ -156,7 +156,15 @@ impl State {
             .unwrap_or_default()
             .into_iter()
             .map(|value| {
-                ComposerAttachment::from_wire(self.compose.next_attachment_id(), value, None)
+                let attachment =
+                    ComposerAttachment::from_wire(self.compose.next_attachment_id(), value, None);
+                if let Some(path) = attachment.restored_image_path()
+                    && !path.is_empty()
+                    && !self.compose.message_thumbnails.contains_key(path)
+                {
+                    request_message_image(self, path.to_owned());
+                }
+                attachment
             })
             .collect();
         put_back(self, &key, item.text, attachments, true);

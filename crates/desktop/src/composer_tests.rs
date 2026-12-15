@@ -1965,6 +1965,61 @@ fn lightbox_keeps_original_resolution_and_dismisses_only_outside() {
     assert!(rt.state.compose.lightbox.is_none());
 }
 
+fn restore_queue_image(state: &mut State) -> AgentAttachment {
+    let image = AgentAttachment::UploadedFile {
+        id: "upload_photo".into(),
+        file_name: "photo.png".into(),
+        mime_type: "image/png".into(),
+        size: 42,
+        path: "/remote/photo.png".into(),
+        role: Some(paseo_protocol::UploadedFileRole::Image),
+    };
+    let mut item = queue_item(1);
+    item.text.clear();
+    item.attachments = Some(vec![image.clone()]);
+    let agent = state.selected_agent.clone();
+    state.restore_queued(&agent, item);
+    image
+}
+
+#[test]
+fn restored_queue_image_opens_from_daemon() {
+    let (mut state, received) = live_state();
+    restore_queue_image(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let id = state.compose.attachments[&key][0].id;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click(&format!("attachment-image-{id}"));
+    assert!(
+        matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { path }] if path == "/remote/photo.png")
+    );
+    assert!(
+        matches!(&rt.state.compose.lightbox, Some(Lightbox::Fetching(path)) if path == "/remote/photo.png")
+    );
+    rt.update(|state, _| {
+        finish_message_image(state, "/remote/photo.png".into(), Some(vec![1, 2, 3]))
+    });
+    assert!(matches!(
+        rt.state.compose.lightbox,
+        Some(Lightbox::Decoding(_) | Lightbox::Ready(_))
+    ));
+}
+
+#[test]
+fn restored_queue_image_only_preserves_media_and_upload() {
+    let (mut state, _received) = live_state();
+    let image = restore_queue_image(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let attachments = &state.compose.attachments[&key];
+    let (body, media) = prompt_display("", attachments);
+    assert!(body.is_empty());
+    assert_eq!(media.len(), 1);
+    let (images, ready) = outgoing_attachments(attachments);
+    assert!(images.is_empty());
+    assert_eq!(ready, vec![image]);
+}
+
 #[test]
 fn composer_image_opens_without_removing_attachment() {
     let (mut state, _) = live_state();
