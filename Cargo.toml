@@ -70,30 +70,10 @@ debug = "line-tables-only"
 debug = false
 
 [profile.test]
-# Without LTO, mbx keeps incremental state for optimized workspace crates too,
-# so shared_incremental in .mbx.toml can reuse it across worktrees.
+# Keep incremental state reusable across worktrees with mbx.
 lto = "off"
 
 [profile.test.package."*"]
-opt-level = 2
-
-# Claude permission tests process 4 MiB frames under a two-second event deadline.
-[profile.test.package.paseo-agent]
-opt-level = 2
-
-# Unoptimized router::dispatch overflows the stack in agent_logs, agent_config
-# and bridge. Each integration test can instantiate the future's poll method.
-[profile.test.package.paseo-cli]
-opt-level = 2
-
-[profile.test.package.paseo-daemon]
-opt-level = 2
-
-[profile.test.package.paseo-desktop]
-opt-level = 2
-
-# sqlite_persistence builds deeply nested JSON arrays on the test thread.
-[profile.test.package.paseo-core]
 opt-level = 2
 
 [profile.release]
