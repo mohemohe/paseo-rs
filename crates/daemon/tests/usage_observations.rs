@@ -21,6 +21,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 
 #[derive(Default)]
 struct Backend {
+    scenario: AtomicUsize,
     reads: AtomicUsize,
     fetches: AtomicUsize,
 }
@@ -28,20 +29,30 @@ struct Backend {
 impl ClaudeUsageBackend for Backend {
     fn read_credentials(&self) -> Option<ClaudeCredentials> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        let scenario = self.scenario.load(Ordering::SeqCst);
+        if scenario == 5 {
+            return None;
+        }
         Some(ClaudeCredentials {
-            access_token: "test-token".into(),
-            expires_at_ms: None,
+            access_token: format!("test-token-{scenario}"),
+            expires_at_ms: (scenario == 4).then_some(1),
             subscription_type: Some("max".into()),
             rate_limit_tier: None,
-            account_uuid: Some("acct".into()),
+            account_uuid: Some(if scenario == 2 { "other" } else { "acct" }.into()),
             organization_uuid: Some("org".into()),
             route: r#"{"store":"claude","path":"/fake/.credentials.json"}"#.into(),
         })
     }
 
     fn fetch(&self, path: &str, token: &str) -> Result<ClaudeHttpResponse, String> {
-        assert_eq!(token, "test-token");
+        assert_eq!(
+            token,
+            format!("test-token-{}", self.scenario.load(Ordering::SeqCst))
+        );
         let body = match path {
+            "profile" if token == "test-token-3" => {
+                json!({"account":{"uuid":"acct"},"organization":{"uuid":"other"}})
+            }
             "profile" => json!({"account":{"email":"test@example.org"}}),
             "usage" => {
                 self.fetches.fetch_add(1, Ordering::SeqCst);
@@ -109,9 +120,13 @@ async fn live_agent_shares_reports_and_observations_without_polling() {
 async fn exercise_usage() {
     let home = tempfile::tempdir().unwrap();
     let fake = fake_claude::find().expect("required fake Claude binary");
+    let stock = home
+        .path()
+        .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(fake, &stock).unwrap();
     fs::write(
         home.path().join("config.json"),
-        json!({"agents":{"providers":{"claude":{"command":[fake]}}}}).to_string(),
+        json!({"agents":{"providers":{"claude":{"command":[stock]}}}}).to_string(),
     )
     .unwrap();
     let backend = Arc::new(Backend::default());
@@ -256,7 +271,8 @@ async fn exercise_usage() {
     let selector = json!({"reportIds":["unknown",report_id,report_id]});
     assert_eq!(list(&mut socket, selector, None).await, vec![changed]);
     assert_eq!(backend.fetches.load(Ordering::SeqCst), 1);
-    assert_eq!(backend.reads.load(Ordering::SeqCst), reads);
+    assert_eq!(backend.reads.load(Ordering::SeqCst), reads + 1);
+    backend.scenario.store(1, Ordering::SeqCst);
     let refreshed = list(
         &mut socket,
         json!({"reportIds":[report_id],"forceRefresh":true}),
@@ -265,5 +281,24 @@ async fn exercise_usage() {
     .await;
     assert_eq!(refreshed[0]["report"]["windows"][0]["usedPct"], 12.0);
     assert_eq!(backend.fetches.load(Ordering::SeqCst), 2);
+    let mismatch = "This Claude login now belongs to a different account. Refresh the usage list.";
+    backend.scenario.store(2, Ordering::SeqCst);
+    let selected = json!({"reportIds":[report_id],"forceRefresh":true});
+    let switched = list(&mut socket, selected.clone(), None).await;
+    assert_eq!(switched[0]["report"]["error"], mismatch);
+    backend.scenario.store(3, Ordering::SeqCst);
+    let contradicted = list(&mut socket, json!({}), None).await;
+    assert_eq!(contradicted[0]["report"]["error"], mismatch);
+    backend.scenario.store(0, Ordering::SeqCst);
+    let restored = list(&mut socket, json!({"forceRefresh":true}), None).await;
+    assert_eq!(restored[0]["id"], report_id);
+    backend.scenario.store(4, Ordering::SeqCst);
+    let expired = list(&mut socket, json!({}), None).await;
+    assert_ne!(expired[0]["id"], report_id);
+    assert_eq!(expired[0]["report"]["problem"]["kind"], "expired");
+    assert_eq!(backend.fetches.load(Ordering::SeqCst), 3);
+    backend.scenario.store(5, Ordering::SeqCst);
+    assert!(list(&mut socket, json!({}), None).await.is_empty());
+    assert!(list(&mut socket, selected, None).await.is_empty());
     daemon.shutdown().await.unwrap();
 }

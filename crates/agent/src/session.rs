@@ -308,6 +308,27 @@ enum FrameControlEffect {
     InterruptRejected(String),
 }
 
+fn stock_claude_launch(command: &str, args: &[String]) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
+        return true;
+    }
+    let base = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "claude" | "claude.exe" | "claude.cmd" | "claude.bat" | "claude.ps1"
+    ) && !args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some("--settings" | "--setting-sources" | "--bare")
+        )
+    })
+}
+
 // Command inherits the daemon environment before applying the launch overrides.
 // Keep only the routing decision, never a copy of the credentials.
 fn uses_daemon_login(
@@ -509,7 +530,8 @@ impl ClaudeAgentSession {
             shared,
             events: event_receiver,
             usage_observations: Some(usage_receiver),
-            uses_daemon_login: uses_daemon_login(&spec.env, |key| std::env::var(key).ok()),
+            uses_daemon_login: stock_claude_launch(&spec.program.to_string_lossy(), &spec.args)
+                && uses_daemon_login(&spec.env, |key| std::env::var(key).ok()),
             actor_input,
             process_command,
             tasks,
@@ -2115,6 +2137,18 @@ mod tests {
         ClaudeSystemInit, ClaudeUserOutputMessage,
     };
     use paseo_protocol::{AgentTimelineItem, ToolCallStatus};
+
+    #[test]
+    fn usage_launch_scope() {
+        assert!(!stock_claude_launch("/bin/wrapper", &[]));
+        for flag in ["--settings=x", "--setting-sources", "--bare"] {
+            assert!(!stock_claude_launch("claude", &[flag.into()]));
+        }
+        assert!(stock_claude_launch(
+            r"C:in\Claude.EXE",
+            &["--chrome".into(), "--".into(), "--bare".into()]
+        ));
+    }
 
     #[test]
     fn usage_login_checks_inherited_environment_and_overrides() {

@@ -125,14 +125,27 @@ pub(crate) struct UsageService {
     inner: Arc<UsageInner>,
 }
 
-/// One discovered login (upstream `UsageAccount` + its credentials).
+const ACCOUNT_CHANGED: &str =
+    "This Claude login now belongs to a different account. Refresh the usage list.";
+const PROFILE_TTL_MS: i64 = 24 * 60 * 60_000;
+
+fn local_key(credentials: &ClaudeCredentials) -> Option<String> {
+    Some(format!(
+        "{}.{}",
+        credentials.account_uuid.as_ref()?,
+        credentials.organization_uuid.as_ref()?
+    ))
+}
+
+/// Known reports retain only the locator hash and identity evidence.
 struct Login {
     account: UsageAccount,
     plan: Option<String>,
     id: String,
     cache_key: String,
     login_key: String,
-    credentials: ClaudeCredentials,
+    identity: Option<String>,
+    token_hash: String,
 }
 
 impl UsageService {
@@ -195,21 +208,19 @@ impl UsageService {
             for id in ids.iter().filter(|id| seen.insert(*id)) {
                 let login = self.state().reports.get(id).cloned();
                 if let Some(login) = login {
-                    on_report(self.fetch_entry(&login, force_refresh).await);
+                    on_report(self.fetch_entry(&login, force_refresh, None).await);
                 }
             }
             return Ok(());
         }
-        let backend = self.inner.backend.clone();
-        let credentials = tokio::task::spawn_blocking(move || backend.read_credentials())
-            .await
-            .ok()
-            .flatten();
-        let Some(credentials) = credentials else {
-            self.state().active_report = None;
+        let Some(credentials) = self.read_credentials().await else {
+            let mut state = self.state();
+            state.active_report = None;
+            state.reports.clear();
             return Ok(());
         };
-        let login = Arc::new(self.discover_login(credentials).await);
+        let (login, mismatch) = self.discover_login(&credentials).await;
+        let login = Arc::new(login);
         if let Some((agents, id, generation)) = session
             && agents.usage_session(id).await.ok().flatten() != Some(generation)
         {
@@ -217,18 +228,40 @@ impl UsageService {
         }
         {
             let mut state = self.state();
-            state.active_report = Some(login.id.clone());
+            state.active_report = (!mismatch).then(|| login.id.clone());
             state.reports.insert(login.id.clone(), login.clone());
         }
-        on_report(self.fetch_entry(&login, force_refresh).await);
+        on_report(
+            self.fetch_entry(
+                &login,
+                force_refresh || mismatch,
+                Some((credentials, mismatch)),
+            )
+            .await,
+        );
         Ok(())
     }
 
-    /// Stream observations never discover credentials or refresh the vendor cache.
+    async fn read_credentials(&self) -> Option<ClaudeCredentials> {
+        let backend = self.inner.backend.clone();
+        tokio::task::spawn_blocking(move || backend.read_credentials())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Verify the daemon-scoped session offline, without consulting locator history.
     pub(crate) async fn observe_usage(&self, windows: &[ObservedUsageWindow]) {
         if windows.is_empty() || !self.is_enabled() {
             return;
         }
+        let _guard = self.inner.fetch_lock.lock().await;
+        if self.state().active_report.is_none() {
+            return;
+        }
+        let Some(credentials) = self.read_credentials().await else {
+            return;
+        };
         let changed = {
             let mut state = self.state();
             let Some(id) = state.active_report.as_ref() else {
@@ -237,6 +270,9 @@ impl UsageService {
             let Some(login) = state.reports.get(id).cloned() else {
                 return;
             };
+            if !login.matches_observation(&credentials, &state, unix_time_ms()) {
+                return;
+            }
             let key = &login.cache_key;
             let now = unix_time_ms();
             state.promote_due(key, now, None);
@@ -256,7 +292,12 @@ impl UsageService {
     }
 
     /// Upstream `fetchId` for one login.
-    async fn fetch_entry(&self, login: &Login, force_refresh: bool) -> UsageReportEntry {
+    async fn fetch_entry(
+        &self,
+        login: &Login,
+        force_refresh: bool,
+        discovered: Option<(ClaudeCredentials, bool)>,
+    ) -> UsageReportEntry {
         let now = unix_time_ms();
         {
             let mut state = self.state();
@@ -298,7 +339,11 @@ impl UsageService {
         }
 
         let fetched_at = iso8601_utc_from_unix_ms(unix_time_ms());
-        let report = self.fetch_usage(login).await;
+        let report = match discovered {
+            Some((_, true)) => error_report(ACCOUNT_CHANGED.into()),
+            Some((credentials, false)) => self.fetch_usage(login, &credentials).await,
+            None => self.refresh_login(login).await,
+        };
         let completed_ms = unix_time_ms();
         let completed_at = iso8601_utc_from_unix_ms(completed_ms);
 
@@ -437,9 +482,43 @@ impl UsageService {
             .await;
     }
 
+    async fn refresh_login(&self, login: &Login) -> UsageEntryReport {
+        let Some(credentials) = self.read_credentials().await else {
+            return error_report("Claude login store no longer exists".into());
+        };
+        if sha256_hex(canonical_json(&credentials.route).as_bytes()) != login.login_key {
+            return error_report(ACCOUNT_CHANGED.into());
+        }
+        let now = unix_time_ms();
+        if credentials.expires_at_ms.is_none_or(|at| at > now) {
+            if let Some(expected) = &login.identity {
+                let local = local_key(&credentials);
+                if local.as_ref().is_some_and(|key| key != expected) {
+                    return error_report(ACCOUNT_CHANGED.into());
+                }
+                let profile = self
+                    .read_profile(&login.login_key, &credentials.access_token, now)
+                    .await;
+                if profile.as_ref().is_some_and(|p| &p.key != expected)
+                    || (local.is_none()
+                        && profile.is_none()
+                        && sha256_hex(credentials.access_token.as_bytes()) != login.token_hash)
+                {
+                    return error_report(ACCOUNT_CHANGED.into());
+                }
+            } else if sha256_hex(credentials.access_token.as_bytes()) != login.token_hash {
+                return error_report(ACCOUNT_CHANGED.into());
+            }
+        }
+        self.fetch_usage(login, &credentials).await
+    }
+
     /// Upstream `fetchUsage` for a Claude login.
-    async fn fetch_usage(&self, login: &Login) -> UsageEntryReport {
-        let credentials = &login.credentials;
+    async fn fetch_usage(
+        &self,
+        login: &Login,
+        credentials: &ClaudeCredentials,
+    ) -> UsageEntryReport {
         let now = unix_time_ms();
         if let Some(expires_at) = credentials.expires_at_ms
             && expires_at <= now
@@ -653,12 +732,13 @@ fn parse_profile(body: &str) -> Option<Profile> {
 
 impl UsageService {
     async fn read_profile(&self, login: &str, token: &str, now: i64) -> Option<Profile> {
-        const TTL_MS: i64 = 24 * 60 * 60_000;
         const LIMIT: usize = 128;
         let token_hash = sha256_hex(token.as_bytes());
         {
             let mut state = self.state();
-            state.profiles.retain(|entry| now - entry.at < TTL_MS);
+            state
+                .profiles
+                .retain(|entry| now - entry.at < PROFILE_TTL_MS);
             if let Some(entry) = state
                 .profiles
                 .iter()
@@ -684,44 +764,46 @@ impl UsageService {
         Some(profile)
     }
 
-    async fn discover_login(&self, credentials: ClaudeCredentials) -> Login {
+    async fn discover_login(&self, credentials: &ClaudeCredentials) -> (Login, bool) {
         let login_key = sha256_hex(canonical_json(&credentials.route).as_bytes());
         let now = unix_time_ms();
-        let (local, profile) = if credentials.expires_at_ms.is_some_and(|at| at <= now) {
+        let expired = credentials.expires_at_ms.is_some_and(|at| at <= now);
+        let (local, profile) = if expired {
             (None, None)
         } else {
-            let local = credentials
-                .account_uuid
-                .as_ref()
-                .zip(credentials.organization_uuid.as_ref())
-                .map(|(account, org)| format!("{account}.{org}"));
             (
-                local,
+                local_key(credentials),
                 self.read_profile(&login_key, &credentials.access_token, now)
                     .await,
             )
         };
         let matches_local = |p: &Profile| local.as_ref().is_none_or(|key| key == &p.key);
         let mut state = self.state();
-        let identity = profile
-            .filter(matches_local)
-            .or_else(|| {
-                state
-                    .known
-                    .get(&login_key)
-                    .filter(|p| matches_local(p))
-                    .cloned()
-            })
-            .or_else(|| {
-                local.map(|key| Profile {
-                    key,
-                    label: None,
-                    plan: None,
+        let mismatch = profile.as_ref().is_some_and(|p| !matches_local(p));
+        let identity = if expired {
+            None
+        } else {
+            profile
+                .filter(matches_local)
+                .or_else(|| {
+                    state
+                        .known
+                        .get(&login_key)
+                        .filter(|p| matches_local(p))
+                        .cloned()
                 })
-            });
+                .or_else(|| {
+                    local.map(|key| Profile {
+                        key,
+                        label: None,
+                        plan: None,
+                    })
+                })
+        };
         let locator = sha256_hex(credentials.route.as_bytes());
         let mut account = UsageAccount::default();
         let mut plan = None;
+        let expected = identity.as_ref().map(|p| p.key.clone());
         let key = if let Some(identity) = identity {
             state.known.insert(login_key.clone(), identity.clone());
             account.label = identity.label;
@@ -731,13 +813,47 @@ impl UsageService {
             locator.clone()
         };
         let id = format!("{SOURCE_ID}:{key}");
-        Login {
-            cache_key: format!("{id}:{locator}"),
-            id,
-            login_key,
-            credentials,
-            account,
-            plan,
+        (
+            Login {
+                cache_key: format!("{id}:{locator}"),
+                id,
+                login_key,
+                identity: expected,
+                token_hash: sha256_hex(credentials.access_token.as_bytes()),
+                account,
+                plan,
+            },
+            mismatch,
+        )
+    }
+}
+
+impl Login {
+    fn matches_observation(
+        &self,
+        credentials: &ClaudeCredentials,
+        state: &UsageState,
+        now: i64,
+    ) -> bool {
+        if credentials.expires_at_ms.is_some_and(|at| at <= now) {
+            return false;
+        }
+        let hash = sha256_hex(credentials.access_token.as_bytes());
+        let local = local_key(credentials);
+        let profile = state
+            .profiles
+            .iter()
+            .find(|p| p.token_hash == hash && now - p.at < PROFILE_TTL_MS);
+        match &self.identity {
+            Some(expected) => {
+                (local.is_some() || profile.is_some())
+                    && local.as_ref().is_none_or(|key| key == expected)
+                    && profile.is_none_or(|p| &p.profile.key == expected)
+            }
+            None => {
+                hash == self.token_hash
+                    && sha256_hex(canonical_json(&credentials.route).as_bytes()) == self.login_key
+            }
         }
     }
 }
@@ -1304,6 +1420,52 @@ fn extra_usage_details(extra: Option<&ExtraUsage>) -> Vec<UsageDetail> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn observations_require_current_identity_evidence() {
+        let mut state = UsageState::default();
+        let mut credentials = ClaudeCredentials {
+            route: "{}".into(),
+            access_token: "a".into(),
+            expires_at_ms: None,
+            subscription_type: None,
+            rate_limit_tier: None,
+            account_uuid: Some("acct".into()),
+            organization_uuid: Some("org".into()),
+        };
+        let mut login = Login {
+            identity: Some("acct.org".into()),
+            token_hash: sha256_hex(b"a"),
+            login_key: sha256_hex(b"{}"),
+            account: UsageAccount::default(),
+            plan: None,
+            id: "claude:acct.org".into(),
+            cache_key: String::new(),
+        };
+        assert!(login.matches_observation(&credentials, &state, 0));
+        credentials.access_token = "b".into();
+        credentials.account_uuid = Some("other".into());
+        assert!(!login.matches_observation(&credentials, &state, 0));
+        credentials.account_uuid = None;
+        assert!(!login.matches_observation(&credentials, &state, 0));
+        state.profiles.push_back(CachedProfile {
+            token_hash: sha256_hex(b"b"),
+            at: 0,
+            profile: Profile {
+                key: "acct.org".into(),
+                label: None,
+                plan: None,
+            },
+        });
+        assert!(login.matches_observation(&credentials, &state, 0));
+        assert!(!login.matches_observation(&credentials, &state, PROFILE_TTL_MS));
+        login.identity = None;
+        assert!(!login.matches_observation(&credentials, &state, 0));
+        credentials.access_token = "a".into();
+        assert!(login.matches_observation(&credentials, &state, 0));
+        credentials.route = "[]".into();
+        assert!(!login.matches_observation(&credentials, &state, 0));
+    }
 
     #[test]
     fn observations_merge_only_matching_windows_and_preserve_failure() {
