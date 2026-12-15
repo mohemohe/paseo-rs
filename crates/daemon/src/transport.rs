@@ -189,6 +189,7 @@ pub struct RestartRequest {
 
 #[derive(Clone)]
 struct DaemonSignals {
+    gh_program: Arc<PathBuf>,
     shutdown: watch::Receiver<bool>,
     restart: watch::Sender<Option<RestartRequest>>,
 }
@@ -446,6 +447,7 @@ async fn start_daemon_with_options(
         }
     };
     // Recover the two label files before advertising readiness or accepting clients.
+    let gh_program = Arc::new(integrations.gh_program.clone());
     let service_home = home.clone();
     let startup = tokio::task::spawn_blocking(move || {
         let services = DaemonServices::new(
@@ -541,6 +543,7 @@ async fn start_daemon_with_options(
         accept_services,
         hello_timeout,
         DaemonSignals {
+            gh_program,
             shutdown: shutdown_rx,
             restart: restart.clone(),
         },
@@ -913,6 +916,12 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            ("projectSuggestions".to_owned(), Value::Bool(true)),
+            ("projectAdd".to_owned(), Value::Bool(true)),
+            ("stableProjectIdentity".to_owned(), Value::Bool(true)),
+            ("projectCreateDirectory".to_owned(), Value::Bool(true)),
+            ("workspaceGithubRepositorySearch".to_owned(), Value::Bool(true)),
+            ("projectGithubClone".to_owned(), Value::Bool(true)),
             ("projectCustomIcon".to_owned(), Value::Bool(true)),
             ("projectRemove".to_owned(), Value::Bool(true)),
             (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
@@ -1094,6 +1103,7 @@ async fn run_connection(
     let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
+        gh_program: signals.gh_program,
         receipt: 0,
         helloed: false,
         request_tasks: JoinSet::new(),
@@ -1296,8 +1306,14 @@ fn is_message_too_long(error: &WsError) -> bool {
     )
 }
 
+tokio::task_local! {
+    // Project GitHub RPCs use the program injected at daemon startup.
+    pub(crate) static GH_PROGRAM: Arc<PathBuf>;
+}
+
 /// The per-connection state the reader loop owns.
 struct ConnectionState {
+    gh_program: Arc<PathBuf>,
     receipt: u64,
     helloed: bool,
     request_tasks: JoinSet<()>,
@@ -1440,10 +1456,9 @@ async fn handle_text_message(
                 return true;
             }
             while connection.request_tasks.try_join_next().is_some() {}
-            connection.request_tasks.spawn(crate::router::dispatch(
-                Arc::clone(services),
-                request_ctx,
-                message,
+            connection.request_tasks.spawn(GH_PROGRAM.scope(
+                Arc::clone(&connection.gh_program),
+                crate::router::dispatch(Arc::clone(services), request_ctx, message),
             ));
             true
         }
