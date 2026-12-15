@@ -379,15 +379,20 @@ fn registered_scenes_match_the_snapshot_list() {
 
 #[test]
 fn scene_snapshots_render_headlessly_and_match_golden_pngs() {
-    check_snapshots(false);
+    check_snapshots("main");
 }
 
 #[test]
 fn desktop_setup_and_scripts_snapshots() {
-    check_snapshots(true);
+    check_snapshots("setup");
 }
 
-fn check_snapshots(setup_only: bool) {
+#[test]
+fn history_snapshots() {
+    check_snapshots("history");
+}
+
+fn check_snapshots(group: &str) {
     let dir = tempfile::tempdir().expect("temporary snapshot directory");
     let update = update_requested();
     let mut failures = Vec::new();
@@ -402,12 +407,13 @@ fn check_snapshots(setup_only: bool) {
                 .map(|scene| (*scene, "light", format!("{scene}-light"))),
         );
     for (scene, theme, name) in renders {
-        // Both groups compare against the default scene, but only its own group updates it.
-        let setup = matches!(
-            scene,
-            "setup-completed" | "setup-failed" | "workspace-scripts"
-        );
-        if setup != setup_only && name != "default" {
+        // Each group compares against default, but only the main group updates it.
+        let owner = match scene {
+            "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
+            "history" => "history",
+            _ => "main",
+        };
+        if owner != group && name != "default" {
             continue;
         }
         let Some(bytes) = snap(scene, theme, &name, dir.path()) else {
@@ -424,7 +430,7 @@ fn check_snapshots(setup_only: bool) {
         assert_not_blank(&actual, scene);
 
         let golden_path = golden_dir().join(format!("{scene}.png"));
-        if setup_only && scene == "default" {
+        if owner != group {
             rendered.push((scene.to_owned(), actual));
             continue;
         }

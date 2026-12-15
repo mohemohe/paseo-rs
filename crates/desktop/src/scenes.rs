@@ -309,9 +309,28 @@ pub(crate) fn history_scene(state: &mut State) {
     state.history_controls.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
     state.history_controls.offset_minutes = 0;
     state.history_controls.next = Some("more".into());
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
+        ..Default::default()
+    });
+    state
+        .history_controls
+        .recovery
+        .rows
+        .push(paseo_protocol::ArchivedWorkspacePayload {
+            workspace_id: "bookmarks".into(),
+            project_id: "awayuki".into(),
+            project_name: "awayuki-desktop".into(),
+            name: "fix/bookmarks".into(),
+            branch: paseo_protocol::RequiredNullable(Some("fix/bookmarks".into())),
+            archived_at: "2026-12-10T10:24:00Z".into(),
+            agents: vec![],
+        });
     if let crate::state::HistoryState::Loaded(entries) = &mut state.history {
         entries.sort_by_key(|entry| entry.archived);
-        let archived = entries.pop().expect("archived mock agent");
+        let mut archived = entries.pop().expect("archived mock agent");
+        archived.workspace_id = Some("bookmarks".into());
+        archived.has_workspace_placement = true;
         entries.truncate(3);
         entries.push(archived);
         for (entry, day) in entries.iter_mut().zip([15, 15, 14, 10]) {

@@ -69,6 +69,7 @@ mod setup;
 pub use setup::{SetupCommand, SetupUpdate};
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
+mod recovery;
 mod workspace_actions;
 mod workspace_labels;
 pub use workspace_actions::{WorkspaceAction, WorkspaceActionEvent};
@@ -212,6 +213,14 @@ impl BranchQuery {
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
     Branch(BranchQuery),
+    ListArchivedWorkspaces {
+        query: Option<String>,
+        reply: ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
+    },
+    RecoverWorkspace {
+        workspace_id: String,
+        reply: ProjectReply<Result<(), String>>,
+    },
     Setup(SetupCommand),
     WatchSetup(ProjectReply<SetupUpdate>),
     Track(TrackCommand),
@@ -449,6 +458,8 @@ impl std::fmt::Debug for BridgeCommand {
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
+            Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
+            Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
             Self::WorkspaceAction(_) => formatter.write_str("WorkspaceAction(..)"),
             Self::SetWorkspacePinned {
                 workspace_id,
@@ -1859,6 +1870,12 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 
 pub(crate) enum ControlCommand {
     Branch(BranchQuery, BridgeWaker),
+    ListArchivedWorkspaces(
+        Option<String>,
+        ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
+        BridgeWaker,
+    ),
+    RecoverWorkspace(String, ProjectReply<Result<(), String>>, BridgeWaker),
     ArchiveAgents(Vec<String>),
     RenameAgent(String, String),
     FetchPluginCatalog {
@@ -2483,6 +2500,14 @@ fn drain_disconnected_commands(
                 emit(events, waker, event);
             }
             Ok(BridgeCommand::AddProject { reply, .. }) => {
+                reply.send(Err("ホストが接続されていません".into()));
+                waker();
+            }
+            Ok(BridgeCommand::ListArchivedWorkspaces { reply, .. }) => {
+                reply.send(Err("ホストが接続されていません".into()));
+                waker();
+            }
+            Ok(BridgeCommand::RecoverWorkspace { reply, .. }) => {
                 reply.send(Err("ホストが接続されていません".into()));
                 waker();
             }
@@ -3905,6 +3930,20 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
+                        Ok(BridgeCommand::ListArchivedWorkspaces { query, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, reply, waker.clone()))
+                                && let ControlCommand::ListArchivedWorkspaces(_, reply, _) = error.into_inner() {
+                                reply.send(Err("The daemon command queue is full".into()));
+                                waker();
+                            }
+                        }
+                        Ok(BridgeCommand::RecoverWorkspace { workspace_id, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::RecoverWorkspace(workspace_id, reply, waker.clone()))
+                                && let ControlCommand::RecoverWorkspace(_, reply, _) = error.into_inner() {
+                                reply.send(Err("The daemon command queue is full".into()));
+                                waker();
+                            }
+                        }
                         Ok(BridgeCommand::Branch(query)) => {
                             if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
                                 && let ControlCommand::Branch(query, _) = error.into_inner() {
@@ -4583,6 +4622,16 @@ async fn control_loop(
                 })
                 .into_iter()
                 .collect(),
+            ControlCommand::ListArchivedWorkspaces(query, reply, wake) => {
+                reply.send(recovery::list(&mut client, query).await);
+                wake();
+                Vec::new()
+            }
+            ControlCommand::RecoverWorkspace(workspace_id, reply, wake) => {
+                reply.send(recovery::recover(&mut client, &workspace_id).await);
+                wake();
+                Vec::new()
+            }
             ControlCommand::Branch(query, wake) => {
                 bridge_composer::branch_query(&mut client, query).await;
                 wake();

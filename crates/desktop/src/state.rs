@@ -589,8 +589,19 @@ pub enum HistoryState {
     Failed(String),
 }
 
+type HistoryReply<T> = std::sync::mpsc::Receiver<Result<T, String>>;
+
+#[derive(Default)]
+pub(crate) struct WorkspaceRecovery {
+    pub rows: Vec<paseo_protocol::ArchivedWorkspacePayload>,
+    pub list: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
+    pub restoring: Option<(String, HistoryReply<()>)>,
+    pub awaiting_directory: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
+    pub recovery: WorkspaceRecovery,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
     pub query: TextEdit,
@@ -1602,6 +1613,7 @@ impl State {
         }
         self.history_controls.request = None;
         self.history_controls.due = None;
+        self.history_controls.recovery = Default::default();
         self.history_controls.archived_request = None;
         self.history_controls.archived_workspace = None;
         if self.history_controls.reopening.take().is_some() {

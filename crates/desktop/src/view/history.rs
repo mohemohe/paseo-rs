@@ -81,6 +81,8 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
         .on_edit(|s: &mut State| &mut s.history_controls.query)
         .on_change(sidebar_actions::history_changed)
         .build(&crate::theme::kit(t.dark));
+    let archives = &state.history_controls.recovery.rows;
+    let has_archives = sidebar_actions::archives_supported(state) && !archives.is_empty();
     let body = match &state.history {
         HistoryState::NotLoaded | HistoryState::Loading => {
             message("history-loading", "読み込み中...", t)
@@ -118,7 +120,24 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
                     );
                     previous = Some(label);
                 }
-                list.push_child(history_row(entry, t));
+                let line = history_row(entry, t);
+                if let Some(id) = sidebar_actions::recoverable_entry(state, entry) {
+                    list.push_child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.0)
+                            .child(line.grow(1.0).shrink().min_w(0.0))
+                            .child(restore_button(
+                                state,
+                                id,
+                                format!("history-restore-agent-{}", entry.agent_id),
+                                t,
+                            )),
+                    );
+                } else {
+                    list.push_child(line);
+                }
             }
             if state.history_controls.next.is_some() {
                 let busy = state.history_controls.request.is_some();
@@ -145,17 +164,79 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
                         ),
                 );
             }
-            col()
-                .key("history-scroll")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .px(16.0)
-                .py(12.0)
-                .scroll(ScrollSpec::default())
-                .child(list)
+            list
         }
+    };
+    let body = if has_archives || matches!(state.history, HistoryState::Loaded(_)) {
+        let mut scroll = col()
+            .key("history-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .px(16.0)
+            .py(12.0)
+            .scroll(ScrollSpec::default());
+        if has_archives {
+            let mut section = super::content_width(
+                col()
+                    .key("history-archives")
+                    .role("list")
+                    .label("アーカイブ済みのワークスペース"),
+            )
+            .gap(2.0)
+            .child(
+                text("アーカイブ済みのワークスペース")
+                    .role("heading")
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .px(10.0)
+                    .py(8.0),
+            );
+            for ws in archives {
+                section.push_child(
+                    row()
+                        .role("listitem")
+                        .center_y()
+                        .w_full()
+                        .gap(10.0)
+                        .pl(10.0)
+                        .child(icon(&icons::ARCHIVE, metrics::ICON_SM).color(t.foreground_muted))
+                        .child(
+                            text(ws.name.clone())
+                                .font(type_scale::base())
+                                .color(t.foreground)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(ws.project_name.clone())
+                                .font(type_scale::sm())
+                                .color(t.foreground_muted)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(sidebar_actions::display_timestamp(&ws.archived_at))
+                                .font(type_scale::sm())
+                                .color(t.foreground_extra_muted),
+                        )
+                        .child(restore_button(
+                            state,
+                            &ws.workspace_id,
+                            format!("history-restore-workspace-{}", ws.workspace_id),
+                            t,
+                        )),
+                );
+            }
+            scroll.push_child(section);
+        }
+        scroll.child(body)
+    } else {
+        body
     };
     col()
         .key("history-pane")
@@ -183,6 +264,27 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
             }),
         )
         .child(body)
+}
+
+fn restore_button(state: &State, id: &str, key: String, t: &Theme) -> El {
+    let pending = &state.history_controls.recovery.restoring;
+    let label = if pending.as_ref().is_some_and(|(target, _)| target == id) {
+        "アーカイブを解除中"
+    } else {
+        "アーカイブを解除"
+    };
+    let id = id.to_owned();
+    el().key(key)
+        .role("button")
+        .label("ワークスペースを復元")
+        .focusable(true)
+        .disabled(pending.is_some())
+        .radius(6.0)
+        .px(10.0)
+        .py(7.0)
+        .hover_fill(t.surface_hover)
+        .on_press(move |state: &mut State| sidebar_actions::recover_workspace(state, &id))
+        .child(text(label).font(type_scale::sm()).color(t.foreground))
 }
 
 fn message(key: &str, value: &str, t: &Theme) -> El {

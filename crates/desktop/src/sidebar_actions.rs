@@ -358,6 +358,8 @@ pub(crate) fn open_history(state: &mut State) {
 pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
     // Invalidate even before the debounced request goes out.
     state.history_controls.request = None;
+    state.history_controls.recovery.list = None;
+    state.history_controls.recovery.rows.clear();
     state.history_controls.next = None;
     state.history = HistoryState::Loading;
     let delay = std::time::Duration::from_millis(200);
@@ -368,6 +370,7 @@ pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
 pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
     state.poll_setup()
         | crate::view::add_project::poll(state, tx)
+        | poll_recovery(state)
         | poll_history_requests(state, tx)
 }
 
@@ -413,7 +416,153 @@ pub(crate) fn load_more(state: &mut State) {
     }
 }
 
+pub(crate) fn archives_supported(state: &State) -> bool {
+    state.host_supports("workspaceRecovery") && state.host_supports("workspaceArchiveList")
+}
+
+pub(crate) fn recoverable_entry<'a>(state: &State, entry: &'a HistoryEntry) -> Option<&'a str> {
+    let id = entry.workspace_id.as_deref()?;
+    (state.host_supports("workspaceRecovery")
+        && !state.workspaces.iter().any(|ws| ws.id == id)
+        && ((entry.archived && entry.has_workspace_placement)
+            || state
+                .history_controls
+                .recovery
+                .rows
+                .iter()
+                .any(|ws| ws.workspace_id == id)))
+    .then_some(id)
+}
+
+pub(crate) fn request_archives(state: &mut State) {
+    if state.page != Page::History || !state.live_mode || !archives_supported(state) {
+        return;
+    }
+    let query = state.history_controls.query.text.trim();
+    let (reply, rx) = crate::bridge::ProjectReply::channel();
+    if state.is_connected()
+        && send(
+            state,
+            BridgeCommand::ListArchivedWorkspaces {
+                query: (!query.is_empty()).then(|| query.to_owned()),
+                reply,
+            },
+        )
+    {
+        state.history_controls.recovery.list = Some(rx);
+    }
+}
+
+pub(crate) fn recover_workspace(state: &mut State, id: &str) {
+    if !state.host_supports("workspaceRecovery")
+        || state.history_controls.recovery.restoring.is_some()
+    {
+        return;
+    }
+    let (reply, rx) = crate::bridge::ProjectReply::channel();
+    if state.is_connected()
+        && send(
+            state,
+            BridgeCommand::RecoverWorkspace {
+                workspace_id: id.to_owned(),
+                reply,
+            },
+        )
+    {
+        state.history_controls.reopening = None;
+        state.history_controls.recovery.restoring = Some((id.to_owned(), rx));
+    } else {
+        crate::sidebar_archive::toast(state, "デーモンに接続されていません");
+    }
+}
+
+fn poll_recovery(state: &mut State) -> bool {
+    fn received<T>(rx: &std::sync::mpsc::Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+        match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(Err("ホストが接続されていません".into())),
+        }
+    }
+    let mut changed = false;
+    if let Some(result) = state
+        .history_controls
+        .recovery
+        .list
+        .as_ref()
+        .and_then(received)
+    {
+        state.history_controls.recovery.list = None;
+        match result {
+            Ok(rows) => state.history_controls.recovery.rows = rows,
+            Err(message) => crate::sidebar_archive::toast(state, message),
+        }
+        changed = true;
+    }
+    if let Some((id, rx)) = &state.history_controls.recovery.restoring
+        && let Some(result) = received(rx)
+    {
+        let id = id.clone();
+        state.history_controls.recovery.restoring = None;
+        match result {
+            Ok(()) => {
+                crate::sidebar_archive::release_for_history(state, &id);
+                state
+                    .history_controls
+                    .recovery
+                    .rows
+                    .retain(|ws| ws.workspace_id != id);
+                state.history_controls.recovery.awaiting_directory = Some(id);
+                request_archives(state);
+            }
+            Err(message) => crate::sidebar_archive::toast(state, message),
+        }
+        changed = true;
+    }
+    if let Some(id) = &state.history_controls.recovery.awaiting_directory
+        && state
+            .workspaces
+            .iter()
+            .any(|ws| &ws.id == id && ws.archiving_at.is_none())
+    {
+        let id = id.clone();
+        state.history_controls.recovery.awaiting_directory = None;
+        if state.page == Page::History {
+            state.page = Page::Workspace;
+            select_workspace(state, &id);
+        }
+        changed = true;
+    }
+    changed
+}
+
+#[test]
+fn history_recovery_availability() {
+    let mut state = State::default();
+    let mut entry = mock_history(&state)
+        .into_iter()
+        .find(|e| e.archived)
+        .unwrap();
+    entry.workspace_id = Some("old".into());
+    entry.has_workspace_placement = true;
+    assert_eq!(recoverable_entry(&state, &entry), None);
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceRecovery".into()].into(),
+        ..Default::default()
+    });
+    assert!(!archives_supported(&state));
+    assert_eq!(recoverable_entry(&state, &entry), Some("old"));
+    entry.archived = false;
+    assert_eq!(recoverable_entry(&state, &entry), None);
+    entry.archived = true;
+    entry.workspace_id = Some(state.workspaces[0].id.clone());
+    assert_eq!(recoverable_entry(&state, &entry), None);
+}
+
 fn request_history(state: &mut State) {
+    if state.history_controls.next.is_none() {
+        request_archives(state);
+    }
     let controls = &state.history_controls;
     let search = controls.query.text.trim();
     if !state.live_mode {

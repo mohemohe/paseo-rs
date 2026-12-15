@@ -552,3 +552,122 @@ async fn selected_checkout_projects_remote_availability() {
         .unwrap()
         .unwrap();
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn history_recovers_an_agentless_worktree_without_undo() {
+    use paseo_client::{ClientIdentity, DaemonClient};
+    use paseo_desktop::bridge::composer_test_channels;
+    use paseo_desktop::state::{ConnectionStatus, Page, State};
+    use paseo_protocol::ClientType;
+    use rune::{Env, Runtime};
+    use std::path::Path;
+
+    let (home, daemon, bridge, cwd) = fixture().await;
+    let mut client = DaemonClient::connect(
+        &daemon.local_addr().to_string(),
+        home.path(),
+        TIMEOUT,
+        &ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "recovery-creator"),
+    )
+    .await
+    .unwrap();
+    let create = serde_json::from_value(json!({
+        "type":"workspace.create.request","requestId":"create",
+        "source":{"kind":"worktree","cwd":cwd,"worktreeSlug":"topic"}
+    }))
+    .unwrap();
+    let response = json!(client.request(create, "create").await.unwrap());
+    let workspace = &response["payload"]["workspace"];
+    let id = workspace["id"].as_str().expect("created worktree");
+    let path = Path::new(workspace["workspaceDirectory"].as_str().unwrap());
+    assert!(path.is_dir());
+    wait_for(&bridge, |event| match event {
+        BridgeEvent::Directory { workspaces } if workspaces.iter().any(|w| w.id == id) => Some(()),
+        _ => None,
+    });
+    apply(
+        &bridge,
+        Action::Archive {
+            workspace_id: id.into(),
+            force: true,
+        },
+        Event::Archived {
+            workspace_id: id.into(),
+            error: None,
+        },
+        |rows| rows.iter().all(|w| w.id != id),
+    );
+    assert!(!path.exists());
+    assert!(bridge.shutdown(Duration::from_secs(4)));
+
+    // Start a fresh desktop so neither the archive batch nor Undo can supply the row.
+    let handle = spawn(
+        BridgeOptions {
+            usage_reports: false,
+            daemon_integrations: offline_daemon::integrations(),
+            ..BridgeOptions::for_home(home.path(), false)
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let mut state = State::default();
+    let poll = composer_test_channels(&mut state, handle.commands.clone(), handle.events);
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    let wait = |rt: &mut Runtime<State>, ready: &dyn Fn(&Runtime<State>) -> bool| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            rt.update(poll);
+            rt.frame(1.0 / 60.0);
+            if ready(rt) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{:?} {:?}",
+                rt.state.history,
+                rt.state.visible_error
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&mut rt, &|rt| {
+        matches!(rt.state.connection, ConnectionStatus::Connected { .. })
+    });
+    rt.click("sidebar-history");
+    let button = format!("history-restore-workspace-{id}");
+    wait(&mut rt, &|rt| rt.find(&button).is_some());
+    assert!(rt.find("workspace-archived-toast-undo").is_none());
+
+    // The repository may go offline between listing and inspection.
+    let moved = home.path().join("offline");
+    std::fs::rename(&cwd, &moved).unwrap();
+    rt.click(&button);
+    wait(&mut rt, &|rt| rt.find("sidebar-toast").is_some());
+    assert!(rt.elements().iter().any(|el| {
+        el.key.as_deref() == Some("sidebar-toast")
+            && el.label.as_deref()
+                == Some("The source repository needed to restore this worktree no longer exists.")
+    }));
+    assert!(!path.exists());
+    std::fs::rename(&moved, &cwd).unwrap();
+    rt.click(&button);
+    wait(&mut rt, &|rt| {
+        rt.state.page == Page::Workspace
+            && rt.state.selected_workspace == id
+            && rt.state.workspaces.iter().any(|w| w.id == id)
+    });
+    assert!(path.is_dir());
+    assert!(path.join(".git").is_file());
+    handle.commands.send(BridgeCommand::Shutdown).unwrap();
+    handle.done.recv_timeout(Duration::from_secs(5)).unwrap();
+    time::timeout(TIMEOUT, daemon.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
