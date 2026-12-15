@@ -6,6 +6,7 @@
 //! interactive control has a stable key plus an explicit role or label where the role alone is
 //! not self-describing.
 
+pub(crate) mod add_project;
 mod command_center;
 mod composer;
 mod diagnostics;
@@ -14,6 +15,7 @@ mod history;
 mod onboarding;
 pub(crate) mod session;
 mod settings;
+mod setup;
 mod sidebar;
 mod tracks;
 mod workspace;
@@ -96,6 +98,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     layer.extend(crate::workspace_switcher::hud(state, t));
     onboarding::overlay(state, t, &kit, &mut layer);
     crate::commit::overlay(state, t, &kit, &mut layer);
+    add_project::overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
     let root = col()
         .key("paseo-root")

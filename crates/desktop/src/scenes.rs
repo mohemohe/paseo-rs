@@ -310,9 +310,28 @@ pub(crate) fn history_scene(state: &mut State) {
     state.history_controls.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
     state.history_controls.offset_minutes = 0;
     state.history_controls.next = Some("more".into());
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
+        ..Default::default()
+    });
+    state
+        .history_controls
+        .recovery
+        .rows
+        .push(paseo_protocol::ArchivedWorkspacePayload {
+            workspace_id: "bookmarks".into(),
+            project_id: "awayuki".into(),
+            project_name: "awayuki-desktop".into(),
+            name: "fix/bookmarks".into(),
+            branch: paseo_protocol::RequiredNullable(Some("fix/bookmarks".into())),
+            archived_at: "2026-12-10T10:24:00Z".into(),
+            agents: vec![],
+        });
     if let crate::state::HistoryState::Loaded(entries) = &mut state.history {
         entries.sort_by_key(|entry| entry.archived);
-        let archived = entries.pop().expect("archived mock agent");
+        let mut archived = entries.pop().expect("archived mock agent");
+        archived.workspace_id = Some("bookmarks".into());
+        archived.has_workspace_placement = true;
         entries.truncate(3);
         entries.push(archived);
         for (entry, day) in entries.iter_mut().zip([15, 15, 14, 10]) {
@@ -628,6 +647,140 @@ fn commit_dialog(state: &mut State) {
     crate::commit::receive(state, &request_id, Ok(files));
 }
 
+fn new_workspace_form(state: &mut State) {
+    *state = State::default();
+    composer::open_workspace_form(state);
+    let key = state.selected_composer_key().expect("workspace draft");
+    composer::choose_workspace_isolation(state, &key, composer::WorkspaceIsolation::Worktree);
+}
+
+fn new_workspace_form_ref_picker(state: &mut State) {
+    new_workspace_form(state);
+    let key = state.selected_composer_key().expect("workspace draft");
+    let name = "feature/bookmarks";
+    let form = composer::workspace_form_mut(state, &key).expect("workspace form");
+    form.worktree.branch_name = name.into();
+    let inputs = state
+        .compose
+        .branches
+        .get_mut(&key)
+        .expect("worktree inputs");
+    inputs.name.text = name.into();
+    inputs
+        .validation
+        .set(Err(format!("Branch '{name}' already exists")))
+        .unwrap();
+    inputs
+        .suggestions
+        .set(Ok(vec![
+            "refs/remotes/origin/main".into(),
+            "refs/heads/main".into(),
+            name.into(),
+            "release".into(),
+        ]))
+        .unwrap();
+    state.open_menu = Some(ShellMenu::WorkspaceRef);
+}
+
+fn setup_scene(state: &mut State, failed: bool) {
+    use paseo_protocol::{
+        RequiredNullable, SetupCommandStatus, WorkspaceSetupSnapshot, WorkspaceSetupStatus,
+        WorktreeSetupCommandSnapshot, WorktreeSetupDetail, WorktreeSetupKind,
+    };
+
+    *state = State::default();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceSetupRun".to_owned()].into(),
+        ..Default::default()
+    });
+    let workspace = state.selected_workspace().expect("mock workspace");
+    let install = "Installed 146 packages.\n";
+    let build = if failed {
+        "Compiling application...\nsrc/main.ts:8: Cannot find module './config'.\n"
+    } else {
+        "Compiling application...\nBuild complete.\n"
+    };
+    let snapshot = WorkspaceSetupSnapshot {
+        status: if failed {
+            WorkspaceSetupStatus::Failed
+        } else {
+            WorkspaceSetupStatus::Completed
+        },
+        detail: WorktreeSetupDetail {
+            kind: WorktreeSetupKind,
+            worktree_path: workspace.path.clone(),
+            branch_name: workspace.name.clone(),
+            log: format!("{install}{build}"),
+            commands: vec![
+                WorktreeSetupCommandSnapshot {
+                    index: 1,
+                    command: "npm ci".into(),
+                    cwd: workspace.path.clone(),
+                    log: install.into(),
+                    status: SetupCommandStatus::Completed,
+                    exit_code: RequiredNullable::value(0.0),
+                    duration_ms: Some(2450.0),
+                },
+                WorktreeSetupCommandSnapshot {
+                    index: 2,
+                    command: "npm run build".into(),
+                    cwd: workspace.path.clone(),
+                    log: build.into(),
+                    status: if failed {
+                        SetupCommandStatus::Failed
+                    } else {
+                        SetupCommandStatus::Completed
+                    },
+                    exit_code: RequiredNullable::value(if failed { 1.0 } else { 0.0 }),
+                    duration_ms: Some(870.0),
+                },
+            ],
+            truncated: None,
+        },
+        error: RequiredNullable(failed.then(|| "npm run build exited with code 1".into())),
+        blocked_source: None,
+    };
+    state
+        .setup
+        .snapshots
+        .insert(state.selected_workspace.clone(), snapshot);
+    crate::state::open_setup_tab(state);
+}
+
+fn workspace_scripts_scene(state: &mut State) {
+    use paseo_protocol::{
+        RequiredNullable, WorkspaceScript, WorkspaceScriptLifecycle, WorkspaceScriptType,
+    };
+
+    *state = State::default();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceScriptManagement".to_owned()].into(),
+        ..Default::default()
+    });
+    let script = |name: &str, lifecycle| WorkspaceScript {
+        script_name: name.into(),
+        kind: WorkspaceScriptType::Script,
+        hostname: "localhost".into(),
+        port: RequiredNullable::null(),
+        local_proxy_url: Default::default(),
+        public_proxy_url: Default::default(),
+        proxy_url: None,
+        tunnel: Default::default(),
+        lifecycle,
+        health: RequiredNullable::null(),
+        exit_code: None,
+        terminal_id: None,
+    };
+    state.setup.scripts.insert(
+        state.selected_workspace.clone(),
+        vec![
+            script("dev", WorkspaceScriptLifecycle::Running),
+            script("test", WorkspaceScriptLifecycle::Stopped),
+        ],
+    );
+    state.open_menu = Some(ShellMenu::Scripts);
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
@@ -658,9 +811,22 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center", command_center_scene),
     ("composer-attachments", composer_attachments_scene),
     ("model-menu", model_menu_scene),
+    ("git-menu", |state| {
+        *state = State::default();
+        state.open_menu = Some(ShellMenu::Git);
+    }),
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),
     ("archive-confirm", archive_confirm),
     ("commit-dialog", commit_dialog),
+    ("add-project", crate::view::add_project::scene),
+    ("new-workspace-form", new_workspace_form),
+    (
+        "new-workspace-form-ref-picker",
+        new_workspace_form_ref_picker,
+    ),
+    ("setup-completed", |state| setup_scene(state, false)),
+    ("setup-failed", |state| setup_scene(state, true)),
+    ("workspace-scripts", workspace_scripts_scene),
 ];

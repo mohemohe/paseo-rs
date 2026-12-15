@@ -2265,6 +2265,58 @@ fn git_workspace(features: &[&str]) -> State {
 }
 
 #[test]
+fn git_menu_archive_without_primary_supports_sidebar_undo() {
+    let mut state = git_workspace(&[]);
+    state.row_actions.undo = true;
+    let id = state.selected_workspace.clone();
+    let mut rt = runtime(state);
+    rt.click("changes-primary-cta-caret");
+    rt.click("workspace-archive-action");
+    assert!(!rt.state.workspaces.iter().any(|row| row.id == id));
+    assert!(crate::sidebar_archive::undo(&mut rt.state));
+    assert!(rt.state.workspaces.iter().any(|row| row.id == id));
+}
+
+#[test]
+fn git_menu_archive_uses_sidebar_worktree_preflight() {
+    use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+
+    let (mut state, rx) = live_state();
+    state.workspaces[0].kind = crate::state::WorkspaceKind::Worktree;
+    let mut rt = runtime(state);
+    rt.click("changes-primary-cta-caret");
+    let archive = rt
+        .elements()
+        .into_iter()
+        .find(|item| item.key.as_deref() == Some("workspace-archive-action"))
+        .expect("archive menu item");
+    assert_eq!(archive.label.as_deref(), Some("ワークスペースをアーカイブ"));
+    rt.click("workspace-archive-action");
+    assert_eq!(rt.state.open_menu, None);
+    let BridgeCommand::WorkspaceAction(WorkspaceAction::Preflight { workspace_id, cwd }) =
+        rx.try_recv().unwrap()
+    else {
+        panic!("expected checkout request")
+    };
+    assert_eq!(cwd, rt.state.workspaces[0].path);
+    assert!(!crate::sidebar_archive::can_start(
+        &rt.state,
+        &rt.state.workspaces[0]
+    ));
+    rt.update(|state, _| {
+        crate::sidebar_archive::handle(
+            state,
+            WorkspaceActionEvent::Preflight {
+                workspace_id,
+                result: Ok((true, 0)),
+            },
+        );
+    });
+    assert!(crate::sidebar_archive::confirming(&rt.state));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn git_menu_without_primary_gates_refresh_and_expires_mock_success() {
     for supported in [false, true] {
         let mut rt = runtime(git_workspace(if supported {

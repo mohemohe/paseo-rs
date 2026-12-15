@@ -5743,3 +5743,52 @@ fn agent_directory_search_fields_are_optional_nonnull_strings() {
         assert!(serde_json::from_value::<AgentDirectoryFilter>(json!({(field):null})).is_err());
     }
 }
+
+#[test]
+fn project_and_workspace_rpc_frames_roundtrip() {
+    for name in [
+        "validate_branch",
+        "branch_suggestions",
+        "directory_suggestions",
+        "project_suggestions",
+        "open_project",
+        "project_add",
+        "project_create_directory",
+        "workspace_github_search_repositories",
+        "project_github_clone",
+        "read_project_config",
+        "write_project_config",
+        "workspace_setup_status",
+        "workspace_setup_subscribe",
+        "workspace_setup_run",
+        "workspace_script_list",
+        "workspace_script_start",
+        "workspace_script_stop",
+        "start_workspace_script",
+        "paseo_worktree_list",
+        "create_paseo_worktree",
+        "paseo_worktree_archive",
+        "workspace_archive_list",
+        "workspace_recovery_inspect",
+        "workspace_recovery_restore",
+    ] {
+        let req = format!("{name}_request.json");
+        let res = format!("{name}_response.json");
+        assert_inbound_roundtrip(&req);
+        assert_outbound_roundtrip(&res);
+        let WSInboundMessage::Session { message } = decode_ws_inbound(&fixture(&req)).unwrap()
+        else {
+            panic!("{name}")
+        };
+        let identity = correlated_response_identity(&fixture_value(&res)).unwrap();
+        assert_eq!(
+            request_id(&message),
+            Some(identity.request_id.as_str()),
+            "{name}"
+        );
+    }
+    for push in ["workspace_setup_progress.json", "script_status_update.json"] {
+        assert_outbound_roundtrip(push);
+        assert!(correlated_response_identity(&fixture_value(push)).is_none());
+    }
+}

@@ -64,9 +64,14 @@ use crate::timeline::{
     UnknownDetail, UnknownValue,
 };
 
+mod add_project;
+pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
 mod navigation;
+mod setup;
+pub use setup::{SetupCommand, SetupUpdate};
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
+mod recovery;
 mod workspace_actions;
 mod workspace_labels;
 pub use workspace_actions::{WorkspaceAction, WorkspaceActionEvent};
@@ -176,6 +181,36 @@ impl HistoryQuery {
             cursor,
             archived_only: workspace_id.is_some(),
             workspace_id,
+        }
+    }
+}
+
+/// Each edit owns a fresh reply slot. Late replies cannot overwrite a newer query.
+pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
+
+#[derive(Clone, PartialEq)]
+pub enum BranchQuery {
+    Suggestions {
+        cwd: String,
+        query: String,
+        reply: BranchReply<Vec<String>>,
+    },
+    Validate {
+        cwd: String,
+        name: String,
+        reply: BranchReply<()>,
+    },
+}
+
+impl BranchQuery {
+    pub(crate) fn reject(self, message: &str) {
+        match self {
+            Self::Suggestions { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
+            Self::Validate { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
         }
     }
 }
@@ -350,6 +385,17 @@ impl DiagnosticsProbe {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    Branch(BranchQuery),
+    ListArchivedWorkspaces {
+        query: Option<String>,
+        reply: ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
+    },
+    RecoverWorkspace {
+        workspace_id: String,
+        reply: ProjectReply<Result<(), String>>,
+    },
+    Setup(SetupCommand),
+    WatchSetup(ProjectReply<SetupUpdate>),
     CollectDiagnostics {
         server_id: String,
         request_id: String,
@@ -450,6 +496,10 @@ pub enum BridgeCommand {
     /// A row action on the events connection, correlated independently of other requests.
     WorkspaceAction(WorkspaceAction),
     WatchProjectHeaders(ProjectReply<ProjectHeaders>),
+    AddProject {
+        action: AddProjectAction,
+        reply: ProjectReply<Result<AddProjectResult, String>>,
+    },
     ProjectAction {
         project_id: String,
         action: ProjectAction,
@@ -622,12 +672,18 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("plugin_id", plugin_id)
                 .field("pill_key", pill_key)
                 .finish(),
+            Self::Setup(_) => formatter.write_str("Setup"),
+            Self::WatchSetup(_) => formatter.write_str("WatchSetup"),
             Self::Track(_) => formatter.write_str("Track"),
             Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
+            Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
+            Self::Branch(_) => formatter.write_str("Branch(..)"),
+            Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
+            Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
             Self::WorkspaceAction(_) => formatter.write_str("WorkspaceAction(..)"),
             Self::SetWorkspacePinned {
                 workspace_id,
@@ -1255,6 +1311,7 @@ struct DirectoryState {
     reads_in_flight: HashMap<String, VecDeque<TimelineRead>>,
     /// Lent by the bridge for the connection's lifetime.
     shown: ShownTimelines,
+    setup_reply: Option<ProjectReply<SetupUpdate>>,
     headers: Option<(ProjectReply<ProjectHeaders>, ProjectHeaders)>,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
     projects: BTreeMap<String, WorkspaceProjectDescriptor>,
@@ -1296,6 +1353,7 @@ impl DirectoryState {
             reads_in_flight: HashMap::new(),
             shown: ShownTimelines::default(),
             projects: BTreeMap::new(),
+            setup_reply: None,
             headers: None,
             server_id: String::new(),
             project_list_request: None,
@@ -1612,6 +1670,12 @@ impl LiveSubscriptions {
         }
         let request_id = new_request_id();
         let mut events = DESKTOP_SESSION_EVENTS.to_vec();
+        if setup::supports(client, "workspaceScriptManagement") {
+            events.push(SessionEventSubscription::ScriptStatusUpdate);
+        }
+        if !setup::supports(client, "workspaceSetupObservation") {
+            events.push(SessionEventSubscription::WorkspaceSetupProgress);
+        }
         tracks::extend_subscriptions(client, &mut events);
         let message = client.events_subscription_request(&request_id, &events, Some(false))?;
         self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
@@ -2179,6 +2243,13 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 }
 
 pub(crate) enum ControlCommand {
+    Branch(BranchQuery, BridgeWaker),
+    ListArchivedWorkspaces(
+        Option<String>,
+        ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
+        BridgeWaker,
+    ),
+    RecoverWorkspace(String, ProjectReply<Result<(), String>>, BridgeWaker),
     ArchiveAgents(Vec<String>),
     RenameAgent(String, String),
     FetchPluginCatalog {
@@ -2888,6 +2959,22 @@ fn drain_disconnected_commands(
                 };
                 emit(events, waker, event);
             }
+            Ok(BridgeCommand::AddProject { reply, .. }) => {
+                reply.send(Err("ホストが接続されていません".into()));
+                waker();
+            }
+            Ok(BridgeCommand::ListArchivedWorkspaces { reply, .. }) => {
+                reply.send(Err("ホストが接続されていません".into()));
+                waker();
+            }
+            Ok(BridgeCommand::RecoverWorkspace { reply, .. }) => {
+                reply.send(Err("ホストが接続されていません".into()));
+                waker();
+            }
+            Ok(BridgeCommand::Branch(query)) => {
+                query.reject("ホストが接続されていません");
+                waker();
+            }
             // ConnectionChanged already cancelled any in-flight probe in the UI.
             Ok(BridgeCommand::CollectDiagnostics { .. }) => {}
             Ok(BridgeCommand::SearchFiles { reply, .. }) => {
@@ -2903,6 +2990,8 @@ fn drain_disconnected_commands(
             }
             Ok(
                 BridgeCommand::ProjectAction { .. }
+                | BridgeCommand::Setup(_)
+                | BridgeCommand::WatchSetup(_)
                 | BridgeCommand::WatchProjectHeaders(_)
                 | BridgeCommand::RemoveProject { .. },
             ) => {}
@@ -3318,6 +3407,7 @@ async fn run_connected(
     let mut older_reads = HashMap::<String, OlderRequest>::new();
     let mut live = LiveSubscriptions::for_client(&events_client);
     let mut sidebar = SidebarRequests::default();
+    let mut observed_setup = BTreeSet::new();
     let mut file_search: Option<FileSearch> = None;
     let mut diagnostics: Option<DiagnosticsProbe> = None;
     let mut track_requests = tracks::Requests::default();
@@ -3494,6 +3584,9 @@ async fn run_connected(
                         {
                             continue 'connected;
                         }
+                        if directory.setup_message(&message, events, waker) {
+                            continue 'connected;
+                        }
                         if let Some(event) = track_requests.reply(&message, &mut directory) {
                             if !emit(events, waker, BridgeEvent::Track(event)) {
                                 break 'connected LoopExit::Shutdown;
@@ -3519,6 +3612,14 @@ async fn run_connected(
                             }
                             continue 'connected;
                         }
+                        if sidebar.finish_add_project(&message, |project| {
+                            // Apply the response even if the project.update push has not arrived yet.
+                            directory.projects.insert(project.project_id.clone(), project.clone());
+                            emit_projects(&mut directory, events, waker);
+                        }) {
+                            waker();
+                            continue 'connected;
+                        }
                         if sidebar.finish_project_action(&message) {
                             continue 'connected;
                         }
@@ -3542,6 +3643,7 @@ async fn run_connected(
                                 ));
                             }
                             if let Some(workspace) = observed.created_workspace {
+                                directory.setup_descriptor(&workspace, waker);
                                 directory.workspaces.insert(workspace.id.clone(), workspace);
                                 if directory.ready()
                                     && !emit_directory(&mut directory, events, waker)
@@ -3587,7 +3689,7 @@ async fn run_connected(
                         | paseo_client::ClientError::InvalidResponse { ref request_id, .. })
                         if request_id.starts_with(crate::diagnostics::REQUEST_PREFIX)
                             || request_id.starts_with(FILE_SEARCH_PREFIX) => {}
-                    Err(ref error) if sidebar.reject_project_remove(error) => {}
+                    Err(ref error) if sidebar.reject_project_request(error) => waker(),
                     Err(error) => match track_requests.rejection(error).or_else(|error| sidebar_rejection(&mut sidebar, error)) {
                         Ok(event) => {
                             if matches!(event, BridgeEvent::UsageFailed { .. }) {
@@ -4379,6 +4481,19 @@ async fn run_connected(
                                 });
                             }
                         }
+                        Ok(BridgeCommand::WatchSetup(reply)) => {
+                            directory.setup_reply = Some(reply);
+                            for workspace in directory.workspaces.values() {
+                                directory.setup_descriptor(workspace, waker);
+                            }
+                        }
+                        Ok(BridgeCommand::Setup(command)) => {
+                            if let Some(message) = command.request(&events_client, &mut observed_setup)
+                                && let Err(error) = events_client.send(message).await
+                            {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
                         Ok(BridgeCommand::WatchProjectHeaders(reply)) => {
                             directory.headers = Some((reply, ProjectHeaders {
                                 host: directory.server_id.clone(),
@@ -4387,6 +4502,15 @@ async fn run_connected(
                                 ..Default::default()
                             }));
                             publish_headers(&mut directory, waker);
+                        }
+                        Ok(BridgeCommand::AddProject { action, reply }) => {
+                            let Some(message) = sidebar.add_project_request(action, reply) else {
+                                waker();
+                                continue;
+                            };
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                         }
                         Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
                             let message = sidebar.project_request(project_id, action, reply);
@@ -4402,6 +4526,27 @@ async fn run_connected(
                             let message = sidebar.remove_project_request(project_id, reply);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(BridgeCommand::ListArchivedWorkspaces { query, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, reply, waker.clone()))
+                                && let ControlCommand::ListArchivedWorkspaces(_, reply, _) = error.into_inner() {
+                                reply.send(Err("The daemon command queue is full".into()));
+                                waker();
+                            }
+                        }
+                        Ok(BridgeCommand::RecoverWorkspace { workspace_id, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::RecoverWorkspace(workspace_id, reply, waker.clone()))
+                                && let ControlCommand::RecoverWorkspace(_, reply, _) = error.into_inner() {
+                                reply.send(Err("The daemon command queue is full".into()));
+                                waker();
+                            }
+                        }
+                        Ok(BridgeCommand::Branch(query)) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
+                                && let ControlCommand::Branch(query, _) = error.into_inner() {
+                                query.reject("The daemon command queue is full");
+                                waker();
                             }
                         }
                         Ok(BridgeCommand::WorkspaceAction(action)) => {
@@ -5286,6 +5431,21 @@ async fn control_loop(
                 })
                 .into_iter()
                 .collect(),
+            ControlCommand::ListArchivedWorkspaces(query, reply, wake) => {
+                reply.send(recovery::list(&mut client, query).await);
+                wake();
+                Vec::new()
+            }
+            ControlCommand::RecoverWorkspace(workspace_id, reply, wake) => {
+                reply.send(recovery::recover(&mut client, &workspace_id).await);
+                wake();
+                Vec::new()
+            }
+            ControlCommand::Branch(query, wake) => {
+                bridge_composer::branch_query(&mut client, query).await;
+                wake();
+                Vec::new()
+            }
             ControlCommand::FetchProviders { cwd } => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_providers(&mut client, cwd).await,
             ))],
@@ -6455,6 +6615,9 @@ fn process_session_message(
             {
                 return true;
             }
+            for workspace in &payload.entries {
+                directory.setup_descriptor(workspace, waker);
+            }
             directory.workspaces = payload
                 .entries
                 .into_iter()
@@ -6497,6 +6660,7 @@ fn process_session_message(
                     {
                         return true;
                     }
+                    directory.setup_descriptor(&workspace, waker);
                     directory
                         .workspaces
                         .insert(workspace.id.clone(), *workspace);

@@ -185,3 +185,33 @@ async fn rejects_main_checkout_and_missing_workspace() {
     .await;
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn workspace_rpc_routes_return_correlated_responses() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    for (query, response) in [
+        (
+            json!({"type":"validate_branch_request","cwd":home.path(),"branchName":"main"}),
+            "validate_branch_response",
+        ),
+        (
+            json!({"type":"read_project_config_request","repoRoot":home.path()}),
+            "read_project_config_response",
+        ),
+        (
+            json!({"type":"workspace.script.list.request","workspaceId":"missing"}),
+            "workspace.script.list.response",
+        ),
+        (
+            json!({"type":"workspace.recovery.inspect.request","workspaceId":"missing"}),
+            "workspace.recovery.inspect.response",
+        ),
+    ] {
+        let payload = client.request(query, response).await;
+        let frame = json!({"type":"session","message":{"type":response,"payload":payload}});
+        paseo_protocol::decode_ws_outbound(&frame.to_string()).unwrap();
+    }
+    daemon.shutdown().await.unwrap();
+}

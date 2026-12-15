@@ -27,6 +27,18 @@ pub(crate) mod upload;
 pub(crate) mod usage;
 pub(crate) mod workspace;
 
+/// Core expands the configured root relative to this daemon's Paseo home.
+fn worktrees_root(paseo_home: &std::path::Path) -> Option<String> {
+    paseo_core::read_persisted_config(paseo_home, false)
+        .ok()?
+        .worktrees?
+        .root
+}
+
+fn is_paseo_owned_worktree_path(path: &str, paseo_home: &std::path::Path) -> bool {
+    workspace::worktree::is_owned_checkout(path, paseo_home, worktrees_root(paseo_home).as_deref())
+}
+
 /// Project/workspace registries shared by every service in one daemon.
 ///
 /// `FileBackedRegistry` caches the file after its first load, so each daemon must use a
@@ -92,12 +104,13 @@ impl DaemonServices {
             Arc::clone(&integrations.claude_usage),
             Arc::clone(&events),
         );
-        let workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
+        let mut workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
         let agent = AgentService::new(
             paseo_home.clone(),
             &registries,
             workspace.update_publisher(),
         );
+        workspace.agents = Some(agent.clone());
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         Self {
             started: std::time::Instant::now(),

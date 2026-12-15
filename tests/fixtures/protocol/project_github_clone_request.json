@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"project.github.clone.request","requestId":"rpc-9","repo":"org/repo","cloneProtocol":"ssh","targetDirectory":"/repo"}}

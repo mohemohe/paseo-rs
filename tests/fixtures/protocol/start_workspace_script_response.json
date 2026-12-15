@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"start_workspace_script_response","payload":{"requestId":"rpc-18","workspaceId":"wks_0123456789abcdef","scriptName":"dev","terminalId":"term1","error":null}}}

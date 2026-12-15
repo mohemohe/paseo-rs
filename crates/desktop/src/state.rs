@@ -27,6 +27,7 @@ use crate::timeline;
 
 mod fork;
 mod navigation;
+mod setup;
 pub(crate) mod turn_overlay;
 mod workspace_layout;
 pub(crate) use fork::{FORK_FAILED, ForkTarget, PendingFork, fork_turn};
@@ -34,6 +35,8 @@ use paseo_protocol::{
     AgentMetric, AgentPermissionAction, AgentPermissionResponse, AgentTimelineCursor,
     PermissionRequestKind,
 };
+pub use setup::SetupState;
+pub(crate) use setup::open_setup_tab;
 
 /// Daemon connectivity as the shell should present it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +312,8 @@ impl ThemePreference {
 /// A tab of the selected workspace other than one of its agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
+    /// The workspace's setup commands and their live output.
+    Setup,
     /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
     /// empty new-agent state.
     NewAgent { id: u32 },
@@ -322,6 +327,7 @@ impl WorkspaceTab {
     /// The stable element key of the tab's chip.
     pub fn key(&self) -> String {
         match self {
+            Self::Setup => "tab-setup".into(),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
             Self::NewWorkspace { id } => format!("tab-new-workspace-{id}"),
             Self::PluginPanel {
@@ -368,9 +374,12 @@ pub enum ActiveTab {
 /// The shell's dropdown menus; at most one is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellMenu {
+    WorkspaceProject,
+    WorkspaceRef,
     SidebarDisplay,
     /// The header's "…" workspace menu.
     Workspace,
+    Scripts,
     /// The tab bar's "+" new-tab menu.
     NewTab,
     /// The header's open-in-editor chevron menu.
@@ -595,8 +604,19 @@ pub enum HistoryState {
     Failed(String),
 }
 
+type HistoryReply<T> = std::sync::mpsc::Receiver<Result<T, String>>;
+
+#[derive(Default)]
+pub(crate) struct WorkspaceRecovery {
+    pub rows: Vec<paseo_protocol::ArchivedWorkspacePayload>,
+    pub list: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
+    pub restoring: Option<(String, HistoryReply<()>)>,
+    pub awaiting_directory: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
+    pub recovery: WorkspaceRecovery,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
     pub query: TextEdit,
@@ -1260,10 +1280,13 @@ pub struct State {
     pub usage_error: Option<String>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
+    pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
+    pub(crate) selected_project: Option<String>,
     pub(crate) commit_dialog: Option<crate::commit::DialogState>,
     pub(crate) commit_message: TextEdit,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
+    pub setup: SetupState,
     pub server_info: Option<ServerInfoView>,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
@@ -1593,9 +1616,12 @@ impl Default for State {
             usage_reports: mock_usage_reports(),
             usage_error: None,
             git_actions: BTreeMap::new(),
+            add_project_dialog: None,
+            selected_project: None,
             commit_dialog: None,
             commit_message: TextEdit::new(""),
             editors: mock_editors(),
+            setup: SetupState::default(),
             server_info: None,
             support: Default::default(),
             host_name: TextEdit::new(""),
@@ -1722,6 +1748,7 @@ impl State {
         }
         self.history_controls.request = None;
         self.history_controls.due = None;
+        self.history_controls.recovery = Default::default();
         self.history_controls.archived_request = None;
         self.history_controls.archived_workspace = None;
         if self.history_controls.reopening.take().is_some() {
@@ -3156,6 +3183,7 @@ fn entry(
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.selected_project = None;
         state.layout.explicit = true;
         if workspace_id == state.selected_workspace {
             state.visit_workspace();
@@ -3185,6 +3213,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists && !state.pending_archives.contains_key(agent_id) {
+        state.selected_project = None;
         state.compose.pending_selection = None;
         // An explicit history selection can open a background agent.
         let tabs = state

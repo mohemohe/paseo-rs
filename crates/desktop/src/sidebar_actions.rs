@@ -139,9 +139,16 @@ pub(crate) fn finish_workspace_pin(state: &mut State, workspace_id: &str, error:
     }
 }
 
-/// The project the top "新しいワークスペース" row creates in: the selected workspace's project,
-/// else the first project the sidebar lists.
+fn added_project(state: &State) -> Option<&ProjectInfo> {
+    let id = state.selected_project.as_ref()?;
+    state.projects.iter().find(|p| p.id == *id)
+}
+
+/// Prefer the just-added project until the user selects a workspace.
 pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
+    if let Some(project) = added_project(state) {
+        return Some(project.clone());
+    }
     if let Some(workspace) = state.selected_workspace() {
         return Some(project_of(workspace));
     }
@@ -183,9 +190,10 @@ pub(crate) fn new_workspace(state: &mut State) {
     if state.creating_workspace.is_some() {
         return;
     }
-    if state
-        .selected_workspace()
-        .is_some_and(|ws| ws.kind == WorkspaceKind::Worktree)
+    if added_project(state).is_none()
+        && state
+            .selected_workspace()
+            .is_some_and(|ws| ws.kind == WorkspaceKind::Worktree)
     {
         crate::composer::open_workspace_form(state);
         return;
@@ -196,10 +204,7 @@ pub(crate) fn new_workspace(state: &mut State) {
     }
 }
 
-/// The footer's and 検索's "プロジェクトを追加": asks for a folder (AppleScript `choose
-/// folder`, as the desktop has no native folder picker) and creates a directory workspace
-/// there (`workspace.create.request` without a project id), which registers the folder as a
-/// project on the host. Upstream adds the project alone with `project.add.request`.
+/// Open the host's Add project flow without creating a workspace.
 pub(crate) fn add_project(state: &mut State) {
     state.row_menu = None;
     state.open_menu = None;
@@ -209,47 +214,14 @@ pub(crate) fn add_project(state: &mut State) {
             .push(MockOutgoingAction::AddProjectRequested);
         return;
     }
-    if state.creating_workspace.is_some() {
+    if state.creating_workspace.is_some() || state.add_project_dialog.is_some() {
         return;
     }
-    let Some(commands) = state
-        .bridge_commands
-        .clone()
-        .filter(|_| state.is_connected())
-    else {
+    if !state.is_connected() || state.bridge_commands.is_none() {
         bridge_unavailable(state, "プロジェクトを追加できません");
         return;
-    };
-    std::thread::spawn(move || {
-        // A cancelled chooser adds nothing; the creation's outcome arrives as a bridge event.
-        if let Some(path) = choose_folder("プロジェクトを追加") {
-            let _ = commands.send(BridgeCommand::CreateWorkspace {
-                project_id: None,
-                path,
-            });
-        }
-    });
-}
-
-/// The folder the user picked in macOS's standard folder chooser, or `None` when cancelled.
-fn choose_folder(prompt: &str) -> Option<String> {
-    let script = format!(
-        "POSIX path of (choose folder with prompt \"{}\")",
-        prompt.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    let output = std::process::Command::new("osascript")
-        .args(["-e", &script])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let path = match path.strip_suffix('/') {
-        Some(trimmed) if !trimmed.is_empty() => trimmed.to_owned(),
-        _ => path,
-    };
-    (!path.is_empty()).then_some(path)
+    crate::view::add_project::open(state);
 }
 
 /// Upstream's new-workspace flow with its default "local" isolation: a directory workspace in
@@ -389,6 +361,8 @@ pub(crate) fn open_history(state: &mut State) {
 pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
     // Invalidate even before the debounced request goes out.
     state.history_controls.request = None;
+    state.history_controls.recovery.list = None;
+    state.history_controls.recovery.rows.clear();
     state.history_controls.next = None;
     state.history = HistoryState::Loading;
     let delay = std::time::Duration::from_millis(200);
@@ -397,6 +371,13 @@ pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
+    state.poll_setup()
+        | crate::view::add_project::poll(state, tx)
+        | poll_recovery(state)
+        | poll_history_requests(state, tx)
+}
+
+fn poll_history_requests(state: &mut State, tx: &mut Tx) -> bool {
     let mut expired = crate::command_center::poll_command_history(state, tx);
     // A refresh may produce no directory push when the sidebar stays unchanged.
     if let Some(open) = &state.history_controls.reopening {
@@ -438,7 +419,153 @@ pub(crate) fn load_more(state: &mut State) {
     }
 }
 
+pub(crate) fn archives_supported(state: &State) -> bool {
+    state.host_supports("workspaceRecovery") && state.host_supports("workspaceArchiveList")
+}
+
+pub(crate) fn recoverable_entry<'a>(state: &State, entry: &'a HistoryEntry) -> Option<&'a str> {
+    let id = entry.workspace_id.as_deref()?;
+    (state.host_supports("workspaceRecovery")
+        && !state.workspaces.iter().any(|ws| ws.id == id)
+        && ((entry.archived && entry.has_workspace_placement)
+            || state
+                .history_controls
+                .recovery
+                .rows
+                .iter()
+                .any(|ws| ws.workspace_id == id)))
+    .then_some(id)
+}
+
+pub(crate) fn request_archives(state: &mut State) {
+    if state.page != Page::History || !state.live_mode || !archives_supported(state) {
+        return;
+    }
+    let query = state.history_controls.query.text.trim();
+    let (reply, rx) = crate::bridge::ProjectReply::channel();
+    if state.is_connected()
+        && send(
+            state,
+            BridgeCommand::ListArchivedWorkspaces {
+                query: (!query.is_empty()).then(|| query.to_owned()),
+                reply,
+            },
+        )
+    {
+        state.history_controls.recovery.list = Some(rx);
+    }
+}
+
+pub(crate) fn recover_workspace(state: &mut State, id: &str) {
+    if !state.host_supports("workspaceRecovery")
+        || state.history_controls.recovery.restoring.is_some()
+    {
+        return;
+    }
+    let (reply, rx) = crate::bridge::ProjectReply::channel();
+    if state.is_connected()
+        && send(
+            state,
+            BridgeCommand::RecoverWorkspace {
+                workspace_id: id.to_owned(),
+                reply,
+            },
+        )
+    {
+        state.history_controls.reopening = None;
+        state.history_controls.recovery.restoring = Some((id.to_owned(), rx));
+    } else {
+        crate::sidebar_archive::toast(state, "デーモンに接続されていません");
+    }
+}
+
+fn poll_recovery(state: &mut State) -> bool {
+    fn received<T>(rx: &std::sync::mpsc::Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+        match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(Err("ホストが接続されていません".into())),
+        }
+    }
+    let mut changed = false;
+    if let Some(result) = state
+        .history_controls
+        .recovery
+        .list
+        .as_ref()
+        .and_then(received)
+    {
+        state.history_controls.recovery.list = None;
+        match result {
+            Ok(rows) => state.history_controls.recovery.rows = rows,
+            Err(message) => crate::sidebar_archive::toast(state, message),
+        }
+        changed = true;
+    }
+    if let Some((id, rx)) = &state.history_controls.recovery.restoring
+        && let Some(result) = received(rx)
+    {
+        let id = id.clone();
+        state.history_controls.recovery.restoring = None;
+        match result {
+            Ok(()) => {
+                crate::sidebar_archive::release_for_history(state, &id);
+                state
+                    .history_controls
+                    .recovery
+                    .rows
+                    .retain(|ws| ws.workspace_id != id);
+                state.history_controls.recovery.awaiting_directory = Some(id);
+                request_archives(state);
+            }
+            Err(message) => crate::sidebar_archive::toast(state, message),
+        }
+        changed = true;
+    }
+    if let Some(id) = &state.history_controls.recovery.awaiting_directory
+        && state
+            .workspaces
+            .iter()
+            .any(|ws| &ws.id == id && ws.archiving_at.is_none())
+    {
+        let id = id.clone();
+        state.history_controls.recovery.awaiting_directory = None;
+        if state.page == Page::History {
+            state.page = Page::Workspace;
+            select_workspace(state, &id);
+        }
+        changed = true;
+    }
+    changed
+}
+
+#[test]
+fn history_recovery_availability() {
+    let mut state = State::default();
+    let mut entry = mock_history(&state)
+        .into_iter()
+        .find(|e| e.archived)
+        .unwrap();
+    entry.workspace_id = Some("old".into());
+    entry.has_workspace_placement = true;
+    assert_eq!(recoverable_entry(&state, &entry), None);
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceRecovery".into()].into(),
+        ..Default::default()
+    });
+    assert!(!archives_supported(&state));
+    assert_eq!(recoverable_entry(&state, &entry), Some("old"));
+    entry.archived = false;
+    assert_eq!(recoverable_entry(&state, &entry), None);
+    entry.archived = true;
+    entry.workspace_id = Some(state.workspaces[0].id.clone());
+    assert_eq!(recoverable_entry(&state, &entry), None);
+}
+
 fn request_history(state: &mut State) {
+    if state.history_controls.next.is_none() {
+        request_archives(state);
+    }
     let controls = &state.history_controls;
     let search = controls.query.text.trim();
     if !state.live_mode {
@@ -983,6 +1110,12 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
             }
         }
     }
+}
+
+pub(crate) fn archive_from_git_menu(state: &mut State) {
+    crate::state::set_open_menu(state, None);
+    let id = state.selected_workspace.clone();
+    crate::sidebar_archive::archive(state, &id);
 }
 
 /// Runs a git action on the selected workspace's checkout. An unavailable action shows why

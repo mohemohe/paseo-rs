@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.script.start.response","payload":{"requestId":"rpc-16","workspaceId":"wks_0123456789abcdef","scriptName":"dev","script":{"scriptName":"dev","type":"service","hostname":"localhost","port":3000,"proxyUrl":null,"lifecycle":"running","health":"healthy","exitCode":null,"terminalId":"term1"},"error":null}}}

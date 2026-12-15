@@ -289,6 +289,10 @@ pub(crate) fn shortcut(state: &mut State) {
     begin(state, ids);
 }
 
+pub(crate) fn can_start(state: &State, row: &Workspace) -> bool {
+    !selecting(state) && state.archive.plan.is_none() && !row_busy(state, row)
+}
+
 pub(crate) fn archive(state: &mut State, id: &str) {
     if !selecting(state) {
         begin(state, vec![id.to_owned()]);
@@ -568,13 +572,17 @@ pub(crate) fn restore_for_history(state: &mut State, id: &str) -> bool {
     ) {
         return false;
     }
+    release_for_history(state, id);
+    true
+}
+
+pub(crate) fn release_for_history(state: &mut State, id: &str) {
     // Release only this row from an optimistic batch, leaving its siblings undoable.
     state.archive.suppressed.remove(id);
     for batch in &mut state.archive.batches {
         batch.hidden.remove(id);
         batch.undoable &= !batch.hidden.is_empty();
     }
-    true
 }
 
 pub(crate) fn undo(state: &mut State) -> bool {
@@ -645,11 +653,15 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent) {
         WorkspaceActionEvent::Archived {
             workspace_id,
             error,
-        } => archived(state, &workspace_id, error),
+        } => {
+            archived(state, &workspace_id, error);
+            crate::sidebar_actions::request_archives(state);
+        }
         WorkspaceActionEvent::Undone {
             workspace_id,
             error,
         } => {
+            crate::sidebar_actions::request_archives(state);
             crate::sidebar_actions::history_workspace_restored(
                 state,
                 &workspace_id,

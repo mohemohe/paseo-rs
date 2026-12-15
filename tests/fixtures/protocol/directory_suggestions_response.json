@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"directory_suggestions_response","payload":{"requestId":"rpc-3","directories":["/repo"],"entries":[{"path":"/repo","kind":"directory"}],"error":null}}}

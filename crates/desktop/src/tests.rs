@@ -962,11 +962,18 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "command-center",
             "composer-attachments",
             "model-menu",
+            "git-menu",
             "sidebar-row-menu",
             "sidebar-label-create",
             "sidebar-selection",
             "archive-confirm",
             "commit-dialog",
+            "add-project",
+            "new-workspace-form",
+            "new-workspace-form-ref-picker",
+            "setup-completed",
+            "setup-failed",
+            "workspace-scripts",
         ]
     );
 
@@ -1011,6 +1018,12 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("workspace-header").is_none());
             continue;
         }
+        if name.starts_with("new-workspace-form") {
+            assert!(rt.find("new-workspace-form").is_some());
+            assert!(rt.find("workspace-tabs").is_none());
+            assert!(rt.find("timeline-scroll").is_none());
+            continue;
+        }
         if name == "command-center" {
             assert!(rt.find("command-center").is_some(), "{name} renders 検索");
             assert!(rt.find("command-center-workspace-ws-paseo").is_none());
@@ -1039,10 +1052,12 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "{name} has no permanent plugin pane"
         );
         let plugin_tab = matches!(name, "plugin-counter" | "live-plugin-panel");
+        let setup_tab = matches!(name, "setup-completed" | "setup-failed");
+        assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab,
-            "{name} renders the timeline unless a plugin tab is active"
+            !plugin_tab && !setup_tab,
+            "{name} renders the timeline only on agent tabs"
         );
         match name {
             "timeline-find" => {
