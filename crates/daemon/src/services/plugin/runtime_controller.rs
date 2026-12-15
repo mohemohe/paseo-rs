@@ -1,22 +1,27 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, FutureExt, Shared, join_all};
-use paseo_plugin_compiler::{CompiledPlugin, PluginRequirements};
+use paseo_plugin_compiler::{CompiledPlugin, PluginRequirements, emit_client_bundle};
 use paseo_plugin_runtime::{
-    PluginError, PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream, PluginRuntime,
-    RuntimeModuleGraph, RuntimePluginBundle,
+    PluginError, PluginHostEvent, PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream,
+    PluginOutput, PluginRuntime, RuntimePluginBundle,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use super::validate_manifest_compatibility;
+use super::subscriptions::Events;
+use super::supervisor::{Host, Process};
+use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 
 const PLUGIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const PLUGIN_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,10 +46,24 @@ pub(crate) struct PluginCatalogData {
     pub(crate) requirements: Option<PluginRequirements>,
 }
 
-#[derive(Debug)]
+#[derive(Clone)]
+enum Worker {
+    Process(Process),
+    Thread(Arc<PluginRuntime>),
+}
+
 struct RunningPlugin {
-    runtime: Option<Arc<PluginRuntime>>,
+    runtime: Option<Worker>,
     catalog: PluginCatalogData,
+}
+
+impl RunningPlugin {
+    fn failure(&self) -> Option<String> {
+        match &self.runtime {
+            Some(Worker::Process(process)) => process.failure(),
+            _ => None,
+        }
+    }
 }
 
 enum PluginRuntimeState {
@@ -67,7 +86,7 @@ impl Default for PluginLogState {
     }
 }
 
-type InvocationResult = Result<Option<Value>, String>;
+type InvocationResult = Result<PluginOutput, String>;
 
 struct PendingInvocation {
     plugin_id: String,
@@ -176,51 +195,59 @@ impl Drop for InFlightStartGuard {
 
 type DrainingWorker = Shared<BoxFuture<'static, ()>>;
 
-/// Rust cannot force-kill an in-process Boa thread. After a shutdown timeout
-/// we keep its join task independently of the plugin's visible failure state.
+/// Keep the supervisor's reap task (or the fallback thread's join task)
+/// independently of the plugin's visible failure state after a stop timeout.
 /// Starts for the same ID wait up to another shutdown timeout and fail if the
 /// old worker is still running. Daemon shutdown uses one deadline for all workers.
 #[derive(Clone)]
 pub(crate) struct PluginRuntimeController {
+    pub(super) events: Arc<EventSources>,
     states: Arc<Mutex<HashMap<String, PluginRuntimeState>>>,
     draining: Arc<Mutex<HashMap<String, DrainingWorker>>>,
     shutdown_timeout: Duration,
     logs: Arc<Mutex<HashMap<String, PluginLogState>>>,
     pending: Arc<Mutex<HashMap<u64, PendingInvocation>>>,
     next_invocation: Arc<AtomicU64>,
-    shutting_down: Arc<AtomicBool>,
+    shutting_down: watch::Sender<bool>,
+    host: Host,
+    rpc_timeout: Duration,
+    restart_backoff: Duration,
     inflight_starts: InFlightStartTracker,
 }
 
 impl Default for PluginRuntimeController {
     fn default() -> Self {
+        Self::new(Arc::default())
+    }
+}
+
+impl PluginRuntimeController {
+    pub(super) fn new(events: Arc<EventSources>) -> Self {
         Self {
+            events,
             states: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(Mutex::new(HashMap::new())),
             shutdown_timeout: PLUGIN_SHUTDOWN_TIMEOUT,
             logs: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_invocation: Arc::new(AtomicU64::new(1)),
-            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutting_down: watch::channel(false).0,
+            host: Host::discover(),
+            rpc_timeout: PLUGIN_RPC_TIMEOUT,
+            restart_backoff: Duration::from_millis(500),
             inflight_starts: InFlightStartTracker::default(),
         }
     }
 }
 
 fn catalog_data(compiled: &CompiledPlugin) -> Result<PluginCatalogData, String> {
-    let client_bundle = match compiled.client.as_ref() {
-        Some(client_graph) => {
-            let graph = RuntimeModuleGraph::from_module_graph(client_graph)
-                .map_err(|error| error.to_string())?;
-            let bundle = json!({
-                "format": "paseo-rs.module-graph.v1",
-                "graph": graph,
-            });
-            serde_json::to_string(&bundle)
-                .map_err(|error| format!("failed to serialize client module graph: {error}"))?
-        }
-        None => String::new(),
-    };
+    let client_bundle = compiled
+        .client
+        .as_ref()
+        .map(emit_client_bundle)
+        .transpose()
+        .map_err(|error| format!("failed to emit client bundle: {error}"))?
+        .unwrap_or_default();
     Ok(PluginCatalogData {
         client_bundle_hash: sha256_hex(client_bundle.as_bytes()),
         client_bundle,
@@ -249,6 +276,7 @@ impl PluginRuntimeController {
         drop(tokio::spawn(async move {
             let result = controller.run_start(&task_plugin_id, &directory).await;
             drop(inflight_start);
+            controller.events.catalog_changed(&task_plugin_id).await;
             let _ = sender.send(result);
         }));
 
@@ -264,10 +292,12 @@ impl PluginRuntimeController {
             .states
             .lock()
             .expect("plugin runtime state mutex poisoned");
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if *self.shutting_down.borrow() {
             return Err(format!("Plugin runtime is shutting down: {plugin_id}"));
         }
-        if matches!(states.get(plugin_id), Some(PluginRuntimeState::Running(_))) {
+        if let Some(PluginRuntimeState::Running(running)) = states.get(plugin_id)
+            && !matches!(&running.runtime, Some(Worker::Process(process)) if process.finished())
+        {
             return Err(format!("Plugin is already running: {plugin_id}"));
         }
         if matches!(states.get(plugin_id), Some(PluginRuntimeState::Stopping(_))) {
@@ -290,10 +320,8 @@ impl PluginRuntimeController {
         }
         let directory = source_path.to_path_buf();
         let runtime_plugin_id = plugin_id.to_owned();
-        let (log_store, log_sink) = self.log_store_and_sink(plugin_id);
-        let shutdown_before_worker = Arc::clone(&self.shutting_down);
-        let started = match tokio::task::spawn_blocking(
-            move || -> Result<(Option<PluginRuntime>, PluginCatalogData), String> {
+        let compiled = tokio::task::spawn_blocking(
+            move || -> Result<(Option<RuntimePluginBundle>, PluginCatalogData), String> {
                 let compiled = paseo_plugin_compiler::compile_directory(&directory, None)
                     .map_err(|error| error.to_string())?;
                 validate_manifest_compatibility(&compiled.manifest)
@@ -304,23 +332,21 @@ impl PluginRuntimeController {
                 }
                 let mut bundle = RuntimePluginBundle::from_compiled(&compiled)
                     .map_err(|error| error.to_string())?;
-                let worker_plugin_id = runtime_plugin_id.clone();
                 bundle.plugin_id = runtime_plugin_id;
-                if shutdown_before_worker.load(Ordering::SeqCst) {
-                    return Err(format!(
-                        "Plugin runtime is shutting down: {worker_plugin_id}"
-                    ));
-                }
-                let runtime =
-                    PluginRuntime::start_bundle_with_log_sink(bundle, log_sink, log_store)
-                        .map_err(|error| error.to_string())?;
-                Ok((Some(runtime), catalog))
+                Ok((Some(bundle), catalog))
             },
         )
         .await
-        {
-            Ok(started) => started,
-            Err(error) => Err(format!("plugin runtime start task failed: {error}")),
+        .map_err(|error| format!("plugin runtime start task failed: {error}"))
+        .and_then(|result| result);
+
+        let started = match compiled {
+            Ok((Some(bundle), catalog)) => self
+                .start_worker(bundle)
+                .await
+                .map(|worker| (Some(worker), catalog)),
+            Ok((None, catalog)) => Ok((None, catalog)),
+            Err(error) => Err(error),
         };
 
         match started {
@@ -331,13 +357,13 @@ impl PluginRuntimeController {
                         .states
                         .lock()
                         .expect("plugin runtime state mutex poisoned");
-                    if self.shutting_down.load(Ordering::SeqCst) {
+                    if *self.shutting_down.borrow() {
                         true
                     } else {
                         states.insert(
                             plugin_id.to_owned(),
                             PluginRuntimeState::Running(RunningPlugin {
-                                runtime: runtime.take().map(Arc::new),
+                                runtime: runtime.take(),
                                 catalog,
                             }),
                         );
@@ -349,7 +375,7 @@ impl PluginRuntimeController {
                         let _ = self
                             .shutdown_worker(
                                 plugin_id,
-                                Arc::new(runtime),
+                                runtime,
                                 Instant::now() + self.shutdown_timeout,
                             )
                             .await;
@@ -361,6 +387,43 @@ impl PluginRuntimeController {
             }
             Err(error) => Err(self.record_start_failure(plugin_id, error)),
         }
+    }
+
+    async fn start_worker(&self, bundle: RuntimePluginBundle) -> Result<Worker, String> {
+        if *self.shutting_down.borrow() {
+            return Err(format!(
+                "Plugin runtime is shutting down: {}",
+                bundle.plugin_id
+            ));
+        }
+        let (store, sink) = self.log_store_and_sink(&bundle.plugin_id);
+        if let Some(path) = self.host.binary()? {
+            let plugin_id = bundle.plugin_id.clone();
+            let process = Process::start(
+                path,
+                bundle,
+                sink,
+                self.shutting_down.subscribe(),
+                self.restart_backoff,
+            )
+            .await?;
+            let changes = process.phase_changes();
+            let events = Arc::clone(&self.events);
+            tokio::spawn(async move {
+                tokio::pin!(changes);
+                while changes.next().await.is_some() {
+                    events.catalog_changed(&plugin_id).await;
+                }
+            });
+            return Ok(Worker::Process(process));
+        }
+        tokio::task::spawn_blocking(move || {
+            PluginRuntime::start_bundle_with_log_sink(bundle, sink, store)
+                .map(|runtime| Worker::Thread(Arc::new(runtime)))
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|e| format!("plugin runtime start task failed: {e}"))?
     }
 
     fn record_start_failure(&self, plugin_id: &str, error: String) -> String {
@@ -388,6 +451,7 @@ impl PluginRuntimeController {
             let result = controller
                 .stop_with_deadline(&task_plugin_id, deadline)
                 .await;
+            controller.events.catalog_changed(&task_plugin_id).await;
             let _ = sender.send(result);
         }));
         receiver.await.unwrap_or_else(|_| {
@@ -470,13 +534,23 @@ impl PluginRuntimeController {
     async fn shutdown_worker(
         &self,
         plugin_id: &str,
-        runtime: Arc<PluginRuntime>,
+        runtime: Worker,
         deadline: Instant,
     ) -> Result<(), String> {
-        let mut shutdown = tokio::task::spawn_blocking(move || runtime.shutdown());
+        let mut shutdown = match runtime {
+            Worker::Process(process) => process.shutdown(deadline),
+            Worker::Thread(runtime) => tokio::task::spawn_blocking(move || runtime.shutdown())
+                .map(|result| {
+                    result
+                        .map_err(|e| format!("plugin shutdown task failed: {e}"))?
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .boxed()
+                .shared(),
+        };
         match tokio::time::timeout_at(deadline, &mut shutdown).await {
-            Ok(Ok(result)) => result.map(|_| ()).map_err(|error| error.to_string()),
-            Ok(Err(error)) => Err(format!("plugin shutdown task failed: {error}")),
+            Ok(result) => result,
             Err(_) => {
                 // Register before changing Stopping to Failed, which permits a retry.
                 self.draining
@@ -518,7 +592,7 @@ impl PluginRuntimeController {
     }
 
     pub(crate) async fn stop_all(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        self.shutting_down.send_replace(true);
         let deadline = Instant::now() + self.shutdown_timeout;
         let plugin_ids = {
             let states = self
@@ -561,10 +635,11 @@ impl PluginRuntimeController {
         let mut entries = states
             .iter()
             .filter_map(|(plugin_id, state)| match state {
-                PluginRuntimeState::Running(running) => {
+                PluginRuntimeState::Running(running) if running.failure().is_none() => {
                     Some((plugin_id.clone(), running.catalog.clone()))
                 }
-                PluginRuntimeState::Stopping(_)
+                PluginRuntimeState::Running(_)
+                | PluginRuntimeState::Stopping(_)
                 | PluginRuntimeState::Stopped
                 | PluginRuntimeState::Failed(_) => None,
             })
@@ -573,17 +648,72 @@ impl PluginRuntimeController {
         entries
     }
 
-    pub(crate) fn unsupported_subscription_error(&self, plugin_id: &str, method: &str) -> String {
+    fn worker(&self, plugin_id: &str, kind: &str, method: &str) -> Result<Worker, String> {
         let states = self
             .states
             .lock()
             .expect("plugin runtime state mutex poisoned");
-        match states.get(plugin_id) {
-            Some(PluginRuntimeState::Running(_)) => {
-                format!("Plugin {plugin_id} does not contribute RPC {method}")
+        let Some(PluginRuntimeState::Running(running)) = states.get(plugin_id) else {
+            return Err(format!("Plugin is not available: {plugin_id}"));
+        };
+        running
+            .runtime
+            .clone()
+            .ok_or_else(|| format!("Plugin {plugin_id} does not contribute {kind} {method}"))
+    }
+
+    pub(super) async fn subscribe(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        input: Option<Value>,
+        events: Events,
+    ) -> Result<SubscriptionRelease, String> {
+        let runtime = match self.worker(plugin_id, "subscription", method)? {
+            Worker::Process(process) => {
+                return process
+                    .subscribe(plugin_id, method, input, self.rpc_timeout, events)
+                    .await;
             }
-            _ => format!("Plugin is not available: {plugin_id}"),
+            Worker::Thread(runtime) => runtime,
+        };
+        if !runtime
+            .methods()
+            .iter()
+            .any(|m| m.subscription && m.name == method)
+        {
+            return Err(format!(
+                "Plugin {plugin_id} does not contribute subscription {method}"
+            ));
         }
+
+        let id = self.next_invocation.fetch_add(1, Ordering::Relaxed);
+        let name = method.to_owned();
+        let controller = self.clone();
+        let setup = tokio::task::spawn_blocking(move || {
+            let worker = Arc::downgrade(&runtime);
+            let sink = Arc::new(move |event: &PluginHostEvent| {
+                if events.send(event.clone()).is_err()
+                    && let Some(worker) = worker.upgrade()
+                {
+                    worker.request_release(id);
+                }
+            });
+            if let Err(error) = runtime.subscribe(id, &name, input, sink) {
+                if matches!(error, PluginError::Transport { .. }) {
+                    controller.handle_worker_exit(runtime.plugin_id(), &runtime);
+                }
+                return Err(error.to_string());
+            }
+            // A timed-out or disconnected caller drops the task result too.
+            Ok(SubscriptionRelease::new(move || {
+                runtime.request_release(id)
+            }))
+        });
+        tokio::time::timeout(self.rpc_timeout, setup)
+            .await
+            .map_err(|_| format!("Plugin RPC timed out: {plugin_id}.{method}"))?
+            .map_err(|error| format!("Plugin subscription setup failed: {error}"))?
     }
 
     pub(crate) async fn invoke(
@@ -591,28 +721,19 @@ impl PluginRuntimeController {
         plugin_id: &str,
         method: &str,
         input: Option<Value>,
-    ) -> Result<Option<Value>, String> {
-        let runtime = {
-            let states = self
-                .states
-                .lock()
-                .expect("plugin runtime state mutex poisoned");
-            match states.get(plugin_id) {
-                Some(PluginRuntimeState::Running(running)) => match &running.runtime {
-                    Some(runtime) => Arc::clone(runtime),
-                    None => {
-                        return Err(format!(
-                            "Plugin {plugin_id} does not contribute RPC {method}"
-                        ));
-                    }
-                },
-                _ => return Err(format!("Plugin is not available: {plugin_id}")),
+    ) -> InvocationResult {
+        let runtime = match self.worker(plugin_id, "RPC", method)? {
+            Worker::Process(process) => {
+                return process
+                    .invoke(plugin_id, method, input, self.rpc_timeout)
+                    .await;
             }
+            Worker::Thread(runtime) => runtime,
         };
         if !runtime
             .methods()
             .iter()
-            .any(|descriptor| descriptor.name == method)
+            .any(|descriptor| !descriptor.subscription && descriptor.name == method)
         {
             return Err(format!(
                 "Plugin {plugin_id} does not contribute RPC {method}"
@@ -635,9 +756,8 @@ impl PluginRuntimeController {
         let controller = self.clone();
         let plugin_id_for_worker = plugin_id.to_owned();
         let method_for_worker = method.to_owned();
-        let input = input.unwrap_or(Value::Null);
         drop(tokio::task::spawn_blocking(move || {
-            let result = runtime.invoke(&method_for_worker, input);
+            let result = runtime.invoke_output(&method_for_worker, input);
             if matches!(result, Err(PluginError::Transport { .. })) {
                 controller.handle_worker_exit(&plugin_id_for_worker, &runtime);
             }
@@ -653,7 +773,7 @@ impl PluginRuntimeController {
             }
         }));
 
-        match tokio::time::timeout(PLUGIN_RPC_TIMEOUT, receiver).await {
+        match tokio::time::timeout(self.rpc_timeout, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(format!(
                 "Plugin invocation task stopped before producing a result: {plugin_id}"
@@ -698,7 +818,7 @@ impl PluginRuntimeController {
             let published = matches!(
                 states.get(plugin_id),
                 Some(PluginRuntimeState::Running(RunningPlugin {
-                    runtime: Some(current),
+                    runtime: Some(Worker::Thread(current)),
                     ..
                 })) if Arc::ptr_eq(current, runtime)
             );
@@ -716,6 +836,9 @@ impl PluginRuntimeController {
             format!("[paseo] {message}"),
         );
         self.reject_pending(plugin_id, &message);
+        let events = Arc::clone(&self.events);
+        let id = plugin_id.to_owned();
+        tokio::spawn(async move { events.catalog_changed(&id).await });
     }
 
     pub(crate) fn status(&self, plugin_id: &str) -> PluginRuntimeStatusSnapshot {
@@ -724,10 +847,17 @@ impl PluginRuntimeController {
             .lock()
             .expect("plugin runtime state mutex poisoned");
         match states.get(plugin_id) {
-            Some(PluginRuntimeState::Running(_)) => PluginRuntimeStatusSnapshot {
-                status: PluginRuntimeStatus::Running,
-                error: None,
-            },
+            Some(PluginRuntimeState::Running(running)) => {
+                let error = running.failure();
+                PluginRuntimeStatusSnapshot {
+                    status: if error.is_some() {
+                        PluginRuntimeStatus::Failed
+                    } else {
+                        PluginRuntimeStatus::Running
+                    },
+                    error,
+                }
+            }
             Some(PluginRuntimeState::Failed(error)) => PluginRuntimeStatusSnapshot {
                 status: PluginRuntimeStatus::Failed,
                 error: Some(error.clone()),
@@ -810,6 +940,81 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn missing_host_fails_server_plugin_and_reports_search_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [
+            dir.path().join("bin/paseo-plugin-host"),
+            dir.path().join("paseo-plugin-host"),
+        ];
+        let controller = PluginRuntimeController {
+            host: Host::Search(paths.to_vec()),
+            ..Default::default()
+        };
+        let id = "local-example";
+        let error = controller
+            .start(id, &local_plugin_fixture())
+            .await
+            .unwrap_err();
+        assert!(error.contains("paseo-plugin-host not found"));
+        assert!(error.contains("PASEO_PLUGIN_HOST_BIN"));
+        for path in paths {
+            assert!(error.contains(&path.display().to_string()));
+        }
+        assert_eq!(
+            controller.status(id),
+            PluginRuntimeStatusSnapshot {
+                status: PluginRuntimeStatus::Failed,
+                error: Some(error),
+            }
+        );
+        assert!(controller.catalog().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_thread_routes_binary_results_events_and_release() {
+        let controller = PluginRuntimeController {
+            host: Host::InProcess,
+            ..Default::default()
+        };
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subscriptions");
+        let id = "subscriptions";
+        controller.start(id, &fixture).await.unwrap();
+        let (sink, mut events) = Events::channel(1024);
+        let release = controller
+            .subscribe(id, "watch", Some(json!("mixed")), sink)
+            .await
+            .unwrap();
+        assert_eq!(
+            controller
+                .invoke(id, "bytes", Some(json!({})))
+                .await
+                .unwrap(),
+            PluginOutput::Binary(vec![0, 255]),
+        );
+        for expected in [
+            PluginOutput::Json(Some(json!("mixed"))),
+            PluginOutput::Binary(vec![1, 0, 254]),
+            PluginOutput::Json(Some(json!("ready"))),
+            PluginOutput::Json(Some(json!("live"))),
+        ] {
+            let (PluginHostEvent::SubscriptionEvent { event, .. }, _) = events.try_recv().unwrap()
+            else {
+                panic!("missing event")
+            };
+            assert_eq!(event, expected);
+        }
+        drop(release);
+        assert_eq!(
+            controller
+                .invoke(id, "stats", Some(json!({})))
+                .await
+                .unwrap(),
+            PluginOutput::Json(Some(json!({"aborted":"mixed", "cleaned":1}))),
+        );
+        controller.stop_all().await;
+    }
+
     fn local_plugin_fixture() -> PathBuf {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
@@ -827,7 +1032,7 @@ mod tests {
             .expect("plugin runtime state mutex poisoned");
         match states.get(plugin_id) {
             Some(PluginRuntimeState::Running(RunningPlugin {
-                runtime: Some(runtime),
+                runtime: Some(Worker::Thread(runtime)),
                 ..
             })) => Arc::clone(runtime),
             _ => panic!("plugin {plugin_id} should be running with a server worker"),
@@ -838,6 +1043,7 @@ mod tests {
     async fn restart_waits_for_timed_out_worker_before_creating_a_replacement() {
         let id = "local-example";
         let controller = PluginRuntimeController {
+            host: Host::InProcess,
             shutdown_timeout: Duration::from_millis(200),
             ..Default::default()
         };
@@ -965,7 +1171,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_exit_during_rpc_fails_plugin_and_reaches_plugin_log() {
-        let controller = PluginRuntimeController::default();
+        let controller = PluginRuntimeController {
+            host: Host::InProcess,
+            ..Default::default()
+        };
         controller
             .start("local-example", &local_plugin_fixture())
             .await
@@ -1011,3 +1220,7 @@ mod tests {
         controller.stop_all().await;
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "supervision_tests.rs"]
+mod supervision_tests;

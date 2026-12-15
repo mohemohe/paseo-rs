@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use paseo_client::{ClientIdentity, DaemonClient, PluginRpcEvent, PluginRpcOutput};
 use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
 use paseo_protocol::{
-    PluginLogStream, PluginStatus, RpcErrorPayload, SessionOutboundMessage, WSOutboundMessage,
-    decode_ws_outbound,
+    ClientType, PluginLogStream, PluginStatus, RpcErrorPayload, SessionOutboundMessage,
+    WSOutboundMessage, decode_ws_outbound,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -17,6 +18,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[path = "support/plugin_activity.rs"]
+mod plugin_activity;
 
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -46,27 +50,40 @@ async fn shutdown_cleanly(handle: DaemonHandle) {
 }
 
 async fn connect_client(handle: &DaemonHandle) -> ClientWebSocket {
+    connect_with_capabilities(handle, None).await
+}
+
+async fn connect_with_capabilities(
+    handle: &DaemonHandle,
+    capabilities: Option<Value>,
+) -> ClientWebSocket {
     let url = format!("ws://{}/ws", handle.local_addr());
     let mut client = bounded(connect_async(url.as_str()))
         .await
         .expect("/ws handshake should succeed")
         .0;
-    send_json(
-        &mut client,
-        json!({
-            "type": "hello",
-            "clientId": "plugin-runtime-test",
-            "clientType": "cli",
-            "protocolVersion": 1,
-        }),
-    )
-    .await;
+    let mut hello = json!({
+        "type": "hello",
+        "clientId": "plugin-runtime-test",
+        "clientType": "cli",
+        "protocolVersion": 1,
+    });
+    if let Some(capabilities) = capabilities {
+        hello["capabilities"] = capabilities;
+    }
+    hello["capabilities"]["owned_subscriptions"] = json!(true);
+    send_json(&mut client, hello).await;
     match receive_outbound(&mut client).await {
         WSOutboundMessage::Session {
             message: SessionOutboundMessage::Status { .. },
         } => {}
         other => panic!("expected server_info status first, received {other:?}"),
     }
+    plugin_activity::subscribe(&mut client).await;
+    assert!(matches!(
+        receive_session_message(&mut client).await,
+        SessionOutboundMessage::SessionEventsSetSubscriptionResponse { .. }
+    ));
     client
 }
 
@@ -182,6 +199,15 @@ fn invoke_request(request_id: &str, method: &str, input: Value) -> Value {
 }
 
 async fn install_local_plugin(client: &mut ClientWebSocket, plugin_path: &str, request_id: &str) {
+    install_directory_plugin(client, plugin_path, request_id, "local-example").await;
+}
+
+async fn install_directory_plugin(
+    client: &mut ClientWebSocket,
+    plugin_path: &str,
+    request_id: &str,
+    plugin_id: &str,
+) {
     send_session_message(
         client,
         json!({
@@ -194,7 +220,7 @@ async fn install_local_plugin(client: &mut ClientWebSocket, plugin_path: &str, r
     match receive_session_message(client).await {
         SessionOutboundMessage::PluginDirectoryInstallResponse { payload } => {
             assert_eq!(payload.request_id, request_id);
-            assert_eq!(payload.plugin.id.as_str(), "local-example");
+            assert_eq!(payload.plugin.id.as_str(), plugin_id);
             assert_eq!(payload.plugin.status, PluginStatus::Running);
             assert!(payload.plugin.enabled);
         }
@@ -493,5 +519,333 @@ async fn plugin_console_output_is_captured_in_log_tail() {
         other => panic!("expected plugin logs response, received {other:?}"),
     }
 
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_preserves_missing_and_null_input_over_websocket() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(&home, json!({"version": 1, "pluginsEnabled": true}));
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("local-example");
+    let path = copy_local_plugin(&directory);
+    fs::write(
+        directory.join("index.server.ts"),
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        const inspect = defineRpc({
+            name: "inspect", input: z.string().nullish(), output: z.string()
+        });
+        export default function contribute(server) {
+            server.handle(inspect, value => value === null ? "null" : typeof value);
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    install_local_plugin(&mut client, &path, "install-inspect").await;
+
+    let mut missing = invoke_request("missing", "inspect", Value::Null);
+    missing.as_object_mut().unwrap().remove("input");
+    let null = invoke_request("null", "inspect", Value::Null);
+    for (request, expected) in [(missing, "undefined"), (null, "null")] {
+        send_session_message(&mut client, request).await;
+        match receive_session_message(&mut client).await {
+            SessionOutboundMessage::PluginRpcInvokeResponse { payload } => {
+                assert_eq!(payload.output.as_value(), Some(&json!(expected)));
+            }
+            other => panic!("expected plugin RPC response, received {other:?}"),
+        }
+    }
+    shutdown_cleanly(handle).await;
+}
+
+async fn start_subscription_daemon(home: &TempDir) -> (DaemonHandle, ClientWebSocket) {
+    write_config(home, json!({"version": 1, "pluginsEnabled": true}));
+    let handle = start_test_daemon(home).await;
+    let mut admin = connect_client(&handle).await;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subscriptions");
+    install_directory_plugin(
+        &mut admin,
+        path.to_str().unwrap(),
+        "install",
+        "subscriptions",
+    )
+    .await;
+    (handle, admin)
+}
+
+async fn connect_rust_client(handle: &DaemonHandle, home: &TempDir) -> DaemonClient {
+    let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "test-client-id");
+    DaemonClient::connect(
+        &handle.local_addr().to_string(),
+        home.path(),
+        TEST_TIMEOUT,
+        &identity,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_client_preserves_missing_and_null_subscription_inputs() {
+    let home = tempfile::tempdir().unwrap();
+    let (handle, _admin) = start_subscription_daemon(&home).await;
+    let mut client = connect_rust_client(&handle, &home).await;
+    for (method, input, expected) in [
+        ("optional", None, "undefined"),
+        ("watch", Some(Value::Null), "null"),
+    ] {
+        let (_, mut events) = client
+            .subscribe_plugin_rpc("subscriptions", method, input)
+            .await
+            .unwrap();
+        assert_eq!(
+            bounded(events.recv(&mut client)).await.unwrap(),
+            Some(PluginRpcEvent::Json(json!(expected)))
+        );
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_ack_precedes_early_pushes_and_failed_setup_discards_them() {
+    let home = tempfile::tempdir().unwrap();
+    let (handle, mut client) = start_subscription_daemon(&home).await;
+    let subscribe = |id: &str, input: Value| {
+        json!({
+            "type": "plugin.rpc.subscribe.request", "requestId": id,
+            "pluginId": "subscriptions", "method": "watch", "input": input,
+        })
+    };
+    for (id, input, reason) in [
+        ("invalid", json!(123), "input"),
+        ("throw", json!("throw"), "setup failed"),
+    ] {
+        send_session_message(&mut client, subscribe(id, input)).await;
+        let error = receive_rpc_error_and_activity(&mut client).await;
+        assert_eq!(error.request_id, id);
+        assert_eq!(
+            error.request_type.as_deref(),
+            Some("plugin.rpc.subscribe.request")
+        );
+        assert!(error.error.contains(reason), "{error:?}");
+    }
+    send_session_message(&mut client, subscribe("watch", Value::Null)).await;
+    let SessionOutboundMessage::PluginRpcSubscribeResponse { payload } =
+        receive_session_message(&mut client).await
+    else {
+        panic!("subscription acknowledgement must be first");
+    };
+    assert_eq!(payload.request_id, "watch");
+    let id = payload.subscription_id;
+    assert!(!id.is_empty());
+    for expected in ["null", "ready"] {
+        let SessionOutboundMessage::PluginRpcEvent { payload } =
+            receive_session_message(&mut client).await
+        else {
+            panic!("expected an early subscription event");
+        };
+        assert_eq!(payload.subscription_id, id);
+        assert_eq!(payload.event.as_value(), Some(&json!(expected)));
+    }
+
+    // This hello omits plugin_binary_payloads.
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.rpc.invoke.request", "requestId": "legacy",
+            "pluginId": "subscriptions", "method": "bytes", "input": {},
+        }),
+    )
+    .await;
+    let error = receive_rpc_error_and_activity(&mut client).await;
+    assert_eq!(error.request_id, "legacy");
+    assert_eq!(
+        error.request_type.as_deref(),
+        Some("plugin.rpc.invoke.request")
+    );
+    assert_eq!(error.code.as_deref(), Some("handler_error"));
+    assert_eq!(
+        error.error,
+        "Request failed: Update Paseo to receive the binary output of plugin RPC subscriptions.bytes"
+    );
+
+    send_session_message(&mut client, subscribe("legacy-events", json!("mixed"))).await;
+    let SessionOutboundMessage::PluginRpcSubscribeResponse { payload } =
+        receive_session_message(&mut client).await
+    else {
+        panic!("expected acknowledgement");
+    };
+    let id = payload.subscription_id;
+    assert!(matches!(receive_session_message(&mut client).await,
+        SessionOutboundMessage::PluginRpcEvent {payload}
+        if payload.subscription_id == id && payload.event.as_value() == Some(&json!("mixed"))
+    ));
+    assert!(matches!(receive_session_message(&mut client).await,
+        SessionOutboundMessage::PluginRpcClosed {payload}
+        if payload.subscription_id == id && payload.error.as_deref() == Some("This connection cannot carry binary plugin events")
+    ));
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_frame_is_the_only_invoke_response() {
+    let home = tempfile::tempdir().unwrap();
+    let (handle, _admin) = start_subscription_daemon(&home).await;
+    let mut client =
+        connect_with_capabilities(&handle, Some(json!({"plugin_binary_payloads": true}))).await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.rpc.invoke.request", "requestId": "out",
+            "pluginId": "subscriptions", "method": "bytes", "input": {},
+        }),
+    )
+    .await;
+    assert_eq!(
+        receive_message(&mut client).await,
+        Message::binary(vec![0x21, 3, b'o', b'u', b't', 0, 255])
+    );
+    send_session_message(
+        &mut client,
+        json!({"type": "ping", "requestId": "after-output"}),
+    )
+    .await;
+    assert!(matches!(receive_session_message(&mut client).await,
+        SessionOutboundMessage::Pong {payload} if payload.request_id == "after-output"
+    ));
+    shutdown_cleanly(handle).await;
+}
+
+async fn wait_for_subscription_cleanup(admin: &mut ClientWebSocket, aborted: &str, cleaned: u32) {
+    bounded(async {
+        loop {
+            send_session_message(
+                admin,
+                json!({
+                    "type": "plugin.rpc.invoke.request", "requestId": "stats",
+                    "pluginId": "subscriptions", "method": "stats", "input": {},
+                }),
+            )
+            .await;
+            let SessionOutboundMessage::PluginRpcInvokeResponse { payload } =
+                receive_session_message(admin).await
+            else {
+                panic!("expected subscription stats");
+            };
+            if payload.output.as_value() == Some(&json!({"aborted": aborted, "cleaned": cleaned})) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_client_binary_rpc_mixed_events_release_and_disconnect() {
+    let home = tempfile::tempdir().unwrap();
+    let (handle, mut admin) = start_subscription_daemon(&home).await;
+    let mut client = connect_rust_client(&handle, &home).await;
+    let (id, mut events) = client
+        .subscribe_plugin_rpc("subscriptions", "watch", Some(json!("mixed")))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .invoke_plugin_rpc_output("subscriptions", "bytes", Some(json!({})))
+            .await
+            .unwrap(),
+        PluginRpcOutput::Binary(vec![0, 255]),
+    );
+    for expected in [
+        PluginRpcEvent::Json(json!("mixed")),
+        PluginRpcEvent::Binary(vec![1, 0, 254]),
+        PluginRpcEvent::Json(json!("ready")),
+        PluginRpcEvent::Json(json!("live")),
+    ] {
+        assert_eq!(
+            bounded(events.recv(&mut client)).await.unwrap(),
+            Some(expected)
+        );
+    }
+    let (other, mut remaining) = client
+        .subscribe_plugin_rpc("subscriptions", "watch", Some(json!("second")))
+        .await
+        .unwrap();
+    assert_ne!(other, id);
+    client.release_subscription(&id).await.unwrap();
+    assert_eq!(bounded(events.recv(&mut client)).await.unwrap(), None);
+    wait_for_subscription_cleanup(&mut admin, "mixed", 1).await;
+    assert_eq!(
+        bounded(remaining.recv(&mut client)).await.unwrap(),
+        Some(PluginRpcEvent::Json(json!("second")))
+    );
+    client.close().await;
+    wait_for_subscription_cleanup(&mut admin, "second", 2).await;
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_failure_invalid_push_and_plugin_reload_close_subscriptions() {
+    let home = tempfile::tempdir().unwrap();
+    let (handle, mut admin) = start_subscription_daemon(&home).await;
+    let mut client = connect_rust_client(&handle, &home).await;
+    let (_, mut finite) = client
+        .subscribe_plugin_rpc("subscriptions", "watch", Some(json!("finite")))
+        .await
+        .unwrap();
+    for expected in [
+        PluginRpcEvent::Json(json!("last")),
+        PluginRpcEvent::Closed(None),
+    ] {
+        assert_eq!(
+            bounded(finite.recv(&mut client)).await.unwrap(),
+            Some(expected)
+        );
+    }
+    for mode in ["reject", "invalid-event"] {
+        let (_, mut events) = client
+            .subscribe_plugin_rpc("subscriptions", "watch", Some(json!(mode)))
+            .await
+            .unwrap();
+        let Some(PluginRpcEvent::Closed(Some(error))) =
+            bounded(events.recv(&mut client)).await.unwrap()
+        else {
+            panic!("expected subscription error for {mode}");
+        };
+        if mode == "reject" {
+            assert!(error.contains("stream failed"), "{error}");
+        }
+        assert_eq!(bounded(events.recv(&mut client)).await.unwrap(), None);
+    }
+    let (_, mut events) = client
+        .subscribe_plugin_rpc("subscriptions", "watch", Some(json!("reload")))
+        .await
+        .unwrap();
+    for expected in ["reload", "ready"] {
+        assert_eq!(
+            bounded(events.recv(&mut client)).await.unwrap(),
+            Some(PluginRpcEvent::Json(json!(expected)))
+        );
+    }
+    send_session_message(
+        &mut admin,
+        plugin_id_request("plugin.reload.request", "reload", "subscriptions"),
+    )
+    .await;
+    assert!(matches!(
+        receive_session_message(&mut admin).await,
+        SessionOutboundMessage::PluginReloadResponse { .. }
+    ));
+    assert_eq!(
+        bounded(events.recv(&mut client)).await.unwrap(),
+        Some(PluginRpcEvent::Closed(Some(
+            "Plugin stopped: subscriptions".into()
+        )))
+    );
+    client.close().await;
     shutdown_cleanly(handle).await;
 }

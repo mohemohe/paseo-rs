@@ -23,11 +23,13 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The daemon's plugin RPC deadline is 30 seconds; the timed-out response
 /// must arrive well before this bound.
 const RPC_TIMEOUT_BOUND: Duration = Duration::from_secs(45);
-/// The handler stays busy past the daemon's 30 second deadline and then
-/// returns, so the worker is free again for daemon shutdown.
-const HANDLER_BUSY_MS: i64 = 33_000;
+/// A successful follow-up RPC must arrive long before this handler could finish.
+const HANDLER_BUSY_MS: i64 = 90_000;
 /// Distinctive RPC input that must never reach the plugin log.
 const SECRET_MARKER: &str = "rpc-input-must-not-be-logged";
+
+#[path = "support/plugin_activity.rs"]
+mod plugin_activity;
 
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -57,6 +59,7 @@ async fn connect_client(handle: &DaemonHandle) -> ClientWebSocket {
         json!({
             "type": "hello",
             "clientId": "plugin-rpc-timeout-test",
+            "capabilities": {"owned_subscriptions": true},
             "clientType": "cli",
             "protocolVersion": 1,
         }),
@@ -68,6 +71,11 @@ async fn connect_client(handle: &DaemonHandle) -> ClientWebSocket {
         } => {}
         other => panic!("expected server_info status first, received {other:?}"),
     }
+    plugin_activity::subscribe(&mut client).await;
+    assert!(matches!(
+        receive_session_message(&mut client, TEST_TIMEOUT).await,
+        SessionOutboundMessage::SessionEventsSetSubscriptionResponse { .. }
+    ));
     client
 }
 
@@ -166,6 +174,17 @@ export function increment(input: RpcInput<typeof incrementRpc>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timed_out_plugin_rpc_is_recorded_in_plugin_log() {
+    let exe = std::env::current_exe().unwrap();
+    let host = exe
+        .ancestors()
+        .find(|dir| dir.ends_with("debug") || dir.ends_with("release"))
+        .expect("expected Cargo profile directory")
+        .join(format!("paseo-plugin-host{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        host.is_file(),
+        "missing {}. Run mbxl build -j 3 -p paseo-plugin-runtime --bin paseo-plugin-host first",
+        host.display()
+    );
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     fs::write(
         home.path().join("config.json"),
@@ -246,33 +265,38 @@ async fn timed_out_plugin_rpc_is_recorded_in_plugin_log() {
         json!("Error: Plugin RPC timed out: local-example.increment")
     );
 
-    send_session_message(
-        &mut client,
-        json!({
-            "type": "plugin.logs.get.request",
-            "requestId": "logs-busy",
-            "pluginId": "local-example",
-        }),
-    )
-    .await;
-    match receive_session_message(&mut client, TEST_TIMEOUT).await {
-        SessionOutboundMessage::PluginLogsGetResponse { payload } => {
+    bounded(async {
+        loop {
+            send_session_message(
+                &mut client,
+                json!({
+                    "type": "plugin.logs.get.request",
+                    "requestId": "logs-busy",
+                    "pluginId": "local-example",
+                }),
+            )
+            .await;
+            let SessionOutboundMessage::PluginLogsGetResponse { payload } =
+                receive_session_message(&mut client, TEST_TIMEOUT).await
+            else {
+                panic!("expected plugin logs response");
+            };
             assert_eq!(payload.request_id, "logs-busy");
             let entries = payload
                 .entries
                 .iter()
                 .map(|entry| (entry.stream, entry.message.as_str()))
                 .collect::<Vec<_>>();
-            assert_eq!(
-                entries,
-                vec![
+            assert!(
+                entries.starts_with(&[
                     (PluginLogStream::Stdout, "[paseo] Loading plugin"),
                     (PluginLogStream::Stdout, "[paseo] Plugin ready"),
                     (
                         PluginLogStream::Stderr,
                         "[paseo] Plugin RPC timed out: local-example.increment"
                     ),
-                ]
+                ]),
+                "{entries:?}"
             );
             assert!(
                 entries
@@ -280,12 +304,46 @@ async fn timed_out_plugin_rpc_is_recorded_in_plugin_log() {
                     .all(|(_, message)| !message.contains(SECRET_MARKER)),
                 "plugin log must not contain RPC input"
             );
+            if entries.contains(&(PluginLogStream::Stdout, "[paseo] Plugin restarted")) {
+                assert_eq!(entries.len(), 5);
+                assert_eq!(entries[3].0, PluginLogStream::Stderr);
+                assert!(
+                    entries[3]
+                        .1
+                        .contains("Plugin process exited: local-example")
+                );
+                assert!(entries[3].1.contains("RPC deadline exceeded"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        other => panic!("expected plugin logs response, received {other:?}"),
+    })
+    .await;
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.rpc.invoke.request",
+            "requestId": "after-timeout",
+            "pluginId": "local-example",
+            "method": "increment",
+            "input": { "value": 1, "note": SECRET_MARKER },
+        }),
+    )
+    .await;
+    match receive_session_message(&mut client, TEST_TIMEOUT).await {
+        SessionOutboundMessage::PluginRpcInvokeResponse { payload } => {
+            assert_eq!(payload.request_id, "after-timeout");
+            assert_eq!(
+                payload.output.as_value(),
+                Some(&json!({
+                    "value": 2, "handledBy": "plugin subprocess",
+                }))
+            );
+        }
+        other => panic!("expected RPC from replacement host, received {other:?}"),
     }
 
-    // The busy handler returns a few seconds after the deadline; shutdown
-    // waits for the worker within its own bounded stop deadline.
     timeout(RPC_TIMEOUT_BOUND, handle.shutdown())
         .await
         .expect("daemon shutdown timed out")

@@ -34,6 +34,7 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(crate) enum OutboundFrame {
     Text(String),
+    Binary(Vec<u8>),
     RestartAck(RestartRequestedAck),
     Close { code: u16, reason: &'static str },
 }
@@ -56,6 +57,10 @@ impl OutboundSender {
 
     pub(crate) async fn send_text(&self, text: String) -> bool {
         self.send_frame(OutboundFrame::Text(text), false).await
+    }
+
+    pub(crate) async fn send_binary(&self, bytes: Vec<u8>) -> bool {
+        self.send_frame(OutboundFrame::Binary(bytes), false).await
     }
 
     pub(crate) async fn send_close(&self, code: u16, reason: &'static str) -> bool {
@@ -240,10 +245,10 @@ impl SubscriptionRegistry {
     }
 }
 
-/// Hello capabilities that change what agent events and timeline pages a
-/// source receives (upstream `CLIENT_CAPS`).
+/// Hello capabilities that shape delivery to a source (upstream `CLIENT_CAPS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliveryCapabilities {
+    pub(crate) plugin_binary_payloads: bool,
     pub(crate) background_agents: bool,
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
@@ -335,6 +340,10 @@ impl SessionContext {
 
     pub(crate) fn supports_background_agents(&self) -> bool {
         self.delivery_capabilities().background_agents
+    }
+
+    pub(crate) fn supports_plugin_binary_payloads(&self) -> bool {
+        self.delivery_capabilities().plugin_binary_payloads
     }
 
     pub(crate) fn supports_agent_active_turn_behaviors(&self) -> bool {
@@ -741,7 +750,7 @@ fn required_permission_for_inbound(
     message: &SessionInboundMessage,
 ) -> InboundPermissionRequirement {
     match message {
-        SessionInboundMessage::Ping { .. } => {
+        SessionInboundMessage::GetDaemonConfig(_) | SessionInboundMessage::Ping { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
         SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
@@ -781,6 +790,9 @@ fn required_permission_for_inbound(
         }
         SessionInboundMessage::RestartServer { .. }
         | SessionInboundMessage::DaemonUpdate { .. }
+        | SessionInboundMessage::SetDaemonConfig(_)
+        | SessionInboundMessage::PluginRegistryList(_)
+        | SessionInboundMessage::PluginRegistryGet(_)
         | SessionInboundMessage::PluginCatalogGet(_)
         | SessionInboundMessage::PluginList(_)
         | SessionInboundMessage::PluginLogsGet(_)
@@ -900,6 +912,10 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         }
         SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
         SessionInboundMessage::WaitForFinish(_) => "wait_for_finish_request",
+        SessionInboundMessage::GetDaemonConfig(_) => "get_daemon_config_request",
+        SessionInboundMessage::SetDaemonConfig(_) => "set_daemon_config_request",
+        SessionInboundMessage::PluginRegistryList(_) => "plugin.registry.list.request",
+        SessionInboundMessage::PluginRegistryGet(_) => "plugin.registry.get.request",
         SessionInboundMessage::PluginCatalogGet(_) => "plugin.catalog.get.request",
         SessionInboundMessage::PluginList(_) => "plugin.list.request",
         SessionInboundMessage::PluginLogsGet(_) => "plugin.logs.get.request",
@@ -987,6 +1003,10 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::WaitForFinish(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::GetDaemonConfig(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::SetDaemonConfig(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginRegistryList(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginRegistryGet(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginList(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginLogsGet(payload) => Some(payload.request_id.as_str()),
@@ -1198,6 +1218,46 @@ pub(crate) async fn dispatch(
             services
                 .workspace
                 .handle(&ctx, WorkspaceRequest::Fetch(payload))
+                .await;
+        }
+        SessionInboundMessage::GetDaemonConfig(payload) => {
+            services
+                .plugin
+                .handle(&ctx, PluginRequest::DaemonConfig(payload.request_id, None))
+                .await;
+        }
+        SessionInboundMessage::SetDaemonConfig(payload) => {
+            let _config = services.config_gate.read().await;
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::DaemonConfig(payload.request_id, Some(payload.config)),
+                )
+                .await;
+        }
+        SessionInboundMessage::PluginRegistryList(payload) => {
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::UnsupportedRegistry(
+                        "plugin.registry.list.request",
+                        payload.request_id,
+                    ),
+                )
+                .await;
+        }
+        SessionInboundMessage::PluginRegistryGet(payload) => {
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::UnsupportedRegistry(
+                        "plugin.registry.get.request",
+                        payload.request_id,
+                    ),
+                )
                 .await;
         }
         SessionInboundMessage::PluginCatalogGet(payload) => {
