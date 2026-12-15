@@ -251,6 +251,9 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) project_updates: bool,
     pub(crate) timeline_rewind_operations: bool,
     pub(crate) reasoning_merge_enum: bool,
+    pub(crate) timeline_notifications: bool,
+    pub(crate) plugin_timeline_items: bool,
+    pub(crate) timeline_provider_switches: bool,
 }
 
 /// One `agent.timeline.set_subscription` owned by a source.
@@ -377,6 +380,16 @@ impl SessionContext {
     /// sources with `timeline_rewind_operations`.
     pub(crate) fn applies_timeline_rewinds(&self) -> bool {
         self.delivery_capabilities().timeline_rewind_operations
+    }
+
+    pub(crate) fn supports_timeline_item(&self, kind: &str) -> bool {
+        let caps = self.delivery_capabilities();
+        match kind {
+            "notification" => caps.timeline_notifications,
+            "plugin" => caps.plugin_timeline_items,
+            "provider_switch" => caps.timeline_provider_switches,
+            _ => true,
+        }
     }
 
     /// Upstream `CLIENT_CAPS.reasoningMergeEnum`: without it `reasoning_merge`
@@ -765,6 +778,8 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE)
         }
         SessionInboundMessage::AgentForkContext { .. }
+        | SessionInboundMessage::AgentTimelineSearch(_)
+        | SessionInboundMessage::AgentTimelineListPrompts(_)
         | SessionInboundMessage::ListProviderSubagents { .. }
         | SessionInboundMessage::FetchProviderSubagentTimeline { .. }
         | SessionInboundMessage::ListBackgroundWork { .. }
@@ -917,6 +932,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SessionEventsSetSubscription(_) => {
             "session.events.set_subscription.request"
         }
+        SessionInboundMessage::AgentTimelineSearch(_) => "agent.timeline.search.request",
+        SessionInboundMessage::AgentTimelineListPrompts(_) => "agent.timeline.list_prompts.request",
         SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
         SessionInboundMessage::WaitForFinish(_) => "wait_for_finish_request",
         SessionInboundMessage::PluginCatalogGet(_) => "plugin.catalog.get.request",
@@ -1020,6 +1037,10 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
             Some(payload.request_id.as_str())
         }
         SessionInboundMessage::SessionEventsSetSubscription(payload) => {
+            Some(payload.request_id.as_str())
+        }
+        SessionInboundMessage::AgentTimelineSearch(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::AgentTimelineListPrompts(payload) => {
             Some(payload.request_id.as_str())
         }
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(payload.request_id.as_str()),
@@ -1346,6 +1367,18 @@ pub(crate) async fn dispatch(
                     .reset_status_fingerprints(ctx.connection_id());
                 services.workspace.kick_observer();
             }
+        }
+        SessionInboundMessage::AgentTimelineSearch(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SearchTimeline(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentTimelineListPrompts(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListTimelinePrompts(payload))
+                .await;
         }
         SessionInboundMessage::FetchAgentTimeline(payload) => {
             services

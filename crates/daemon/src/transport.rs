@@ -864,6 +864,12 @@ fn set_delivery_capabilities(
             == Some(true),
         timeline_rewind_operations: capabilities.and_then(|caps| caps.timeline_rewind_operations)
             == Some(true),
+        timeline_notifications: capabilities.and_then(|caps| caps.timeline_notifications)
+            == Some(true),
+        plugin_timeline_items: capabilities.and_then(|caps| caps.plugin_timeline_items)
+            == Some(true),
+        timeline_provider_switches: capabilities.and_then(|caps| caps.timeline_provider_switches)
+            == Some(true),
         reasoning_merge_enum: capabilities.and_then(|caps| caps.reasoning_merge_enum) == Some(true),
     });
 }
@@ -901,6 +907,9 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("agentBackgroundWork".to_owned(), Value::Bool(true)),
             ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
             ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
+            ("agentTimelinePromptIndex".to_owned(), Value::Bool(true)),
+            ("timelineFreshnessCheck".to_owned(), Value::Bool(true)),
+            ("wholeTurnTimeline".to_owned(), Value::Bool(true)),
             (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
             (
                 SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),

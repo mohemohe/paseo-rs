@@ -652,6 +652,10 @@ pub enum SessionInboundMessage {
     SessionEventsSetSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     #[serde(rename = "fetch_agent_timeline_request")]
     FetchAgentTimeline(Box<FetchAgentTimelineRequestPayload>),
+    #[serde(rename = "agent.timeline.search.request")]
+    AgentTimelineSearch(Box<AgentTimelineSearchRequestPayload>),
+    #[serde(rename = "agent.timeline.list_prompts.request")]
+    AgentTimelineListPrompts(Box<AgentTimelineListPromptsRequestPayload>),
     #[serde(rename = "agent.fork_context.request")]
     AgentForkContext {
         agent_id: String,
@@ -1000,6 +1004,16 @@ pub enum SessionOutboundMessage {
     FetchAgentTimelineResponse {
         #[serde(deserialize_with = "crate::json::deserialize_object")]
         payload: Box<FetchAgentTimelineResponsePayload>,
+    },
+    #[serde(rename = "agent.timeline.search.response")]
+    AgentTimelineSearchResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineSearchResponsePayload>,
+    },
+    #[serde(rename = "agent.timeline.list_prompts.response")]
+    AgentTimelineListPromptsResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineListPromptsResponsePayload>,
     },
     #[serde(rename = "agent.timeline.replacement")]
     AgentTimelineReplacement {
@@ -3306,7 +3320,7 @@ fn prune_timeline_item_nested_arrays(
 /// An entry whose decode fails only because of a tag or enum value this reader
 /// does not know. Serde reports both through `Error::unknown_variant`.
 fn timeline_entry_is_unknown_variant(entry: &Value) -> bool {
-    match AgentTimelineEntry::deserialize(entry) {
+    match <AgentTimelineEntry>::deserialize(entry) {
         Ok(_) => false,
         Err(error) => error.to_string().contains("unknown variant"),
     }
@@ -3359,6 +3373,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent_permission_response"
                         | "agent.timeline.set_subscription.request"
                         | "session.events.set_subscription.request"
+                        | "agent.timeline.search.request"
+                        | "agent.timeline.list_prompts.request"
                         | "fetch_agent_timeline_request"
                         | "wait_for_finish_request"
                         | "plugin.catalog.get.request"
@@ -3482,6 +3498,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "workspace_update"
                     | "agent.timeline.set_subscription.response"
                     | "session.events.set_subscription.response"
+                    | "agent.timeline.search.response"
+                    | "agent.timeline.list_prompts.response"
                     | "fetch_agent_timeline_response"
                     | "agent.timeline.replacement"
                     | "agent.timeline.rewind"
@@ -3844,6 +3862,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::PluginRemove(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => Some(&payload.request_id),
         SessionInboundMessage::SessionEventsSetSubscription(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentTimelineSearch(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentTimelineListPrompts(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(&payload.request_id),
         SessionInboundMessage::WaitForFinish(payload) => Some(&payload.request_id),
         SessionInboundMessage::SetAgentMode(payload) => Some(&payload.request_id),

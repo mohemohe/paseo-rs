@@ -9,6 +9,7 @@ mod prompt;
 mod provider_work;
 mod queue_recovery;
 mod resume;
+mod timeline_search;
 mod turn_metrics;
 mod workspace_actions;
 mod workspace_create;
@@ -59,14 +60,15 @@ use paseo_protocol::{
     AgentMetricTone as WireMetricTone, AgentPageInfo, AgentPermissionRequestPayload,
     AgentPermissionResolvedPayload, AgentPermissionResponse as AgentPermissionResponsePayload,
     AgentSnapshot, AgentStatus, AgentStatusPayload, AgentStreamEvent, AgentStreamPayload,
-    AgentTimelineItem, AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
+    AgentTimelineItem, AgentTimelineListPromptsRequestPayload, AgentTimelineSearchRequestPayload,
+    AgentUpdatePayload, CancelAgentResponsePayload, CreateAgentWorktreeTarget,
     FetchAgentResponsePayload, FetchAgentTimelineRequestPayload, FetchAgentsRequestPayload,
     FetchAgentsResponsePayload, NonEmptyString, OptionalNullable, QueuedDeliveryStatus,
     RequiredNullable, SendAgentMessageRequestPayload, SendAgentMessageResponsePayload,
     SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload,
     SessionEventsSetSubscriptionResponsePayload, SessionInboundMessage, SessionOutboundMessage,
     SetAgentTimelineSubscriptionRequestPayload, SetAgentTimelineSubscriptionResponsePayload,
-    WaitForFinishRequestPayload, WorktreeAction,
+    TimelineFreshness, WaitForFinishRequestPayload, WorktreeAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,6 +123,8 @@ pub(crate) enum AgentRequest {
     SetTimelineSubscription(Box<SetAgentTimelineSubscriptionRequestPayload>),
     SetEventsSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     FetchTimeline(Box<FetchAgentTimelineRequestPayload>),
+    SearchTimeline(Box<AgentTimelineSearchRequestPayload>),
+    ListTimelinePrompts(Box<AgentTimelineListPromptsRequestPayload>),
     ForkContext {
         request_id: String,
         agent_id: String,
@@ -523,6 +527,12 @@ impl AgentService {
             }
             AgentRequest::SetEventsSubscription(payload) => {
                 self.handle_set_events_subscription(ctx, *payload).await;
+            }
+            AgentRequest::SearchTimeline(payload) => {
+                self.handle_search_timeline(ctx, *payload).await;
+            }
+            AgentRequest::ListTimelinePrompts(payload) => {
+                self.handle_list_timeline_prompts(ctx, *payload).await;
             }
             AgentRequest::FetchTimeline(payload) => {
                 self.handle_fetch_timeline(ctx, *payload).await;
@@ -1543,20 +1553,72 @@ impl AgentService {
         ) {
             displaced().await;
         }
+        let mut payload = SetAgentTimelineSubscriptionResponsePayload {
+            subscription_id,
+            agent_ids: agent_ids.into_iter().collect(),
+            request_id: request.request_id,
+            timelines: None,
+            agents: None,
+        };
+        if let Some(cursors) = request.cursors {
+            self.answer_timeline_freshness(&mut payload, cursors, ctx.applies_timeline_rewinds())
+                .await;
+        }
         ctx.send_session(
             SessionOutboundMessage::AgentTimelineSetSubscriptionResponse {
-                payload: Box::new(SetAgentTimelineSubscriptionResponsePayload {
-                    subscription_id,
-                    agent_ids: agent_ids.into_iter().collect(),
-                    request_id: request.request_id,
-                    // COMPAT(timelineFreshnessCheck): this daemon does not advertise the feature,
-                    // so clients send no cursors and get no freshness answer.
-                    timelines: None,
-                    agents: None,
-                }),
+                payload: Box::new(payload),
             },
         )
         .await;
+    }
+
+    async fn answer_timeline_freshness(
+        &self,
+        payload: &mut SetAgentTimelineSubscriptionResponsePayload,
+        mut cursors: BTreeMap<String, paseo_protocol::AgentTimelineCursor>,
+        applies_rewinds: bool,
+    ) {
+        let timelines = payload.timelines.insert(BTreeMap::new());
+        let agents = payload.agents.insert(BTreeMap::new());
+        // Read all snapshots before comparing heads so writes during snapshot
+        // collection force a catch-up. A persisted record alone is never current.
+        let mut candidates = Vec::new();
+        for id in &payload.agent_ids {
+            let Some(cursor) = cursors.remove(id) else {
+                continue;
+            };
+            timelines.insert(id.clone(), TimelineFreshness::Behind);
+            if let LiveSession::Open(session) = live_session(&self.inner, id).await
+                && let Ok(record) = load_agent_record(&self.inner, id).await
+            {
+                let snapshot = snapshot_from_record_live(self.inner.clone(), &record).await;
+                candidates.push((snapshot, session, cursor));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let current = with_agent_database(self.inner.paseo_home.clone(), move |database| {
+            let backend = create_sqlite_timeline_backend(database);
+            let mut current = Vec::new();
+            for (snapshot, session, cursor) in candidates {
+                let scope = TimelineScope::root(snapshot.id.clone());
+                if let Ok(Some(head)) = backend.head(&scope)
+                    && !session.is_closed()
+                    && u64::try_from(head.seq) == Ok(cursor.seq)
+                    && history::wire_epoch(&head.epoch, head.retirement_count, applies_rewinds)
+                        == cursor.epoch
+                {
+                    current.push(snapshot);
+                }
+            }
+            Ok(current)
+        })
+        .await;
+        for snapshot in current.unwrap_or_default() {
+            timelines.insert(snapshot.id.clone(), TimelineFreshness::Current);
+            agents.insert(snapshot.id.clone(), snapshot);
+        }
     }
 
     /// Upstream `session.events.set_subscription.request` (session.ts:3501-3525): a new owned

@@ -110,6 +110,111 @@ pub struct SetAgentTimelineSubscriptionResponsePayload {
     pub agents: Option<BTreeMap<String, AgentSnapshot>>,
 }
 
+/// `agent.timeline.search.request` (without the `type` tag).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTimelineSearchRequestPayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub query: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::session::deserialize_optional_nonnegative_js_safe_u64",
+        serialize_with = "crate::session::serialize_optional_nonnegative_js_safe_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTimelineSearchRole {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTimelineSearchLocation {
+    #[serde(
+        deserialize_with = "crate::json::deserialize_nonnegative_js_safe_u64",
+        serialize_with = "crate::json::serialize_nonnegative_js_safe_u64"
+    )]
+    pub seq: u64,
+    pub role: AgentTimelineSearchRole,
+    /// Estimated occurrences. Older daemons omit this field.
+    #[serde(
+        default,
+        deserialize_with = "crate::session::deserialize_optional_positive_js_safe_u64",
+        serialize_with = "crate::session::serialize_optional_positive_js_safe_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub count: Option<u64>,
+}
+
+fn deserialize_next_cursor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RequiredNullable<u64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Seq(#[serde(deserialize_with = "crate::json::deserialize_nonnegative_js_safe_u64")] u64);
+    Ok(RequiredNullable::<Seq>::deserialize(deserializer)?
+        .0
+        .map(|seq| seq.0)
+        .into())
+}
+
+fn serialize_next_cursor<S: serde::Serializer>(
+    cursor: &RequiredNullable<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    crate::session::serialize_optional_nonnegative_js_safe_u64(&cursor.0, serializer)
+}
+
+/// `agent.timeline.search.response` payload.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTimelineSearchResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub epoch: String,
+    pub locations: Vec<AgentTimelineSearchLocation>,
+    #[serde(
+        deserialize_with = "deserialize_next_cursor",
+        serialize_with = "serialize_next_cursor"
+    )]
+    pub next_cursor: RequiredNullable<u64>,
+    pub error: RequiredNullable<String>,
+}
+
+/// `agent.timeline.list_prompts.request` (without the `type` tag).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTimelineListPromptsRequestPayload {
+    pub request_id: String,
+    pub agent_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTimelinePrompt {
+    #[serde(
+        deserialize_with = "crate::json::deserialize_nonnegative_js_safe_u64",
+        serialize_with = "crate::json::serialize_nonnegative_js_safe_u64"
+    )]
+    pub seq: u64,
+    pub timestamp: String,
+    pub preview: String,
+}
+
+/// `agent.timeline.list_prompts.response` payload.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTimelineListPromptsResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub epoch: String,
+    pub prompts: Vec<AgentTimelinePrompt>,
+    pub error: RequiredNullable<String>,
+}
+
 /// `fetch_agent_timeline_request` (without the `type` tag).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -193,9 +298,9 @@ pub(crate) const AGENT_TIMELINE_COLLAPSE_VALUES: &[&str] = &[
 /// Upstream `AgentTimelineEntryPayloadSchema`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentTimelineEntry {
+pub struct AgentTimelineEntry<Item = AgentTimelineItem> {
     pub provider: String,
-    pub item: AgentTimelineItem,
+    pub item: Item,
     #[serde(
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull",
@@ -264,7 +369,7 @@ pub struct AgentTimelineWindow {
 /// `fetch_agent_timeline_response` payload.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct FetchAgentTimelineResponsePayload {
+pub struct FetchAgentTimelineResponsePayload<Item = AgentTimelineItem> {
     pub request_id: String,
     pub agent_id: String,
     pub agent: RequiredNullable<Box<AgentSnapshot>>,
@@ -285,7 +390,7 @@ pub struct FetchAgentTimelineResponsePayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub merge_window: Option<bool>,
-    pub entries: Vec<AgentTimelineEntry>,
+    pub entries: Vec<AgentTimelineEntry<Item>>,
     /// COMPAT(timelineRewindOperations): sent only to clients with the capability.
     #[serde(
         default,
