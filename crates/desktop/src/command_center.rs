@@ -3,6 +3,7 @@
 //! stable across label and checked-state changes. Keywords are lowercase aliases.
 //! Query-only actions also appear on the empty Actions tab.
 
+use crate::import_session::{self, ImportSessionSource};
 use crate::sidebar_model::iso_millis;
 use crate::state::ThemePreference;
 use crate::state::{HistoryEntry, Page, State, Workspace, select_agent};
@@ -274,6 +275,7 @@ pub(crate) enum ActionKind {
     Workspace(WorkspaceAction),
     NewWorkspace,
     AddProject,
+    ImportSession,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,6 +462,14 @@ fn actions(state: &State) -> Vec<CommandAction> {
             kind: ActionKind::AddProject,
         },
         CommandAction {
+            id: "import-session".into(),
+            label: import_session::TITLE.into(),
+            keywords: &["import", "session", "terminal"],
+            always_visible: true,
+            checked: None,
+            kind: ActionKind::ImportSession,
+        },
+        CommandAction {
             id: "open-settings".into(),
             label: "設定を開く".into(),
             keywords: &["open settings", "preferences"],
@@ -643,6 +653,9 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
             ActionKind::File(path) => sidebar_actions::open_timeline_file(state, path.clone()),
             ActionKind::NewWorkspace => sidebar_actions::new_workspace(state),
             ActionKind::AddProject => sidebar_actions::add_project(state),
+            ActionKind::ImportSession => {
+                state.open_import_session(ImportSessionSource::CommandCenter)
+            }
         },
     }
 }
@@ -1259,7 +1272,12 @@ mod tests {
         };
         assert_eq!(
             ids(&state),
-            ["new-workspace", "open-settings", "change-theme"]
+            [
+                "new-workspace",
+                "import-session",
+                "open-settings",
+                "change-theme"
+            ]
         );
         state.command_center.as_mut().unwrap().query = TextEdit::new("toggle left");
         assert_eq!(ids(&state), ["toggle-sidebar"]);

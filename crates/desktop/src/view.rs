@@ -19,6 +19,7 @@ mod setup;
 mod sidebar;
 mod tracks;
 mod workspace;
+pub(crate) use workspace::provider_icon;
 
 #[cfg(test)]
 pub(crate) use workspace::RING_TURN;
@@ -99,6 +100,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     onboarding::overlay(state, t, &kit, &mut layer);
     crate::commit::overlay(state, t, &kit, &mut layer);
     add_project::overlay(state, t, &kit, &mut layer);
+    crate::import_session_view::overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
     let root = col()
         .key("paseo-root")

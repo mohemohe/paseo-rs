@@ -1362,6 +1362,11 @@ pub struct State {
     pub(crate) history_controls: HistoryControls,
     /// The 検索 overlay, while open.
     pub command_center: Option<CommandCenter>,
+    pub(crate) import_session: Option<crate::import_session::ImportSession>,
+    pub(crate) import_generation: u64,
+    pub(crate) import_supported: bool,
+    pub(crate) import_search: bool,
+    pub(crate) imported_agent: Option<String>,
     /// Sent prompt bodies measured taller than the preview limit.
     pub(crate) overflowing_prompts: BTreeSet<String>,
     /// Timeline disclosures the user expanded, by key.
@@ -1711,6 +1716,11 @@ impl Default for State {
             find: Default::default(),
             history_controls: Default::default(),
             command_center: None,
+            import_session: None,
+            import_generation: 0,
+            import_supported: false,
+            import_search: false,
+            imported_agent: None,
             overflowing_prompts: BTreeSet::new(),
             timeline_expanded: BTreeSet::new(),
             timeline_copy: Default::default(),

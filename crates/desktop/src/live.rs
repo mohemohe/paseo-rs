@@ -74,7 +74,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
         return sidebar_actions::poll_history(state, tx);
     }
-    let mut changed = composer::drain_picked_files(state);
+    let mut changed = crate::import_session::poll(state, tx);
+    changed |= composer::drain_picked_files(state);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
     changed |= crate::sidebar_actions::poll_editor_launches(state);
@@ -91,6 +92,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => break,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 const STOPPED: &str = "daemon bridge stopped unexpectedly";
+                crate::import_session::disconnected(state);
                 state.attention.disconnected();
                 state.support.disconnected();
                 state.connection = ConnectionStatus::Disconnected {
@@ -206,6 +208,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
+                    crate::import_session::disconnected(state);
                     state.attention.disconnected();
                     state.support.disconnected();
                     state.confirm_restart = false;
@@ -228,6 +231,20 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_in_flight_sidebar_requests(&reason);
                 }
             }
+            BridgeEvent::ImportFeatures {
+                workspace_target,
+                search,
+            } => {
+                state.import_supported = workspace_target;
+                state.import_search = search;
+                crate::import_session::refresh(state, tx);
+            }
+            BridgeEvent::ImportSessionsListed { generation, result } => {
+                crate::import_session::listed(state, generation, result)
+            }
+            BridgeEvent::SessionImported { generation, result } => {
+                crate::import_session::imported(state, generation, result.map(|agent| agent.id))
+            }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
                 state.finish_tab_archive(&agent_id, error);
             }
@@ -242,6 +259,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
                 composer::select_pending_agent(state);
+                crate::import_session::focus_imported(state);
                 sidebar_actions::reconcile_history_open(state, None);
                 composer::ensure_draft_controls(state);
                 state.notify_plugin_workspace();

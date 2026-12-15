@@ -270,6 +270,50 @@ fn new_workspace_creates_in_the_selected_project_and_opens_a_draft() {
 }
 
 #[test]
+fn import_session_header_scopes_to_selected_workspace() {
+    let mut rt = runtime(State::default());
+    let workspace = rt.state.selected_workspace().unwrap();
+    let target = (workspace.id.clone(), workspace.path.clone());
+    rt.click("workspace-menu-button");
+    rt.click("workspace-header-import-agent");
+    assert!(rt.state.open_menu.is_none());
+    let sheet = rt.state.import_session.as_ref().unwrap();
+    assert!(sheet.scoped);
+    assert_eq!(sheet.workspace.as_ref(), Some(&target));
+    assert!(!sheet.new_workspace);
+}
+
+#[test]
+fn import_session_command_center_searches_the_entire_host() {
+    let mut rt = runtime(State::default());
+    rt.key(command('k'));
+    rt.frame(1.0 / 60.0);
+    let key = "command-center-action-import-session";
+    assert!(rt.find(key).is_some());
+    type_text(&mut rt, "import session terminal");
+    rt.click(key);
+    assert!(rt.state.command_center.is_none());
+    let sheet = rt.state.import_session.as_ref().unwrap();
+    assert!(!sheet.scoped);
+    assert!(sheet.workspace.is_none());
+    assert!(!sheet.new_workspace);
+}
+
+#[test]
+fn import_session_new_workspace_requests_a_fresh_workspace() {
+    let (mut state, _rx) = live_state();
+    state.workspaces[0].kind = crate::state::WorkspaceKind::Worktree;
+    state.workspaces[0].path = "/worktrees/source".into();
+    let mut rt = runtime(state);
+    rt.click("sidebar-new-workspace");
+    rt.click("new-workspace-import-session");
+    let sheet = rt.state.import_session.as_ref().unwrap();
+    assert!(!sheet.scoped);
+    assert!(sheet.workspace.is_none());
+    assert!(sheet.new_workspace);
+}
+
+#[test]
 fn new_workspace_shortcut_and_button_open_the_same_worktree_form() {
     let open = |shortcut| {
         let (mut state, rx) = live_state();

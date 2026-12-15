@@ -19,6 +19,8 @@ mod editors;
 mod file_links;
 mod find;
 pub mod icons;
+mod import_session;
+mod import_session_view;
 mod live;
 mod locale_time;
 mod notifications;
@@ -65,6 +67,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         state.attention.activity();
         if state.support.dialog.is_some() {
             return support_key(state, event, tx);
+        }
+        if state.import_session.is_some() {
+            return false;
         }
         if shortcuts::on_key(state, event, tx) {
             return true;
@@ -149,6 +154,13 @@ fn support_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.support.dialog.is_some() {
         return support_key(state, event, tx);
+    }
+    if state.import_session.is_some() {
+        if event.key == Key::Escape {
+            import_session::close(state);
+            return true;
+        }
+        return false;
     }
     if state.commit_dialog.is_some() {
         if event.key == Key::Escape {

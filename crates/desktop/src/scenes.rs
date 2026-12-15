@@ -828,6 +828,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("settings-plugins", settings_plugins_scene),
     ("history", history_scene),
     ("command-center", command_center_scene),
+    ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
     ("model-menu", model_menu_scene),
     ("git-menu", |state| {

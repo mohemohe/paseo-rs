@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 37] = [
+const SCENES: [&str; 38] = [
     "default",
     "session-streaming",
     "timeline-history-error",
@@ -50,6 +50,7 @@ const SCENES: [&str; 37] = [
     "settings-plugins",
     "history",
     "command-center",
+    "import-session",
     "composer-attachments",
     "model-menu",
     "git-menu",

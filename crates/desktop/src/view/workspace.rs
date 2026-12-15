@@ -12,6 +12,7 @@ use super::sidebar::{connection_status, sidebar_toggle};
 use super::{Chrome, error_banner, header_actions, icon_button, session};
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
 use crate::icons;
+use crate::import_session::{self, ImportSessionSource};
 use crate::plugin_view::{PluginPalette, plugin_panel_tab};
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, ShellMenu, State, Workspace,
@@ -277,7 +278,7 @@ fn draft_pane(
         }
         conversation.push_child(super::content_width(row()).px(12.0).pt(8.0).child(pill));
     }
-    let pane = col()
+    let mut pane = col()
         .key("session-pane")
         .role("region")
         .label(title.to_owned())
@@ -296,6 +297,42 @@ fn draft_pane(
             chrome.composer_toolbar,
             layer,
         ));
+    if matches!(
+        state.active_tab,
+        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+    ) {
+        pane.push_child(
+            super::content_width(row()).child(
+                row()
+                    .key("new-workspace-import-session")
+                    .role("button")
+                    .label(import_session::TITLE)
+                    .focusable(true)
+                    .h(32.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(16.0)
+                    .border(1.0, t.border_accent)
+                    .hover_group()
+                    .hover_fill(t.interaction_highlight)
+                    .child(
+                        icon(&icons::DOWNLOAD, metrics::ICON_SM)
+                            .color(t.foreground_muted)
+                            .group_color(t.foreground),
+                    )
+                    .child(
+                        text(import_session::TITLE)
+                            .font(type_scale::base())
+                            .color(t.foreground_muted)
+                            .group_color(t.foreground),
+                    )
+                    .on_press(|state: &mut State| {
+                        state.open_import_session(ImportSessionSource::NewWorkspace)
+                    }),
+            ),
+        );
+    }
     super::composer::file_drop_zone(pane, state, t)
 }
 
@@ -828,6 +865,15 @@ fn workspace_menu(
                 }),
         );
     }
+    menu = menu.item(
+        MenuItem::new(import_session::TITLE)
+            .key("workspace-header-import-agent")
+            .icon(&icons::DOWNLOAD)
+            .on_select(|state: &mut State| {
+                set_open_menu(state, None);
+                state.open_import_session(ImportSessionSource::Workspace);
+            }),
+    );
     if state.row_actions.archived_agents_filter {
         let mut archived = MenuItem::new("アーカイブ済みのエージェント")
             .key("workspace-menu-archived")
@@ -1059,7 +1105,7 @@ fn reorderable_strip(state: &State, mut strip: El, t: &Theme) -> El {
         })
 }
 
-pub(super) fn provider_icon(provider: &str) -> &'static Icon {
+pub(crate) fn provider_icon(provider: &str) -> &'static Icon {
     if provider.eq_ignore_ascii_case("claude code") || provider.eq_ignore_ascii_case("claude") {
         &icons::CLAUDE
     } else {

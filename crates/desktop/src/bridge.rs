@@ -524,6 +524,14 @@ pub enum BridgeCommand {
         plugin_id: String,
         pill_key: String,
     },
+    ListImportSessions {
+        generation: u64,
+        options: paseo_protocol::FetchRecentProviderSessionsOptions,
+    },
+    ImportSession {
+        generation: u64,
+        options: paseo_protocol::ImportAgentOptions,
+    },
     /// A row action on the events connection, correlated independently of other requests.
     WorkspaceAction(WorkspaceAction),
     WatchProjectHeaders(ProjectReply<ProjectHeaders>),
@@ -731,6 +739,14 @@ impl std::fmt::Debug for BridgeCommand {
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
             Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
+            Self::ListImportSessions { generation, .. } => formatter
+                .debug_struct("ListImportSessions")
+                .field("generation", generation)
+                .finish_non_exhaustive(),
+            Self::ImportSession { generation, .. } => formatter
+                .debug_struct("ImportSession")
+                .field("generation", generation)
+                .finish_non_exhaustive(),
             Self::WorkspaceAction(_) => formatter.write_str("WorkspaceAction(..)"),
             Self::SetWorkspacePinned {
                 workspace_id,
@@ -866,6 +882,18 @@ pub enum BridgeEvent {
     AgentArchiveFinished {
         agent_id: String,
         error: Option<String>,
+    },
+    ImportFeatures {
+        workspace_target: bool,
+        search: bool,
+    },
+    ImportSessionsListed {
+        generation: u64,
+        result: Result<paseo_protocol::FetchRecentProviderSessionsResponsePayload, String>,
+    },
+    SessionImported {
+        generation: u64,
+        result: Result<Box<AgentSnapshot>, String>,
     },
     WorkspaceAction(WorkspaceActionEvent),
     ConnectionChanged(ConnectionStatus),
@@ -2375,6 +2403,14 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 }
 
 pub(crate) enum ControlCommand {
+    ListImportSessions {
+        generation: u64,
+        options: paseo_protocol::FetchRecentProviderSessionsOptions,
+    },
+    ImportSession {
+        generation: u64,
+        options: paseo_protocol::ImportAgentOptions,
+    },
     Branch(BranchQuery, BridgeWaker),
     ListArchivedWorkspaces(
         Option<String>,
@@ -3148,6 +3184,26 @@ fn drain_disconnected_commands(
                 reply.send(Err("ホストが接続されていません".into()));
                 waker();
             }
+            Ok(BridgeCommand::ListImportSessions { generation, .. }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::ImportSessionsListed {
+                        generation,
+                        result: Err("ホストが接続されていません".into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::ImportSession { generation, .. }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::SessionImported {
+                        generation,
+                        result: Err("ホストが接続されていません".into()),
+                    },
+                );
+            }
             Ok(BridgeCommand::WorkspaceAction(action)) => {
                 let _ = emit(
                     events,
@@ -3633,6 +3689,14 @@ async fn run_connected(
             archived_agents_filter,
             server_id: directory.server_id.clone(),
             endpoint: endpoint.clone(),
+        },
+    );
+    let _ = emit(
+        events,
+        waker,
+        BridgeEvent::ImportFeatures {
+            workspace_target: events_client.supports_import_session_workspace_target(),
+            search: events_client.supports_import_session_search(),
         },
     );
     let _ = emit(
@@ -4835,6 +4899,22 @@ async fn run_connected(
                                 waker();
                             }
                         }
+                        Ok(BridgeCommand::ListImportSessions { generation, options }) => {
+                            if control_commands.try_send(ControlCommand::ListImportSessions { generation, options }).is_err() {
+                                emit(events, waker, BridgeEvent::ImportSessionsListed {
+                                    generation,
+                                    result: Err("The daemon command queue is full".into()),
+                                });
+                            }
+                        }
+                        Ok(BridgeCommand::ImportSession { generation, options }) => {
+                            if control_commands.try_send(ControlCommand::ImportSession { generation, options }).is_err() {
+                                emit(events, waker, BridgeEvent::SessionImported {
+                                    generation,
+                                    result: Err("The daemon command queue is full".into()),
+                                });
+                            }
+                        }
                         Ok(BridgeCommand::WorkspaceAction(action)) => {
                             if !action.supported(&events_client) {
                                 let _ = emit(events, waker, action.reject("Unsupported workspace action".to_owned()));
@@ -5798,6 +5878,33 @@ async fn control_loop(
                 })
                 .into_iter()
                 .collect(),
+            ControlCommand::ListImportSessions {
+                generation,
+                options,
+            } => {
+                let result = client
+                    .fetch_recent_provider_sessions(options)
+                    .await
+                    .map_err(|error| error.to_string());
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::ImportSessionsListed { generation, result },
+                ))]
+            }
+            ControlCommand::ImportSession {
+                generation,
+                options,
+            } => {
+                // The directory subscriptions deliver the workspace and agent upserts.
+                let result = client
+                    .import_agent(options)
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| error.to_string());
+                vec![ControlEvent::Emit(Box::new(BridgeEvent::SessionImported {
+                    generation,
+                    result,
+                }))]
+            }
             ControlCommand::ListArchivedWorkspaces(query, reply, wake) => {
                 reply.send(recovery::list(&mut client, query).await);
                 wake();
@@ -11024,6 +11131,42 @@ mod disconnected_command_tests {
 
     use super::*;
     use crate::composer::DraftControlsQuery;
+
+    #[test]
+    fn disconnected_import_session_commands_preserve_generations() {
+        let (commands, receiver) = channel();
+        let (events, received) = channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        commands
+            .send(BridgeCommand::ListImportSessions {
+                generation: 3,
+                options: Default::default(),
+            })
+            .unwrap();
+        commands
+            .send(BridgeCommand::ImportSession {
+                generation: 4,
+                options: Default::default(),
+            })
+            .unwrap();
+        assert!(!drain_disconnected_commands(
+            &receiver, &mut None, &events, &waker
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::ImportSessionsListed {
+                generation: 3,
+                result: Err(_)
+            })
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::SessionImported {
+                generation: 4,
+                result: Err(_)
+            })
+        ));
+    }
 
     /// A composer command the UI sends while the bridge reconnects is answered with its
     /// failure, so no upload, creation, change, send or catalogue request waits forever.
