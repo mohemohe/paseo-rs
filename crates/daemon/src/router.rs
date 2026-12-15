@@ -36,6 +36,7 @@ pub(crate) enum OutboundFrame {
     Text(String),
     Binary(Vec<u8>),
     RestartAck(RestartRequestedAck),
+    ShutdownAck(paseo_protocol::ShutdownRequestedAck),
     Close { code: u16, reason: &'static str },
 }
 
@@ -769,7 +770,7 @@ fn required_permission_for_inbound(
     message: &SessionInboundMessage,
 ) -> InboundPermissionRequirement {
     match message {
-        SessionInboundMessage::GetDaemonConfig(_) | SessionInboundMessage::Ping { .. } => {
+        SessionInboundMessage::Ping { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
         SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
@@ -830,9 +831,11 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::RestartServer { .. }
+        SessionInboundMessage::SetDaemonConfig(_)
+        | SessionInboundMessage::DaemonConfigReload(_)
+        | SessionInboundMessage::ShutdownServer(_)
+        | SessionInboundMessage::RestartServer { .. }
         | SessionInboundMessage::DaemonUpdate { .. }
-        | SessionInboundMessage::SetDaemonConfig(_)
         | SessionInboundMessage::PluginRegistryList(_)
         | SessionInboundMessage::PluginRegistryGet(_)
         | SessionInboundMessage::PluginCatalogGet(_)
@@ -940,7 +943,9 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProviderControlsList(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ProviderDiagnostic(_)
+        SessionInboundMessage::GetDaemonConfig(_)
+        | SessionInboundMessage::DaemonGetStatus(_)
+        | SessionInboundMessage::ProviderDiagnostic(_)
         | SessionInboundMessage::ProviderInstallationInspect(_)
         | SessionInboundMessage::ProviderInstallationCheckUpdates(_)
         | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_)
@@ -1032,8 +1037,6 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::AgentTimelineListPrompts(_) => "agent.timeline.list_prompts.request",
         SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
         SessionInboundMessage::WaitForFinish(_) => "wait_for_finish_request",
-        SessionInboundMessage::GetDaemonConfig(_) => "get_daemon_config_request",
-        SessionInboundMessage::SetDaemonConfig(_) => "set_daemon_config_request",
         SessionInboundMessage::PluginRegistryList(_) => "plugin.registry.list.request",
         SessionInboundMessage::PluginRegistryGet(_) => "plugin.registry.get.request",
         SessionInboundMessage::PluginCatalogGet(_) => "plugin.catalog.get.request",
@@ -1096,6 +1099,11 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
             "agent.skills.import_legacy_selection.request"
         }
+        SessionInboundMessage::GetDaemonConfig(_) => "get_daemon_config_request",
+        SessionInboundMessage::SetDaemonConfig(_) => "set_daemon_config_request",
+        SessionInboundMessage::DaemonConfigReload(_) => "daemon.config.reload.request",
+        SessionInboundMessage::DaemonGetStatus(_) => "daemon.get_status.request",
+        SessionInboundMessage::ShutdownServer(_) => "shutdown_server_request",
         SessionInboundMessage::GetProvidersSnapshot(_) => "get_providers_snapshot_request",
         SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
         SessionInboundMessage::ProviderDiagnostic(_) => "provider_diagnostic_request",
@@ -1574,22 +1582,6 @@ fn request_handler(
             services
                 .workspace
                 .handle(&ctx, WorkspaceRequest::Fetch(payload))
-                .await;
-        }
-        SessionInboundMessage::GetDaemonConfig(payload) => {
-            services
-                .plugin
-                .handle(&ctx, PluginRequest::DaemonConfig(payload.request_id, None))
-                .await;
-        }
-        SessionInboundMessage::SetDaemonConfig(payload) => {
-            let _config = services.config_gate.read().await;
-            services
-                .plugin
-                .handle(
-                    &ctx,
-                    PluginRequest::DaemonConfig(payload.request_id, Some(payload.config)),
-                )
                 .await;
         }
         SessionInboundMessage::PluginRegistryList(payload) => {
@@ -2135,6 +2127,83 @@ fn request_handler(
                         .await;
                 }
             }
+        }
+        SessionInboundMessage::GetDaemonConfig(payload) => {
+            services.daemon_config.get(&ctx, payload.request_id).await;
+        }
+        SessionInboundMessage::SetDaemonConfig(payload) => {
+            services
+                .daemon_config
+                .set(&ctx, payload.request_id, payload.config, &services.plugin)
+                .await;
+        }
+        SessionInboundMessage::DaemonConfigReload(payload) => {
+            services
+                .daemon_config
+                .reload(
+                    &ctx,
+                    payload.request_id,
+                    services.launch_options().listen_override,
+                    &services.plugin,
+                )
+                .await;
+        }
+        SessionInboundMessage::DaemonGetStatus(payload) => {
+            use paseo_protocol::{DaemonGetStatusResponsePayload, OptionalNullable};
+            let info = services.server_info();
+            let providers = if payload.include_providers == Some(false) {
+                Vec::new()
+            } else {
+                services.agent.status_providers().await
+            };
+            ctx.send_session(SessionOutboundMessage::DaemonGetStatusResponse {
+                payload: Box::new(DaemonGetStatusResponsePayload {
+                    request_id: payload.request_id,
+                    server_id: info.server_id.as_str().to_owned(),
+                    version: info
+                        .version
+                        .clone()
+                        .map_or(OptionalNullable::Null, OptionalNullable::Value),
+                    pid: std::process::id(),
+                    node_path: std::env::current_exe()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    started_at: OptionalNullable::Value(services.started_at().to_owned()),
+                    listen: RequiredNullable(Some(services.bound_listen().to_string())),
+                    providers,
+                    tailscale: None,
+                    extra_listeners: None,
+                    terminal_cleanup_unconfirmed: None,
+                    terminals_unavailable: None,
+                    password_configured: None,
+                    password_managed_by_env: None,
+                    relay: None,
+                }),
+            })
+            .await;
+        }
+        SessionInboundMessage::ShutdownServer(payload) => {
+            if services.server_info().desktop_managed == Some(true) {
+                ctx.send_handler_error(
+                    payload.request_id,
+                    "shutdown_server_request",
+                    "this daemon runs inside the Paseo.rs desktop app; quit the app to stop it",
+                ).await;
+                return;
+            }
+            let Some(client_id) = ctx.client_id.get() else {
+                return;
+            };
+            ctx.outbound
+                .send_frame(
+                    OutboundFrame::ShutdownAck(paseo_protocol::ShutdownRequestedAck {
+                        status: Default::default(),
+                        client_id: client_id.clone(),
+                        request_id: payload.request_id,
+                    }),
+                    false,
+                )
+                .await;
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => {
             services

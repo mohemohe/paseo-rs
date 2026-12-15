@@ -241,6 +241,8 @@ async fn valid_hello_receives_server_info_first() {
             assert_eq!(payload.protocol_version, Some(1));
             assert!(!payload.server_id.as_str().is_empty());
             let features = payload.features.expect("server_info features");
+            assert_eq!(features["daemonStatusRpc"], true);
+            assert_eq!(features["daemonConfigReload"], true);
             assert_eq!(features["plugins"], true);
             assert_eq!(features["pluginSubscriptions"], true);
             assert!(!features.contains_key("pluginRegistry"));

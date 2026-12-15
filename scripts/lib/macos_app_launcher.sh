@@ -7,25 +7,25 @@
 # /opt/homebrew/bin, an npm global prefix, etc. would not be found by the daemon.
 # Upstream Paseo's desktop app resolves the login shell environment at startup
 # (packages/desktop/src/login-shell-env.ts, adapted from VS Code). This launcher
-# does the same for PATH only: it asks the user's login shell for its PATH, first
+# overlays the login shell's environment on the inherited environment, first
 # as an interactive login shell and then as a non-interactive one, within a
 # bounded time (PASEO_SHELL_ENV_TIMEOUT_MS, default 30000, like upstream).
 #
 # The shell's own stdout and stderr are discarded, so output from shell startup
-# files is never stored. The probe command run by the shell writes PATH between
+# files is never stored. The probe command run by the shell writes NUL-separated entries between
 # random markers into a per-attempt file in a private temporary directory, and
 # only the file of an attempt that exited successfully is read. Each attempt runs
 # in a new session (its own process group, no controlling terminal); on timeout
 # the whole group gets SIGTERM and then SIGKILL, so commands started by startup
-# files do not outlive the attempt. On any failure the inherited PATH is kept. It
+# files do not outlive the attempt. If lookup fails, it appends common CLI directories to PATH and
 # then execs the real paseo-desktop binary with all arguments unchanged.
 set -u
 
 paseo_launcher_dir=$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 paseo_launcher_exe="$paseo_launcher_dir/paseo-desktop"
 
-# Upper bound for a probe result file; a PATH is far smaller.
-paseo_launcher_max_bytes=262144
+# Upper bound for a probe result file; allow up to 1 MiB.
+paseo_launcher_max_bytes=1048576
 
 paseo_launcher_warn() {
   printf '[paseo-rs launcher] %s\n' "$*" >&2
@@ -123,37 +123,50 @@ paseo_launcher_attempt() {
   return "$status"
 }
 
-# Prints the command the login shell runs: /bin/sh writes the PATH it inherited
+# Prints the command the login shell runs: /bin/sh writes the environment it inherited
 # from the login shell between two markers into the file $1. It is a plain
 # single-quoted external command, so the same text is valid in sh, bash, zsh,
 # fish, csh/tcsh and PowerShell ($1 is checked to need no quoting).
 paseo_launcher_probe_command() {
-  printf "/bin/sh -c 'printf \"%%s%%s%%s\" %s \"\$PATH\" %s >%s'" "$2" "$2" "$1"
+  printf "/bin/sh -c '{ printf \"%%s\\\\000\" %s && /usr/bin/env -0 && printf \"%%s\\\\000\" %s; } >%s'" "$2" "$2" "$1"
 }
 
-# Prints the value between the markers $2 in the result file $1, or returns
-# non-zero. Only called for attempts that exited successfully.
+# Stage records until both markers are present. Export only after cleanup,
+# outside these functions so names like "shell" cannot shadow local variables.
 paseo_launcher_read_result() {
-  local file=$1 mark=$2 size content rest
+  local file=$1 mark=$2 size entry key LC_ALL=C
+  local -a entries=()
   [ -f "$file" ] && [ ! -L "$file" ] || return 1
   size=$(/usr/bin/stat -f %z "$file" 2>/dev/null) || return 1
   case $size in
     '' | *[!0-9]*) return 1 ;;
   esac
   [ "$size" -le "$paseo_launcher_max_bytes" ] || return 1
-  content=$(/bin/cat "$file" 2>/dev/null) || return 1
-  case $content in
-    *"$mark"*"$mark"*)
-      rest=${content#*"$mark"}
-      printf '%s' "${rest%%"$mark"*}"
-      ;;
-    *) return 1 ;;
-  esac
+  {
+    IFS= read -r -d '' entry && [ "$entry" = "$mark" ] || return 1
+    while IFS= read -r -d '' entry; do
+      if [ "$entry" = "$mark" ]; then
+        [ "${#entries[@]}" -gt 0 ] || return 1
+        paseo_launcher_env=("${entries[@]}")
+        return 0
+      fi
+      case $entry in
+        *=*) key=${entry%%=*} ;;
+        *) return 1 ;;
+      esac
+      case $key in
+        '' | [0-9]* | *[!a-zA-Z0-9_]*) continue ;;
+        _ | SHLVL | PWD | OLDPWD | XDG_RUNTIME_DIR | PASEO_NODE_ENV | PASEO_DESKTOP_MANAGED | PASEO_SUPERVISED) continue ;;
+        BASHOPTS | BASH_* | EUID | PPID | SHELLOPTS | UID | RANDOM | SECONDS | LINENO | OPTIND) continue ;;
+      esac
+      entries+=("$entry")
+    done
+  } <"$file"
+  return 1
 }
 
-# Prints the login shell's PATH, or returns non-zero.
-paseo_launcher_login_path() {
-  local shell name timeout_ms mark tmp_dir value status
+paseo_launcher_login_env() {
+  local shell name timeout_ms mark tmp_dir resolved=1 status
   local first_limit remaining command
   shell=$(paseo_launcher_shell)
   name=${shell##*/}
@@ -178,7 +191,6 @@ paseo_launcher_login_path() {
       ;;
   esac
 
-  value=''
   remaining=$timeout_ms
   # Attempt order mirrors upstream's shellEnvCommand(): interactive first (so
   # PATH set in ~/.zshrc / ~/.bashrc is seen), then non-interactive login.
@@ -197,15 +209,15 @@ paseo_launcher_login_path() {
       esac
       remaining=$((timeout_ms - paseo_launcher_waited_ms))
       if [ "$status" -eq 0 ]; then
-        value=$(paseo_launcher_read_result "$tmp_dir/interactive" "$mark") || value=''
+        paseo_launcher_read_result "$tmp_dir/interactive" "$mark" && resolved=0
       fi
-      if [ -z "$value" ]; then
+      if [ "$resolved" -ne 0 ]; then
         paseo_launcher_warn "interactive login shell attempt failed (shell=$shell status=$status); retrying non-interactive"
       fi
       ;;
   esac
 
-  if [ -z "$value" ] && [ "$remaining" -gt 0 ]; then
+  if [ "$resolved" -ne 0 ] && [ "$remaining" -gt 0 ]; then
     command=$(paseo_launcher_probe_command "$tmp_dir/login" "$mark")
     status=0
     case $name in
@@ -220,27 +232,42 @@ paseo_launcher_login_path() {
         ;;
     esac
     if [ "$status" -eq 0 ]; then
-      value=$(paseo_launcher_read_result "$tmp_dir/login" "$mark") || value=''
+      paseo_launcher_read_result "$tmp_dir/login" "$mark" && resolved=0
     fi
-    if [ -z "$value" ]; then
+    if [ "$resolved" -ne 0 ]; then
       paseo_launcher_warn "non-interactive login shell attempt failed (shell=$shell status=$status)"
     fi
   fi
 
   /bin/rm -rf -- "$tmp_dir"
 
-  case $value in
-    '' | *"
-"*) return 1 ;;
-  esac
-  printf '%s\n' "$value"
+  return "$resolved"
 }
 
-if paseo_launcher_path=$(paseo_launcher_login_path); then
-  PATH=$paseo_launcher_path
-  export PATH
-else
-  paseo_launcher_warn "could not resolve the login shell PATH; keeping inherited PATH=$PATH"
-fi
+# Keep the executable and its arguments in positional parameters so an
+# imported variable cannot redirect exec or collide with a loop variable.
+paseo_launcher_export() {
+  while [ "$#" -gt 0 ]; do
+    export "$1" 2>/dev/null || true
+    shift
+  done
+}
 
-exec "$paseo_launcher_exe" "$@"
+paseo_launcher_start() {
+  if paseo_launcher_login_env; then
+    paseo_launcher_export "${paseo_launcher_env[@]}"
+  else
+    paseo_launcher_warn "could not resolve the login shell environment; keeping inherited PATH=${PATH:-}"
+    for paseo_launcher_dir in "${HOME:-}/.local/bin" /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin; do
+      [ -d "$paseo_launcher_dir" ] || continue
+      case ":${PATH:-}:" in
+        *":$paseo_launcher_dir:"*) continue ;;
+      esac
+      PATH=${PATH:+$PATH:}$paseo_launcher_dir
+    done
+    export PATH
+  fi
+  exec "$@"
+}
+
+paseo_launcher_start "$paseo_launcher_exe" "$@"

@@ -132,6 +132,7 @@ fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
         SessionEventSubscription::StatusPluginCatalogChanged
         | SessionEventSubscription::StatusPluginSettingsChanged => !ctx.owned_subscriptions(),
         SessionEventSubscription::CheckoutStatusUpdate => ctx.receives_implicit_checkout_updates(),
+        SessionEventSubscription::StatusDaemonConfigChanged => !ctx.owned_subscriptions(),
         _ => false,
     }
 }

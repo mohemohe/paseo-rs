@@ -869,7 +869,7 @@ impl DaemonClient {
                 "expected get_daemon_config_response from daemon",
             ));
         };
-        Ok(payload.config)
+        serde_json::from_value(payload.config).map_err(|e| ClientError::protocol(e.to_string()))
     }
 
     pub async fn set_daemon_config(
@@ -880,7 +880,7 @@ impl DaemonClient {
         let message = SessionInboundMessage::SetDaemonConfig(Box::new(
             paseo_protocol::SetDaemonConfigRequestPayload {
                 request_id: request_id.clone(),
-                config: patch,
+                config: serde_json::json!(patch),
             },
         ));
         let SessionOutboundMessage::SetDaemonConfigResponse { payload } =
@@ -890,7 +890,7 @@ impl DaemonClient {
                 "expected set_daemon_config_response from daemon",
             ));
         };
-        Ok(payload.config)
+        serde_json::from_value(payload.config).map_err(|e| ClientError::protocol(e.to_string()))
     }
 
     /// Fetch the legacy provider snapshot from hosts with `providerUsageList`.

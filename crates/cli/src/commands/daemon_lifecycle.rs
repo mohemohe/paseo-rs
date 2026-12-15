@@ -1,0 +1,275 @@
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+use std::process::{Child, Command as Process, Stdio};
+use std::time::{Duration, Instant};
+
+use clap::{Arg, ArgAction, ArgMatches, Command};
+use paseo_core::pid_lock::{PidLockInfo, get_pid_lock_info, is_same_pid_lock, release_pid_lock};
+use paseo_core::process::{process_exists, signal_process};
+use paseo_protocol::SessionOutboundMessage;
+use serde_json::json;
+use tokio::time::sleep;
+
+use super::daemon::live_lock;
+use crate::home::{DaemonTarget, GlobalOptions, select_daemon_target};
+use crate::output::{CliError, QuietId, print_output};
+
+const POLL: Duration = Duration::from_millis(100);
+
+fn seconds(name: &'static str, default: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .value_name("seconds")
+        .allow_negative_numbers(true)
+        .default_value(default)
+}
+
+pub(super) fn start_command() -> Command {
+    Command::new("start")
+        .about("Start the local daemon from persistent configuration")
+        .arg(seconds("timeout", "600"))
+}
+
+pub(super) fn stop_command() -> Command {
+    Command::new("stop")
+        .about("Stop the selected daemon")
+        .arg(seconds("timeout", "15"))
+        .arg(seconds("kill-timeout", "3"))
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Permit forced local process cleanup"),
+        )
+}
+
+fn timeout(args: &ArgMatches, name: &str) -> Result<Duration, CliError> {
+    let seconds = args
+        .get_one::<String>(name)
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .ok_or_else(|| {
+            CliError::new(
+                "INVALID_TIMEOUT",
+                "Timeout must be a positive number of seconds.",
+            )
+        })?;
+    Ok(Duration::from_millis((seconds * 1000.0).ceil() as u64))
+}
+
+fn spawn(home: &Path, path: &Path) -> std::io::Result<Child> {
+    fs::create_dir_all(home)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let log = options.open(path)?;
+    let mut command = Process::new(std::env::current_exe()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .args(["daemon", "run", "--managed", "--home"])
+        .arg(home)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .env_remove("PASEO_LISTEN")
+        .env_remove("PORT")
+        .env_remove("PASEO_HOST")
+        .env_remove("PASEO_DESKTOP_MANAGED")
+        .env("PASEO_HOME", home)
+        .spawn()
+}
+
+pub(super) async fn start(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let DaemonTarget::Instance { home } = select_daemon_target(global, true)? else {
+        return Err(CliError::new(
+            "LOCAL_OPERATION",
+            "Start requires a local home",
+        ));
+    };
+    let limit = timeout(args, "timeout")?;
+    let path = home.join("daemon.log");
+    let (lock, started) = if let Some(lock) = live_lock(&home)? {
+        (lock, false)
+    } else {
+        let failed = |reason: String| {
+            let log = fs::read_to_string(&path).unwrap_or_default();
+            let mut tail = log.lines().rev().take(30).collect::<Vec<_>>();
+            tail.reverse();
+            CliError::new(
+                "DAEMON_START_FAILED",
+                format!(
+                    "Daemon failed to start ({reason}). Logs: {}\n{}",
+                    path.display(),
+                    tail.join("\n")
+                ),
+            )
+        };
+        let mut child = spawn(&home, &path).map_err(|e| failed(e.to_string()))?;
+        let started_at = Instant::now();
+        loop {
+            let lock = live_lock(&home)?;
+            if let Some(other) = lock.as_ref().filter(|r| r.pid != u64::from(child.id())) {
+                break (other.clone(), false);
+            }
+            if let Some(exit) = child.try_wait().map_err(|e| failed(e.to_string()))? {
+                return Err(failed(format!("exit {}", exit.code().unwrap_or(1))));
+            }
+            if let Some(ready) = lock.filter(|r| r.listen.as_ref().is_some_and(|s| !s.is_empty())) {
+                break (ready, true);
+            }
+            if started_at.elapsed() >= limit {
+                return Err(CliError::new(
+                    "DAEMON_NOT_READY",
+                    format!(
+                        "Daemon PID {} is still running but not ready for {}. Logs: {}",
+                        child.id(),
+                        home.display(),
+                        path.display()
+                    ),
+                ));
+            }
+            sleep(POLL).await;
+        }
+    };
+    let (action, label) = if started {
+        ("started", "Started")
+    } else {
+        ("already_running", "Already running")
+    };
+    let data =
+        json!({"action":action,"home":home,"pid":lock.pid,"listen":lock.listen,"logPath":path});
+    print_output(&data, QuietId::Values(vec![lock.pid.to_string()]), || {
+        let state = lock
+            .listen
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || "not ready".to_owned(),
+                |listen| format!("listening on {listen}"),
+            );
+        println!(
+            "{label}: PID {}, {state}\nLogs: {}",
+            lock.pid,
+            path.display()
+        );
+    })
+}
+
+pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let target = select_daemon_target(global, false)?;
+    let limit = timeout(args, "timeout")?;
+    let force = args.get_flag("force");
+    let home = match target {
+        DaemonTarget::Instance { home } => home,
+        DaemonTarget::Endpoint { host } => {
+            if force {
+                return Err(CliError::new(
+                    "INVALID_OPTIONS",
+                    "--force requires a local --home; an endpoint gives no remote process authority.",
+                ));
+            }
+            let id = paseo_client::new_request_id();
+            let response = tokio::time::timeout(
+                limit,
+                super::daemon_request(global, paseo_client::shutdown_server_request(&id), &id),
+            )
+            .await
+            .map_err(|_| CliError::new("DAEMON_REQUEST_TIMEOUT", "Shutdown request timed out"))??;
+            if !matches!(response,SessionOutboundMessage::OtherStatus{payload} if matches!(payload.shutdown_requested(),Some(Ok(_))))
+            {
+                return Err(CliError::unknown("Unexpected daemon shutdown response"));
+            }
+            return print_output(
+                &json!({"action":"shutdown_requested","host":host}),
+                QuietId::Field("action"),
+                || println!("Shutdown requested; remote process exit was not verified."),
+            );
+        }
+    };
+    let kill_limit = timeout(args, "kill-timeout")?;
+    let lock = live_lock(&home)?;
+    let mut forced = false;
+    if let Some(record) = &lock {
+        let pid = u32::try_from(record.pid)
+            .ok()
+            .filter(|p| *p > 1 && *p != std::process::id())
+            .ok_or_else(|| {
+                CliError::new("INVALID_PID", "Refusing to stop invalid supervisor PID")
+            })?;
+        if record.desktop_managed == Some(true) {
+            return Err(CliError::new(
+                "DESKTOP_MANAGED_DAEMON",
+                "The daemon runs inside the Paseo.rs desktop app. Quit the app to stop it. The daemon shares the app's process, so signalling it would terminate the app.",
+            ));
+        }
+        loop {
+            let limit = if forced { kill_limit } else { limit };
+            if !signal_process(pid, forced)
+                .map_err(|e| CliError::new("STOP_NOT_CONFIRMED", e.to_string()))?
+                || wait_exit(&home, record, pid, limit).await?
+            {
+                break;
+            }
+            if forced || !force {
+                let hint = if forced {
+                    ""
+                } else {
+                    "; use --force to permit forced cleanup"
+                };
+                return Err(CliError::new(
+                    "STOP_NOT_CONFIRMED",
+                    format!(
+                        "Timed out waiting for supervisor PID {pid} in {} to exit{hint}.",
+                        home.display()
+                    ),
+                ));
+            }
+            forced = true;
+        }
+        release_pid_lock(&home, Some(record.pid), Some(&record.started_at));
+    }
+    let action = if lock.is_some() {
+        "stopped"
+    } else {
+        "not_running"
+    };
+    let data = json!({"action":action,"pid":lock.map(|r|r.pid),"forced":forced,"usedLifecycleRpc":false,"home":home});
+    print_output(&data, QuietId::Field("action"), || {
+        println!("{}: {}", action.replace('_', " "), home.display())
+    })
+}
+
+async fn wait_exit(
+    home: &Path,
+    record: &PidLockInfo,
+    pid: u32,
+    limit: Duration,
+) -> Result<bool, CliError> {
+    let started = Instant::now();
+    while process_exists(pid) {
+        let current = get_pid_lock_info(home)
+            .map_err(|e| CliError::new("DAEMON_STATE_READ_FAILED", e.to_string()))?;
+        if current.is_some_and(|r| !is_same_pid_lock(&r, record)) {
+            return Err(CliError::new(
+                "DAEMON_REPLACED",
+                format!(
+                    "Supervisor changed for {}; stop of PID {pid} was not confirmed.",
+                    home.display()
+                ),
+            ));
+        }
+        if started.elapsed() >= limit {
+            return Ok(false);
+        }
+        sleep(POLL).await;
+    }
+    Ok(true)
+}

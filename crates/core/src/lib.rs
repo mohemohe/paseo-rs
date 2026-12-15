@@ -23,6 +23,7 @@ pub mod listeners;
 pub mod paseo_config;
 pub mod paths;
 pub mod pid_lock;
+pub mod process;
 pub mod private_files;
 pub mod registry;
 pub mod storage_json;

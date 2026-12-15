@@ -1,0 +1,466 @@
+//! Mutable daemon configuration shared by all sessions.
+mod patch;
+mod profiles;
+mod speech;
+mod view;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use paseo_core::config::{
+    PersistedConfig, default_persisted_config, parse_persisted_config_str,
+    read_persisted_config_document, resolve_managed_listen_address,
+};
+use paseo_core::write_private_file_atomic;
+use paseo_protocol::{
+    DaemonConfigChangedStatusPayload, DaemonConfigReloadResponsePayload,
+    GetDaemonConfigResponsePayload, OtherStatusPayload, SessionEventSubscription,
+    SessionOutboundMessage as Response, SetDaemonConfigResponsePayload,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock};
+
+use super::events::EventSources;
+use super::plugin::PluginService;
+use crate::router::SessionContext;
+use view::wire_config;
+
+#[derive(Clone)]
+pub(crate) struct DaemonConfigStore {
+    home: PathBuf,
+    state: Arc<Mutex<Snapshots>>,
+    config_gate: Arc<RwLock<()>>,
+    events: Arc<EventSources>,
+}
+
+struct Snapshots {
+    plugins_enabled: bool,
+    startup: PersistedConfig,
+    last: Value,
+    view: Value,
+}
+
+struct Document {
+    raw: Value,
+    persisted: PersistedConfig,
+    view: Value,
+}
+
+impl Document {
+    fn read(home: &Path) -> Result<Self, String> {
+        match read_persisted_config_document(home).map_err(|e| e.to_string())? {
+            Some((raw, parsed)) => Ok(Self {
+                raw,
+                view: wire_config(&parsed),
+                persisted: parsed,
+            }),
+            None => Ok(Self::missing()),
+        }
+    }
+
+    fn missing() -> Self {
+        // Match the defaults seeded by the first config save on either side of a reload.
+        let defaults = default_persisted_config();
+        Self {
+            raw: json!(defaults),
+            view: wire_config(&defaults),
+            persisted: defaults,
+        }
+    }
+}
+
+enum Operation {
+    Get,
+    Set(Value),
+    Reload { listen_override: bool },
+}
+
+impl DaemonConfigStore {
+    pub(super) fn new(
+        home: PathBuf,
+        config_gate: Arc<RwLock<()>>,
+        events: Arc<EventSources>,
+    ) -> Self {
+        // Startup already runs on the blocking pool. As with the plugin service,
+        // an unreadable config must not prevent fixing it and retrying via RPC.
+        let initial = Document::read(&home).unwrap_or_else(|_| Document::missing());
+        Self {
+            home,
+            state: Arc::new(Mutex::new(Snapshots {
+                plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
+                last: json!(initial.persisted),
+                startup: initial.persisted,
+                view: initial.view,
+            })),
+            config_gate,
+            events,
+        }
+    }
+
+    // The caller holds the config gate and the lifecycle lock for this ID.
+    pub(super) async fn plugin_applied(
+        &self,
+        id: &str,
+        source: Option<&paseo_core::config::PluginSourceConfig>,
+    ) {
+        let mut state = self.state.lock().await;
+        let plugins = state.startup.plugins.get_or_insert_with(Default::default);
+        if let Some(source) = source {
+            plugins.insert(id.to_owned(), source.clone());
+            state.last["plugins"][id] = json!(source);
+            state.view["plugins"][id] = json!(source);
+        } else {
+            plugins.remove(id);
+            if let Some(last) = state.last["plugins"].as_object_mut() {
+                last.remove(id);
+            }
+            if let Some(view) = state.view["plugins"].as_object_mut() {
+                view.remove(id);
+            }
+        }
+    }
+
+    pub(crate) async fn get(&self, ctx: &SessionContext, id: String) {
+        self.handle(ctx, id, Operation::Get, None).await;
+    }
+
+    pub(crate) async fn set(
+        &self,
+        ctx: &SessionContext,
+        id: String,
+        config: Value,
+        plugin: &PluginService,
+    ) {
+        self.handle(ctx, id, Operation::Set(config), Some(plugin))
+            .await;
+    }
+
+    pub(crate) async fn reload(
+        &self,
+        ctx: &SessionContext,
+        id: String,
+        listen_override: bool,
+        plugin: &PluginService,
+    ) {
+        self.handle(ctx, id, Operation::Reload { listen_override }, Some(plugin))
+            .await;
+    }
+
+    async fn handle(
+        &self,
+        ctx: &SessionContext,
+        id: String,
+        op: Operation,
+        plugin: Option<&PluginService>,
+    ) {
+        let kind = match op {
+            Operation::Get => "get_daemon_config_request",
+            Operation::Set(_) => "set_daemon_config_request",
+            Operation::Reload { .. } => "daemon.config.reload.request",
+        };
+        // Plugin mutations hold the gate while recording their applied entries.
+        // Always acquire it before snapshots and retain it through reconciliation.
+        let gate = if !matches!(op, Operation::Get) {
+            Some(self.config_gate.clone().write_owned().await)
+        } else {
+            None
+        };
+        let mut state = self.state.clone().lock_owned().await;
+        let home = self.home.clone();
+        let request_id = id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let doc = Document::read(&home)?;
+            let mut toggle = false;
+            let (response, changed) = match op {
+                Operation::Get => (
+                    Response::GetDaemonConfigResponse {
+                        payload: Box::new(GetDaemonConfigResponsePayload {
+                            request_id,
+                            config: doc.view,
+                        }),
+                    },
+                    false,
+                ),
+                Operation::Set(patch) => {
+                    let (config, changed) = state.set(&home, doc, patch)?;
+                    toggle = state.plugins_enabled
+                        != config["pluginsEnabled"].as_bool().unwrap_or(false);
+                    if toggle {
+                        state.view = config.clone();
+                    }
+                    (
+                        Response::SetDaemonConfigResponse {
+                            payload: Box::new(SetDaemonConfigResponsePayload {
+                                request_id,
+                                config,
+                            }),
+                        },
+                        changed,
+                    )
+                }
+                Operation::Reload { listen_override } => {
+                    if let Some(listen) = doc
+                        .persisted
+                        .daemon
+                        .as_ref()
+                        .and_then(|d| d.listen.as_deref())
+                    {
+                        paseo_core::config::validate_listen_syntax(listen)
+                            .map_err(|reason| format!("Invalid daemon.listen: {reason}"))?;
+                    }
+                    toggle =
+                        state.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false);
+                    let changed = state.view != doc.view;
+                    let payload = state.reload(request_id, doc, listen_override);
+                    (
+                        Response::DaemonConfigReloadResponse {
+                            payload: Box::new(payload),
+                        },
+                        changed,
+                    )
+                }
+            };
+            Ok((state, response, changed, toggle, gate))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|result| result);
+        match result {
+            Ok((mut state, response, changed, toggle, _gate)) => {
+                // Retain mutation order through response and notification delivery.
+                if let Some(plugin) = plugin.filter(|_| toggle) {
+                    if let Err(error) = plugin.reconcile_plugins(&state.view).await {
+                        ctx.send_handler_error(id, kind, &error).await;
+                        return;
+                    }
+                    state.plugins_enabled = !state.plugins_enabled;
+                }
+                ctx.send_session(response).await;
+                if changed || toggle {
+                    self.broadcast(&state.view).await;
+                }
+            }
+            Err(error) if kind == "daemon.config.reload.request" => {
+                ctx.send_rpc_error(id, Some(kind.into()), error, Some("handler_error".into()))
+                    .await;
+            }
+            Err(error) => ctx.send_handler_error(id, kind, &error).await,
+        }
+    }
+
+    async fn broadcast(&self, config: &Value) {
+        let payload = OtherStatusPayload::from(DaemonConfigChangedStatusPayload {
+            status: Default::default(),
+            config: config.clone(),
+        });
+        for (ctx, tags) in self
+            .events
+            .recipients(SessionEventSubscription::StatusDaemonConfigChanged)
+        {
+            for tag in tags {
+                let mut payload = payload.clone();
+                if let Some(tag) = tag {
+                    payload
+                        .fields
+                        .insert("subscriptionId".to_owned(), Value::String(tag));
+                }
+                ctx.send_session(Response::OtherStatus {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
+        }
+    }
+}
+
+impl Snapshots {
+    fn set(
+        &mut self,
+        home: &Path,
+        mut doc: Document,
+        patch: Value,
+    ) -> Result<(Value, bool), String> {
+        patch::apply(&mut doc.raw, &patch, &doc.view)?;
+        let data = serde_json::to_string_pretty(&doc.raw).map_err(|e| e.to_string())? + "\n";
+        let parsed = parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
+        let next = wire_config(&parsed);
+        let before = json!(doc.persisted);
+        let persisted = json!(parsed);
+        let changed = next != doc.view;
+        // Replacing a speech key only changes the redacted view on first use.
+        // A legacy profile can also be rewritten with identical visible options.
+        let hidden_change =
+            speech::credentials_changed(&before["features"], &persisted["features"])
+                || (patch.get("agentProfiles").is_some()
+                    && persisted["daemon"]["agentProfiles"] != before["daemon"]["agentProfiles"]);
+        if changed || hidden_change {
+            let file = home.join("config.json");
+            write_private_file_atomic(&file, data)
+                .map_err(|e| format!("[Config] Failed to write {}: {e}", file.display()))?;
+            // Only acknowledge this patch. Concurrent edits already on disk
+            // still belong in the next reload's path report.
+            record_changes(&mut self.last, &before, &persisted);
+            self.view = next.clone();
+        }
+        Ok((next, changed))
+    }
+
+    fn reload(
+        &mut self,
+        request_id: String,
+        doc: Document,
+        listen_override: bool,
+    ) -> DaemonConfigReloadResponsePayload {
+        let mut applied = BTreeSet::new();
+        let mut restart = BTreeSet::new();
+        let mut controlled = Vec::new();
+        let mut paths = Vec::new();
+        let persisted = json!(doc.persisted);
+        if self.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false) {
+            applied.insert("pluginsEnabled".to_owned());
+        }
+        diff(&self.last, &persisted, "", &mut paths);
+        for path in paths {
+            if path == "daemon.listen" && listen_override {
+                controlled.push(path);
+            } else if let Some(owner) = live_owner(&path) {
+                if path == "daemon.usage.enabled"
+                    && self.last["daemon"]["usage"]["enabled"]
+                        .as_bool()
+                        .unwrap_or(true)
+                        == doc.view["usage"]["enabled"]
+                {
+                    continue;
+                }
+                applied.insert(owner.to_owned());
+            }
+        }
+
+        // A save or reload cannot advance the baseline for startup-only settings.
+        let mut pending = Vec::new();
+        diff(&json!(self.startup), &persisted, "", &mut pending);
+        for path in pending {
+            if matches!(
+                path.as_str(),
+                "$schema" | "version" | "daemon.listen" | "pluginsEnabled"
+            ) || live_owner(&path).is_some()
+            {
+                continue;
+            }
+            let owner = [
+                "agents.providers",
+                "agents.metadataGeneration",
+                "features.dictation",
+                "features.voiceMode",
+            ]
+            .into_iter()
+            .find(|owner| belongs(&path, owner));
+            restart.insert(owner.unwrap_or(&path).to_owned());
+        }
+        if !listen_override
+            && resolve_managed_listen_address(&doc.persisted)
+                != resolve_managed_listen_address(&self.startup)
+        {
+            restart.insert("daemon.listen".to_owned());
+        }
+        // A compacted owner is fully live only when all its edits are.
+        applied.retain(|path| !restart.contains(path));
+        self.last = persisted;
+        self.view = doc.view;
+        DaemonConfigReloadResponsePayload {
+            request_id,
+            applied_paths: applied.into_iter().collect(),
+            restart_required_paths: restart.into_iter().collect(),
+            override_controlled_paths: controlled,
+        }
+    }
+}
+
+fn live_owner(path: &str) -> Option<&str> {
+    match path {
+        "daemon.usage.enabled" | "worktrees.root" => Some(path),
+        _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
+        _ if live_provider_field(path) => Some("agents.providers"),
+        _ => None,
+    }
+}
+
+fn live_provider_field(path: &str) -> bool {
+    matches!(
+        path.strip_prefix("agents.providers.claude.")
+            .and_then(|s| s.split('.').next()),
+        Some(
+            "command"
+                | "enabled"
+                | "env"
+                | "options"
+                | "params"
+                | "disallowedTools"
+                | "models"
+                | "additionalModels"
+                | "shownModels"
+                | "label"
+                | "description"
+        )
+    )
+}
+
+fn belongs(path: &str, owner: &str) -> bool {
+    path == owner
+        || path
+            .strip_prefix(owner)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+}
+
+// Upstream diffPaths walks the leaves of added/removed records. Arrays are atomic.
+fn diff(before: &Value, after: &Value, prefix: &str, paths: &mut Vec<String>) {
+    if before == after {
+        return;
+    }
+    if !before.is_object() && !after.is_object() {
+        paths.push(prefix.to_owned());
+        return;
+    }
+    let keys: BTreeSet<_> = [before, after]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(|o| o.keys())
+        .collect();
+    for key in keys {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        diff(&before[key], &after[key], &path, paths);
+    }
+}
+
+fn record_changes(last: &mut Value, before: &Value, after: &Value) {
+    if before == after {
+        return;
+    }
+    let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
+        *last = after.clone();
+        return;
+    };
+    if !last.is_object() {
+        *last = json!({});
+    }
+    let target = last.as_object_mut().unwrap();
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            target.remove(key);
+        }
+    }
+    for (key, value) in new {
+        if old.get(key) != Some(value) {
+            record_changes(
+                target.entry(key).or_insert(Value::Null),
+                &before[key],
+                value,
+            );
+        }
+    }
+}

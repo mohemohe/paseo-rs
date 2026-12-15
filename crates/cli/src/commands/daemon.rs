@@ -2,10 +2,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, Command};
-use paseo_core::config::resolve_listen_address;
+use paseo_core::PidLockInfo;
+use paseo_core::config::{resolve_listen_address, resolve_managed_listen_address};
 use paseo_core::read_persisted_config;
-use paseo_daemon::{DaemonConfig as RuntimeDaemonConfig, DaemonError, start_daemon};
-use serde_json::Value;
+use paseo_daemon::{
+    DaemonConfig as RuntimeDaemonConfig, DaemonError, DaemonLaunchOptions,
+    start_daemon_with_options,
+};
+use paseo_protocol::SessionOutboundMessage;
+use serde_json::{Value, json};
 
 use crate::client::{ClientError, DaemonClient};
 use crate::home::{
@@ -16,6 +21,14 @@ use crate::output::{CliError, QuietId, print_output};
 
 const STATUS_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+pub(super) fn live_lock(home: &Path) -> Result<Option<PidLockInfo>, CliError> {
+    match read_running_lock(home) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.code == "DAEMON_NOT_RUNNING" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn command() -> Command {
     Command::new("daemon")
         .about("Manage the Paseo daemon")
@@ -24,6 +37,13 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("run")
                 .about("Run a local daemon in the foreground")
+                .arg(
+                    Arg::new("managed")
+                        .long("managed")
+                        .hide(true)
+                        .conflicts_with("listen")
+                        .action(ArgAction::SetTrue),
+                )
                 .arg(
                     Arg::new("listen")
                         .long("listen")
@@ -36,13 +56,21 @@ pub fn command() -> Command {
                         .action(ArgAction::Set),
                 ),
         )
+        .subcommand(super::daemon_lifecycle::start_command())
+        .subcommand(super::daemon_lifecycle::stop_command())
         .subcommand(Command::new("status").about("Observe the selected daemon"))
+        .subcommand(super::daemon_config::command())
+        .subcommand(Command::new("reload").about("Reload config.json without restarting"))
 }
 
 pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     match matches.subcommand() {
         Some(("run", submatches)) => run_foreground(submatches, global).await,
+        Some(("start", args)) => super::daemon_lifecycle::start(args, global).await,
+        Some(("stop", args)) => super::daemon_lifecycle::stop(args, global).await,
         Some(("status", _)) => status(global).await,
+        Some(("config", args)) => super::daemon_config::run(args, global).await,
+        Some(("reload", _)) => super::daemon_config::reload(global).await,
         _ => Err(CliError::unknown("unknown daemon subcommand")),
     }
 }
@@ -58,18 +86,28 @@ async fn run_foreground(
             "This is a local operation; use --home. --host is not supported.",
         ));
     };
-    let mut listen = resolve_run_listen(
-        &home,
-        matches.get_one::<String>("listen").map(String::as_str),
-        env_var_raw,
-    )?;
+    let managed = matches.get_flag("managed");
+    let cli_listen = matches.get_one::<String>("listen").map(String::as_str);
+    let mut listen = if managed {
+        configured_listen(&home)?
+    } else {
+        resolve_run_listen(&home, cli_listen, env_var_raw)?
+    };
+    let options = DaemonLaunchOptions {
+        listen_override: !managed
+            && (cli_listen.is_some() || env_var_raw("PASEO_LISTEN").is_some()),
+        desktop_managed: false,
+    };
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
-        let handle = start_daemon(RuntimeDaemonConfig {
-            paseo_home: home.clone(),
-            listen,
-        })
+        let handle = start_daemon_with_options(
+            RuntimeDaemonConfig {
+                paseo_home: home.clone(),
+                listen,
+            },
+            options.clone(),
+        )
         .await
         .map_err(map_daemon_start_error)?;
         // Keep the bound port even if the initial listen target requested port zero.
@@ -81,6 +119,7 @@ async fn run_foreground(
                 result?;
                 false
             }
+            _ = handle.wait_shutdown_request() => false,
             request = handle.wait_restart_request() => {
                 println!("daemon restart requested (reason: {:?})", request.reason);
                 true
@@ -109,13 +148,21 @@ fn resolve_run_listen(
     cli_listen: Option<&str>,
     env_var: impl Fn(&str) -> Option<String>,
 ) -> Result<String, CliError> {
-    let config = read_persisted_config(home, true).map_err(|error| {
+    let config = read_config(home)?;
+    Ok(resolve_listen_address(cli_listen, env_var, &config))
+}
+
+fn configured_listen(home: &Path) -> Result<String, CliError> {
+    Ok(resolve_managed_listen_address(&read_config(home)?))
+}
+
+fn read_config(home: &Path) -> Result<paseo_core::config::PersistedConfig, CliError> {
+    read_persisted_config(home, true).map_err(|error| {
         CliError::new(
             "CONFIG_INVALID",
             format!("failed to read config.json in {}: {error}", home.display()),
         )
-    })?;
-    Ok(resolve_listen_address(cli_listen, env_var, &config))
+    })
 }
 
 fn map_daemon_start_error(error: DaemonError) -> CliError {
@@ -155,106 +202,146 @@ async fn wait_for_shutdown_signal_impl() -> std::io::Result<()> {
 
 async fn status(global: &GlobalOptions) -> Result<(), CliError> {
     let target = select_daemon_target(global, false)?;
-    match target {
-        DaemonTarget::Instance { home } => local_status(&home).await,
-        DaemonTarget::Endpoint { host } => endpoint_status(&host).await,
+    let mut data = match &target {
+        DaemonTarget::Instance { home } => {
+            let lock = live_lock(home)?;
+            let record = lock.as_ref();
+            let listen = record
+                .and_then(|r| r.listen.as_deref())
+                .filter(|s| !s.is_empty());
+            let state = if record.is_none() {
+                "stopped"
+            } else if listen.is_none() {
+                "not_ready"
+            } else {
+                "running"
+            };
+            let mut data = json!({
+                "home":home,"pid":record.map(|r|r.pid),"startedAt":record.map(|r|&r.started_at),
+                "listen":listen,"hostname":record.map(|r|&r.hostname),
+                "configuredListen":configured_listen(home)?,"localDaemon":state,
+                "desktopManaged":record.and_then(|r|r.desktop_managed)==Some(true),
+                "logPath":home.join("daemon.log"),"connectedDaemon":"not_probed",
+                "running":listen.is_some(),"status":state,"connected":false,"serverInfo":null
+            });
+            if let Some(Some(id)) = record.and_then(|r| r.server_id.as_ref()) {
+                data["serverId"] = json!(id);
+            }
+            if let Some(listen) = listen {
+                match probe(listen, home, &mut data).await {
+                    Err(error) => {
+                        data["connectedDaemon"] = json!("unreachable");
+                        data["note"] = json!(error.message);
+                    }
+                    Ok(()) => {
+                        if live_lock(home)?
+                            .as_ref()
+                            .zip(record)
+                            .is_none_or(|(a, b)| !paseo_core::pid_lock::is_same_pid_lock(a, b))
+                        {
+                            return Err(CliError::new(
+                                "DAEMON_REPLACED",
+                                "Supervisor exited or was replaced during status observation.",
+                            ));
+                        }
+                    }
+                }
+            }
+            data
+        }
+        DaemonTarget::Endpoint { host } => {
+            let connection = resolve_connection_target(&target)?;
+            let mut data = json!({"host":host,"running":true,"status":"reachable"});
+            probe(&connection.listen, &connection.client_home, &mut data).await?;
+            data
+        }
+    };
+    let endpoint = data.get("host").is_some();
+    if endpoint {
+        data["pid"] = Value::Null;
+        data["listen"] = data["host"].clone();
     }
+    print_output(&data, QuietId::Values(vec!["daemon".to_owned()]), || {
+        let fields: &[_] = if endpoint {
+            &["host", "serverId"]
+        } else {
+            &[
+                "home",
+                "pid",
+                "startedAt",
+                "listen",
+                "hostname",
+                "serverId",
+                "configuredListen",
+                "localDaemon",
+                "desktopManaged",
+                "logPath",
+            ]
+        };
+        for key in fields.iter().chain(&[
+            "daemonVersion",
+            "workerPid",
+            "daemonNode",
+            "providers",
+            "connectedDaemon",
+            "note",
+        ]) {
+            if let Some(value) = data.get(*key) {
+                match value {
+                    Value::String(text) => println!("{key}: {text}"),
+                    _ => println!("{key}: {value}"),
+                }
+            }
+        }
+    })
 }
 
-async fn local_status(home: &Path) -> Result<(), CliError> {
-    let lock = read_running_lock(home)?;
-    let listen = lock
-        .listen
-        .as_deref()
-        .map(normalize_host_target)
-        .transpose()?;
-    let mut connected = false;
-    let mut server_info = None;
-    if let Some(listen) = listen.as_deref()
-        && let Ok(client) = DaemonClient::connect(listen, home, STATUS_CONNECT_TIMEOUT).await
-    {
-        connected = true;
-        server_info = Some(server_info_json(client.server_info()));
-        client.close().await;
-    }
-
-    let running = listen.is_some();
-    let output = serde_json::json!({
-        "home": home.display().to_string(),
-        "running": running,
-        "status": if running { "running" } else { "not_ready" },
-        "pid": lock.pid,
-        "startedAt": lock.started_at,
-        "hostname": lock.hostname,
-        "listen": listen,
-        "connected": connected,
-        "serverInfo": server_info,
-    });
-    print_status(&output)
-}
-
-async fn endpoint_status(host: &str) -> Result<(), CliError> {
-    let connection = resolve_connection_target(&DaemonTarget::Endpoint {
-        host: host.to_owned(),
-    })?;
-    let client = DaemonClient::connect(
-        &connection.listen,
-        &connection.client_home,
+async fn probe(listen: &str, home: &Path, data: &mut Value) -> Result<(), CliError> {
+    let mut client = DaemonClient::connect(
+        &normalize_host_target(listen)?,
+        home,
         STATUS_CONNECT_TIMEOUT,
     )
     .await
     .map_err(ClientError::into_cli_error)?;
-    let server_info = server_info_json(client.server_info());
+    let info = client.server_info();
+    data["serverInfo"] = json!({"serverId":info.server_id,"version":info.version});
+    data["serverId"] = json!(info.server_id);
+    if let Some(version) = &info.version {
+        data["daemonVersion"] = json!(version);
+    }
+    data["connected"] = json!(true);
+    data["connectedDaemon"] = json!("reachable");
+    let id = paseo_client::new_request_id();
+    let response = client
+        .request_with_timeout(
+            paseo_client::daemon_status_request(&id, true),
+            &id,
+            STATUS_CONNECT_TIMEOUT,
+        )
+        .await;
     client.close().await;
-    let output = serde_json::json!({
-        "host": host,
-        "running": true,
-        "status": "reachable",
-        "pid": Value::Null,
-        "listen": host,
-        "connected": true,
-        "serverInfo": server_info,
-    });
-    print_status(&output)
-}
-
-fn server_info_json(info: &paseo_protocol::ServerInfoStatusPayload) -> Value {
-    serde_json::json!({
-        "serverId": info.server_id.as_str(),
-        "version": info.version.as_deref(),
-    })
-}
-
-fn print_status(output: &Value) -> Result<(), CliError> {
-    print_output(output, QuietId::Values(vec!["daemon".to_owned()]), || {
-        print_status_human(output);
-    })
-}
-
-fn print_status_human(output: &Value) {
-    if let Some(status) = output.get("status").and_then(Value::as_str) {
-        println!("status: {status}");
-    }
-    if let Some(pid) = output.get("pid").and_then(Value::as_u64) {
-        println!("pid: {pid}");
-    }
-    if let Some(listen) = output.get("listen").and_then(Value::as_str) {
-        println!("listen: {listen}");
-    }
-    if let Some(host) = output.get("host").and_then(Value::as_str) {
-        println!("host: {host}");
-    }
-    if let Some(connected) = output.get("connected").and_then(Value::as_bool) {
-        println!("connected: {connected}");
-    }
-    if let Some(server) = output.get("serverInfo").filter(|server| !server.is_null()) {
-        if let Some(server_id) = server.get("serverId").and_then(Value::as_str) {
-            println!("server id: {server_id}");
+    match response {
+        Ok(SessionOutboundMessage::DaemonGetStatusResponse { payload }) => {
+            if let Some(version) = payload.version.as_value() {
+                data["daemonVersion"] = json!(version);
+            }
+            data["workerPid"] = json!(payload.pid);
+            data["daemonNode"] = json!(payload.node_path);
+            data["providers"] = json!(payload.providers);
         }
-        if let Some(version) = server.get("version").and_then(Value::as_str) {
-            println!("server version: {version}");
+        result => {
+            let failure = match result {
+                Err(error) => error.into_cli_error(),
+                Ok(_) => CliError::unknown("Unexpected daemon status response"),
+            };
+            data["note"] = json!(format!(
+                "Status details unavailable ({}): {}",
+                failure.code, failure.message
+            ));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

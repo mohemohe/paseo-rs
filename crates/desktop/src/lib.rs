@@ -213,20 +213,95 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+static HOME_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn home_override_from_args(
+    args: impl IntoIterator<Item = String>,
+) -> Result<(Option<String>, Vec<String>), String> {
+    let mut args = args.into_iter();
+    let mut home = None;
+    let mut rune_args = Vec::new();
+    while let Some(arg) = args.next() {
+        let value = if arg == "--home" {
+            args.next().filter(|path| !path.starts_with("--"))
+        } else if let Some(path) = arg.strip_prefix("--home=") {
+            Some(path.to_owned())
+        } else {
+            rune_args.push(arg);
+            continue;
+        };
+        home = Some(
+            value
+                .filter(|path| !path.is_empty())
+                .ok_or("--home requires a path")?,
+        );
+    }
+    Ok((home, rune_args))
+}
+
+#[cfg(test)]
+#[test]
+fn home_override_preserves_rune_flags() {
+    let parse = |args: &[&str]| home_override_from_args(args.iter().map(|s| s.to_string()));
+    assert_eq!(parse(&[]).unwrap(), (None, vec![]));
+    for args in [vec!["--home", "~/my state"], vec!["--home=~/my state"]] {
+        let (home, rest) = home_override_from_args(
+            ["--scene", "demo"]
+                .into_iter()
+                .chain(args)
+                .chain(["--help"])
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(home.as_deref(), Some("~/my state"));
+        assert_eq!(rest, ["--scene", "demo", "--help"]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn home_override_requires_a_path() {
+    for args in [
+        vec!["--home"],
+        vec!["--home="],
+        vec!["--home", ""],
+        vec!["--home", "--help"],
+    ] {
+        assert!(home_override_from_args(args.into_iter().map(String::from)).is_err());
+    }
+}
+
 /// Starts the real Rune application. The bridge hooks are deliberately absent from
 /// [`spec`] so headless scenes and tests cannot start network or daemon work.
-pub fn start() {
+pub fn start(args: impl IntoIterator<Item = String>) -> Result<(), String> {
+    let (home, rune_args) = home_override_from_args(args)?;
+    HOME_OVERRIDE
+        .set(home)
+        .map_err(|_| "desktop already started")?;
+    // Explicit App::args enables tooling even in release. Keep Rune's default
+    // process handling there, where it leaves application arguments alone.
+    let headless = if cfg!(debug_assertions) {
+        rune::tooling::Args::parse_from(rune_args.clone()).headless()
+    } else {
+        rune::is_headless()
+    };
     let mut spec = spec();
-    if !rune::is_headless() {
+    if !headless {
         spec.setup = Some(live::setup);
         spec.poll = Some(|state, seconds, tx| {
             let changed = live::poll(state, seconds, tx);
             poll_ui(state, seconds, tx) || changed
         });
     }
-    app(spec)
-        .on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)
+    let app = app(spec);
+    let app = if cfg!(debug_assertions) {
+        app.args(rune_args)
+    } else {
+        app
+    };
+    app.on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)
         .run();
+    Ok(())
 }
 
 #[cfg(test)]

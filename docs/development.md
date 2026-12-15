@@ -24,13 +24,16 @@ Before running daemon, CLI, or desktop tests with server plugins, build the work
 Tests must never read or write the developer's real `~/.paseo`.
 
 - Daemon, CLI, desktop, and persistence tests create their state home with `tempfile::tempdir()` and pass it explicitly (for example as `DaemonConfig::paseo_home`, `BridgeOptions::home`, or `--home`).
-- CLI integration tests remove inherited `PASEO_HOME` and `PASEO_HOST` from the child process environment and pass `--home` with a temporary directory. Tests of default-home behavior use a temporary working directory.
+- CLI integration tests clear inherited `PASEO_HOST` and select a temporary home through `--home` or a child-only `PASEO_HOME`. Tests of default-home behavior use a temporary working directory.
 - Listen-precedence tests never mutate the test process environment: `paseo_core::config::resolve_listen_address` takes the environment lookup as a function, and `crates/cli/tests/daemon_listen.rs` also removes `PASEO_LISTEN` and `PORT` from the child, sets overrides on the child only, and uses listen values that are rejected before the pid lock or any socket is touched.
 - Test daemons listen on port `0` (`listen: "0"`) so the OS picks a free loopback port. Desktop bridge tests run without a Rune window and use bounded waits.
 - Worktree tests (`crates/daemon/tests/worktree_sessions.rs`, `crates/cli/tests/worktree_cli.rs`) run `git init` in a temporary directory, so worktrees are created only under the temporary home.
 - Never write to `tests/fixtures/upstream/**`. Tests that install the plugin fixture copy `tests/fixtures/upstream/plugin-examples/local-plugin` into a temporary directory first.
 - Tests never use the real `claude` binary or a paid API. Tests exercise explicit permission answers and automatic decisions under a configured tool policy against the fake CLI.
-- Tests that start a daemon or a desktop bridge pass offline integrations, so they never reach the developer's forge logins, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_integrations`) with fake or nonexistent `gh`, `glab` and SSH programs and a `ClaudeUsageBackend` without a login, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/sidebar_git.rs` do. `start_daemon` and `BridgeOptions::default` (and `for_home`) use the real integrations. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
+- `crates/cli/tests/daemon_lifecycle.rs` launches the real managed child with Claude disabled, a temporary home and a conflicting `PASEO_LISTEN`. It checks that the saved listener wins.
+- Tests that inject a daemon or desktop bridge backend use offline integrations, so they never reach the developer's forge logins, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_integrations`) with fake or nonexistent `gh`, `glab` and SSH programs and a `ClaudeUsageBackend` without a login, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/sidebar_git.rs` do. `start_daemon` and `BridgeOptions::default` (and `for_home`) use the real integrations. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
+
+For reload regressions, see `crates/cli/tests/daemon_config.rs` and `crates/daemon/tests/daemon_config_rpc.rs`. Check the first save on a fresh home, malformed listener rejection and repeated reloads. Pending restart paths should repeat until reverted or restarted. A live `pluginsEnabled` change should appear once. See `crates/daemon/tests/plugin_management.rs` for the restart check after plugin operations.
 
 When adding an integration test, create the temporary home explicitly; do not rely on ambient environment variables.
 
@@ -190,6 +193,8 @@ The upstream tests find the running daemon through `$home/paseo.pid`. Check the 
 ```sh
 export PASEO_HOME=$(mktemp -d)
 paseo-rs --host 127.0.0.1:<free port> daemon status
+paseo-rs --host 127.0.0.1:<free port> daemon status --json
+paseo-rs --host 127.0.0.1:<free port> daemon reload --json
 paseo-rs --host 127.0.0.1:<free port> workspace create && paseo-rs --host 127.0.0.1:<free port> workspace ls
 paseo-rs --host 127.0.0.1:<free port> agent run --wait-timeout 30s "say hello"   # prints the agent result
 paseo-rs --host 127.0.0.1:<free port> agent send --timeout 30 <id> "again"
@@ -199,7 +204,7 @@ paseo-rs --host 127.0.0.1:<free port> inspect <id>
 paseo-rs --host 127.0.0.1:<free port> logs <id> --tail 5 --json
 ```
 
-With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 0). On the same host, use `permit ls` and `permit allow <id> <request-id>` to continue, or `agent stop <id>` to interrupt. Expected warnings in the upstream 0.20.3 daemon log include `Claude model discovery failed` (upstream’s probe starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. Stop the daemon with Ctrl-C when done.
+With the `permission-allow` script, `agent run` and `agent wait` end with status `permission` (exit code 0). On the same host, use `permit ls` and `permit allow <id> <request-id>` to continue, or `agent stop <id>` to interrupt. Expected warnings in the upstream 0.20.3 daemon log include `Claude model discovery failed` (upstream’s probe starts the fake without `--permission-prompt-tool=stdio`, so it exits with code 2), `Structured branch name generation failed` (the fake answers `Hello world` instead of JSON), and, when a test's temporary workspace directory has been removed, `Failed to observe paseo.json`. On shutdown every live fake process logs `Claude runtime exited unexpectedly ... SIGTERM`. Upstream's log should contain no `unknown_schema`, `handler_error`, `access_denied` or `Invalid message` entries for paseo-rs's requests. After all checks, run `paseo-rs --host 127.0.0.1:<free port> daemon stop` and verify the upstream process exits separately. The CLI returns as soon as it receives `shutdown_requested`.
 
 ## macOS app bundles
 
@@ -228,29 +233,34 @@ Bundle contents:
 | `Contents/MacOS/paseo-desktop` | the Rune desktop binary |
 | `Contents/MacOS/paseo-rs` | the CLI, usable as `Paseo.rs.app/Contents/MacOS/paseo-rs ...` |
 | `Contents/MacOS/paseo-plugin-host` | supervised plugin worker discovered beside the desktop and CLI executables |
-| `Contents/PkgInfo`, `Contents/Resources/` | standard bundle files; there is no app icon yet |
+| `Contents/PkgInfo` | standard bundle signature |
+| `Contents/Resources/AppIcon.icns` | original Paseo.rs icon (`CFBundleIconFile` set to `AppIcon`) |
+
+Both builds copy `crates/desktop/assets/AppIcon.icns` before signing. Regenerate it on macOS with `python3 scripts/gen_app_icon.py` (Python standard library, `sips` and `iconutil`). Building the bundle does not require Python.
 
 The bundles are for local use: built for the host architecture, not notarized, and without the hardened runtime.
 
 ### State home
 
-An app opened from Finder or the Dock gets no `PASEO_HOME`, so it uses `~/.paseo`, the same state home as upstream Paseo. If a daemon (upstream's or paseo-rs's) is already running for that home, the desktop connects to it; otherwise it starts an in-process daemon there. To try the app against a throwaway home, run the launcher from a terminal:
+The desktop takes `--home <path>` or `--home=<path>` ahead of `PASEO_HOME` (including a value imported from the login shell). Both use the same resolver, expanding `~` and `~/` and resolving relative paths from the working directory. The default is `~/.paseo`, shared with upstream Paseo. The desktop connects to a daemon already running for that home or starts an in-process daemon there. Quit the app before launching it with a different home. For example, use either command:
 
 ```sh
-PASEO_HOME=/tmp/paseo-rs-demo dist/macos/debug/Paseo.rs.app/Contents/MacOS/Paseo.rs
+open -a Paseo.rs --args --home /tmp/paseo-rs-demo
+dist/macos/debug/Paseo.rs.app/Contents/MacOS/Paseo.rs --home=/tmp/paseo-rs-demo
 ```
 
-### Claude CLI and `PATH`
+### Login shell environment
 
-Apps started by Finder inherit launchd's `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so a `claude` installed in `~/.local/bin`, `/opt/homebrew/bin`, or an npm global prefix would not be found. Upstream's desktop app copies the login shell's environment at startup (`packages/desktop/src/login-shell-env.ts`). The bundle's launcher does the same for `PATH` only, without changes to the Rust code:
+Finder gives apps a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`). Like upstream's desktop app (`packages/desktop/src/login-shell-env.ts`), the launcher overlays the login shell's full environment on the inherited one. Variables absent from the shell's output keep their inherited values.
 
+- Only shell identifiers are imported. The launcher skips `_`, `SHLVL`, `PWD`, `OLDPWD`, `XDG_RUNTIME_DIR`, `PASEO_NODE_ENV`, `PASEO_DESKTOP_MANAGED`, `PASEO_SUPERVISED` and Bash special variables (`BASHOPTS`, `BASH_*`, `EUID`, `PPID`, `SHELLOPTS`, `UID`, `RANDOM`, `SECONDS`, `LINENO`, `OPTIND`).
 - The shell is `$SHELL`, else the account's login shell from `dscl`, else `/bin/zsh`.
 - It runs the shell as an interactive login shell (`-i -l -c`), so `PATH` set in `~/.zshrc` or `~/.bashrc` is seen, and if that fails, as a non-interactive login shell (`-l -c`). This is the same order as upstream. csh/tcsh and PowerShell get upstream's argument forms.
-- stdin is `/dev/null`, and the shell's stdout and stderr are discarded, so output from shell startup files is never stored. The probe command run by the shell writes `PATH` between random markers into a per-attempt file in a private temporary directory; only the file of an attempt that exited successfully is read.
+- stdin is `/dev/null`, and the shell's stdout and stderr are discarded, so output from shell startup files is never stored. The probe command run by the shell writes NUL-separated environment entries (up to 1 MiB total) between random markers into a per-attempt file in a private temporary directory; only the file of an attempt that exited successfully is read.
 - The whole lookup is bounded by `PASEO_SHELL_ENV_TIMEOUT_MS` (default `30000`, the same variable and default as upstream); the first attempt gets half of it.
 - Each attempt runs in a new session (the stock `/usr/bin/perl` calls `setsid` and then execs the shell; without it, Bash job control still gives the attempt its own process group). On timeout the whole process group gets `SIGTERM` and then `SIGKILL`, so commands started by startup files do not outlive the attempt.
-- On any failure the inherited `PATH` is kept and a `[paseo-rs launcher]` warning goes to stderr. The launcher then `exec`s `paseo-desktop` with all arguments unchanged.
-- The resolved `PATH` only reaches the in-process daemon the app starts itself. If the app connects to a daemon that was already running for the same home, that daemon keeps its own `PATH`.
+- If all attempts fail, the launcher prints a `[paseo-rs launcher]` warning to stderr and keeps the inherited environment. It appends `$HOME/.local/bin`, `/opt/homebrew/bin`, `/opt/homebrew/sbin` and `/usr/local/bin` to `PATH` in that order, skipping missing directories and duplicates. The launcher then `exec`s `paseo-desktop` with all arguments unchanged.
+- An in-process daemon inherits the resulting environment. If the app connects to a daemon that was already running for the same home, that daemon keeps its own environment, as upstream does.
 
 If `claude` is still not found, set `agents.providers.claude.command` in `$PASEO_HOME/config.json` to an array starting with the absolute path of `claude`, followed by any fixed arguments (see [Fake Claude CLI](#fake-claude-cli) for the format).
 

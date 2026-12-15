@@ -138,15 +138,23 @@ pub fn read_persisted_config(
     paseo_home: impl AsRef<Path>,
     defaults_if_missing: bool,
 ) -> Result<PersistedConfig, ConfigError> {
+    Ok(match read_persisted_config_document(paseo_home)? {
+        Some((_, config)) => config,
+        None if defaults_if_missing => default_persisted_config(),
+        None => PersistedConfig::default(),
+    })
+}
+
+/// Return the original document alongside its validated, normalized model.
+/// Partial edits can preserve legacy and loose keys without reading the file twice.
+pub fn read_persisted_config_document(
+    paseo_home: impl AsRef<Path>,
+) -> Result<Option<(Value, PersistedConfig)>, ConfigError> {
     let config_path = config_path(paseo_home.as_ref());
     let bytes = match fs::read(&config_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(if defaults_if_missing {
-                default_persisted_config()
-            } else {
-                PersistedConfig::default()
-            });
+            return Ok(None);
         }
         Err(error) => {
             return Err(ConfigError::Io {
@@ -157,7 +165,7 @@ pub fn read_persisted_config(
         }
     };
     let raw = String::from_utf8_lossy(&bytes);
-    parse_config_file(&config_path, &raw).map(|parsed| parsed.config)
+    parse_config_document(&config_path, &raw).map(|(raw, parsed)| Some((raw, parsed.config)))
 }
 
 pub fn save_persisted_config(
@@ -209,18 +217,26 @@ pub struct ParsedPersistedConfig {
 }
 
 fn parse_config_file(config_path: &Path, raw: &str) -> Result<ParsedPersistedConfig, ConfigError> {
+    parse_config_document(config_path, raw).map(|(_, parsed)| parsed)
+}
+
+fn parse_config_document(
+    config_path: &Path,
+    raw: &str,
+) -> Result<(Value, ParsedPersistedConfig), ConfigError> {
     let parsed = parse_config_text(raw).map_err(|error| ConfigError::InvalidJson {
         path: config_path.to_path_buf(),
         message: error,
     })?;
-    parse_config_value(parsed).map_err(|issues| ConfigError::InvalidConfig {
+    let validated = parse_config_value(&parsed).map_err(|issues| ConfigError::InvalidConfig {
         path: config_path.to_path_buf(),
         issues,
-    })
+    })?;
+    Ok((parsed, validated))
 }
 
-fn parse_config_value(parsed: Value) -> Result<ParsedPersistedConfig, Vec<String>> {
-    let (normalized, warnings) = normalize_config_value(&parsed);
+fn parse_config_value(parsed: &Value) -> Result<ParsedPersistedConfig, Vec<String>> {
+    let (normalized, warnings) = normalize_config_value(parsed);
     if let Err(issue) = validate_config_object_shapes(&normalized) {
         return Err(vec![format_config_issue(issue)]);
     }
@@ -264,7 +280,7 @@ fn serialize_persisted_config(config: &PersistedConfig) -> Result<String, Config
     let value = serde_json::to_value(&input).map_err(|error| ConfigError::InvalidConfigToSave {
         issues: vec![error.to_string()],
     })?;
-    let normalized = parse_config_value(value)
+    let normalized = parse_config_value(&value)
         .map_err(|issues| ConfigError::InvalidConfigToSave { issues })?
         .config;
     let serialized = serialize_config_value(&normalized);
@@ -277,7 +293,7 @@ fn validate_serialized_config_for_save(serialized: &str) -> Result<(), ConfigErr
         parse_config_text(serialized).map_err(|error| ConfigError::InvalidConfigToSave {
             issues: vec![error],
         })?;
-    parse_config_value(parsed).map_err(|issues| ConfigError::InvalidConfigToSave { issues })?;
+    parse_config_value(&parsed).map_err(|issues| ConfigError::InvalidConfigToSave { issues })?;
     Ok(())
 }
 

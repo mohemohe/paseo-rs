@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use paseo_core::{
     ListenTarget, NativePidLockSystem, PidLockError, PidLockHeartbeat, PidLockSystem,
-    PidLockUpdate, acquire_pid_lock, ensure_private_directory, ensure_private_file,
+    PidLockUpdate, acquire_pid_lock_with, ensure_private_directory, ensure_private_file,
     format_listen_target, get_pid_lock_info, parse_listen_string, release_pid_lock, split_listen,
     start_pid_lock_heartbeat, update_pid_lock, write_new_private_file_atomic,
 };
@@ -91,6 +91,14 @@ const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 pub struct DaemonConfig {
     pub paseo_home: PathBuf,
     pub listen: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DaemonLaunchOptions {
+    /// Listen came from --listen or PASEO_LISTEN.
+    pub listen_override: bool,
+    /// The daemon runs inside the desktop process.
+    pub desktop_managed: bool,
 }
 
 #[derive(Debug)]
@@ -192,10 +200,12 @@ struct DaemonSignals {
     gh_program: Arc<PathBuf>,
     shutdown: watch::Receiver<bool>,
     restart: watch::Sender<Option<RestartRequest>>,
+    shutdown_request: watch::Sender<bool>,
 }
 
 pub struct DaemonHandle {
     restart: watch::Sender<Option<RestartRequest>>,
+    shutdown_request: watch::Sender<bool>,
     local_addr: SocketAddr,
     runtime: Arc<DaemonRuntime>,
 }
@@ -223,6 +233,15 @@ impl DaemonHandle {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Wait until a shutdown acknowledgement has been flushed to a client.
+    pub async fn wait_shutdown_request(&self) {
+        let mut requests = self.shutdown_request.subscribe();
+        requests
+            .wait_for(|requested| *requested)
+            .await
+            .expect("handle keeps shutdown request channel open");
     }
 
     /// Wait for a restart acknowledgement to be flushed to a client. The latest
@@ -314,7 +333,14 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
 }
 
 pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_hello_timeout(config, HELLO_TIMEOUT).await
+    start_daemon_with_options(config, DaemonLaunchOptions::default()).await
+}
+
+pub async fn start_daemon_with_options(
+    config: DaemonConfig,
+    options: DaemonLaunchOptions,
+) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_with_integrations_and_options(config, options, DaemonIntegrations::default()).await
 }
 
 #[doc(hidden)]
@@ -322,8 +348,9 @@ pub async fn start_daemon_with_hello_timeout(
     config: DaemonConfig,
     hello_timeout: Duration,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_options(
+    start_daemon_internal(
         config,
+        DaemonLaunchOptions::default(),
         hello_timeout,
         None,
         None,
@@ -341,8 +368,18 @@ pub async fn start_daemon_with_integrations(
     config: DaemonConfig,
     integrations: DaemonIntegrations,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_options(
+    start_daemon_with_integrations_and_options(config, DaemonLaunchOptions::default(), integrations)
+        .await
+}
+
+pub async fn start_daemon_with_integrations_and_options(
+    config: DaemonConfig,
+    options: DaemonLaunchOptions,
+    integrations: DaemonIntegrations,
+) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_internal(
         config,
+        options,
         HELLO_TIMEOUT,
         None,
         None,
@@ -358,8 +395,9 @@ pub async fn start_daemon_with_pid_lock_heartbeat_interval(
     config: DaemonConfig,
     pid_lock_heartbeat_interval: Duration,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_options(
+    start_daemon_internal(
         config,
+        DaemonLaunchOptions::default(),
         HELLO_TIMEOUT,
         Some(pid_lock_heartbeat_interval),
         None,
@@ -375,8 +413,9 @@ pub async fn start_daemon_with_websocket_size_limit(
     config: DaemonConfig,
     max_websocket_bytes: usize,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_options(
+    start_daemon_internal(
         config,
+        DaemonLaunchOptions::default(),
         HELLO_TIMEOUT,
         None,
         Some(max_websocket_bytes),
@@ -394,8 +433,9 @@ impl DaemonConfig {
         self,
         fetcher: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static,
     ) -> Result<DaemonHandle, DaemonError> {
-        start_daemon_with_options(
+        start_daemon_internal(
             self,
+            DaemonLaunchOptions::default(),
             HELLO_TIMEOUT,
             None,
             None,
@@ -409,8 +449,9 @@ impl DaemonConfig {
     /// Inject the user home separately from PASEO_HOME for isolated skill installations.
     #[doc(hidden)]
     pub async fn start_with_skills_home(self, home: PathBuf) -> Result<DaemonHandle, DaemonError> {
-        start_daemon_with_options(
+        start_daemon_internal(
             self,
+            DaemonLaunchOptions::default(),
             HELLO_TIMEOUT,
             None,
             None,
@@ -422,8 +463,10 @@ impl DaemonConfig {
     }
 }
 
-async fn start_daemon_with_options(
+#[allow(clippy::too_many_arguments)]
+async fn start_daemon_internal(
     config: DaemonConfig,
+    options: DaemonLaunchOptions,
     hello_timeout: Duration,
     pid_lock_heartbeat_interval: Option<Duration>,
     max_websocket_bytes: Option<usize>,
@@ -435,9 +478,11 @@ async fn start_daemon_with_options(
     let home = config.paseo_home.clone();
 
     let acquisition_home = home.clone();
-    let acquisition = tokio::task::spawn_blocking(move || acquire_daemon_lock(&acquisition_home))
-        .await
-        .map_err(join_error)??;
+    let acquisition = tokio::task::spawn_blocking(move || {
+        acquire_daemon_lock(&acquisition_home, options.desktop_managed)
+    })
+    .await
+    .map_err(join_error)??;
 
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(listener) => listener,
@@ -461,9 +506,16 @@ async fn start_daemon_with_options(
     };
     // Recover the two label files before advertising readiness or accepting clients.
     let gh_program = Arc::new(integrations.gh_program.clone());
+    let server_info = Arc::new(build_server_info(&acquisition));
+    let launch = crate::services::LaunchState {
+        options,
+        started_at: acquisition.lock_started_at.clone(),
+        server_info: server_info.clone(),
+    };
     let service_home = home.clone();
     let startup = tokio::task::spawn_blocking(move || {
         let services = DaemonServices::new(
+            launch,
             local_addr,
             service_home,
             integrations,
@@ -520,8 +572,8 @@ async fn start_daemon_with_options(
     }
 
     recovery.start();
-    let server_info = Arc::new(build_server_info(&acquisition));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_request, _) = watch::channel(false);
     let (restart, _) = watch::channel(None);
     let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
     let connections = Arc::new(AsyncMutex::new(JoinSet::new()));
@@ -560,6 +612,7 @@ async fn start_daemon_with_options(
             gh_program,
             shutdown: shutdown_rx,
             restart: restart.clone(),
+            shutdown_request: shutdown_request.clone(),
         },
         accept_connections,
         websocket_config,
@@ -580,6 +633,7 @@ async fn start_daemon_with_options(
 
     Ok(DaemonHandle {
         restart,
+        shutdown_request,
         local_addr,
         runtime,
     })
@@ -691,13 +745,45 @@ struct StartupLock {
     desktop_managed: bool,
 }
 
-fn acquire_daemon_lock(home: &Path) -> Result<StartupLock, DaemonError> {
+// Override only the launch marker without mutating the process environment.
+struct LaunchPidSystem(bool);
+impl PidLockSystem for LaunchPidSystem {
+    fn current_pid(&self) -> u64 {
+        NativePidLockSystem.current_pid()
+    }
+    fn current_uid(&self) -> f64 {
+        NativePidLockSystem.current_uid()
+    }
+    fn hostname(&self) -> String {
+        NativePidLockSystem.hostname()
+    }
+    fn now_unix_ms(&self) -> i64 {
+        NativePidLockSystem.now_unix_ms()
+    }
+    fn uptime_ms(&self) -> u64 {
+        NativePidLockSystem.uptime_ms()
+    }
+    fn current_boot_id(&self) -> Option<String> {
+        NativePidLockSystem.current_boot_id()
+    }
+    fn pid_running(&self, pid: u64) -> bool {
+        NativePidLockSystem.pid_running(pid)
+    }
+    fn sleep(&self, duration: Duration) {
+        NativePidLockSystem.sleep(duration)
+    }
+    fn desktop_managed(&self) -> bool {
+        self.0 || NativePidLockSystem.desktop_managed()
+    }
+}
+
+fn acquire_daemon_lock(home: &Path, managed: bool) -> Result<StartupLock, DaemonError> {
     ensure_private_directory(home).map_err(|source| DaemonError::PidLockIo { source })?;
-    let system = NativePidLockSystem;
+    let system = LaunchPidSystem(managed);
     let hostname = system.hostname();
     let desktop_managed = system.desktop_managed();
 
-    acquire_pid_lock(home, None, None).map_err(map_pid_lock_error)?;
+    acquire_pid_lock_with(home, None, None, &system).map_err(map_pid_lock_error)?;
     let lock_result = (|| {
         let lock = get_pid_lock_info(home)
             .map_err(map_pid_lock_error)?
@@ -947,13 +1033,18 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            ("daemonStatusRpc".to_owned(), Value::Bool(true)),
+            ("daemonConfigReload".to_owned(), Value::Bool(true)),
             ("plugins".to_owned(), Value::Bool(true)),
             ("pluginSubscriptions".to_owned(), Value::Bool(true)),
             ("projectSuggestions".to_owned(), Value::Bool(true)),
             ("projectAdd".to_owned(), Value::Bool(true)),
             ("stableProjectIdentity".to_owned(), Value::Bool(true)),
             ("projectCreateDirectory".to_owned(), Value::Bool(true)),
-            ("workspaceGithubRepositorySearch".to_owned(), Value::Bool(true)),
+            (
+                "workspaceGithubRepositorySearch".to_owned(),
+                Value::Bool(true),
+            ),
             ("projectGithubClone".to_owned(), Value::Bool(true)),
             ("projectCustomIcon".to_owned(), Value::Bool(true)),
             ("projectRemove".to_owned(), Value::Bool(true)),
@@ -1140,6 +1231,7 @@ async fn run_connection(
         writer,
         outbound_receiver,
         signals.restart,
+        signals.shutdown_request,
         disconnect_tx.clone(),
     ));
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -1271,6 +1363,7 @@ async fn outbound_writer(
     mut writer: ServerWriter,
     mut frames: mpsc::Receiver<OutboundFrame>,
     restart: watch::Sender<Option<RestartRequest>>,
+    shutdown_request: watch::Sender<bool>,
     disconnect_tx: watch::Sender<bool>,
 ) {
     while let Some(frame) = frames.recv().await {
@@ -1284,6 +1377,19 @@ async fn outbound_writer(
                 if writer.send(Message::text(text)).await.is_err() {
                     break;
                 }
+            }
+            OutboundFrame::ShutdownAck(ack) => {
+                let message = WSOutboundMessage::Session {
+                    message: SessionOutboundMessage::OtherStatus {
+                        payload: Box::new(ack.into()),
+                    },
+                };
+                let text =
+                    encode_ws_outbound(&message).expect("shutdown acknowledgement serializes");
+                if writer.send(Message::text(text)).await.is_err() {
+                    break;
+                }
+                shutdown_request.send_replace(true);
             }
             OutboundFrame::RestartAck(ack) => {
                 let request = RestartRequest {
@@ -1449,8 +1555,8 @@ async fn handle_text_message(
                     == Some(&Value::Bool(true)),
             );
             let checkout = ctx.receives_implicit_checkout_updates();
-            // All legacy sockets receive plugin statuses without subscribing.
-            if !ctx.owned_subscriptions() || ctx.receives_implicit_project_updates() || checkout {
+            // Legacy sources also receive daemon_config_changed and plugin statuses without a subscription.
+            if !ctx.owned_subscriptions() {
                 services.events.register(ctx);
             }
             if checkout {

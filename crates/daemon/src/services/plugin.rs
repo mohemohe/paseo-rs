@@ -18,8 +18,7 @@ use paseo_plugin_runtime::{
 };
 use paseo_protocol::binary_frames::encode_plugin_output_frame;
 use paseo_protocol::{
-    DaemonConfigResponsePayload, IsoDateTimeString, MutableDaemonConfig, MutableDaemonConfigPatch,
-    MutableMcpConfig, OptionalNullable, PluginCatalogEntry, PluginCatalogGetRequestPayload,
+    IsoDateTimeString, OptionalNullable, PluginCatalogEntry, PluginCatalogGetRequestPayload,
     PluginCatalogGetResponsePayload, PluginDirectoryInspectRequestPayload,
     PluginDirectoryInspectResponsePayload, PluginDirectoryInstallRequestPayload,
     PluginIdRequestPayload, PluginInstallation, PluginListItem, PluginListRequestPayload,
@@ -47,7 +46,6 @@ const MVP_SOURCE_UNSUPPORTED: &str = "not supported by paseo-rs MVP";
 const PLUGIN_DAEMON_COMPATIBILITY_VERSION: &str = "0.20.3";
 
 pub(crate) enum PluginRequest {
-    DaemonConfig(String, Option<MutableDaemonConfigPatch>),
     UnsupportedRegistry(&'static str, String),
     List(Box<PluginListRequestPayload>),
     LogsGet(Box<PluginLogsGetRequestPayload>),
@@ -77,8 +75,8 @@ impl OperationError {
 }
 
 pub(crate) struct PluginService {
+    daemon_config: super::daemon_config::DaemonConfigStore,
     paseo_home: PathBuf,
-    toggle_lifecycle: AsyncMutex<()>,
     config_lifecycle: AsyncMutex<()>,
     plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     runtime: PluginRuntimeController,
@@ -86,17 +84,6 @@ pub(crate) struct PluginService {
 }
 
 impl EventSources {
-    async fn config_changed(&self, config: &MutableDaemonConfig) {
-        self.announce_status(
-            SessionEventSubscription::StatusDaemonConfigChanged,
-            OtherStatusPayload {
-                status: "daemon_config_changed".into(),
-                fields: BTreeMap::from([("config".into(), serde_json::json!(config))]),
-            },
-        )
-        .await;
-    }
-
     async fn catalog_changed(&self, plugin_id: &str) {
         self.announce_status(
             SessionEventSubscription::StatusPluginCatalogChanged,
@@ -124,10 +111,14 @@ impl EventSources {
 }
 
 impl PluginService {
-    pub(crate) fn new(paseo_home: PathBuf, events: Arc<EventSources>) -> Self {
+    pub(crate) fn new(
+        paseo_home: PathBuf,
+        events: Arc<EventSources>,
+        daemon_config: super::daemon_config::DaemonConfigStore,
+    ) -> Self {
         Self {
+            daemon_config,
             paseo_home,
-            toggle_lifecycle: AsyncMutex::new(()),
             config_lifecycle: AsyncMutex::new(()),
             plugin_lifecycles: StdMutex::new(HashMap::new()),
             runtime: PluginRuntimeController::new(events),
@@ -145,28 +136,6 @@ impl PluginService {
                     OperationError::upstream(MVP_SOURCE_UNSUPPORTED),
                 )
                 .await;
-            }
-            PluginRequest::DaemonConfig(request_id, patch) => {
-                let set = patch.is_some();
-                match self.daemon_config(patch).await {
-                    Ok(config) => {
-                        let payload = Box::new(DaemonConfigResponsePayload { request_id, config });
-                        ctx.send_session(if set {
-                            SessionOutboundMessage::SetDaemonConfigResponse { payload }
-                        } else {
-                            SessionOutboundMessage::GetDaemonConfigResponse { payload }
-                        })
-                        .await;
-                    }
-                    Err(error) => {
-                        let kind = if set {
-                            "set_daemon_config_request"
-                        } else {
-                            "get_daemon_config_request"
-                        };
-                        send_operation_error(ctx, kind, &request_id, error).await;
-                    }
-                }
             }
             PluginRequest::List(payload) => {
                 let request_id = payload.request_id.clone();
@@ -413,66 +382,22 @@ impl PluginService {
         }
     }
 
-    async fn daemon_config(
-        &self,
-        patch: Option<MutableDaemonConfigPatch>,
-    ) -> Result<MutableDaemonConfig, OperationError> {
-        if let Some(field) = patch.as_ref().and_then(|p| p.extra.keys().next()) {
-            return Err(OperationError::upstream(format!(
-                "Unsupported daemon config field: {field}"
-            )));
-        }
-        let enabled = patch.and_then(|p| p.plugins_enabled);
-        // Serialize toggles through reconciliation, but release the file lock before
-        // taking any plugin lock (install and enable take them in the opposite order).
-        let _toggle = self.toggle_lifecycle.lock().await;
-        let (config, changed) = {
-            let _write = self.config_lifecycle.lock().await;
-            let mut config = self.read_config().await?;
-            let changed = enabled.is_some() && enabled != config.plugins_enabled;
-            if changed {
-                config.plugins_enabled = enabled;
-                self.save_config(&config).await?;
+    pub(crate) async fn reconcile_plugins(&self, config: &serde_json::Value) -> Result<(), String> {
+        if config["pluginsEnabled"] == true {
+            self.start_configured_plugins().await;
+        } else if let Some(plugins) = config["plugins"].as_object() {
+            // Individual stops allow a later re-enable, unlike stop_all.
+            let stops = futures_util::future::join_all(plugins.keys().map(|id| async move {
+                let lifecycle = self.plugin_lifecycle(id);
+                let _operation = lifecycle.lock().await;
+                self.runtime.stop(id).await
+            }))
+            .await;
+            for stop in stops {
+                stop?;
             }
-            (config, changed)
-        };
-        let daemon = config.daemon.as_ref();
-        let mcp = daemon.and_then(|d| d.mcp.as_ref());
-        let wire = MutableDaemonConfig {
-            plugins_enabled: Some(config.plugins_enabled.unwrap_or(false)),
-            mcp: MutableMcpConfig {
-                enabled: mcp.and_then(|m| m.enabled),
-                inject_into_agents: daemon
-                    .and_then(|d| d.tools.as_ref()?.enabled)
-                    .unwrap_or_else(|| {
-                        !mcp.is_some_and(|m| {
-                            m.enabled == Some(false) || m.inject_into_agents == Some(false)
-                        })
-                    }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        if changed {
-            if enabled == Some(true) {
-                self.start_configured_plugins().await;
-            } else if let Some(plugins) = &config.plugins {
-                // stop_all permanently shuts down the controller. Individual stops
-                // cancel supervision while allowing a later re-enable.
-                let stops = futures_util::future::join_all(plugins.keys().map(|id| async move {
-                    let lifecycle = self.plugin_lifecycle(id);
-                    let _operation = lifecycle.lock().await;
-                    self.runtime.stop(id).await
-                }))
-                .await;
-                if let Some(error) = stops.into_iter().find_map(Result::err) {
-                    self.runtime.events.config_changed(&wire).await;
-                    return Err(OperationError::upstream(error));
-                }
-            }
-            self.runtime.events.config_changed(&wire).await;
         }
-        Ok(wire)
+        Ok(())
     }
 
     pub(crate) async fn start_configured_plugins(&self) {
@@ -714,6 +639,9 @@ impl PluginService {
                     .unwrap_or_else(|| format!("Plugin failed to start: {plugin_id}")),
             ));
         }
+        self.daemon_config
+            .plugin_applied(&plugin_id, Some(&source))
+            .await;
         Ok(item)
     }
 
@@ -775,12 +703,16 @@ impl PluginService {
             self.runtime.events.catalog_changed(plugin_id).await;
         }
         let manifest = self.read_manifest_for_list(&source.path).await;
-        self.list_item_for(
+        let item = self.list_item_for(
             plugin_id,
             &source,
             config.plugins_enabled == Some(true),
             manifest.as_ref(),
-        )
+        )?;
+        self.daemon_config
+            .plugin_applied(plugin_id, Some(&source))
+            .await;
+        Ok(item)
     }
 
     async fn disable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
@@ -805,12 +737,16 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
         self.runtime.clear_failure(plugin_id);
         let manifest = self.read_manifest_for_list(&source.path).await;
-        self.list_item_for(
+        let item = self.list_item_for(
             plugin_id,
             &source,
             config.plugins_enabled == Some(true),
             manifest.as_ref(),
-        )
+        )?;
+        self.daemon_config
+            .plugin_applied(plugin_id, Some(&source))
+            .await;
+        Ok(item)
     }
 
     async fn remove_plugin(&self, plugin_id: &str) -> Result<(), OperationError> {
@@ -833,7 +769,9 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
         self.runtime.clear_failure(plugin_id);
         self.runtime.clear_logs(plugin_id);
-        self.remove_plugin_settings(plugin_id).await
+        self.remove_plugin_settings(plugin_id).await?;
+        self.daemon_config.plugin_applied(plugin_id, None).await;
+        Ok(())
     }
 
     async fn reload_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
@@ -853,12 +791,16 @@ impl PluginService {
         self.start_plugin_runtime(plugin_id, Path::new(&source.path))
             .await?;
         let manifest = self.read_manifest_for_list(&source.path).await;
-        self.list_item_for(
+        let item = self.list_item_for(
             plugin_id,
             &source,
             config.plugins_enabled == Some(true),
             manifest.as_ref(),
-        )
+        )?;
+        self.daemon_config
+            .plugin_applied(plugin_id, Some(&source))
+            .await;
+        Ok(item)
     }
 
     async fn invoke_plugin_rpc(

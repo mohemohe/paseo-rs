@@ -297,19 +297,19 @@ async fn legacy_session_receives_untagged_plugin_statuses_without_subscribing() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsupported_config_fields_reject_the_entire_patch() {
+async fn malformed_config_fields_reject_the_entire_patch() {
     let home = tempfile::tempdir().unwrap();
     let original = json!({"version": 1, "pluginsEnabled": true});
     write_config(&home, original.clone());
     let handle = start_test_daemon(&home).await;
     let mut client = connect_client(&handle).await;
-    for field in ["mcp", "tools", "usage", "futureOption"] {
+    for field in ["mcp", "tools", "usage", "plugins"] {
         send_session_message(
             &mut client,
             json!({
                 "type": "set_daemon_config_request",
                 "requestId": "mixed",
-                "config": {"pluginsEnabled": false, (field): {"enabled": true}},
+                "config": {"pluginsEnabled": false, (field): false},
             }),
         )
         .await;
@@ -344,7 +344,27 @@ async fn global_toggle_reconciles_running_plugins_and_persists_config() {
         other => panic!("expected successful install, received {other:?}"),
     }
 
+    let mut disk = read_config(&home);
+    disk["pluginsEnabled"] = json!(false);
+    write_config(&home, disk.clone());
+    send_catalog_mutation(
+        &handle,
+        &mut client,
+        plugin_request("daemon.config.reload.request", "reload"),
+    )
+    .await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::DaemonConfigReloadResponse { payload } => {
+            assert_eq!(payload.applied_paths, ["pluginsEnabled"]);
+            assert!(payload.restart_required_paths.is_empty(), "{payload:?}");
+        }
+        other => panic!("expected reload response, received {other:?}"),
+    }
+    // A same-value set must still restart the stopped worker.
+    disk["pluginsEnabled"] = json!(true);
+    write_config(&home, disk);
     for (enabled, status, last_log) in [
+        (true, PluginStatus::Running, "[paseo] Plugin ready"),
         (false, PluginStatus::Disabled, "[paseo] Plugin stopped"),
         (true, PluginStatus::Running, "[paseo] Plugin ready"),
     ] {
@@ -361,7 +381,7 @@ async fn global_toggle_reconciles_running_plugins_and_persists_config() {
         let updated = match receive_session_message(&mut client).await {
             SessionOutboundMessage::SetDaemonConfigResponse { payload } => {
                 assert_eq!(payload.request_id, "set");
-                assert_eq!(payload.config.plugins_enabled, Some(enabled));
+                assert_eq!(payload.config["pluginsEnabled"], enabled);
                 payload.config
             }
             other => panic!("expected updated config, received {other:?}"),
@@ -380,7 +400,7 @@ async fn global_toggle_reconciles_running_plugins_and_persists_config() {
             SessionOutboundMessage::GetDaemonConfigResponse { payload } => {
                 assert_eq!(payload.request_id, "get");
                 assert_eq!(payload.config, updated);
-                assert!(payload.config.extra.is_empty());
+                assert!(payload.config["mcp"].is_object());
             }
             other => panic!("expected current config, received {other:?}"),
         }

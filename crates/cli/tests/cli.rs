@@ -1,3 +1,6 @@
+#[path = "support/daemon.rs"]
+mod daemon;
+use daemon::{shutdown_test_daemon, start_test_daemon};
 #[path = "support/binary.rs"]
 mod binary;
 #[path = "../../../tests/support/paths.rs"]
@@ -10,19 +13,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use paseo_core::acquire_pid_lock;
-use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon_with_integrations};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::time::timeout;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
-const DAEMON_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn write_plugins_enabled_config(home: &TempDir) {
     fs::write(
         home.path().join("config.json"),
-        "{\n  \"version\": 1,\n  \"pluginsEnabled\": true\n}\n",
+        json!({"version":1,"pluginsEnabled":true,"agents":{"providers":{"claude":{"enabled":false}}}}).to_string(),
     )
     .expect("write test config");
 }
@@ -133,53 +133,17 @@ fn assert_success(output: &Output, args: &[&str]) {
     );
 }
 
-#[path = "../../desktop/tests/support/offline_daemon.rs"]
-mod offline_daemon;
-
-async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
-    timeout(
-        DAEMON_TIMEOUT,
-        start_daemon_with_integrations(
-            DaemonConfig {
-                paseo_home: home.path().to_path_buf(),
-                listen: "0".to_owned(),
-            },
-            offline_daemon::integrations(),
-        ),
-    )
-    .await
-    .expect("daemon start should be bounded")
-    .expect("daemon should start")
-}
-
-async fn shutdown_test_daemon(handle: DaemonHandle) {
-    timeout(DAEMON_TIMEOUT, handle.shutdown())
-        .await
-        .expect("daemon shutdown should be bounded")
-        .expect("daemon shutdown should succeed");
-}
-
 #[test]
-fn daemon_status_without_daemon_fails() {
-    let home = tempfile::tempdir().expect("create temporary paseo home");
+fn daemon_status_without_daemon_reports_stopped() {
+    let home = tempfile::tempdir().unwrap();
     let args = ["daemon", "status"];
     let output = run_cli(home.path(), &args);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "status without a daemon should exit 1\nstdout:\n{}\nstderr:\n{}",
-        stdout_text(&output),
-        stderr_text(&output)
-    );
-    let stderr = stderr_text(&output);
-    assert!(
-        stderr.contains("daemon is not running"),
-        "missing not-running error: {stderr}"
-    );
-    assert!(
-        stderr.contains(&home.path().display().to_string()),
-        "missing selected home in error: {stderr}"
-    );
+    assert_success(&output, &args);
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("localDaemon: stopped"));
+    assert!(stdout.contains("connectedDaemon: not_probed"));
+    assert!(stdout.contains(&home.path().display().to_string()));
+    assert!(!home.path().join("config.json").exists());
 }
 
 #[test]
@@ -195,17 +159,8 @@ fn empty_paseo_home_resolves_to_process_cwd() {
         &mut command,
         "paseo-rs daemon status with an empty PASEO_HOME",
     );
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = stderr_text(&output);
-    assert!(
-        stderr.contains("daemon is not running"),
-        "missing not-running error: {stderr}"
-    );
-    assert!(
-        stderr.contains(&cwd_path.display().to_string()),
-        "empty PASEO_HOME should resolve to the process cwd {}: {stderr}",
-        cwd_path.display()
-    );
+    assert_success(&output, &["daemon", "status"]);
+    assert!(stdout_text(&output).contains(&format!("home: {}", cwd_path.display())));
 }
 
 #[test]
@@ -230,6 +185,10 @@ fn live_pid_lock_without_listen_waits_then_reports_not_ready() {
     let home = tempfile::tempdir().expect("create temporary paseo home");
     acquire_pid_lock(home.path(), None, Some(u64::from(std::process::id())))
         .expect("write a live pid lock without a listener");
+    let status = run_cli(home.path(), &["daemon", "status"]);
+    assert_success(&status, &["daemon", "status"]);
+    assert!(stdout_text(&status).contains("localDaemon: not_ready"));
+    assert!(stdout_text(&status).contains("connectedDaemon: not_probed"));
     let args = ["plugin", "ls"];
     let started = Instant::now();
     let output = run_cli(home.path(), &args);
@@ -330,7 +289,7 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     assert_success(&status_output, &args);
     let stdout = stdout_text(&status_output);
     assert!(
-        stdout.contains("status: running"),
+        stdout.contains("localDaemon: running"),
         "status should report running: {stdout}"
     );
     assert!(

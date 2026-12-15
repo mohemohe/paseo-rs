@@ -61,7 +61,7 @@ export PASEO_HOME=/tmp/paseo-rs-demo
 target/debug/paseo-rs daemon run
 ```
 
-`daemon run` stays in the foreground until Ctrl-C/SIGTERM. It picks its listen address with upstream's precedence:
+`daemon run` stays in the foreground until Ctrl-C, SIGTERM or a shutdown request. It picks its listen address with upstream's precedence:
 
 1. `--listen`, for example `target/debug/paseo-rs daemon run --listen 127.0.0.1:6768`;
 2. the `PASEO_LISTEN` environment variable;
@@ -69,6 +69,26 @@ target/debug/paseo-rs daemon run
 4. `127.0.0.1:${PORT:-6767}`.
 
 `PORT` therefore only matters when `config.json` exists but has no `daemon.listen`; a missing `config.json` resolves to `127.0.0.1:6767`. An empty `PASEO_LISTEN` or `PORT` is not treated as unset and is rejected. `config.json` is always read, so an invalid file fails with `CONFIG_INVALID` even when `--listen` or `PASEO_LISTEN` is set. Only a single loopback TCP `host:port` is accepted (see [Error codes](#error-codes)).
+
+To run in the background, use `target/debug/paseo-rs daemon start`. It appends output to `<home>/daemon.log` and waits up to 600 seconds for the child to publish its listener. Managed launches use `daemon.listen` or `127.0.0.1:6767` and ignore `PASEO_LISTEN` and `PORT`. Only `daemon run` accepts `--listen`.
+
+Use `target/debug/paseo-rs daemon status` to compare `configuredListen` with the published `listen` and check provider availability. Local process state (`stopped`, `not_ready` or `running`) is separate from connectivity. A stopped daemon is a successful observation. If the status RPC fails after the handshake, status keeps the handshake details and adds a `note`.
+
+`target/debug/paseo-rs daemon stop` waits up to 15 seconds after SIGTERM. With `--force`, it then sends SIGKILL and waits another 3 seconds by default. Stopping an already stopped home succeeds. With `--host`, stop waits only for the shutdown acknowledgement. For an in-process desktop daemon, local stop returns `DESKTOP_MANAGED_DAEMON` and the daemon rejects `shutdown_server_request`. Quit the app to stop it.
+
+#### Daemon configuration
+
+`daemon config get [path]` prints only the redacted local value. Add `--json` for `source`, `path`, `set` and `value`. Use dot paths such as `daemon config set daemon.usage.enabled false` or `daemon config unset daemon.usage.enabled`. Values parse as JSON or fall back to text (`--string` forces text). Edits cannot change `daemon.auth`.
+
+Both edits save atomically and request a reload if the local daemon is reachable. Otherwise check `nextCommand` in the saved result. The first save in a fresh home seeds defaults without restart warnings for those defaults. Both `daemon config set` and reload reject malformed `daemon.listen` values. Valid upstream targets such as Unix sockets can be saved, but the Rust daemon cannot start on them.
+
+After editing the file yourself, run `daemon reload --json`:
+
+- `appliedPaths` includes live changes to usage, skills, selected Claude settings, the worktree root and the global `pluginsEnabled` switch.
+- `restartRequiredPaths` repeats pending changes, including direct edits to individual plugin entries, until reverted or restarted. Plugin install, enable and disable operations apply their own changes without leaving restart warnings.
+- `overrideControlledPaths` reports a change to `daemon.listen` when `--listen` or `PASEO_LISTEN` controls the listener. Start without the override to use the saved address.
+
+For a local standalone daemon, use `paseo-rs daemon stop --home "$PASEO_HOME" && paseo-rs daemon start --home "$PASEO_HOME"` with the selected home. There is no `daemon restart` command. For a desktop-managed daemon, quit and reopen the app.
 
 ### 4. Use the CLI
 
@@ -114,7 +134,7 @@ Only local directory sources are accepted; write relative paths with a leading `
 PASEO_HOME=/tmp/paseo-rs-demo target/debug/paseo-desktop
 ```
 
-The desktop has no `--home` flag; it uses `PASEO_HOME`, or `~/.paseo` when that is unset. If a daemon is already running for that home, the desktop connects to it. Otherwise it starts an in-process daemon for that home, which stops when the desktop quits; like upstream's managed launch, that daemon ignores `PASEO_LISTEN` and `PORT` and listens on `config.json` `daemon.listen`, or `127.0.0.1:6767`. When the connection fails, the reason appears in the tooltip of the server icon in the sidebar footer and under Settings → ホスト → デーモン, for example `Disconnected · daemon unreachable: ...`; frames from the daemon that the client cannot use show as `Disconnected · daemon protocol error: ...`.
+The desktop uses `--home <path>` or `--home=<path>` first, then `PASEO_HOME`, then `~/.paseo`. Both forms use the same `~` expansion as `PASEO_HOME` and resolve relative paths from the working directory. If a daemon is already running for that home, the desktop connects to it. Otherwise it starts an in-process daemon for that home, which stops when the desktop quits; like upstream's managed launch, that daemon ignores `PASEO_LISTEN` and `PORT` and listens on `config.json` `daemon.listen`, or `127.0.0.1:6767`. When the connection fails, the reason appears in the tooltip of the server icon in the sidebar footer and under Settings → ホスト → デーモン, for example `Disconnected · daemon unreachable: ...`; frames from the daemon that the client cannot use show as `Disconnected · daemon protocol error: ...`.
 
 Choose プロジェクトを追加 to pick a folder or enter a path. Depending on the daemon, you can also select a recent project, create a folder, or search GitHub and clone a repository. The new project appears in the sidebar without a workspace. Older daemons create a directory workspace when you add a project.
 
@@ -157,8 +177,10 @@ scripts/build_macos_debug.sh  # debug   → dist/macos/debug/Paseo.rs.app ("Pase
 
 Each script builds `paseo-desktop` and `paseo-rs`, assembles an ad-hoc signed `Paseo.rs.app` (replacing only the previous bundle of the same profile), and prints an `open` command for it. They work from any directory, package the binaries Cargo reports for that build (custom target directories work; a non-host `CARGO_BUILD_TARGET`/`build.target` is rejected), and refuse to run if `dist/`, `dist/macos/`, `dist/macos/<profile>/` or the bundle is a symlink. The bundle also contains the CLI at `Paseo.rs.app/Contents/MacOS/paseo-rs`.
 
-- An app opened from Finder has no `PASEO_HOME`, so it uses `~/.paseo`, the same home as upstream Paseo, and connects to a daemon already running there. To keep it isolated, start it from a terminal instead: `PASEO_HOME=/tmp/paseo-rs-demo dist/macos/release/Paseo.rs.app/Contents/MacOS/Paseo.rs`.
-- Finder gives apps only `/usr/bin:/bin:/usr/sbin:/sbin` as `PATH`. Like upstream's desktop app, the bundle's launcher asks your login shell for its `PATH` before it starts `paseo-desktop`, so `claude` in `~/.local/bin`, Homebrew, or an npm global prefix is found. If that fails, set `agents.providers.claude.command` in `config.json` to the absolute path of `claude`.
+- Both bundles include the original Paseo.rs icon. Regenerate it on macOS with `python3 scripts/gen_app_icon.py`. Building uses the checked-in `AppIcon.icns` and needs no Python.
+- The default home is shared with upstream Paseo. To use a separate home, quit the app and run `open -a Paseo.rs --args --home /tmp/paseo-rs-demo`.
+- Like upstream, the launcher imports the login shell's full environment, including `PATH` and `PASEO_HOME`. Inherited variables the shell omits survive. Shell bookkeeping, `XDG_RUNTIME_DIR`, `PASEO_NODE_ENV`, `PASEO_DESKTOP_MANAGED` and `PASEO_SUPERVISED` are excluded (see [development](docs/development.md#login-shell-environment)). An already-running daemon keeps its own environment.
+- If lookup fails, the launcher warns and appends existing directories missing from `PATH` in order (`~/.local/bin`, `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`). If `claude` is still missing, set `agents.providers.claude.command` in `config.json` to its absolute path.
 - Rune's headless flags (`--scene`, `--tree`, `--snap`, ...) are available only in the debug bundle. Desktop tests enable Rune’s tooling separately in both debug and release builds.
 
 See [`docs/development.md`](docs/development.md#macos-app-bundles) for details.
@@ -176,7 +198,9 @@ Global options (accepted at any subcommand level):
 
 Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `inspect`, `logs` and `attach`):
 
+- `daemon start [--timeout <seconds>]`, `daemon stop [--timeout <seconds>] [--force] [--kill-timeout <seconds>]`
 - `daemon run [--listen <host:port>]` (`--listen` overrides `PASEO_LISTEN`, `config.json` `daemon.listen`, and `127.0.0.1:${PORT:-6767}`), `daemon status`
+- `daemon config get [path]`, `daemon config set <path> <value> [--string]`, `daemon config unset <path>`, `daemon reload`
 - `project ls`
 - `workspace create [path]` (also `--path`, `--title`, `--project`, `--background`/`--no-background`, and `--isolation local|worktree` with the worktree options `--mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge`), `workspace ls [--background]`, `workspace rename <workspace-id> <title>`, `workspace rename <workspace-id> --reset` (restore the derived name), `workspace archive <workspace-id> [--force]` (keeps dirty worktrees unless forced)
 - `agent ls [-g|--global] [-a|--all] [--background] [--label <key=value>] [--thinking <id>]`
@@ -207,7 +231,7 @@ Wait limits accept positive durations such as `30` (seconds), `30s`, `5m`, `2h30
 
 **Check the result status in scripts.** `run`, `send` and `wait` exit 0 even when the daemon returns a final result of `timeout`, `permission` or `error`. Command failures such as invalid durations, connection failures and RPC deadlines exit 1.
 
-Run `paseo-rs <group> <command> --help` for details. A worktree workspace (`--isolation worktree` or `--new-workspace worktree`) is a git worktree that paseo-rs creates under `$PASEO_HOME/worktrees/<repo hash>/<slug>`, in `branch-off` mode (the default: a new branch from `--base`, or from upstream's default base ref when omitted) or `checkout-branch` mode (an existing `--branch`). Worktree options require a worktree workspace. `checkout-pr` (`--pr-number`, `--forge`) and providers other than `claude` are rejected with an explicit error.
+Run `paseo-rs <group> <command> --help` for details. A worktree workspace (`--isolation worktree` or `--new-workspace worktree`) is a git worktree that paseo-rs creates under `$PASEO_HOME/worktrees/<repo hash>/<slug>` by default (configure `worktrees.root` to change the base), in `branch-off` mode (the default: a new branch from `--base`, or from upstream's default base ref when omitted) or `checkout-branch` mode (an existing `--branch`). Worktree options require a worktree workspace. `checkout-pr` (`--pr-number`, `--forge`) and providers other than `claude` are rejected with an explicit error.
 
 ### Error codes
 
@@ -217,8 +241,16 @@ Errors are printed to stderr as `Error [CODE]: message`, or as an `error` object
 - `DAEMON_REQUEST_TIMEOUT`: the daemon did not answer a request in time.
 - `DAEMON_CONNECTION_LOST` occurs after two consecutive silent probes while waiting. The CLI pings after 10 seconds and again 10 seconds after each probe finishes, with a 15-second deadline per probe. Any incoming frame counts as activity.
 - `WAIT_FAILED` covers wait RPC errors, RPC deadline expiry, and heartbeat expiry after `agent wait` connects. Target selection and initial connection failures keep their original codes, such as `TARGET_AMBIGUOUS` and `DAEMON_UNREACHABLE`. Validation errors and `AGENT_NOT_FOUND` also keep their own codes.
-- `DAEMON_PROTOCOL_ERROR`: the daemon sent a frame the client cannot use (invalid JSON, no envelope or message type, a response without a request id that does not decode, or a response to this request that does not decode, reported as `Response validation failed for <type>: ...`). The request fails at once instead of timing out.
-- `CONFIG_INVALID` (`daemon run`): `config.json` could not be read or parsed.
+- `DAEMON_PROTOCOL_ERROR`: the daemon sent a frame the client cannot use (an unexpected reload response, invalid JSON, no envelope or message type, a response without a request id that does not decode, or a response to this request that does not decode, reported as `Response validation failed for <type>: ...`). The request fails at once instead of timing out.
+- `INVALID_TIMEOUT` means a start or stop timeout is not a positive, finite number of seconds.
+- `LOCAL_OPERATION` requires a local target for run, start or config. `INVALID_OPTIONS` rejects `stop --force` with an endpoint.
+- `ALREADY_RUNNING` means another daemon owns the home when `daemon run` starts. `daemon start` reports an existing daemon as a success.
+- `DAEMON_NOT_RUNNING` means a command such as `daemon reload` needs a running local daemon.
+- `DAEMON_START_FAILED` means the child could not start or exited early. `DAEMON_NOT_READY` means it was still running without a published address at the deadline. Check `<home>/daemon.log`.
+- `INVALID_PID` rejects an invalid supervisor PID. `DESKTOP_MANAGED_DAEMON` means you must quit the desktop app to stop its in-process daemon locally.
+- `DAEMON_STATE_READ_FAILED` means the PID lock could not be read. `DAEMON_REPLACED` means the observed daemon exited or changed during status, or the lock changed owners during stop. `STOP_NOT_CONFIRMED` means signalling failed or the process did not exit in time.
+- `UNKNOWN_ERROR` includes local config path, validation and write failures and unexpected shutdown replies. `CONFIG_SAVED_RELOAD_FAILED` means the edit was saved but the reload request failed. Fix the reported error and retry `daemon reload`. An invalid file on explicit reload returns the daemon's `handler_error`.
+- `CONFIG_INVALID` (`daemon run` or local `daemon status`): `config.json` could not be read or parsed.
 - `LISTEN_INVALID` (`daemon run`): a malformed listen value, such as a bad or out-of-range port, an invalid extra listener, or an unparseable string.
 - `LISTEN_UNSUPPORTED` (`daemon run`): a listen value upstream accepts but paseo-rs does not: multiple addresses, Unix sockets, Windows named pipes, or non-loopback hosts. The message names the loopback `host:port` alternative.
 - `AGENT_RESUME_FAILED` (`agent send`): the daemon could not resume the agent. The CLI checks `errorCode: "agent_resume_failed"` first and falls back to the `Failed to resume agent:` prefix for upstream and older daemons. Other rejected sends use `SEND_FAILED`.
