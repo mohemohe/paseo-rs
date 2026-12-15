@@ -189,6 +189,8 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `agent stop (<id> | --all | --cwd <path>)`, `agent wait <id> [--timeout <duration>]`
 - `permit ls`, `permit allow <agent> (<request-id> | --all) [--input <json>]`, `permit deny <agent> (<request-id> | --all) [--message <text>] [--interrupt]`
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
+- `usage [ls] [--agent <id>] [--refresh]`
+- `usage inspect <report-id> [--refresh]`
 - `plugin ls [id]`, `plugin logs <id>`, `plugin install <source> [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
 
 `agent ls` lists active agents across directories without filtering by the current directory. `--global` drops the active scope. `--background` includes background agents and agents in background workspaces. `--all` also includes archived agents. Both inclusion flags require the host feature `backgroundWorkspaces`. JSON rows include `background` and, when supplied, `backgroundWork` and `waitingOn`.

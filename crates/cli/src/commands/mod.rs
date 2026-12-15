@@ -12,6 +12,7 @@ pub mod permit;
 pub mod plugin;
 pub mod project;
 pub mod provider;
+pub mod usage;
 pub mod workspace;
 
 pub fn root_command() -> Command {
@@ -73,6 +74,7 @@ pub fn root_command() -> Command {
         .subcommand(daemon::command())
         .subcommand(permit::command())
         .subcommand(provider::command())
+        .subcommand(usage::command())
         .subcommand(plugin::command())
         .subcommand(project::command())
         .subcommand(workspace::command())
