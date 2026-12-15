@@ -254,6 +254,9 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
     pub(crate) explicit_event_subscriptions: bool,
+    pub(crate) compact_provider_snapshots: bool,
+    pub(crate) provider_snapshot_references: bool,
+    pub(crate) custom_mode_icons: bool,
     pub(crate) project_updates: bool,
     pub(crate) timeline_rewind_operations: bool,
     pub(crate) reasoning_merge_enum: bool,
@@ -337,7 +340,7 @@ impl SessionContext {
         outbound
     }
 
-    /// Records the hello capabilities that shape legacy agent-event delivery.
+    /// Records the hello capabilities that shape delivery for this source.
     pub(crate) fn set_delivery_capabilities(&self, capabilities: DeliveryCapabilities) {
         let _ = self.delivery_capabilities.set(capabilities);
     }
@@ -354,7 +357,7 @@ impl SessionContext {
         self.delivery_capabilities().agent_active_turn_behaviors
     }
 
-    fn delivery_capabilities(&self) -> DeliveryCapabilities {
+    pub(crate) fn delivery_capabilities(&self) -> DeliveryCapabilities {
         self.delivery_capabilities
             .get()
             .copied()
@@ -372,6 +375,10 @@ impl SessionContext {
     /// only legacy sources without `explicit_event_subscriptions` receive them
     /// without an event subscription.
     pub(crate) fn receives_implicit_agent_events(&self) -> bool {
+        !self.owned_subscriptions() && !self.delivery_capabilities().explicit_event_subscriptions
+    }
+
+    pub(crate) fn receives_implicit_provider_updates(&self) -> bool {
         !self.owned_subscriptions() && !self.delivery_capabilities().explicit_event_subscriptions
     }
 
@@ -754,7 +761,7 @@ const WORKSPACE_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceRead,
     DaemonPermission::HubExecute,
 ];
-const DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] =
+pub(crate) const DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] =
     &[DaemonPermission::DaemonRead, DaemonPermission::HubExecute];
 const WORKSPACE_WRITE_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceWrite,
@@ -939,12 +946,15 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::GetProvidersSnapshot(_)
+        SessionInboundMessage::RefreshProvidersSnapshot(_)
+        | SessionInboundMessage::GetProvidersSnapshot(_)
         | SessionInboundMessage::ProviderControlsList(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_OR_HUB_EXECUTE)
         }
         SessionInboundMessage::GetDaemonConfig(_)
         | SessionInboundMessage::DaemonGetStatus(_)
+        | SessionInboundMessage::ListProviderFeatures(_)
+        | SessionInboundMessage::ListAvailableProviders(_)
         | SessionInboundMessage::ProviderDiagnostic(_)
         | SessionInboundMessage::ProviderInstallationInspect(_)
         | SessionInboundMessage::ProviderInstallationCheckUpdates(_)
@@ -1104,6 +1114,9 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::DaemonConfigReload(_) => "daemon.config.reload.request",
         SessionInboundMessage::DaemonGetStatus(_) => "daemon.get_status.request",
         SessionInboundMessage::ShutdownServer(_) => "shutdown_server_request",
+        SessionInboundMessage::ListProviderFeatures(_) => "list_provider_features_request",
+        SessionInboundMessage::ListAvailableProviders(_) => "list_available_providers_request",
+        SessionInboundMessage::RefreshProvidersSnapshot(_) => "refresh_providers_snapshot_request",
         SessionInboundMessage::GetProvidersSnapshot(_) => "get_providers_snapshot_request",
         SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
         SessionInboundMessage::ProviderDiagnostic(_) => "provider_diagnostic_request",
@@ -2205,6 +2218,24 @@ fn request_handler(
                 )
                 .await;
         }
+        SessionInboundMessage::ListProviderFeatures(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListProviderFeatures(payload))
+                .await;
+        }
+        SessionInboundMessage::ListAvailableProviders(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListAvailableProviders(payload))
+                .await;
+        }
+        SessionInboundMessage::RefreshProvidersSnapshot(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::RefreshProvidersSnapshot(payload))
+                .await;
+        }
         SessionInboundMessage::GetProvidersSnapshot(payload) => {
             services
                 .agent
@@ -2471,10 +2502,7 @@ async fn handle_usage_list_reports(
     payload: UsageListReportsRequestPayload,
 ) {
     let mut reports = Vec::new();
-    let agent = match payload.agent_id.as_deref() {
-        Some(agent_id) => Some((agent_id, services.agent.has_live_agent(agent_id).await)),
-        None => None,
-    };
+    let agent = payload.agent_id.as_deref().map(|id| (&services.agent, id));
     let outcome = services
         .usage
         .list_reports(

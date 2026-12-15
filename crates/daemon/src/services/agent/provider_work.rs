@@ -93,6 +93,16 @@ impl AgentService {
     }
 }
 
+pub(super) async fn forward_usage(
+    inner: &Weak<AgentServiceInner>,
+    windows: &[paseo_agent::ObservedUsageWindow],
+) {
+    let Some(usage) = inner.upgrade().and_then(|inner| inner.usage.clone()) else {
+        return;
+    };
+    usage.enqueue_observation(windows);
+}
+
 pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: AgentStreamEvent) {
     let mut observed_mode = None;
     let (messages, publish) = {

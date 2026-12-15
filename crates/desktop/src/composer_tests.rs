@@ -23,6 +23,7 @@ fn live_state() -> (State, Receiver<BridgeCommand>) {
     let mut state = State::default();
     let (commands, received) = channel();
     state.live_mode = true;
+    state.compose.catalog_key = Some(selected_catalog(&state));
     state.bridge_commands = Some(commands);
     state.connection = ConnectionStatus::Connected {
         endpoint: "127.0.0.1:0".to_owned(),
@@ -1585,7 +1586,7 @@ fn base64_matches_the_standard_alphabet() {
 }
 
 #[test]
-fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
+fn reconnect_without_a_cached_catalogue_shows_loading_and_keeps_draft_choices() {
     let (mut state, received) = live_state();
     open_new_agent_tab(&mut state);
     let model = "claude-sonnet-5-5";
@@ -1593,6 +1594,7 @@ fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
     apply_change(&mut state, ConfigChange::Thinking(Some("high".to_owned())));
     let key = state.selected_composer_key().unwrap();
     assert_eq!(view_of(&state).model_label, "Sonnet 5.5");
+    state.compose.clear_test_catalogs();
     drain(&received);
 
     for menu in [ShellMenu::ComposerModel, ShellMenu::ComposerThinking] {
@@ -1603,8 +1605,15 @@ fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
         fail_in_flight(&mut state, "closed");
         assert!(state.open_menu.is_none());
         assert!(state.compose.catalogs.is_empty());
-        catalog_loaded(&mut state, vec![ProviderCatalog::mock_claude()]);
-        catalog_failed(&mut state);
+        let stale = state.compose.catalog_generation;
+        catalog_loaded(
+            &mut state,
+            stale,
+            None,
+            vec![ProviderCatalog::mock_claude()],
+            false,
+        );
+        catalog_failed(&mut state, stale);
         assert!(state.compose.catalogs.is_empty());
         assert!(view_of(&state).models.is_empty());
 
@@ -1639,7 +1648,76 @@ fn reconnect_drops_the_catalogue_but_keeps_draft_choices() {
     let mut next = ProviderCatalog::mock_claude();
     next.models[0].id = "new-model".to_owned();
     next.models.truncate(1);
-    rt.update(move |state, _| catalog_loaded(state, vec![next]));
+    rt.update(move |state, _| {
+        catalog_loaded(
+            state,
+            state.compose.catalog_pending.unwrap(),
+            None,
+            vec![next],
+            false,
+        )
+    });
+    let view = view_of(&rt.state);
+    assert!(!view.model_loading);
+    assert_eq!(view.models.len(), 1);
+    assert_eq!(view.models[0].id, "new-model");
+    assert_eq!(view.model_id.as_deref(), Some(model));
+    assert_eq!(view.thinking_id.as_deref(), Some("high"));
+}
+
+#[test]
+fn reconnect_keeps_the_catalogue_and_draft_choices_and_revalidates() {
+    let (mut state, received) = live_state();
+    open_new_agent_tab(&mut state);
+    let model = "claude-sonnet-5-5";
+    apply_change(&mut state, ConfigChange::Model(Some(model.to_owned())));
+    apply_change(&mut state, ConfigChange::Thinking(Some("high".to_owned())));
+    let key = state.selected_composer_key().unwrap();
+    let target = selected_catalog(&state);
+    install_catalog(
+        &mut state,
+        target,
+        Some("first".into()),
+        vec![ProviderCatalog::mock_claude()],
+        false,
+    );
+    drain(&received);
+
+    for menu in [ShellMenu::ComposerModel, ShellMenu::ComposerThinking] {
+        state.open_menu = Some(menu);
+        state.connection = ConnectionStatus::Disconnected {
+            reason: "closed".to_owned(),
+        };
+        fail_in_flight(&mut state, "closed");
+        assert!(state.open_menu.is_none());
+        assert!(!view_of(&state).models.is_empty());
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "127.0.0.1:0".to_owned(),
+        };
+        ensure_draft_controls(&mut state);
+        assert!(drain(&received).iter().any(|cmd| matches!(cmd,
+            BridgeCommand::FetchProviders { if_none_match: Some(hash), .. } if hash == "first"
+        )));
+        assert!(!view_of(&state).model_loading);
+        assert_eq!(view_of(&state).model_label, "Sonnet 5.5");
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let draft = &rt.state.compose.drafts[&key];
+    assert_eq!(draft.model.as_deref(), Some(model));
+    assert_eq!(draft.thinking_option_id.as_deref(), Some("high"));
+    let generation = rt.state.compose.catalog_pending.unwrap();
+    catalog_not_modified(&mut rt.state, generation, "first".into());
+    assert!(rt.state.compose.catalog_pending.is_none());
+    assert_eq!(view_of(&rt.state).model_label, "Sonnet 5.5");
+    request_catalog(&mut rt.state);
+    let generation = rt.state.compose.catalog_pending.unwrap();
+    let mut next = ProviderCatalog::mock_claude();
+    next.models[0].id = "new-model".to_owned();
+    next.models.truncate(1);
+    rt.update(move |state, _| {
+        catalog_loaded(state, generation, Some("second".into()), vec![next], false)
+    });
     let view = view_of(&rt.state);
     assert!(!view.model_loading);
     assert_eq!(view.models.len(), 1);
@@ -1666,7 +1744,13 @@ fn a_loading_catalogue_is_asked_for_again_until_ready() {
     rt.update(move |state, _| {
         state.compose.catalogs.clear();
         ensure_catalog(state);
-        catalog_loaded(state, vec![loading]);
+        catalog_loaded(
+            state,
+            state.compose.catalog_pending.unwrap(),
+            None,
+            vec![loading],
+            false,
+        );
     });
     let view = view_of(&rt.state);
     assert!(view.model_loading);
@@ -1685,7 +1769,15 @@ fn a_loading_catalogue_is_asked_for_again_until_ready() {
         "nothing is asked while a request is out"
     );
 
-    rt.update(|state, _| catalog_loaded(state, vec![ProviderCatalog::mock_claude()]));
+    rt.update(|state, _| {
+        catalog_loaded(
+            state,
+            state.compose.catalog_pending.unwrap(),
+            None,
+            vec![ProviderCatalog::mock_claude()],
+            false,
+        )
+    });
     rt.update(|state, tx| retry_failed_requests(state, 100.0, tx));
     rt.update(|state, tx| retry_failed_requests(state, 200.0, tx));
     assert_eq!(fetches(&received), 0, "a ready catalogue is kept");
@@ -2293,7 +2385,7 @@ fn a_failed_catalogue_request_is_asked_again_on_a_backoff() {
         ensure_catalog(state);
     });
     assert_eq!(fetches(&received), 1);
-    rt.update(|state, _| catalog_failed(state));
+    rt.update(|state, _| catalog_failed(state, state.compose.catalog_pending.unwrap()));
     rt.update(|state, _| ensure_catalog(state));
     assert_eq!(fetches(&received), 0, "a failure waits for the backoff");
 
@@ -2302,7 +2394,15 @@ fn a_failed_catalogue_request_is_asked_again_on_a_backoff() {
     rt.update(|state, tx| retry_failed_requests(state, 11.0, tx));
     assert_eq!(fetches(&received), 1);
 
-    rt.update(|state, _| catalog_loaded(state, vec![ProviderCatalog::mock_claude()]));
+    rt.update(|state, _| {
+        catalog_loaded(
+            state,
+            state.compose.catalog_pending.unwrap(),
+            None,
+            vec![ProviderCatalog::mock_claude()],
+            false,
+        )
+    });
     rt.update(|state, tx| retry_failed_requests(state, 100.0, tx));
     rt.update(|state, tx| retry_failed_requests(state, 200.0, tx));
     assert_eq!(fetches(&received), 0, "a loaded catalogue is kept");
@@ -3564,6 +3664,120 @@ fn a_creating_draft_shows_its_prompt_and_a_running_tab() {
     assert!(rt.find("draft-pending-prompt").is_none());
 }
 
+fn provider_push(
+    cwd: Option<&str>,
+    hash: &str,
+    body: bool,
+) -> paseo_protocol::ProvidersSnapshotUpdatePayload {
+    let mut snapshot: paseo_protocol::ProvidersSnapshotUpdatePayload =
+        serde_json::from_value(serde_json::json!({
+            "entries": [], "snapshotHash": hash, "generatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+    snapshot.cwd = cwd.map(str::to_owned);
+    if body {
+        snapshot.entries.push(
+            serde_json::from_value(serde_json::json!({
+                "provider":"claude","status":"ready","modes":[],
+                "models":[{"provider":"claude","id":hash,"label":hash}]
+            }))
+            .unwrap(),
+        );
+    }
+    snapshot
+}
+
+#[test]
+fn provider_hash_push_refetches_only_on_change_and_content_supersedes_pending() {
+    let (mut state, received) = live_state();
+    let cwd = selected_catalog(&state).cwd;
+    let push = |state: &mut State, hash, body| {
+        catalog_update(state, "", provider_push(cwd.as_deref(), hash, body))
+    };
+    push(&mut state, "a", true);
+    drain(&received);
+    push(&mut state, "a", false);
+    assert!(drain(&received).is_empty());
+    push(&mut state, "b", false);
+    assert!(
+        matches!(drain(&received).as_slice(), [BridgeCommand::FetchProviders {if_none_match:Some(hash), ..}] if hash=="a")
+    );
+    let pending = state.compose.catalog_pending.unwrap();
+    catalog_failed(&mut state, pending);
+    assert_eq!(view_of(&state).models[0].id, "a");
+    push(&mut state, "b", false);
+    let pending = state.compose.catalog_pending.unwrap();
+    push(&mut state, "b", true);
+    catalog_loaded(
+        &mut state,
+        pending,
+        None,
+        vec![ProviderCatalog::mock_claude()],
+        false,
+    );
+    assert_eq!(view_of(&state).models[0].id, "b");
+}
+
+#[test]
+fn provider_cache_is_scoped_persistent_and_ignores_stale_cwd_responses() {
+    let (mut state, received) = live_state();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("storage.json");
+    state.provider_cache = crate::preferences::PreferenceStore::load(path.clone());
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "host".into(),
+        ..Default::default()
+    });
+    ensure_catalog(&mut state);
+    assert!(view_of(&state).model_loading);
+    let stale = state.compose.catalog_pending.unwrap();
+    let original = state.selected_workspace.clone();
+    catalog_update(&mut state, "host", provider_push(None, "global", true));
+    assert!(view_of(&state).model_loading);
+    state.provider_cache = crate::preferences::PreferenceStore::load(path);
+    state.selected_workspace.clear();
+    drain(&received);
+    ensure_catalog(&mut state);
+    assert!(
+        matches!(drain(&received).as_slice(), [BridgeCommand::FetchProviders {cwd:None, if_none_match:Some(hash), ..}] if hash=="global")
+    );
+    let pending = state.compose.catalog_pending;
+    catalog_loaded(
+        &mut state,
+        stale,
+        None,
+        vec![ProviderCatalog::mock_claude()],
+        false,
+    );
+    assert_eq!(state.compose.catalog_pending, pending);
+    assert_eq!(
+        state.compose.catalogue("claude").unwrap().models[0].id,
+        "global"
+    );
+    state.selected_workspace = original;
+    ensure_catalog(&mut state);
+    assert!(view_of(&state).model_loading);
+    catalog_update(&mut state, "host", provider_push(None, "new", false));
+    drain(&received);
+    state.selected_workspace.clear();
+    ensure_catalog(&mut state);
+    assert_eq!(
+        state.compose.catalogue("claude").unwrap().models[0].id,
+        "global"
+    );
+    assert!(
+        matches!(drain(&received).as_slice(), [BridgeCommand::FetchProviders {cwd:None, if_none_match:Some(hash), ..}] if hash=="global")
+    );
+    assert_eq!(
+        CatalogKey::new("host", Some("/repo/")),
+        CatalogKey::new("host", Some("/repo"))
+    );
+    assert_ne!(
+        CatalogKey::new("host", None),
+        CatalogKey::new("other", None)
+    );
+}
+
 #[test]
 fn prompt_recall_walks_sent_rows_only_at_line_boundaries() {
     let mut state = State::default();
@@ -4012,6 +4226,97 @@ fn draft_preferences_are_scoped_validated_and_preserve_favorites() {
 }
 
 #[test]
+fn provider_cache_restores_picker_order_and_keeps_ready_choices_during_updates() {
+    let (mut state, received) = live_state();
+    let key = selected_catalog(&state);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.json");
+    state.provider_cache = crate::preferences::PreferenceStore::load(path.clone());
+    let catalogs = vec![codex_catalog(), ProviderCatalog::mock_claude()];
+    install_catalog(
+        &mut state,
+        key.clone(),
+        Some("both".into()),
+        catalogs.clone(),
+        false,
+    );
+
+    state.compose.reset_for_live();
+    state.provider_cache = crate::preferences::PreferenceStore::load(path);
+    ensure_catalog(&mut state);
+    assert_eq!(state.compose.provider_catalogues(), catalogs);
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchProviders { if_none_match: Some(hash), .. }] if hash == "both"
+    ));
+
+    let mut push = provider_push(key.cwd.as_deref(), "partial", false);
+    push.entries = serde_json::from_value(serde_json::json!([
+        {"provider":"claude","status":"unavailable"},
+        {"provider":"codex","status":"ready","modes":[],
+         "models":[{"provider":"codex","id":"gpt-new","label":"New"}]}
+    ]))
+    .unwrap();
+    catalog_update(&mut state, "", push.clone());
+    assert_eq!(state.compose.catalogue("claude"), Some(&catalogs[1]));
+    assert_eq!(
+        state.compose.catalogue("codex").unwrap().models[0].id,
+        "gpt-new"
+    );
+    assert!(state.compose.catalog_failed);
+    assert!(state.compose.catalog_hash.is_none());
+
+    push.entries[0].enabled = Some(false);
+    push.snapshot_hash = Some("codex-only".into());
+    catalog_update(&mut state, "", push);
+    assert!(state.compose.catalogue("claude").is_none());
+    assert_eq!(state.compose.catalog_hash.as_deref(), Some("codex-only"));
+    let cached = key.read(&state.provider_cache).unwrap();
+    assert_eq!(
+        cached.catalog.into_catalogs(),
+        state.compose.provider_catalogues()
+    );
+}
+
+#[test]
+fn provider_disable_clears_memory_and_disk_while_failure_preserves_both() {
+    let (mut state, received) = live_state();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("storage.json");
+    state.provider_cache = crate::preferences::PreferenceStore::load(path.clone());
+    let key = selected_catalog(&state);
+    catalog_update(
+        &mut state,
+        "",
+        provider_push(key.cwd.as_deref(), "ready", true),
+    );
+    request_catalog(&mut state);
+    let generation = state.compose.catalog_pending.unwrap();
+    catalog_failed(&mut state, generation);
+    assert_eq!(view_of(&state).models[0].id, "ready");
+    assert!(
+        key.read(&crate::preferences::PreferenceStore::load(path.clone()))
+            .is_some()
+    );
+
+    request_catalog(&mut state);
+    let generation = state.compose.catalog_pending.unwrap();
+    catalog_loaded(&mut state, generation, None, vec![], true);
+    assert!(state.compose.catalogs.is_empty());
+    assert!(state.compose.catalog_hash.is_none());
+    assert!(view_of(&state).models.is_empty());
+    assert!(!view_of(&state).model_loading);
+    assert!(key.read(&state.provider_cache).is_none());
+    assert!(
+        key.read(&crate::preferences::PreferenceStore::load(path))
+            .is_none()
+    );
+    drain(&received);
+    ensure_catalog(&mut state);
+    assert!(drain(&received).is_empty());
+}
+
+#[test]
 fn model_picker_filters_legacy_and_restricts_provider_switching() {
     let mut state = State::default();
     state.compose.catalogs.push(codex_catalog());
@@ -4142,13 +4447,18 @@ fn mixed_snapshot_retries_unavailable_provider_until_ready() {
         "provider":"codex", "status":"unavailable", "enabled":true
     }))
     .unwrap();
-    state.compose.catalog_requested = true;
+    request_catalog(&mut state);
+    drain(&received);
+    let generation = state.compose.catalog_pending.unwrap();
     catalog_loaded(
         &mut state,
+        generation,
+        None,
         vec![
             ProviderCatalog::mock_claude(),
             crate::bridge_composer::provider_catalog(entry, None),
         ],
+        false,
     );
     assert!(!view_of(&state).models.is_empty());
     retry_failed_requests(&mut state, 0., &mut tx);
@@ -4158,9 +4468,13 @@ fn mixed_snapshot_retries_unavailable_provider_until_ready() {
         drain(&received).as_slice(),
         [BridgeCommand::FetchProviders { .. }]
     ));
+    let generation = state.compose.catalog_pending.unwrap();
     catalog_loaded(
         &mut state,
+        generation,
+        None,
         vec![ProviderCatalog::mock_claude(), codex_catalog()],
+        false,
     );
     assert!(
         state
@@ -4325,8 +4639,10 @@ fn mode_failure_keeps_agent_models_selectable_during_retry() {
     }))
     .unwrap();
     let catalog = crate::bridge_composer::provider_catalog(entry, Some("timeout".into()));
-    state.compose.catalog_requested = true;
-    catalog_loaded(&mut state, vec![catalog]);
+    request_catalog(&mut state);
+    drain(&received);
+    let generation = state.compose.catalog_pending.unwrap();
+    catalog_loaded(&mut state, generation, None, vec![catalog], false);
     let mut rt = runtime(state);
     rt.frame(0.);
     drain(&received);

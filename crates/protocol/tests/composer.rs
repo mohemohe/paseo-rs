@@ -282,3 +282,73 @@ fn file_upload_messages_and_frames() {
         })
     );
 }
+
+#[test]
+fn provider_features_and_availability_round_trip() {
+    let request = inbound(json!({
+        "type":"list_provider_features_request","requestId":"features",
+        "draftConfig":{"provider":"claude","cwd":"/repo","modeId":"plan","model":"opus",
+            "thinkingOptionId":"high","featureValues":{"fast":true},"providerOptions":{"fast":false}}
+    }));
+    assert_eq!(request_id(&request), Some("features"));
+    assert!(matches!(
+        request,
+        SessionInboundMessage::ListProviderFeatures(_)
+    ));
+    assert!(matches!(
+        outbound(json!({
+            "type":"list_provider_features_response","payload":{"requestId":"features","provider":"claude",
+            "features":[{"type":"toggle","id":"fast","label":"Fast","value":true}],
+            "error":null,"fetchedAt":"2026-01-01T00:00:00Z"}
+        })),
+        SessionOutboundMessage::ListProviderFeaturesResponse { .. }
+    ));
+    outbound(json!({"type":"list_provider_features_response","payload":{
+        "requestId":"features","provider":"claude","error":"missing","fetchedAt":"2026-01-01T00:00:00Z"
+    }}));
+    let request =
+        inbound(json!({"type":"list_available_providers_request","requestId":"available"}));
+    assert_eq!(request_id(&request), Some("available"));
+    assert!(matches!(
+        request,
+        SessionInboundMessage::ListAvailableProviders(_)
+    ));
+    assert!(matches!(
+        outbound(
+            json!({"type":"list_available_providers_response","payload":{
+                "requestId":"available","providers":[{"provider":"claude","available":true,"error":null},
+                {"provider":"codex","available":false,"error":"missing"}],"error":null,"fetchedAt":"2026-01-01T00:00:00Z"
+            }})
+        ),
+        SessionOutboundMessage::ListAvailableProvidersResponse { .. }
+    ));
+}
+
+#[test]
+fn refresh_and_conditional_provider_snapshots_round_trip() {
+    inbound(json!({"type":"refresh_providers_snapshot_request","requestId":"global"}));
+    let request = inbound(
+        json!({"type":"refresh_providers_snapshot_request","requestId":"refresh",
+        "cwd":"/repo","providers":["claude"]}),
+    );
+    assert_eq!(request_id(&request), Some("refresh"));
+    assert!(matches!(
+        request,
+        SessionInboundMessage::RefreshProvidersSnapshot(_)
+    ));
+    assert!(matches!(
+        outbound(json!({"type":"refresh_providers_snapshot_response",
+        "payload":{"requestId":"refresh","acknowledged":true}})),
+        SessionOutboundMessage::RefreshProvidersSnapshotResponse { .. }
+    ));
+    inbound(
+        json!({"type":"get_providers_snapshot_request","requestId":"get","ifNoneMatch":"hash"}),
+    );
+    assert!(matches!(
+        outbound(json!({"type":"get_providers_snapshot_response","payload":{
+            "requestId":"get","entries":[],"snapshotHash":"hash","notModified":true,
+            "generatedAt":"2026-01-01T00:00:00Z"
+        }})),
+        SessionOutboundMessage::GetProvidersSnapshotResponse { .. }
+    ));
+}

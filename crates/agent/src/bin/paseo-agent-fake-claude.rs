@@ -119,6 +119,15 @@ fn run() -> Result<(), String> {
     }
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--version") {
+        if let Some(directory) = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from) {
+            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            let mut log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(directory.join("versions.log"))
+                .map_err(|e| e.to_string())?;
+            writeln!(log, "{}", std::process::id()).map_err(|e| e.to_string())?;
+        }
         let executable_name = env::current_exe()
             .ok()
             .and_then(|path| {
@@ -439,6 +448,19 @@ fn run() -> Result<(), String> {
                 }
                 match script.as_str() {
                     "subagents" => emit_subagent_turn(user_uuid)?,
+                    "rate-limit-observation" => {
+                        emit_stream_reply(user_uuid, false, turn_sequence)?;
+                        emit(
+                            json!({
+                                "type":"rate_limit_event",
+                                "rate_limit_info":{"unifiedWindows":{"five_hour":{
+                                    "utilization":0.4321,"resetsAt":1800000000
+                                }}}
+                            }),
+                            false,
+                        )?;
+                        emit_result(user_uuid, true, false)?;
+                    }
                     "context-usage" => {
                         emit_system_init(user_uuid, true)?;
                         let usage = json!({"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4});

@@ -1,5 +1,6 @@
 //! Sources for daemon-wide non-agent events, including legacy sessions
 //! that receive project updates or plugin statuses implicitly.
+//! Subscriptions include checkout, project, provider snapshot and usage updates.
 //!
 //! Upstream emits a subscribed event once per event subscription that selects
 //! it, tagged with that subscription's id for modern (owned-subscription)
@@ -15,7 +16,7 @@ use paseo_protocol::{
 };
 use serde_json::Value;
 
-use crate::router::SessionContext;
+use crate::router::{DAEMON_READ_OR_HUB_EXECUTE, SessionContext};
 
 #[derive(Default)]
 pub(crate) struct EventSources {
@@ -116,6 +117,7 @@ fn required_permission(event: SessionEventSubscription) -> &'static [DaemonPermi
     match event {
         SessionEventSubscription::CheckoutStatusUpdate
         | SessionEventSubscription::ProjectUpdate => &[DaemonPermission::WorkspaceRead],
+        SessionEventSubscription::ProvidersSnapshotUpdate => DAEMON_READ_OR_HUB_EXECUTE,
         _ => &[DaemonPermission::DaemonRead],
     }
 }
@@ -126,6 +128,9 @@ fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool 
 
 fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
     match event {
+        SessionEventSubscription::ProvidersSnapshotUpdate => {
+            ctx.receives_implicit_provider_updates()
+        }
         SessionEventSubscription::ProjectUpdate => ctx.receives_implicit_project_updates(),
         // Upstream legacyWantsEvent defaults to true for both plugin statuses,
         // even when a legacy client advertises explicit_event_subscriptions.

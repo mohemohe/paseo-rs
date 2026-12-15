@@ -159,6 +159,20 @@ impl DaemonClient {
         self.inner.server_info()
     }
 
+    pub fn supports_usage_sources(&self) -> bool {
+        self.inner.supports_usage_sources()
+    }
+
+    pub async fn list_usage_reports(
+        &mut self,
+        request: paseo_protocol::UsageListReportsRequestPayload,
+    ) -> Result<Vec<paseo_protocol::UsageReportEntry>, ClientError> {
+        self.inner
+            .list_usage_reports(request)
+            .await
+            .map_err(ClientError::from)
+    }
+
     pub async fn send(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
         self.inner.send(message).await.map_err(ClientError::from)
     }

@@ -1210,6 +1210,12 @@ pub enum SessionInboundMessage {
     DaemonGetStatus(Box<DaemonGetStatusRequestPayload>),
     #[serde(rename = "shutdown_server_request")]
     ShutdownServer(Box<ShutdownServerRequestPayload>),
+    #[serde(rename = "list_provider_features_request")]
+    ListProviderFeatures(Box<crate::provider::ListProviderFeaturesRequestPayload>),
+    #[serde(rename = "list_available_providers_request")]
+    ListAvailableProviders(Box<crate::provider::ListAvailableProvidersRequestPayload>),
+    #[serde(rename = "refresh_providers_snapshot_request")]
+    RefreshProvidersSnapshot(Box<crate::provider::RefreshProvidersSnapshotRequestPayload>),
     #[serde(rename = "get_providers_snapshot_request")]
     GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
     #[serde(rename = "provider.controls.list.request")]
@@ -1799,6 +1805,18 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "daemon.get_status.response")]
     DaemonGetStatusResponse {
         payload: Box<DaemonGetStatusResponsePayload>,
+    },
+    #[serde(rename = "list_provider_features_response")]
+    ListProviderFeaturesResponse {
+        payload: Box<crate::provider::ListProviderFeaturesResponsePayload>,
+    },
+    #[serde(rename = "list_available_providers_response")]
+    ListAvailableProvidersResponse {
+        payload: Box<crate::provider::ListAvailableProvidersResponsePayload>,
+    },
+    #[serde(rename = "refresh_providers_snapshot_response")]
+    RefreshProvidersSnapshotResponse {
+        payload: Box<crate::provider::RefreshProvidersSnapshotResponsePayload>,
     },
     #[serde(rename = "get_providers_snapshot_response")]
     GetProvidersSnapshotResponse {
@@ -4095,6 +4113,9 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "daemon.config.reload.request"
                         | "daemon.get_status.request"
                         | "shutdown_server_request"
+                        | "list_provider_features_request"
+                        | "list_available_providers_request"
+                        | "refresh_providers_snapshot_request"
                         | "get_providers_snapshot_request"
                         | "provider.controls.list.request"
                         | "diagnostics.request"
@@ -4278,6 +4299,9 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "set_daemon_config_response"
                     | "daemon.config.reload.response"
                     | "daemon.get_status.response"
+                    | "list_provider_features_response"
+                    | "list_available_providers_response"
+                    | "refresh_providers_snapshot_response"
                     | "get_providers_snapshot_response"
                     | "providers_snapshot_update"
                     | "provider.controls.list.response"
@@ -4648,6 +4672,9 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::DaemonConfigReload(payload) => Some(&payload.request_id),
         SessionInboundMessage::DaemonGetStatus(payload) => Some(&payload.request_id),
         SessionInboundMessage::ShutdownServer(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ListProviderFeatures(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ListAvailableProviders(payload) => Some(&payload.request_id),
+        SessionInboundMessage::RefreshProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
         SessionInboundMessage::Diagnostics { request_id } => Some(request_id),

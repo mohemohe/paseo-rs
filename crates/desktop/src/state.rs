@@ -1288,6 +1288,7 @@ pub struct State {
     pub settings_section: SettingsSection,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
+    pub(crate) provider_cache: PreferenceStore,
     pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
     pub(crate) onboarding: Onboarding,
     pub(crate) projects_loaded: bool,
@@ -1639,6 +1640,7 @@ impl Default for State {
             page: Page::Workspace,
             settings_section: SettingsSection::General,
             prefs: PreferenceStore::in_memory(),
+            provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
             onboarding: Onboarding::Pending,
             projects_loaded: false,
@@ -4135,7 +4137,7 @@ pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
     state.open_menu = menu;
 }
 
-fn host_id(state: &State) -> Option<&str> {
+pub(crate) fn host_id(state: &State) -> Option<&str> {
     state
         .server_info
         .as_ref()

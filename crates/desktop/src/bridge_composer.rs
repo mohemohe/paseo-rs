@@ -10,7 +10,7 @@ use std::time::Duration;
 use paseo_client::{
     DaemonClient, agent_config_apply_request, list_provider_models_request,
     list_provider_modes_request, new_request_id, provider_controls_list_request,
-    providers_snapshot_request, set_agent_mode_request, set_agent_model_request,
+    providers_snapshot_request_with_if_none_match, set_agent_mode_request, set_agent_model_request,
     set_agent_thinking_request,
 };
 use paseo_protocol::workspace::{
@@ -235,11 +235,8 @@ pub(crate) async fn send_message_request(
         uploaded,
     } = images;
     // Image uploads follow the other attachments.
-    let attachments: Vec<AgentAttachment> = message
-        .attachments
-        .into_iter()
-        .chain(uploaded)
-        .collect();
+    let attachments: Vec<AgentAttachment> =
+        message.attachments.into_iter().chain(uploaded).collect();
     Ok(SessionInboundMessage::SendAgentMessage(Box::new(
         SendAgentMessageRequestPayload {
             request_id: request_id.to_owned(),
@@ -766,31 +763,60 @@ pub(crate) async fn fetch_provider_entries(
     client: &mut DaemonClient,
     cwd: Option<&str>,
 ) -> Result<Vec<ProviderSnapshotEntry>, String> {
+    fetch_snapshot(client, cwd, None).await?.resolved_entries()
+}
+
+async fn fetch_snapshot(
+    client: &mut DaemonClient,
+    cwd: Option<&str>,
+    condition: Option<&str>,
+) -> Result<paseo_protocol::GetProvidersSnapshotResponsePayload, String> {
     let request_id = new_request_id();
-    let response = client
-        .request(providers_snapshot_request(&request_id, cwd), &request_id)
+    let request = providers_snapshot_request_with_if_none_match(&request_id, cwd, condition);
+    match client
+        .request(request, &request_id)
         .await
-        .map_err(|error| error.to_string())?;
-    match response {
-        SessionOutboundMessage::GetProvidersSnapshotResponse { payload } => {
-            payload.resolved_entries()
-        }
+        .map_err(|error| error.to_string())?
+    {
+        SessionOutboundMessage::GetProvidersSnapshotResponse { payload } => Ok(*payload),
         _ => Err("unexpected daemon response to the providers request".to_owned()),
     }
 }
 
-/// Resolve all enabled providers together so a loading provider cannot hide a ready one.
-pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<String>) -> BridgeEvent {
-    let cwd = cwd.as_deref();
-    let entries = match fetch_provider_entries(client, cwd).await {
-        Ok(entries) => entries,
-        Err(message) => return BridgeEvent::ProvidersFailed { message },
+pub(crate) async fn fetch_providers(
+    client: &mut DaemonClient,
+    cwd: Option<String>,
+    generation: u64,
+    if_none_match: Option<String>,
+) -> BridgeEvent {
+    let failed = |message| BridgeEvent::ProvidersFailed {
+        generation,
+        message,
     };
-    let mut catalogs = Vec::new();
-    for mut entry in entries
-        .into_iter()
-        .filter(ProviderSnapshotEntry::is_enabled)
+    let snapshot = match fetch_snapshot(client, cwd.as_deref(), if_none_match.as_deref()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return failed(error),
+    };
+    if crate::provider_catalog_cache::normalize(snapshot.cwd.as_deref())
+        != crate::provider_catalog_cache::normalize(cwd.as_deref())
     {
+        return failed("provider snapshot cwd mismatch".into());
+    }
+    if snapshot.not_modified == Some(true) {
+        return match snapshot.snapshot_hash {
+            Some(hash) if Some(&hash) == if_none_match.as_ref() => {
+                BridgeEvent::ProvidersNotModified { generation, hash }
+            }
+            _ => failed("provider snapshot hash mismatch".into()),
+        };
+    }
+    let (claude_disabled, entries) = match snapshot.resolved_entries().and_then(enabled_entries) {
+        Ok(result) => result,
+        Err(error) => return failed(error),
+    };
+    let cwd = cwd.as_deref();
+    let mut catalogs = Vec::new();
+    for mut entry in entries {
         if entry.status == ProviderStatus::Ready
             && let Err(message) = complete_provider_models(client, cwd, &mut entry).await
         {
@@ -804,12 +830,26 @@ pub(crate) async fn fetch_providers(client: &mut DaemonClient, cwd: Option<Strin
         };
         catalogs.push(provider_catalog(entry, mode_error));
     }
-    if catalogs.is_empty() {
-        BridgeEvent::ProvidersFailed {
-            message: "the daemon lists no available providers".to_owned(),
-        }
+    BridgeEvent::ProvidersLoaded {
+        generation,
+        hash: snapshot.snapshot_hash,
+        catalogs,
+        claude_disabled,
+    }
+}
+
+/// An omitted or temporarily unavailable Claude entry is not an explicit disable.
+pub(crate) fn enabled_entries(
+    mut entries: Vec<ProviderSnapshotEntry>,
+) -> Result<(bool, Vec<ProviderSnapshotEntry>), String> {
+    let claude_disabled = entries
+        .iter()
+        .any(|entry| entry.provider == composer::PROVIDER_CLAUDE && !entry.is_enabled());
+    entries.retain(ProviderSnapshotEntry::is_enabled);
+    if entries.is_empty() && !claude_disabled {
+        Err("the daemon lists no available providers".into())
     } else {
-        BridgeEvent::ProvidersLoaded { catalogs }
+        Ok((claude_disabled, entries))
     }
 }
 
@@ -917,6 +957,7 @@ pub(crate) fn provider_catalog(
             .collect(),
         default_mode: entry.default_mode_id.as_value().cloned(),
         loading: entry.status == ProviderStatus::Loading,
+        ..Default::default()
     }
 }
 
@@ -1142,6 +1183,25 @@ mod tests {
         assert_eq!(json["config"]["provider"], "codex");
         assert_eq!(json["config"]["model"], "custom");
         assert_eq!(json["config"]["thinkingOptionId"], "high");
+    }
+
+    #[test]
+    fn provider_explicit_disable_is_distinct_from_transient_unavailability() {
+        let mut entry: ProviderSnapshotEntry = serde_json::from_value(json!({
+            "provider": "claude", "status": "unavailable"
+        }))
+        .unwrap();
+        let (disabled, mut entries) = enabled_entries(vec![entry.clone()]).unwrap();
+        assert!(!disabled);
+        assert!(
+            provider_catalog(entries.pop().unwrap(), None)
+                .error
+                .is_some()
+        );
+        entry.enabled = Some(false);
+        let (disabled, entries) = enabled_entries(vec![entry]).unwrap();
+        assert!(disabled);
+        assert!(entries.is_empty());
     }
 
     #[test]

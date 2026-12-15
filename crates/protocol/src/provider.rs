@@ -568,6 +568,79 @@ pub struct ProviderDraftConfig {
     pub provider_options: Option<ProviderOptions>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAvailability {
+    pub provider: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub error: OptionalNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListProviderFeaturesRequestPayload {
+    pub request_id: String,
+    pub draft_config: ProviderDraftConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListProviderFeaturesResponsePayload {
+    pub request_id: String,
+    pub provider: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub features: Option<Vec<crate::AgentFeature>>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub error: OptionalNullable<String>,
+    pub fetched_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAvailableProvidersRequestPayload {
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAvailableProvidersResponsePayload {
+    pub request_id: String,
+    pub providers: Vec<ProviderAvailability>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub error: OptionalNullable<String>,
+    pub fetched_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshProvidersSnapshotRequestPayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub providers: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshProvidersSnapshotResponsePayload {
+    pub request_id: String,
+    pub acknowledged: bool,
+}
+
 /// `provider.controls.list.request`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

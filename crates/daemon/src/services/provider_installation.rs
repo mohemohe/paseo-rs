@@ -209,6 +209,7 @@ impl ProviderInstallationService {
         let task = tokio::spawn(async move {
             progress(observers, &name, &start, None).await;
             let result = service.run_command(&agent, &name).await;
+            agent.refresh_known_providers().await;
             service.settle(&name, result).await;
         });
         let update = RetainedUpdate {
@@ -473,11 +474,30 @@ impl ProviderInstallationService {
             .join(" ");
         let path = std::env::var("PATH").unwrap_or_default();
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let mut which = Command::new("/usr/bin/which");
-        which.args(["-a", "claude"]);
-        let matches = diagnostic_output(which).await;
+        #[cfg(unix)]
+        let lookup = {
+            // Probe the known name even for overrides. Never interpolate the configured command.
+            let (matches, which) = command_probe("/usr/bin/which", ["-a", "claude"]).await;
+            let (_, typed) = command_probe(&shell, ["-lc", "type -a 'claude'"]).await;
+            let name = Path::new(&shell)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&shell);
+            let matches = if matches.is_empty() {
+                "(none)".into()
+            } else {
+                matches.replace('\n', "\n    ")
+            };
+            format!("{matches}\n  which -a claude: {which}\n  {name} -lc type -a claude: {typed}")
+        };
+        #[cfg(not(unix))]
+        let lookup = {
+            let mut which = Command::new("/usr/bin/which");
+            which.args(["-a", "claude"]);
+            diagnostic_output(which).await
+        };
         let mut report = format!(
-            "Claude Code\n  Command source: {source}\n  Configured command: {configured}\n  Daemon PATH: {path}\n  Daemon shell: {shell}\n  PATH matches: {matches}\n  Binary{}: {binary}",
+            "Claude Code\n  Command source: {source}\n  Configured command: {configured}\n  Daemon PATH: {path}\n  Daemon shell: {shell}\n  PATH matches: {lookup}\n  Binary{}: {binary}",
             if config.command.is_some() {
                 " (override)"
             } else {
@@ -683,6 +703,120 @@ fn signal_name(status: ExitStatus) -> String {
 #[cfg(not(unix))]
 fn signal_name(status: ExitStatus) -> String {
     status.to_string()
+}
+
+/// Return stdout separately so PATH matches can reuse the bounded which probe.
+#[cfg(unix)]
+async fn command_probe(program: &str, args: [&str; 2]) -> (String, String) {
+    use std::os::unix::process::ExitStatusExt;
+
+    async fn read(
+        pipe: impl AsyncRead + Unpin,
+        bytes: &mut Vec<u8>,
+        stream: &str,
+    ) -> Result<(), String> {
+        const LIMIT: usize = 32 * 1024;
+        pipe.take((LIMIT + 1) as u64)
+            .read_to_end(bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > LIMIT {
+            bytes.truncate(LIMIT);
+            return Err(format!(
+                "{stream} maxBuffer length exceeded\nexit code: ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+            ));
+        }
+        Ok(())
+    }
+
+    fn display(bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let mut units = text.trim().encode_utf16();
+        let mut value = String::from_utf16_lossy(&units.by_ref().take(4096).collect::<Vec<_>>());
+        if units.next().is_some() {
+            value.push_str("…(truncated)");
+        }
+        value
+    }
+
+    let mut command = tokio::process::Command::new(program);
+    let mut child = match command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => "ENOENT",
+                std::io::ErrorKind::PermissionDenied => "EACCES",
+                _ => return (String::new(), error.to_string()),
+            };
+            return (
+                String::new(),
+                format!("spawn {program} {code}\nexit code: {code}"),
+            );
+        }
+    };
+    let out = child.stdout.take().expect("piped stdout");
+    let err = child.stderr.take().expect("piped stderr");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(
+            async { child.wait().await.map_err(|e| e.to_string()) },
+            read(out, &mut stdout, "stdout"),
+            read(err, &mut stderr, "stderr"),
+        )
+    })
+    .await;
+    let stdout = display(&stdout);
+    let stderr = display(&stderr);
+    let mut sections = Vec::new();
+    let failure = match result {
+        Ok(Ok((status, (), ()))) if status.success() => None,
+        Ok(Err(message)) => Some(message),
+        result => {
+            let mut message = format!("Command failed: {program} {}", args.join(" "));
+            if !stderr.is_empty() {
+                message.push_str(&format!("\n{stderr}"));
+            }
+            match result {
+                Ok(Ok((status, (), ()))) => {
+                    if let Some(code) = status.code() {
+                        message.push_str(&format!("\nexit code: {code}"));
+                    } else if let Some(signal) = status.signal() {
+                        message.push_str(&format!("\nsignal: {signal}"));
+                    }
+                }
+                _ => message.push_str("\nsignal: SIGKILL"),
+            }
+            Some(message)
+        }
+    };
+    if let Some(message) = failure {
+        sections.push(message);
+        if !stderr.is_empty() {
+            sections.push(format!("stderr: {stderr}"));
+        }
+        if !stdout.is_empty() {
+            sections.push(format!("stdout: {stdout}"));
+        }
+    } else {
+        if !stdout.is_empty() {
+            sections.push(stdout.clone());
+        }
+        if !stderr.is_empty() {
+            sections.push(format!("stderr: {stderr}"));
+        }
+        if sections.is_empty() {
+            sections.push("(no output)".into());
+        }
+    }
+    (stdout, sections.join("\n"))
 }
 
 async fn diagnostic_output(mut command: Command) -> String {

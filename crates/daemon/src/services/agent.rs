@@ -7,6 +7,7 @@ mod fork_context;
 mod history;
 mod peer_window;
 mod prompt;
+mod provider_snapshot;
 mod provider_work;
 mod queue_recovery;
 mod queue_sync;
@@ -142,6 +143,9 @@ pub(crate) enum AgentRequest {
     SetThinking(Box<paseo_protocol::SetAgentThinkingRequestPayload>),
     SetFeature(Box<paseo_protocol::SetAgentFeatureRequestPayload>),
     ConfigApply(Box<paseo_protocol::AgentConfigApplyRequestPayload>),
+    ListProviderFeatures(Box<paseo_protocol::ListProviderFeaturesRequestPayload>),
+    ListAvailableProviders(Box<paseo_protocol::ListAvailableProvidersRequestPayload>),
+    RefreshProvidersSnapshot(Box<paseo_protocol::RefreshProvidersSnapshotRequestPayload>),
     ProvidersSnapshot(Box<paseo_protocol::GetProvidersSnapshotRequestPayload>),
     ProviderControls(Box<paseo_protocol::ProviderControlsListRequestPayload>),
     ListModels(Box<paseo_protocol::ListProviderCatalogRequestPayload>),
@@ -193,6 +197,7 @@ impl From<String> for AgentLaunchError {
 }
 
 struct AgentServiceInner {
+    usage: Option<super::usage::UsageService>,
     paseo_home: PathBuf,
     claude_executable: Option<PathBuf>,
     storage: AgentStorage,
@@ -215,7 +220,9 @@ struct AgentServiceInner {
     claimed_queues: std::sync::Mutex<HashMap<String, usize>>,
     queue_sync: queue_sync::QueueCollections,
     claude_discovery: catalog::DiscoveryCache,
-    claude_versions: std::sync::Mutex<HashMap<ClaudeLaunch, Option<String>>>,
+    claude_versions: config::VersionCache,
+    availability: catalog::AvailabilityCache,
+    snapshots: provider_snapshot::SnapshotManager,
     /// Creations and background queue resumes can outlive the requesting connection.
     /// Teardown drains both before releasing the daemon home.
     creations: std::sync::Mutex<CreationTasks>,
@@ -274,6 +281,7 @@ impl Drop for AgentServiceInner {
 }
 
 struct AgentSessionHandle {
+    uses_daemon_login: bool,
     commands: mpsc::Sender<SessionCommand>,
     join: JoinHandle<()>,
     /// Identifies this session among the agent's successive sessions, so a stopped session's
@@ -534,8 +542,9 @@ impl AgentService {
         paseo_home: PathBuf,
         registries: &SharedRegistries,
         workspace_updates: WorkspaceUpdatePublisher,
+        usage: super::usage::UsageService,
     ) -> Self {
-        Self::with_claude_executable(paseo_home, registries, workspace_updates, None)
+        Self::with_claude_executable(paseo_home, registries, workspace_updates, None, usage)
     }
 
     /// Test/daemon-internal override used when a caller must select a deterministic
@@ -546,11 +555,13 @@ impl AgentService {
         registries: &SharedRegistries,
         workspace_updates: WorkspaceUpdatePublisher,
         claude_executable: Option<PathBuf>,
+        usage: super::usage::UsageService,
     ) -> Self {
         let storage = workspace_updates.agent_storage();
         workspace_actions::reconcile_startup_status(&storage);
         Self {
             inner: Arc::new(AgentServiceInner {
+                usage: Some(usage),
                 storage,
                 projects: registries.projects.clone(),
                 workspaces: registries.workspaces.clone(),
@@ -566,11 +577,26 @@ impl AgentService {
                 claimed_queues: std::sync::Mutex::default(),
                 queue_sync: Default::default(),
                 claude_discovery: Default::default(),
-                claude_versions: std::sync::Mutex::default(),
+                claude_versions: Default::default(),
+                availability: Default::default(),
+                snapshots: Default::default(),
                 creations: std::sync::Mutex::default(),
                 #[cfg(test)]
                 subscription_hooks: SubscriptionTestHooks::default(),
             }),
+        }
+    }
+
+    /// Only an open Claude session using the daemon login has a report scope.
+    pub(crate) async fn usage_session(&self, id: &str) -> Result<Option<u64>, String> {
+        if let Some(session) = self.inner.sessions.lock().await.get(id) {
+            return Ok((session.uses_daemon_login && !session.commands.is_closed())
+                .then_some(session.generation));
+        }
+        if agent_exists(self.inner.clone(), id.to_owned()).await? {
+            Ok(None)
+        } else {
+            Err(format!("Unknown agent: {id}"))
         }
     }
 
@@ -768,6 +794,15 @@ impl AgentService {
                     },
                 )
                 .await;
+            }
+            AgentRequest::ListProviderFeatures(payload) => {
+                self.list_provider_features(ctx, *payload).await;
+            }
+            AgentRequest::ListAvailableProviders(payload) => {
+                self.list_available_providers(ctx, *payload).await;
+            }
+            AgentRequest::RefreshProvidersSnapshot(payload) => {
+                self.refresh_providers_snapshot(ctx, *payload).await;
             }
             AgentRequest::ProvidersSnapshot(payload) => {
                 self.handle_providers_snapshot(ctx, *payload).await;
@@ -5231,6 +5266,7 @@ async fn spawn_held_session_monitor(
         .and_then(|config| config.tool_policy.as_option())
         .cloned();
     let monitor_inner = Arc::downgrade(&inner);
+    let uses_daemon_login = session.uses_daemon_login();
     let monitor_agent_id = agent_id.clone();
     let join = tokio::spawn(async move {
         // The handle is registered before the actor is released, so its teardown always
@@ -5252,6 +5288,7 @@ async fn spawn_held_session_monitor(
     inner.sessions.lock().await.insert(
         agent_id,
         AgentSessionHandle {
+            uses_daemon_login,
             commands: commands.clone(),
             join,
             generation,
@@ -5316,6 +5353,8 @@ async fn monitor_session(
     mut commands: mpsc::Receiver<SessionCommand>,
     policy: Option<paseo_core::agent_storage::SerializableToolPolicy>,
 ) {
+    let local = session.uses_daemon_login();
+    let mut observations = session.take_usage_observations().filter(|_| local);
     let mut accepting_commands = true;
     loop {
         let io = {
@@ -5323,6 +5362,10 @@ async fn monitor_session(
             tokio::select! {
                 command = commands.recv(), if accepting_commands => SessionIo::Command(command),
                 event = next_event => SessionIo::Event(event),
+                Some(windows) = async { observations.as_mut()?.recv().await } => {
+                    provider_work::forward_usage(&inner, &windows).await;
+                    continue;
+                }
                 _ = peer_window::elapsed(&inner, &agent_id), if accepting_commands => {
                     SessionIo::Command(Some(SessionCommand::FlushPersistedQueue))
                 }
@@ -7420,6 +7463,7 @@ mod tests {
             crate::services::workspace::WorkspaceService::new(home.to_path_buf(), &registries, git)
                 .update_publisher();
         Arc::new(AgentServiceInner {
+            usage: None,
             storage: workspace_updates.agent_storage(),
             projects: registries.projects.clone(),
             workspaces: registries.workspaces.clone(),
@@ -7435,7 +7479,9 @@ mod tests {
             claimed_queues: std::sync::Mutex::default(),
             queue_sync: Default::default(),
             claude_discovery: Default::default(),
-            claude_versions: std::sync::Mutex::default(),
+            claude_versions: Default::default(),
+            availability: Default::default(),
+            snapshots: Default::default(),
             creations: std::sync::Mutex::default(),
             subscription_hooks: SubscriptionTestHooks::default(),
         })
@@ -7549,6 +7595,7 @@ mod tests {
         inner.sessions.lock().await.insert(
             agent_id.to_owned(),
             AgentSessionHandle {
+                uses_daemon_login: false,
                 commands: commands.clone(),
                 join: tokio::spawn(async {}),
                 generation,

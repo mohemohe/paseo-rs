@@ -964,6 +964,12 @@ fn set_delivery_capabilities(
             == Some(&Value::Bool(true)),
         selective_agent_timeline: capabilities.and_then(|caps| caps.selective_agent_timeline)
             == Some(true),
+        compact_provider_snapshots: capabilities.and_then(|caps| caps.compact_provider_snapshots)
+            == Some(true),
+        provider_snapshot_references: capabilities
+            .and_then(|caps| caps.provider_snapshot_references)
+            == Some(true),
+        custom_mode_icons: capabilities.and_then(|caps| caps.custom_mode_icons) == Some(true),
         project_updates: capabilities.and_then(|caps| caps.project_updates) == Some(true),
         explicit_event_subscriptions: capabilities
             .and_then(|caps| caps.explicit_event_subscriptions)
@@ -1554,9 +1560,14 @@ async fn handle_text_message(
                     .and_then(|caps| caps.extra.get("workspace_setup_observation"))
                     == Some(&Value::Bool(true)),
             );
+            services.agent.bind_provider_events(&services.events);
             let checkout = ctx.receives_implicit_checkout_updates();
             // Legacy sources also receive daemon_config_changed and plugin statuses without a subscription.
-            if !ctx.owned_subscriptions() {
+            if !ctx.owned_subscriptions()
+                || ctx.receives_implicit_project_updates()
+                || ctx.receives_implicit_provider_updates()
+                || checkout
+            {
                 services.events.register(ctx);
             }
             if checkout {

@@ -8,8 +8,8 @@ This is not a drop-in replacement for upstream Paseo. Compatibility is limited t
 
 The MVP vertical slice for macOS contains:
 
-- a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login (see [External tools and accounts](#external-tools-and-accounts));
-- the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, and plugin operations;
+- a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login, including live agents using that login (see [External tools and accounts](#external-tools-and-accounts));
+- the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, usage, and plugin operations;
 - a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a searchable timeline with a prompt outline, Markdown replies, collapsible turns, Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, チャットとペイン with timeline preferences, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
 - daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
@@ -116,6 +116,8 @@ The daemon launches Claude with `--include-partial-messages`, so assistant text 
 
 Sending a message to an agent with no live Claude session (stopped, exited, or after a daemon restart) resumes it: the daemon relaunches Claude with `--resume <saved session id>` in the agent's stored working directory, with its stored model, effort, permission mode, tool policy, appended system prompt and provider options (including Fast/Ultracode), then delivers the message. On resume, the agent's saved environment overrides the current `agents.providers.claude.env` in `config.json`. New agents save only caller-supplied variables. Older records may also override changes to provider variables saved at creation. An agent with no saved session id starts a fresh Claude session from its stored config. If Claude reports that the saved session no longer exists, the daemon clears the saved id and closes the old Claude process so the next message starts a new session.
 
+Changing a stopped, unarchived agent’s settings also loads its session. If loading fails, the daemon rejects the change and leaves the stored settings intact.
+
 Use `paseo-rs agent reload <id>` to resume a stopped agent without sending a prompt. This requires a saved Claude session id. For a live agent, reload interrupts any running turn and restarts Claude on the same session, keeping the agent id and timeline. Queued prompts wait until the restart finishes.
 
 Install the pinned local plugin fixture and inspect it:
@@ -164,7 +166,7 @@ The daemon, including the in-process daemon the desktop starts, uses tools and l
 
 - The daemon watches checkouts for changes and polls as a fallback. It uses `git` to read status and diffs and to run checkout actions. With a blank commit message, it sends file names and diff context to Claude Code and falls back to `Update files` if generation fails. Enter a message to skip generation.
 - The daemon uses `ssh -G` to resolve SSH aliases and your host’s `gh` or `glab` login to show GitHub pull requests and checks or GitLab merge requests and pipelines. This includes GitHub Enterprise and self-managed GitLab.
-- For the usage meters it reads the Claude Code login, from the macOS Keychain item `Claude Code-credentials` or from `~/.claude/.credentials.json`, and sends that token with `curl` to `https://api.anthropic.com/api/oauth/usage`. The Keychain read can raise a macOS permission prompt. To turn usage off, set `daemon.usage.enabled` to `false` in `config.json`.
+- For the usage meters it reads the Claude Code login, from the macOS Keychain item `Claude Code-credentials` or from `~/.claude/.credentials.json`, and sends that token with `curl` to `https://api.anthropic.com/api/oauth/profile` for the account email, identity and plan and to `https://api.anthropic.com/api/oauth/usage` for the usage windows. The Keychain read can raise a macOS permission prompt. To turn usage off, set `daemon.usage.enabled` to `false` in `config.json`.
 
 See [`docs/compatibility.md`](docs/compatibility.md) for the details.
 
@@ -213,6 +215,8 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `agent stop (<id> | --all | --cwd <path>)`, `agent wait <id> [--timeout <duration>]`
 - `permit ls`, `permit allow <agent> (<request-id> | --all) [--input <json>]`, `permit deny <agent> (<request-id> | --all) [--message <text>] [--interrupt]`
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
+- `usage [ls] [--agent <id>] [--refresh]`
+- `usage inspect <report-id> [--refresh]`
 - `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
 
 `agent ls` lists active agents across directories without filtering by the current directory. `--global` drops the active scope. `--background` includes background agents and agents in background workspaces. `--all` also includes archived agents. Both inclusion flags require the host feature `backgroundWorkspaces`. JSON rows include `background` and, when supplied, `backgroundWork` and `waitingOn`.
@@ -221,7 +225,9 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 
 `agent logs --json` returns `agentId` and `items`. With `--follow` it emits one JSON item per line. `agent attach` streams text. Ctrl-C detaches without stopping the agent. `agent open` launches a Paseo Desktop link. With `--server`, supply the full agent ID because the CLI skips daemon lookup.
 
-`permit ls` lists pending requests. `--all` on allow or deny applies only to the named agent. `provider diagnostic --json` returns `provider` and `diagnostic`.
+`permit ls` lists pending requests. `--all` on allow or deny applies only to the named agent. `provider diagnostic --json` returns `provider` and `diagnostic`. On Unix the diagnostic shows both `which -a` and the login shell’s `type -a` lookup. Both checks honor the provider’s configured `PATH`. Agent launches do not inherit the login shell’s environment.
+
+`usage` defaults to `usage ls`. Use `--agent <id>` to list reports for a live agent, then pass a report ID to `usage inspect` for details. A live agent returns no reports if it uses a different `HOME` or `CLAUDE_CONFIG_DIR`, a wrapper, `--settings`, `--setting-sources` or `--bare`. Both commands accept `--refresh` to request fresh usage. The daemon still observes rate limits.
 
 `plugin ls` (even with an ID) and `plugin logs` return JSON arrays. Plugin changes return a single plugin object. `plugin remove` returns the removed plugin with `enabled: false` and `status: "disabled"`.
 

@@ -1,11 +1,9 @@
-//! The provider catalogue: `get_providers_snapshot_request`, `provider.controls.list.request`,
-//! `list_provider_models_request` and `list_provider_modes_request`.
+//! Claude catalogue entries, availability, draft controls and legacy provider requests.
 //!
 //! Upstream: `session/provider/provider-catalog-session.ts`, `agent/provider-registry.ts` and
 //! the Claude provider's `fetchCatalog` (`providers/claude/agent.ts`) with its model manifest
 //! (`providers/claude/model-manifest.ts`). paseo-rs only runs Claude, so the snapshot has one
-//! entry. Failed discovery leaves out models requiring verified access. Snapshots are always sent in full (no compact form), which
-//! upstream clients accept from any daemon.
+//! entry. Failed discovery leaves out models requiring verified access.
 
 use super::*;
 use paseo_agent::{
@@ -13,11 +11,13 @@ use paseo_agent::{
 };
 use paseo_core::config::{ProviderOverride, ProviderProfileModel};
 use paseo_protocol::{
-    AgentModelDefinition, AgentSelectOption, GetProvidersSnapshotRequestPayload,
-    GetProvidersSnapshotResponsePayload, ListProviderCatalogRequestPayload,
-    ListProviderModelsResponsePayload, ListProviderModesResponsePayload,
-    ProviderControlsListRequestPayload, ProviderControlsListResponsePayload, ProviderSnapshotEntry,
-    ProviderStatus,
+    AgentModelDefinition, AgentOptionControl, AgentSelectOption,
+    ListAvailableProvidersRequestPayload, ListAvailableProvidersResponsePayload,
+    ListProviderCatalogRequestPayload, ListProviderFeaturesRequestPayload,
+    ListProviderFeaturesResponsePayload, ListProviderModelsResponsePayload,
+    ListProviderModesResponsePayload, ProviderAvailability, ProviderControlsListRequestPayload,
+    ProviderControlsListResponsePayload, ProviderDraftConfig, ProviderOptions,
+    ProviderSnapshotEntry, ProviderStatus,
 };
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
@@ -144,6 +144,57 @@ fn merge_models(
         }
     }
     models
+}
+
+struct CachedAvailability {
+    config: Result<ProviderOverride, String>,
+    result: ProviderAvailability,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct AvailabilityCache(Mutex<Option<CachedAvailability>>);
+
+impl AvailabilityCache {
+    pub(super) async fn invalidate(&self) {
+        *self.0.lock().await = None;
+    }
+
+    async fn get(&self, inner: &AgentServiceInner) -> ProviderAvailability {
+        let mut cache = self.0.lock().await;
+        let config = claude_provider(inner).await;
+        if let Some(cached) = cache.as_ref()
+            && cached.config == config
+            && Instant::now() < cached.expires
+        {
+            return cached.result.clone();
+        }
+        let check = match &config {
+            Err(error) => Err(error.clone()),
+            Ok(provider) if provider.enabled == Some(false) => Ok(false),
+            Ok(provider) => resolve_claude_launch(inner, provider, None).and_then(|launch| {
+                ClaudeCliLocator::with_executable(launch.executable)
+                    .locate()
+                    .map(|_| true)
+                    .map_err(|error| error.to_string())
+            }),
+        };
+        let (available, error, ttl) = match check {
+            Ok(available) => (available, OptionalNullable::Null, 60),
+            Err(error) => (false, OptionalNullable::Value(error), 10),
+        };
+        let result = ProviderAvailability {
+            provider: CLAUDE_PROVIDER.to_owned(),
+            available,
+            error,
+        };
+        *cache = Some(CachedAvailability {
+            config,
+            result: result.clone(),
+            expires: Instant::now() + Duration::from_secs(ttl),
+        });
+        result
+    }
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -285,12 +336,12 @@ fn available_launch(
     Ok(locator.locate().ok().map(|path| (launch, path)))
 }
 
-struct CatalogTarget {
-    cwd: Option<String>,
+pub(super) struct CatalogTarget {
+    pub(super) cwd: Option<String>,
 }
 
 impl CatalogTarget {
-    fn resolve(cwd: Option<&str>) -> Self {
+    pub(super) fn resolve(cwd: Option<&str>) -> Self {
         Self {
             cwd: cwd
                 .map(str::trim)
@@ -300,8 +351,13 @@ impl CatalogTarget {
     }
 
     // Claude's availability and manifest are host-wide, even for a workspace target.
-    async fn entry(&self, inner: &AgentServiceInner, fetched_at: &str) -> ProviderSnapshotEntry {
-        let provider = claude_provider(inner).await;
+    pub(super) async fn entry(
+        &self,
+        inner: &AgentServiceInner,
+        fetched_at: &str,
+        provider: Result<ProviderOverride, String>,
+        force_version: bool,
+    ) -> ProviderSnapshotEntry {
         let env = provider
             .as_ref()
             .ok()
@@ -361,11 +417,7 @@ impl CatalogTarget {
                 return entry;
             }
         };
-        // An in-place CLI upgrade keeps the same path. Refresh on every catalog request.
-        let version = config::probe_claude(inner, &launch)
-            .await
-            .ok()
-            .and_then(|probe| probe.version);
+        let version = config::probe_claude(inner, &launch, force_version).await;
         entry.models =
             Some(resolved_models(inner, &executable, &provider, version.as_deref()).await);
         entry.modes = Some(claude_modes());
@@ -382,7 +434,9 @@ impl CatalogTarget {
         if provider != CLAUDE_PROVIDER {
             return Err(format!("Unknown provider: {provider}"));
         }
-        let entry = self.entry(inner, fetched_at).await;
+        let entry = self
+            .entry(inner, fetched_at, claude_provider(inner).await, true)
+            .await;
         if entry.enabled == Some(false) {
             return Err(format!("Provider {provider} is disabled"));
         }
@@ -428,9 +482,12 @@ impl AgentService {
             return Vec::new();
         };
         let (available, error) = match available_launch(&self.inner, &provider) {
-            Ok(Some((launch, _))) => match config::probe_claude(&self.inner, &launch).await {
+            Ok(Some((launch, _))) => match ClaudeCliLocator::with_executable(launch.executable.clone())
+                .probe_version_with(&launch.args, &launch.env)
+                .await
+             {
                 Ok(_) => (true, OptionalNullable::Null),
-                Err(error) => (false, OptionalNullable::Value(error)),
+                Err(error) => (false, OptionalNullable::Value(error.to_string())),
             },
             Ok(None) => (false, OptionalNullable::Null),
             Err(error) => (false, OptionalNullable::Value(error)),
@@ -442,74 +499,89 @@ impl AgentService {
         }]
     }
 
-    pub(super) async fn handle_providers_snapshot(
+    async fn draft_controls(
+        &self,
+        draft: &ProviderDraftConfig,
+    ) -> Result<(Vec<AgentOptionControl>, ProviderOptions), String> {
+        if draft.provider != CLAUDE_PROVIDER {
+            return Err(unsupported_provider(&draft.provider));
+        }
+        let provider = claude_provider(&self.inner).await?;
+        if provider.enabled == Some(false) {
+            return Err(format!("Provider {} is disabled", draft.provider));
+        }
+        let launch = resolve_claude_launch(&self.inner, &provider, None)?;
+        let version = config::claude_cli_version(&self.inner, &launch).await;
+        let independent = supports_independent_claude_ultracode(version.as_deref());
+        let options = fold_feature_values(
+            draft.feature_values.as_ref(),
+            draft.provider_options.as_ref(),
+        );
+        Ok((
+            claude_option_controls(draft.model.as_deref(), independent),
+            config::effective_options(&provider, options.as_ref()),
+        ))
+    }
+
+    pub(super) async fn handle_provider_controls(
         &self,
         ctx: &SessionContext,
-        request: GetProvidersSnapshotRequestPayload,
+        request: ProviderControlsListRequestPayload,
     ) {
-        let target = CatalogTarget::resolve(request.cwd.as_deref());
-        let generated_at = iso8601_utc_now();
-        let entry = target.entry(&self.inner, &generated_at).await;
-        ctx.send_session(SessionOutboundMessage::GetProvidersSnapshotResponse {
-            payload: Box::new(GetProvidersSnapshotResponsePayload {
-                cwd: target.cwd,
-                entries: vec![entry],
-                compact_snapshot: None,
-                snapshot_hash: None,
-                fetched_at: Some(BTreeMap::from([(
-                    CLAUDE_PROVIDER.to_owned(),
-                    generated_at.clone(),
-                )])),
-                not_modified: None,
-                generated_at,
+        let (controls, options, error) = match self.draft_controls(&request.draft_config).await {
+            Ok((controls, options)) => (Some(controls), Some(options), OptionalNullable::Null),
+            Err(error) => (None, None, OptionalNullable::Value(error)),
+        };
+        ctx.send_session(SessionOutboundMessage::ProviderControlsListResponse {
+            payload: Box::new(ProviderControlsListResponsePayload {
+                provider: request.draft_config.provider,
+                controls,
+                options,
+                error,
+                fetched_at: iso8601_utc_now(),
                 request_id: request.request_id,
             }),
         })
         .await;
     }
 
-    /// Upstream `handleProviderControlsListRequest`: the option controls for the composer's
-    /// draft model and the options the draft runs with.
-    pub(super) async fn handle_provider_controls(
+    pub(super) async fn list_provider_features(
         &self,
         ctx: &SessionContext,
-        request: ProviderControlsListRequestPayload,
+        request: ListProviderFeaturesRequestPayload,
     ) {
-        let draft = request.draft_config;
-        let fetched_at = iso8601_utc_now();
-        let payload = if draft.provider == CLAUDE_PROVIDER {
-            let provider = claude_provider(&self.inner).await.unwrap_or_default();
-            let version = match resolve_claude_launch(&self.inner, &provider, None) {
-                Ok(launch) if provider.enabled != Some(false) => {
-                    config::claude_cli_version(&self.inner, &launch).await
-                }
-                _ => None,
-            };
-            let independent = supports_independent_claude_ultracode(version.as_deref());
-            let options = fold_feature_values(
-                draft.feature_values.as_ref(),
-                draft.provider_options.as_ref(),
-            );
-            ProviderControlsListResponsePayload {
-                provider: draft.provider,
-                controls: Some(claude_option_controls(draft.model.as_deref(), independent)),
-                options: Some(config::effective_options(&provider, options.as_ref())),
-                error: OptionalNullable::Null,
-                fetched_at,
-                request_id: request.request_id,
-            }
-        } else {
-            ProviderControlsListResponsePayload {
-                error: OptionalNullable::Value(unsupported_provider(&draft.provider)),
-                provider: draft.provider,
-                controls: None,
-                options: None,
-                fetched_at,
-                request_id: request.request_id,
-            }
+        let (features, error) = match self.draft_controls(&request.draft_config).await {
+            Ok((controls, options)) => (
+                Some(config::features_from_controls(&controls, Some(&options))),
+                OptionalNullable::Null,
+            ),
+            Err(error) => (None, OptionalNullable::Value(error)),
         };
-        ctx.send_session(SessionOutboundMessage::ProviderControlsListResponse {
-            payload: Box::new(payload),
+        ctx.send_session(SessionOutboundMessage::ListProviderFeaturesResponse {
+            payload: Box::new(ListProviderFeaturesResponsePayload {
+                provider: request.draft_config.provider,
+                features,
+                error,
+                fetched_at: iso8601_utc_now(),
+                request_id: request.request_id,
+            }),
+        })
+        .await;
+    }
+
+    pub(super) async fn list_available_providers(
+        &self,
+        ctx: &SessionContext,
+        request: ListAvailableProvidersRequestPayload,
+    ) {
+        let availability = self.inner.availability.get(&self.inner).await;
+        ctx.send_session(SessionOutboundMessage::ListAvailableProvidersResponse {
+            payload: Box::new(ListAvailableProvidersResponsePayload {
+                providers: vec![availability],
+                error: OptionalNullable::Null,
+                fetched_at: iso8601_utc_now(),
+                request_id: request.request_id,
+            }),
         })
         .await;
     }

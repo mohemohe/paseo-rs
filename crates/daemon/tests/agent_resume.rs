@@ -428,6 +428,93 @@ async fn stopped_agent_with_completed_turn(fake: &Path, message_id: Option<&str>
     }
 }
 
+async fn change_stopped_mode(client: &mut ClientWebSocket, agent_id: &str) -> Value {
+    send_session_message(client, json!({
+        "type":"set_agent_mode_request", "requestId":"mode", "agentId":agent_id, "modeId":"acceptEdits"
+    })).await;
+    let mut activity = None;
+    loop {
+        let message = receive_session_message(client).await;
+        if message["type"] == "activity_log" {
+            activity = Some(message["payload"]["content"].clone());
+        }
+        if is_response(&message, "set_agent_mode_response", "mode") {
+            let payload = &message["payload"];
+            if payload["accepted"] == false {
+                assert_eq!(
+                    activity,
+                    Some(json!(format!(
+                        "Failed to set agent mode: {}",
+                        payload["error"].as_str().unwrap()
+                    )))
+                );
+            }
+            return payload.clone();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_resumes_a_stopped_agent_before_applying_mode() {
+    let Some(fake) = require_fake_claude("config_resumes_a_stopped_agent_before_applying_mode")
+    else {
+        return;
+    };
+    let stopped = stopped_agent_with_completed_turn(&fake, None).await;
+    let handle = start_test_daemon(stopped.home.path()).await;
+    let mut client = connect(handle.local_addr()).await;
+    let response = change_stopped_mode(&mut client, &stopped.agent_id).await;
+    assert_eq!(response["accepted"], true, "{response}");
+    assert_eq!(
+        flag_value(&recorded_argv(&stopped.record_dir), "--resume"),
+        Some(stopped.session_id.as_str())
+    );
+    let controls = std::fs::read_to_string(stopped.record_dir.join("controls.jsonl")).unwrap();
+    assert!(
+        controls.lines().any(|line| {
+            let control: Value = serde_json::from_str(line).unwrap();
+            control["subtype"] == "set_permission_mode"
+                && control["request"]["mode"] == "acceptEdits"
+        }),
+        "{controls}"
+    );
+    let agent = fetch_agent(&mut client, "after", &stopped.agent_id).await;
+    assert_eq!(agent["currentModeId"], "acceptEdits");
+    assert_eq!(agent["capabilities"]["supportsStreaming"], true);
+    assert_eq!(agent["status"], "idle", "{agent}");
+    drop(client);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_config_load_leaves_stored_mode_unchanged() {
+    let Some(fake) = require_fake_claude("failed_config_load_leaves_stored_mode_unchanged") else {
+        return;
+    };
+    let stopped = stopped_agent_with_completed_turn(&fake, None).await;
+    write_claude_command_config(
+        stopped.home.path(),
+        &stopped.home.path().join("missing-claude"),
+    );
+    let handle = start_test_daemon(stopped.home.path()).await;
+    let mut client = connect(handle.local_addr()).await;
+    let before = fetch_agent(&mut client, "before", &stopped.agent_id).await;
+    assert_ne!(before["currentModeId"], "acceptEdits");
+    let response = change_stopped_mode(&mut client, &stopped.agent_id).await;
+    assert_eq!(response["accepted"], false, "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("Claude Code CLI is not available"),
+        "{response}"
+    );
+    let after = fetch_agent(&mut client, "after", &stopped.agent_id).await;
+    assert_eq!(after["currentModeId"], before["currentModeId"]);
+    drop(client);
+    shutdown_cleanly(handle).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_launches_claude_with_partial_messages() {
     let Some(fake) = require_fake_claude("daemon_launches_claude_with_partial_messages") else {

@@ -8,8 +8,7 @@
 //! `setModel`, `setThinkingOption` and `applyOptions` (`providers/claude/agent.ts`). A live
 //! Claude session takes each change through its control requests; a change Claude cannot take
 //! while running (thinking off, the default or legacy Ultracode) relaunches the session, resuming
-//! its conversation, before the next prompt. An agent without a live session only has its stored
-//! config updated, which its next launch applies.
+//! its conversation, before the next prompt. Stopped, unarchived agents load their session first.
 
 use super::*;
 use paseo_agent::{
@@ -393,19 +392,13 @@ pub(super) fn record_model_settings(
     )
 }
 
+pub(super) type VersionCache = Mutex<HashMap<ClaudeLaunch, (std::time::Instant, Option<String>)>>;
+
 pub(super) async fn claude_cli_version(
     inner: &AgentServiceInner,
     launch: &ClaudeLaunch,
 ) -> Option<String> {
-    if let Some(version) = inner
-        .claude_versions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(launch)
-    {
-        return version.clone();
-    }
-    probe_claude(inner, launch).await.ok()?.version
+    probe_claude(inner, launch, false).await
 }
 
 /// Wrappers may support streaming sessions without accepting --version.
@@ -416,28 +409,30 @@ pub(super) async fn session_cli(
     let executable = ClaudeCliLocator::with_executable(launch.executable.clone())
         .locate()
         .map_err(|error| error.to_string())?;
-    let version = probe_claude(inner, launch)
-        .await
-        .ok()
-        .and_then(|probe| probe.version);
+    let version = probe_claude(inner, launch, true).await;
     Ok((executable, version))
 }
 
+// Serialize the probe with invalidation so a late result cannot refill a cleared cache.
 pub(super) async fn probe_claude(
     inner: &AgentServiceInner,
     launch: &ClaudeLaunch,
-) -> Result<paseo_agent::ClaudeCliProbe, String> {
-    let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
-    let probe = locator
+    force: bool,
+) -> Option<String> {
+    let mut versions = inner.claude_versions.lock().await;
+    if !force
+        && let Some((at, version)) = versions.get(launch)
+        && at.elapsed() < std::time::Duration::from_secs(30 * 60)
+    {
+        return version.clone();
+    }
+    let version = ClaudeCliLocator::with_executable(launch.executable.clone())
         .probe_version_with(&launch.args, &launch.env)
         .await
-        .map_err(|e| e.to_string())?;
-    inner
-        .claude_versions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(launch.clone(), probe.version.clone());
-    Ok(probe)
+        .ok()
+        .and_then(|probe| probe.version);
+    versions.insert(launch.clone(), (std::time::Instant::now(), version.clone()));
+    version
 }
 
 /// Protocol controls in the stored record's form.
@@ -998,22 +993,21 @@ impl ConfigTarget {
         change: RecordChange,
     ) -> Result<(), String> {
         if !actions.is_empty()
-            && let Some(commands) = self.commands.clone()
+            && let Some(commands) = &self.commands
         {
             let (respond, response) = oneshot::channel();
             let command = SessionCommand::Configure {
                 actions,
-                change: change.clone(),
+                change,
                 respond,
             };
-            if commands.send(command).await.is_ok()
-                && let Ok(result) = response.await
-            {
-                return result;
-            }
-            // The session stopped before it took the step: its next launch reads the stored
-            // config.
-            self.commands = None;
+            commands
+                .send(command)
+                .await
+                .map_err(|_| "Agent session stopped before applying config")?;
+            return response
+                .await
+                .map_err(|_| "Agent session stopped while applying config")?;
         }
         persist_record_change(self.inner.clone(), &self.agent_id, change).await
     }
@@ -1131,6 +1125,16 @@ async fn apply_agent_config(
     let Some(resolved_id) = resolution.resolved else {
         return Err(resolution.error);
     };
+    // The loader takes the lifecycle lock itself. Archived records retain their
+    // existing storage-only path and must never be resumed by a settings change.
+    if records
+        .iter()
+        .any(|record| record.id == resolved_id && record.archived_at.as_option().is_none())
+    {
+        ensure_agent_session(inner.clone(), &resolved_id)
+            .await
+            .map_err(|error| error.message)?;
+    }
     let lifecycle = agent_lifecycle_lock(inner.clone(), &resolved_id).await;
     let guard = lifecycle.lock().await;
     let result = apply_agent_config_locked(
@@ -1186,12 +1190,15 @@ async fn apply_agent_config_locked(
         options: stored_provider_options(&record),
         independent_ultracode,
     };
-    let commands = inner
-        .sessions
-        .lock()
-        .await
-        .get(agent_id)
-        .map(|handle| handle.commands.clone());
+    let commands = match live_session(&inner, agent_id).await {
+        LiveSession::Open(commands) => Some(commands),
+        _ if record.archived_at.as_option().is_some() => None,
+        _ => {
+            return Err(format!(
+                "Agent session stopped before applying config: {agent_id}"
+            ));
+        }
+    };
     // Upstream checks `activeForegroundTurnId`, which is set when a turn is dispatched; the
     // record turns `running` at that point, before Claude reports the turn started.
     let in_turn = record.last_status == paseo_core::agent_storage::AgentStatus::Running

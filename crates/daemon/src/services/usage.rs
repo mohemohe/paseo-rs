@@ -4,16 +4,17 @@
 //! `fetchUsage`, window mapping, 429 waits) and the host's
 //! `UsageSourceRegistry` (`fetchId`, `freshFor`, `scheduledBackoff`, the
 //! transient-backoff grace and `lastSuccessful` history), for the daemon-wide
-//! (global) scope and the local Claude Code login only.
+//! and session scopes sharing the local Claude Code login.
 //!
 //! The login and the HTTP calls go through [`ClaudeUsageBackend`], so tests
 //! inject a fake and never read real credentials or reach the network.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use paseo_agent::ObservedUsageWindow;
 use paseo_core::config::read_persisted_config;
 use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::{
@@ -24,10 +25,10 @@ use paseo_protocol::{
     UsageWindow,
 };
 use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use super::events::EventSources;
-use crate::integrations::{ClaudeCredentials, ClaudeUsageBackend, sha256_hex};
+use crate::integrations::{ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, sha256_hex};
 use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
 use crate::services::workspace::iso8601_to_unix_ms;
 
@@ -73,7 +74,42 @@ struct UsageState {
     successful: HashMap<String, UsageLastSuccessful>,
     failures: HashMap<String, u32>,
     backoff: HashMap<String, Backoff>,
+    profiles: VecDeque<CachedProfile>,
+    known: HashMap<String, Profile>,
+    reports: HashMap<String, Arc<Login>>,
+    active_report: Option<String>,
     waits: HashMap<String, LoginWait>,
+}
+
+impl UsageState {
+    // Observations can change the cached entry during grace. Only the backoff
+    // deadlines identify the timer; use the latest successful windows.
+    fn promote_due(
+        &mut self,
+        key: &str,
+        now: i64,
+        timer: Option<(i64, i64)>,
+    ) -> Option<UsageReportEntry> {
+        let backoff = self.backoff.get(key)?;
+        let deadline = backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS;
+        if now < deadline
+            || now >= backoff.retry_at_ms
+            || timer.is_some_and(|expected| expected != (deadline, backoff.retry_at_ms))
+        {
+            return None;
+        }
+        let cached = self.cache.get_mut(key)?;
+        cached.entry.refresh_deferred.as_ref()?;
+        cached.entry = failed_entry(
+            &cached.entry.id,
+            &cached.entry.account,
+            iso8601_utc_from_unix_ms(now),
+            backoff.report.clone(),
+            self.successful.get(key).cloned(),
+        );
+        cached.stale_at_ms = backoff.retry_at_ms;
+        Some(cached.entry.clone())
+    }
 }
 
 struct UsageInner {
@@ -82,6 +118,7 @@ struct UsageInner {
     events: Arc<EventSources>,
     state: Mutex<UsageState>,
     fetch_lock: AsyncMutex<()>,
+    observations: OnceLock<mpsc::UnboundedSender<Vec<ObservedUsageWindow>>>,
 }
 
 #[derive(Clone)]
@@ -89,12 +126,27 @@ pub(crate) struct UsageService {
     inner: Arc<UsageInner>,
 }
 
-/// One discovered login (upstream `UsageAccount` + its credentials).
+const ACCOUNT_CHANGED: &str =
+    "This Claude login now belongs to a different account. Refresh the usage list.";
+const PROFILE_TTL_MS: i64 = 24 * 60 * 60_000;
+
+fn local_key(credentials: &ClaudeCredentials) -> Option<String> {
+    Some(format!(
+        "{}.{}",
+        credentials.account_uuid.as_ref()?,
+        credentials.organization_uuid.as_ref()?
+    ))
+}
+
+/// Known reports retain only the locator hash and identity evidence.
 struct Login {
+    account: UsageAccount,
+    plan: Option<String>,
     id: String,
     cache_key: String,
     login_key: String,
-    credentials: ClaudeCredentials,
+    identity: Option<String>,
+    token_hash: String,
 }
 
 impl UsageService {
@@ -110,6 +162,7 @@ impl UsageService {
                 events,
                 state: Mutex::new(UsageState::default()),
                 fetch_lock: AsyncMutex::new(()),
+                observations: OnceLock::new(),
             }),
         }
     }
@@ -130,15 +183,10 @@ impl UsageService {
 
     /// Upstream `listUsageReports`: every report the request selects, each
     /// passed to `on_report` as it resolves. `Err` is the response's `error`.
-    ///
-    /// `agent` is the request's `agentId` and whether that agent is live.
-    /// Upstream rejects an unknown agent and reports a live one's
-    /// session-scoped logins (`listAgentReports`); session scopes are not
-    /// modelled here, so a live agent gets no reports rather than the host's.
     pub(crate) async fn list_reports(
         &self,
         report_ids: Option<&[String]>,
-        agent: Option<(&str, bool)>,
+        agent: Option<(&super::agent::AgentService, &str)>,
         force_refresh: bool,
         mut on_report: impl FnMut(UsageReportEntry),
     ) -> Result<(), String> {
@@ -148,35 +196,128 @@ impl UsageService {
         if agent.is_some() && report_ids.is_some() {
             return Err("agentId and reportIds cannot be combined".to_owned());
         }
-        if let Some((agent_id, live)) = agent {
-            return if live {
-                Ok(())
-            } else {
-                Err(format!("Unknown agent: {agent_id}"))
+        let session = if let Some((agents, id)) = agent {
+            let Some(generation) = agents.usage_session(id).await? else {
+                return Ok(());
             };
+            Some((agents, id, generation))
+        } else {
+            None
+        };
+        let _guard = self.inner.fetch_lock.lock().await;
+        if let Some(ids) = report_ids {
+            let mut seen = std::collections::HashSet::new();
+            for id in ids.iter().filter(|id| seen.insert(*id)) {
+                let login = self.state().reports.get(id).cloned();
+                if let Some(login) = login {
+                    on_report(self.fetch_entry(&login, force_refresh, None).await);
+                }
+            }
+            return Ok(());
         }
-        let backend = self.inner.backend.clone();
-        let credentials = tokio::task::spawn_blocking(move || backend.read_credentials())
-            .await
-            .ok()
-            .flatten();
-        let Some(credentials) = credentials else {
+        let Some(credentials) = self.read_credentials().await else {
+            let mut state = self.state();
+            state.active_report = None;
+            state.reports.clear();
             return Ok(());
         };
-        let login = discover_login(credentials, unix_time_ms());
-        if let Some(ids) = report_ids
-            && !ids.iter().any(|id| id == &login.id)
+        let (login, mismatch) = self.discover_login(&credentials).await;
+        let login = Arc::new(login);
+        if let Some((agents, id, generation)) = session
+            && agents.usage_session(id).await.ok().flatten() != Some(generation)
         {
             return Ok(());
         }
-        let entry = self.fetch_entry(&login, force_refresh).await;
-        on_report(entry);
+        {
+            let mut state = self.state();
+            state.active_report = (!mismatch).then(|| login.id.clone());
+            state.reports.insert(login.id.clone(), login.clone());
+        }
+        on_report(
+            self.fetch_entry(
+                &login,
+                force_refresh || mismatch,
+                Some((credentials, mismatch)),
+            )
+            .await,
+        );
         Ok(())
     }
 
-    /// Upstream `fetchId` for one login.
-    async fn fetch_entry(&self, login: &Login, force_refresh: bool) -> UsageReportEntry {
+    async fn read_credentials(&self) -> Option<ClaudeCredentials> {
+        let backend = self.inner.backend.clone();
+        tokio::task::spawn_blocking(move || backend.read_credentials())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    // One FIFO consumer can wait for a refresh without blocking the agent monitor.
+    pub(crate) fn enqueue_observation(&self, windows: &[ObservedUsageWindow]) {
+        let sender = self.inner.observations.get_or_init(|| {
+            let (sender, mut receiver) = mpsc::unbounded_channel::<Vec<ObservedUsageWindow>>();
+            let service = Arc::downgrade(&self.inner);
+            tokio::spawn(async move {
+                while let Some(windows) = receiver.recv().await {
+                    let Some(inner) = service.upgrade() else {
+                        break;
+                    };
+                    UsageService { inner }.observe_usage(&windows).await;
+                }
+            });
+            sender
+        });
+        let _ = sender.send(windows.to_vec());
+    }
+
+    /// Verify the daemon-scoped session offline, without consulting locator history.
+    async fn observe_usage(&self, windows: &[ObservedUsageWindow]) {
+        if windows.is_empty() || !self.is_enabled() {
+            return;
+        }
         let _guard = self.inner.fetch_lock.lock().await;
+        if self.state().active_report.is_none() {
+            return;
+        }
+        let Some(credentials) = self.read_credentials().await else {
+            return;
+        };
+        let changed = {
+            let mut state = self.state();
+            let Some(id) = state.active_report.as_ref() else {
+                return;
+            };
+            let Some(login) = state.reports.get(id).cloned() else {
+                return;
+            };
+            if !login.matches_observation(&credentials, &state, unix_time_ms()) {
+                return;
+            }
+            let key = &login.cache_key;
+            let now = unix_time_ms();
+            state.promote_due(key, now, None);
+            let Some(cached) = state.cache.get_mut(key) else {
+                return;
+            };
+            let Some(success) =
+                merge_observation(&mut cached.entry, windows, iso8601_utc_from_unix_ms(now))
+            else {
+                return;
+            };
+            let entry = cached.entry.clone();
+            state.successful.insert(key.clone(), success);
+            entry
+        };
+        self.announce(&changed).await;
+    }
+
+    /// Upstream `fetchId` for one login.
+    async fn fetch_entry(
+        &self,
+        login: &Login,
+        force_refresh: bool,
+        discovered: Option<(ClaudeCredentials, bool)>,
+    ) -> UsageReportEntry {
         let now = unix_time_ms();
         {
             let mut state = self.state();
@@ -184,7 +325,14 @@ impl UsageService {
                 && let Some(cached) = state.cache.get(&login.cache_key)
                 && now < cached.stale_at_ms
             {
-                return cached.entry.clone();
+                let mut entry = cached.entry.clone();
+                entry.account = login.account.clone();
+                if let UsageEntryReport::Available(report) = &mut entry.report
+                    && login.plan.is_some()
+                {
+                    report.plan_label.clone_from(&login.plan);
+                }
+                return entry;
             }
             if !force_refresh
                 && let Some(backoff) = state.backoff.get(&login.cache_key)
@@ -194,6 +342,7 @@ impl UsageService {
                 let retry_at_ms = backoff.retry_at_ms;
                 let promoted = failed_entry(
                     &login.id,
+                    &login.account,
                     iso8601_utc_from_unix_ms(now),
                     backoff.report.clone(),
                     state.successful.get(&login.cache_key).cloned(),
@@ -210,7 +359,24 @@ impl UsageService {
         }
 
         let fetched_at = iso8601_utc_from_unix_ms(unix_time_ms());
-        let report = self.fetch_usage(login).await;
+        let report = match discovered {
+            Some((_, true)) => Err(ACCOUNT_CHANGED),
+            Some((credentials, false)) => Ok(self.fetch_usage(login, &credentials).await),
+            None => self.refresh_login(login).await,
+        };
+        // Login validation belongs to this request, not the account's usage history.
+        let report = match report {
+            Ok(report) => report,
+            Err(message) => {
+                return failed_entry(
+                    &login.id,
+                    &login.account,
+                    fetched_at,
+                    error_report(message.into()),
+                    self.state().successful.get(&login.cache_key).cloned(),
+                );
+            }
+        };
         let completed_ms = unix_time_ms();
         let completed_at = iso8601_utc_from_unix_ms(completed_ms);
 
@@ -242,15 +408,22 @@ impl UsageService {
                 }),
                 ..base_entry(
                     &login.id,
+                    &login.account,
                     fetched_at,
                     UsageEntryReport::Available(prior.report.report),
                 )
             },
             None if matches!(report, UsageEntryReport::Available(_)) => UsageReportEntry {
                 successful_at: Some(completed_at.clone()),
-                ..base_entry(&login.id, fetched_at, report.clone())
+                ..base_entry(&login.id, &login.account, fetched_at, report.clone())
             },
-            None => failed_entry(&login.id, fetched_at, report.clone(), prior_successful),
+            None => failed_entry(
+                &login.id,
+                &login.account,
+                fetched_at,
+                report.clone(),
+                prior_successful,
+            ),
         };
 
         if !transient && let UsageEntryReport::Available(available) = &report {
@@ -293,17 +466,19 @@ impl UsageService {
                 stale_at_ms,
             },
         );
-        let grace_ends_at = transient
-            .then(|| {
-                state
-                    .backoff
-                    .get(&login.cache_key)
-                    .map(|backoff| backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS)
-            })
-            .flatten();
+        let timer = state
+            .backoff
+            .get(&login.cache_key)
+            .filter(|_| transient)
+            .map(|backoff| {
+                (
+                    backoff.started_at_ms + TRANSIENT_BACKOFF_GRACE_MS,
+                    backoff.retry_at_ms,
+                )
+            });
         drop(state);
-        if let Some(grace_ends_at) = grace_ends_at {
-            self.schedule_grace_promotion(login.cache_key.clone(), entry.clone(), grace_ends_at);
+        if let Some((deadline, retry)) = timer {
+            self.schedule_grace_promotion(login.cache_key.clone(), deadline, retry);
         }
         entry
     }
@@ -311,7 +486,7 @@ impl UsageService {
     /// Upstream `syncBackoffTimer`: a deferred report that is still cached when
     /// the grace window ends turns into the error it stands for, announced to
     /// `status.usage_report_changed` subscribers.
-    fn schedule_grace_promotion(&self, cache_key: String, deferred: UsageReportEntry, at_ms: i64) {
+    fn schedule_grace_promotion(&self, cache_key: String, at_ms: i64, retry_ms: i64) {
         let service = Arc::downgrade(&self.inner);
         let delay = Duration::from_millis(u64::try_from(at_ms - unix_time_ms()).unwrap_or(0));
         tokio::spawn(async move {
@@ -320,37 +495,11 @@ impl UsageService {
                 return;
             };
             let service = UsageService { inner };
-            let promoted = {
-                let mut state = service.state();
-                let now = unix_time_ms();
-                let Some(cached) = state.cache.get(&cache_key) else {
-                    return;
-                };
-                if cached.entry != deferred {
-                    return;
-                }
-                let Some(backoff) = state.backoff.get(&cache_key) else {
-                    return;
-                };
-                if now >= backoff.retry_at_ms {
-                    return;
-                }
-                let retry_at_ms = backoff.retry_at_ms;
-                let promoted = failed_entry(
-                    &deferred.id,
-                    iso8601_utc_from_unix_ms(now),
-                    backoff.report.clone(),
-                    state.successful.get(&cache_key).cloned(),
-                );
-                state.cache.insert(
-                    cache_key,
-                    CachedEntry {
-                        entry: promoted.clone(),
-                        stale_at_ms: retry_at_ms,
-                    },
-                );
-                promoted
-            };
+            let promoted =
+                service
+                    .state()
+                    .promote_due(&cache_key, unix_time_ms(), Some((at_ms, retry_ms)));
+            let Some(promoted) = promoted else { return };
             service.announce(&promoted).await;
         });
     }
@@ -366,9 +515,41 @@ impl UsageService {
             .await;
     }
 
+    async fn refresh_login(&self, login: &Login) -> Result<UsageEntryReport, &'static str> {
+        let Some(credentials) = self.read_credentials().await else {
+            return Err("Claude login store no longer exists");
+        };
+        if sha256_hex(canonical_json(&credentials.route).as_bytes()) != login.login_key {
+            return Err(ACCOUNT_CHANGED);
+        }
+        let now = unix_time_ms();
+        if credentials.expires_at_ms.is_none_or(|at| at > now)
+            && let Some(expected) = &login.identity
+        {
+            let local = local_key(&credentials);
+            if local.as_ref().is_some_and(|key| key != expected) {
+                return Err(ACCOUNT_CHANGED);
+            }
+            let profile = self
+                .read_profile(&login.login_key, &credentials.access_token, now)
+                .await;
+            if profile.as_ref().is_some_and(|p| &p.key != expected)
+                || (local.is_none()
+                    && profile.is_none()
+                    && sha256_hex(credentials.access_token.as_bytes()) != login.token_hash)
+            {
+                return Err(ACCOUNT_CHANGED);
+            }
+        }
+        Ok(self.fetch_usage(login, &credentials).await)
+    }
+
     /// Upstream `fetchUsage` for a Claude login.
-    async fn fetch_usage(&self, login: &Login) -> UsageEntryReport {
-        let credentials = &login.credentials;
+    async fn fetch_usage(
+        &self,
+        login: &Login,
+        credentials: &ClaudeCredentials,
+    ) -> UsageEntryReport {
         let now = unix_time_ms();
         if let Some(expires_at) = credentials.expires_at_ms
             && expires_at <= now
@@ -380,28 +561,13 @@ impl UsageService {
                 },
             };
         }
-        if let Some(wait) = self.state().waits.get(&login.login_key)
-            && wait.until_ms > now
-        {
-            return rate_limited(wait.until_ms);
-        }
-        let backend = self.inner.backend.clone();
-        let token = credentials.access_token.clone();
-        let response = tokio::task::spawn_blocking(move || backend.fetch("usage", &token))
+        let response = match self
+            .fetch_oauth("usage", &login.login_key, &credentials.access_token)
             .await
-            .unwrap_or_else(|error| Err(error.to_string()));
-        let response = match response {
+        {
             Ok(response) => response,
-            Err(error) => return error_report(error),
+            Err(report) => return report,
         };
-        if response.status == 429 {
-            let until = self.record_rate_limit(
-                &login.login_key,
-                response.retry_after.as_deref(),
-                unix_time_ms(),
-            );
-            return rate_limited(until);
-        }
         if response.status == 401 || response.status == 403 {
             return UsageEntryReport::Unavailable {
                 problem: UsageProblem::Rejected {
@@ -422,10 +588,12 @@ impl UsageService {
         };
         match parse_usage_response(&body) {
             Ok(usage) => UsageEntryReport::Available(AvailableUsageReport {
-                plan_label: build_claude_plan(
-                    credentials.subscription_type.as_deref(),
-                    credentials.rate_limit_tier.as_deref(),
-                ),
+                plan_label: login.plan.clone().or_else(|| {
+                    build_claude_plan(
+                        credentials.subscription_type.as_deref(),
+                        credentials.rate_limit_tier.as_deref(),
+                    )
+                }),
                 observed_at: None,
                 windows: usage_windows(&usage),
                 balances: Some(extra_usage_balances(usage.extra_usage.as_ref())),
@@ -435,8 +603,35 @@ impl UsageService {
         }
     }
 
-    /// Upstream `recordRateLimit` (without jitter): the time the login may
-    /// call the OAuth API again.
+    async fn fetch_oauth(
+        &self,
+        path: &'static str,
+        login: &str,
+        token: &str,
+    ) -> Result<ClaudeHttpResponse, UsageEntryReport> {
+        let now = unix_time_ms();
+        if let Some(wait) = self.state().waits.get(login)
+            && wait.until_ms > now
+        {
+            return Err(rate_limited(wait.until_ms));
+        }
+        let backend = self.inner.backend.clone();
+        let token = token.to_owned();
+        let response = tokio::task::spawn_blocking(move || backend.fetch(path, &token))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return Err(error_report(error)),
+        };
+        if response.status == 429 {
+            let until =
+                self.record_rate_limit(login, response.retry_after.as_deref(), unix_time_ms());
+            return Err(rate_limited(until));
+        }
+        Ok(response)
+    }
+
     fn record_rate_limit(&self, login: &str, retry_after: Option<&str>, now: i64) -> i64 {
         let mut state = self.state();
         let strikes = state
@@ -445,11 +640,8 @@ impl UsageService {
             .map_or(0, |wait| wait.strikes)
             .saturating_add(1)
             .min(RATE_LIMIT_WAIT_FLOOR_MS.len());
-        let floor = RATE_LIMIT_WAIT_FLOOR_MS[strikes - 1];
-        let wait = floor
-            .max(retry_after_ms(retry_after, now))
-            .min(RATE_LIMIT_MAX_WAIT_MS);
-        let until_ms = now + wait;
+        let sample = f64::from(uuid::Uuid::new_v4().as_fields().0) / f64::from(u32::MAX);
+        let until_ms = now + rate_limit_delay(strikes, retry_after_ms(retry_after, now), sample);
         state
             .waits
             .insert(login.to_owned(), LoginWait { until_ms, strikes });
@@ -468,6 +660,13 @@ impl UsageService {
             state.waits.remove(login);
         }
     }
+}
+
+fn rate_limit_delay(strikes: usize, retry_ms: i64, sample: f64) -> i64 {
+    let floor = RATE_LIMIT_WAIT_FLOOR_MS[strikes.clamp(1, RATE_LIMIT_WAIT_FLOOR_MS.len()) - 1];
+    let base = retry_ms.clamp(floor, RATE_LIMIT_MAX_WAIT_MS);
+    let jitter = ((base as f64 * 0.2).min(120_000.0) * sample.clamp(0.0, 1.0)).round() as i64;
+    (base + jitter).min(RATE_LIMIT_MAX_WAIT_MS)
 }
 
 fn iso(ms: i64) -> IsoDateTimeString {
@@ -528,30 +727,211 @@ fn parse_http_date_ms(value: &str) -> Option<i64> {
     iso8601_to_unix_ms(&format!("{year:04}-{month:02}-{day:02}T{time}Z"))
 }
 
-/// Upstream `discover` for the local login: identified by its account and
-/// organization when the credentials carry them, otherwise by its locator.
-fn discover_login(credentials: ClaudeCredentials, now: i64) -> Login {
-    let fallback_key = sha256_hex(credentials.route.as_bytes());
-    let expired = credentials
-        .expires_at_ms
-        .is_some_and(|expires_at| expires_at <= now);
-    let local_key = match (&credentials.account_uuid, &credentials.organization_uuid) {
-        (Some(account), Some(organization)) if !expired => {
-            Some(format!("{account}.{organization}"))
+#[derive(Clone)]
+struct Profile {
+    key: String,
+    label: Option<String>,
+    plan: Option<String>,
+}
+
+struct CachedProfile {
+    token_hash: String,
+    at: i64,
+    profile: Profile,
+}
+
+fn parse_profile(body: &str) -> Option<Profile> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    let account = &body["account"];
+    let org = &body["organization"];
+    let uuid = account["uuid"].as_str().filter(|s| !s.is_empty())?;
+    let organization = org["uuid"].as_str().filter(|s| !s.is_empty())?;
+    Some(Profile {
+        key: format!("{uuid}.{organization}"),
+        label: account["email"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        plan: build_claude_plan(
+            org["organization_type"]
+                .as_str()
+                .and_then(|s| s.trim().strip_prefix("claude_")),
+            org["rate_limit_tier"].as_str(),
+        ),
+    })
+}
+
+impl UsageService {
+    async fn read_profile(&self, login: &str, token: &str, now: i64) -> Option<Profile> {
+        const LIMIT: usize = 128;
+        let token_hash = sha256_hex(token.as_bytes());
+        {
+            let mut state = self.state();
+            state
+                .profiles
+                .retain(|entry| now - entry.at < PROFILE_TTL_MS);
+            if let Some(entry) = state
+                .profiles
+                .iter()
+                .find(|entry| entry.token_hash == token_hash)
+            {
+                return Some(entry.profile.clone());
+            }
         }
-        _ => None,
-    };
-    let key = local_key.clone().unwrap_or(fallback_key);
-    let id = format!("{SOURCE_ID}:{key}");
-    // Upstream `loginKey`: the locator with sorted keys.
-    let login_key = sha256_hex(canonical_json(&credentials.route).as_bytes());
-    let cache_key = format!("{id}:{}", sha256_hex(credentials.route.as_bytes()));
-    Login {
-        id,
-        cache_key,
-        login_key,
-        credentials,
+        let response = self.fetch_oauth("profile", login, token).await.ok()?;
+        if !(200..300).contains(&response.status) {
+            return None;
+        }
+        let profile = parse_profile(&response.body)?;
+        let mut state = self.state();
+        if state.profiles.len() >= LIMIT {
+            state.profiles.pop_front();
+        }
+        state.profiles.push_back(CachedProfile {
+            token_hash,
+            at: now,
+            profile: profile.clone(),
+        });
+        Some(profile)
     }
+
+    async fn discover_login(&self, credentials: &ClaudeCredentials) -> (Login, bool) {
+        let login_key = sha256_hex(canonical_json(&credentials.route).as_bytes());
+        let now = unix_time_ms();
+        let expired = credentials.expires_at_ms.is_some_and(|at| at <= now);
+        let (local, profile) = if expired {
+            (None, None)
+        } else {
+            (
+                local_key(credentials),
+                self.read_profile(&login_key, &credentials.access_token, now)
+                    .await,
+            )
+        };
+        let matches_local = |p: &Profile| local.as_ref().is_none_or(|key| key == &p.key);
+        let mut state = self.state();
+        let mismatch = profile.as_ref().is_some_and(|p| !matches_local(p));
+        let identity = if expired {
+            None
+        } else {
+            profile
+                .filter(matches_local)
+                .or_else(|| {
+                    state
+                        .known
+                        .get(&login_key)
+                        .filter(|p| matches_local(p))
+                        .cloned()
+                })
+                .or_else(|| {
+                    local.map(|key| Profile {
+                        key,
+                        label: None,
+                        plan: None,
+                    })
+                })
+        };
+        let locator = sha256_hex(credentials.route.as_bytes());
+        let mut account = UsageAccount::default();
+        let mut plan = None;
+        let expected = identity.as_ref().map(|p| p.key.clone());
+        let key = if let Some(identity) = identity {
+            state.known.insert(login_key.clone(), identity.clone());
+            account.label = identity.label;
+            plan = identity.plan;
+            identity.key
+        } else {
+            locator.clone()
+        };
+        let id = format!("{SOURCE_ID}:{key}");
+        (
+            Login {
+                cache_key: format!("{id}:{locator}"),
+                id,
+                login_key,
+                identity: expected,
+                token_hash: sha256_hex(credentials.access_token.as_bytes()),
+                account,
+                plan,
+            },
+            mismatch,
+        )
+    }
+}
+
+impl Login {
+    fn matches_observation(
+        &self,
+        credentials: &ClaudeCredentials,
+        state: &UsageState,
+        now: i64,
+    ) -> bool {
+        if credentials.expires_at_ms.is_some_and(|at| at <= now) {
+            return false;
+        }
+        let hash = sha256_hex(credentials.access_token.as_bytes());
+        let local = local_key(credentials);
+        let profile = state
+            .profiles
+            .iter()
+            .find(|p| p.token_hash == hash && now - p.at < PROFILE_TTL_MS);
+        match &self.identity {
+            Some(expected) => {
+                (local.is_some() || profile.is_some())
+                    && local.as_ref().is_none_or(|key| key == expected)
+                    && profile.is_none_or(|p| &p.profile.key == expected)
+            }
+            None => {
+                hash == self.token_hash
+                    && sha256_hex(canonical_json(&credentials.route).as_bytes()) == self.login_key
+            }
+        }
+    }
+}
+
+fn merge_observation(
+    entry: &mut UsageReportEntry,
+    windows: &[ObservedUsageWindow],
+    at: String,
+) -> Option<UsageLastSuccessful> {
+    let report = match &mut entry.report {
+        UsageEntryReport::Available(report) => report,
+        UsageEntryReport::Error(_) => &mut entry.last_successful.as_mut()?.report.report,
+        _ => return None,
+    };
+    let mut matched = false;
+    for window in &mut report.windows {
+        let Some(update) = windows.iter().find(|update| update.id == window.id) else {
+            continue;
+        };
+        matched = true;
+        window.used_pct = OptionalNullable::Value(update.used_pct);
+        window.remaining_pct = OptionalNullable::Value((100.0 - update.used_pct).max(0.0));
+        window.tone = Some(tone_from_used_pct(Some(update.used_pct)));
+        if let Some(ms) = update.resets_at_ms {
+            window.resets_at = OptionalNullable::Value(iso8601_utc_from_unix_ms(ms));
+        }
+        window.runs_out_at = OptionalNullable::Missing;
+        window.shortfall_pct = OptionalNullable::Missing;
+    }
+    if !matched {
+        return None;
+    }
+    report.observed_at = None;
+    let success = UsageLastSuccessful {
+        fetched_at: at.clone(),
+        report: TaggedAvailableUsageReport {
+            status: Default::default(),
+            report: report.clone(),
+        },
+    };
+    entry.fetched_at.clone_from(&at);
+    if matches!(entry.report, UsageEntryReport::Available(_)) {
+        entry.successful_at = Some(at);
+    } else {
+        entry.last_successful = Some(success.clone());
+    }
+    Some(success)
 }
 
 fn canonical_json(route: &str) -> String {
@@ -561,10 +941,15 @@ fn canonical_json(route: &str) -> String {
     }
 }
 
-fn base_entry(id: &str, fetched_at: String, report: UsageEntryReport) -> UsageReportEntry {
+fn base_entry(
+    id: &str,
+    account: &UsageAccount,
+    fetched_at: String,
+    report: UsageEntryReport,
+) -> UsageReportEntry {
     UsageReportEntry {
         id: id.to_owned(),
-        account: UsageAccount::default(),
+        account: account.clone(),
         fetched_at,
         source_id: SOURCE_ID.to_owned(),
         source_label: SOURCE_LABEL.to_owned(),
@@ -583,6 +968,7 @@ fn base_entry(id: &str, fetched_at: String, report: UsageEntryReport) -> UsageRe
 /// failure as `report` and in `loginErrors`, plus the last success.
 fn failed_entry(
     id: &str,
+    account: &UsageAccount,
     fetched_at: String,
     report: UsageEntryReport,
     last_successful: Option<UsageLastSuccessful>,
@@ -602,7 +988,7 @@ fn failed_entry(
                 report,
             }]
         }),
-        ..base_entry(id, fetched_at, report)
+        ..base_entry(id, account, fetched_at, report)
     }
 }
 
@@ -1065,6 +1451,208 @@ fn extra_usage_details(extra: Option<&ExtraUsage>) -> Vec<UsageDetail> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn observations_require_current_identity_evidence() {
+        let mut state = UsageState::default();
+        let mut credentials = ClaudeCredentials {
+            route: "{}".into(),
+            access_token: "a".into(),
+            expires_at_ms: None,
+            subscription_type: None,
+            rate_limit_tier: None,
+            account_uuid: Some("acct".into()),
+            organization_uuid: Some("org".into()),
+        };
+        let mut login = Login {
+            identity: Some("acct.org".into()),
+            token_hash: sha256_hex(b"a"),
+            login_key: sha256_hex(b"{}"),
+            account: UsageAccount::default(),
+            plan: None,
+            id: "claude:acct.org".into(),
+            cache_key: String::new(),
+        };
+        assert!(login.matches_observation(&credentials, &state, 0));
+        credentials.access_token = "b".into();
+        credentials.account_uuid = Some("other".into());
+        assert!(!login.matches_observation(&credentials, &state, 0));
+        credentials.account_uuid = None;
+        assert!(!login.matches_observation(&credentials, &state, 0));
+        state.profiles.push_back(CachedProfile {
+            token_hash: sha256_hex(b"b"),
+            at: 0,
+            profile: Profile {
+                key: "acct.org".into(),
+                label: None,
+                plan: None,
+            },
+        });
+        assert!(login.matches_observation(&credentials, &state, 0));
+        assert!(!login.matches_observation(&credentials, &state, PROFILE_TTL_MS));
+        login.identity = None;
+        assert!(!login.matches_observation(&credentials, &state, 0));
+        credentials.access_token = "a".into();
+        assert!(login.matches_observation(&credentials, &state, 0));
+        credentials.route = "[]".into();
+        assert!(!login.matches_observation(&credentials, &state, 0));
+    }
+
+    #[test]
+    fn observations_merge_only_matching_windows_and_preserve_failure() {
+        let mut window = window_from_used_pct(
+            "five_hour".into(),
+            "Session".into(),
+            None,
+            true,
+            Some(20.),
+            None,
+            None,
+        );
+        window.runs_out_at = OptionalNullable::Value("old".into());
+        window.shortfall_pct = OptionalNullable::Value(10.);
+        let mut weekly = window.clone();
+        weekly.id = "weekly".into();
+        let mut entry = base_entry(
+            "id",
+            &UsageAccount::default(),
+            "old".into(),
+            UsageEntryReport::Available(AvailableUsageReport {
+                plan_label: None,
+                observed_at: Some("old".into()),
+                windows: vec![window, weekly.clone()],
+                balances: Some(vec![]),
+                details: None,
+            }),
+        );
+        let mut update = ObservedUsageWindow {
+            id: "missing",
+            used_pct: 95.,
+            resets_at_ms: Some(0),
+        };
+        let prior = entry.clone();
+        assert!(
+            merge_observation(&mut entry, std::slice::from_ref(&update), "now".into()).is_none()
+        );
+        assert_eq!(entry, prior);
+        update.id = "five_hour";
+        let success =
+            merge_observation(&mut entry, std::slice::from_ref(&update), "now".into()).unwrap();
+        assert_eq!(entry.successful_at.as_deref(), Some("now"));
+        let report = &success.report.report;
+        assert_eq!(report.observed_at, None);
+        assert_eq!(report.balances, Some(vec![]));
+        assert_eq!(report.windows[1], weekly);
+        let first = &report.windows[0];
+        assert_eq!(first.tone, Some(UsageTone::Danger));
+        assert_eq!(first.remaining_pct, OptionalNullable::Value(5.));
+        assert_eq!(first.runs_out_at, OptionalNullable::Missing);
+        assert_eq!(first.shortfall_pct, OptionalNullable::Missing);
+        let failure = error_report("temporary".into());
+        let mut failed = failed_entry(
+            "id",
+            &UsageAccount::default(),
+            "now".into(),
+            failure.clone(),
+            Some(success),
+        );
+        update.used_pct = 50.;
+        update.resets_at_ms = None;
+        let next = merge_observation(&mut failed, &[update], "later".into()).unwrap();
+        assert_eq!(failed.report, failure);
+        assert_eq!(failed.fetched_at, "later");
+        assert_eq!(
+            next.report.report.windows[0].resets_at,
+            OptionalNullable::Value("1970-01-01T00:00:00.000Z".into())
+        );
+        assert_eq!(
+            next.report.report.windows[0].used_pct,
+            OptionalNullable::Value(50.)
+        );
+        assert_eq!(failed.last_successful, Some(next));
+    }
+
+    #[test]
+    fn deferred_observation_survives_grace_promotion() {
+        let mut state = UsageState::default();
+        let deadline = TRANSIENT_BACKOFF_GRACE_MS;
+        let retry = deadline + 1000;
+        let mut entry = base_entry(
+            "id",
+            &UsageAccount::default(),
+            "old".into(),
+            UsageEntryReport::Available(AvailableUsageReport {
+                plan_label: None,
+                observed_at: None,
+                windows: vec![window_from_used_pct(
+                    "weekly".into(),
+                    "Weekly".into(),
+                    None,
+                    true,
+                    Some(20.),
+                    None,
+                    None,
+                )],
+                balances: None,
+                details: None,
+            }),
+        );
+        entry.refresh_deferred = Some(UsageRefreshDeferred {
+            reason: "wait".into(),
+            retry_at: iso(retry),
+        });
+        state.backoff.insert(
+            "id".into(),
+            Backoff {
+                started_at_ms: 0,
+                retry_at_ms: retry,
+                report: error_report("wait".into()),
+            },
+        );
+        let observed = merge_observation(
+            &mut entry,
+            &[ObservedUsageWindow {
+                id: "weekly",
+                used_pct: 45.,
+                resets_at_ms: None,
+            }],
+            "later".into(),
+        )
+        .unwrap();
+        state.successful.insert("id".into(), observed.clone());
+        state.cache.insert(
+            "id".into(),
+            CachedEntry {
+                entry,
+                stale_at_ms: deadline,
+            },
+        );
+        assert!(state.promote_due("id", deadline - 1, None).is_none());
+        assert!(
+            state
+                .promote_due("id", deadline, Some((deadline, retry - 1)))
+                .is_none()
+        );
+        let promoted = state
+            .promote_due("id", deadline, Some((deadline, retry)))
+            .unwrap();
+        assert_eq!(promoted.last_successful, Some(observed));
+        assert!(matches!(promoted.report, UsageEntryReport::Error(_)));
+        assert!(state.promote_due("id", deadline, None).is_none());
+    }
+
+    #[test]
+    fn rate_limit_delay_bounds() {
+        for (strike, floor) in [(1, 300_000), (2, 900_000), (3, 1_800_000), (4, 3_600_000)] {
+            assert_eq!(rate_limit_delay(strike, 0, 0.0), floor);
+        }
+        assert_eq!(rate_limit_delay(1, 0, 1.0), 360_000);
+        assert_eq!(rate_limit_delay(1, 400_003, 1.0), 480_004);
+        assert_eq!(rate_limit_delay(2, 0, 2.0), 1_020_000);
+        assert_eq!(rate_limit_delay(1, 700_000, -1.0), 700_000);
+        assert_eq!(rate_limit_delay(1, 3_550_000, 1.0), 3_600_000);
+        assert_eq!(rate_limit_delay(5, i64::MAX, 0.0), 3_600_000);
+    }
 
     #[test]
     fn plan_labels_follow_upstream() {

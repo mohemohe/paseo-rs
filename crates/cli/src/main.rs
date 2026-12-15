@@ -70,6 +70,7 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
         Some(("permit", m)) => commands::permit::run(m, global).await,
         Some(("provider", m)) => commands::provider::run(m, global).await,
+        Some(("usage", m)) => commands::usage::run(m, global).await,
         Some(("plugin", submatches)) => commands::plugin::run(submatches, global).await,
         Some(("project", submatches)) => commands::project::run(submatches, global).await,
         Some(("workspace", submatches)) => commands::workspace::run(submatches, global).await,

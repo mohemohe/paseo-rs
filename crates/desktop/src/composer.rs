@@ -29,6 +29,7 @@ use paseo_protocol::{
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
 use crate::bridge::{BranchQuery, BranchReply, BridgeCommand};
+use crate::provider_catalog_cache::Key as CatalogKey;
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, ShellMenu, State,
     TimelineKind, VisibleError, WorkspaceTab, WorkspaceTabSlot, select_agent,
@@ -203,7 +204,7 @@ impl std::fmt::Debug for ForkSetup {
 }
 
 /// A permission mode (`AgentMode`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModeChoice {
     pub id: String,
     pub label: String,
@@ -239,14 +240,14 @@ impl ContextUsage {
 }
 
 /// An effort (thinking) option of a model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ThinkingChoice {
     pub id: String,
     pub label: String,
 }
 
 /// A model of the providers snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelChoice {
     pub id: String,
     pub label: String,
@@ -258,7 +259,7 @@ pub struct ModelChoice {
 }
 
 /// One provider's entry of the providers snapshot.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderCatalog {
     pub provider: String,
     /// The provider's display name (`label`), the model menu's group header.
@@ -272,6 +273,10 @@ pub struct ProviderCatalog {
     pub error: Option<String>,
     /// Mode discovery can fail independently of a usable model list.
     pub mode_error: Option<String>,
+    // Preserve the v1 single-provider cache format. Only the stored first entry
+    // carries the remaining providers, in snapshot order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) additional_providers: Vec<ProviderCatalog>,
 }
 
 /// One control change the composer asks the daemon for.
@@ -1113,7 +1118,13 @@ pub struct ComposerStore {
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
     catalogs: Vec<ProviderCatalog>,
-    pub(crate) catalog_requested: bool,
+    catalog_key: Option<CatalogKey>,
+    catalog_hash: Option<String>,
+    // Never reset on disconnect: even a return to the same cwd must reject late replies.
+    catalog_generation: u64,
+    catalog_disabled: bool,
+    catalog_revalidate: bool,
+    catalog_pending: Option<u64>,
     /// The last catalogue request failed; it is asked again on a backoff.
     catalog_failed: bool,
     /// When to ask again for a catalogue the daemon was still loading or failed to send.
@@ -1166,7 +1177,12 @@ impl Default for ComposerStore {
             branches: BTreeMap::new(),
             overlays: BTreeMap::new(),
             catalogs: Vec::new(),
-            catalog_requested: false,
+            catalog_key: None,
+            catalog_hash: None,
+            catalog_generation: 0,
+            catalog_disabled: false,
+            catalog_revalidate: false,
+            catalog_pending: None,
             catalog_failed: false,
             catalog_retry: Retry::default(),
             draft_controls_failed: false,
@@ -1265,8 +1281,12 @@ impl ComposerStore {
         self.attachments.clear();
         self.drafts.clear();
         self.overlays.clear();
+        self.catalog_disabled = false;
         self.catalogs.clear();
-        self.catalog_requested = false;
+        self.catalog_pending = None;
+        self.catalog_key = None;
+        self.catalog_hash = None;
+        self.catalog_revalidate = true;
         self.catalog_failed = false;
         self.catalog_retry.reset();
         self.draft_controls_failed = false;
@@ -1314,6 +1334,11 @@ impl ComposerStore {
 }
 
 impl ProviderCatalog {
+    fn into_catalogs(mut self) -> Vec<Self> {
+        let rest = std::mem::take(&mut self.additional_providers);
+        std::iter::once(self).chain(rest).collect()
+    }
+
     fn needs_retry(&self) -> bool {
         self.loading || self.error.is_some() || self.mode_error.is_some()
     }
@@ -1366,6 +1391,7 @@ impl ProviderCatalog {
             loading: false,
             error: None,
             mode_error: None,
+            additional_providers: Vec::new(),
         }
     }
 
@@ -1699,6 +1725,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let loading = |catalog: Option<&ProviderCatalog>| {
         state.live_mode
             && state.is_connected()
+            && !store.catalog_disabled
             && (store.catalogs.is_empty()
                 || catalog.is_some_and(|c| c.loading && c.models.is_empty()))
     };
@@ -2220,25 +2247,63 @@ pub(crate) fn toggle_option(state: &mut State, key: &str) {
     );
 }
 
-/// Asks for the provider catalogue once per connection, when a composer needs it. After a
-/// failed request only [`retry_failed_requests`] asks again, on its backoff.
+fn selected_catalog(state: &State) -> CatalogKey {
+    CatalogKey::new(
+        crate::state::host_id(state).unwrap_or_default(),
+        state
+            .selected_workspace()
+            .map(|workspace| workspace.path.as_str()),
+    )
+}
+
+/// Hydrate synchronously on selection, then revalidate once per connection and cwd.
 pub(crate) fn ensure_catalog(state: &mut State) {
-    if !state.live_mode
-        || !state.compose.catalogs.is_empty()
-        || state.compose.catalog_requested
+    if !state.live_mode {
+        return;
+    }
+    let key = selected_catalog(state);
+    if state.compose.catalog_key.as_ref() != Some(&key) {
+        state.compose.catalog_disabled = false;
+        let cached = key.read(&state.provider_cache);
+        state.compose.catalog_hash = cached.as_ref().and_then(|entry| entry.hash.clone());
+        state.compose.catalogs = cached
+            .map(|entry| entry.catalog.into_catalogs())
+            .unwrap_or_default();
+        state.compose.catalog_revalidate = true;
+        state.compose.catalog_key = Some(key);
+        state.compose.catalog_pending = None;
+        state.compose.catalog_failed = false;
+        state.compose.catalog_retry.reset();
+    } else if (!state.compose.catalog_revalidate
+        && (!state.compose.catalogs.is_empty() || state.compose.catalog_disabled))
+        || state.compose.catalog_pending.is_some()
         || state.compose.catalog_failed
-        || !state.is_connected()
     {
         return;
     }
-    let cwd = state
-        .selected_workspace()
-        .map(|workspace| workspace.path.clone());
+    if state.is_connected() {
+        request_catalog(state);
+    }
+}
+
+fn request_catalog(state: &mut State) {
+    let Some(key) = &state.compose.catalog_key else {
+        return;
+    };
+    state.compose.catalog_revalidate = false;
+    state.compose.catalog_generation += 1;
+    let generation = state.compose.catalog_generation;
+    let command = BridgeCommand::FetchProviders {
+        generation,
+        cwd: key.cwd.clone(),
+        if_none_match: state.compose.catalog_hash.clone(),
+    };
     let sent = state
         .bridge_commands
         .as_ref()
-        .is_some_and(|commands| commands.send(BridgeCommand::FetchProviders { cwd }).is_ok());
-    state.compose.catalog_requested = sent;
+        .is_some_and(|commands| commands.send(command).is_ok());
+    state.compose.catalog_pending = sent.then_some(generation);
+    state.compose.catalog_failed = !sent;
 }
 
 /// Makes sure the selected draft knows the toggle controls of its model (upstream
@@ -2358,18 +2423,85 @@ pub(crate) fn draft_controls_failed(
     state.compose.draft_controls_failed = true;
 }
 
-/// The catalogue arrived (or the connection came back): drafts ask for their controls again.
-pub(crate) fn catalog_loaded(state: &mut State, catalogs: Vec<ProviderCatalog>) {
-    // The bridge has a separate control event queue per connection. Ignore replies
-    // once disconnect has cancelled the outstanding request.
-    if !state.compose.catalog_requested {
+fn current_request(state: &State, generation: u64) -> bool {
+    state.compose.catalog_pending == Some(generation)
+        && state.compose.catalog_key.as_ref() == Some(&selected_catalog(state))
+}
+
+pub(crate) fn catalog_loaded(
+    state: &mut State,
+    generation: u64,
+    hash: Option<String>,
+    catalogs: Vec<ProviderCatalog>,
+    claude_disabled: bool,
+) {
+    if current_request(state, generation) {
+        install_catalog(
+            state,
+            selected_catalog(state),
+            hash,
+            catalogs,
+            claude_disabled,
+        );
+    }
+}
+
+/// Share the same cache and retry rules for GET responses and snapshot pushes.
+fn install_catalog(
+    state: &mut State,
+    key: CatalogKey,
+    mut hash: Option<String>,
+    mut catalogs: Vec<ProviderCatalog>,
+    claude_disabled: bool,
+) {
+    let current =
+        state.compose.catalog_key.as_ref() == Some(&key) && key == selected_catalog(state);
+    let previous = key
+        .read(&state.provider_cache)
+        .map(|entry| entry.catalog.into_catalogs())
+        .unwrap_or_default();
+    let mut retry = catalogs.iter().any(ProviderCatalog::needs_retry);
+    for catalog in &mut catalogs {
+        if let Some(old) = previous.iter().find(|old| old.provider == catalog.provider) {
+            if catalog.loading || catalog.error.is_some() {
+                *catalog = old.clone();
+            } else if catalog.mode_error.is_some() {
+                catalog.modes.clone_from(&old.modes);
+                catalog.default_mode.clone_from(&old.default_mode);
+            }
+        }
+    }
+    // Only an explicit disable can evict a previously usable Claude catalogue.
+    if !claude_disabled
+        && !catalogs.iter().any(|c| c.provider == PROVIDER_CLAUDE)
+        && let Some(old) = previous.into_iter().find(|c| c.provider == PROVIDER_CLAUDE)
+    {
+        catalogs.push(old);
+        retry = true;
+    }
+    // A hash validates the entire snapshot. Never accept a 304 for partial choices.
+    if retry || catalogs.is_empty() {
+        hash = None;
+    }
+    let mut usable = catalogs.iter().filter(|c| !c.loading && c.error.is_none());
+    if let Some(first) = usable.next() {
+        let mut cached = first.clone();
+        cached.additional_providers = usable.cloned().collect();
+        key.write(&mut state.provider_cache, &hash, &cached);
+    } else if claude_disabled {
+        key.invalidate(&mut state.provider_cache);
+    }
+    if !current {
         return;
     }
-    state.compose.catalog_requested = false;
-    state.compose.catalog_failed = false;
-    if !catalogs.iter().any(ProviderCatalog::needs_retry) {
+    state.compose.catalog_pending = None;
+    state.compose.catalog_revalidate = false;
+    state.compose.catalog_disabled = claude_disabled && catalogs.is_empty();
+    state.compose.catalog_failed = retry;
+    if !retry {
         state.compose.catalog_retry.reset();
     }
+    state.compose.catalog_hash = hash;
     state.compose.catalogs = catalogs;
     for draft in state.compose.drafts.values_mut() {
         draft.controls_model = None;
@@ -2377,20 +2509,69 @@ pub(crate) fn catalog_loaded(state: &mut State, catalogs: Vec<ProviderCatalog>) 
     ensure_draft_controls(state);
 }
 
-/// The catalogue request failed (an error, a timeout, an empty snapshot, or a full
-/// command queue): it is asked again on a backoff instead of never.
-pub(crate) fn catalog_failed(state: &mut State) {
-    if !state.compose.catalog_requested {
-        return;
+pub(crate) fn catalog_not_modified(state: &mut State, generation: u64, hash: String) {
+    if current_request(state, generation) && state.compose.catalog_hash.as_ref() == Some(&hash) {
+        state.compose.catalog_pending = None;
+        state.compose.catalog_failed = false;
+        state.compose.catalog_retry.reset();
     }
-    state.compose.catalog_requested = false;
-    state.compose.catalog_failed = true;
 }
 
-/// Asks again for what the daemon could not give yet, backing off from one second to every 30
-/// seconds: a catalogue it was still loading (upstream pushes the finished snapshot only to
-/// clients that subscribe to `providers_snapshot_update`; asking again needs no subscription),
-/// a catalogue request that failed, and a draft's failed controls request.
+pub(crate) fn catalog_failed(state: &mut State, generation: u64) {
+    if current_request(state, generation) {
+        state.compose.catalog_pending = None;
+        state.compose.catalog_failed = true;
+    }
+}
+
+pub(crate) fn catalog_update(
+    state: &mut State,
+    server: &str,
+    update: paseo_protocol::ProvidersSnapshotUpdatePayload,
+) {
+    let key = CatalogKey::new(server, update.cwd.as_deref());
+    let current =
+        key == selected_catalog(state) && state.compose.catalog_key.as_ref() == Some(&key);
+    let hash = update.snapshot_hash;
+    if update.entries.is_empty() && update.compact_snapshot.is_none() {
+        let Some(hash) = hash else { return };
+        // All inactive keys are stale by construction: ensure_catalog revalidates
+        // on every selection using the hash of the body it hydrates.
+        if current && state.compose.catalog_hash.as_ref() != Some(&hash) && state.is_connected() {
+            request_catalog(state);
+        }
+        return;
+    }
+    let entries = match update.compact_snapshot {
+        Some(snapshot) => snapshot.expand(),
+        None => Ok(update.entries),
+    };
+    let Ok((disabled, entries)) = entries.and_then(crate::bridge_composer::enabled_entries) else {
+        if current {
+            state.compose.catalog_failed = true;
+        }
+        return;
+    };
+    // A push has no request client to fill omitted lists. Revalidate through the
+    // bridge, which can make the model and mode requests independently.
+    let catalogs = entries
+        .into_iter()
+        .map(|mut entry| {
+            let mut mode_error = None;
+            if entry.status == paseo_protocol::ProviderStatus::Ready {
+                if entry.models.is_none() {
+                    entry.status = paseo_protocol::ProviderStatus::Loading;
+                } else if entry.modes.is_none() {
+                    mode_error = Some("mode list pending".into());
+                }
+            }
+            crate::bridge_composer::provider_catalog(entry, mode_error)
+        })
+        .collect();
+    install_catalog(state, key, hash, catalogs, disabled);
+}
+
+/// Retry loading or failed providers and draft controls after one to thirty seconds.
 pub(crate) fn retry_failed_requests(state: &mut State, seconds: f64, tx: &mut Tx) {
     retry_catalog(state, seconds, tx);
     retry_draft_controls(state, seconds, tx);
@@ -2403,20 +2584,18 @@ fn retry_catalog(state: &mut State, seconds: f64, tx: &mut Tx) {
             .catalogs
             .iter()
             .any(ProviderCatalog::needs_retry);
-    if !state.live_mode || !wanted || state.compose.catalog_requested || !state.is_connected() {
+    if !state.live_mode
+        || !wanted
+        || state.compose.catalog_pending.is_some()
+        || !state.is_connected()
+    {
         state.compose.catalog_retry.at = None;
         return;
     }
     if !state.compose.catalog_retry.due(seconds, tx) {
         return;
     }
-    let cwd = state
-        .selected_workspace()
-        .map(|workspace| workspace.path.clone());
-    state.compose.catalog_requested = state
-        .bridge_commands
-        .as_ref()
-        .is_some_and(|commands| commands.send(BridgeCommand::FetchProviders { cwd }).is_ok());
+    request_catalog(state);
 }
 
 fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
@@ -2443,7 +2622,7 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.overlays.clear();
     state.compose.drop_hover = false;
     if state.live_mode {
-        state.compose.catalogs.clear();
+        state.compose.catalog_revalidate = true;
         if matches!(
             state.open_menu,
             Some(ShellMenu::ComposerModel | ShellMenu::ComposerThinking)
@@ -2451,7 +2630,7 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
             state.open_menu = None;
         }
     }
-    state.compose.catalog_requested = false;
+    state.compose.catalog_pending = None;
     state.compose.catalog_failed = false;
     state.compose.catalog_retry.reset();
     state.compose.draft_controls_failed = false;
