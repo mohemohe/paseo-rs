@@ -63,6 +63,7 @@ fn create_session(bridge: &BridgeHandle, cwd: String) -> (String, BridgeEvent) {
     bridge
         .commands
         .send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
+            provider: "claude".to_owned(),
             workspace_id,
             draft_id: "draft:1".into(),
             agent_id: paseo_client::new_request_id(),

@@ -57,6 +57,18 @@ pub struct ComposerPillContribution {
     pub label: Option<String>,
 }
 
+/// Owned picker metadata and the serializable shape used by the search RPC.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentSourceContribution {
+    pub id: String,
+    pub title: String,
+    pub icon: Option<PluginIcon>,
+    pub picker_title: String,
+    pub search_placeholder: String,
+    pub method: String,
+    pub output: Option<crate::PluginSchemaShape>,
+}
+
 /// Current active contribution snapshot maintained by the worker.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginContributions {
@@ -64,6 +76,8 @@ pub struct PluginContributions {
     pub settings_screens: Vec<SettingsScreenContribution>,
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
+    #[serde(default)]
+    pub attachment_sources: Vec<AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
 }
 

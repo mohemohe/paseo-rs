@@ -72,10 +72,13 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
 /// `AppSpec::poll` hook. It only drains nonblocking in-memory channels and therefore never
 /// blocks rendering on network, agent, daemon, or plugin work.
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    let mut changed = composer::poll_lightbox(&mut state.compose);
     if !state.live_mode {
-        return sidebar_actions::poll_history(state, tx);
+        return changed | sidebar_actions::poll_history(state, tx);
     }
-    let mut changed = composer::drain_picked_files(state);
+    state.poll_composer_draft(tx);
+    changed |= composer::drain_picked_files(state);
+    changed |= composer::search::poll(state, tx);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
     changed |= crate::sidebar_actions::poll_editor_launches(state);
@@ -124,6 +127,40 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             _ => None,
         };
         match event {
+            BridgeEvent::ForgeSupported(supported) => {
+                state.forge_search = supported;
+                if !supported && state.open_menu == Some(crate::state::ShellMenu::ComposerResources)
+                {
+                    crate::state::set_open_menu(state, None);
+                }
+            }
+            BridgeEvent::AttachmentResults(id, results) => {
+                composer::search::finish(state, id, results)
+            }
+            BridgeEvent::QueueSupported(supported) => {
+                state.queue_supported = supported;
+                state.queues.clear();
+            }
+            BridgeEvent::QueueSnapshot {
+                agent_id,
+                snapshot,
+                cursor,
+            } => state.queue_snapshot(agent_id, snapshot, cursor),
+            BridgeEvent::QueueUpdate { agent_id, update } => state.queue_update(agent_id, update),
+            BridgeEvent::QueueWithdrawalMissed { agent_id } => composer::show_notice(
+                state,
+                &agent_id,
+                composer::ProviderNotice {
+                    level: crate::timeline::NoticeLevel::Error,
+                    message: "メッセージはすでに送信中です".into(),
+                },
+            ),
+            BridgeEvent::QueueEdit { agent_id, item } => {
+                state.restore_queued(&agent_id, *item);
+                if state.selected_agent().is_some_and(|a| a.id == agent_id) {
+                    tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+                }
+            }
             BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
                 agent_history_search,
@@ -131,6 +168,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 server_id,
                 endpoint,
             } => {
+                state.connect_drafts(&server_id, &endpoint);
                 state.connect_layout(&server_id, &endpoint);
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
@@ -211,6 +249,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if connected {
                     state.onboarding = state.onboarding_decision();
                     composer::retry_message_images(state);
+                    composer::retry_uploads(state);
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
@@ -224,6 +263,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
                 }
+            }
+            BridgeEvent::InterruptFailed { agent_id } => {
+                state.compose.cancelling.remove(&agent_id);
             }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
                 state.finish_tab_archive(&agent_id, error);
@@ -472,18 +514,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ProvidersUpdated { server_id, payload } => {
                 composer::catalog_update(state, &server_id, *payload)
             }
-            BridgeEvent::ProvidersDisabled { generation } => {
-                composer::catalog_disabled(state, generation)
-            }
             BridgeEvent::ProvidersNotModified { generation, hash } => {
                 composer::catalog_not_modified(state, generation, hash)
             }
             BridgeEvent::ProvidersLoaded {
                 generation,
                 hash,
-                catalog,
+                catalogs,
+                claude_disabled,
             } => {
-                composer::catalog_loaded(state, generation, hash, catalog);
+                composer::catalog_loaded(state, generation, hash, catalogs, claude_disabled);
             }
             BridgeEvent::ProvidersFailed {
                 generation,
@@ -492,23 +532,44 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 eprintln!("paseo-desktop: the provider catalogue could not be read: {message}");
                 composer::catalog_failed(state, generation);
             }
+            BridgeEvent::DirectorySuggestions {
+                request_id,
+                entries,
+            } => {
+                crate::completion::files_loaded(state, &request_id, entries);
+            }
+            BridgeEvent::ListCommands {
+                request_id,
+                commands,
+            } => {
+                crate::completion::commands_loaded(state, &request_id, commands);
+            }
             BridgeEvent::DraftControlsFailed {
+                provider,
                 workspace_id,
                 draft_id,
                 model,
             } => {
-                composer::draft_controls_failed(state, &workspace_id, &draft_id, model);
+                composer::draft_controls_failed(state, &workspace_id, &draft_id, &provider, model);
             }
             BridgeEvent::MessageSendFinished { send_id, accepted } => {
                 composer::message_send_finished(state, send_id, accepted);
             }
             BridgeEvent::DraftControlsLoaded {
+                provider,
                 workspace_id,
                 draft_id,
                 model,
                 toggles,
             } => {
-                composer::draft_controls_loaded(state, &workspace_id, &draft_id, model, toggles);
+                composer::draft_controls_loaded(
+                    state,
+                    &workspace_id,
+                    &draft_id,
+                    &provider,
+                    model,
+                    toggles,
+                );
             }
             BridgeEvent::AgentConfigFinished {
                 agent_id,
@@ -576,6 +637,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    changed |= crate::completion::poll(state, tx);
     changed |= poll_editors(state, tx);
     // Apply queued directory updates before expiring pending history opens.
     changed |= sidebar_actions::poll_history(state, tx);
@@ -706,6 +768,7 @@ pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
 /// Bounded application-quit cleanup. The wait itself happens on a short-lived waiter thread, not
 /// the Rune UI thread; Rune also enforces the outer cleanup deadline.
 pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, _tx: &mut Tx) {
+    state.flush_composer();
     state.flush_layout();
     if let Some(commands) = state.bridge_commands.take() {
         let _ = commands.send(BridgeCommand::Shutdown);

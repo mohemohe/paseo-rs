@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+const DRAFTS_KEY: &str = "paseo-drafts";
+pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences";
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
 pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
@@ -72,6 +74,126 @@ impl PreferenceStore {
             Err(e) => eprintln!("paseo-desktop: cannot write {}: {e}", path.display()),
         }
     }
+    // Zustand's AsyncStorage entry is itself a JSON string. Leave unreadable or
+    // newer data untouched, even when another preference could be saved.
+    fn draft_document(&self) -> Option<Value> {
+        if self.corrupt {
+            return None;
+        }
+        let doc: Value = match self.get(DRAFTS_KEY) {
+            None => json!({"version":5,"state":{"drafts":{},"createModalDraft":null}}),
+            Some(raw) => serde_json::from_str(raw.as_str()?).ok()?,
+        };
+        (doc["version"] == 5 && doc["state"]["drafts"].is_object()).then_some(doc)
+    }
+
+    pub(crate) fn agent_draft(&self, key: &str) -> Option<String> {
+        let doc = self.draft_document()?;
+        let record = &doc["state"]["drafts"][key];
+        if record["lifecycle"] != "active" {
+            return None;
+        }
+        record["input"]["text"].as_str().map(str::to_owned)
+    }
+
+    pub(crate) fn save_agent_draft(&mut self, key: &str, text: &str) {
+        let Some(mut doc) = self.draft_document() else {
+            return;
+        };
+        let drafts = doc["state"]["drafts"].as_object_mut().unwrap();
+        if text.is_empty() {
+            if drafts.remove(key).is_none() {
+                return;
+            }
+        } else {
+            let version = drafts
+                .get(key)
+                .and_then(|r| r["version"].as_u64())
+                .unwrap_or(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            drafts.insert(
+                key.to_owned(),
+                json!({
+                    "input":{"text":text,"attachments":[]}, "lifecycle":"active",
+                    "updatedAt":now.as_millis(), "version":version.saturating_add(1)
+                }),
+            );
+        }
+        self.set(DRAFTS_KEY, Value::String(doc.to_string()));
+    }
+
+    pub(crate) fn create_agent_preferences(&self) -> &Value {
+        self.get(CREATE_AGENT_PREFERENCES_KEY)
+            .unwrap_or(&Value::Null)
+    }
+
+    pub(crate) fn favorite_models(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.create_agent_preferences()["favoriteModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some((entry["provider"].as_str()?, entry["modelId"].as_str()?)))
+    }
+
+    pub(crate) fn toggle_favorite_model(&mut self, provider: &str, model_id: &str) {
+        if self.corrupt {
+            return;
+        }
+        let mut value = self.create_agent_preferences().clone();
+        if !value.is_null() && !value.is_object() {
+            return;
+        }
+        if value["favoriteModels"].is_null() {
+            value["favoriteModels"] = json!([]);
+        }
+        let Some(entries) = value["favoriteModels"].as_array_mut() else {
+            return;
+        };
+        let before = entries.len();
+        entries.retain(|entry| entry["provider"] != provider || entry["modelId"] != model_id);
+        if entries.len() == before {
+            entries.push(json!({"provider":provider,"modelId":model_id}));
+        }
+        self.set(CREATE_AGENT_PREFERENCES_KEY, value);
+    }
+
+    // Merge only explicit picks. The live effort picker also remembers the current
+    // model, while the draft picker only updates that model's thinking entry.
+    pub(crate) fn remember_agent_choices(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+        mode: Option<&str>,
+        thinking: Option<(&str, &str)>,
+    ) {
+        if self.corrupt {
+            return;
+        }
+        fn object(slot: &mut Value) -> &mut Value {
+            if !slot.is_object() {
+                *slot = json!({});
+            }
+            slot
+        }
+        let mut value = self.create_agent_preferences().clone();
+        let root = object(&mut value);
+        root["provider"] = json!(provider);
+        let providers = object(&mut root["providerPreferences"]);
+        let changes = object(&mut providers[provider]);
+        if let Some(model) = model {
+            changes["model"] = json!(model);
+        }
+        if let Some(mode) = mode {
+            changes["mode"] = json!(mode);
+        }
+        if let Some((model, effort)) = thinking {
+            object(&mut changes["thinkingByModel"])[model] = json!(effort);
+        }
+        self.set(CREATE_AGENT_PREFERENCES_KEY, value);
+    }
+
     // The runtime owns a separate preference file so UI writes cannot overwrite plugin edits.
     pub(crate) fn save_device_setting(&mut self, key: String, value: Value) -> Result<(), String> {
         if self.corrupt {
@@ -667,6 +789,39 @@ mod tests {
     };
 
     #[test]
+    fn create_agent_choices_round_trip_and_preserve_unrelated_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.json");
+        let mut store = PreferenceStore::load(path.clone());
+        let mut expected = json!({
+            "provider":"claude",
+            "providerPreferences":{
+                "claude":{"mode":"plan"},
+                "codex":{
+                    "model":"old","thinkingByModel":{"old":"low"},
+                    "options":{"service_tier":"fast"},"future":true
+                }
+            },
+            "favoriteModels":[{"provider":"codex","modelId":"old"}],
+            "isolation":"worktree","launchTarget":{"kind":"chat"},"future":{"flag":1}
+        });
+        store.set(CREATE_AGENT_PREFERENCES_KEY, expected.clone());
+        store.remember_agent_choices("codex", Some("new"), None, None);
+        store.remember_agent_choices("codex", None, Some("full"), None);
+        store.remember_agent_choices("codex", None, None, Some(("new", "high")));
+        expected["provider"] = json!("codex");
+        let codex = &mut expected["providerPreferences"]["codex"];
+        codex["model"] = json!("new");
+        codex["mode"] = json!("full");
+        codex["thinkingByModel"]["new"] = json!("high");
+        let restored = PreferenceStore::load(path);
+        assert_eq!(
+            restored.get("@paseo:create-agent-preferences"),
+            Some(&expected)
+        );
+    }
+
+    #[test]
     fn chat_display_round_trips_and_defaults() {
         for (wire, mode) in [
             ("full", TurnDisplayMode::All),
@@ -920,6 +1075,8 @@ mod tests {
             fs::write(&path, raw).unwrap();
             let mut p = PreferenceStore::load(path.clone());
             assert!(p.corrupt);
+            p.save_agent_draft("agent:server:id", "unsent");
+            assert!(p.get(DRAFTS_KEY).is_none());
             assert_eq!(p.app_settings(), AppSettings::default());
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
             p.set("x", json!(1));

@@ -74,20 +74,28 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         [
             (SendBehavior::Interrupt, "interrupt", "中断"),
             (SendBehavior::Steer, "steer", "指示"),
+            (SendBehavior::Queue, "queue", "キュー"),
         ],
         |state, value| update_settings(state, |s| s.send_behavior = value),
         t,
     );
-    let (key, newline) = match s.send_shortcut {
-        SendShortcut::Enter => ("Enter", ""),
+    let (key, suffix) = match s.send_shortcut {
+        SendShortcut::Enter if !state.supports_agent_message_queue() => ("Enter", ""),
+        SendShortcut::Enter if s.send_behavior == SendBehavior::Queue => {
+            ("Enter", "Command/Ctrl+Enterで送信。")
+        }
+        SendShortcut::Enter => ("Enter", "Command/Ctrl+Enterでキューに追加。"),
         SendShortcut::ModEnter => ("⌘+Enter", "Enterで改行します。"),
     };
     let hint = match s.send_behavior {
-        SendBehavior::Interrupt => format!("エージェント実行中、{key}で中断します。{newline}"),
+        SendBehavior::Interrupt => format!("エージェント実行中、{key}で中断します。{suffix}"),
         SendBehavior::Steer => {
-            format!("エージェント実行中、{key}で現在のターンに指示を送ります。{newline}")
+            format!("エージェント実行中、{key}で現在のターンに指示を送ります。{suffix}")
         }
-        SendBehavior::Queue => "このデバイスではキューを利用できません。".into(),
+        SendBehavior::Queue if !state.supports_agent_message_queue() => {
+            "キュー非対応のホストでは現在のターンに指示を送ります。".into()
+        }
+        SendBehavior::Queue => format!("エージェント実行中、{key}でキューに追加します。{suffix}"),
     };
     let label = "常に思考プロセスを展開";
     let reasoning = switch(
@@ -207,5 +215,7 @@ mod tests {
         assert_eq!(rt.state.settings.send_behavior, SendBehavior::Queue);
         rt.click("settings-send-behavior-steer");
         assert_eq!(rt.state.settings.send_behavior, SendBehavior::Steer);
+        rt.click("settings-send-behavior-queue");
+        assert_eq!(rt.state.settings.send_behavior, SendBehavior::Queue);
     }
 }

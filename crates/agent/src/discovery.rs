@@ -1,12 +1,13 @@
-//! Prompt-free model discovery over Claude Code's initialize handshake.
+//! Prompt-free model and slash command discovery over Claude Code's initialize handshake.
 use crate::process::spawn_child_serialized;
 use crate::{
-    ClaudeCliLauncher, ClaudeControlError, ClaudeControlRequest, ClaudeControlRequestInner,
-    ClaudeControlResponsePayload, ClaudeError, ClaudeInboundFrame, ClaudeOutboundFrame,
-    ClaudeSessionOptions, ClaudeWireCodec, normalize_claude_runtime_model_id,
+    ClaudeCliLauncher, ClaudeCommandSpec, ClaudeControlError, ClaudeControlRequest,
+    ClaudeControlRequestInner, ClaudeControlResponsePayload, ClaudeError, ClaudeInboundFrame,
+    ClaudeOutboundFrame, ClaudeSessionOptions, ClaudeWireCodec, normalize_claude_runtime_model_id,
 };
+use paseo_protocol::{AgentSlashCommand, SlashCommandKind};
 use serde_json::Value;
-use std::{collections::BTreeMap, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout, Command},
@@ -34,18 +35,54 @@ pub async fn discover_claude_models(
         .ok_or_else(|| {
             ClaudeError::io("resolve home", std::io::Error::other("no home directory"))
         })?;
-    let mut spec = launcher.build_spec(&ClaudeSessionOptions {
+    let spec = launcher.build_spec(&ClaudeSessionOptions {
         cwd,
         command_args: command_args.to_vec(),
         env: env.clone(),
         internal: true, // disableAllHooks
         ..Default::default()
     })?;
+    let models = discover(spec, "discover-models", "models", "user").await?;
+    Ok(models
+        .iter()
+        .filter_map(|row| {
+            let value = row["resolvedModel"]
+                .as_str()
+                .or_else(|| row["value"].as_str());
+            normalize_claude_runtime_model_id(value).map(|id| DiscoveredModel { id })
+        })
+        .collect())
+}
+
+/// Probe a draft's project commands without sending a prompt or persisting a session.
+pub async fn discover_claude_commands(
+    launcher: &ClaudeCliLauncher,
+    command_args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<Vec<AgentSlashCommand>, ClaudeError> {
+    let spec = launcher.build_spec(&ClaudeSessionOptions {
+        cwd: cwd.to_owned(),
+        command_args: command_args.to_vec(),
+        env: env.clone(),
+        internal: true,
+        ..Default::default()
+    })?;
+    let commands = discover(spec, "discover-commands", "commands", "user,project,local").await?;
+    Ok(slash_commands(&commands))
+}
+
+async fn discover(
+    mut spec: ClaudeCommandSpec,
+    id: &str,
+    field: &str,
+    sources: &str,
+) -> Result<Vec<Value>, ClaudeError> {
     // SDK 0.3.326 omits --mcp-config for an empty server map.
     spec.args.extend(
         [
             "--tools=",
-            "--setting-sources=user",
+            &format!("--setting-sources={sources}"),
             "--strict-mcp-config",
             "--no-session-persistence",
         ]
@@ -64,7 +101,7 @@ pub async fn discover_claude_models(
         .map_err(|e| ClaudeError::io("spawn Claude discovery", e))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let result = timeout(WAIT, initialize(&mut stdin, &mut stdout)).await;
+    let result = timeout(WAIT, initialize(&mut stdin, &mut stdout, id, field)).await;
     drop(stdin);
     // Keep draining stdout while the CLI finishes any in-flight OAuth refresh.
     tokio::spawn(async move {
@@ -86,10 +123,11 @@ pub async fn discover_claude_models(
 async fn initialize(
     stdin: &mut ChildStdin,
     stdout: &mut ChildStdout,
-) -> Result<Vec<DiscoveredModel>, ClaudeError> {
-    const ID: &str = "discover-models";
+    id: &str,
+    field: &str,
+) -> Result<Vec<Value>, ClaudeError> {
     let frame = ClaudeOutboundFrame::ControlRequest(ClaudeControlRequest {
-        request_id: ID.into(),
+        request_id: id.into(),
         request: ClaudeControlRequestInner::Initialize(Default::default()),
     });
     stdin
@@ -110,7 +148,7 @@ async fn initialize(
             let ClaudeInboundFrame::ControlResponse(reply) = frame else {
                 continue;
             };
-            if reply.response.request_id() != ID {
+            if reply.response.request_id() != id {
                 continue;
             }
             let success = match reply.response {
@@ -124,24 +162,71 @@ async fn initialize(
                     .into());
                 }
             };
-            let models = success
-                .response
-                .as_ref()
-                .and_then(|raw| raw.get("models"))
-                .and_then(Value::as_array)
-                .ok_or_else(|| ClaudeControlError::MalformedResponse {
-                    request_id: success.request_id,
-                    reason: "expected initialize models array".into(),
-                })?;
-            return Ok(models
-                .iter()
-                .filter_map(|row| {
-                    let value = row["resolvedModel"]
-                        .as_str()
-                        .or_else(|| row["value"].as_str());
-                    normalize_claude_runtime_model_id(value).map(|id| DiscoveredModel { id })
-                })
-                .collect());
+            if let Some(Value::Array(rows)) = success.response.and_then(|mut raw| raw.remove(field))
+            {
+                return Ok(rows);
+            }
+            return Err(ClaudeControlError::MalformedResponse {
+                request_id: success.request_id,
+                reason: format!("expected initialize {field} array"),
+            }
+            .into());
         }
+    }
+}
+
+// Claude's supportedCommands() exposes the initialize list without source metadata.
+// Match Paseo's root-only command list, marking the remaining entries as skills.
+pub(crate) fn slash_commands(rows: &[Value]) -> Vec<AgentSlashCommand> {
+    let mut commands = BTreeMap::new();
+    for row in rows {
+        let Some(name) = row["name"].as_str() else {
+            continue;
+        };
+        if name.starts_with("__") || name.is_empty() {
+            continue;
+        }
+        commands.entry(name).or_insert_with(|| AgentSlashCommand {
+            name: name.into(),
+            description: row["description"].as_str().unwrap_or_default().into(),
+            argument_hint: row["argumentHint"].as_str().unwrap_or_default().into(),
+            kind: Some(match name {
+                "clear" | "compact" | "context" | "debug" | "extra-usage" | "heapdump" | "init"
+                | "loop" | "schedule" | "usage" => SlashCommandKind::Command,
+                _ => SlashCommandKind::Skill,
+            }),
+        });
+    }
+    commands.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn slash_commands_filter_internal_names_keep_first_and_classify() {
+        let commands = slash_commands(&[
+            json!({"name":"review","description":"Review changes","argumentHint":"[path]"}),
+            json!({"name":"__remote-workflow"}),
+            json!({"name":"compact"}),
+            json!({"name":"review","description":"duplicate"}),
+        ]);
+        assert_eq!(
+            commands
+                .iter()
+                .map(|cmd| cmd.name.as_str())
+                .collect::<Vec<_>>(),
+            ["compact", "review"]
+        );
+        assert_eq!(commands[0].kind, Some(SlashCommandKind::Command));
+        assert_eq!(commands[1].kind, Some(SlashCommandKind::Skill));
+        assert_eq!(commands[1].description, "Review changes");
+        assert_eq!(commands[1].argument_hint, "[path]");
+
+        let reported = slash_commands(&[json!({"name":"rewind","description":"provider"})]);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].description, "provider");
     }
 }

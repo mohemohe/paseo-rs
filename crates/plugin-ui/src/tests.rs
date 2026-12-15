@@ -2618,6 +2618,109 @@ fn workspace_shallow_equality_converts_when_map_has_instance_is_false() {
 }
 
 #[test]
+fn attachment_source_publishes_search_metadata_and_supports_cleanup() {
+    let runtime = start_synthetic(
+        r#"import { defineAttachmentSource, defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        const SearchPayloadSchema = z.object({
+            items: z.array(z.object({
+                id: z.string(),
+                identifier: z.string(),
+                title: z.string(),
+                subtitle: z.string().optional(),
+                url: z.string().url(),
+                text: z.string(),
+                resourceType: z.string(),
+            })),
+        });
+        const searchIssuesRpc = defineRpc({
+            name: "issues.search",
+            input: z.object({ query: z.string() }),
+            output: SearchPayloadSchema,
+        });
+        export default function contribute(client) {
+            const source = defineAttachmentSource({
+                id: "issues", title: "Linear issue", icon: "CircleDot",
+                pickerTitle: "Attach Linear issue", searchPlaceholder: "Search by identifier or title",
+                search: searchIssuesRpc,
+            });
+            const remove = client.addAttachmentSource(source);
+            for (const invalid of [source, {...source, id: "other", search: {name: " "}}]) {
+                let rejected = false;
+                try { client.addAttachmentSource(invalid); } catch { rejected = true; }
+                if (!rejected) throw new Error("invalid registration accepted");
+            }
+            const removeCommand = client.addCommandCenterItem({
+                id: "dispose", title: "Dispose", onSelect() { remove(); },
+            });
+            return () => { remove(); removeCommand(); };
+        }"#,
+    )
+    .expect("runtime starts");
+
+    let sources = runtime.contributions().attachment_sources;
+    let output = sources[0]
+        .output
+        .clone()
+        .expect("registered Linear output schema");
+    let mut payload = serde_json::json!({"items": [{
+        "id": "1", "identifier": "DEV-1", "title": "Issue",
+        "url": "https://linear.app/team/issue/DEV-1", "text": "Issue", "resourceType": "issue"
+    }]});
+    assert_eq!(output.validate(&payload).unwrap(), payload);
+    payload["items"][0]["url"] = serde_json::json!("relative/path");
+    assert!(output.validate(&payload).is_err());
+    assert!(output.validate(&serde_json::json!({"items": {}})).is_err());
+    assert_eq!(
+        sources,
+        vec![crate::AttachmentSourceContribution {
+            id: "issues".into(),
+            title: "Linear issue".into(),
+            icon: Some(PluginIcon::Named("CircleDot".into())),
+            picker_title: "Attach Linear issue".into(),
+            search_placeholder: "Search by identifier or title".into(),
+            method: "issues.search".into(),
+            output: Some(output),
+        }]
+    );
+    runtime.select_command_center_item("dispose").unwrap();
+    assert!(runtime.contributions().attachment_sources.is_empty());
+    assert!(runtime.shutdown().unwrap().cleanup_error.is_none());
+}
+
+#[test]
+fn attachment_source_keeps_nested_defaults_in_registered_output() {
+    let runtime = start_synthetic(
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(client) {
+            return client.addAttachmentSource({
+                id: "issues", title: "Issues", pickerTitle: "Attach issue",
+                searchPlaceholder: "Search issues",
+                search: defineRpc({
+                    name: "issues.search",
+                    input: z.object({query: z.string()}),
+                    output: z.object({items: z.array(z.object({
+                        resourceType: z.string().default("issue"),
+                        subtitle: z.string().optional(),
+                    }))}),
+                }),
+            });
+        }"#,
+    )
+    .expect("runtime starts");
+    let contributions = runtime.contributions();
+    let schema = contributions.attachment_sources[0].output.as_ref().unwrap();
+    assert_eq!(
+        schema
+            .validate(&serde_json::json!({"items": [{}]}))
+            .unwrap(),
+        serde_json::json!({"items": [{"resourceType": "issue"}]})
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn dynamic_import_is_lazy_and_reuses_the_namespace() {
     use std::fs;
     let directory = tempfile::tempdir().unwrap();
