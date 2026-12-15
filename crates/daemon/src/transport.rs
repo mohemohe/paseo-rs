@@ -858,6 +858,9 @@ fn set_delivery_capabilities(
     capabilities: Option<&paseo_protocol::HelloCapabilities>,
 ) {
     ctx.set_delivery_capabilities(DeliveryCapabilities {
+        plugin_binary_payloads: capabilities
+            .and_then(|caps| caps.extra.get("plugin_binary_payloads"))
+            == Some(&Value::Bool(true)),
         background_agents: capabilities.and_then(|caps| caps.background_agents) == Some(true),
         agent_active_turn_behaviors: capabilities
             .and_then(|caps| caps.extra.get("agent_active_turn_behaviors"))
@@ -938,6 +941,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            ("plugins".to_owned(), Value::Bool(true)),
+            ("pluginSubscriptions".to_owned(), Value::Bool(true)),
             ("projectSuggestions".to_owned(), Value::Bool(true)),
             ("projectAdd".to_owned(), Value::Bool(true)),
             ("stableProjectIdentity".to_owned(), Value::Bool(true)),
@@ -1259,6 +1264,11 @@ async fn outbound_writer(
 ) {
     while let Some(frame) = frames.recv().await {
         match frame {
+            OutboundFrame::Binary(bytes) => {
+                if writer.send(Message::binary(bytes)).await.is_err() {
+                    break;
+                }
+            }
             OutboundFrame::Text(text) => {
                 if writer.send(Message::text(text)).await.is_err() {
                     break;
@@ -1429,7 +1439,9 @@ async fn handle_text_message(
             );
             services.agent.bind_provider_events(&services.events);
             let checkout = ctx.receives_implicit_checkout_updates();
-            if ctx.receives_implicit_project_updates()
+            // All legacy sockets receive plugin statuses without subscribing.
+            if !ctx.owned_subscriptions()
+                || ctx.receives_implicit_project_updates()
                 || ctx.receives_implicit_provider_updates()
                 || checkout
             {

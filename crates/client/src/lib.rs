@@ -8,8 +8,9 @@ mod target;
 
 pub use client::{
     ClientError, ClientIdentity, DEFAULT_REQUEST_TIMEOUT, DaemonClient, MAX_UPLOAD_BYTES,
-    OMITTED_SUBSCRIPTION_ID, ObservedSubscription, UPLOAD_CHUNK_BYTES, events_subscription_request,
-    new_request_id, subscription_release_request, timeline_subscription_request,
+    OMITTED_SUBSCRIPTION_ID, ObservedSubscription, PluginRpcEvent, PluginRpcOutput,
+    PluginRpcReceiver, UPLOAD_CHUNK_BYTES, events_subscription_request, new_request_id,
+    subscription_release_request, timeline_subscription_request,
 };
 pub use requests::{
     agent_config_apply_request, agent_fork_context_request, archive_workspace_request,

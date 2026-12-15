@@ -24,7 +24,9 @@ const SHARED_HOSTS: &[&str] = &["@getpaseo/plugin", "zod"];
 const CLIENT_ONLY_HOSTS: &[&str] = &[
     "@getpaseo/plugin/client",
     "@getpaseo/plugin/client/ui",
+    "@getpaseo/plugin/client/react-native",
     "react",
+    "react/jsx-runtime",
     "react-native",
     "@tanstack/react-query",
 ];

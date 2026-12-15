@@ -116,15 +116,19 @@ fn neutralize_element(
     let type_value = object.get(js_string!("type"), context)?;
     let Some(type_name) = type_value.as_string() else {
         return Err(type_error(
-            "unsupported component type in plugin UI: only host View/Text/Pressable/Markdown/ExternalLink components are supported",
+            "unsupported component type in plugin UI: expected a host component",
         ));
     };
-    let component = match type_name.to_std_string_escaped().as_str() {
-        "View" => HostComponentKind::View,
-        "Text" => HostComponentKind::Text,
+    let type_name = type_name.to_std_string_escaped();
+    let component = match type_name.as_str() {
+        "View" | "ScrollView" => HostComponentKind::View,
+        "Text" | "ActivityIndicator" => HostComponentKind::Text,
         "Pressable" => HostComponentKind::Pressable,
         "Markdown" => HostComponentKind::Markdown,
         "ExternalLink" => HostComponentKind::ExternalLink,
+        "SettingsSection" => HostComponentKind::SettingsSection,
+        "SettingsAction" => HostComponentKind::SettingsAction,
+        "SettingsSwitch" => HostComponentKind::SettingsSwitch,
         other => {
             return Err(type_error(format!(
                 "unsupported host component {other:?} in plugin UI"
@@ -166,11 +170,7 @@ fn neutralize_element(
         let value = props_object.get(key_name, context)?;
         match name.as_str() {
             "children" => children_values.push(value),
-            "style" => {
-                if let Some(style_object) = value.as_object() {
-                    style = neutralize_style(&style_object, context)?;
-                }
-            }
+            "style" => merge_style(&value, context, &mut style, 0)?,
             "accessibilityRole" => {
                 accessibility_role = value.as_string().map(|value| value.to_std_string_escaped());
             }
@@ -180,6 +180,26 @@ fn neutralize_element(
             "key" | "ref" => {}
             event_name if event_name.starts_with("on") => {
                 if let Some(function) = value.as_object().and_then(JsFunction::from_object) {
+                    // The desktop dispatches only an opaque ID. Bind the next
+                    // controlled value on this render, regardless of prop order.
+                    let function = if component == HostComponentKind::SettingsSwitch
+                        && event_name == "onValueChange"
+                    {
+                        let next = !props_object.get(js_string!("value"), context)?.to_boolean();
+                        boa_engine::NativeFunction::from_copy_closure_with_captures(
+                            |_, _, (callback, next), context| {
+                                callback.call(
+                                    &JsValue::undefined(),
+                                    &[JsValue::from(*next)],
+                                    context,
+                                )
+                            },
+                            (function, next),
+                        )
+                        .to_js_function(context.realm())
+                    } else {
+                        function
+                    };
                     let handler_id =
                         register_event_handler(instance_id, function, context, event_handlers)?;
                     events.insert(event_name.to_owned(), handler_id);
@@ -193,6 +213,17 @@ fn neutralize_element(
         }
     }
 
+    if type_name == "ScrollView" {
+        props
+            .entry("scrollEnabled".to_owned())
+            .or_insert(Value::Bool(true));
+    }
+    if type_name == "ActivityIndicator" {
+        if props.get("animating") == Some(&Value::Bool(false)) {
+            return Ok(NeutralNode::Empty);
+        }
+        children_values = vec![js_string!("Loading…").into()];
+    }
     let mut children = Vec::new();
     for child in children_values {
         neutralize_child(
@@ -235,11 +266,29 @@ fn register_event_handler(
     Ok(id)
 }
 
-fn neutralize_style(
-    object: &JsObject,
+fn merge_style(
+    value: &JsValue,
     context: &mut Context,
-) -> Result<BTreeMap<String, Value>, JsError> {
-    let mut result = BTreeMap::new();
+    result: &mut BTreeMap<String, Value>,
+    depth: usize,
+) -> Result<(), JsError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    if object.is_array() {
+        if depth >= MAX_TREE_DEPTH {
+            return Err(type_error(
+                "plugin UI style exceeded the neutral depth limit",
+            ));
+        }
+        let length = object
+            .get(js_string!("length"), context)?
+            .to_length(context)?;
+        for index in 0..length {
+            merge_style(&object.get(index, context)?, context, result, depth + 1)?;
+        }
+        return Ok(());
+    }
     for key in object.own_property_keys(context)? {
         let name = match &key {
             PropertyKey::String(string) => string.to_std_string_escaped(),
@@ -247,11 +296,13 @@ fn neutralize_style(
             PropertyKey::Symbol(_) => continue,
         };
         let value = object.get(key, context)?;
-        if let Some(json) = json_property_value(&value, context)? {
+        if value.is_undefined() {
+            result.remove(&name);
+        } else if let Some(json) = json_property_value(&value, context)? {
             result.insert(name, json);
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 fn json_property_value(value: &JsValue, context: &mut Context) -> Result<Option<Value>, JsError> {

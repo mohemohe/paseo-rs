@@ -49,7 +49,7 @@ fn mock_now(state: &mut State) -> String {
 
 /// Selects a sidebar row's workspace and shows the workspace page.
 pub(crate) fn open_workspace(state: &mut State, workspace_id: &str) {
-    state.page = Page::Workspace;
+    crate::state::close_settings(state);
     state.row_menu = None;
     select_workspace(state, workspace_id);
 }
@@ -1406,6 +1406,37 @@ pub(crate) fn open_help_link(state: &mut State, url: &str) {
             title: "リンクを開けませんでした".to_owned(),
             message,
         });
+    }
+}
+
+/// Plugin links allow HTTP as well as HTTPS. Rune's system opener also accepts
+/// mailto, so restrict the scheme before recording or submitting the request.
+pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
+    let url = url.trim();
+    if !file_links::is_web_link(url) {
+        eprintln!("paseo-desktop: ignored a non-HTTP(S) plugin link");
+        return;
+    }
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::ExternalUrlRequested {
+                url: url.to_owned(),
+            });
+        return;
+    }
+    let report = |state: &mut State, error: rune::OpenUrlError| {
+        state.visible_error = Some(VisibleError {
+            title: "リンクを開けませんでした".to_owned(),
+            message: error.to_string(),
+        });
+    };
+    if let Err(error) = tx.open_url_then(url, move |state: &mut State, result, _| {
+        if let Err(error) = result {
+            report(state, error);
+        }
+    }) {
+        report(state, error);
     }
 }
 

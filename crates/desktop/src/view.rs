@@ -14,7 +14,7 @@ mod header_actions;
 mod history;
 mod onboarding;
 pub(crate) mod session;
-mod settings;
+pub(crate) mod settings;
 mod setup;
 mod sidebar;
 mod tracks;

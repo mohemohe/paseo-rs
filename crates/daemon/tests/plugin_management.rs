@@ -21,6 +21,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[path = "support/plugin_activity.rs"]
+mod plugin_activity;
+
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
@@ -49,6 +52,16 @@ async fn shutdown_cleanly(handle: DaemonHandle) {
 }
 
 async fn connect_client(handle: &DaemonHandle) -> ClientWebSocket {
+    let mut client = connect_named_client(handle, "plugin-management-test", true).await;
+    plugin_activity::subscribe(&mut client).await;
+    assert!(matches!(
+        receive_session_message(&mut client).await,
+        SessionOutboundMessage::SessionEventsSetSubscriptionResponse { .. }
+    ));
+    client
+}
+
+async fn connect_named_client(handle: &DaemonHandle, id: &str, owned: bool) -> ClientWebSocket {
     let url = format!("ws://{}/ws", handle.local_addr());
     let mut client = bounded(connect_async(url.as_str()))
         .await
@@ -58,7 +71,8 @@ async fn connect_client(handle: &DaemonHandle) -> ClientWebSocket {
         &mut client,
         json!({
             "type": "hello",
-            "clientId": "plugin-management-test",
+            "clientId": id,
+            "capabilities": {"owned_subscriptions": owned},
             "clientType": "cli",
             "protocolVersion": 1,
         }),
@@ -188,6 +202,231 @@ fn plugin_id_request(request_type: &str, request_id: &str, plugin_id: &str) -> V
     })
 }
 
+async fn observe_plugin_event(handle: &DaemonHandle, event: &str) -> (ClientWebSocket, String) {
+    let mut observer = connect_named_client(handle, event, true).await;
+    send_session_message(
+        &mut observer,
+        json!({
+            "type": "session.events.set_subscription.request",
+            "requestId": "subscribe",
+            "events": [event],
+        }),
+    )
+    .await;
+    let SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload } =
+        receive_session_message(&mut observer).await
+    else {
+        panic!("expected subscription response");
+    };
+    (observer, payload.subscription_id.unwrap())
+}
+
+async fn expect_status(observer: &mut ClientWebSocket, payload: Value) {
+    let message = receive_session_message(observer).await;
+    assert_eq!(
+        serde_json::to_value(message).unwrap(),
+        json!({"type": "status", "payload": payload})
+    );
+}
+
+// Subscribe afresh so a second runtime transition from an earlier request
+// cannot satisfy this assertion. The requesting socket remains unsubscribed
+// and must receive only the direct responses checked by the caller.
+async fn send_catalog_mutation(
+    handle: &DaemonHandle,
+    client: &mut ClientWebSocket,
+    request: Value,
+) {
+    let (mut observer, id) = observe_plugin_event(handle, "status.plugin_catalog_changed").await;
+    send_session_message(client, request).await;
+    expect_status(
+        &mut observer,
+        json!({"status": "plugin_catalog_changed", "pluginId": "local-example", "subscriptionId": id}),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_session_receives_untagged_plugin_statuses_without_subscribing() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(&home, json!({"version": 1, "pluginsEnabled": true}));
+    let root = tempfile::tempdir().unwrap();
+    let path = copy_local_plugin(&root.path().join("local-example"));
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    let mut legacy = connect_named_client(&handle, "legacy", false).await;
+    let mut install = plugin_request("plugin.directory.install.request", "install");
+    install["path"] = json!(path);
+    send_session_message(&mut client, install).await;
+    assert!(matches!(
+        receive_session_message(&mut client).await,
+        SessionOutboundMessage::PluginDirectoryInstallResponse { .. }
+    ));
+    let catalog = json!({"status": "plugin_catalog_changed", "pluginId": "local-example"});
+    expect_status(&mut legacy, catalog.clone()).await;
+
+    let directory = home.path().join("plugin-settings/local-example");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("preferences.json"), "{}").unwrap();
+    send_session_message(
+        &mut client,
+        plugin_id_request("plugin.remove.request", "remove", "local-example"),
+    )
+    .await;
+    assert!(matches!(
+        receive_session_message(&mut client).await,
+        SessionOutboundMessage::PluginRemoveResponse { .. }
+    ));
+    // Additional catalog updates can accompany plugin shutdown.
+    loop {
+        let SessionOutboundMessage::OtherStatus { payload } =
+            receive_session_message(&mut legacy).await
+        else {
+            panic!("expected plugin status");
+        };
+        let status = payload.to_value();
+        if status != catalog {
+            assert_eq!(
+                status,
+                json!({"status": "plugin_settings_changed", "pluginId": "local-example", "settingsId": "preferences"})
+            );
+            break;
+        }
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_config_fields_reject_the_entire_patch() {
+    let home = tempfile::tempdir().unwrap();
+    let original = json!({"version": 1, "pluginsEnabled": true});
+    write_config(&home, original.clone());
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    for field in ["mcp", "tools", "usage", "futureOption"] {
+        send_session_message(
+            &mut client,
+            json!({
+                "type": "set_daemon_config_request",
+                "requestId": "mixed",
+                "config": {"pluginsEnabled": false, (field): {"enabled": true}},
+            }),
+        )
+        .await;
+        let error = receive_rpc_error_and_activity(&mut client).await;
+        assert_eq!(error.request_id, "mixed");
+        assert_eq!(
+            error.request_type.as_deref(),
+            Some("set_daemon_config_request")
+        );
+        assert_eq!(error.code.as_deref(), Some("handler_error"));
+        assert!(error.error.contains(field));
+        assert_eq!(read_config(&home), original);
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_toggle_reconciles_running_plugins_and_persists_config() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(&home, json!({"version": 1, "pluginsEnabled": true}));
+    let root = tempfile::tempdir().unwrap();
+    let path = copy_local_plugin(&root.path().join("local-example"));
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    let mut install = plugin_request("plugin.directory.install.request", "install");
+    install["path"] = json!(path);
+    send_catalog_mutation(&handle, &mut client, install).await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginDirectoryInstallResponse { payload } => {
+            assert_eq!(payload.plugin.status, PluginStatus::Running);
+        }
+        other => panic!("expected successful install, received {other:?}"),
+    }
+
+    for (enabled, status, last_log) in [
+        (false, PluginStatus::Disabled, "[paseo] Plugin stopped"),
+        (true, PluginStatus::Running, "[paseo] Plugin ready"),
+    ] {
+        send_catalog_mutation(
+            &handle,
+            &mut client,
+            json!({
+                "type": "set_daemon_config_request",
+                "requestId": "set",
+                "config": {"pluginsEnabled": enabled},
+            }),
+        )
+        .await;
+        let updated = match receive_session_message(&mut client).await {
+            SessionOutboundMessage::SetDaemonConfigResponse { payload } => {
+                assert_eq!(payload.request_id, "set");
+                assert_eq!(payload.config.plugins_enabled, Some(enabled));
+                payload.config
+            }
+            other => panic!("expected updated config, received {other:?}"),
+        };
+        let config = read_config(&home);
+        assert_eq!(config["pluginsEnabled"], enabled);
+        assert_eq!(config["plugins"]["local-example"]["path"], path);
+        assert_eq!(config["plugins"]["local-example"]["enabled"], true);
+
+        send_session_message(
+            &mut client,
+            plugin_request("get_daemon_config_request", "get"),
+        )
+        .await;
+        match receive_session_message(&mut client).await {
+            SessionOutboundMessage::GetDaemonConfigResponse { payload } => {
+                assert_eq!(payload.request_id, "get");
+                assert_eq!(payload.config, updated);
+                assert!(payload.config.extra.is_empty());
+            }
+            other => panic!("expected current config, received {other:?}"),
+        }
+
+        send_session_message(&mut client, plugin_request("plugin.list.request", "list")).await;
+        match receive_session_message(&mut client).await {
+            SessionOutboundMessage::PluginListResponse { payload } => {
+                assert_eq!(payload.plugins.len(), 1);
+                assert_eq!(payload.plugins[0].status, status);
+                assert!(payload.plugins[0].enabled);
+            }
+            other => panic!("expected plugin list, received {other:?}"),
+        }
+        send_session_message(
+            &mut client,
+            plugin_id_request("plugin.logs.get.request", "logs", "local-example"),
+        )
+        .await;
+        match receive_session_message(&mut client).await {
+            SessionOutboundMessage::PluginLogsGetResponse { payload } => {
+                assert_eq!(payload.entries.last().unwrap().message, last_log);
+            }
+            other => panic!("expected runtime logs, received {other:?}"),
+        }
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_requests_return_unsupported_rpc_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    let mut get = plugin_request("plugin.registry.get.request", "get");
+    get["id"] = json!("example/plugin");
+    for request in [plugin_request("plugin.registry.list.request", "list"), get] {
+        send_session_message(&mut client, request.clone()).await;
+        let error = receive_rpc_error_and_activity(&mut client).await;
+        assert_eq!(error.request_id, request["requestId"]);
+        assert_eq!(error.request_type.as_deref(), request["type"].as_str());
+        assert_eq!(error.code.as_deref(), Some("handler_error"));
+        assert_eq!(error.error, "Request failed: not supported by paseo-rs MVP");
+    }
+    shutdown_cleanly(handle).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_plugin_lifecycle_persists_config_logs_and_removes_settings() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
@@ -287,7 +526,8 @@ async fn directory_plugin_lifecycle_persists_config_logs_and_removes_settings() 
         other => panic!("expected plugin logs response, received {other:?}"),
     }
 
-    send_session_message(
+    send_catalog_mutation(
+        &handle,
         &mut client,
         plugin_id_request("plugin.disable.request", "disable-1", "local-example"),
     )
@@ -305,7 +545,8 @@ async fn directory_plugin_lifecycle_persists_config_logs_and_removes_settings() 
         json!(false)
     );
 
-    send_session_message(
+    send_catalog_mutation(
+        &handle,
         &mut client,
         plugin_id_request("plugin.enable.request", "enable-1", "local-example"),
     )
@@ -354,7 +595,9 @@ async fn directory_plugin_lifecycle_persists_config_logs_and_removes_settings() 
     fs::create_dir_all(&settings_directory).expect("create plugin settings directory");
     fs::write(settings_directory.join("preferences.json"), "{}").expect("write plugin settings");
 
-    send_session_message(
+    let (mut settings, id) = observe_plugin_event(&handle, "status.plugin_settings_changed").await;
+    send_catalog_mutation(
+        &handle,
         &mut client,
         plugin_id_request("plugin.remove.request", "remove-1", "local-example"),
     )
@@ -374,6 +617,16 @@ async fn directory_plugin_lifecycle_persists_config_logs_and_removes_settings() 
         "remove should delete the plugin config entry: {config}"
     );
     assert!(!settings_directory.exists());
+    expect_status(
+        &mut settings,
+        json!({
+            "status": "plugin_settings_changed",
+            "pluginId": "local-example",
+            "settingsId": "preferences",
+            "subscriptionId": id,
+        }),
+    )
+    .await;
 
     send_session_message(&mut client, plugin_request("plugin.list.request", "list-2")).await;
     match receive_session_message(&mut client).await {
@@ -659,5 +912,58 @@ async fn malformed_config_is_reported_and_left_untouched() {
         malformed
     );
 
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_inspection_only_requires_a_valid_manifest() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(&home, json!({"version": 1, "pluginsEnabled": true}));
+    let plugin = tempfile::tempdir().unwrap();
+    let manifest = plugin.path().join("paseo-plugin.json");
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    let inspect = |id: &str| {
+        json!({
+            "type": "plugin.directory.inspect.request",
+            "requestId": id,
+            "path": plugin.path(),
+        })
+    };
+    for id in ["missing-manifest", "invalid-manifest"] {
+        if id == "invalid-manifest" {
+            fs::write(&manifest, "{").unwrap();
+        }
+        send_session_message(&mut client, inspect(id)).await;
+        let error = receive_rpc_error_and_activity(&mut client).await;
+        assert_eq!(error.request_id, id);
+        assert_eq!(error.code.as_deref(), Some("handler_error"));
+    }
+    fs::write(
+        manifest,
+        r#"{"id":"local-example","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    for (id, source) in [
+        ("missing-entry", None),
+        ("syntax-error", Some("export default (")),
+        (
+            "missing-import",
+            Some("import './server/missing'; export default () => {};"),
+        ),
+    ] {
+        if let Some(source) = source {
+            fs::write(plugin.path().join("index.server.ts"), source).unwrap();
+        }
+        send_session_message(&mut client, inspect(id)).await;
+        match receive_session_message(&mut client).await {
+            SessionOutboundMessage::PluginDirectoryInspectResponse { payload } => {
+                assert_eq!(payload.request_id, id);
+                assert_eq!(payload.id.as_str(), "local-example");
+            }
+            other => panic!("expected inspection response, received {other:?}"),
+        }
+    }
+    drop(client);
     shutdown_cleanly(handle).await;
 }

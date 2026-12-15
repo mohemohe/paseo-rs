@@ -95,7 +95,88 @@ pub(super) fn main_pane(
             panel_id,
         }) => plugin_panel_tab(state, plugin_id, panel_id, PluginPalette::new(t)),
     };
+    if show_tabs && state.explorer_plugin_panels().next().is_some() {
+        return pane.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(col().grow(1.0).shrink().min_w(0.0).h_full().child(content))
+                .child(plugin_explorer(state, t)),
+        );
+    }
     pane.child(content)
+}
+
+fn plugin_explorer(state: &State, t: &Theme) -> El {
+    let selected = state.explorer_panels.get(&state.selected_workspace);
+    let mut sidebar = col()
+        .key("plugin-explorer")
+        .role("region")
+        .label("Explorer")
+        .h_full()
+        .w(168.0)
+        .gap(4.0)
+        .scroll(rune::ScrollSpec::default());
+    let mut active = None;
+    for panel in state.explorer_plugin_panels() {
+        let id = (panel.plugin_id.clone(), panel.panel_id.clone());
+        let open = selected == Some(&id);
+        if open {
+            active = Some(panel);
+        }
+        sidebar.push_child(
+            row()
+                .key(format!("explorer-tab-{}-{}", id.0, id.1))
+                .role("button")
+                .label(panel.title.clone())
+                .w_full()
+                .gap(6.0)
+                .px(8.0)
+                .py(8.0)
+                .child(crate::plugin_icons::glyph(
+                    state,
+                    panel.icon.as_ref(),
+                    metrics::ICON_SM,
+                    t.foreground,
+                ))
+                .child(
+                    text(panel.title.clone())
+                        .font(type_scale::base())
+                        .color(if open {
+                            t.foreground
+                        } else {
+                            t.foreground_muted
+                        })
+                        .shrink()
+                        .wrap(),
+                )
+                .on_press(move |state: &mut State| {
+                    if open {
+                        state.explorer_panels.remove(&state.selected_workspace);
+                    } else {
+                        state
+                            .explorer_panels
+                            .insert(state.selected_workspace.clone(), id.clone());
+                    }
+                    state.notify_plugin_workspace();
+                }),
+        );
+    }
+    if let Some(panel) = active {
+        sidebar = sidebar.w(320.0);
+        if let Some(error) = &panel.error {
+            sidebar.push_child(text(error.clone()).color(t.status_danger).wrap());
+        } else if let Some(tree) = &panel.tree {
+            sidebar.push_child(crate::plugin_view::render_panel_tree(
+                tree,
+                &panel.plugin_id,
+                &PluginPalette::new(t),
+                "explorer-root",
+            ));
+        }
+    }
+    sidebar
 }
 
 fn empty_state(key: &str, message: &str, t: &Theme) -> El {
@@ -852,7 +933,7 @@ fn tab_rail(
                         format!("tab-{id}"),
                         CREATING_AGENT.to_owned(),
                         ChipParts {
-                            glyph: &icons::SQUARE_PEN,
+                            glyph: TabGlyph::Static(&icons::SQUARE_PEN),
                             status: AgentStatus::Streaming,
                             close: None,
                         },
@@ -1047,9 +1128,14 @@ fn status_mark(key: &str, status: AgentStatus, backdrop: Color, t: &Theme) -> Op
     Some(mark.key(format!("{key}-status")))
 }
 
+enum TabGlyph<'a> {
+    Static(&'static Icon),
+    Plugin(&'a State, Option<&'a paseo_plugin_ui::PluginIcon>),
+}
+
 /// What a tab chip shows besides its title.
-struct ChipParts {
-    glyph: &'static Icon,
+struct ChipParts<'a> {
+    glyph: TabGlyph<'a>,
     status: AgentStatus,
     /// The tab the close control closes, and the control's label, for tabs that can be closed.
     close: Option<(WorkspaceTabSlot, String)>,
@@ -1058,7 +1144,7 @@ struct ChipParts {
 /// A 28 pt tab chip: 14 pt glyph (with the agent's status mark), truncated title,
 /// `surfaceSelected` while active. A closable chip shows its close control only while hovered
 /// or focused, over a fade at its trailing edge, so the title keeps the chip's whole width.
-fn tab_chip(key: String, label: String, parts: ChipParts, active: bool, t: &Theme) -> El {
+fn tab_chip(key: String, label: String, parts: ChipParts<'_>, active: bool, t: &Theme) -> El {
     let ink = if active {
         t.foreground
     } else {
@@ -1076,11 +1162,15 @@ fn tab_chip(key: String, label: String, parts: ChipParts, active: bool, t: &Them
     let mut glyph = el()
         .size(metrics::ICON_SM, metrics::ICON_SM)
         .center()
-        .child(
-            icon(parts.glyph, metrics::ICON_SM)
-                .key(format!("{key}-{}", parts.glyph.name))
+        .child(match parts.glyph {
+            TabGlyph::Static(symbol) => icon(symbol, metrics::ICON_SM)
+                .key(format!("{key}-{}", symbol.name))
                 .color(ink),
-        );
+            TabGlyph::Plugin(state, source) => {
+                crate::plugin_icons::glyph(state, source, metrics::ICON_SM, ink)
+                    .key(format!("{key}-plugin-icon"))
+            }
+        });
     if let Some(mark) = status_mark(&key, parts.status, rest, t) {
         glyph.push_child(mark);
     }
@@ -1174,7 +1264,7 @@ fn agent_tab(workspace: &Workspace, agent: &AgentSession, active: bool, t: &Them
         format!("tab-{}", agent.id),
         agent.title.clone(),
         ChipParts {
-            glyph: provider_icon(&agent.provider),
+            glyph: TabGlyph::Static(provider_icon(&agent.provider)),
             status: agent.status,
             close: Some((
                 WorkspaceTabSlot::Agent(agent.id.clone()),
@@ -1215,15 +1305,20 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
                 }
                 None => NEW_AGENT.to_owned(),
             };
-            (title, &icons::SQUARE_PEN)
+            (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
-        WorkspaceTab::Setup => ("セットアップ".into(), &icons::SETTINGS),
+        WorkspaceTab::Setup => ("セットアップ".into(), TabGlyph::Static(&icons::SETTINGS)),
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
         } => (
             state.plugin_panel_title(plugin_id, panel_id),
-            &icons::BLOCKS,
+            TabGlyph::Plugin(
+                state,
+                state
+                    .plugin_panel(plugin_id, panel_id)
+                    .and_then(|panel| panel.icon.as_ref()),
+            ),
         ),
     };
     let select = tab.clone();
@@ -1283,7 +1378,12 @@ fn new_tab_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                         "new-tab-plugin-{}-{}",
                         panel.plugin_id, panel.panel_id
                     ))
-                    .icon(&icons::BLOCKS)
+                    .lead(crate::plugin_icons::glyph(
+                        state,
+                        panel.icon.as_ref(),
+                        metrics::ICON_SM,
+                        t.foreground,
+                    ))
                     .on_select(move |state: &mut State| {
                         open_plugin_panel_tab(state, &plugin_id, &panel_id)
                     }),

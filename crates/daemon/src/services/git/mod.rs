@@ -769,8 +769,13 @@ impl GitRuntimeService {
     ) -> Option<Arc<WorkspaceGitSnapshot>> {
         let service = self.clone();
         let owned = cwd.to_owned();
-        let task =
-            tokio::spawn(async move { service.refresh_git(&owned, Some(GIT_SNAPSHOT_TTL)).await });
+        let task = tokio::spawn(async move {
+            let snapshot = service.refresh_git(&owned, Some(GIT_SNAPSHOT_TTL)).await;
+            // A cold checkout has no forge target until this read completes,
+            // which can be after the caller's warm-up budget expires.
+            service.spawn_forge_refresh_if_due(&owned);
+            snapshot
+        });
         match tokio::time::timeout(budget, task).await {
             Ok(Ok(snapshot)) => Some(snapshot),
             Ok(Err(_)) => None,
@@ -1337,6 +1342,32 @@ mod tests {
             .pull_request
             .as_ref()?
             .number
+    }
+
+    #[tokio::test]
+    async fn cold_checkout_refreshes_forge_after_warm_budget_expires() {
+        let root = tempfile::tempdir().expect("root");
+        let (repo, gh, _fail) = github_checkout(root.path(), "0");
+        let service = GitRuntimeService::new(
+            root.path().to_path_buf(),
+            gh,
+            Duration::from_secs(3_600),
+            Arc::default(),
+        );
+        let cwd = repo.to_string_lossy();
+        let lock = service.git_lock(&cwd);
+        let guard = lock.lock().await;
+        assert!(service.warm(&cwd, Duration::ZERO).await.is_none());
+        drop(guard);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pull_request_number(&service, &cwd).is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the detached read should start the forge poll");
+        assert_eq!(pull_request_number(&service, &cwd), Some(7));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

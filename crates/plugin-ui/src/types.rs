@@ -27,6 +27,14 @@ pub struct WorkspacePanelContribution {
     pub locations: Vec<String>,
 }
 
+/// Settings screens in the plugin detail view, in registration order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SettingsScreenContribution {
+    pub id: String,
+    pub title: String,
+    pub icon: Option<PluginIcon>,
+}
+
 /// Owned command-center item metadata.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandCenterItemContribution {
@@ -52,6 +60,8 @@ pub struct ComposerPillContribution {
 /// Current active contribution snapshot maintained by the worker.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginContributions {
+    #[serde(default)]
+    pub settings_screens: Vec<SettingsScreenContribution>,
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
@@ -114,6 +124,9 @@ pub enum HostComponentKind {
     Pressable,
     Markdown,
     ExternalLink,
+    SettingsSection,
+    SettingsAction,
+    SettingsSwitch,
 }
 
 /// One owned UI tree node. Event callbacks are represented only by opaque IDs;
@@ -149,6 +162,11 @@ pub struct NeutralUiTree {
 /// Serializable render input supplied by the host adapter.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PanelRenderInput {
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub host_label: String,
+    pub location: String,
     pub workspace_id: String,
     pub workspace_name: String,
     pub theme: PanelTheme,
@@ -160,7 +178,10 @@ impl PanelRenderInput {
     pub fn new(workspace_id: impl Into<String>, workspace_name: impl Into<String>) -> Self {
         let workspace_id = workspace_id.into();
         Self {
+            host_id: String::new(),
+            host_label: String::new(),
             workspace_id,
+            location: "workspace".into(),
             workspace_name: workspace_name.into(),
             theme: PanelTheme::default(),
             layout: PanelLayout::default(),
@@ -205,6 +226,8 @@ pub enum PluginUiEvent {
         tree: NeutralUiTree,
     },
     OpenPanelRequested {
+        agent_id: Option<String>,
+        location: Option<String>,
         panel_id: String,
         workspace_id: Option<String>,
     },
@@ -334,12 +357,127 @@ impl AgentEventSink {
     }
 }
 
+/// Owned RPC payload. Missing JSON represents JavaScript undefined.
+#[derive(Debug, PartialEq)]
+pub enum RpcOutput {
+    Json(Option<Value>),
+    Binary(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RpcSubscriptionEvent {
+    Ready,
+    Event(RpcOutput),
+    Closed(Option<String>),
+}
+
+// Allow a full-sized plugin frame, but bound both large payloads and tiny event floods.
+pub(crate) const MAX_QUEUED_RPC_EVENTS: usize = 64;
+const MAX_QUEUED_RPC_BYTES: usize = 100 * 1024 * 1024;
+
+fn json_event_bytes(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(json_event_bytes).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| size_of::<String>() + key.len() + json_event_bytes(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
+#[derive(Default)]
+struct RpcEventQueue {
+    events: VecDeque<(RpcSubscriptionEvent, usize)>,
+    bytes: usize,
+    closed: bool,
+    overflow: bool,
+}
+
+#[derive(Clone)]
+pub struct RpcEventSink {
+    operation_id: u64,
+    commands: Sender<WorkerCommand>,
+    queue: Arc<Mutex<RpcEventQueue>>,
+}
+
+impl RpcEventSink {
+    pub(crate) fn new(operation_id: u64, commands: Sender<WorkerCommand>) -> Self {
+        Self {
+            operation_id,
+            commands,
+            queue: Arc::default(),
+        }
+    }
+
+    pub fn send(&self, event: RpcSubscriptionEvent) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.closed {
+            return;
+        }
+        let bytes = match &event {
+            RpcSubscriptionEvent::Event(RpcOutput::Binary(data)) => data.len(),
+            RpcSubscriptionEvent::Event(RpcOutput::Json(Some(value))) => json_event_bytes(value),
+            RpcSubscriptionEvent::Closed(Some(message)) => message.len(),
+            _ => 0,
+        };
+        if queue.events.len() >= MAX_QUEUED_RPC_EVENTS || bytes > MAX_QUEUED_RPC_BYTES - queue.bytes
+        {
+            // Discard the backlog so teardown never waits for a full queue of JS callbacks.
+            queue.events.clear();
+            queue.closed = true;
+            queue.overflow = true;
+        } else {
+            queue.closed = matches!(event, RpcSubscriptionEvent::Closed(_));
+            queue.bytes += bytes;
+            queue.events.push_back((event, bytes));
+        }
+        // One lightweight wake per accepted event preserves FIFO ordering relative to
+        // render commands. Control messages never compete for event capacity.
+        if self
+            .commands
+            .send(WorkerCommand::SubscriptionEvent {
+                operation_id: self.operation_id,
+                sink: self.clone(),
+            })
+            .is_err()
+        {
+            queue.events.clear();
+            queue.closed = true;
+        }
+    }
+
+    pub(crate) fn dequeue(&self) -> Option<Result<RpcSubscriptionEvent, &'static str>> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut queue.overflow) {
+            return Some(Err("RPC subscription event queue overflow"));
+        }
+        let (event, bytes) = queue.events.pop_front()?;
+        queue.bytes -= bytes;
+        Some(Ok(event))
+    }
+}
+
 /// RPC invocation requested by plugin JavaScript.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RpcInvocation {
     pub operation_id: u64,
     pub method: String,
-    pub input: Value,
+    /// None is omitted, Some(Value::Null) is explicit null.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_rpc_input",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input: Option<Value>,
+}
+
+fn deserialize_rpc_input<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 /// Agent-list invocation requested by plugin JavaScript.
@@ -353,12 +491,45 @@ pub struct AgentListInvocation {
 /// called on the Boa worker thread, but implementations must complete through
 /// the supplied owned handles and may use their own threads.
 pub trait PluginClientHost: Send + Sync + 'static {
+    /// Device records are shared by plugin ID and definition ID across servers.
+    fn read_device_settings(&self, _id: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    fn write_device_settings(&self, _id: &str, _value: Value) -> Result<(), String> {
+        Err("Device settings storage is unavailable".into())
+    }
+
     fn invoke_rpc(
         &self,
         invocation: RpcInvocation,
         completion: HostCompletion<Result<Value, HostCallError>>,
     );
 
+    /// Existing JSON-only hosts can continue implementing invoke_rpc.
+    fn invoke_rpc_output(
+        &self,
+        invocation: RpcInvocation,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        self.invoke_rpc(
+            invocation,
+            HostCompletion::new(move |result: Result<Value, HostCallError>| {
+                completion
+                    .clone()
+                    .complete(result.map(|value| RpcOutput::Json(Some(value))));
+            }),
+        );
+    }
+
+    fn subscribe_rpc(&self, _invocation: RpcInvocation, events: RpcEventSink) {
+        events.send(RpcSubscriptionEvent::Closed(Some(
+            "RPC subscriptions are unavailable".into(),
+        )));
+    }
+
+    /// For subscriptions, send Closed on the original sink when cancellation
+    /// finishes, including any release error so handle.release() can reject.
     fn cancel_rpc(&self, _operation_id: u64) {}
 
     fn list_agents(

@@ -126,7 +126,7 @@ impl DaemonServices {
             workspace,
             agent,
             provider_installation,
-            plugin: PluginService::new(paseo_home.clone()),
+            plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events)),
             usage,
             events,
             paseo_home,

@@ -1041,6 +1041,13 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     drain_bridge_events(&bridge.events);
     bridge
         .commands
+        .send(BridgeCommand::SetPluginApprovals {
+            server_id: client.server_info().server_id.as_str().to_owned(),
+            allowed: ["local-example".to_owned()].into(),
+        })
+        .expect("approve the counter on this server");
+    bridge
+        .commands
         .send(BridgeCommand::ReloadPlugin {
             plugin_id: "local-example".to_owned(),
         })
@@ -1064,6 +1071,8 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     bridge
         .commands
         .send(BridgeCommand::PluginWorkspaceInput {
+            host_label: "Fixture host".into(),
+            open_panels: [("local-example".into(), "counter".into(), "workspace".into())].into(),
             workspace_id: workspace_id.clone(),
             workspace_name: workspace_name.clone(),
         })

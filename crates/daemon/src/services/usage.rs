@@ -19,10 +19,10 @@ use paseo_core::config::read_persisted_config;
 use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::{
     AvailableUsageReport, IsoDateTimeString, OtherStatusPayload, SessionEventSubscription,
-    SessionOutboundMessage, TaggedAvailableUsageReport, UsageAccount, UsageBalance,
-    UsageBalanceUnit, UsageDetail, UsageEntryReport, UsageErrorReport, UsageLastSuccessful,
-    UsageLoginError, UsageLoginErrorReport, UsageProblem, UsageRefreshDeferred, UsageReportEntry,
-    UsageTone, UsageWindow,
+    TaggedAvailableUsageReport, UsageAccount, UsageBalance, UsageBalanceUnit, UsageDetail,
+    UsageEntryReport, UsageErrorReport, UsageLastSuccessful, UsageLoginError,
+    UsageLoginErrorReport, UsageProblem, UsageRefreshDeferred, UsageReportEntry, UsageTone,
+    UsageWindow,
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -431,24 +431,10 @@ impl UsageService {
         let Ok(payload) = OtherStatusPayload::usage_report_changed(report) else {
             return;
         };
-        for (ctx, tags) in self
-            .inner
+        self.inner
             .events
-            .recipients(SessionEventSubscription::StatusUsageReportChanged)
-        {
-            for tag in tags {
-                let mut payload = payload.clone();
-                if let Some(tag) = tag {
-                    payload
-                        .fields
-                        .insert("subscriptionId".to_owned(), Value::String(tag));
-                }
-                ctx.send_session(SessionOutboundMessage::OtherStatus {
-                    payload: Box::new(payload),
-                })
-                .await;
-            }
-        }
+            .announce_status(SessionEventSubscription::StatusUsageReportChanged, payload)
+            .await;
     }
 
     /// Upstream `fetchUsage` for a Claude login.

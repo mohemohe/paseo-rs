@@ -84,6 +84,8 @@ fn nested_object_value(depth: usize) -> Value {
     nested
 }
 
+// Move each level into its parent. json!([nested]) recursively serializes the
+// entire subtree on each iteration, before the timeline sees the input.
 fn nested_array_value(depth: usize) -> Value {
     let mut nested = Value::String("leaf".to_owned());
     for _ in 0..depth {
@@ -1488,20 +1490,10 @@ fn deeply_nested_arrays_append_fetch_and_read_full_history() {
     timeline
         .create(&scope, &TimelineSeed::default())
         .expect("create");
-    let mut nested = json!("leaf");
-    for _ in 0..130 {
-        nested = json!([nested]);
-    }
     timeline
         .append(
             &scope,
-            &[TimelineEntry::new(json!({
-                "type":"tool_call",
-                "callId":"deep-array",
-                "name":"bash",
-                "status":"completed",
-                "detail":{"type":"shell","command":"echo deep","result":nested}
-            }))],
+            &[deep_tool_entry("deep-array", nested_array_value(130))],
         )
         .expect("append deep row");
 
@@ -1543,20 +1535,13 @@ fn three_thousand_nested_arrays_fetch_bounded_and_full_history_stays_complete() 
         .create(&scope, &TimelineSeed::default())
         .expect("create");
     let depth = 3_000;
-    let mut nested = json!("leaf");
-    for _ in 0..depth {
-        nested = json!([nested]);
-    }
     timeline
         .append(
             &scope,
-            &[TimelineEntry::new(json!({
-                "type":"tool_call",
-                "callId":"deep-array-3000",
-                "name":"bash",
-                "status":"completed",
-                "detail":{"type":"shell","command":"echo deep","result":nested}
-            }))],
+            &[deep_tool_entry(
+                "deep-array-3000",
+                nested_array_value(depth),
+            )],
         )
         .expect("append very deep row");
 
