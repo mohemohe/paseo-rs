@@ -3,7 +3,7 @@
 # scripts/build_macos_debug.sh (debug). Source this file and call
 # `paseo_macos_app_main <release|debug>`; sourcing alone runs nothing.
 #
-# Builds paseo-desktop, paseo-rs and paseo-plugin-host with mbx and assembles
+# Builds paseo-desktop, paseo-rs and paseo-plugin-host with Cargo and assembles
 # dist/macos/<profile>/Paseo.rs.app:
 #
 #   Contents/Info.plist
@@ -159,7 +159,7 @@ paseo_macos_app_main() {
   paseo_app_require_macos
 
   local display_name bundle_id
-  local -a cargo_args=(build -j 3 --locked --message-format=json-render-diagnostics
+  local -a cargo_args=(build --locked --message-format=json-render-diagnostics
     -p paseo-desktop -p paseo-cli -p paseo-plugin-runtime
     --bin paseo-desktop --bin paseo-rs --bin paseo-plugin-host)
   case $profile in
@@ -177,7 +177,7 @@ paseo_macos_app_main() {
       ;;
   esac
 
-  paseo_app_require_tool mbx
+  paseo_app_require_tool cargo
   paseo_app_require_tool rustc
   paseo_app_require_tool plutil
   paseo_app_require_tool codesign
@@ -190,7 +190,7 @@ paseo_macos_app_main() {
   # Fail before the (long) build; checked again right before assembling.
   paseo_app_check_output_tree "$repo_root" "$profile"
 
-  # Run mbx from the workspace root so rust-toolchain.toml applies.
+  # Run Cargo from the workspace root so rust-toolchain.toml applies.
   CDPATH='' cd -- "$repo_root"
 
   # The bundle must contain binaries that run on this Mac. An explicit target
@@ -206,7 +206,7 @@ paseo_macos_app_main() {
 
   paseo_app_log "Reading cargo metadata"
   local metadata target_dir raw_version version
-  metadata=$(MBX_DISPLAY=plain mbx metadata --format-version 1 --no-deps --locked)
+  metadata=$(cargo metadata --format-version 1 --no-deps --locked)
   target_dir=$(paseo_app_json_get "$metadata" target_directory) ||
     paseo_app_die "could not read target_directory from cargo metadata"
   raw_version=$(paseo_app_package_version "$metadata" paseo-desktop) ||
@@ -223,8 +223,8 @@ paseo_macos_app_main() {
   PASEO_APP_CARGO_MESSAGES=$(/usr/bin/mktemp -t paseo-rs-cargo-messages) ||
     paseo_app_die "could not create a temporary file"
   trap '/bin/rm -f -- "$PASEO_APP_CARGO_MESSAGES"' EXIT
-  MBX_DISPLAY=plain mbx "${cargo_args[@]}" >"$PASEO_APP_CARGO_MESSAGES" ||
-    paseo_app_die "mbx build failed"
+  cargo "${cargo_args[@]}" >"$PASEO_APP_CARGO_MESSAGES" ||
+    paseo_app_die "cargo build failed"
 
   local desktop_exe cli_exe host_exe name exe
   for name in paseo-desktop paseo-rs paseo-plugin-host; do

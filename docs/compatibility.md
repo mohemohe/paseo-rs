@@ -163,20 +163,20 @@ Covered by `crates/desktop/tests/composer_bridge.rs` (our daemon with the fake C
 | Validation schemas | The fixture's Zod subset: `z.object`, `z.number`, and `z.string` for RPC input/output contracts | `implemented` |
 | Server RPC registration | `PluginServerContext.handle(incrementRpc, increment)` | `implemented` |
 | Server lifecycle | Cleanup function returned by the server contribution | `implemented` |
-| Workspace panels | `PluginClientContext.addWorkspacePanel` with `id`, `title`, `icon`, `context`, `locations`, and `Component` | `partial`: registration and rendering work; the desktop opens a panel as a workspace tab from the tab bar's "+" menu; the `explorer` location and the panel icon are not presented |
+| Workspace panels | `PluginClientContext.addWorkspacePanel` with `id`, `title`, `icon`, `context`, `locations`, and `Component` | `partial`: registration and rendering work; the desktop shows panel icons and supports workspace tabs and the `explorer` area. Agent-targeted panels are unsupported |
 | Command Center | `PluginClientContext.addCommandCenterItem` and `onSelect({ openPanel })` | `partial`: registration and selection work in the runtime; the desktop only lists item titles as text in Settings → プラグイン and cannot select them |
-| Composer pills | `PluginClientContext.addComposerPill`, removal, and press behavior | `partial`: registration, removal, and press work in the runtime; the desktop shows each pill's label above the composer of its workspace (and agent) with its title as tooltip, and pressing it runs the plugin's press handler on the plugin worker; pill icons are not drawn |
-| Panel opening | `PluginClientContext.openPanel("counter", { workspaceId })` | `partial`: the runtime emits an owned open-panel event; the desktop ignores it |
+| Composer pills | `PluginClientContext.addComposerPill`, removal, and press behavior | `partial`: registration, removal, and press work in the runtime; the desktop shows the label and supported icon above the matching composer, with the title as a tooltip |
+| Panel opening | `PluginClientContext.openPanel("counter", { workspaceId })` | `partial`: the desktop opens the registered panel in the requested workspace and supports workspace and explorer locations |
 | Agent observation | `client.paseo.agents.list({ subscribe: {}, signal })`, snapshots, `agent_update` messages, and abort | `implemented` |
 | Client lifecycle | Cleanup function returned by the client contribution, including aborting observation and removing pills | `implemented` |
 | Workspace hook | `useWorkspace(workspaceId, selector)` | `implemented` |
 | RPC hook | `useRpc(incrementRpc)` | `implemented` |
 | Mutation hook | The fixture's `@tanstack/react-query` `useMutation({ mutationFn })` subset (`data`, `error`, `isPending`, `mutate`) | `implemented` |
 | React hooks | The fixture's `react` `useMemo` and `useCallback` | `implemented` |
-| React Native primitives | `react-native` `View`, `Text`, and `Pressable`, including `style`, `accessibilityRole`, `accessibilityLabel`, and `onPress` | `partial`: events and accessibility metadata work; style conversion to Rune covers a subset and is approximate |
-| Host UI components | `@getpaseo/plugin/client/ui` `Markdown` and `ExternalLink` | `partial`: Markdown is shown as plain text with simple markers stripped; `ExternalLink` is shown as text and never opens the URL |
+| React Native primitives | `react-native` `View`, `Text`, and `Pressable`, including `style`, `accessibilityRole`, `accessibilityLabel`, and `onPress` | `partial`: events and accessibility metadata work; Rune supports style arrays, `StyleSheet.create` and a subset of layout and text styles. Per-side border colors and `wrap-reverse` are unsupported |
+| Host UI components | `@getpaseo/plugin/client/ui` `Markdown` and `ExternalLink` | `partial`: Rune renders Markdown. External links open HTTP and HTTPS URLs with the system opener |
 | Panel props | `theme.colors`, `layout.compact`, `workspaceId`, and optional `navigation.openBrowser` | `partial`: theme, layout, and workspace props are supplied; the desktop does not offer `navigation.openBrowser` |
-| Icons | Inline SVG via `{ svg: counterIcon }` and the host icon name `"Blocks"` | `partial`: registered and validated by the runtime; the desktop does not draw them |
+| Icons | Inline SVG via `{ svg: counterIcon }` and the host icon name `"Blocks"` | `partial`: the desktop renders inline SVG and embedded Lucide icons on panels and pills. It does not embed the full Lucide catalog |
 | Console | `console.error` on agent observation failure | `partial`: captured by the runtime as owned console events; the desktop discards them |
 | Runtime intrinsics | `Map`, promise continuations, and a host-provided `AbortController` subset | `implemented` |
 
@@ -189,7 +189,9 @@ Covered by `crates/desktop/tests/composer_bridge.rs` (our daemon with the fake C
 
 ## Compatibility boundaries
 
-Full Node.js, CommonJS, npm, React, and React Native compatibility is out of scope. The MVP provides only the narrow host-owned subsets the pinned `local-plugin` fixture needs. Arbitrary npm packages, community plugins, Node built-ins, CommonJS semantics, a complete React renderer, and the complete React Native API are not targets.
+The desktop requires per-device approval to run client plugins. It can render custom settings screens registered with `addSettingsScreen`. The UI subset lacks text inputs, `settingsRpc`, and translated titles (`PluginMessage` and `defineTranslations`). Full React and React Native compatibility is out of scope.
+
+Each enabled server plugin runs in a separate supervised `paseo-plugin-host` process. The daemon kills a host that exceeds the RPC deadline and retries startup with bounded backoff. Process isolation does not sandbox untrusted code.
 
 The compiler allows only these host imports:
 
@@ -203,8 +205,8 @@ TypeScript type-only imports are erased during transformation; there is no type 
 
 The daemon sends `clientBundle` as an upstream-style CommonJS factory expression. `clientBundleHash` is the lowercase SHA-256 hex digest of the exact UTF-8 source. The plugin UI runtime accepts these factories, including upstream esbuild output that uses the supported host APIs, and still reads legacy `paseo-rs.module-graph.v1` JSON bundles. Plugin authors write ESM. SVG file imports are unsupported, but inline SVG strings work. Binary terminal frames, remote plugin sources, and manifest build-command execution are not implemented.
 
-The daemon and Rust client also support plugin subscriptions registered with `defineSubscription` and `server.handle`. The server accepts an `event` contract via `defineRpc` and the `server.subscribe` alias. The handler receives `{ paseo, push, signal }`. As in ordinary RPC handlers, `paseo` is currently `null`. The worker validates inputs and events against its Zod subset, including unions and `z.instanceof(Uint8Array)`. The subscription response precedes all pushes, including those made during setup. Release and disconnect abort the signal. The loopback tests in `crates/daemon/tests/plugin_runtime.rs` use a separate subscription fixture.
+The daemon and Rust client also support plugin subscriptions registered with `defineSubscription` and `server.handle`. The server accepts an `event` contract via `defineRpc` and the `server.subscribe` alias. The handler receives `{ paseo, push, signal }`. As in ordinary RPC handlers, `paseo` is currently `null`. The worker validates inputs and events against its Zod subset, including unions and `z.instanceof(Uint8Array)`. The subscription response precedes all pushes, including those made during setup. Release and disconnect abort the signal. Handlers can inspect `signal.reason`, call `signal.throwIfAborted()`, or register an abort listener via `onabort` or `addEventListener`. The loopback tests in `crates/daemon/tests/plugin_runtime.rs` use a separate subscription fixture.
 
-A top-level `Uint8Array` can be a result (`0x21`) or an event (`0x20`). Nested byte arrays are rejected. A client without `plugin_binary_payloads` receives `rpc_error` for a binary result and a stream closure for a binary event. The daemon does not accept binary invocation inputs (`0x22`).
+A top-level `Uint8Array` can be a result (`0x21`) or an event (`0x20`). Nested byte arrays are rejected. A client without `plugin_binary_payloads` receives `rpc_error` for a binary invocation result. Binary subscription events use WebSocket binary frames regardless of that capability. The daemon does not accept binary invocation inputs (`0x22`).
 
 This MVP does not claim full Paseo compatibility. Update a status here only when the behavior is implemented and tested.
