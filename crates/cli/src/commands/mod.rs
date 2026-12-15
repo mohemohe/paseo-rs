@@ -9,6 +9,7 @@ pub mod agent;
 pub mod agent_support;
 pub mod daemon;
 pub mod plugin;
+mod plugin_scaffold;
 pub mod project;
 pub mod workspace;
 
