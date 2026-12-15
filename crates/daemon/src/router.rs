@@ -919,11 +919,14 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::GetProvidersSnapshot(_)
+        SessionInboundMessage::RefreshProvidersSnapshot(_)
+        | SessionInboundMessage::GetProvidersSnapshot(_)
         | SessionInboundMessage::ProviderControlsList(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ProviderDiagnostic(_)
+        SessionInboundMessage::ListProviderFeatures(_)
+        | SessionInboundMessage::ListAvailableProviders(_)
+        | SessionInboundMessage::ProviderDiagnostic(_)
         | SessionInboundMessage::ProviderInstallationInspect(_)
         | SessionInboundMessage::ProviderInstallationCheckUpdates(_)
         | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_)
@@ -1069,6 +1072,9 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::AgentSkillsImportLegacySelection { .. } => {
             "agent.skills.import_legacy_selection.request"
         }
+        SessionInboundMessage::ListProviderFeatures(_) => "list_provider_features_request",
+        SessionInboundMessage::ListAvailableProviders(_) => "list_available_providers_request",
+        SessionInboundMessage::RefreshProvidersSnapshot(_) => "refresh_providers_snapshot_request",
         SessionInboundMessage::GetProvidersSnapshot(_) => "get_providers_snapshot_request",
         SessionInboundMessage::ProviderControlsList(_) => "provider.controls.list.request",
         SessionInboundMessage::ProviderDiagnostic(_) => "provider_diagnostic_request",
@@ -2008,6 +2014,17 @@ pub(crate) async fn dispatch(
                         .await;
                 }
             }
+        }
+        request @ (SessionInboundMessage::ListProviderFeatures(_)
+        | SessionInboundMessage::ListAvailableProviders(_)
+        | SessionInboundMessage::RefreshProvidersSnapshot(_)) => {
+            ctx.send_rpc_error(
+                paseo_protocol::request_id(&request).unwrap().to_owned(),
+                Some(inbound_message_type(&request).to_owned()),
+                "Unsupported provider request",
+                None,
+            )
+            .await;
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => {
             services

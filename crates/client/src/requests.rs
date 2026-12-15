@@ -613,13 +613,59 @@ pub fn agent_config_apply_request(
     }))
 }
 
+/// `list_provider_features_request`.
+pub fn list_provider_features_request(
+    request_id: &str,
+    draft_config: ProviderDraftConfig,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ListProviderFeatures(Box::new(
+        paseo_protocol::ListProviderFeaturesRequestPayload {
+            request_id: request_id.to_owned(),
+            draft_config,
+        },
+    ))
+}
+
+/// `list_available_providers_request`.
+pub fn list_available_providers_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ListAvailableProviders(Box::new(
+        paseo_protocol::ListAvailableProvidersRequestPayload {
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+/// `refresh_providers_snapshot_request`.
+pub fn refresh_providers_snapshot_request(
+    request_id: &str,
+    cwd: Option<&str>,
+    providers: Option<Vec<String>>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::RefreshProvidersSnapshot(Box::new(
+        paseo_protocol::RefreshProvidersSnapshotRequestPayload {
+            request_id: request_id.to_owned(),
+            cwd: cwd.map(ToOwned::to_owned),
+            providers,
+        },
+    ))
+}
+
 /// `get_providers_snapshot_request` (upstream `getProvidersSnapshot`). Read the answer with
 /// [`paseo_protocol::GetProvidersSnapshotResponsePayload::resolved_entries`]: daemons may send
 /// a compact snapshot.
 pub fn providers_snapshot_request(request_id: &str, cwd: Option<&str>) -> SessionInboundMessage {
+    providers_snapshot_request_with_if_none_match(request_id, cwd, None)
+}
+
+/// Send the cached snapshot hash to allow a `notModified` response.
+pub fn providers_snapshot_request_with_if_none_match(
+    request_id: &str,
+    cwd: Option<&str>,
+    if_none_match: Option<&str>,
+) -> SessionInboundMessage {
     SessionInboundMessage::GetProvidersSnapshot(Box::new(GetProvidersSnapshotRequestPayload {
         cwd: cwd.map(ToOwned::to_owned),
-        if_none_match: None,
+        if_none_match: if_none_match.map(ToOwned::to_owned),
         request_id: request_id.to_owned(),
     }))
 }
@@ -1046,6 +1092,42 @@ mod tests {
     fn wire(message: SessionInboundMessage) -> Value {
         let text = encode_ws_inbound(&WSInboundMessage::Session { message }).expect("encodes");
         serde_json::from_str::<Value>(&text).expect("json")["message"].clone()
+    }
+
+    #[test]
+    fn provider_rpc_builders() {
+        let draft = json!({"provider":"claude","cwd":"/repo"});
+        assert_eq!(
+            wire(list_provider_features_request(
+                "f",
+                serde_json::from_value(draft.clone()).unwrap()
+            )),
+            json!({"type":"list_provider_features_request","requestId":"f","draftConfig":draft})
+        );
+        assert_eq!(
+            wire(list_available_providers_request("a")),
+            json!({"type":"list_available_providers_request","requestId":"a"})
+        );
+        assert_eq!(
+            wire(refresh_providers_snapshot_request(
+                "r",
+                None,
+                Some(vec!["claude".into()])
+            )),
+            json!({"type":"refresh_providers_snapshot_request","requestId":"r","providers":["claude"]})
+        );
+        assert_eq!(
+            wire(providers_snapshot_request("s", None)),
+            json!({"type":"get_providers_snapshot_request","requestId":"s"})
+        );
+        assert_eq!(
+            wire(providers_snapshot_request_with_if_none_match(
+                "s",
+                Some("/repo"),
+                Some("hash")
+            )),
+            json!({"type":"get_providers_snapshot_request","requestId":"s","cwd":"/repo","ifNoneMatch":"hash"})
+        );
     }
 
     #[test]
