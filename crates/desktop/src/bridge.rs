@@ -22,7 +22,8 @@ use paseo_core::{
     create_sqlite_timeline_backend, open_paseo_database, read_persisted_config,
 };
 use paseo_daemon::{
-    DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations, start_daemon_with_integrations,
+    DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations, DaemonLaunchOptions,
+    start_daemon_with_integrations_and_options,
 };
 use paseo_plugin_ui::{HostCallError, HostCompletion, PluginAgent};
 use paseo_protocol::workspace::{WorkspaceDescriptor, WorkspaceProjectDescriptor};
@@ -78,7 +79,6 @@ pub use workspace_actions::{WorkspaceAction, WorkspaceActionEvent};
 use workspace_labels::LabelReplica;
 pub(crate) use workspace_labels::LabelSubscription;
 
-const DEFAULT_LISTEN: &str = "127.0.0.1:6767";
 const UI_COMMAND_POLL: Duration = Duration::from_millis(20);
 const MAX_PENDING_TIMELINE_ITEMS: usize = 100;
 const MAX_REMEMBERED_STREAM_POSITIONS: usize = 1_000;
@@ -1074,7 +1074,11 @@ impl BridgeOptions {
 
 impl Default for BridgeOptions {
     fn default() -> Self {
-        let raw_home = std::env::var("PASEO_HOME").ok();
+        let raw_home = crate::HOME_OVERRIDE
+            .get()
+            .cloned()
+            .flatten()
+            .or_else(|| std::env::var("PASEO_HOME").ok());
         Self {
             home: resolve_home(raw_home.as_deref()),
             auto_start_daemon: true,
@@ -3086,10 +3090,7 @@ async fn wait_for_published_listen(
 fn configured_listen(home: &std::path::Path) -> Result<String, String> {
     let config = read_persisted_config(home, true)
         .map_err(|error| format!("failed to read config.json in {}: {error}", home.display()))?;
-    Ok(config
-        .daemon
-        .and_then(|daemon| daemon.listen)
-        .unwrap_or_else(|| DEFAULT_LISTEN.to_owned()))
+    Ok(paseo_core::config::resolve_managed_listen_address(&config))
 }
 
 async fn resolve_endpoint(
@@ -3121,10 +3122,14 @@ async fn resolve_endpoint(
         Some(listen) => listen.clone(),
         None => configured_listen(&options.home).map_err(ConnectFailure::startup)?,
     };
-    match start_daemon_with_integrations(
+    match start_daemon_with_integrations_and_options(
         DaemonConfig {
             paseo_home: options.home.clone(),
             listen: listen.clone(),
+        },
+        DaemonLaunchOptions {
+            desktop_managed: true,
+            listen_override: false,
         },
         options.daemon_integrations.clone(),
     )

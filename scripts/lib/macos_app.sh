@@ -11,7 +11,7 @@
 #   Contents/MacOS/Paseo.rs        launcher (CFBundleExecutable), see macos_app_launcher.sh
 #   Contents/MacOS/paseo-desktop   Rune desktop app
 #   Contents/MacOS/paseo-rs        CLI
-#   Contents/Resources/            (no icon yet)
+#   Contents/Resources/AppIcon.icns
 #
 # The bundle is ad-hoc signed unless PASEO_RS_CODESIGN_IDENTITY names a signing
 # identity.
@@ -125,6 +125,8 @@ paseo_app_write_info_plist() {
 	<string>${name}</string>
 	<key>CFBundleExecutable</key>
 	<string>${PASEO_APP_EXECUTABLE}</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>${bundle_id}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -184,6 +186,8 @@ paseo_macos_app_main() {
   repo_root=$(CDPATH='' cd -P -- "$lib_dir/../.." && pwd -P)
   [ -f "$repo_root/Cargo.toml" ] || paseo_app_die "workspace Cargo.toml not found at $repo_root"
   [ -f "$lib_dir/macos_app_launcher.sh" ] || paseo_app_die "launcher template missing: $lib_dir/macos_app_launcher.sh"
+  local icon="$repo_root/crates/desktop/assets/AppIcon.icns"
+  [ -f "$icon" ] || paseo_app_die "missing app icon: $icon (run python3 scripts/gen_app_icon.py)"
   # Fail before the (long) build; checked again right before assembling.
   paseo_app_check_output_tree "$repo_root" "$profile"
 
@@ -255,6 +259,7 @@ paseo_macos_app_main() {
   fi
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
+  /bin/cp -f "$icon" "$app/Contents/Resources/AppIcon.icns"
   /bin/cp -f "$desktop_exe" "$app/Contents/MacOS/paseo-desktop"
   /bin/cp -f "$cli_exe" "$app/Contents/MacOS/paseo-rs"
   /bin/cp -f "$lib_dir/macos_app_launcher.sh" "$app/Contents/MacOS/$PASEO_APP_EXECUTABLE"
