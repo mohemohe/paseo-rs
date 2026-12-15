@@ -27,6 +27,7 @@ use std::fmt;
 pub const WS_PROTOCOL_VERSION: i64 = 1;
 pub const WORKSPACE_LABELS_FEATURE: &str = "workspaceLabels";
 pub const WORKSPACE_MARK_UNREAD_FEATURE: &str = "workspaceMarkUnread";
+pub const WORKSPACE_ARCHIVE_LIST_FEATURE: &str = "workspaceArchiveList";
 pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
 pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
 pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
@@ -594,6 +595,8 @@ pub enum SessionInboundMessage {
     CreatePaseoWorktree(Box<CreatePaseoWorktreeRequestPayload>),
     #[serde(rename = "paseo_worktree_archive_request")]
     PaseoWorktreeArchive(Box<PaseoWorktreeArchiveRequestPayload>),
+    #[serde(rename = "workspace.archive.list.request")]
+    WorkspaceArchiveList(Box<WorkspaceArchiveListRequestPayload>),
     #[serde(rename = "workspace.recovery.inspect.request")]
     WorkspaceRecoveryInspect(Box<WorkspaceRecoveryInspectRequestPayload>),
     #[serde(rename = "workspace.recovery.restore.request")]
@@ -1069,6 +1072,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "paseo_worktree_archive_response")]
     PaseoWorktreeArchiveResponse {
         payload: Box<PaseoWorktreeArchiveResponsePayload>,
+    },
+    #[serde(rename = "workspace.archive.list.response")]
+    WorkspaceArchiveListResponse {
+        payload: Box<WorkspaceArchiveListResponsePayload>,
     },
     #[serde(rename = "workspace.recovery.inspect.response")]
     WorkspaceRecoveryInspectResponse {
@@ -2188,6 +2195,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "projectAdd"
             | "worktreeRestore"
             | "workspaceRecovery"
+            | WORKSPACE_ARCHIVE_LIST_FEATURE
             | WORKSPACE_ARCHIVE_UNDO_FEATURE
             | "workspaceFileEditing"
             | "fileByteWrites"
@@ -3590,6 +3598,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "paseo_worktree_list_request"
                         | "create_paseo_worktree_request"
                         | "paseo_worktree_archive_request"
+                        | "workspace.archive.list.request"
                         | "workspace.recovery.inspect.request"
                         | "workspace.recovery.restore.request"
                         | "workspace.create.request"
@@ -3738,6 +3747,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "paseo_worktree_list_response"
                     | "create_paseo_worktree_response"
                     | "paseo_worktree_archive_response"
+                    | "workspace.archive.list.response"
                     | "workspace.recovery.inspect.response"
                     | "workspace.recovery.restore.response"
                     | "workspace_setup_progress"
@@ -4148,6 +4158,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::PaseoWorktreeList(payload) => Some(&payload.request_id),
         SessionInboundMessage::CreatePaseoWorktree(payload) => Some(&payload.request_id),
         SessionInboundMessage::PaseoWorktreeArchive(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceArchiveList(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceRecoveryInspect(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceRecoveryRestore(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(&payload.request_id),

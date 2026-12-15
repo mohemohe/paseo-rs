@@ -5768,6 +5768,7 @@ fn project_and_workspace_rpc_frames_roundtrip() {
         "paseo_worktree_list",
         "create_paseo_worktree",
         "paseo_worktree_archive",
+        "workspace_archive_list",
         "workspace_recovery_inspect",
         "workspace_recovery_restore",
     ] {

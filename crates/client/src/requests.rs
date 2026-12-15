@@ -991,6 +991,12 @@ pub fn paseo_worktree_archive_request(
     SessionInboundMessage::PaseoWorktreeArchive(Box::new(request))
 }
 
+pub fn workspace_archive_list_request(
+    request: paseo_protocol::WorkspaceArchiveListRequestPayload,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceArchiveList(Box::new(request))
+}
+
 pub fn workspace_recovery_inspect_request(
     request_id: &str,
     workspace_id: &str,
@@ -1020,6 +1026,22 @@ mod tests {
     use super::*;
     use paseo_protocol::{WSInboundMessage, encode_ws_inbound};
     use serde_json::{Value, json};
+
+    #[test]
+    fn archive_list_omits_unset_filters() {
+        let message =
+            workspace_archive_list_request(paseo_protocol::WorkspaceArchiveListRequestPayload {
+                request_id: "list".into(),
+                limit: paseo_protocol::PageLimit::new(200).unwrap(),
+                query: None,
+                workspace_id: None,
+                include_background: None,
+            });
+        assert_eq!(
+            wire(message),
+            json!({"type":"workspace.archive.list.request","requestId":"list","limit":200})
+        );
+    }
 
     fn wire(message: SessionInboundMessage) -> Value {
         let text = encode_ws_inbound(&WSInboundMessage::Session { message }).expect("encodes");

@@ -28,6 +28,11 @@ impl Client {
         assert!(reply["archivedAt"].is_string(), "{reply}");
         reply
     }
+    async fn archives(&mut self, mut options: Value) -> Value {
+        options["type"] = json!("workspace.archive.list.request");
+        self.request(options, "workspace.archive.list.response")
+            .await
+    }
     async fn inspect(&mut self, id: &Value) -> Value {
         let reply = self
             .request(
@@ -98,6 +103,11 @@ async fn directory_history_and_recovery_after_restart() {
         &history["entries"][0]["agent"]["workspaceId"], id,
         "{history}"
     );
+    let archives = client.archives(json!({"limit":1})).await;
+    assert_eq!(
+        archives["workspaces"][0]["agents"],
+        json!([{"id":"history","title":null,"provider":"claude"}])
+    );
     let state = client.inspect(id).await;
     assert_eq!(state["kind"], "recoverable");
     assert_eq!(state["action"], "unarchive");
@@ -145,6 +155,10 @@ async fn directory_history_and_recovery_after_restart() {
     let daemon = start(home.path()).await;
     let mut client = Client::connect(&daemon, None).await;
     assert_eq!(client.inspect(id).await["reason"], "project_not_found");
+    assert_eq!(
+        client.archives(json!({"limit":1})).await["workspaces"],
+        json!([])
+    );
     daemon.shutdown().await.unwrap();
 }
 
@@ -237,5 +251,55 @@ async fn worktree_branch_deleted_branch_and_detached_commit() {
         client.inspect(id).await["reason"],
         "project_directory_missing"
     );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_list_survives_restart_and_filters_before_limiting() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repository();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let directory = client
+        .create(json!({"kind":"directory","path":dir.path()}))
+        .await;
+    let first = client.archive(&directory["id"]).await;
+    let tree = client
+        .create(json!({"kind":"worktree","cwd":repo.path(),"worktreeSlug":"recently"}))
+        .await;
+    let second = client.archive(&tree["id"]).await;
+    daemon.shutdown().await.unwrap();
+
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let row = |ws: &Value, archive: &Value| {
+        json!({
+            "workspaceId":ws["id"], "projectId":ws["projectId"], "projectName":ws["projectDisplayName"],
+            "name":ws["name"], "branch":ws["branch"], "archivedAt":archive["archivedAt"], "agents":[]
+        })
+    };
+    let older = row(&directory, &first);
+    let newer = row(&tree, &second);
+    let listed = client.archives(json!({"limit":2})).await;
+    assert_eq!(listed["workspaces"], json!([newer, older]));
+    assert_eq!(listed["hasMore"], false);
+    let page = client.archives(json!({"limit":1})).await;
+    assert_eq!(page["workspaces"], json!([newer]));
+    assert_eq!(page["hasMore"], true);
+    let filtered = client
+        .archives(json!({"limit":1,"workspaceId":directory["id"]}))
+        .await;
+    assert_eq!(filtered["workspaces"], json!([older]));
+    assert_eq!(filtered["hasMore"], false);
+    let searched = client
+        .archives(json!({"limit":1,"query":"  RECNETLY "}))
+        .await;
+    assert_eq!(searched["workspaces"], json!([newer]));
+    assert_eq!(searched["hasMore"], false);
+    assert_eq!(client.restore(&tree["id"]).await["accepted"], true);
+    let remaining = client.archives(json!({"limit":1})).await;
+    assert_eq!(remaining["workspaces"], json!([older]));
+    assert_eq!(remaining["hasMore"], false);
     daemon.shutdown().await.unwrap();
 }

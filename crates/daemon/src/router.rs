@@ -855,6 +855,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceSetupSubscribe(_)
         | SessionInboundMessage::WorkspaceScriptList(_)
         | SessionInboundMessage::PaseoWorktreeList(_)
+        | SessionInboundMessage::WorkspaceArchiveList(_)
         | SessionInboundMessage::WorkspaceRecoveryInspect(_)
         | SessionInboundMessage::FileExplorer(_)
         | SessionInboundMessage::CreationSubscribe(_)
@@ -946,6 +947,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PaseoWorktreeList(_) => "paseo_worktree_list_request",
         SessionInboundMessage::CreatePaseoWorktree(_) => "create_paseo_worktree_request",
         SessionInboundMessage::PaseoWorktreeArchive(_) => "paseo_worktree_archive_request",
+        SessionInboundMessage::WorkspaceArchiveList(_) => "workspace.archive.list.request",
         SessionInboundMessage::WorkspaceRecoveryInspect(_) => "workspace.recovery.inspect.request",
         SessionInboundMessage::WorkspaceRecoveryRestore(_) => "workspace.recovery.restore.request",
         SessionInboundMessage::WorkspaceCreate(_) => "workspace.create.request",
@@ -1431,6 +1433,12 @@ pub(crate) async fn dispatch(
             services
                 .workspace
                 .handle_paseo_worktree_archive(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceArchiveList(payload) => {
+            services
+                .workspace
+                .handle_workspace_archive_list(&ctx, *payload)
                 .await;
         }
         SessionInboundMessage::WorkspaceRecoveryInspect(payload) => {
