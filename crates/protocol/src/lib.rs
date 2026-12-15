@@ -1,8 +1,7 @@
 //! Serde wire types for the protocol-v1 subset used by the native Rust Paseo daemon and CLI.
 //!
-//! The crate models serialized JSON wire semantics rather than daemon behavior. Of the binary
-//! frames it models only the file-transfer frames ([`file_transfer`]); it deliberately omits
-//! binary plugin/terminal frames, relay messages, password hashing, and the full upstream
+//! Binary support covers file transfers and plugin RPC. The crate omits terminal
+//! frames, relay messages, password hashing, and the full upstream
 //! protocol catalog. Messages outside the implemented subset decode as unknown-variant errors
 //! instead of being silently accepted; [`read_ws_outbound_lenient`] returns such daemon frames
 //! as [`OutboundRead::Unrecognized`] so a client can log and skip them as upstream's does.
@@ -13,6 +12,7 @@
 mod macros;
 
 pub mod agent;
+pub mod binary_frames;
 pub mod checkout;
 pub mod events;
 pub mod file_explorer;
