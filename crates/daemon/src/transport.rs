@@ -32,6 +32,7 @@ use crate::router::{
     outbound_channel,
 };
 use crate::services::DaemonServices;
+use crate::services::file_download;
 use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
 use tokio::task::{JoinHandle, JoinSet};
@@ -1100,6 +1101,9 @@ async fn run_connection(
     websocket_config: WebSocketConfig,
 ) {
     let mut shutdown_rx = signals.shutdown;
+    let Ok(Some(stream)) = file_download::route(stream, &services.download_tokens).await else {
+        return;
+    };
     let websocket = match accept_hdr_async_with_config(
         stream,
         |request: &HandshakeRequest, response: HandshakeResponse| {

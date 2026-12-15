@@ -68,6 +68,8 @@ pub(crate) struct DaemonServices {
     listen: std::net::SocketAddr,
     /// One strong reference per completed hello, plus the service's own.
     pub(crate) clients: Arc<()>,
+    pub(crate) download_tokens: file_download::TokenStore,
+    pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
     pub(crate) schedule: schedule::service::ScheduleService,
@@ -121,6 +123,8 @@ impl DaemonServices {
             started: std::time::Instant::now(),
             listen,
             clients: Arc::new(()),
+            download_tokens: Default::default(),
+            file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(
                 paseo_home.clone(),
                 skills_home,

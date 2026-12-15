@@ -157,6 +157,10 @@ The daemon and the shared client (`paseo-client`) speak upstream v0.20.3's compo
 | `provider.installation.update.subscribe.request` | `daemon.read`, requires owned subscriptions. Returns the latest update snapshot if present, then sends `provider.installation.update.progress` for state and output changes. An inspect or check with `refresh: true` clears a retained failure and emits `provider.installation.update.cleared`. |
 | `provider.controls.list.request` | `claude_option_controls` for the draft model (Fast `zap`, Ultracode `Workflow` from Claude Code 2.1.284) and the draft's options. |
 | `file_explorer_request` | `workspace.read`. Mode `list` returns immediate children including dotfiles, newest first with name as tiebreaker. Mode `file` returns inline base64 images, UTF-8 text or binary metadata even for `acceptBinary: true`. Reads respect `maxBytes` and a 50 MiB cap. Paths are scoped to `cwd`. |
+| `fs.file.subscribe.request` / `fs.file.update` | `workspace.read`. Initial version precedes deduplicated version updates. Missing files remain observable. |
+| `fs.file.unsubscribe.request` | Releases a legacy file subscription by ID. Modern clients use `subscription.release.request`. Disconnect releases all watches. |
+| `file_download_token_request` | `workspace.read`. Issues a single-use token valid for 60 seconds for a regular file within the workspace. |
+| `GET /api/files/download?token=…` | Streams an attachment on the daemon listener. The token authorizes the request. Missing token returns 400, invalid or spent token 403, missing or nonregular file 404. |
 | `fs.entry.create.request` | `workspace.write`. Creates a new file or directory under an existing parent. |
 | `fs.entry.rename.request` | `workspace.write`. Renames within the same directory using `git mv` for tracked entries. |
 | `fs.entry.duplicate.request` | `workspace.write`. Copies to a free sibling name, recursively for directories, preserving symlinks. |
