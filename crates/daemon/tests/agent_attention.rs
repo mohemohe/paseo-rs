@@ -62,7 +62,7 @@ impl Client {
     async fn heartbeat(&mut self, focused: Value, visible: bool) {
         self.send_session(json!({
             "type":"client_heartbeat","deviceType":"web","focusedAgentId":focused,
-            "lastActivityAt":"2099-01-01T00:00:00.000Z","appVisible":visible
+            "lastActivityAt":"2099-01-01T09:00:00.000+0900","appVisible":visible
         }))
         .await;
         self.request(

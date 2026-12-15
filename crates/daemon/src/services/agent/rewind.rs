@@ -138,45 +138,56 @@ fn reconcile(
         Some(std::path::Path::new(&record.cwd)),
     )
     .map_err(|e| format!("Could not read Claude transcript for rewind: {e}"))?;
-    let mut users = history.into_iter().filter_map(|event| match event.item {
+    let users = history.into_iter().filter_map(|event| match event.item {
         AgentTimelineItem::UserMessage {
             message_id, text, ..
         } => Some((message_id, text)),
         _ => None,
     });
-    // Match by sequence, since the client ID can be absent or reused.
+    let matches = match_prompts(prompts, users)?;
     const ATTACH: &str = "UPDATE timeline_rows SET row = json_set(row, '$.providerMessageId', ?)
         WHERE scope_id = (SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL)
         AND seq_start = ? AND retired_by IS NULL";
     database
         .write(|connection| {
-            let mut previous = None;
-            for prompt in prompts {
-                let row = &mut prompt.row;
-                // A queued batch occupies one position in the transcript.
-                if previous.is_some() && previous == row.provider_message_id {
-                    continue;
-                }
-                previous = row.provider_message_id.clone();
-                let Some((id, text)) = users.next() else {
-                    break;
-                };
-                if previous.is_some() {
-                    continue;
-                }
-                let Some(id) = id else { continue };
-                if row.item["text"]
-                    .as_str()
-                    .is_some_and(|t| t.trim() != text.trim())
-                {
-                    continue;
-                }
+            for (index, id) in matches {
+                let prompt = &mut prompts[index];
                 connection.execute(ATTACH, (&id, &scope.agent_id, prompt.seq_start))?;
-                row.provider_message_id = Some(id);
+                prompt.row.provider_message_id = Some(id);
             }
             Ok(())
         })
         .map_err(|e| e.to_string())
+}
+
+fn match_prompts(
+    prompts: &[ProjectedTimelineRow],
+    mut users: impl Iterator<Item = (Option<String>, String)>,
+) -> Result<Vec<(usize, String)>, String> {
+    let mut matches = Vec::new();
+    let mut previous = None;
+    let error = "Could not match this prompt to the Claude transcript in order";
+    for (index, prompt) in prompts.iter().enumerate() {
+        let row = &prompt.row;
+        if let Some(anchor) = row.provider_message_id.as_deref() {
+            // A queued batch occupies one position in the transcript.
+            if previous != Some(anchor) {
+                users
+                    .find(|(id, _)| id.as_deref() == Some(anchor))
+                    .ok_or(error)?;
+            }
+            previous = Some(anchor);
+        } else {
+            previous = None;
+            let text = row.item["text"].as_str().ok_or(error)?;
+            // Peer messages appear only in the transcript's user stream.
+            let (id, _) = users
+                .find(|(_, candidate)| candidate.trim() == text.trim())
+                .ok_or(error)?;
+            matches.push((index, id.ok_or(error)?));
+        }
+    }
+    Ok(matches)
 }
 
 pub(super) async fn apply(
@@ -200,11 +211,12 @@ pub(super) async fn apply(
         }
         let mut prompts = timeline.prompt_rows(&scope).map_err(|e| e.to_string())?;
         prompts.retain(|p| p.seq_start > head.active_segment_start_seq && !p.row.rejected);
-        if prompts
+        if let Some(index) = prompts
             .iter()
-            .any(|p| p.row.item["messageId"] == message_id && p.row.provider_message_id.is_none())
+            .position(|p| p.row.item["messageId"] == message_id)
+            && prompts[index].row.provider_message_id.is_none()
         {
-            reconcile(&service, database, &scope, &mut prompts)?;
+            reconcile(&service, database, &scope, &mut prompts[..=index])?;
         }
         let target = Target::resolve(prompts, &message_id)?;
         if conversation {
@@ -338,6 +350,33 @@ pub(super) fn spawned_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewind_matches_repeated_legacy_prompts_after_peer_message() {
+        let mut prompts: Vec<ProjectedTimelineRow> = (1..=2)
+            .map(|seq| {
+                serde_json::from_value(serde_json::json!({
+                    "seq": seq, "seqStart": seq, "seqEnd": seq, "timestamp": "",
+                    "item": {"type":"user_message","messageId":seq.to_string(),"text":"same"}
+                }))
+                .unwrap()
+            })
+            .collect();
+        let users = [("peer", "other"), ("first", "same"), ("second", "same")]
+            .into_iter()
+            .map(|(id, text)| (Some(id.to_owned()), text.to_owned()));
+        assert_eq!(
+            match_prompts(&prompts, users.clone()).unwrap(),
+            vec![(0, "first".to_owned()), (1, "second".to_owned())]
+        );
+        prompts[0].row.provider_message_id = Some("first".into());
+        assert_eq!(
+            match_prompts(&prompts, users.clone()).unwrap(),
+            vec![(1, "second".to_owned())]
+        );
+        prompts[0].row.provider_message_id = Some("second".into());
+        assert!(match_prompts(&prompts, users).is_err());
+    }
 
     #[test]
     fn rewind_unknown_retained_id_falls_back_to_target() {

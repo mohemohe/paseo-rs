@@ -1,7 +1,7 @@
 //! Blocking, offline discovery and replay of Claude Code project transcripts.
 use std::cmp::Reverse;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, ErrorKind, Seek};
+use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -89,6 +89,7 @@ pub fn list_persisted_sessions(
 ) -> io::Result<Vec<PersistedSession>> {
     let mut failure = None;
     let mut candidates = Vec::new();
+    let mut readable = false;
     if let Some(path) = cwd {
         collect_candidates(
             vec![claude_project_dir(root, path)],
@@ -103,13 +104,24 @@ pub fn list_persisted_sessions(
             &mut candidates,
             &mut failure,
         );
+        if let Some(requested) = cwd {
+            candidates.retain(|(_, path)| match recorded_cwd(path) {
+                Ok(recorded) => {
+                    readable = true;
+                    recorded.is_some_and(|path| same_cwd(requested, &path))
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    false
+                }
+            });
+        }
     }
     candidates.sort_unstable();
     let scan = scan_limit
         .unwrap_or_else(|| limit.saturating_mul(3))
         .min(500);
     let mut sessions = Vec::new();
-    let mut readable = false;
     for (Reverse(time), path) in candidates.into_iter().take(scan) {
         if sessions.len() >= limit {
             break;
@@ -126,6 +138,19 @@ pub fn list_persisted_sessions(
         return Err(e);
     }
     Ok(sessions)
+}
+
+fn recorded_cwd(path: &Path) -> io::Result<Option<String>> {
+    for line in BufReader::new(File::open(path)?).split(b'\n') {
+        if let Ok(row) = serde_json::from_slice::<Value>(&line?)
+            && row["isSidechain"] != true
+            && !(row["type"] == "user" && synthetic(&row))
+            && let Some(path) = trimmed(&row["cwd"])
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 fn same_cwd(requested: &Path, recorded: &str) -> bool {
@@ -330,25 +355,8 @@ pub(crate) fn transcript(
         return Ok(Some(file));
     }
     for dir in children(&root.join("projects"))? {
-        if let Some((mut file, dir)) = open(dir)? {
-            if let Some(requested) = cwd {
-                let mut recorded = None;
-                for line in BufReader::new(&file).split(b'\n') {
-                    if let Ok(row) = serde_json::from_slice::<Value>(&line?)
-                        && row["isSidechain"] != true
-                        && !(row["type"] == "user" && synthetic(&row))
-                        && let Some(path) = trimmed(&row["cwd"])
-                    {
-                        recorded = Some(path);
-                        break;
-                    }
-                }
-                if !recorded.is_some_and(|path| same_cwd(requested, &path)) {
-                    continue;
-                }
-                file.rewind()?;
-            }
-            return Ok(Some((file, dir)));
+        if let Some(found) = open(dir)? {
+            return Ok(Some(found));
         }
     }
     Ok(None)
@@ -587,6 +595,36 @@ mod tests {
     }
 
     #[test]
+    fn fallback_filters_before_scan_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = fixture(
+            root,
+            "/encoded",
+            "local",
+            r#"{"sessionId":"local","cwd":"/workspace","type":"ai-title","aiTitle":"local"}"#,
+        );
+        File::options()
+            .write(true)
+            .open(old)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        for i in 0..20 {
+            fixture(
+                root,
+                "/foreign",
+                &i.to_string(),
+                r#"{"sessionId":"foreign","cwd":"/foreign","type":"ai-title","aiTitle":"foreign"}"#,
+            );
+        }
+        let sessions =
+            list_persisted_sessions(root, Some(Path::new("/workspace")), 1, Some(3)).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "local");
+    }
+
+    #[test]
     fn lookup_by_recorded_cwd_and_read_descriptor() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -611,7 +649,12 @@ mod tests {
         assert!(session.is_custom_title);
         assert_eq!(session.title, "saved");
         assert_eq!(read_session_history(root, "s", cwd).unwrap().len(), 1);
-        assert_eq!(read_persisted_session(root, "other", cwd).unwrap(), None);
+        let moved = Some(Path::new("/moved"));
+        assert_eq!(
+            read_persisted_session(root, "s", moved).unwrap(),
+            Some(session)
+        );
+        assert_eq!(read_session_history(root, "s", moved).unwrap().len(), 1);
         assert_eq!(read_persisted_session(root, "missing", cwd).unwrap(), None);
     }
 

@@ -141,6 +141,26 @@ async fn import_serialized(
     let id = matched
         .map(|r| r.id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let provider = claude_provider(&inner).await?;
+    if provider.enabled == Some(false) {
+        return Err("Claude provider is disabled".into());
+    }
+    let archived = matches.iter().find(|r| current(r, &input.handle));
+    let launch = resolve_claude_launch(
+        &inner,
+        &provider,
+        archived.and_then(|r| r.launch_env.as_ref()),
+    )?;
+    let root = claude_root(&launch.env)?;
+    if archived.is_none() {
+        tokio::task::spawn_blocking(move || {
+            ClaudeCliLocator::with_executable(launch.executable)
+                .locate()
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
     let target = import_workspace::resolve(
         &inner.workspace_updates,
         &input.cwd,
@@ -150,7 +170,15 @@ async fn import_serialized(
     .await?;
     let lock = agent_lifecycle_lock(inner.clone(), &id).await;
     let guard = lock.lock().await;
-    let result = register(inner.clone(), input, &id, &target.cwd, &target.workspace_id).await;
+    let result = register(
+        inner.clone(),
+        input,
+        &id,
+        &target.cwd,
+        &target.workspace_id,
+        root,
+    )
+    .await;
     drop(guard);
     release_agent_lifecycle_lock(inner.clone(), &id, &lock).await;
     let (record, size) = match result {
@@ -180,6 +208,7 @@ async fn register(
     id: &str,
     cwd: &str,
     workspace_id: &str,
+    root: PathBuf,
 ) -> Result<(StoredAgentRecord, u64), String> {
     let matches = matches_for(&inner, &input.handle).await?;
     if matches.iter().any(|r| r.archived_at.as_option().is_none()) {
@@ -188,17 +217,7 @@ async fn register(
             input.handle
         ));
     }
-    let provider = claude_provider(&inner).await?;
-    if provider.enabled == Some(false) {
-        return Err("Claude provider is disabled".into());
-    }
     let archived = matches.iter().find(|r| current(r, &input.handle));
-    let launch = resolve_claude_launch(
-        &inner,
-        &provider,
-        archived.and_then(|r| r.launch_env.as_ref()),
-    )?;
-    let root = claude_root(&launch.env)?;
     let now = iso8601_utc_now();
     let mut record = if let Some(mut record) = archived.cloned() {
         let original = record.cwd.clone();
@@ -229,9 +248,6 @@ async fn register(
         let directory_root = root.clone();
         let directory = PathBuf::from(cwd);
         let title = tokio::task::spawn_blocking(move || {
-            ClaudeCliLocator::with_executable(launch.executable)
-                .locate()
-                .map_err(|error| error.to_string())?;
             paseo_agent::read_persisted_session(&directory_root, &input.handle, Some(&directory))
                 .map_err(io_error_message)
                 .map(|session| session.filter(|s| s.is_custom_title).map(|s| s.title))

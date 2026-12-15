@@ -237,7 +237,30 @@ async fn discovery_filters_by_directory_query_and_inclusive_activity_time() {
 async fn missing_claude_executable_rejects_fresh_import() {
     let dir = tempfile::tempdir().unwrap();
     let mut f = Fixture::with_command(dir.path().join("missing-claude")).await;
+    let created = f
+        .client
+        .request(
+            json!({"type":"workspace.create.request","source":{"kind":"directory","path":f.cwd}}),
+            "workspace.create.response",
+        )
+        .await;
+    let archived = f
+        .client
+        .request(
+            json!({"type":"archive_workspace_request","workspaceId":created["workspace"]["id"]}),
+            "archive_workspace_response",
+        )
+        .await;
+    assert!(archived["archivedAt"].is_string(), "{archived}");
     let reply = f.import().await;
+    let page = f
+        .client
+        .request(
+            json!({"type":"fetch_workspaces_request"}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    assert_eq!(page["pageInfo"]["totalCount"], 0, "{page}");
     assert_eq!(reply["status"], "agent_create_failed", "{reply}");
     assert!(
         reply["error"].as_str().unwrap().contains("missing-claude"),

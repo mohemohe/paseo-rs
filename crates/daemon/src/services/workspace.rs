@@ -2255,9 +2255,9 @@ pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
     }
     let offset_minutes = match &bytes[index..] {
         b"Z" => 0,
-        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] | [sign @ (b'+' | b'-'), _, _, _, _] => {
             let hours = number(index + 1, 2)?;
-            let minutes = number(index + 4, 2)?;
+            let minutes = number(bytes.len() - 2, 2)?;
             if hours > 23 || minutes > 59 {
                 return None;
             }
