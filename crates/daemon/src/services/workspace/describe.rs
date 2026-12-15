@@ -104,6 +104,7 @@ pub(crate) fn describe_workspace_record(
     workspace: &WorkspaceRecord,
     project: Option<&ProjectRecord>,
     setup_status: Option<String>,
+    scripts: &super::scripts::Scripts,
 ) -> WorkspaceDescriptor {
     let worktree_slug = if workspace.is_paseo_owned_worktree {
         workspace
@@ -155,7 +156,7 @@ pub(crate) fn describe_workspace_record(
         updated_at: Some(workspace.updated_at.clone()).filter(|value| !value.is_empty()),
         last_user_message_at: OptionalNullable::Missing,
         diff_stat: OptionalNullable::Null,
-        scripts: Vec::new(),
+        scripts: scripts.snapshot(workspace),
         git_runtime: OptionalNullable::Missing,
         github_runtime: OptionalNullable::Missing,
         forge: None,

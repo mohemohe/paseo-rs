@@ -158,6 +158,7 @@ struct WorkspaceServiceInner {
     workspaces: WorkspaceRegistry,
     directory: Arc<DirectorySync>,
     creations: CreationStore,
+    scripts: scripts::Scripts,
     setups: setup::Setups,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
@@ -251,6 +252,7 @@ impl WorkspaceService {
     ) -> Self {
         let service = Self {
             inner: Arc::new(WorkspaceServiceInner {
+                scripts: scripts::Scripts::default(),
                 setups: setup::Setups::default(),
                 creations: CreationStore::new(&paseo_home),
                 receipt_locks: KeyedLocks::default(),
@@ -1601,6 +1603,7 @@ fn run_create_flow(
         &workspace_record,
         project_ref,
         inner.setups.status(&workspace_record.workspace_id),
+        &inner.scripts,
     );
     creation::publish(
         store,
@@ -1934,6 +1937,7 @@ impl WorkspaceServiceInner {
             workspace,
             project,
             self.setups.status(&workspace.workspace_id),
+            &self.scripts,
         );
         descriptor.archiving_at = self.archives.archiving_at(&workspace.workspace_id);
         let contribution = activity.statuses.get(&workspace.workspace_id);
