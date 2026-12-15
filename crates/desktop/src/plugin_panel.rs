@@ -496,6 +496,15 @@ impl SupervisorState {
     fn reconcile_catalog_entry(&mut self, plugin_id: &str, catalog_entry: &PluginCatalogEntry) {
         let hash = catalog_entry.client_bundle_hash.clone();
         let force_restart = self.restart_pending.remove(plugin_id);
+        if let (Some(expected), Some(raw)) = (&hash, &catalog_entry.client_bundle)
+            && crate::plugin_bundle_cache::digest(raw) != *expected
+        {
+            if let Some(entry) = self.stop_runtime(plugin_id) {
+                entry.bundle_hash = None;
+                entry.error = Some("Plugin client bundle SHA-256 mismatch".into());
+            }
+            return;
+        }
         // An omitted bundle can refer to a cached client. Only an explicit empty
         // bundle means the plugin is server-only.
         if catalog_entry.client_bundle.as_deref() == Some("") {
@@ -871,6 +880,10 @@ impl SupervisorState {
                             },
                         );
                     }
+                    PluginUiEvent::Console {
+                        stream: paseo_plugin_ui::ConsoleStream::Stderr,
+                        message,
+                    } => eprintln!("paseo-desktop: plugin {plugin_id}: {message}"),
                     PluginUiEvent::Console { .. } | PluginUiEvent::OpenBrowserRequested { .. } => {}
                 }
             }
@@ -1313,7 +1326,7 @@ mod tests {
         PluginCatalogEntry {
             id: paseo_protocol::PluginId::new(ID.to_owned()).unwrap(),
             client_bundle: Some(bundle.to_string()),
-            client_bundle_hash: Some(hash.to_owned()),
+            client_bundle_hash: Some(crate::plugin_bundle_cache::digest(&bundle.to_string())),
             requirements: Some(PluginRequirements {
                 app: Some(">=0.21.0".into()),
                 paseo: None,
@@ -1352,6 +1365,26 @@ mod tests {
             matches!(updates.try_iter().last(), Some(BridgeEvent::PluginPanelsUpdated { plugins }) if plugins.is_empty())
         );
         state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn mismatched_bundle_is_neither_started_nor_cached() {
+        let temp = tempfile::tempdir().unwrap();
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.catalog_cache = BundleCache::load(temp.path(), "server");
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut entry = catalog_entry("received");
+        entry.client_bundle_hash = catalog_entry("expected").client_bundle_hash;
+        state.catalog_loaded(vec![entry]);
+        let entry = &state.entries[ID];
+        assert!(entry.runtime.is_none());
+        assert!(entry.pending_start.is_none());
+        assert!(entry.error.as_deref().unwrap().contains("SHA-256 mismatch"));
+        assert!(state.catalog_cache.is_empty());
+        assert!(BundleCache::load(temp.path(), "server").is_empty());
     }
 
     #[test]
@@ -1443,6 +1476,7 @@ mod tests {
         state.replace_plugins(vec![plugin()]);
         let mut entry = catalog_entry("empty");
         entry.client_bundle = Some(String::new());
+        entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(""));
         entry.requirements = Some(PluginRequirements {
             app: None,
             paseo: Some("<0.20.0".into()),
@@ -1524,13 +1558,17 @@ mod tests {
         state.replace_plugins(vec![]);
         assert!(!state.entries.contains_key(ID));
         assert!(state.pending_shutdowns.contains_key(ID));
+        // Complete the catalog refresh that prunes the removed plugin's cached bundle.
+        state.catalog_loaded(vec![]);
         state.replace_plugins(vec![plugin()]);
 
         let mut invalid = catalog_entry("invalid");
         // Non-JSON sources are JavaScript factories evaluated after shutdown.
         invalid.client_bundle = Some(r#"{"format":"unsupported"}"#.into());
+        invalid.client_bundle_hash = None;
         let mut empty = catalog_entry("empty");
         empty.client_bundle = Some(String::new());
+        empty.client_bundle_hash = None;
         let mut incompatible = catalog_entry("incompatible");
         incompatible.requirements = None;
         for catalog in [vec![], vec![invalid], vec![empty], vec![incompatible]] {

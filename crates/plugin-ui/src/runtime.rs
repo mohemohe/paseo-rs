@@ -1457,7 +1457,9 @@ fn initialize_contribution(
             message: "default export is not callable".to_owned(),
         });
     };
-    let client_context = create_client_context(context);
+    let client_context = create_client_context(context).map_err(|error| {
+        js_error_as_plugin("client context", &error, contribution_validation_error)
+    })?;
     let cleanup_value = contribution
         .call(&JsValue::undefined(), &[client_context.into()], context)
         .map_err(|error| {

@@ -2198,7 +2198,46 @@ fn abort_controller_abort(
 
 // ---- client context and contribution registry ---------------------------
 
-pub(crate) fn create_client_context(context: &mut Context) -> JsObject {
+// Keep these registrations scoped to the client until Rune has screen routes
+// and a sidebar item renderer. Each API owns a separate id namespace.
+const INSTALL_SCREEN_REGISTRATIONS: &str = r#"
+(client, warn) => {
+    function registry(kind, api) {
+        const entries = new Map();
+        let warned = false;
+        return contribution => {
+            if (!contribution || typeof contribution !== "object")
+                throw new Error(api + " takes { id, title, Component }");
+            const id = contribution.id?.trim();
+            if (!id || !/^[a-z][a-z0-9-]*$/.test(id))
+                throw new Error("Invalid " + kind + " id: " + id);
+            if (entries.has(id)) throw new Error("Duplicate " + kind + ": " + id);
+            let title = contribution.title;
+            if (typeof title === "string") title = title.trim();
+            if (!(typeof title === "string" && title.length) &&
+                !(kind === "screen" && typeof title === "function"))
+                throw new Error("Invalid " + kind + " title: " + id);
+            const Component = contribution.Component;
+            if (typeof Component !== "function" &&
+                !(Component && typeof Component === "object" && "$$typeof" in Component))
+                throw new Error(kind + " " + id + " is not a component");
+            const entry = { id, title, Component };
+            entries.set(id, entry);
+            if (!warned) {
+                warned = true;
+                warn(api + " contributions are not displayed yet on desktop");
+            }
+            return () => {
+                if (entries.get(id) === entry) entries.delete(id);
+            };
+        };
+    }
+    client.addScreen = registry("screen", "addScreen");
+    client.addSidebarHeaderItem = registry("sidebar header item", "addSidebarHeaderItem");
+}
+"#;
+
+pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject> {
     let agents = {
         let mut agents = ObjectInitializer::new(context);
         agents.function(
@@ -2245,7 +2284,18 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsObject {
         3,
     );
     client.property(js_string!("paseo"), paseo, Attribute::all());
-    client.build()
+    let client = client.build();
+    let installer = context.eval(boa_engine::Source::from_bytes(INSTALL_SCREEN_REGISTRATIONS))?;
+    let warn = NativeFunction::from_copy_closure(console_error).to_js_function(context.realm());
+    installer
+        .as_callable()
+        .ok_or_else(|| type_error("invalid screen registration installer"))?
+        .call(
+            &JsValue::undefined(),
+            &[client.clone().into(), warn.into()],
+            context,
+        )?;
+    Ok(client)
 }
 
 fn registration_object(id: u64, context: &mut Context) -> JsObject {

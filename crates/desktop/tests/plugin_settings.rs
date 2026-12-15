@@ -253,7 +253,7 @@ async fn folder_install_approval_global_toggle_and_removal_reach_settings() {
     )
     .unwrap();
     let plugin_root = tempfile::tempdir().unwrap();
-    let folder = plugin_root.path().join("local-example");
+    let folder = plugin_root.path().join("local:example");
     let plugin_path = copy_local_plugin(&folder);
     let daemon = start_test_daemon(&home).await;
     let bridge = spawn_test_bridge(&home);

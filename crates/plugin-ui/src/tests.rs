@@ -3031,6 +3031,79 @@ fn start_catalog(source: &str, host: Arc<FakeHost>) -> Result<PluginUiRuntime, P
 }
 
 #[test]
+fn plugin_init_scaffold_client_registers_both_greeting_contributions() {
+    use std::fs;
+    let template =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/src/commands/plugin_templates");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for file in [
+        "paseo-plugin.json",
+        "index.client.tsx",
+        "client/greeting.tsx",
+        "client/web.ts",
+        "shared/greeting.ts",
+    ] {
+        let destination = root.join(file);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        let source = fs::read_to_string(template.join(file)).unwrap();
+        fs::write(destination, source.replace("{{id}}", "local-plugin")).unwrap();
+    }
+    let compiled = compile_directory(root, None).unwrap();
+    let source =
+        paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
+    let runtime = start_catalog(&source, Arc::default()).unwrap();
+    let events = runtime.drain_events();
+    for api in ["addScreen", "addSidebarHeaderItem"] {
+        assert!(events.iter().any(|event| matches!(
+            event, PluginUiEvent::Console { message, .. } if message.starts_with(api)
+        )));
+    }
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn screen_and_sidebar_registrations_validate_and_release_ids_independently() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            function rejects(register, entry) {
+                try { register(entry); } catch { return; }
+                throw new Error("registration should have failed");
+            }
+            const cleanups = [];
+            for (const register of [client.addScreen, client.addSidebarHeaderItem]) {
+                const entry = { id: " greeting ", title: "Greeting", Component() {} };
+                rejects(register, { ...entry, id: "bad id" });
+                rejects(register, { ...entry, title: " " });
+                rejects(register, { ...entry, Component: {} });
+                if (register === client.addSidebarHeaderItem)
+                    rejects(register, { ...entry, title: () => "Greeting" });
+                const remove = register(entry);
+                rejects(register, { ...entry, id: "greeting" });
+                remove();
+                cleanups.push(register({ ...entry, Component: { $$typeof: Symbol() } }));
+                remove();
+                rejects(register, entry);
+            }
+            cleanups.push(client.addScreen({ id: "other", title: () => "Title", Component() {} }));
+            return () => cleanups.forEach(remove => remove());
+        }"#,
+    )
+    .unwrap();
+    let events = runtime.drain_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event,
+                PluginUiEvent::Console { message, .. } if message.contains("not displayed yet")
+            ))
+            .count(),
+        2
+    );
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
 fn catalog_factory_from_upstream_fixture_renders_workspace_panel() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");

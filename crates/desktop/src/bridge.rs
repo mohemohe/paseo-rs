@@ -158,6 +158,12 @@ pub enum ProjectAction {
     GetIcon,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginInstallSource {
+    Registry(String),
+    Directory(String),
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq, Eq)]
 pub enum BridgeCommand {
@@ -198,7 +204,7 @@ pub enum BridgeCommand {
     },
     RefreshPlugins,
     InstallPlugin {
-        source: String,
+        source: PluginInstallSource,
         enable_first: bool,
     },
     RemovePlugin {
@@ -1848,7 +1854,7 @@ pub(crate) enum ControlCommand {
     ListPlugins,
     LoadPluginSettings,
     InstallPlugin {
-        source: String,
+        source: PluginInstallSource,
         enable_first: bool,
     },
     RemovePlugin {
@@ -4872,24 +4878,34 @@ async fn set_plugins_enabled(client: &mut DaemonClient, enabled: bool) -> Result
 
 async fn install_plugin(
     client: &mut DaemonClient,
-    source: String,
+    source: PluginInstallSource,
 ) -> Result<PluginGalleryUpdate, String> {
     let request_id = new_request_id();
-    let request = SessionInboundMessage::PluginSourceInstall(Box::new(
-        paseo_protocol::PluginSourceInstallRequestPayload {
-            request_id: request_id.clone(),
-            source: paseo_protocol::NonEmptyString::new(source)?,
-            id: None,
-            r#ref: None,
-            plugin_path: None,
-        },
-    ));
+    let request = match source {
+        PluginInstallSource::Directory(path) => SessionInboundMessage::PluginDirectoryInstall(
+            Box::new(paseo_protocol::PluginDirectoryInstallRequestPayload {
+                request_id: request_id.clone(),
+                path: paseo_protocol::NonEmptyString::new(path)?,
+                id: None,
+            }),
+        ),
+        PluginInstallSource::Registry(source) => SessionInboundMessage::PluginSourceInstall(
+            Box::new(paseo_protocol::PluginSourceInstallRequestPayload {
+                request_id: request_id.clone(),
+                source: paseo_protocol::NonEmptyString::new(source)?,
+                id: None,
+                r#ref: None,
+                plugin_path: None,
+            }),
+        ),
+    };
     match client
         .request(request, &request_id)
         .await
         .map_err(plugin_error_message)?
     {
-        SessionOutboundMessage::PluginSourceInstallResponse { .. } => {
+        SessionOutboundMessage::PluginSourceInstallResponse { .. }
+        | SessionOutboundMessage::PluginDirectoryInstallResponse { .. } => {
             Ok(PluginGalleryUpdate::Installed)
         }
         _ => Err("Unexpected daemon response to plugin install".into()),

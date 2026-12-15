@@ -1686,6 +1686,10 @@ impl State {
     }
 
     pub fn install_plugin(&mut self, source: String) {
+        self.queue_plugin_install(crate::bridge::PluginInstallSource::Registry(source));
+    }
+
+    fn queue_plugin_install(&mut self, source: crate::bridge::PluginInstallSource) {
         self.send_gallery_mutation(BridgeCommand::InstallPlugin {
             source,
             enable_first: self.plugins_enabled == Some(false),
@@ -1717,7 +1721,9 @@ impl State {
     ) {
         let Some(path) = pick() else { return };
         if let Some(source) = path.to_str().filter(|_| path.is_absolute()) {
-            self.install_plugin(source.to_owned());
+            self.queue_plugin_install(crate::bridge::PluginInstallSource::Directory(
+                source.to_owned(),
+            ));
         } else {
             self.plugin_error = Some("Select an absolute folder path with valid UTF-8.".into());
         }

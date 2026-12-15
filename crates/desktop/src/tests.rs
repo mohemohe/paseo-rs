@@ -2946,7 +2946,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
             component: HostComponentKind::ExternalLink,
             key: Some("docs".to_owned()),
             props: [
-                ("href".to_owned(), json!("http://example.com/docs")),
+                ("href".to_owned(), json!("HTTPS://Example.com/docs")),
                 ("label".to_owned(), json!("Docs")),
             ]
             .into(),
@@ -2973,7 +2973,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
         rt.click("root-docs");
         rt.update(|state, tx| {
             for url in [
-                "https://example.com",
+                "http://example.com",
                 "mailto:user@example.com",
                 "file:///tmp",
             ] {
@@ -2981,7 +2981,13 @@ fn plugin_external_link_press_only_requests_web_urls() {
             }
         });
         rt.frame(0.0);
-        let urls = ["http://example.com/docs", "https://example.com"];
+        let docs = if live {
+            // Rune normalizes the scheme before sending the system request.
+            "https://Example.com/docs"
+        } else {
+            "HTTPS://Example.com/docs"
+        };
+        let urls = [docs, "http://example.com"];
         if live {
             // Headless Rune captures system requests without starting a browser.
             assert_eq!(rt.take_url_requests(), urls);
