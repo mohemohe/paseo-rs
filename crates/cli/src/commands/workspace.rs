@@ -128,6 +128,17 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("archive")
+                .about("Archive a workspace and keep any worktree with uncommitted changes")
+                .arg(Arg::new("workspace-id").required(true).help("Workspace id"))
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .help("Remove the worktree even if it has uncommitted changes")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
             Command::new("rename")
                 .about("Set a workspace title")
                 .arg(Arg::new("workspace-id").required(true))
@@ -147,10 +158,66 @@ pub fn command() -> Command {
 pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     match matches.subcommand() {
         Some(("create", submatches)) => create(submatches, global).await,
+        Some(("archive", submatches)) => archive(submatches, global).await,
         Some(("rename", submatches)) => rename(submatches, global).await,
         Some(("ls", submatches)) => list(submatches, global).await,
         _ => Err(CliError::unknown("unknown workspace subcommand")),
     }
+}
+
+async fn archive(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let workspace_id = matches
+        .get_one::<String>("workspace-id")
+        .expect("required workspace id");
+    let request_id = new_request_id();
+    let message = paseo_client::archive_workspace_request(
+        &request_id,
+        workspace_id,
+        matches.get_flag("force"),
+    );
+    let response = daemon_request(global, message, &request_id).await?;
+    let SessionOutboundMessage::ArchiveWorkspaceResponse { payload } = response else {
+        return Err(unexpected_response("archive_workspace_response"));
+    };
+    if let Some(error) = payload.error.as_option().filter(|s| !s.is_empty()) {
+        return Err(CliError::new("WORKSPACE_ARCHIVE_FAILED", error.clone()));
+    }
+    let Some(at) = payload.archived_at.as_option().filter(|s| !s.is_empty()) else {
+        return Err(CliError::new(
+            "WORKSPACE_ARCHIVE_FAILED",
+            "Workspace archive did not return an archive timestamp",
+        ));
+    };
+    let mut value = serde_json::json!({
+        "workspaceId": workspace_id,
+        "status": "archived",
+        "archivedAt": at,
+    });
+    if let Some(removed) = payload.removed_directory {
+        value["removedDirectory"] = removed.into();
+    }
+    let retained = payload.directory_left_behind.as_ref();
+    if let Some(directory) = retained {
+        value["directoryLeftBehind"] = serde_json::json!(directory);
+    }
+    print_output(&value, QuietId::Field("workspaceId"), || {
+        print_table(
+            &[
+                ("WORKSPACE ID", 20),
+                ("STATUS", 10),
+                ("ARCHIVED AT", 26),
+                ("RETAINED PATH", 0),
+                ("REASON", 0),
+            ],
+            &[vec![
+                workspace_id.clone(),
+                "archived".to_owned(),
+                at.clone(),
+                retained.map(|d| d.path.clone()).unwrap_or_default(),
+                retained.map(|d| d.reason.clone()).unwrap_or_default(),
+            ]],
+        );
+    })
 }
 
 async fn rename(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {

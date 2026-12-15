@@ -28,6 +28,7 @@ The wire protocol follows upstream's protocol version 1 as of release `0.20.3`. 
 | --- | --- | --- |
 | paseo-rs CLI → upstream `0.20.3` daemon | `daemon status`, `workspace create`/`ls`, `agent ls`, `agent run` (`--json`), `agent send` (waiting and `--no-wait`), `agent wait`, `agent stop`, the permission path (`agent run`/`wait` report `permission`), `plugin ls` | Manual run against a disposable upstream daemon whose Claude provider is the fake Claude CLI ([development.md](development.md#upstream-daemon-interop-check-opt-in)) |
 | paseo-rs client → upstream `0.20.3` daemon | `agent reload <id>` request shape only. A `refresh_agent_request` for an unknown id returns `rpc_error` with `agent_refresh_failed`. | Opt-in `crates/cli/tests/composer_interop.rs` |
+| paseo-rs CLI → paseo-rs daemon | `workspace create`, `workspace archive` with and without `--force`, `workspace ls` | `crates/cli/tests/worktree_cli.rs` |
 | paseo-rs CLI → paseo-rs daemon | Agent listing and filters, bulk stop, inspect, mode, update, reload, logs and attach | `crates/cli/tests/` (`agent_ls_stop.rs`, `agent_manage.rs`, `agent_reload.rs`, `agent_logs.rs`) |
 | paseo-rs CLI → paseo-rs daemon | `permit ls/allow/deny`, `provider ls/models/diagnostic` and plugin JSON output | `crates/cli/tests/` (`permit.rs`, `provider_cli.rs`, `cli.rs`) |
 | paseo-rs CLI → desktop | `agent open` URL encoding and launcher arguments only | Unit tests in `crates/cli/src/commands/agent_manage.rs` |
