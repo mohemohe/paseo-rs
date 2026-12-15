@@ -207,17 +207,6 @@ async fn read_file(path: PathBuf) -> Result<Vec<u8>, String> {
     .map_err(|error| format!("{shown}: {error}"))
 }
 
-fn uploaded_attachment(file: UploadedFile) -> AgentAttachment {
-    AgentAttachment::UploadedFile {
-        id: file.id,
-        file_name: file.file_name,
-        mime_type: file.mime_type,
-        size: file.size,
-        path: file.path,
-        role: None,
-    }
-}
-
 /// The `send_agent_message_request` for a composer message, its images uploaded first when the
 /// host takes them as files (or taken from an earlier send of the same message).
 pub(crate) async fn send_message_request(
@@ -241,11 +230,10 @@ pub(crate) async fn send_message_request(
         inline: images,
         uploaded,
     } = images;
-    // Upstream's order: the uploaded files, then the uploaded images.
+    // Image uploads follow the other attachments.
     let attachments: Vec<AgentAttachment> = message
-        .restored_attachments
+        .attachments
         .into_iter()
-        .chain(message.attachments.into_iter().map(uploaded_attachment))
         .chain(uploaded)
         .collect();
     Ok(SessionInboundMessage::SendAgentMessage(Box::new(
@@ -430,7 +418,7 @@ fn creation_message(
     let attachments: Vec<AgentAttachment> = history
         .into_iter()
         .map(AgentAttachment::from)
-        .chain(request.attachments.into_iter().map(uploaded_attachment))
+        .chain(request.attachments)
         .chain(uploaded)
         .collect();
     let fields = AgentCreateFields {

@@ -499,7 +499,15 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
             mime_type: "image/png".to_owned(),
             source: ImageSource::Bytes(Arc::from(png_bytes())),
         }],
-        attachments: vec![file.clone()],
+        attachments: vec![
+            file.clone().into(),
+            serde_json::from_value(json!({
+                "type": "forge_issue", "mimeType": "application/paseo-forge-issue",
+                "forge": "github", "number": 42, "title": "Crash", "body": "Reproduction steps",
+                "url": "https://example.org/issues/42", "projectPath": "org/repo"
+            }))
+            .unwrap(),
+        ],
     });
 
     // Claude was launched with the draft's model, effort and permission mode.
@@ -518,11 +526,13 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
         controls[0]["request"]["settings"],
         json!({"fastMode": true})
     );
-    // The first message carries the prompt, the image block and the uploaded file.
+    // The first message carries the prompt, image, issue and uploaded file.
     let frames = wait_until(|| Some(fixture.user_frames()).filter(|frames| !frames.is_empty()));
     let blocks = content_blocks(&frames[0]);
     assert!(blocks.contains(&image_block()), "{blocks:?}");
     assert!(has_text(&blocks, "look at these"), "{blocks:?}");
+    assert!(has_text(&blocks, "Issue #42: Crash"), "{blocks:?}");
+    assert!(has_text(&blocks, "Reproduction steps"), "{blocks:?}");
     assert!(has_text(&blocks, &file.path), "{blocks:?}");
 
     // The directory lists the agent with the composer's view of its controls.
@@ -748,10 +758,9 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
         ]
     );
 
-    // A message with an image and an uploaded file, queued behind any running turn.
+    // A message with an image, uploaded file and PR, queued behind any running turn.
     let file = fixture.upload(9, "trace.txt", b"stack trace\n");
     fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
-        restored_attachments: vec![],
         send_id: None,
         dispatch: Default::default(),
         message_id: format!("msg_{}", new_request_id()),
@@ -762,11 +771,21 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
             mime_type: "image/png".to_owned(),
             source: ImageSource::Bytes(Arc::from(png_bytes())),
         }],
-        attachments: vec![file.clone()],
+        attachments: vec![
+            file.clone().into(),
+            serde_json::from_value(json!({
+                "type": "forge_change_request", "mimeType": "application/paseo-forge-change-request",
+                "forge": "github", "number": 43, "title": "Fix", "url": "https://example.org/pull/43",
+                "baseRefName": "main", "headRefName": "topic"
+            }))
+            .unwrap(),
+        ],
     })));
     let frames = wait_until(|| Some(fixture.user_frames()).filter(|frames| frames.len() >= 2));
     let blocks = content_blocks(&frames[1]);
     assert!(has_text(&blocks, "what failed?"), "{blocks:?}");
+    assert!(has_text(&blocks, "PR #43: Fix"), "{blocks:?}");
+    assert!(has_text(&blocks, "Base: main\nHead: topic"), "{blocks:?}");
     assert!(blocks.contains(&image_block()), "{blocks:?}");
     assert!(has_text(&blocks, &file.path), "{blocks:?}");
 
@@ -924,7 +943,6 @@ async fn composer_queues_and_withdraws_during_a_running_turn() {
                 behavior: SendBehavior::Queue,
                 images: vec![],
                 attachments: vec![],
-                restored_attachments: vec![],
             })));
         }
         let id = wait_until(|| {
@@ -1165,7 +1183,6 @@ async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
         change: ConfigChange::Model(Some("claude-opus-5".to_owned())),
     });
     fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
-        restored_attachments: vec![],
         send_id: Some(1),
         dispatch: Default::default(),
         message_id: new_request_id(),

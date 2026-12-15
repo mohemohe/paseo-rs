@@ -8,6 +8,11 @@
 //! message creates the agent with them.
 
 pub(crate) mod queue;
+mod resources;
+pub mod search;
+
+pub use resources::PluginAttachmentItem;
+pub(crate) use resources::{attach_forge, attach_plugin};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,8 +23,8 @@ use std::sync::mpsc::{Receiver, Sender};
 
 pub use paseo_protocol::AgentActiveTurnBehavior as SendBehavior;
 use paseo_protocol::{
-    NonEmptyString, ProjectPlacement, ProviderOptions, TextAttachment, WorkspaceCreateSource,
-    WorktreeAction,
+    AgentAttachment, NonEmptyString, ProjectPlacement, ProviderOptions, TextAttachment,
+    WorkspaceCreateSource, WorktreeAction,
 };
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
@@ -274,14 +279,17 @@ pub struct UploadedFile {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UploadStatus {
-    Uploading,
+    Waiting,
+    /// Attempt id. The pill keeps its original id across reconnects.
+    Uploading(u64),
     Uploaded(UploadedFile),
     Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttachmentKind {
-    Restored(Box<paseo_protocol::AgentAttachment>),
+    /// Already in wire form, from a picker or a restored queue item.
+    Restored(Box<AgentAttachment>),
     Image(ComposerImage),
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
     File {
@@ -305,7 +313,7 @@ impl ComposerAttachment {
         matches!(
             self.kind,
             AttachmentKind::File {
-                status: UploadStatus::Uploading,
+                status: UploadStatus::Waiting | UploadStatus::Uploading(_),
                 ..
             }
         )
@@ -374,7 +382,6 @@ impl Eq for SendDispatch {}
 /// A message for an existing agent (`send_agent_message_request`).
 #[derive(Clone, PartialEq)]
 pub struct OutgoingMessage {
-    pub restored_attachments: Vec<paseo_protocol::AgentAttachment>,
     /// The composer send this message comes from, answered with
     /// `BridgeEvent::MessageSendFinished`; `None` for sends nothing waits on.
     pub send_id: Option<u64>,
@@ -386,7 +393,7 @@ pub struct OutgoingMessage {
     pub text: String,
     pub behavior: SendBehavior,
     pub images: Vec<ComposerImage>,
-    pub attachments: Vec<UploadedFile>,
+    pub attachments: Vec<AgentAttachment>,
 }
 
 impl std::fmt::Debug for OutgoingMessage {
@@ -405,7 +412,7 @@ impl std::fmt::Debug for OutgoingMessage {
 }
 
 /// A new agent from a draft composer (`agent.create.request`).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct NewAgentRequest {
     pub provider: String,
     pub workspace_id: String,
@@ -422,7 +429,7 @@ pub struct NewAgentRequest {
     pub options: BTreeMap<String, bool>,
     pub prompt: String,
     pub images: Vec<ComposerImage>,
-    pub attachments: Vec<UploadedFile>,
+    pub attachments: Vec<AgentAttachment>,
 }
 
 impl std::fmt::Debug for NewAgentRequest {
@@ -877,6 +884,7 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
 /// Transient selection and search shared by the mutually exclusive control pickers.
 #[derive(Default)]
 pub(crate) struct Picker {
+    pub resources: Option<search::Resources>,
     pub query: rune::TextEdit,
     pub active: usize,
     pub folds: BTreeMap<String, bool>,
@@ -2213,9 +2221,9 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     for attachments in state.compose.attachments.values_mut() {
         for attachment in attachments.iter_mut() {
             if let AttachmentKind::File { status, .. } = &mut attachment.kind
-                && *status == UploadStatus::Uploading
+                && matches!(status, UploadStatus::Uploading(_))
             {
-                *status = UploadStatus::Failed(format!("The daemon connection was lost: {reason}"));
+                *status = UploadStatus::Waiting;
             }
         }
     }
@@ -2398,30 +2406,57 @@ fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: Compos
         .push(attachment);
 }
 
+fn start_upload(
+    commands: Option<&Sender<BridgeCommand>>,
+    attempt: u64,
+    path: &Path,
+    name: &str,
+    mime_type: &str,
+) -> UploadStatus {
+    if commands.is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::UploadFile {
+                attachment_id: attempt,
+                path: path.to_path_buf(),
+                file_name: name.to_owned(),
+                mime_type: mime_type.to_owned(),
+            })
+            .is_ok()
+    }) {
+        UploadStatus::Uploading(attempt)
+    } else {
+        UploadStatus::Failed("The daemon bridge is not available".to_owned())
+    }
+}
+
+/// The daemon cannot resume a partial upload. Each retry reopens and validates
+/// the local file and sends it with a new wire request id.
+pub(crate) fn retry_uploads(state: &mut State) {
+    let next = &mut state.compose.next_attachment_id;
+    for attachment in state.compose.attachments.values_mut().flatten() {
+        if let AttachmentKind::File { path, status } = &mut attachment.kind
+            && *status == UploadStatus::Waiting
+        {
+            *status = start_upload(
+                state.bridge_commands.as_ref(),
+                *next,
+                path,
+                &attachment.name,
+                &attachment.mime_type,
+            );
+            *next += 1;
+        }
+    }
+}
+
 /// Starts a file's upload (`file.upload.request`); mock mode stores it at once.
 fn add_file(state: &mut State, key: &ComposerDraftKey, path: &Path, size: u64, mime_type: &str) {
     let id = state.compose.next_attachment_id();
     let name = file_name(path);
     let status = if state.live_mode && !state.is_connected() {
-        // The bridge drops commands while it reconnects, so an upload sent now would never be
-        // answered and would block sending until removed.
-        UploadStatus::Failed("The desktop is not connected to the daemon".to_owned())
+        UploadStatus::Waiting
     } else if state.live_mode {
-        let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
-            commands
-                .send(BridgeCommand::UploadFile {
-                    attachment_id: id,
-                    path: path.to_path_buf(),
-                    file_name: name.clone(),
-                    mime_type: mime_type.to_owned(),
-                })
-                .is_ok()
-        });
-        if sent {
-            UploadStatus::Uploading
-        } else {
-            UploadStatus::Failed("The daemon bridge is not available".to_owned())
-        }
+        start_upload(state.bridge_commands.as_ref(), id, path, &name, mime_type)
     } else {
         UploadStatus::Uploaded(UploadedFile {
             id: format!("upload_mock_{id}"),
@@ -2623,28 +2658,22 @@ pub(crate) fn remove_attachment(state: &mut State, id: u64) {
 
 /// The daemon answered an upload.
 pub(crate) fn upload_finished(state: &mut State, id: u64, result: Result<UploadedFile, String>) {
-    let mut failure = None;
-    for attachments in state.compose.attachments.values_mut() {
-        for attachment in attachments
-            .iter_mut()
-            .filter(|attachment| attachment.id == id)
+    for attachment in state.compose.attachments.values_mut().flatten() {
+        if let AttachmentKind::File { status, .. } = &mut attachment.kind
+            && *status == UploadStatus::Uploading(id)
         {
-            if let AttachmentKind::File { status, .. } = &mut attachment.kind {
-                *status = match &result {
-                    Ok(file) => UploadStatus::Uploaded(file.clone()),
-                    Err(message) => {
-                        failure = Some(format!("{}: {message}", attachment.name));
-                        UploadStatus::Failed(message.clone())
-                    }
-                };
-            }
+            *status = match result {
+                Ok(file) => UploadStatus::Uploaded(file),
+                Err(message) => {
+                    state.visible_error = Some(VisibleError {
+                        title: "ファイルをアップロードできませんでした".to_owned(),
+                        message: format!("{}: {message}", attachment.name),
+                    });
+                    UploadStatus::Failed(message)
+                }
+            };
+            return;
         }
-    }
-    if let Some(message) = failure {
-        state.visible_error = Some(VisibleError {
-            title: "ファイルをアップロードできませんでした".to_owned(),
-            message,
-        });
     }
 }
 
@@ -2734,23 +2763,37 @@ pub(crate) fn drain_picked_files(state: &mut State) -> bool {
 
 // --- Sending -----------------------------------------------------------------------------
 
-/// The attachments of `key` split into images and uploaded files.
+impl From<UploadedFile> for AgentAttachment {
+    fn from(file: UploadedFile) -> Self {
+        Self::UploadedFile {
+            id: file.id,
+            file_name: file.file_name,
+            mime_type: file.mime_type,
+            size: file.size,
+            path: file.path,
+            role: None,
+        }
+    }
+}
+
+/// Both creation and send prepare images separately from wire-ready attachments.
 fn outgoing_attachments(
     attachments: &[ComposerAttachment],
-) -> (Vec<ComposerImage>, Vec<UploadedFile>) {
+) -> (Vec<ComposerImage>, Vec<AgentAttachment>) {
     let mut images = Vec::new();
-    let mut files = Vec::new();
+    let mut ready = Vec::new();
     for attachment in attachments {
         match &attachment.kind {
             AttachmentKind::Image(image) => images.push(image.clone()),
             AttachmentKind::File {
                 status: UploadStatus::Uploaded(file),
                 ..
-            } => files.push(file.clone()),
-            AttachmentKind::File { .. } | AttachmentKind::Restored(_) => {}
+            } => ready.push(file.clone().into()),
+            AttachmentKind::Restored(value) => ready.push((**value).clone()),
+            AttachmentKind::File { .. } => {}
         }
     }
-    (images, files)
+    (images, ready)
 }
 
 /// Whether the selected composer has something to send and nothing still uploading.
@@ -2847,7 +2890,7 @@ fn send_message(
     key: ComposerDraftKey,
     text: String,
     images: Vec<ComposerImage>,
-    attachments: Vec<UploadedFile>,
+    attachments: Vec<AgentAttachment>,
     alternate: bool,
 ) {
     let Some(agent) = state.selected_agent() else {
@@ -2876,17 +2919,6 @@ fn send_message(
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
-                    restored_attachments: state
-                        .compose
-                        .attachments
-                        .get(&key)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|a| match &a.kind {
-                            AttachmentKind::Restored(value) => Some((**value).clone()),
-                            _ => None,
-                        })
-                        .collect(),
                     send_id: Some(send_id),
                     dispatch: dispatch.clone(),
                     message_id: message_id.clone(),
@@ -2958,7 +2990,7 @@ fn create_agent(
     key: ComposerDraftKey,
     prompt: String,
     images: Vec<ComposerImage>,
-    attachments: Vec<UploadedFile>,
+    attachments: Vec<AgentAttachment>,
 ) {
     let Some(view) = controls_view(state) else {
         return;

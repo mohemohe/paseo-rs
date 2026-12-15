@@ -49,11 +49,24 @@ pub struct ComposerPillContribution {
     pub label: Option<String>,
 }
 
+/// Owned picker labels and search RPC name. The contract's JS schemas stay in Boa.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentSourceContribution {
+    pub id: String,
+    pub title: String,
+    pub icon: Option<PluginIcon>,
+    pub picker_title: String,
+    pub search_placeholder: String,
+    pub method: String,
+}
+
 /// Current active contribution snapshot maintained by the worker.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginContributions {
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
+    #[serde(default)]
+    pub attachment_sources: Vec<AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
 }
 

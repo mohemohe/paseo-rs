@@ -483,7 +483,8 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
         AttachmentKind::Restored(_) => sent_attachment(state, attachment, t),
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
-                UploadStatus::Uploading => ("アップロード中…".to_owned(), t.foreground_muted),
+                UploadStatus::Waiting => ("再接続を待っています…".to_owned(), t.foreground_muted),
+                UploadStatus::Uploading(_) => ("アップロード中…".to_owned(), t.foreground_muted),
                 UploadStatus::Uploaded(_) => {
                     (file_type_label(&attachment.name), t.foreground_muted)
                 }
@@ -541,6 +542,16 @@ pub(crate) fn image_thumbnail(thumbnail: Option<&composer::Thumbnail>, t: &Theme
 
 /// Upstream `AttachmentLabel` in its `AttachmentFrame`: a file's icon, name and subtitle.
 pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t: &Theme) -> El {
+    resource_label(name, subtitle, subtitle_color, t, &icons::FILE_TEXT)
+}
+
+fn resource_label(
+    name: &str,
+    subtitle: String,
+    subtitle_color: Color,
+    t: &Theme,
+    glyph: &'static Icon,
+) -> El {
     row()
         .h(composer::THUMBNAIL_POINTS)
         .max_w(260.0)
@@ -554,7 +565,7 @@ pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t:
         .child(
             el().size(18.0, 18.0)
                 .center()
-                .child(icon(&icons::FILE_TEXT, metrics::ICON_SM).color(t.foreground_muted)),
+                .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted)),
         )
         .child(
             col()
@@ -577,6 +588,27 @@ pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t:
 
 /// The thumbnail or file label of an attachment shown read-only (in a sent message).
 pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
+    use paseo_protocol::AgentAttachment;
+    if let AttachmentKind::Restored(value) = &attachment.kind {
+        let resource = match value.as_ref() {
+            AgentAttachment::ForgeIssue { .. } => Some((&icons::CIRCLE_DOT, "イシュー")),
+            AgentAttachment::ForgeChangeRequest { .. } => Some((&icons::GIT_PULL_REQUEST, "PR")),
+            AgentAttachment::Text {
+                external_resource: Some(meta),
+                ..
+            } => Some((&icons::PLUG, meta.provider_label.as_str())),
+            _ => None,
+        };
+        if let Some((glyph, label)) = resource {
+            return resource_label(
+                &attachment.name,
+                label.to_owned(),
+                t.foreground_muted,
+                t,
+                glyph,
+            );
+        }
+    }
     match &attachment.kind {
         AttachmentKind::Image(_) => {
             image_thumbnail(state.compose.thumbnails.get(&attachment.id), t)
@@ -1018,7 +1050,9 @@ fn control_pill(
 }
 
 fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    use composer::search::{self, Source};
     let open = state.open_menu == Some(ShellMenu::ComposerAttach);
+    let searching = state.open_menu == Some(ShellMenu::ComposerResources);
     let trigger = toolbar_icon(
         "composer-attach",
         &icons::PLUS,
@@ -1026,9 +1060,12 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         t.foreground_muted,
         t,
     )
-    .expanded(open)
+    .expanded(open || searching)
     .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerAttach));
-    Menu::new("composer-attach-menu")
+    if searching && let Some(resources) = &state.compose.picker.resources {
+        return picker::resources(state, resources, trigger, t, kit, layer);
+    }
+    let mut menu = Menu::new("composer-attach-menu")
         .label("添付ファイルを追加")
         .trigger(trigger)
         .open(open)
@@ -1045,9 +1082,46 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .key("composer-attach-file")
                 .lead(menu_glyph(&icons::PAPERCLIP, t.foreground_muted))
                 .on_select(|state: &mut State| composer::open_file_picker(state, false)),
-        )
-        .on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+        );
+    if state.forge_search
+        && let Some(workspace) = state.selected_workspace()
+        && (workspace.kind != crate::state::WorkspaceKind::Directory || workspace.git.is_some())
+        && !workspace.path.trim().is_empty()
+    {
+        let cwd = workspace.path.clone();
+        menu = menu.item(
+            MenuItem::new("イシューまたはPRを追加")
+                .key("composer-attach-forge")
+                .lead(menu_glyph(&icons::CIRCLE_DOT, t.foreground_muted))
+                .on_select_tx(move |s: &mut State, tx| {
+                    search::open(s, Source::Forge(cwd.clone()));
+                    tx.focus("composer-picker-search", false);
+                }),
+        );
+    }
+    for plugin in &state.plugin_runtime_snapshots {
+        for source in &plugin.attachment_sources {
+            let entry = Source::Plugin(plugin.plugin_id.clone(), source.clone());
+            menu = menu.item(
+                MenuItem::new(format!("{}を添付", source.title))
+                    .key(format!(
+                        "composer-attach-plugin-{}-{}",
+                        plugin.plugin_id, source.id
+                    ))
+                    .lead(menu_glyph(&icons::PLUG, t.foreground_muted))
+                    .on_select_tx(move |s: &mut State, tx| {
+                        search::open(s, entry.clone());
+                        tx.focus("composer-picker-search", false);
+                    }),
+            );
+        }
+    }
+    menu.on_close(|state: &mut State| {
+        if state.open_menu == Some(ShellMenu::ComposerAttach) {
+            set_open_menu(state, None)
+        }
+    })
+    .build(kit, layer)
 }
 
 fn model_menu(

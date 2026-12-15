@@ -1,10 +1,10 @@
 use crate::runtime::WorkerCommand;
 use crate::types::{
-    AgentEventSink, AgentListInvocation, CommandCenterItemContribution, ComposerPillContribution,
-    ConsoleStream, HostCompletion, PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent,
-    PluginAgentUpdate, PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent,
-    RpcInvocation, SharedStateHandle, WorkspacePanelContribution, emit_event,
-    replace_contributions,
+    AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
+    CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCompletion,
+    PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
+    PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent, RpcInvocation,
+    SharedStateHandle, WorkspacePanelContribution, emit_event, replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
@@ -66,6 +66,7 @@ struct AbortSignalData {
 pub(crate) enum RegistrationKind {
     WorkspacePanel,
     CommandCenterItem,
+    AttachmentSource,
     ComposerPill,
 }
 
@@ -169,6 +170,7 @@ pub(crate) struct PluginClientHostState {
     pub registrations: BTreeMap<u64, Registration>,
     pub workspace_panels: BTreeMap<String, WorkspacePanelRegistration>,
     pub command_center_items: BTreeMap<String, CommandCenterRegistration>,
+    attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub pending_operations: BTreeMap<u64, PendingOperation>,
     pub aborted_signals: BTreeSet<u64>,
@@ -199,6 +201,7 @@ impl PluginClientHostState {
             registrations: BTreeMap::new(),
             workspace_panels: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
+            attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             pending_operations: BTreeMap::new(),
             aborted_signals: BTreeSet::new(),
@@ -243,6 +246,7 @@ impl PluginClientHostState {
                 .values()
                 .map(|item| item.metadata.clone())
                 .collect(),
+            attachment_sources: self.attachment_sources.values().cloned().collect(),
             composer_pills: self
                 .composer_pills
                 .values()
@@ -259,6 +263,7 @@ impl PluginClientHostState {
         self.registrations.clear();
         self.workspace_panels.clear();
         self.command_center_items.clear();
+        self.attachment_sources.clear();
         self.composer_pills.clear();
         self.instances.clear();
         self.dirty_instances.clear();
@@ -1188,7 +1193,7 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
     match specifier {
         HOST_PLUGIN => Ok(create_synthetic_module(
             specifier,
-            &["defineRpc"],
+            &["defineRpc", "defineAttachmentSource"],
             init_plugin_module,
             context,
         )),
@@ -1278,6 +1283,12 @@ type NativeCallback = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue
 
 fn init_plugin_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     let define_rpc = NativeFunction::from_copy_closure(define_rpc).to_js_function(context.realm());
+    // The SDK helper is an identity function. Validate on registration.
+    let define_source = NativeFunction::from_copy_closure(|_, args, _| {
+        Ok(args.first().cloned().unwrap_or_else(JsValue::undefined))
+    })
+    .to_js_function(context.realm());
+    module.set_export(&js_string!("defineAttachmentSource"), define_source.into())?;
     module.set_export(&js_string!("defineRpc"), define_rpc.into())?;
     Ok(())
 }
@@ -1781,6 +1792,11 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsObject {
     client.function(
         NativeFunction::from_copy_closure(add_command_center_item),
         js_string!("addCommandCenterItem"),
+        1,
+    );
+    client.function(
+        NativeFunction::from_copy_closure(add_attachment_source),
+        js_string!("addAttachmentSource"),
         1,
     );
     client.function(
@@ -2378,6 +2394,9 @@ fn ensure_unique_contribution(
         RegistrationKind::CommandCenterItem => {
             state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
         }
+        RegistrationKind::AttachmentSource => {
+            state.attachment_sources.values().any(|item| item.id == id)
+        }
         RegistrationKind::ComposerPill => false,
     };
     if duplicate {
@@ -2461,6 +2480,58 @@ fn add_command_center_item(
         registration_id
     };
     Ok(registration_remover(id, context))
+}
+
+fn add_attachment_source(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addAttachmentSource expects a registration object"))?;
+    let id = required_string(&source, "id", context)?.trim().to_owned();
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid attachment source ID: {id}")));
+    }
+    let search = source
+        .get(js_string!("search"), context)?
+        .as_object()
+        .ok_or_else(|| type_error("attachment source requires a search RPC"))?;
+    let method = required_string(&search, "name", context)?.trim().to_owned();
+    if !valid_rpc_name(&method) {
+        return Err(type_error(format!("Invalid plugin RPC method: {method}")));
+    }
+    let mut label = |key| {
+        let text = required_string(&source, key, context)?.trim().to_owned();
+        if text.is_empty() {
+            return Err(type_error(format!("attachment source requires {key}")));
+        }
+        Ok(text)
+    };
+    let metadata = AttachmentSourceContribution {
+        id,
+        title: label("title")?,
+        picker_title: label("pickerTitle")?,
+        search_placeholder: label("searchPlaceholder")?,
+        icon: parse_icon(&source, context)?,
+        method,
+    };
+    let state = HostStateHandle::get(context)?;
+    let registration_id = {
+        let mut state = state.0.borrow_mut();
+        let kind = RegistrationKind::AttachmentSource;
+        ensure_unique_contribution(&state, kind, &metadata.id)?;
+        let registration_id = state.allocate_registration_id();
+        state.attachment_sources.insert(registration_id, metadata);
+        state
+            .registrations
+            .insert(registration_id, Registration { kind, source });
+        state.publish_contributions();
+        registration_id
+    };
+    Ok(registration_remover(registration_id, context))
 }
 
 fn add_composer_pill(
@@ -2551,6 +2622,9 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
             state
                 .command_center_items
                 .retain(|_, item| item.registration_id != id);
+        }
+        RegistrationKind::AttachmentSource => {
+            state.attachment_sources.remove(&id);
         }
         RegistrationKind::ComposerPill => {
             state
@@ -2658,6 +2732,9 @@ fn registration_update(
     };
     let candidate = registration_update_candidate(&source, &patch, kind, context)?;
     match kind {
+        RegistrationKind::AttachmentSource => {
+            return Err(type_error("attachment sources do not support updates"));
+        }
         RegistrationKind::WorkspacePanel => {
             let (metadata, component) = validate_panel(&candidate, context)?;
             let mut state = state.0.borrow_mut();

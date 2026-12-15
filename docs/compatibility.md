@@ -157,6 +157,10 @@ The desktop displays the daemon’s metric rows in order, including optional ton
 
 ### Desktop composer
 
+The + menu offers イシューまたはPRを追加 in Git checkouts on hosts advertising `forgeSearch`. It searches both kinds via `forge.search.request` in the workspace directory (limit 20). Plugin clients can register attachment sources with `client.addAttachmentSource`. Their search RPC receives `{query}` via `plugin.rpc.invoke.request`. The desktop searches on open and waits 180 ms after edits. Sending and creating an agent both preserve `forge_issue`, `forge_change_request` and plugin `text` attachments with `externalResource` metadata.
+
+Files added offline and uploads interrupted by a disconnect wait in memory. Reconnecting starts a fresh upload from the local path at byte zero. Waiting files block sending like active uploads. Completed uploads and validation errors keep their status.
+
 On hosts advertising `agentMessageQueue`, Enter during a running turn uses the configured behavior (default `steer`). Mod+Enter queues instead, or sends immediately with `interrupt` when Queue is the default. A pending permission prompt changes the Queue default to immediate delivery. With `sendShortcut: "mod-enter"`, Enter inserts a newline and Mod+Enter performs the default action. Idle agents receive direct sends. On older hosts Queue falls back to `steer`.
 
 The queue above the input follows the selected agent across clients. Selection, reconnect and cursor gaps fetch a subscribed snapshot. Queued sends appear in the timeline only on delivery. Escape and Stop can still cancel local pending sends. Use the queue controls to withdraw a host-owned message, edit it (prepend the returned text and attachments to the existing draft), or send the prefix through that message now (`interrupt` for Interrupt, otherwise `steer`).

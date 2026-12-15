@@ -369,6 +369,7 @@ pub enum ShellMenu {
     Help,
     /// The composer's "+" attachment menu.
     ComposerAttach,
+    ComposerResources,
     /// The composer's model selector.
     ComposerModel,
     /// The composer's effort selector.
@@ -830,6 +831,7 @@ pub struct PluginRuntimeSnapshot {
     pub panels: Vec<PluginWorkspacePanelSnapshot>,
     pub diagnostics: Vec<PluginUiDiagnostic>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
+    pub attachment_sources: Vec<paseo_plugin_ui::AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
 }
 
@@ -994,6 +996,7 @@ impl From<&AppSettings> for AppearanceDrafts {
 
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
+    pub(crate) forge_search: bool,
     pub(crate) queue_supported: bool,
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) tracks: crate::tracks::Tracks,
@@ -1421,6 +1424,7 @@ impl Default for State {
             mock_clock: 0,
             live_mode: false,
             tracks: Default::default(),
+            forge_search: false,
             queue_supported: false,
             queues: Default::default(),
             bridge_commands: None,

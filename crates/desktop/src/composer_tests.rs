@@ -699,7 +699,7 @@ fn a_provider_notice_shows_on_its_agents_composer_for_a_while() {
 }
 
 #[test]
-fn disconnect_reverts_pending_changes_and_fails_uploads() {
+fn disconnect_reverts_pending_changes_and_retries_uploads_once() {
     let (mut state, received) = live_state();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("notes.txt");
@@ -724,13 +724,53 @@ fn disconnect_reverts_pending_changes_and_fails_uploads() {
     );
     let key = state.selected_composer_key().expect("key");
     let attachment = &state.compose.attachments[&key][0];
-    assert!(
-        attachment
-            .failed()
-            .is_some_and(|message| message.contains("socket closed"))
-    );
-    assert!(state.visible_error.is_some());
+    let original = attachment.id;
+    assert!(matches!(
+        attachment.kind,
+        AttachmentKind::File {
+            status: UploadStatus::Waiting,
+            ..
+        }
+    ));
+    assert!(state.visible_error.take().is_some());
     assert!(!can_send(&state));
+
+    upload_finished(&mut state, original, Err("socket closed".to_owned()));
+    retry_uploads(&mut state);
+    retry_uploads(&mut state);
+    let retry = match drain(&received).as_slice() {
+        [
+            BridgeCommand::UploadFile {
+                attachment_id,
+                path,
+                file_name,
+                mime_type,
+            },
+        ] => {
+            assert_eq!(path, &file);
+            assert_eq!(file_name, "notes.txt");
+            assert_eq!(mime_type, "text/plain");
+            *attachment_id
+        }
+        other => panic!("expected one retry, got {other:?}"),
+    };
+    assert_ne!(retry, original);
+    let uploaded = UploadedFile {
+        id: "upload_retry".to_owned(),
+        file_name: "notes.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        size: 5,
+        path: "/uploads/notes.txt".to_owned(),
+    };
+    upload_finished(&mut state, original, Ok(uploaded.clone()));
+    assert!(!can_send(&state));
+    assert!(state.visible_error.is_none());
+    upload_finished(&mut state, retry, Ok(uploaded));
+    assert_eq!(state.compose.attachments[&key][0].id, original);
+    assert!(can_send(&state));
+    fail_in_flight(&mut state, "offline again");
+    retry_uploads(&mut state);
+    assert!(drain(&received).is_empty(), "already uploaded");
 }
 
 #[test]
@@ -788,7 +828,10 @@ fn attachment_lifecycle_upload_send_and_clear() {
         [BridgeCommand::SendMessage(message)] => {
             assert_eq!(message.agent_id, "agent-claude");
             assert_eq!(message.text, "");
-            assert_eq!(message.attachments, vec![uploaded.clone()]);
+            assert_eq!(
+                message.attachments,
+                vec![AgentAttachment::from(uploaded.clone())]
+            );
             assert_eq!(message.images.len(), 1);
             assert_eq!(message.images[0].mime_type, "image/png");
             assert!(matches!(&message.images[0].source, ImageSource::Path(path) if path == &png));
@@ -1479,7 +1522,7 @@ fn a_loading_catalogue_is_asked_for_again_until_ready() {
 }
 
 #[test]
-fn a_file_attached_while_disconnected_fails_instead_of_uploading_forever() {
+fn a_file_attached_while_disconnected_waits_for_reconnect() {
     let (mut state, received) = live_state();
     state.connection = ConnectionStatus::Disconnected {
         reason: "daemon restarting".to_owned(),
@@ -1491,10 +1534,36 @@ fn a_file_attached_while_disconnected_fails_instead_of_uploading_forever() {
     assert!(drain(&received).is_empty(), "nothing is sent to the bridge");
     let key = state.selected_composer_key().expect("key");
     let attachment = &state.compose.attachments[&key][0];
-    assert!(!attachment.is_uploading());
+    assert!(matches!(
+        attachment.kind,
+        AttachmentKind::File {
+            status: UploadStatus::Waiting,
+            ..
+        }
+    ));
+    assert!(attachment.failed().is_none());
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "127.0.0.1:0".to_owned(),
+    };
+    assert!(!can_send(&state));
+    retry_uploads(&mut state);
+    let attempt = match drain(&received).as_slice() {
+        [
+            BridgeCommand::UploadFile {
+                attachment_id,
+                path,
+                ..
+            },
+        ] if *path == file => *attachment_id,
+        other => panic!("expected the waiting file, got {other:?}"),
+    };
+    upload_finished(&mut state, attempt, Err("not a file".to_owned()));
+    fail_in_flight(&mut state, "offline");
+    retry_uploads(&mut state);
+    assert!(drain(&received).is_empty());
     assert_eq!(
-        attachment.failed(),
-        Some("The desktop is not connected to the daemon")
+        state.compose.attachments[&key][0].failed(),
+        Some("not a file")
     );
 }
 
@@ -2549,6 +2618,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
         panels: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
         composer_pills: vec![ComposerPillContribution {
             key: "pill-1".to_owned(),
             id: "counter-pill".to_owned(),
@@ -4039,6 +4109,157 @@ fn queue_actions_wait_for_withdrawal_and_merge_the_returned_message() {
         submit(s, tx);
     });
     assert!(
-        matches!(drain(&received).as_slice(),[BridgeCommand::SendMessage(msg)] if msg.restored_attachments == [attachment])
+        matches!(drain(&received).as_slice(),[BridgeCommand::SendMessage(msg)] if msg.attachments == [attachment])
     );
+}
+
+fn pick_search_result(
+    state: &mut State,
+    received: &Receiver<BridgeCommand>,
+    source: search::Source,
+    items: search::Items,
+) {
+    search::open(state, source);
+    let request = drain(received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SearchAttachments(request) => Some(request),
+            _ => None,
+        })
+        .expect("picker starts a search");
+    search::finish(state, request.id().to_owned(), Ok(items));
+    search::select(state, 0);
+}
+
+#[test]
+fn forge_picker_sends_issue_and_change_request_on_existing_and_new_agents() {
+    use serde_json::json;
+
+    for draft in [false, true] {
+        let (mut state, received) = live_state();
+        if draft {
+            open_new_agent_tab(&mut state);
+        }
+        let key = state.selected_composer_key().unwrap();
+        for (kind, number) in [("issue", 42), ("change_request", 43)] {
+            let item = serde_json::from_value(json!({
+                "kind": kind, "number": number, "title": "Fix", "url": "https://example.org/fix",
+                "state": "open", "labels": [], "body": "Details", "projectPath": "org/repo",
+                "baseRefName": "main", "headRefName": "topic"
+            }))
+            .unwrap();
+            pick_search_result(
+                &mut state,
+                &received,
+                search::Source::Forge("/repo".into()),
+                search::Items::Forge(vec![item]),
+            );
+        }
+        assert_eq!(state.compose.attachments[&key][0].name, "#42 Fix");
+        assert_eq!(state.compose.attachments[&key][1].name, "#43 Fix");
+        let mut rt = runtime(state);
+        drain(&received);
+        rt.update(submit);
+        let commands = drain(&received);
+        let attachments = match commands.as_slice() {
+            [BridgeCommand::CreateAgent(request)] if draft => &request.attachments,
+            [BridgeCommand::SendMessage(request)] if !draft => &request.attachments,
+            other => panic!("unexpected submission {other:?}"),
+        };
+        assert_eq!(
+            serde_json::to_value(attachments).unwrap(),
+            json!([{
+                "type": "forge_issue", "mimeType": "application/paseo-forge-issue",
+                "forge": "github", "number": 42, "title": "Fix", "url": "https://example.org/fix",
+                "body": "Details", "projectPath": "org/repo"
+            }, {
+                "type": "forge_change_request", "mimeType": "application/paseo-forge-change-request",
+                "forge": "github", "number": 43, "title": "Fix", "url": "https://example.org/fix",
+                "body": "Details", "projectPath": "org/repo", "baseRefName": "main", "headRefName": "topic"
+            }])
+        );
+    }
+}
+
+#[test]
+fn plugin_picker_sends_text_and_external_resource_metadata() {
+    use serde_json::json;
+
+    let (mut state, received) = live_state();
+    let source = paseo_plugin_ui::AttachmentSourceContribution {
+        id: "tasks".into(),
+        title: "Tasks".into(),
+        icon: None,
+        picker_title: "Choose task".into(),
+        search_placeholder: "Search tasks".into(),
+        method: "tasks.search".into(),
+    };
+    let item = serde_json::from_value(json!({
+        "id": "7", "identifier": "T-7", "title": "Launch", "subtitle": "Open",
+        "url": "https://example.org/7", "text": "Task details", "resourceType": "task"
+    }))
+    .unwrap();
+    pick_search_result(
+        &mut state,
+        &received,
+        search::Source::Plugin("tracker".into(), source),
+        search::Items::Plugin(vec![item]),
+    );
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::SendMessage(message)] = commands.as_slice() else {
+        panic!("unexpected submission {commands:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(&message.attachments).unwrap(),
+        json!([{
+            "type": "text", "mimeType": "text/plain", "title": "T-7 Launch", "text": "Task details",
+            "externalResource": {
+                "provider": "tracker", "providerLabel": "Tasks", "resourceType": "task",
+                "id": "7", "identifier": "T-7", "title": "Launch", "url": "https://example.org/7"
+            }
+        }])
+    );
+}
+
+#[test]
+fn plus_menu_opens_forge_search_and_discards_superseded_results() {
+    let (mut state, received) = live_state();
+    state.forge_search = true;
+    let cwd = state.selected_workspace().unwrap().path.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-attach");
+    rt.frame(0.1);
+    rt.click("composer-attach-forge");
+    rt.frame(0.2);
+    assert!(rt.find("composer-picker-search").is_some());
+    let request = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SearchAttachments(search::Search::Forge(r)) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(request.cwd, cwd);
+    assert_eq!(request.limit, Some(20));
+    assert_eq!(request.kinds, None);
+    assert!(request.query.is_empty());
+    rt.key(KeyEvent::from(Key::Text("fix".into())));
+    rt.frame(0.3);
+    rt.update(|s, _| {
+        assert_eq!(s.compose.picker.query.text, "fix");
+        search::finish(s, request.request_id, Err("stale".into()));
+        assert!(
+            s.compose
+                .picker
+                .resources
+                .as_ref()
+                .unwrap()
+                .results
+                .is_none()
+        );
+    });
 }

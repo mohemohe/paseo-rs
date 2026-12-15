@@ -494,7 +494,7 @@ mod tests {
                 mime_type: "text/plain".into(),
                 kind: AttachmentKind::File {
                     path: "a.txt".into(),
-                    status: UploadStatus::Uploading,
+                    status: UploadStatus::Uploading(1),
                 },
             }],
         );

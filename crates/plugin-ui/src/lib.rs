@@ -1,7 +1,7 @@
 //! Plugin host UI semantics and opaque view-tree bridging.
 //!
 //! This crate implements the local fixture's required client compatibility
-//! subset: workspace panels, command-center items, composer pills, fixture
+//! subset: workspace panels, command-center items, composer pills, attachment sources, fixture
 //! hooks, host components, accessibility metadata, inline SVG registration,
 //! event callback routing, subscriptions, and conversion into UI-thread-safe
 //! owned descriptions. Raw Boa objects never cross this crate's public API.
@@ -21,9 +21,10 @@ mod types;
 pub use bundle::ClientPluginBundle;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use types::{
-    AgentEventSink, AgentListInvocation, CommandCenterItemContribution, ComposerPillContribution,
-    ConsoleStream, HostCallError, HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree,
-    PanelLayout, PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent,
-    PluginAgentUpdate, PluginClientHost, PluginContributions, PluginIcon, PluginUiDiagnostic,
-    PluginUiDiagnosticKind, PluginUiEvent, RpcInvocation, WorkspacePanelContribution,
+    AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
+    CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCallError,
+    HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PanelLayout, PanelRenderInput,
+    PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
+    PluginContributions, PluginIcon, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
+    RpcInvocation, WorkspacePanelContribution,
 };

@@ -1,8 +1,7 @@
 //! Daemon-owned queue. Collection versions and delivery sequence numbers are independent.
 use super::*;
 use paseo_protocol::{
-    ActiveTurnBehavior, AgentAttachment, AgentQueueSnapshot, AgentQueueUpdatePayload,
-    OptionalNullable, QueuedItem, SyncCursor,
+    ActiveTurnBehavior, AgentQueueSnapshot, AgentQueueUpdatePayload, QueuedItem, SyncCursor,
 };
 
 #[derive(Default)]
@@ -156,38 +155,7 @@ impl State {
             .attachments
             .unwrap_or_default()
             .into_iter()
-            .map(|value| {
-                let (name, size, mime_type) = match &value {
-                    AgentAttachment::UploadedFile {
-                        file_name,
-                        size,
-                        mime_type,
-                        ..
-                    } => (file_name.clone(), *size, mime_type.clone()),
-                    AgentAttachment::Text { title, text, .. } => (
-                        match title {
-                            OptionalNullable::Value(title) => title.clone(),
-                            _ => "テキスト".into(),
-                        },
-                        text.len() as u64,
-                        "text/plain".into(),
-                    ),
-                    AgentAttachment::Review { .. } => ("レビュー".into(), 0, String::new()),
-                    AgentAttachment::ForgeChangeRequest { title, .. }
-                    | AgentAttachment::ForgeIssue { title, .. }
-                    | AgentAttachment::GitHubPr { title, .. }
-                    | AgentAttachment::GitHubIssue { title, .. } => {
-                        (title.clone(), 0, String::new())
-                    }
-                };
-                ComposerAttachment {
-                    id: self.compose.next_attachment_id(),
-                    name,
-                    size,
-                    mime_type,
-                    kind: AttachmentKind::Restored(Box::new(value)),
-                }
-            })
+            .map(|value| ComposerAttachment::from_wire(self.compose.next_attachment_id(), value))
             .collect();
         put_back(self, &key, item.text, attachments, true);
     }

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::composer::search::{Items, Search};
 use paseo_client::{
     ClientIdentity, DaemonClient, daemon_not_running, new_request_id, normalize_host_target,
     read_running_lock, resolve_home,
@@ -309,6 +310,7 @@ pub enum BridgeCommand {
         mime_type: String,
     },
     DirectorySuggestions(DirectorySuggestionsRequest),
+    SearchAttachments(Search),
     ListCommands(ListCommandsRequest),
     /// Read the provider catalogue (`get_providers_snapshot_request`).
     FetchProviders {
@@ -469,6 +471,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("mime_type", mime_type)
                 .finish_non_exhaustive(),
             Self::DirectorySuggestions(_) => formatter.write_str("DirectorySuggestions"),
+            Self::SearchAttachments(_) => formatter.write_str("SearchAttachments"),
             Self::ListCommands(_) => formatter.write_str("ListCommands"),
             Self::FetchProviders { .. } => formatter.write_str("FetchProviders"),
             Self::FetchDraftControls(query) => formatter
@@ -483,6 +486,8 @@ impl std::fmt::Debug for BridgeCommand {
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    ForgeSupported(bool),
+    AttachmentResults(String, Result<Items, String>),
     QueueSupported(bool),
     QueueSnapshot {
         agent_id: String,
@@ -1857,6 +1862,7 @@ pub(crate) enum ControlCommand {
 /// attached file).
 enum ComposerCommand {
     DirectorySuggestions(DirectorySuggestionsRequest),
+    SearchAttachments(Search),
     ListCommands(ListCommandsRequest),
     FetchMessageImage {
         path: String,
@@ -1898,6 +1904,7 @@ enum ComposerLane {
     },
     // Provider discovery may launch a process. File searches should not wait for it.
     DirectorySuggestions,
+    AttachmentSearch,
     ListCommands,
     Images,
     Uploads,
@@ -1914,6 +1921,7 @@ impl ComposerCommand {
                 draft_id: request.draft_id.clone(),
             },
             Self::DirectorySuggestions(_) => ComposerLane::DirectorySuggestions,
+            Self::SearchAttachments(_) => ComposerLane::AttachmentSearch,
             Self::ListCommands(_) => ComposerLane::ListCommands,
             Self::FetchMessageImage { .. } => ComposerLane::Images,
             Self::UploadFile { .. } => ComposerLane::Uploads,
@@ -2241,6 +2249,11 @@ async fn run_bridge(
         emit(
             &events,
             &waker,
+            BridgeEvent::ForgeSupported(session.events_client.supports_forge_search()),
+        );
+        emit(
+            &events,
+            &waker,
             BridgeEvent::QueueSupported(session.events_client.supports_agent_message_queue()),
         );
         let endpoint = session.endpoint.clone();
@@ -2262,6 +2275,7 @@ async fn run_bridge(
             &prepared_sends,
         )
         .await;
+        emit(&events, &waker, BridgeEvent::ForgeSupported(false));
         emit(&events, &waker, BridgeEvent::QueueSupported(false));
         match exit {
             LoopExit::Shutdown => break,
@@ -2363,6 +2377,9 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
             ComposerCommand::DirectorySuggestions(request),
             DISCONNECTED,
         ),
+        BridgeCommand::SearchAttachments(r) => {
+            failed_composer_command_events(ComposerCommand::SearchAttachments(r), DISCONNECTED)
+        }
         BridgeCommand::ListCommands(request) => {
             failed_composer_command_events(ComposerCommand::ListCommands(request), DISCONNECTED)
         }
@@ -2405,6 +2422,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::ForkContext { .. }
                 | BridgeCommand::SetAgentConfig { .. }
                 | BridgeCommand::DirectorySuggestions(_)
+                | BridgeCommand::SearchAttachments(_)
                 | BridgeCommand::ListCommands(_)
                 | BridgeCommand::FetchMessageImage { .. }
                 | BridgeCommand::UploadFile { .. }
@@ -3594,7 +3612,6 @@ async fn run_connected(
                             queue_composer_command(
                                 &composer_commands,
                                 ComposerCommand::SendMessage(Box::new(OutgoingMessage {
-                                    restored_attachments: Vec::new(),
                                     send_id: None,
                                     dispatch: Default::default(),
                                     message_id: crate::composer::client_message_id(),
@@ -3666,6 +3683,7 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::SearchAttachments(r)) => queue_composer_command(&composer_commands, ComposerCommand::SearchAttachments(r), events, waker),
                         Ok(BridgeCommand::ListCommands(request)) => {
                             queue_composer_command(
                                 &composer_commands,
@@ -4032,6 +4050,10 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
             request_id: request.request_id,
             entries: Vec::new(),
         }],
+        ComposerCommand::SearchAttachments(r) => vec![BridgeEvent::AttachmentResults(
+            r.id().to_owned(),
+            Err(message.to_owned()),
+        )],
         ComposerCommand::ListCommands(request) => vec![BridgeEvent::ListCommands {
             request_id: request.request_id,
             commands: None,
@@ -4279,7 +4301,12 @@ async fn composer_loop(
                 // A lane already listed is running or ready: a running one becomes ready
                 // again when its command finishes.
                 let listed = queued.contains_key(&lane);
-                queued.entry(lane.clone()).or_default().push_back(command);
+                let queue = queued.entry(lane.clone()).or_default();
+                // Only the latest query can belong to the open picker.
+                if lane == ComposerLane::AttachmentSearch {
+                    queue.clear();
+                }
+                queue.push_back(command);
                 if !listed {
                     ready.push_back(lane);
                 }
@@ -4291,6 +4318,15 @@ async fn composer_loop(
                     let _ = events.send(ControlEvent::ComposerClosed).await;
                     return;
                 };
+                // A lost upload transport can report an error before the main connection
+                // notices the disconnect. Let the disconnect itself put those files back
+                // into waiting, without first reporting a permanent failure.
+                if run.lane == ComposerLane::Uploads
+                    && run.client.as_ref().is_none_or(DaemonClient::is_closed)
+                {
+                    let _ = events.send(ControlEvent::ComposerClosed).await;
+                    return;
+                }
                 for event in run.produced {
                     if events.send(event).await.is_err() {
                         return;
@@ -4407,6 +4443,12 @@ async fn run_composer_command(
         ))],
         ComposerCommand::DirectorySuggestions(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::directory_suggestions(&mut client, request).await,
+        ))],
+        ComposerCommand::SearchAttachments(r) => vec![ControlEvent::Emit(Box::new(
+            BridgeEvent::AttachmentResults(
+                r.id().to_owned(),
+                search_attachments(&mut client, r).await,
+            ),
         ))],
         ComposerCommand::ListCommands(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::list_commands(&mut client, request).await,
@@ -4694,6 +4736,92 @@ async fn fetch_plugin_catalog_control_event(
     })
 }
 
+async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result<Items, String> {
+    match search {
+        Search::Forge(request) => {
+            let response = client
+                .forge_search(request)
+                .await
+                .map_err(|e| client_error_parts(e).1)?;
+            match response.auth_state.as_deref() {
+                Some("unauthenticated") => return Err("GitHub にログインしてください。".into()),
+                Some("cli_missing") => return Err("GitHub CLI が見つかりません。".into()),
+                _ => {}
+            }
+            if let Some(error) = response.error.into_option() {
+                return Err(error);
+            }
+            Ok(Items::Forge(response.items))
+        }
+        Search::Plugin {
+            plugin_id,
+            method,
+            query,
+            request_id,
+        } => {
+            #[derive(serde::Deserialize)]
+            struct Output {
+                items: Vec<crate::composer::PluginAttachmentItem>,
+            }
+            let output = plugin_rpc(
+                client,
+                plugin_id,
+                method,
+                serde_json::json!({"query":query}),
+                request_id,
+            )
+            .await
+            .map_err(|e| e.message)?;
+            serde_json::from_value::<Output>(output)
+                .map(|o| Items::Plugin(o.items))
+                .map_err(|_| "プラグインの検索結果を読み込めませんでした。".into())
+        }
+    }
+}
+
+async fn plugin_rpc(
+    client: &mut DaemonClient,
+    plugin_id: String,
+    method: String,
+    input: Value,
+    request_id: String,
+) -> Result<Value, HostCallError> {
+    let plugin_id =
+        validated_plugin_id(&plugin_id).map_err(|(_, message)| HostCallError::new(message))?;
+    let method =
+        paseo_protocol::validated::NonEmptyString::new(method).map_err(HostCallError::new)?;
+    let input = if input.is_null() {
+        paseo_protocol::OptionalNullable::Null
+    } else {
+        paseo_protocol::OptionalNullable::Value(input)
+    };
+
+    let response = client
+        .request(
+            SessionInboundMessage::PluginRpcInvoke(Box::new(PluginRpcInvokeRequestPayload {
+                request_id: request_id.clone(),
+                plugin_id,
+                method,
+                input,
+            })),
+            &request_id,
+        )
+        .await;
+    match response {
+        Ok(SessionOutboundMessage::PluginRpcInvokeResponse { payload }) => {
+            let payload = *payload;
+            Ok(payload.output.into_option().unwrap_or(Value::Null))
+        }
+        Ok(_other) => Err(HostCallError::new(
+            "unexpected daemon response to plugin RPC invocation",
+        )),
+        Err(error) => {
+            let (_, message) = client_error_parts(error);
+            Err(HostCallError::new(message))
+        }
+    }
+}
+
 async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpcControlRequest) {
     let PluginRpcControlRequest {
         plugin_id,
@@ -4705,43 +4833,7 @@ async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpc
         cancellations,
     } = request;
 
-    let result = async {
-        let plugin_id =
-            validated_plugin_id(&plugin_id).map_err(|(_, message)| HostCallError::new(message))?;
-        let method =
-            paseo_protocol::validated::NonEmptyString::new(method).map_err(HostCallError::new)?;
-        let input = if input.is_null() {
-            paseo_protocol::OptionalNullable::Null
-        } else {
-            paseo_protocol::OptionalNullable::Value(input)
-        };
-        let request_id = new_request_id();
-        let response = client
-            .request(
-                SessionInboundMessage::PluginRpcInvoke(Box::new(PluginRpcInvokeRequestPayload {
-                    request_id: request_id.clone(),
-                    plugin_id,
-                    method,
-                    input,
-                })),
-                &request_id,
-            )
-            .await;
-        match response {
-            Ok(SessionOutboundMessage::PluginRpcInvokeResponse { payload }) => {
-                let payload = *payload;
-                Ok(payload.output.into_option().unwrap_or(Value::Null))
-            }
-            Ok(_other) => Err(HostCallError::new(
-                "unexpected daemon response to plugin RPC invocation",
-            )),
-            Err(error) => {
-                let (_, message) = client_error_parts(error);
-                Err(HostCallError::new(message))
-            }
-        }
-    }
-    .await;
+    let result = plugin_rpc(client, plugin_id, method, input, new_request_id()).await;
 
     {
         let mut cancellations = cancellations
@@ -8869,7 +8961,6 @@ mod composer_withdrawal_tests {
     async fn withdrawn_sends_leave_the_config_change_in_the_lane() {
         let send = |id| {
             ComposerCommand::SendMessage(Box::new(OutgoingMessage {
-                restored_attachments: Vec::new(),
                 send_id: Some(id),
                 dispatch: Default::default(),
                 message_id: format!("msg_{id}"),
@@ -8935,7 +9026,6 @@ mod disconnected_command_tests {
                 mime_type: "application/pdf".to_owned(),
             },
             BridgeCommand::SendMessage(Box::new(OutgoingMessage {
-                restored_attachments: Vec::new(),
                 send_id: Some(3),
                 dispatch: Default::default(),
                 message_id: "msg_test".to_owned(),

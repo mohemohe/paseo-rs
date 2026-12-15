@@ -823,6 +823,7 @@ impl SupervisorState {
                     panels: entry.panels.values().cloned().collect(),
                     diagnostics,
                     command_center_items: contributions.command_center_items,
+                    attachment_sources: contributions.attachment_sources,
                     composer_pills: contributions.composer_pills,
                 }
             })

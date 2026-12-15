@@ -72,6 +72,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     state.poll_composer_draft(tx);
     let mut changed = composer::drain_picked_files(state);
+    changed |= composer::search::poll(state, tx);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
     changed |= crate::sidebar_actions::poll_editor_launches(state);
@@ -120,6 +121,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             _ => None,
         };
         match event {
+            BridgeEvent::ForgeSupported(supported) => {
+                state.forge_search = supported;
+                if !supported && state.open_menu == Some(crate::state::ShellMenu::ComposerResources)
+                {
+                    crate::state::set_open_menu(state, None);
+                }
+            }
+            BridgeEvent::AttachmentResults(id, results) => {
+                composer::search::finish(state, id, results)
+            }
             BridgeEvent::QueueSupported(supported) => {
                 state.queue_supported = supported;
                 state.queues.clear();
@@ -195,6 +206,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if connected {
                     state.onboarding = state.onboarding_decision();
                     composer::retry_message_images(state);
+                    composer::retry_uploads(state);
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);

@@ -179,6 +179,7 @@ impl<'a> List<'a> {
             .active_descendant(actions.get(self.active).map(|a| a.0.clone()))
             .on_edit(|s: &mut State| &mut s.compose.picker.query)
             .on_change(|s: &mut State, tx| {
+                composer::search::edited(s, tx);
                 s.compose.picker.active = 0;
                 tx.scroll_into_view("picker-top");
             })
@@ -230,20 +231,34 @@ impl<'a> List<'a> {
                     .scroll(ScrollSpec::default())
                     .child(self.body.key("picker-top")),
             );
-        Popover::new(if model {
+        let resources = state.compose.picker.resources.as_ref();
+        Popover::new(if resources.is_some() {
+            "composer-resource-menu"
+        } else if model {
             "composer-model-menu"
         } else {
             "composer-mode-menu"
         })
-        .label(if model {
-            "モデルを変更"
+        .label(if let Some(r) = resources {
+            match &r.source {
+                composer::search::Source::Forge(_) => "イシューまたはPRを添付".to_owned(),
+                composer::search::Source::Plugin(_, source) => source.picker_title.clone(),
+            }
+        } else if model {
+            "モデルを変更".to_owned()
         } else {
-            "権限モードを変更"
+            "権限モードを変更".to_owned()
         })
         .trigger(trigger)
         .open(true)
         .placement(Placement::TopStart)
-        .width(if model { 360. } else { 260. })
+        .width(if resources.is_some() {
+            400.
+        } else if model {
+            360.
+        } else {
+            260.
+        })
         .padding(0.)
         .child(body)
         .on_close(|s: &mut State| set_open_menu(s, None))
@@ -400,4 +415,68 @@ pub(super) fn models(
         kit,
         layer,
     )
+}
+
+pub(super) fn resources(
+    state: &State,
+    resources: &composer::search::Resources,
+    trigger: El,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    use composer::search::{Items, Source, select};
+    let mut list = List::new(state, t);
+    let placeholder = match &resources.source {
+        Source::Forge(_) => "イシューとPRを検索...",
+        Source::Plugin(_, source) => source.search_placeholder.as_str(),
+    };
+    let detail = |s: &str| {
+        text(s.to_owned())
+            .font(type_scale::sm())
+            .color(t.foreground_muted)
+            .max_w(120.)
+            .truncate()
+            .px(8.)
+    };
+    match &resources.results {
+        None => list.heading("検索中...", Some(&icons::LOADER_CIRCLE)),
+        Some(Err(message)) => list.heading(message, Some(&icons::CIRCLE_ALERT)),
+        Some(Ok(items)) => {
+            match items {
+                Items::Forge(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        let glyph = match item.kind {
+                            paseo_protocol::forge::ForgeSearchItemKind::Issue => &icons::CIRCLE_DOT,
+                            _ => &icons::GIT_PULL_REQUEST,
+                        };
+                        list.item(
+                            format!("composer-resource-{index}"),
+                            format!("#{} {}", item.number, item.title),
+                            Some(glyph),
+                            resources.selected(state, index).is_some(),
+                            Some(detail(&item.state)),
+                            move |s| select(s, index),
+                        );
+                    }
+                }
+                Items::Plugin(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        list.item(
+                            format!("composer-resource-{index}"),
+                            format!("{} {}", item.identifier, item.title),
+                            Some(&icons::PLUG),
+                            resources.selected(state, index).is_some(),
+                            item.subtitle.as_deref().map(detail),
+                            move |s| select(s, index),
+                        );
+                    }
+                }
+            }
+            if list.actions.is_empty() {
+                list.heading("結果が見つかりません。", None);
+            }
+        }
+    }
+    list.show(state, placeholder, trigger, kit, layer)
 }

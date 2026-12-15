@@ -679,6 +679,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "history",
             "command-center",
             "composer-attachments",
+            "composer-forge-picker",
             "composer-autocomplete",
             "composer-tracks",
             "composer-queue",

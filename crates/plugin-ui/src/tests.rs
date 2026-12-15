@@ -2494,3 +2494,43 @@ fn workspace_shallow_equality_converts_when_map_has_instance_is_false() {
     assert!(texts(&second).iter().any(|text| text == "entries:2:same"));
     runtime.shutdown().expect("shutdown");
 }
+
+#[test]
+fn attachment_source_publishes_search_metadata_and_supports_cleanup() {
+    let runtime = start_synthetic(
+        r#"import { defineAttachmentSource, defineRpc } from "@getpaseo/plugin";
+        export default function contribute(client) {
+            const source = defineAttachmentSource({
+                id: "issues", title: "Linear issue", icon: "CircleDot",
+                pickerTitle: "Attach Linear issue", searchPlaceholder: "Search issues",
+                search: defineRpc({name: "issues.search"}),
+            });
+            const remove = client.addAttachmentSource(source);
+            for (const invalid of [source, {...source, id: "other", search: {name: " "}}]) {
+                let rejected = false;
+                try { client.addAttachmentSource(invalid); } catch { rejected = true; }
+                if (!rejected) throw new Error("invalid registration accepted");
+            }
+            const removeCommand = client.addCommandCenterItem({
+                id: "dispose", title: "Dispose", onSelect() { remove(); },
+            });
+            return () => { remove(); removeCommand(); };
+        }"#,
+    )
+    .expect("runtime starts");
+
+    assert_eq!(
+        runtime.contributions().attachment_sources,
+        vec![crate::AttachmentSourceContribution {
+            id: "issues".into(),
+            title: "Linear issue".into(),
+            icon: Some(PluginIcon::Named("CircleDot".into())),
+            picker_title: "Attach Linear issue".into(),
+            search_placeholder: "Search issues".into(),
+            method: "issues.search".into(),
+        }]
+    );
+    runtime.select_command_center_item("dispose").unwrap();
+    assert!(runtime.contributions().attachment_sources.is_empty());
+    assert!(runtime.shutdown().unwrap().cleanup_error.is_none());
+}

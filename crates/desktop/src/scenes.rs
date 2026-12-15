@@ -176,6 +176,7 @@ fn composer_tracks_scene(state: &mut State) {
         panels: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
         composer_pills: checks
             .into_iter()
             .enumerate()
@@ -411,6 +412,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         }],
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
@@ -553,6 +555,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("history", history_scene),
     ("command-center", command_center_scene),
     ("composer-attachments", composer_attachments_scene),
+    ("composer-forge-picker", composer_forge_picker_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),
     ("composer-queue", composer_queue_scene),
@@ -564,3 +567,17 @@ pub(crate) static SCENES: SceneTable = &[
     ("sidebar-selection", sidebar_selection),
     ("archive-confirm", archive_confirm),
 ];
+
+fn composer_forge_picker_scene(state: &mut State) {
+    use composer::search::{self, Items, Source};
+    *state = State::default();
+    state.forge_search = true;
+    let cwd = state.selected_workspace().unwrap().path.clone();
+    search::open(state, Source::Forge(cwd));
+    let items = serde_json::from_value(json!([
+        {"kind":"issue","number":150,"title":"メッセージにイシューを添付する","state":"OPEN","url":"https://example.org/issues/150","body":null,"labels":[]},
+        {"kind":"change_request","number":147,"title":"再接続時にアップロードを再試行","state":"MERGED","url":"https://example.org/pull/147","body":null,"labels":[]},
+        {"kind":"issue","number":136,"title":"検索結果のキーボード操作","state":"CLOSED","url":"https://example.org/issues/136","body":null,"labels":[]}
+    ])).unwrap();
+    state.compose.picker.resources.as_mut().unwrap().results = Some(Ok(Items::Forge(items)));
+}
