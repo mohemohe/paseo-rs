@@ -69,21 +69,12 @@ impl InvocationDispatcher {
         let event_sink = Arc::clone(&self.event_sink);
         let spawned = thread::Builder::new()
             .name(format!("paseo-plugin-rpc-{request_id}"))
-            .spawn(move || match invoker.invoke_output(&method, input) {
-                Ok(PluginOutput::Json(output)) => {
-                    emit_event(&event_sink, &PluginHostEvent::Result { request_id, output })
-                }
-                Ok(PluginOutput::Binary(output)) => emit_event(
+            .spawn(move || {
+                let result = invoker.invoke_output(&method, input);
+                emit_event(
                     &event_sink,
-                    &PluginHostEvent::BinaryResult { request_id, output },
-                ),
-                Err(error) => emit_event(
-                    &event_sink,
-                    &PluginHostEvent::Error {
-                        request_id: Some(request_id),
-                        error,
-                    },
-                ),
+                    &PluginHostEvent::invocation(request_id, result),
+                );
             });
         match spawned {
             Ok(handle) => self.pending.push(PendingInvocation { request_id, handle }),
@@ -142,4 +133,17 @@ impl InvocationDispatcher {
 
 fn emit_event(event_sink: &Arc<PluginHostEventSink>, event: &PluginHostEvent) {
     (event_sink.as_ref())(event);
+}
+
+impl PluginHostEvent {
+    pub fn invocation(request_id: u64, result: Result<PluginOutput, PluginError>) -> Self {
+        match result {
+            Ok(PluginOutput::Json(output)) => Self::Result { request_id, output },
+            Ok(PluginOutput::Binary(output)) => Self::BinaryResult { request_id, output },
+            Err(error) => Self::Error {
+                request_id: Some(request_id),
+                error,
+            },
+        }
+    }
 }

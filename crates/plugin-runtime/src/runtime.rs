@@ -83,11 +83,19 @@ pub struct PluginShutdownReport {
     pub cleanup_error: Option<PluginError>,
 }
 
+type InvocationReply = Box<dyn FnOnce(Result<PluginOutput, PluginError>) + Send>;
+
+struct PendingRpc {
+    method: String,
+    promise: JsPromise,
+    respond: InvocationReply,
+}
+
 enum ControlMessage {
     Invoke {
         method: String,
         input: Option<Value>,
-        respond: Sender<Result<PluginOutput, PluginError>>,
+        respond: InvocationReply,
     },
     Subscribe {
         subscription_id: u64,
@@ -256,7 +264,23 @@ impl PluginRuntime {
         self.request(|respond| ControlMessage::Invoke {
             method: method.to_owned(),
             input,
-            respond,
+            respond: Box::new(move |result| {
+                let _ = respond.send(result);
+            }),
+        })
+    }
+
+    /// Queue in wire order. The reply runs on the worker and must not wait on it.
+    pub fn enqueue_invocation(
+        &self,
+        method: String,
+        input: Option<Value>,
+        respond: impl FnOnce(Result<PluginOutput, PluginError>) + Send + 'static,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::Invoke {
+            method,
+            input,
+            respond: Box::new(respond),
         })
     }
 
@@ -439,12 +463,14 @@ fn worker_main(
         return;
     }
 
+    let mut pending = Vec::new();
     loop {
         let command = match worker.next_timer_delay() {
             Some(delay) => match commands.recv_timeout(delay) {
                 Ok(command) => command,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     worker.fire_due_timer();
+                    worker.poll_pending(&mut pending);
                     continue;
                 }
                 Err(_) => break,
@@ -459,9 +485,15 @@ fn worker_main(
                 method,
                 input,
                 respond,
-            } => {
-                let _ = respond.send(worker.invoke(&method, input));
-            }
+            } => match worker.start_rpc(&method, input) {
+                Ok(HandlerReturn::Promise(promise)) => pending.push(PendingRpc {
+                    method,
+                    promise,
+                    respond,
+                }),
+                Ok(HandlerReturn::Value(value)) => worker.finish_rpc(&method, Ok(value), respond),
+                Err(error) => worker.finish_rpc(&method, Err(error), respond),
+            },
             ControlMessage::Subscribe {
                 subscription_id,
                 method,
@@ -486,19 +518,30 @@ fn worker_main(
                 }
             }
             ControlMessage::Shutdown { respond } => {
+                for rpc in pending.drain(..) {
+                    (rpc.respond)(Err(PluginError::transport("plugin runtime is stopping")));
+                }
                 worker.timers.borrow_mut().clear();
                 let _ = respond.send(worker.shutdown());
                 break;
             }
         }
+        // Snapshot settled results before a timer can mutate shared JS values.
+        worker.poll_pending(&mut pending);
         // A continuously nonempty command channel must not starve timers.
         if worker
             .next_timer_delay()
             .is_some_and(|delay| delay.is_zero())
         {
             worker.fire_due_timer();
+            worker.poll_pending(&mut pending);
         }
     }
+}
+
+enum HandlerReturn {
+    Promise(JsPromise),
+    Value(JsValue),
 }
 
 struct PluginWorker {
@@ -564,8 +607,40 @@ impl PluginWorker {
         self.state.0.borrow().method_descriptors()
     }
 
-    fn invoke(&mut self, method: &str, input: Option<Value>) -> Result<PluginOutput, PluginError> {
-        let result = self.invoke_inner(method, input);
+    fn poll_pending(&mut self, pending: &mut Vec<PendingRpc>) {
+        // Serializing a result can run JS and settle an earlier promise.
+        loop {
+            let before = pending.len();
+            let mut i = 0;
+            while i < pending.len() {
+                let rpc = &pending[i];
+                let result = match rpc.promise.state() {
+                    PromiseState::Pending => {
+                        i += 1;
+                        continue;
+                    }
+                    PromiseState::Fulfilled(value) => Ok(value),
+                    PromiseState::Rejected(reason) => Err(rpc_handler_error(
+                        &rpc.method,
+                        describe_js_value(&reason, &mut self.context),
+                    )),
+                };
+                let rpc = pending.swap_remove(i);
+                self.finish_rpc(&rpc.method, result, rpc.respond);
+            }
+            if pending.len() == before || pending.is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn finish_rpc(
+        &mut self,
+        method: &str,
+        value: Result<JsValue, PluginError>,
+        respond: InvocationReply,
+    ) {
+        let result = value.and_then(|value| self.serialize_rpc(method, value));
         if result.is_err() {
             self.executor.clear();
         }
@@ -587,7 +662,7 @@ impl PluginWorker {
                 format!("plugin {plugin_id:?} RPC {method:?} failed: {error}"),
             );
         }
-        result
+        respond(result);
     }
 
     fn prepare_handler(
@@ -633,11 +708,11 @@ impl PluginWorker {
         Ok((handler, input_js, output))
     }
 
-    fn invoke_inner(
+    fn start_rpc(
         &mut self,
         method: &str,
         input: Option<Value>,
-    ) -> Result<PluginOutput, PluginError> {
+    ) -> Result<HandlerReturn, PluginError> {
         let (handler, input_js, _) = self.prepare_handler(method, input, false)?;
         let handler_context = create_handler_context(&mut self.context);
         let result = handler
@@ -652,9 +727,23 @@ impl PluginWorker {
                 })
             })?;
 
-        let settled = self.settle_maybe_promise(result, "rpc invocation", |message| {
-            rpc_handler_error(method, message)
-        })?;
+        pump_jobs(&mut self.context, &self.executor, "rpc invocation")?;
+        Ok(
+            match result
+                .as_object()
+                .and_then(|obj| JsPromise::from_object(obj).ok())
+            {
+                Some(promise) => HandlerReturn::Promise(promise),
+                None => HandlerReturn::Value(result),
+            },
+        )
+    }
+
+    fn serialize_rpc(
+        &mut self,
+        method: &str,
+        settled: JsValue,
+    ) -> Result<PluginOutput, PluginError> {
         let serialization_result = serialize_transport(settled, "output", &mut self.context)
             .map_err(|error| serialization_error_as_plugin(method, error));
         let drain_result = drain_serialization_jobs(&mut self.context, &self.executor);

@@ -1,8 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use paseo_plugin_runtime::{
-    InvocationDispatcher, PLUGIN_HOST_PROTOCOL, PluginError, PluginHostCommand, PluginHostEvent,
-    PluginHostEventSink, PluginInvocationExecutor, PluginLogSink, PluginLogStore, PluginOutput,
-    PluginRuntime,
+    PLUGIN_HOST_PROTOCOL, PluginError, PluginHostCommand, PluginHostEvent, PluginHostEventSink,
+    PluginLogSink, PluginLogStore, PluginOutput, PluginRuntime,
 };
 use std::io::{self, BufRead, BufWriter, Write};
 use std::sync::{Arc, Mutex, mpsc};
@@ -127,14 +126,6 @@ fn run() -> i32 {
         },
     );
 
-    let invocation_event_sink: Arc<PluginHostEventSink> = {
-        let writer = Arc::clone(&writer);
-        Arc::new(move |event: &PluginHostEvent| write_event(&writer, event))
-    };
-    let mut invocations = InvocationDispatcher::new(
-        Arc::clone(&runtime) as Arc<dyn PluginInvocationExecutor>,
-        invocation_event_sink,
-    );
     let mut shutdown_request = None;
     for line in lines {
         let line = match line {
@@ -172,7 +163,20 @@ fn run() -> i32 {
                 request_id,
                 method,
                 input,
-            } => invocations.submit(request_id, method, input),
+            } => {
+                let output_writer = Arc::clone(&writer);
+                if let Err(error) = runtime.enqueue_invocation(method, input, move |result| {
+                    write_event(
+                        &output_writer,
+                        &PluginHostEvent::invocation(request_id, result),
+                    );
+                }) {
+                    write_event(
+                        &writer,
+                        &PluginHostEvent::invocation(request_id, Err(error)),
+                    );
+                }
+            }
             PluginHostCommand::Subscribe {
                 request_id,
                 method,
@@ -196,7 +200,6 @@ fn run() -> i32 {
         }
     }
 
-    invocations.drain();
     let report = runtime.shutdown();
 
     if let Some(request_id) = shutdown_request {

@@ -1396,29 +1396,193 @@ fn rpc_and_subscription_setup_resume_after_timers() {
     runtime.shutdown().unwrap();
 }
 
+// Bound the entire exchange, including blocking commands and host pipe reads.
+fn with_rpc_deadline(run: impl FnOnce() + Send + 'static) {
+    let (done, completion) = channel();
+    let task = thread::spawn(move || {
+        run();
+        let _ = done.send(());
+    });
+    if matches!(
+        completion.recv_timeout(Duration::from_secs(30)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ) {
+        panic!("RPC exchange timed out");
+    }
+    task.join().unwrap();
+}
+
 #[test]
-fn never_settling_handler_promise_fails_instead_of_hanging() {
-    let compiled = compile_source(
-        r#"
-        import { defineRpc } from "@getpaseo/plugin";
-        import { z } from "zod";
-        const contract = defineRpc({
-          name: "pending",
-          input: z.object({}),
-          output: z.object({}),
+fn settled_rpc_is_serialized_before_due_timer_mutates_result() {
+    with_rpc_deadline(|| {
+        let runtime = PluginRuntime::start(&compile_source(
+            r#"
+            import { defineRpc } from "@getpaseo/plugin";
+            import { z } from "zod";
+            export default function contribute(server) {
+              const shared = { value: 1 };
+              const rpc = name => defineRpc({name, input:z.void(), output:z.any()});
+              server.handle(rpc("snapshot"), async () => {
+                setTimeout(() => { shared.value = 2; }, 1);
+                const end = Date.now() + 5;
+                while (Date.now() < end) {}
+                return shared;
+              });
+              server.handle(rpc("current"), () => shared);
+              return () => {};
+            }
+            "#,
+        ))
+        .unwrap();
+        assert_eq!(
+            runtime.invoke("snapshot", None).unwrap(),
+            Some(json!({"value": 1}))
+        );
+        assert_eq!(
+            runtime.invoke("current", None).unwrap(),
+            Some(json!({"value": 2}))
+        );
+        runtime.shutdown().unwrap();
+    });
+}
+
+const LONG_POLL: &str = r#"
+    import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+    import { z } from "zod";
+    export default function contribute(server) {
+      let wake, released = false;
+      const rpc = name => defineRpc({name, input:z.void(), output:z.string()});
+      server.handle(defineSubscription({name:"stream", input:z.void(), event:z.string()}),
+        async (_, {signal}) => {
+          signal.onabort = () => { released = true; };
+          await new Promise(() => {});
         });
-        export default function contribute(server) {
-          server.handle(contract, () => new Promise(() => {}));
-          return () => {};
+      server.handle(rpc("poll"), () => new Promise(resolve => {
+        wake = resolve;
+      }));
+      server.handle(rpc("status"), () => released ? "released" : "active");
+      server.handle(rpc("wake"), () => { wake("awake"); return "ok"; });
+      server.handle(rpc("idle"), () => new Promise(() => {}));
+      return () => {};
+    }
+"#;
+
+#[test]
+fn pending_rpc_allows_calls_release_and_shutdown() {
+    with_rpc_deadline(|| {
+        let runtime = PluginRuntime::start(&compile_source(LONG_POLL)).unwrap();
+        runtime
+            .subscribe(1, "stream", None, Arc::new(|_| {}))
+            .unwrap();
+        let (tx, rx) = channel();
+        runtime
+            .enqueue_invocation("poll".into(), None, move |result| tx.send(result).unwrap())
+            .unwrap();
+        assert_eq!(
+            runtime.invoke("status", None).unwrap(),
+            Some(json!("active"))
+        );
+        runtime.release(1).unwrap();
+        assert_eq!(
+            runtime.invoke("status", None).unwrap(),
+            Some(json!("released"))
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(runtime.invoke("wake", None).unwrap(), Some(json!("ok")));
+        assert_eq!(
+            rx.recv().unwrap().unwrap(),
+            PluginOutput::Json(Some(json!("awake")))
+        );
+        runtime.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn idle_promise_waits_until_shutdown() {
+    with_rpc_deadline(|| {
+        let runtime = PluginRuntime::start(&compile_source(LONG_POLL)).unwrap();
+        let (tx, rx) = channel();
+        runtime
+            .enqueue_invocation("idle".into(), None, move |result| tx.send(result).unwrap())
+            .unwrap();
+        runtime.invoke("status", None).unwrap();
+        assert!(rx.try_recv().is_err());
+        runtime.shutdown().unwrap();
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Err(PluginError::Transport { .. })
+        ));
+    });
+}
+
+#[test]
+fn host_process_handles_release_and_explicit_poll_wakeup() {
+    with_rpc_deadline(|| {
+        let bundle = RuntimePluginBundle::from_compiled(&compile_source(LONG_POLL)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        write_host_command(
+            &mut stdin,
+            &PluginHostCommand::initialize("local-example", bundle),
+        );
+        assert!(matches!(
+            read_host_event(&mut stdout),
+            PluginHostEvent::Ready { .. }
+        ));
+        let invoke = |request_id, method: &str| PluginHostCommand::Invoke {
+            request_id,
+            method: method.into(),
+            input: None,
+        };
+        for command in [
+            PluginHostCommand::Subscribe {
+                request_id: 1,
+                method: "stream".into(),
+                input: None,
+            },
+            invoke(2, "poll"),
+            invoke(3, "status"),
+            PluginHostCommand::Release { subscription_id: 1 },
+            invoke(4, "status"),
+        ] {
+            write_host_command(&mut stdin, &command);
         }
-        "#,
-    );
-    let runtime = PluginRuntime::start(&compiled).expect("start pending plugin");
-    let error = runtime
-        .invoke("pending", json!({}))
-        .expect_err("pending promise must not hang the host");
-    assert!(matches!(error, PluginError::Job { .. }));
-    let _ = runtime.shutdown();
+        let result = |request_id, output| PluginHostEvent::Result {
+            request_id,
+            output: Some(output),
+        };
+        for expected in [
+            result(1, Value::Null),
+            result(3, json!("active")),
+            result(4, json!("released")),
+        ] {
+            assert_eq!(read_host_event(&mut stdout), expected);
+        }
+        write_host_command(&mut stdin, &invoke(5, "wake"));
+        let replies = [read_host_event(&mut stdout), read_host_event(&mut stdout)];
+        assert!(replies.contains(&result(2, json!("awake"))));
+        assert!(replies.contains(&result(5, json!("ok"))));
+        write_host_command(&mut stdin, &invoke(6, "idle"));
+        write_host_command(&mut stdin, &PluginHostCommand::Shutdown { request_id: 7 });
+        drop(stdin);
+        assert!(matches!(
+            read_host_event(&mut stdout),
+            PluginHostEvent::Error {
+                request_id: Some(6),
+                ..
+            }
+        ));
+        assert!(matches!(
+            read_host_event(&mut stdout),
+            PluginHostEvent::ShutdownComplete { request_id: 7, .. }
+        ));
+        assert!(child.wait().unwrap().success());
+    });
 }
 
 #[test]
@@ -1957,45 +2121,45 @@ fn plugin_host_process_initialize_invoke_log_result_and_shutdown() {
         "#,
     );
     let bundle = RuntimePluginBundle::from_compiled(&compiled).expect("convert compiled bundle");
-    let commands = [
-        serde_json::to_string(&PluginHostCommand::initialize("local-example", bundle)).unwrap(),
-        serde_json::to_string(&PluginHostCommand::Invoke {
-            request_id: 9,
-            method: "increment".to_owned(),
-            input: Some(json!({ "value": 1 })),
-        })
-        .unwrap(),
-        serde_json::to_string(&PluginHostCommand::Shutdown { request_id: 10 }).unwrap(),
-    ];
-
     let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn plugin host process");
-    {
-        let stdin = child.stdin.as_mut().expect("host stdin is piped");
-        for command in commands {
-            stdin.write_all(command.as_bytes()).unwrap();
-            stdin.write_all(b"\n").unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    write_host_command(
+        &mut stdin,
+        &PluginHostCommand::initialize("local-example", bundle),
+    );
+    write_host_command(
+        &mut stdin,
+        &PluginHostCommand::Invoke {
+            request_id: 9,
+            method: "increment".to_owned(),
+            input: Some(json!({ "value": 1 })),
+        },
+    );
+    // Shutdown cancels outstanding promises, so wait for the timer-backed reply.
+    let mut events = Vec::new();
+    loop {
+        let event = read_host_event(&mut stdout);
+        let done = matches!(
+            event,
+            PluginHostEvent::Result { .. } | PluginHostEvent::Error { .. }
+        );
+        events.push(event);
+        if done {
+            break;
         }
     }
-    drop(child.stdin.take());
-    let output = child.wait_with_output().expect("wait for plugin host");
-    assert!(
-        output.status.success(),
-        "plugin host failed: status {:?}, stderr {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8(output.stdout).expect("host stdout is UTF-8");
-    let events = stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str::<PluginHostEvent>(line).expect("valid host event"))
-        .collect::<Vec<_>>();
+    write_host_command(&mut stdin, &PluginHostCommand::Shutdown { request_id: 10 });
+    drop(stdin);
+    for line in stdout.lines() {
+        events.push(serde_json::from_str(&line.unwrap()).unwrap());
+    }
+    assert!(child.wait().unwrap().success());
 
     assert!(matches!(
         events.first(),
