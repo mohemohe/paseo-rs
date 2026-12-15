@@ -226,18 +226,15 @@ fn nav_rows(state: &State, t: &Theme) -> El {
         .expanded(state.command_center.is_some())
         .child(shortcut_chord("⌘K", t))
         .on_press(toggle_command_center);
-    // Schedules need upstream's `schedule/*` messages, which this daemon does not serve.
     let schedules = nav_row(
         "sidebar-schedules",
         &icons::CALENDAR_CLOCK,
         "スケジュール",
-        false,
+        state.page == Page::Schedules,
         t,
     )
-    .disabled(true)
-    .focusable(false)
-    .opacity(0.5)
-    .help("スケジュールはこのアプリではまだ利用できません");
+    .expanded(state.page == Page::Schedules)
+    .on_press(State::open_schedules);
     col()
         .key("sidebar-nav")
         .w_full()

@@ -938,6 +938,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         names,
         [
             "default",
+            "explorer-files",
+            "explorer-rename",
             "session-streaming",
             "timeline-lightbox",
             "timeline-history-error",
@@ -960,6 +962,9 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "settings",
             "settings-plugins",
             "history",
+            "schedules-empty",
+            "schedules-list",
+            "schedules-form",
             "command-center",
             "composer-attachments",
             "composer-forge-picker",
@@ -1019,6 +1024,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name.starts_with("schedules-") {
+            assert!(rt.find("schedules-pane").is_some());
+            continue;
+        }
         if name == "history" {
             assert!(rt.find("history-pane").is_some(), "{name} renders 履歴");
             assert!(rt.find("history-list").is_some());
@@ -1066,6 +1075,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             !plugin_tab && !setup_tab,
             "{name} renders the timeline only on agent tabs"
         );
+        assert_eq!(rt.find("explorer").is_some(), name.starts_with("explorer-"));
+        assert_eq!(rt.find("explorer-draft").is_some(), name == "explorer-rename");
         match name {
             "composer-queue" => {
                 assert!(rt.find("composer-queue").is_some());
@@ -2522,7 +2533,8 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
     assert!(rt.find("explorer-tab-local-example-counter").is_some());
     assert!(rt.find("explorer-root-panel-2-increment").is_some());
     assert!(rt.find("root-panel-2-increment").is_some());
-    rt.click("explorer-tab-local-example-counter");
+    assert!(rt.find("explorer-tab-files").is_some());
+    rt.click("explorer-tab-files");
     rt.frame(0.016);
     assert!(rt.find("explorer-root-panel-2-increment").is_none());
     assert_eq!(
@@ -3693,6 +3705,30 @@ fn tab_menu_runtime(state: State, key: &str) -> Runtime<State> {
     rt.secondary_up(x + w / 2., y + h / 2.);
     rt.frame(0.2);
     rt
+}
+
+#[test]
+fn explorer_row_menu_and_delete_confirmation() {
+    let mut state = State::default();
+    scenes::explorer_files(&mut state);
+    let key = "explorer-row-src/main.rs";
+    let mut read_only = State::default();
+    scenes::explorer_files(&mut read_only);
+    read_only.server_info = None;
+    let rt = tab_menu_runtime(read_only, key);
+    assert!(rt.find("explorer-menu-copy").is_some());
+    assert!(rt.find("explorer-menu-relative").is_some());
+    assert!(rt.find("explorer-menu-delete").is_none());
+    assert!(rt.find("explorer-menu-duplicate").is_none());
+
+    let mut rt = tab_menu_runtime(state, key);
+    assert!(rt.find("explorer-menu-duplicate").is_some());
+    rt.click("explorer-menu-delete");
+    rt.frame(0.2);
+    assert!(rt.find("explorer-confirm").is_some());
+    rt.click("explorer-cancel");
+    rt.frame(0.2);
+    assert!(rt.state.explorer_model().unwrap().pending_delete.is_none());
 }
 
 #[test]

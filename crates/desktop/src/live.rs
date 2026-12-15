@@ -76,6 +76,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
         return changed | sidebar_actions::poll_history(state, tx);
     }
+    state.sync_explorer_page();
     state.poll_composer_draft(tx);
     changed |= composer::drain_picked_files(state);
     changed |= composer::search::poll(state, tx);
@@ -107,6 +108,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_pending_fork();
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
+                state.fail_explorer(STOPPED);
+                state.schedules_disconnected(STOPPED);
                 state.permission_responses.clear();
                 state.clear_tracks();
                 state.bridge_events = None;
@@ -127,6 +130,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             _ => None,
         };
         match event {
+            BridgeEvent::Explorer {
+                workspace,
+                path,
+                generation,
+                result,
+            } => state.apply_explorer(&workspace, &path, generation, result),
             BridgeEvent::ForgeSupported(supported) => {
                 state.forge_search = supported;
                 if !supported && state.open_menu == Some(crate::state::ShellMenu::ComposerResources)
@@ -247,8 +256,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.confirm_restart = false;
                 }
                 if connected {
+                    if state.page == crate::state::Page::Schedules {
+                        state.schedules_refresh();
+                    }
                     state.onboarding = state.onboarding_decision();
                     composer::retry_message_images(state);
+                    state.reconnect_explorer();
                     composer::retry_uploads(state);
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
@@ -262,6 +275,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.plugin_runtime_snapshots.clear();
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
+                    state.fail_explorer(&reason);
+                    state.schedules_disconnected(&reason);
                 }
             }
             BridgeEvent::InterruptFailed { agent_id } => {
@@ -304,6 +319,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::WorkspaceCreateFailed { message } => {
                 sidebar_actions::workspace_create_failed(state, message);
             }
+            BridgeEvent::Schedule(request, result) => state.schedules_received(request, result),
             BridgeEvent::History {
                 request_id,
                 entries,

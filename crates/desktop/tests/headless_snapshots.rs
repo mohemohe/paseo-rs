@@ -26,8 +26,10 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 44] = [
+const SCENES: [&str; 49] = [
     "default",
+    "explorer-files",
+    "explorer-rename",
     "session-streaming",
     "timeline-lightbox",
     "timeline-history-error",
@@ -50,6 +52,9 @@ const SCENES: [&str; 44] = [
     "settings",
     "settings-plugins",
     "history",
+    "schedules-empty",
+    "schedules-list",
+    "schedules-form",
     "command-center",
     "composer-attachments",
     "composer-forge-picker",
@@ -74,7 +79,13 @@ const SCENES: [&str; 44] = [
 ];
 
 /// Scenes also rendered in the light theme, as `<scene>-light.png`.
-const LIGHT_SCENES: [&str; 3] = ["default", "timeline-tools", "settings-plugins"];
+const LIGHT_SCENES: [&str; 5] = [
+    "schedules-list",
+    "default",
+    "explorer-files",
+    "timeline-tools",
+    "settings-plugins",
+];
 
 /// The app's window size in points, rendered at `--scale 1`.
 const WIDTH: u32 = 1280;

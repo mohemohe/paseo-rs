@@ -60,6 +60,7 @@ use crate::composer::{
     ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
 };
 use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
+use crate::schedules::Request as ScheduleRequest;
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
 use crate::state::{
     AgentSession, AgentStatus, ConnectionStatus, GitAction, GitRequest, HistoryEntry,
@@ -410,6 +411,41 @@ impl DiagnosticsProbe {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    Schedule(ScheduleRequest),
+    ExplorerList {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+    },
+    ExplorerCreate {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+        name: String,
+        kind: paseo_protocol::FileExplorerEntryKind,
+    },
+    ExplorerRename {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+        name: String,
+    },
+    ExplorerDuplicate {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+    },
+    ExplorerDelete {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+    },
+
     SyncQueue {
         agent_id: String,
     },
@@ -755,6 +791,12 @@ impl std::fmt::Debug for BridgeCommand {
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
+            BridgeCommand::Schedule(_) => formatter.write_str("Schedule(..)"),
+            BridgeCommand::ExplorerList { .. }
+            | BridgeCommand::ExplorerCreate { .. }
+            | BridgeCommand::ExplorerRename { .. }
+            | BridgeCommand::ExplorerDuplicate { .. }
+            | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
             Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
@@ -872,9 +914,143 @@ pub struct TimelineWindow {
     pub has_older: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExplorerReply {
+    Listed(Vec<paseo_protocol::FileExplorerEntry>),
+    Created(String),
+    Renamed(String),
+    Duplicated(String),
+    Deleted,
+}
+fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
+    match command {
+        BridgeCommand::ExplorerList {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerCreate {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerRename {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerDuplicate {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerDelete {
+            workspace,
+            path,
+            generation,
+            ..
+        } => BridgeEvent::Explorer {
+            workspace,
+            path,
+            generation,
+            result,
+        },
+        _ => unreachable!("expected explorer command"),
+    }
+}
+async fn execute_explorer(
+    client: &mut DaemonClient,
+    command: &BridgeCommand,
+) -> Result<ExplorerReply, String> {
+    use ExplorerReply::*;
+    let failure = |err: paseo_client::ClientError| err.to_string();
+    let check = |success: bool, error: Option<String>| {
+        if success {
+            Ok(())
+        } else {
+            Err(error.unwrap_or_else(|| "File operation failed".into()))
+        }
+    };
+    match command {
+        BridgeCommand::ExplorerList { cwd, path, .. } => {
+            let r = client
+                .list_directory(cwd, Some(path))
+                .await
+                .map_err(failure)?;
+            if let Some(error) = r.error {
+                return Err(error);
+            }
+            r.directory
+                .map(|d| Listed(d.entries))
+                .ok_or_else(|| "Missing directory".into())
+        }
+        BridgeCommand::ExplorerCreate {
+            cwd,
+            path,
+            name,
+            kind,
+            ..
+        } => {
+            let r = client
+                .fs_entry_create(cwd, path, name, kind.clone())
+                .await
+                .map_err(failure)?;
+            check(r.success, r.error.0)?;
+            r.path
+                .0
+                .map(Created)
+                .ok_or_else(|| "Missing entry path".into())
+        }
+        BridgeCommand::ExplorerRename {
+            cwd, path, name, ..
+        } => {
+            let r = client
+                .fs_entry_rename(cwd, path, name)
+                .await
+                .map_err(failure)?;
+            check(r.success, r.error.0)?;
+            r.renamed_path
+                .0
+                .map(Renamed)
+                .ok_or_else(|| "Missing entry path".into())
+        }
+        BridgeCommand::ExplorerDuplicate { cwd, path, .. } => {
+            let r = client
+                .fs_entry_duplicate(cwd, path)
+                .await
+                .map_err(failure)?;
+            check(r.success, r.error.0)?;
+            r.duplicated_path
+                .0
+                .map(Duplicated)
+                .ok_or_else(|| "Missing entry path".into())
+        }
+        BridgeCommand::ExplorerDelete { cwd, path, .. } => {
+            let r = client.fs_entry_delete(cwd, path).await.map_err(failure)?;
+            check(r.success, r.error.0)?;
+            Ok(Deleted)
+        }
+        _ => unreachable!("expected explorer command"),
+    }
+}
+
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    Schedule(
+        ScheduleRequest,
+        Result<Vec<paseo_protocol::ScheduleSummary>, String>,
+    ),
+    Explorer {
+        workspace: String,
+        path: String,
+        generation: u64,
+        result: Result<ExplorerReply, String>,
+    },
     ForgeSupported(bool),
     AttachmentResults(String, Result<Items, String>),
     QueueSupported(bool),
@@ -2395,6 +2571,8 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 }
 
 pub(crate) enum ControlCommand {
+    Schedule(ScheduleRequest),
+    Explorer(Box<BridgeCommand>),
     Branch(BranchQuery, BridgeWaker),
     ListArchivedWorkspaces(
         Option<String>,
@@ -3033,6 +3211,26 @@ fn drain_disconnected_commands(
 ) -> bool {
     loop {
         match commands.try_recv() {
+            Ok(BridgeCommand::Schedule(request)) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::Schedule(request, Err("Daemon disconnected".into())),
+                );
+            }
+            Ok(
+                command @ (BridgeCommand::ExplorerList { .. }
+                | BridgeCommand::ExplorerCreate { .. }
+                | BridgeCommand::ExplorerRename { .. }
+                | BridgeCommand::ExplorerDuplicate { .. }
+                | BridgeCommand::ExplorerDelete { .. }),
+            ) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    explorer_event(command, Err("Daemon disconnected".into())),
+                );
+            }
             Ok(BridgeCommand::SelectAgent { agent_id }) => {
                 *desired_agent = Some(agent_id);
             }
@@ -3582,6 +3780,7 @@ async fn run_connected(
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
     let checkout_connector = composer_connector.clone();
+    let mut schedule_runs = JoinSet::new();
     let mut checkout_tasks = JoinSet::new();
     let composer_task = tokio::spawn(composer_loop(
         composer_client,
@@ -4017,6 +4216,16 @@ async fn run_connected(
                 }
             }
             Some(_) = cache.host_tasks.join_next() => {}
+            Some(finished) = schedule_runs.join_next() => {
+                match finished {
+                    Ok(event) => {
+                        if !emit(events, waker, event) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    Err(error) => break 'connected LoopExit::Disconnected(format!("schedule task failed: {error}")),
+                }
+            }
             Some(finished) = checkout_tasks.join_next() => {
                 match finished {
                     Ok(Ok(payload)) => {
@@ -4405,6 +4614,33 @@ async fn run_connected(
                 }
                 loop {
                     match commands.try_recv() {
+                        Ok(BridgeCommand::Schedule(ScheduleRequest::RunNow(id))) => {
+                            // Like checkout scans, a run needs its own socket while the agent works.
+                            let connector = checkout_connector.clone();
+                            schedule_runs.spawn(async move {
+                                let result = async {
+                                    let mut client = connector.connect().await?;
+                                    client.schedule_run_once(&id, Duration::from_secs(3600)).await?;
+                                    Ok(Vec::new())
+                                }.await.map_err(|error| client_error_parts(error).1);
+                                BridgeEvent::Schedule(ScheduleRequest::RunNow(id), result)
+                            });
+                        }
+                        Ok(BridgeCommand::Schedule(request)) => {
+                            queue_control_request(&control_commands, ControlCommand::Schedule(request), events, waker);
+                        }
+                        Ok(command @ (BridgeCommand::ExplorerList { .. }
+                            | BridgeCommand::ExplorerCreate { .. }
+                            | BridgeCommand::ExplorerRename { .. }
+                            | BridgeCommand::ExplorerDuplicate { .. }
+                            | BridgeCommand::ExplorerDelete { .. })) => {
+                            queue_control_request(
+                                &control_commands,
+                                ControlCommand::Explorer(Box::new(command)),
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::RestartDaemon { server_id }) => {
                             // Keep the acknowledgement ordered before any subsequent handshake.
                             if cache.daemon.owned.is_none() {
@@ -4664,7 +4900,7 @@ async fn run_connected(
                             );
                         }
                         Ok(BridgeCommand::FetchProviders { cwd, generation, if_none_match }) => {
-                            queue_catalog_command(
+                            queue_control_request(
                                 &control_commands,
                                 ControlCommand::FetchProviders { cwd, generation, if_none_match },
                                 events,
@@ -4672,7 +4908,7 @@ async fn run_connected(
                             );
                         }
                         Ok(BridgeCommand::FetchDraftControls(query)) => {
-                            queue_catalog_command(
+                            queue_control_request(
                                 &control_commands,
                                 ControlCommand::FetchDraftControls(query),
                                 events,
@@ -5153,9 +5389,8 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
     }
 }
 
-/// Hands a provider-catalogue read to the control connection; a full queue fails it with the
-/// outcome event the composer retries on.
-fn queue_catalog_command(
+/// Report a full control queue through the original request result event.
+fn queue_control_request(
     control_commands: &tokio_mpsc::Sender<ControlCommand>,
     command: ControlCommand,
     events: &Sender<BridgeEvent>,
@@ -5166,6 +5401,8 @@ fn queue_catalog_command(
     };
     const FULL: &str = "The daemon command queue is full";
     let event = match error.into_inner() {
+        ControlCommand::Schedule(request) => BridgeEvent::Schedule(request, Err(FULL.into())),
+        ControlCommand::Explorer(command) => explorer_event(*command, Err(FULL.into())),
         ControlCommand::FetchProviders { generation, .. } => BridgeEvent::ProvidersFailed {
             generation,
             message: FULL.to_owned(),
@@ -5742,6 +5979,56 @@ async fn fork_context(
         .ok_or_else(|| crate::state::FORK_FAILED.to_owned())
 }
 
+async fn execute_schedule(
+    client: &mut DaemonClient,
+    request: &ScheduleRequest,
+) -> Result<Vec<paseo_protocol::ScheduleSummary>, paseo_client::ClientError> {
+    match request {
+        ScheduleRequest::List(_) => return Ok(client.schedule_list().await?.schedules),
+        ScheduleRequest::Create(input) => {
+            client
+                .schedule_create(
+                    &input.prompt,
+                    input.cadence.clone(),
+                    input.target.clone(),
+                    paseo_client::ScheduleCreateOptions {
+                        name: input.name.clone(),
+                        max_runs: input.max_runs,
+                        expires_at: input.expires_at.clone(),
+                        run_on_create: input.run_on_create,
+                    },
+                )
+                .await?;
+        }
+        ScheduleRequest::Update(input) => {
+            client
+                .schedule_update(
+                    &input.schedule_id,
+                    paseo_client::SchedulePatch {
+                        name: input.name.clone(),
+                        prompt: input.prompt.clone(),
+                        cadence: input.cadence.clone(),
+                        new_agent_config: input.new_agent_config.clone(),
+                        max_runs: input.max_runs.clone(),
+                        expires_at: input.expires_at.clone(),
+                    },
+                )
+                .await?;
+        }
+        ScheduleRequest::Pause(id) => {
+            client.schedule_pause(id).await?;
+        }
+        ScheduleRequest::Resume(id) => {
+            client.schedule_resume(id).await?;
+        }
+        ScheduleRequest::Delete(id) => {
+            client.schedule_delete(id).await?;
+        }
+        ScheduleRequest::RunNow(_) => unreachable!("runs use a dedicated connection"),
+    }
+    Ok(Vec::new())
+}
+
 async fn control_loop(
     mut client: DaemonClient,
     connector: ComposerConnector,
@@ -5863,6 +6150,20 @@ async fn control_loop(
                 bridge_composer::branch_query(&mut client, query).await;
                 wake();
                 Vec::new()
+            }
+            ControlCommand::Schedule(request) => {
+                let result = execute_schedule(&mut client, &request)
+                    .await
+                    .map_err(|error| client_error_parts(error).1);
+                vec![ControlEvent::Emit(Box::new(BridgeEvent::Schedule(
+                    request, result,
+                )))]
+            }
+            ControlCommand::Explorer(command) => {
+                let result = execute_explorer(&mut client, &command).await;
+                vec![ControlEvent::Emit(Box::new(explorer_event(
+                    *command, result,
+                )))]
             }
             ControlCommand::FetchProviders {
                 cwd,

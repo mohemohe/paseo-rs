@@ -1,0 +1,250 @@
+//! Single-use download credentials shared by the RPC and HTTP listener.
+use super::file_explorer::{Workspace, file_version, open_regular};
+use crate::{router::SessionContext, services::DaemonServices};
+use paseo_protocol::{
+    FileDownloadTokenRequestPayload, FileDownloadTokenResponsePayload, FileVersion,
+    SessionOutboundMessage,
+};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+};
+use uuid::Uuid;
+
+struct Download {
+    target: PathBuf,
+    file_name: String,
+    mime_type: String,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct TokenStore(Mutex<HashMap<String, Download>>);
+
+impl TokenStore {
+    fn issue(&self, entry: Download) -> String {
+        let mut entries = self.0.lock().unwrap();
+        let now = Instant::now();
+        entries.retain(|_, item| item.expires > now);
+        let id = Uuid::new_v4().to_string();
+        entries.insert(id.clone(), entry);
+        id
+    }
+
+    fn consume(&self, id: &str) -> Option<Download> {
+        self.0
+            .lock()
+            .unwrap()
+            .remove(id)
+            .filter(|item| item.expires > Instant::now())
+    }
+}
+
+fn inspect(home: &Path, cwd: &str, path: &str) -> io::Result<(Download, String, u64)> {
+    let ws = Workspace::new(home, cwd)?;
+    let requested = ws.requested(path)?;
+    let target = ws.target(&requested)?;
+    let (mime_type, size) = match file_version(cwd, path) {
+        FileVersion::Ready {
+            mime_type, size, ..
+        } => (
+            mime_type.unwrap_or_else(|| "application/octet-stream".into()),
+            size,
+        ),
+        FileVersion::Missing { .. } => return Err(io::Error::other("File not found")),
+        FileVersion::Error { error, .. } => return Err(io::Error::other(error)),
+    };
+    let file_name = requested
+        .file_name()
+        .ok_or_else(|| io::Error::other("Requested path is not a file"))?
+        .to_string_lossy()
+        .into_owned();
+    Ok((
+        Download {
+            target,
+            file_name,
+            mime_type,
+            expires: Instant::now() + Duration::from_secs(60),
+        },
+        ws.relative(&requested)?,
+        size,
+    ))
+}
+
+pub(crate) async fn token(
+    ctx: &SessionContext,
+    services: &DaemonServices,
+    request: FileDownloadTokenRequestPayload,
+) {
+    let cwd = request.cwd.trim().to_owned();
+    let path = request.path.clone();
+    let home = services.paseo_home.clone();
+    let result = tokio::task::spawn_blocking(move || inspect(&home, &cwd, &path))
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
+    let mut payload = FileDownloadTokenResponsePayload {
+        request_id: request.request_id,
+        cwd: if request.cwd.trim().is_empty() {
+            request.cwd
+        } else {
+            request.cwd.trim().to_owned()
+        },
+        path: request.path,
+        token: None.into(),
+        file_name: None.into(),
+        mime_type: None.into(),
+        size: None.into(),
+        error: None.into(),
+    };
+    match result {
+        Ok((entry, path, size)) => {
+            payload.path = path;
+            payload.file_name = Some(entry.file_name.clone()).into();
+            payload.mime_type = Some(entry.mime_type.clone()).into();
+            payload.size = Some(size).into();
+            payload.token = Some(services.download_tokens.issue(entry)).into();
+        }
+        Err(error) => payload.error = Some(error.to_string()).into(),
+    }
+    ctx.send_session(SessionOutboundMessage::FileDownloadTokenResponse {
+        payload: Box::new(payload),
+    })
+    .await;
+}
+
+// Leave every other request untouched for tungstenite, including fragmented handshakes.
+pub(crate) async fn route(
+    mut stream: TcpStream,
+    tokens: &TokenStore,
+) -> io::Result<Option<TcpStream>> {
+    const PREFIX: &[u8] = b"GET /api/files/download";
+    let mut buf = [0; PREFIX.len() + 1];
+    let mut n = stream.peek(&mut buf).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while n > 0 && PREFIX.starts_with(&buf[..n]) {
+        // peek remains readable while waiting for the rest of the prefix.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        n = stream.peek(&mut buf).await?;
+    }
+    if n != buf.len() || !buf.starts_with(PREFIX) || !matches!(buf[PREFIX.len()], b'?' | b' ') {
+        return Ok(Some(stream));
+    }
+    let Some(token) = tokio::time::timeout_at(deadline, read_token(&mut stream)).await?? else {
+        reject(&mut stream, "400 Bad Request", "Missing download token").await?;
+        return Ok(None);
+    };
+    serve(stream, tokens, &token).await?;
+    Ok(None)
+}
+
+async fn read_token(stream: &mut TcpStream) -> io::Result<Option<String>> {
+    let mut reader = BufReader::new(stream.take(16384));
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if reader.read_until(b'\n', &mut head).await? == 0 {
+            return Ok(None);
+        }
+    }
+    let Some(line) = head
+        .split(|b| *b == b'\r')
+        .next()
+        .and_then(|line| std::str::from_utf8(line).ok())
+    else {
+        return Ok(None);
+    };
+    let Some((_, query)) = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|uri| uri.split_once('?'))
+    else {
+        return Ok(None);
+    };
+    let mut tokens = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("token="));
+    Ok(tokens
+        .next()
+        .filter(|v| !v.is_empty() && tokens.next().is_none())
+        .map(str::to_owned))
+}
+
+fn disposition(name: &str) -> String {
+    let mut value = String::from("attachment; filename=\"");
+    let mut extended = name
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit());
+    // Upstream's ASCII fallback replaces each non-printable UTF-16 code unit.
+    for unit in name.encode_utf16() {
+        if (32..=126).contains(&unit) {
+            let c = unit as u8 as char;
+            if matches!(c, '"' | '\\') {
+                value.push('\\');
+            }
+            value.push(c);
+        } else {
+            value.push('?');
+            extended = true;
+        }
+    }
+    value.push('"');
+    if extended {
+        value.push_str("; filename*=UTF-8''");
+        for b in name.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.!~".contains(&b) {
+                value.push(b as char);
+            } else {
+                write!(value, "%{b:02X}").unwrap();
+            }
+        }
+    }
+    value
+}
+
+async fn reject(stream: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
+    let body = serde_json::json!({"error":message}).to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await
+}
+
+async fn serve(mut stream: TcpStream, tokens: &TokenStore, token: &str) -> io::Result<()> {
+    let Some(entry) = tokens.consume(token) else {
+        return reject(&mut stream, "403 Forbidden", "Invalid or expired token").await;
+    };
+    let target = entry.target;
+    let opened = tokio::task::spawn_blocking(move || {
+        // A parent may have been replaced by a symlink since issuance.
+        if target.canonicalize()? != target {
+            return Err(io::Error::other("File not found"));
+        }
+        open_regular(&target)
+    })
+    .await;
+    let Ok(Ok((file, metadata))) = opened else {
+        return reject(&mut stream, "404 Not Found", "File not found").await;
+    };
+    let size = metadata.len();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Disposition: {}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",
+        entry.mime_type,
+        disposition(&entry.file_name)
+    );
+    stream.write_all(head.as_bytes()).await?;
+    let mut file = tokio::fs::File::from_std(file).take(size);
+    tokio::io::copy(&mut file, &mut stream).await?;
+    Ok(())
+}

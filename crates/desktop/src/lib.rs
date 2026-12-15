@@ -19,6 +19,7 @@ pub mod composer;
 mod provider_catalog_cache;
 mod diagnostics;
 mod editors;
+mod explorer;
 mod file_links;
 mod find;
 pub mod icons;
@@ -33,6 +34,7 @@ mod plugin_view;
 mod preferences;
 mod project_icons;
 mod scenes;
+pub mod schedules;
 mod shortcuts;
 #[cfg(test)]
 mod shortcuts_tests;
@@ -145,7 +147,7 @@ fn support_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     shortcuts::on_key(state, event, tx)
 }
 
-/// Shortcuts no focused control claimed: ⌘B toggles the sidebar, ⌘K the 検索 overlay, ⌘N
+/// Shortcuts no focused control claimed: ⌘B toggles the sidebar, ⌘E the explorer, ⌘K the 検索 overlay, ⌘N
 /// starts a new workspace (upstream `workspace-new-cmd-n-mac`, not while 検索 is open), ⌘L
 /// focuses the composer (`paseo/message-input.focus`) and Escape interrupts the selected agent
 /// (`paseo/agent.interrupt`), as upstream's do.

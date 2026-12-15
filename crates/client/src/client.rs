@@ -294,6 +294,369 @@ impl PluginRpcReceiver {
     }
 }
 
+fn check_schedule_error(
+    request_id: String,
+    request_type: &str,
+    error: &paseo_protocol::RequiredNullable<String>,
+) -> Result<(), ClientError> {
+    if let Some(message) = error.as_option() {
+        return Err(ClientError::Rpc {
+            request_id,
+            request_type: Some(request_type.to_owned()),
+            code: None,
+            message: message.clone(),
+        });
+    }
+    Ok(())
+}
+
+impl DaemonClient {
+    pub async fn list_directory(
+        &mut self,
+        cwd: &str,
+        path: Option<&str>,
+    ) -> Result<paseo_protocol::FileExplorerResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::list_directory_request(&request_id, cwd, path);
+        let SessionOutboundMessage::FileExplorerResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected file_explorer_response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn read_file(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<paseo_protocol::FileExplorerResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::read_file_request(&request_id, cwd, path, max_bytes);
+        let SessionOutboundMessage::FileExplorerResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected file_explorer_response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn fs_file_subscribe(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        subscription_id: Option<String>,
+    ) -> Result<paseo_protocol::FsFileSubscribeResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fs_file_subscribe_request(&request_id, cwd, path, subscription_id);
+        let SessionOutboundMessage::FsFileSubscribeResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fs.file.subscribe.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn fs_file_unsubscribe(
+        &mut self,
+        subscription_id: &str,
+    ) -> Result<paseo_protocol::FsFileUnsubscribeResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fs_file_unsubscribe_request(&request_id, subscription_id);
+        let SessionOutboundMessage::FsFileUnsubscribeResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fs.file.unsubscribe.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn fs_file_write(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        content: String,
+        content_encoding: Option<paseo_protocol::FileContentEncoding>,
+        expected_modified_at: &str,
+        expected_revision: Option<String>,
+    ) -> Result<paseo_protocol::FsFileWriteResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fs_file_write_request(
+            &request_id,
+            cwd,
+            path,
+            content,
+            content_encoding,
+            expected_modified_at,
+            expected_revision,
+        );
+        let SessionOutboundMessage::FsFileWriteResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fs.file.write.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn fs_entry_create(
+        &mut self,
+        cwd: &str,
+        parent_path: &str,
+        name: &str,
+        kind: paseo_protocol::FileExplorerEntryKind,
+    ) -> Result<paseo_protocol::FsEntryCreateResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fs_entry_create_request(&request_id, cwd, parent_path, name, kind);
+        let SessionOutboundMessage::FsEntryCreateResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fs.entry.create.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn fs_entry_rename(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        name: &str,
+    ) -> Result<paseo_protocol::FsEntryRenameResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fs_entry_rename_request(&request_id, cwd, path, name);
+        let SessionOutboundMessage::FsEntryRenameResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fs.entry.rename.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn fs_entry_duplicate(
+        &mut self,
+        cwd: &str,
+        path: &str,
+    ) -> Result<paseo_protocol::FsEntryDuplicateResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fs_entry_duplicate_request(&request_id, cwd, path);
+        let SessionOutboundMessage::FsEntryDuplicateResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fs.entry.duplicate.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn fs_entry_delete(
+        &mut self,
+        cwd: &str,
+        path: &str,
+    ) -> Result<paseo_protocol::FsEntryDeleteResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::fs_entry_delete_request(&request_id, cwd, path);
+        let SessionOutboundMessage::FsEntryDeleteResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected fs.entry.delete.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn file_download_token(
+        &mut self,
+        cwd: &str,
+        path: &str,
+    ) -> Result<paseo_protocol::FileDownloadTokenResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::file_download_token_request(&request_id, cwd, path);
+        let SessionOutboundMessage::FileDownloadTokenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected file_download_token_response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn schedule_list(
+        &mut self,
+    ) -> Result<paseo_protocol::ScheduleListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_list_request(&request_id);
+        let SessionOutboundMessage::ScheduleListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/list/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/list", &payload.error)?;
+        Ok(*payload)
+    }
+
+    pub async fn schedule_create(
+        &mut self,
+        prompt: &str,
+        cadence: paseo_protocol::ScheduleCadence,
+        target: paseo_protocol::ScheduleCreateTarget,
+        options: crate::ScheduleCreateOptions,
+    ) -> Result<paseo_protocol::ScheduleCreateResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_create_request(&request_id, prompt, cadence, target, options);
+        let SessionOutboundMessage::ScheduleCreateResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/create/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/create", &payload.error)?;
+        Ok(*payload)
+    }
+
+    pub async fn schedule_inspect(
+        &mut self,
+        schedule_id: &str,
+    ) -> Result<paseo_protocol::ScheduleInspectResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_inspect_request(&request_id, schedule_id);
+        let SessionOutboundMessage::ScheduleInspectResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/inspect/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/inspect", &payload.error)?;
+        Ok(*payload)
+    }
+
+    pub async fn schedule_logs(
+        &mut self,
+        schedule_id: &str,
+    ) -> Result<paseo_protocol::ScheduleLogsResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_logs_request(&request_id, schedule_id);
+        let SessionOutboundMessage::ScheduleLogsResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/logs/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/logs", &payload.error)?;
+        Ok(*payload)
+    }
+
+    pub async fn schedule_pause(
+        &mut self,
+        schedule_id: &str,
+    ) -> Result<paseo_protocol::SchedulePauseResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_pause_request(&request_id, schedule_id);
+        let SessionOutboundMessage::SchedulePauseResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/pause/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/pause", &payload.error)?;
+        Ok(*payload)
+    }
+
+    pub async fn schedule_resume(
+        &mut self,
+        schedule_id: &str,
+    ) -> Result<paseo_protocol::ScheduleResumeResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_resume_request(&request_id, schedule_id);
+        let SessionOutboundMessage::ScheduleResumeResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/resume/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/resume", &payload.error)?;
+        Ok(*payload)
+    }
+
+    pub async fn schedule_delete(
+        &mut self,
+        schedule_id: &str,
+    ) -> Result<paseo_protocol::ScheduleDeleteResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_delete_request(&request_id, schedule_id);
+        let SessionOutboundMessage::ScheduleDeleteResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/delete/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/delete", &payload.error)?;
+        Ok(*payload)
+    }
+
+    /// The daemon replies only after the run finishes. Allow time for the full run.
+    pub async fn schedule_run_once(
+        &mut self,
+        schedule_id: &str,
+        timeout: Duration,
+    ) -> Result<paseo_protocol::ScheduleRunOnceResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_run_once_request(&request_id, schedule_id);
+        let SessionOutboundMessage::ScheduleRunOnceResponse { payload } = self
+            .request_with_timeout(message, &request_id, timeout)
+            .await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/run-once/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/run-once", &payload.error)?;
+        Ok(*payload)
+    }
+
+    pub async fn schedule_update(
+        &mut self,
+        schedule_id: &str,
+        patch: crate::SchedulePatch,
+    ) -> Result<paseo_protocol::ScheduleUpdateResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::schedule_update_request(&request_id, schedule_id, patch);
+        let SessionOutboundMessage::ScheduleUpdateResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected schedule/update/response from daemon",
+            ));
+        };
+        check_schedule_error(request_id, "schedule/update", &payload.error)?;
+        Ok(*payload)
+    }
+}
+
 impl DaemonClient {
     /// Consume the oldest queued event across all plugin subscriptions, sharing
     /// the same queues as individual receivers. Returns None when none remain.
@@ -3071,6 +3434,246 @@ mod tests {
 
     fn session_frame(message: Value) -> String {
         serde_json::json!({ "type": "session", "message": message }).to_string()
+    }
+
+    #[tokio::test]
+    async fn list_directory_requests_list_mode() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
+            let (_, id) = request_message(request);
+            assert_eq!(
+                request["message"],
+                json!({
+                    "type": "file_explorer_request", "requestId": id, "cwd": "/w",
+                    "path": "src", "mode": "list"
+                })
+            );
+            vec![session_frame(json!({
+                "type": "file_explorer_response", "payload": {"requestId": id,
+                "cwd": "/w", "path": "src", "mode": "list",
+                "directory": {"path": "src", "entries": []}, "file": null,
+                "error": null}
+            }))]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert_eq!(
+            client
+                .list_directory("/w", Some("src"))
+                .await
+                .unwrap()
+                .directory
+                .unwrap()
+                .path,
+            "src"
+        );
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fs_entry_create_and_fs_file_write_conflict() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            let response = match kind {
+                "fs.entry.create.request" => {
+                    assert_eq!(
+                        request["message"],
+                        json!({
+                            "type": kind, "requestId": id, "cwd": "/w", "parentPath": "src",
+                            "name": "a", "kind": "file"
+                        })
+                    );
+                    json!({
+                        "type": "fs.entry.create.response", "payload": {"requestId": id,
+                        "cwd": "/w", "parentPath": "src", "path": "src/a", "success": true,
+                        "error": null}
+                    })
+                }
+                "fs.file.write.request" => {
+                    assert_eq!(
+                        request["message"],
+                        json!({
+                            "type": kind, "requestId": id, "cwd": "/w", "path": "src/a",
+                            "content": "hi", "expectedModifiedAt": "then",
+                            "expectedRevision": "old"
+                        })
+                    );
+                    json!({
+                        "type": "fs.file.write.response", "payload": {"requestId": id,
+                        "result": {"status": "conflict", "version": {"status": "missing",
+                        "cwd": "/w", "path": "src/a"}}}
+                    })
+                }
+                _ => panic!("unexpected {kind}"),
+            };
+            vec![session_frame(response)]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(
+            client
+                .fs_entry_create(
+                    "/w",
+                    "src",
+                    "a",
+                    paseo_protocol::FileExplorerEntryKind::File
+                )
+                .await
+                .unwrap()
+                .success
+        );
+        let write = client
+            .fs_file_write("/w", "src/a", "hi".into(), None, "then", Some("old".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            write.result,
+            paseo_protocol::FileWriteResult::Conflict {
+                version: paseo_protocol::FileVersion::Missing { .. }
+            }
+        ));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fs_file_subscribe_buffers_update_before_reply() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            assert_eq!(kind, "fs.file.subscribe.request");
+            assert_eq!(request["message"]["subscriptionId"], "watch");
+            let version = json!({"status": "missing", "cwd": "/w", "path": "a"});
+            vec![
+                session_frame(json!({
+                    "type": "fs.file.update", "payload": {"subscriptionId": "watch",
+                    "version": version}
+                })),
+                session_frame(json!({
+                    "type": "fs.file.subscribe.response", "payload": {"requestId": id,
+                    "subscriptionId": "watch", "initial": version}
+                })),
+            ]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let sub = client
+            .fs_file_subscribe("/w", "a", Some("watch".into()))
+            .await
+            .unwrap();
+        let event = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let SessionOutboundMessage::FsFileUpdate { payload } = event else {
+            panic!("expected fs.file.update");
+        };
+        assert_eq!(payload.subscription_id, sub.subscription_id);
+        assert_eq!(payload.version, sub.initial);
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_list_schedule_create_and_schedule_run_once() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            let mut schedule = json!({
+                "id": "s", "name": null, "prompt": "check",
+                "cadence": {"type": "every", "everyMs": 1000},
+                "target": {"type": "agent", "agentId": "a"}, "status": "active",
+                "createdAt": "now", "updatedAt": "now", "nextRunAt": null,
+                "lastRunAt": null, "pausedAt": null, "expiresAt": null,
+                "maxRuns": null
+            });
+            let payload = match kind {
+                "schedule/list" => json!({"requestId": id, "schedules": [], "error": null}),
+                "schedule/create" => {
+                    assert_eq!(
+                        request["message"],
+                        json!({
+                            "type": kind, "requestId": id, "prompt": "check",
+                            "cadence": schedule["cadence"], "target": schedule["target"]
+                        })
+                    );
+                    json!({"requestId": id, "schedule": schedule, "error": null})
+                }
+                "schedule/run-once" => {
+                    assert_eq!(request["message"]["scheduleId"], "s");
+                    schedule["runs"] = json!([]);
+                    json!({"requestId": id, "schedule": schedule, "error": null})
+                }
+                _ => panic!("unexpected {kind}"),
+            };
+            vec![session_frame(
+                json!({"type": format!("{kind}/response"), "payload": payload}),
+            )]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(client.schedule_list().await.unwrap().schedules.is_empty());
+        let created = client
+            .schedule_create(
+                "check",
+                paseo_protocol::ScheduleCadence::Every { every_ms: 1000 },
+                paseo_protocol::ScheduleCreateTarget::Agent {
+                    agent_id: "a".into(),
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap()
+            .schedule
+            .into_option()
+            .unwrap();
+        client.request_timeout = Duration::ZERO;
+        let result = client
+            .schedule_run_once(&created.id, Duration::from_secs(120))
+            .await
+            .unwrap();
+        assert_eq!(result.schedule.into_option().unwrap().id, created.id);
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_payload_error_and_rpc_error() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            vec![session_frame(match kind {
+                "schedule/list" => json!({
+                    "type": "schedule/list/response", "payload": {"requestId": id,
+                    "schedules": [], "error": "failed"}
+                }),
+                "schedule/delete" => json!({
+                    "type": "rpc_error", "payload": {"requestId": id, "requestType": kind,
+                    "error": "missing", "code": "schedule_request_failed"}
+                }),
+                _ => panic!("unexpected {kind}"),
+            })]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(matches!(
+            client.schedule_list().await,
+            Err(ClientError::Rpc { message, code: None, .. }) if message == "failed"
+        ));
+        assert!(matches!(
+            client.schedule_delete("s").await,
+            Err(ClientError::Rpc { message, code: Some(code), .. })
+                if message == "missing" && code == "schedule_request_failed"
+        ));
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

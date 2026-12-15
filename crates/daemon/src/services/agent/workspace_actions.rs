@@ -722,7 +722,8 @@ impl AgentService {
         let storage = inner.storage.clone();
         let agent_id = agent_id.to_owned();
         let defer_publication = matches!(mutation, Mutation::RestoreBeforeWorkspaceActivation(_));
-        let single_archive = workspace_id.is_none() && matches!(mutation, Mutation::Archive(_));
+        let archive = matches!(mutation, Mutation::Archive(_));
+        let single_archive = workspace_id.is_none() && archive;
         let workspace_id = workspace_id.map(str::to_owned);
         let (updated, outcome) = tokio::task::spawn_blocking(move || {
             let mut outcome = MutationOutcome::default();
@@ -744,6 +745,12 @@ impl AgentService {
         if let Some(record) = updated
             && !defer_publication
         {
+            if archive
+                && let Some(service) = inner.schedules.get().and_then(Weak::upgrade)
+                && let Err(error) = service.agent_archived(&record.id).await
+            {
+                tracing::warn!(%error, agent_id = %record.id, "Failed to complete archived agent schedules");
+            }
             let workspace = record.workspace_id.clone();
             broadcast_agent_upsert(inner.clone(), record, None).await;
             if single_archive && let Some(id) = workspace {

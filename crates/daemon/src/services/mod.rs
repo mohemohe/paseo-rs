@@ -17,11 +17,15 @@ mod collation;
 pub(crate) mod daemon_config;
 mod directory_sync;
 pub(crate) mod events;
+pub(crate) mod file_download;
 pub(crate) mod file_explorer;
+pub(crate) mod fs_entries;
+pub(crate) mod fs_watch;
 pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
+pub(crate) mod schedule;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
@@ -72,8 +76,11 @@ pub(crate) struct DaemonServices {
     listen: std::net::SocketAddr,
     /// One strong reference per completed hello, plus the service's own.
     pub(crate) clients: Arc<()>,
+    pub(crate) download_tokens: file_download::TokenStore,
+    pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
+    pub(crate) schedule: Arc<schedule::service::ScheduleService>,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     pub(crate) daemon_config: daemon_config::DaemonConfigStore,
@@ -135,6 +142,14 @@ impl DaemonServices {
             usage.clone(),
         );
         workspace.agents = Some(agent.clone());
+        let schedule = Arc::new(schedule::service::ScheduleService::new(
+            paseo_home.clone(),
+            Arc::new(schedule::runner::AgentRunner::new(
+                agent.clone(),
+                workspace.update_publisher(),
+            )),
+        ));
+        agent.set_schedule_service(Arc::downgrade(&schedule));
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         let daemon_config = daemon_config::DaemonConfigStore::new(
             paseo_home.clone(),
@@ -146,6 +161,8 @@ impl DaemonServices {
             started: std::time::Instant::now(),
             listen,
             clients: Arc::new(()),
+            download_tokens: Default::default(),
+            file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(
                 paseo_home.clone(),
                 skills_home,
@@ -155,6 +172,7 @@ impl DaemonServices {
             config_gate,
             workspace,
             agent,
+            schedule,
             provider_installation,
             plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events), daemon_config),
             usage,

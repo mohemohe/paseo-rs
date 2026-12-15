@@ -22,6 +22,7 @@ pub(crate) use workspace_actions::workspace_statuses;
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 
 use super::SharedRegistries;
+use super::schedule::service::ScheduleService;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
@@ -215,6 +216,8 @@ struct AgentServiceInner {
     /// held in its message queue, so waits on an agent's state (`wait_for_finish_request`)
     /// re-check it.
     agent_changes: watch::Sender<u64>,
+    // The schedule runner owns an AgentService, so the archive hook must be weak.
+    schedules: std::sync::OnceLock<Weak<ScheduleService>>,
     /// Admission, retry and startup recovery hold a [`QueueClaim`] until hand-off ends.
     /// A plain mutex lets the claim wake waiters even when its task is aborted.
     claimed_queues: std::sync::Mutex<HashMap<String, usize>>,
@@ -306,6 +309,12 @@ struct DispatchBoundary {
     proceed: oneshot::Receiver<Result<(), String>>,
 }
 
+#[derive(Clone, Copy)]
+enum DirectDelivery {
+    Client(AgentActiveTurnBehavior),
+    Schedule,
+}
+
 enum SessionCommand {
     StopTask {
         item_id: String,
@@ -315,7 +324,7 @@ enum SessionCommand {
     Archive,
     SendPrompt {
         prompt: prompt::AgentPrompt,
-        behavior: AgentActiveTurnBehavior,
+        delivery: DirectDelivery,
         session_mode: Option<String>,
         queue_stop_generation: u64,
         before_dispatch: Option<DispatchBoundary>,
@@ -574,6 +583,7 @@ impl AgentService {
                 resume: default_agent_resumer(),
                 next_session_generation: AtomicU64::new(1),
                 agent_changes: watch::channel(0).0,
+                schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
                 queue_sync: Default::default(),
                 claude_discovery: Default::default(),
@@ -994,6 +1004,69 @@ impl AgentService {
                 .await
                 .map_err(|error| error.message)
         })
+        .await
+    }
+
+    pub(super) fn set_schedule_service(&self, schedules: Weak<ScheduleService>) {
+        self.inner
+            .schedules
+            .set(schedules)
+            .expect("schedule service already installed");
+    }
+
+    pub(super) async fn create_scheduled_agent(
+        &self,
+        request: AgentCreateRequest,
+    ) -> Result<paseo_protocol::CreationSnapshot, String> {
+        validate_public_create(&request)?;
+        let service = self.clone();
+        let publisher = self.inner.workspace_updates.clone();
+        self.run_creation_task(async move {
+            publisher
+                .create_standalone_agent(service, request, None)
+                .await
+        })
+        .await
+    }
+
+    pub(super) async fn schedule_target(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredAgentRecord>, String> {
+        lookup_agent_record(&self.inner, id).await
+    }
+
+    pub(super) async fn send_schedule_prompt(&self, id: &str, text: String) -> Result<(), String> {
+        let commands = ensure_agent_session(self.inner.clone(), id)
+            .await
+            .map_err(|error| error.client_message())?;
+        if agent_has_in_flight_run(self.inner.clone(), id).await {
+            return Err(format!("Agent {id} already has an active run"));
+        }
+        let mut prompt = prompt::AgentPrompt::default();
+        prompt.text = text;
+        send_direct_prompt(
+            &commands,
+            prompt,
+            DirectDelivery::Schedule,
+            None,
+            current_queue_stop_generation(self.inner.clone(), id).await,
+        )
+        .await
+    }
+
+    pub(super) async fn wait_for_schedule_turn(
+        &self,
+        id: String,
+    ) -> paseo_protocol::WaitForFinishResponsePayload {
+        history::wait_for_finish(
+            self.inner.clone(),
+            &WaitForFinishRequestPayload {
+                agent_id: id,
+                request_id: String::new(),
+                timeout_ms: None,
+            },
+        )
         .await
     }
 
@@ -2228,7 +2301,7 @@ async fn send_direct_message(
     send_direct_prompt(
         &commands,
         prompt,
-        behavior,
+        DirectDelivery::Client(behavior),
         request.session_mode.clone(),
         queue_stop_generation,
     )
@@ -2819,7 +2892,7 @@ async fn register_delivery_connection(inner: Arc<AgentServiceInner>, ctx: &Sessi
 async fn send_direct_prompt(
     commands: &mpsc::Sender<SessionCommand>,
     prompt: prompt::AgentPrompt,
-    behavior: AgentActiveTurnBehavior,
+    delivery: DirectDelivery,
     session_mode: Option<String>,
     queue_stop_generation: u64,
 ) -> Result<(), String> {
@@ -2827,7 +2900,7 @@ async fn send_direct_prompt(
     if commands
         .send(SessionCommand::SendPrompt {
             prompt,
-            behavior,
+            delivery,
             session_mode,
             queue_stop_generation,
             before_dispatch: None,
@@ -3113,7 +3186,7 @@ async fn dispatch_direct_with_receipt(
     if commands
         .send(SessionCommand::SendPrompt {
             prompt,
-            behavior,
+            delivery: DirectDelivery::Client(behavior),
             session_mode,
             queue_stop_generation,
             before_dispatch: Some(DispatchBoundary {
@@ -5500,17 +5573,18 @@ async fn handle_session_command(
         }
         SessionCommand::SendPrompt {
             prompt,
-            behavior,
+            delivery,
             session_mode,
             queue_stop_generation,
             before_dispatch,
             respond,
         } => {
             let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-            let opens_turn = match behavior {
-                AgentActiveTurnBehavior::Steer => !in_turn,
-                AgentActiveTurnBehavior::Interrupt => true,
-                AgentActiveTurnBehavior::Queue => false,
+            let opens_turn = match delivery {
+                DirectDelivery::Client(AgentActiveTurnBehavior::Steer) => !in_turn,
+                DirectDelivery::Client(AgentActiveTurnBehavior::Interrupt)
+                | DirectDelivery::Schedule => true,
+                DirectDelivery::Client(AgentActiveTurnBehavior::Queue) => false,
             };
             let reopens_held_queue = !is_command_prompt(&prompt.text);
             let result = dispatch_direct_prompt(
@@ -5518,7 +5592,7 @@ async fn handle_session_command(
                 agent_id,
                 session,
                 &prompt,
-                behavior,
+                delivery,
                 session_mode.as_deref(),
                 before_dispatch,
             )
@@ -5542,7 +5616,9 @@ async fn handle_session_command(
                         let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
                     }
                 }
-                record_user_message(inner, agent_id, Some(&prompt.text)).await;
+                let user_text =
+                    matches!(delivery, DirectDelivery::Client(_)).then_some(prompt.text.as_str());
+                record_user_message(inner, agent_id, user_text).await;
             }
             let _ = respond.send(result.map(drop));
             None
@@ -5664,10 +5740,22 @@ async fn dispatch_direct_prompt(
     agent_id: &str,
     session: &mut ClaudeAgentSession,
     prompt: &prompt::AgentPrompt,
-    behavior: AgentActiveTurnBehavior,
+    delivery: DirectDelivery,
     session_mode: Option<&str>,
     mut before_dispatch: Option<DispatchBoundary>,
 ) -> Result<(String, Option<String>), String> {
+    let DirectDelivery::Client(behavior) = delivery else {
+        // Check again inside the actor. Another send may have won admission.
+        if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
+            return Err(format!("Agent {agent_id} already has an active run"));
+        }
+        // This daemon-authored envelope must not be escaped as a user message.
+        config::relaunch_if_needed(inner.clone(), agent_id, session).await?;
+        let content = paseo_agent::ClaudePromptInput::Text(prompt.text.clone());
+        return submit_turn(&inner, agent_id, session, content)
+            .await
+            .map(|id| (id, None));
+    };
     if behavior == AgentActiveTurnBehavior::Queue {
         return Err("queue behavior must be admitted through the durable message queue".to_owned());
     }
@@ -6056,7 +6144,7 @@ async fn handle_session_event(
             if let AutoArchiveTarget::Worktree(workspace) = target {
                 inner
                     .workspace_updates
-                    .auto_archive_worktree(service, workspace)
+                    .auto_archive_workspace(service, workspace)
                     .await;
                 return;
             }
@@ -7476,6 +7564,7 @@ mod tests {
             resume,
             next_session_generation: AtomicU64::new(1),
             agent_changes: watch::channel(0).0,
+            schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
             queue_sync: Default::default(),
             claude_discovery: Default::default(),

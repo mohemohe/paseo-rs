@@ -81,7 +81,18 @@ async fn exercise_reads() {
         "protocolVersion":1, "sessionPermissions":["workspace.read"]
     });
     ws.send(Message::text(hello.to_string())).await.unwrap();
-    let _info = ws.next().await.unwrap().unwrap();
+    let info = ws.next().await.unwrap().unwrap();
+    let frame: serde_json::Value = serde_json::from_str(info.to_text().unwrap()).unwrap();
+    let status = &frame["message"]["payload"];
+    assert_eq!(status["status"], "server_info");
+    for flag in [
+        "workspaceFileEditing",
+        "fileByteWrites",
+        "fsEntryOps",
+        "fsEntryDuplicate",
+    ] {
+        assert_eq!(status["features"][flag], true, "{flag}");
+    }
     for (id, cwd, path, mode, max) in [
         ("absolute", home.path(), png.clone(), "file", PNG.len()),
         (
@@ -102,7 +113,7 @@ async fn exercise_reads() {
         ),
         #[cfg(unix)]
         ("link", uploads.as_path(), "link.png".into(), "file", 100),
-        ("list", home.path(), ".".into(), "list", 100),
+        ("protected-list", home.path(), ".".into(), "list", 100),
         ("state", home.path(), state, "file", 100),
         (
             "outside",
@@ -156,4 +167,99 @@ async fn exercise_reads() {
     }
     drop(ws);
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn list_immediate_children_in_modified_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path();
+    let home = tempfile::tempdir_in(cwd).unwrap();
+    let sub = cwd.join("sub");
+    fs::create_dir(&sub).unwrap();
+    for (name, seconds) in [("b", 10), ("a", 10), ("z", 20), (".hidden", 5)] {
+        fs::File::create(sub.join(name))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("sub", cwd.join("alias")).unwrap();
+        symlink("missing", cwd.join("broken")).unwrap();
+        symlink("loop", cwd.join("loop")).unwrap();
+        symlink("..", cwd.join("outside")).unwrap();
+    }
+    let daemon = start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.path().into(),
+            listen: "0".into(),
+        },
+        offline_integrations(&home),
+    )
+    .await
+    .unwrap();
+    let (mut ws, _) = connect_async(format!("ws://{}/ws", daemon.local_addr()))
+        .await
+        .unwrap();
+    let hello = json!({"type":"hello","clientId":"list-test","clientType":"cli",
+        "protocolVersion":1,"sessionPermissions":["workspace.read"]});
+    ws.send(Message::text(hello.to_string())).await.unwrap();
+    ws.next().await.unwrap().unwrap();
+    for (id, path) in [("root", None), ("nested", Some(sub)), ("blank", None)] {
+        let mut request =
+            json!({"type":"file_explorer_request","requestId":id,"mode":"list","cwd":cwd});
+        if let Some(path) = path {
+            request["path"] = json!(path);
+        }
+        if id == "blank" {
+            request["cwd"] = json!(" ");
+        }
+        ws.send(Message::text(
+            json!({"type":"session","message":request}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WSOutboundMessage::Session {
+            message: SessionOutboundMessage::FileExplorerResponse { payload },
+        } = decode_ws_outbound(frame.to_text().unwrap()).unwrap()
+        else {
+            panic!("{frame:?}")
+        };
+        assert_eq!(payload.request_id, id);
+        assert_eq!(payload.mode, "list");
+        assert!(payload.file.is_none());
+        if id == "blank" {
+            assert_eq!(payload.error.as_deref(), Some("cwd is required"));
+            assert!(payload.directory.is_none());
+            continue;
+        }
+        assert_eq!(payload.error, None);
+        let dir = payload.directory.unwrap();
+        assert_eq!(dir.path, payload.path);
+        let paths: Vec<_> = dir.entries.iter().map(|e| e.path.as_str()).collect();
+        if id == "root" {
+            assert_eq!(dir.path, ".");
+            #[cfg(unix)]
+            assert_eq!(paths, ["alias", "sub"]);
+            #[cfg(not(unix))]
+            assert_eq!(paths, ["sub"]);
+            assert!(
+                dir.entries
+                    .iter()
+                    .all(|e| e.kind == paseo_protocol::FileExplorerEntryKind::Directory)
+            );
+        } else {
+            assert_eq!(dir.path, "sub");
+            assert_eq!(paths, ["sub/z", "sub/a", "sub/b", "sub/.hidden"]);
+            assert_eq!(dir.entries[3].name, ".hidden");
+        }
+    }
+    drop(ws);
+    daemon.shutdown().await.unwrap();
 }

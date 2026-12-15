@@ -10,9 +10,11 @@ pub(crate) mod add_project;
 mod command_center;
 mod composer;
 mod diagnostics;
+mod explorer;
 mod header_actions;
 mod history;
 mod onboarding;
+mod schedules;
 pub(crate) mod session;
 pub(crate) mod settings;
 mod setup;
@@ -81,20 +83,24 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     let mut layer = Vec::new();
     let body = match state.page {
-        Page::Workspace | Page::History => {
+        Page::Workspace | Page::History | Page::Schedules => {
             let sidebar = state
                 .sidebar_visible()
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
-            let content = if state.page == Page::History {
-                let history = history::history_pane(state, t, chrome);
+            let content = if matches!(state.page, Page::History | Page::Schedules) {
+                let pane = if state.page == Page::Schedules {
+                    schedules::schedules_pane(state, t, chrome)
+                } else {
+                    history::history_pane(state, t, chrome)
+                };
                 if state.focus_mode() {
                     col()
                         .w_full()
                         .h_full()
                         .child(workspace::focus_bar(t))
-                        .child(history)
+                        .child(pane)
                 } else {
-                    history
+                    pane
                 }
             } else {
                 workspace::main_pane(state, t, &kit, chrome, &mut layer)

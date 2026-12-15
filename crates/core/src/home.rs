@@ -2,6 +2,9 @@ use std::env;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+// Shared timestamp support for records persisted under PaseoHome.
+pub use time;
+
 /// A resolved Paseo state directory.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PaseoHome {
@@ -27,6 +30,10 @@ impl PaseoHome {
 
     pub fn pid_file(&self) -> PathBuf {
         self.path.join("paseo.pid")
+    }
+
+    pub fn schedules_dir(&self) -> PathBuf {
+        self.path.join("schedules")
     }
 
     pub fn database_file(&self) -> PathBuf {

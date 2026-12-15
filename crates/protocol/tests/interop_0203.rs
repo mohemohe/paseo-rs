@@ -1469,12 +1469,16 @@ fn agent_delete_metadata_and_history_frames() {
     ] {
         assert_eq!(request_id(&assert_inbound_roundtrip(frame)), Some("r"));
     }
-    assert_outbound_roundtrip(json!({"type":"agent_deleted","payload":{"agentId":"a","requestId":"r"}}));
+    assert_outbound_roundtrip(
+        json!({"type":"agent_deleted","payload":{"agentId":"a","requestId":"r"}}),
+    );
     for payload in [
         json!({"agentId":"a","requestId":"r","accepted":true,"metadata":{"issue":42},"error":null}),
         json!({"agentId":"a","requestId":"r","accepted":false,"metadata":null,"error":"missing"}),
     ] {
-        assert_outbound_roundtrip(json!({"type":"agent.metadata.update.response","payload":payload}));
+        assert_outbound_roundtrip(
+            json!({"type":"agent.metadata.update.response","payload":payload}),
+        );
     }
     let mut payload = json!({"requestId":"r","entries":[],
         "pageInfo":{"nextCursor":null,"prevCursor":null,"hasMore":false}});
@@ -1508,4 +1512,196 @@ fn agent_history_rejects_invalid_pages_and_null_options() {
         frame["requestId"] = json!("r");
         assert!(decode_ws_inbound(&session(frame).to_string()).is_err());
     }
+}
+
+fn check_rpc(kind: &str, mut request: Value, response: &str, mut payload: Value) {
+    request["type"] = json!(kind);
+    request["requestId"] = json!("r");
+    assert_eq!(request_id(&assert_inbound_roundtrip(request)), Some("r"));
+    payload["requestId"] = json!("r");
+    let reply = json!({"type":response,"payload":payload});
+    assert_outbound_roundtrip(reply.clone());
+    assert_eq!(
+        correlated_response_identity(&session(reply))
+            .unwrap()
+            .request_id,
+        "r"
+    );
+}
+
+#[test]
+fn explorer_rpcs_and_updates_roundtrip() {
+    let ready = json!({"status":"ready","cwd":"/","path":"a","size":1,"modifiedAt":"t","kind":"text","revision":"v","mimeType":"text/plain"});
+    let missing = json!({"status":"missing","cwd":"/","path":"a"});
+    check_rpc(
+        "file_explorer_request",
+        json!({"cwd":"/","mode":"list"}),
+        "file_explorer_response",
+        json!({"cwd":"/","mode":"list","path":".","directory":{"path":".","entries":[
+            {"name":"a","path":"a","kind":"file","size":1,"modifiedAt":"t"},
+            {"name":"b","path":"b","kind":"directory","size":0,"modifiedAt":"t"}
+        ]},"file":null,"error":null}),
+    );
+    check_rpc(
+        "fs.file.subscribe.request",
+        json!({"cwd":"/","path":"a"}),
+        "fs.file.subscribe.response",
+        json!({"subscriptionId":"s","initial":ready}),
+    );
+    check_rpc(
+        "fs.file.unsubscribe.request",
+        json!({"subscriptionId":"s"}),
+        "fs.file.unsubscribe.response",
+        json!({"subscriptionId":"s"}),
+    );
+    for version in [
+        ready,
+        missing.clone(),
+        json!({"status":"error","cwd":"/","path":"a","error":"failed"}),
+    ] {
+        let update =
+            json!({"type":"fs.file.update","payload":{"subscriptionId":"s","version":version}});
+        assert!(correlated_response_identity(&session(update.clone())).is_none());
+        assert!(matches!(
+            assert_outbound_roundtrip(update),
+            SessionOutboundMessage::FsFileUpdate { .. }
+        ));
+    }
+    for (encoding, result) in [
+        (
+            "utf-8",
+            json!({"status":"written","modifiedAt":"t","size":1}),
+        ),
+        ("base64", json!({"status":"conflict","version":missing})),
+        ("utf-8", json!({"status":"error","error":"failed"})),
+    ] {
+        check_rpc(
+            "fs.file.write.request",
+            json!({"cwd":"/","path":"a","content":"","contentEncoding":encoding,"expectedModifiedAt":"t"}),
+            "fs.file.write.response",
+            json!({"result":result}),
+        );
+    }
+    let path = json!({"cwd":"/","path":"a"});
+    check_rpc(
+        "fs.entry.create.request",
+        json!({"cwd":"/","parentPath":".","name":"a","kind":"file"}),
+        "fs.entry.create.response",
+        json!({"cwd":"/","parentPath":".","path":null,"success":false,"error":"exists"}),
+    );
+    check_rpc(
+        "fs.entry.rename.request",
+        json!({"cwd":"/","path":"a","name":"b"}),
+        "fs.entry.rename.response",
+        json!({"cwd":"/","path":"a","renamedPath":"b","success":true,"error":null}),
+    );
+    check_rpc(
+        "fs.entry.duplicate.request",
+        path.clone(),
+        "fs.entry.duplicate.response",
+        json!({"cwd":"/","path":"a","duplicatedPath":null,"success":false,"error":"failed"}),
+    );
+    check_rpc(
+        "fs.entry.delete.request",
+        path.clone(),
+        "fs.entry.delete.response",
+        json!({"cwd":"/","path":"a","success":true,"error":null}),
+    );
+    check_rpc(
+        "file_download_token_request",
+        path,
+        "file_download_token_response",
+        json!({"cwd":"/","path":"a","token":null,"fileName":null,"mimeType":null,"size":null,"error":"failed"}),
+    );
+}
+
+#[test]
+fn schedule_rpcs_and_patches_roundtrip() {
+    let agent = "00000000-0000-4000-8000-000000000001";
+    let new_agent = json!({"type":"new-agent","config":{"provider":"custom","cwd":"/","title":null,
+        "providerOptions":{"nested":[1]},"featureValues":{"enabled":true},"mcpServers":{"x":{}},"future":1}});
+    let cadence = json!({"type":"every","everyMs":1000});
+    let summary = json!({"id":"s","name":null,"prompt":"p","cadence":cadence,"target":new_agent,
+        "status":"active","createdAt":"t","updatedAt":"t","nextRunAt":null,"lastRunAt":null,
+        "pausedAt":null,"expiresAt":null,"maxRuns":null,"future":{"x":1}});
+    let runs = json!([{"id":"r","scheduledFor":"t","startedAt":"t","endedAt":null,
+        "status":"running","agentId":null,"workspaceId":null,"output":null,"error":null}]);
+    let mut stored = summary.clone();
+    stored["runs"] = runs.clone();
+    let record: StoredSchedule = serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(json!(record.summary()), summary);
+    assert_eq!(json!(ScheduleSummary::from(record)), summary);
+    let id = json!({"scheduleId":"s"});
+    check_rpc(
+        "schedule/list",
+        json!({}),
+        "schedule/list/response",
+        json!({"schedules":[summary],"error":null}),
+    );
+    for target in [
+        new_agent,
+        json!({"type":"self","agentId":agent}),
+        json!({"type":"agent","agentId":agent}),
+    ] {
+        check_rpc(
+            "schedule/create",
+            json!({"prompt":"p","cadence":cadence,"target":target}),
+            "schedule/create/response",
+            json!({"schedule":summary,"error":null}),
+        );
+    }
+    check_rpc(
+        "schedule/inspect",
+        id.clone(),
+        "schedule/inspect/response",
+        json!({"schedule":stored,"error":null}),
+    );
+    check_rpc(
+        "schedule/logs",
+        id.clone(),
+        "schedule/logs/response",
+        json!({"runs":runs,"error":null}),
+    );
+    check_rpc(
+        "schedule/pause",
+        id.clone(),
+        "schedule/pause/response",
+        json!({"schedule":null,"error":"missing"}),
+    );
+    check_rpc(
+        "schedule/resume",
+        id.clone(),
+        "schedule/resume/response",
+        json!({"schedule":summary,"error":null}),
+    );
+    check_rpc(
+        "schedule/delete",
+        id.clone(),
+        "schedule/delete/response",
+        json!({"scheduleId":"s","error":null}),
+    );
+    stored["target"] = json!({"type":"agent","agentId":agent});
+    check_rpc(
+        "schedule/run-once",
+        id,
+        "schedule/run-once/response",
+        json!({"schedule":stored,"error":null}),
+    );
+    for patch in [
+        json!({"scheduleId":"s","name":null,"maxRuns":null,"expiresAt":null,"newAgentConfig":{"model":null,"modeId":null,"thinkingOptionId":null}}),
+        json!({"scheduleId":"s","name":"n","maxRuns":2,"cadence":{"type":"cron","expression":"0 * * * *"},"newAgentConfig":{"model":"m"}}),
+    ] {
+        check_rpc(
+            "schedule/update",
+            patch,
+            "schedule/update/response",
+            json!({"schedule":stored,"error":null}),
+        );
+    }
+    assert!(
+        serde_json::from_value::<ScheduleListResponsePayload>(
+            json!({"requestId":"r","schedules":[]})
+        )
+        .is_err()
+    );
 }
