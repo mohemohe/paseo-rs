@@ -196,7 +196,9 @@ impl State {
         if !self.layout.explicit
             && let Some(last) = &store.saved.last_workspace
             && last.server_key == *server
-            && self.workspace_tabs.contains_key(&last.workspace_id)
+            && self.workspaces.iter().any(|w| {
+                w.id == last.workspace_id && (self.sidebar_layout.show_background || !w.background)
+            })
         {
             self.selected_workspace = last.workspace_id.clone();
         }

@@ -40,9 +40,9 @@ pub(crate) fn snapshot(state: &State) -> Option<Snapshot> {
     }
     Some(Snapshot(
         state
-            .workspaces
-            .iter()
+            .visible_workspaces()
             .flat_map(|w| &w.agents)
+            .filter(|a| state.sidebar_layout.show_background || !a.background)
             .map(|a| (a.id.clone(), AgentSnapshot::from(a)))
             .collect(),
     ))
@@ -87,8 +87,11 @@ impl Snapshot {
     fn deliver(self, state: &State, mut sink: impl FnMut(&str, &str)) {
         let flags = &state.settings.notifications.events;
         let mut previous = self.0;
-        for workspace in &state.workspaces {
+        for workspace in state.visible_workspaces() {
             for agent in &workspace.agents {
+                if agent.background && !state.sidebar_layout.show_background {
+                    continue;
+                }
                 // Initial directory hydration is not a transition.
                 let Some(before) = previous.remove(&agent.id) else {
                     continue;
@@ -179,6 +182,20 @@ mod tests {
             transitions(&AgentSnapshot::from(&agent), &agent).next(),
             None
         );
+    }
+
+    #[test]
+    fn background_workspaces_only_contribute_notifications_when_shown() {
+        let mut state = State::default();
+        state.live_mode = true;
+        state.settings.notifications.enabled = true;
+        state.workspaces[0].background = true;
+        let id = state.workspaces[0].agents[0].id.clone();
+        set_focused(false);
+        assert!(!snapshot(&state).unwrap().0.contains_key(&id));
+        state.sidebar_layout.show_background = true;
+        assert!(snapshot(&state).unwrap().0.contains_key(&id));
+        set_focused(true);
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.editors.clear();
     state.preferred_editor = None;
     let options = BridgeOptions::default();
+    state.support.home = options.home.clone();
     let home = options.home.clone();
     state.editor_detection = Some(background(move || editors::detect_editors(&home)));
     let path = PreferenceStore::default_path(&options.home);
@@ -89,6 +90,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => break,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 const STOPPED: &str = "daemon bridge stopped unexpectedly";
+                state.support.disconnected();
                 state.connection = ConnectionStatus::Disconnected {
                     reason: STOPPED.to_owned(),
                 };
@@ -131,7 +133,31 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
             }
-            BridgeEvent::ServerInfo(info) => crate::state::apply_server_info(state, info),
+            BridgeEvent::ServerInfo(info) => {
+                state.support.connected(&info);
+                crate::state::apply_server_info(state, info);
+                // The sheet may have opened during the initial handshake or a reconnect.
+                if state.support.dialog == Some(crate::diagnostics::Dialog::Diagnostics) {
+                    crate::diagnostics::collect(state);
+                }
+            }
+            BridgeEvent::ActivityLog { server_id, payload } => {
+                state.support.activity(&server_id, *payload);
+            }
+            BridgeEvent::DiagnosticsLatency {
+                server_id,
+                request_id,
+                result,
+            } => {
+                state.support.latency(&server_id, &request_id, result);
+            }
+            BridgeEvent::DiagnosticsReport {
+                server_id,
+                request_id,
+                result,
+            } => {
+                state.support.report(&server_id, &request_id, result);
+            }
             BridgeEvent::DaemonRestart(result) => {
                 // An acknowledgement alone does not prove that the daemon came back.
                 if matches!(state.daemon_action, DaemonAction::Restarting(_)) {
@@ -177,6 +203,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
+                    state.support.disconnected();
                     state.confirm_restart = false;
                 }
                 if connected {

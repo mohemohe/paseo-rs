@@ -1,7 +1,6 @@
 //! Desktop shortcut dispatch, shared by root preview and the application fallback.
 use crate::{
     State, sidebar_actions,
-    sidebar_model::{group_visibility, sidebar_groups},
     state::{self, ActiveTab, Page, ShellMenu, WorkspaceTab},
     workspace_switcher,
 };
@@ -9,24 +8,9 @@ use rune::{Chord, Key, KeyEvent, Tx};
 use std::sync::LazyLock;
 
 pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
-    let groups = sidebar_groups(&state.workspaces, &state.projects);
-    let pinned = (sidebar_actions::PINNED_GROUP, true, &groups.pinned);
-    std::iter::once(pinned)
-        .chain(
-            groups
-                .projects
-                .iter()
-                .map(|g| (g.key.as_str(), false, &g.workspaces)),
-        )
-        .flat_map(|(key, pinned, rows)| {
-            let group = group_visibility(
-                rows,
-                pinned,
-                state.expanded_groups.contains(key),
-                &state.selected_workspace,
-            );
-            group.leading.into_iter().chain(group.visible)
-        })
+    crate::sidebar_layout::blocks(state)
+        .into_iter()
+        .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
         .map(|w| w.id.clone())
         .collect()
 }
@@ -63,6 +47,13 @@ enum Action {
     Find,
 }
 
+// These commands are dispatched by lib.rs only after focused controls decline them.
+pub(crate) const COMMAND_CENTER: char = 'k';
+pub(crate) const SIDEBAR: char = 'b';
+pub(crate) const NEW_WORKSPACE: char = 'n';
+pub(crate) const COMPOSER: char = 'l';
+const INDEX_KEYS: usize = 9;
+
 use Action::*;
 static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
     let mut bindings = [
@@ -85,12 +76,73 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
     .into_iter()
     .map(|(spec, action)| (Chord::parse(spec).unwrap(), action))
     .collect::<Vec<_>>();
-    for n in 1..=9 {
+    for n in 1..=INDEX_KEYS {
         bindings.push((Chord::parse(&format!("mod+{n}")).unwrap(), Workspace(n - 1)));
         bindings.push((Chord::parse(&format!("mod+alt+{n}")).unwrap(), Tab(n - 1)));
     }
     bindings
 });
+
+/// Use the same platform-specific labels as Rune menus. Group by upstream
+/// core-actions/internal/sections.ts and collapse the two indexed shortcuts.
+pub(crate) fn help_rows() -> Vec<(&'static str, &'static str, String)> {
+    const GENERAL: &str = "一般";
+    const WORKSPACES: &str = "プロジェクト＆ワークスペース";
+    const TABS: &str = "タブ＆ペイン";
+    const LAYOUT: &str = "レイアウト";
+    const INPUT: &str = "エージェント入力";
+    let primary = |key| Chord::parse(&format!("mod+{key}")).unwrap().label();
+    let mut rows = vec![
+        (
+            GENERAL,
+            "コマンドセンターを切り替え",
+            primary(COMMAND_CENTER),
+        ),
+        (WORKSPACES, "新しいワークスペース", primary(NEW_WORKSPACE)),
+        (
+            WORKSPACES,
+            "ワークスペースをアーカイブ",
+            Chord::parse("mod+shift+backspace").unwrap().label(),
+        ),
+        (WORKSPACES, "アーカイブを取り消す", primary('z')),
+        (LAYOUT, "左サイドバーを切り替え", primary(SIDEBAR)),
+        (INPUT, "メッセージ入力にフォーカス", primary(COMPOSER)),
+        (
+            INPUT,
+            "エージェントを中断",
+            Chord::parse("escape").unwrap().label(),
+        ),
+    ];
+    for (chord, action) in BINDINGS.iter() {
+        let (section, label) = match action {
+            Settings => (GENERAL, "設定を切り替え"),
+            Theme => (GENERAL, "テーマを順に切り替え"),
+            Project => (WORKSPACES, "プロジェクトを開く"),
+            Switch(false) => (WORKSPACES, "最近のワークスペースを切り替え"),
+            Switch(true) => (WORKSPACES, "最近のワークスペースを切り替え（逆順）"),
+            Workspace(0) => (WORKSPACES, "ワークスペースにジャンプ"),
+            Adjacent(true) => (WORKSPACES, "前のワークスペース"),
+            Adjacent(false) => (WORKSPACES, "次のワークスペース"),
+            Pin => (WORKSPACES, "ピン留めを切り替え"),
+            NewTab => (TABS, "新しいタブ"),
+            Draft => (TABS, "新しいエージェント"),
+            Close => (TABS, "現在のタブを閉じる"),
+            Tab(0) => (TABS, "タブにジャンプ"),
+            Workspace(_) | Tab(_) => continue,
+            AdjacentTab(delta) if *delta < 0 => (TABS, "前のタブ"),
+            AdjacentTab(_) => (TABS, "次のタブ"),
+            Focus => (LAYOUT, "フォーカスモードを切り替え"),
+        };
+        let mut keys = chord.label();
+        if matches!(action, Workspace(_) | Tab(_)) {
+            keys.push_str(&format!("–{INDEX_KEYS}"));
+        }
+        rows.push((section, label, keys));
+    }
+    let sections = [GENERAL, WORKSPACES, TABS, LAYOUT, INPUT];
+    rows.sort_by_key(|(section, _, _)| sections.iter().position(|s| s == section));
+    rows
+}
 
 pub(crate) fn tab_confirming(tx: &Tx) -> bool {
     // Rune traps focus in the mounted tab archive dialog.
@@ -98,7 +150,8 @@ pub(crate) fn tab_confirming(tx: &Tx) -> bool {
 }
 
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.command_center.is_some()
+    if state.support.dialog.is_some()
+        || state.command_center.is_some()
         || state.commit_dialog.is_some()
         || tab_confirming(tx)
         || tx.focus_within("tab-rename-dialog-layer")
@@ -188,4 +241,49 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_includes_sidebar_archive_and_undo() {
+        let rows = help_rows();
+        for (label, spec) in [
+            ("ワークスペースをアーカイブ", "mod+shift+backspace"),
+            ("アーカイブを取り消す", "mod+z"),
+        ] {
+            assert!(rows.contains(&(
+                "プロジェクト＆ワークスペース",
+                label,
+                Chord::parse(spec).unwrap().label()
+            )));
+        }
+    }
+
+    #[test]
+    fn help_includes_dispatch_chords_and_groups_numbered_bindings() {
+        let rows = help_rows();
+        for (chord, action) in BINDINGS.iter() {
+            let keys = match action {
+                Workspace(0) | Tab(0) => format!("{}–{INDEX_KEYS}", chord.label()),
+                Workspace(_) | Tab(_) => continue,
+                _ => chord.label(),
+            };
+            assert!(rows.iter().any(|row| row.2 == keys), "{keys}");
+        }
+        let mut sections = rows.iter().map(|row| row.0).collect::<Vec<_>>();
+        sections.dedup();
+        assert_eq!(
+            sections,
+            [
+                "一般",
+                "プロジェクト＆ワークスペース",
+                "タブ＆ペイン",
+                "レイアウト",
+                "エージェント入力"
+            ]
+        );
+    }
 }

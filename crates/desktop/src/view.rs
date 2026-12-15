@@ -8,6 +8,7 @@
 
 mod command_center;
 mod composer;
+mod diagnostics;
 mod header_actions;
 mod history;
 mod onboarding;
@@ -64,7 +65,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     let body = match state.page {
         Page::Workspace | Page::History => {
-            let sidebar = (state.sidebar_open && !state.focus_mode())
+            let sidebar = state
+                .sidebar_visible()
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
             let content = if state.page == Page::History {
                 let history = history::history_pane(state, t, chrome);
@@ -89,15 +91,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         Page::Settings => settings::settings_page(state, t, chrome, system_dark, &kit, &mut layer),
     };
-    if state.page != Page::Settings {
-        command_center::command_center(state, t, &kit, &mut layer);
-    }
+    command_center::command_center(state, t, &kit, &mut layer);
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
     layer.extend(crate::workspace_switcher::hud(state, t));
     onboarding::overlay(state, t, &kit, &mut layer);
     crate::commit::overlay(state, t, &kit, &mut layer);
+    diagnostics::overlay(state, t, &kit, &mut layer);
     let root = col()
         .key("paseo-root")
+        .on_layout_tx(|state: &mut State, [_, _, width, _], tx| {
+            if !crate::sidebar_archive::clear_hidden_selection(state, width) {
+                tx.live_only();
+            }
+        })
         .on_mount(|state: &mut State, tx| {
             apply_mono_font(state, tx);
             // Only the applied-family marker changed. Rune invalidates text layouts

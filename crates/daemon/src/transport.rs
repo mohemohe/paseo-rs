@@ -449,6 +449,7 @@ async fn start_daemon_with_options(
     let service_home = home.clone();
     let startup = tokio::task::spawn_blocking(move || {
         let services = DaemonServices::new(
+            local_addr,
             service_home,
             integrations,
             skills_home,
@@ -901,6 +902,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("daemonDiagnostics".to_owned(), Value::Bool(true)),
             ("agentDetach".to_owned(), Value::Bool(true)),
             ("providerSubagents".to_owned(), Value::Bool(true)),
             ("providerSubagentNesting".to_owned(), Value::Bool(true)),
@@ -1104,7 +1106,7 @@ async fn run_connection(
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
         receipt: 0,
-        helloed: false,
+        client: None,
         request_tasks: JoinSet::new(),
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
     };
@@ -1137,7 +1139,7 @@ async fn run_connection(
             {
                 connection.uploads.prune_stale().await;
             }
-            _ = time::sleep_until(hello_deadline), if !connection.helloed => {
+            _ = time::sleep_until(hello_deadline), if connection.client.is_none() => {
                 send_close(&outbound, WS_CLOSE_HELLO_TIMEOUT, "Hello timeout").await;
                 break;
             }
@@ -1161,7 +1163,7 @@ async fn run_connection(
                     Some(Ok(Message::Ping(_))) => {}
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(bytes))) => {
-                        if connection.helloed
+                        if connection.client.is_some()
                             && !handle_binary_message(&bytes, &ctx, &mut connection.uploads).await
                         {
                             break;
@@ -1308,7 +1310,7 @@ fn is_message_too_long(error: &WsError) -> bool {
 /// The per-connection state the reader loop owns.
 struct ConnectionState {
     receipt: u64,
-    helloed: bool,
+    client: Option<Arc<()>>,
     request_tasks: JoinSet<()>,
     uploads: ConnectionUploads,
 }
@@ -1330,7 +1332,7 @@ async fn handle_text_message(
             session_permissions,
             ..
         }) => {
-            if connection.helloed {
+            if connection.client.is_some() {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello").await;
                 return false;
             }
@@ -1367,7 +1369,7 @@ async fn handle_text_message(
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 return false;
             }
-            connection.helloed = true;
+            connection.client = Some(Arc::clone(&services.clients));
             ctx.set_client_id(client_id.as_str().to_owned());
             ctx.set_owned_subscriptions(
                 capabilities
@@ -1395,7 +1397,7 @@ async fn handle_text_message(
             true
         }
         Ok(WSInboundMessage::Ping) => {
-            if !connection.helloed {
+            if connection.client.is_none() {
                 send_close(
                     outbound,
                     WS_CLOSE_INVALID_HELLO,
@@ -1407,7 +1409,7 @@ async fn handle_text_message(
             send_outbound(outbound, &WSOutboundMessage::Pong).await
         }
         Ok(WSInboundMessage::RecordingState { .. }) => {
-            if !connection.helloed {
+            if connection.client.is_none() {
                 send_close(
                     outbound,
                     WS_CLOSE_INVALID_HELLO,
@@ -1419,7 +1421,7 @@ async fn handle_text_message(
             true
         }
         Ok(WSInboundMessage::Session { message }) => {
-            if !connection.helloed {
+            if connection.client.is_none() {
                 send_close(
                     outbound,
                     WS_CLOSE_INVALID_HELLO,
@@ -1457,7 +1459,7 @@ async fn handle_text_message(
             true
         }
         Err(error) => {
-            if !connection.helloed {
+            if connection.client.is_none() {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 false
             } else {

@@ -92,7 +92,7 @@ const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
 /// Session events the desktop renders, owned through
 /// `session.events.set_subscription.request` (a subset of upstream's
 /// `session-context.tsx` set). A modern daemon delivers them only through it.
-const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 6] = [
+const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 7] = [
     // Upstream's directory sync observes `project.update` (renames, adds and removals of
     // projects, including those without workspaces).
     SessionEventSubscription::ProjectUpdate,
@@ -101,6 +101,7 @@ const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 6] = [
     SessionEventSubscription::AgentPermissionResolved,
     SessionEventSubscription::AgentAttentionRequired,
     SessionEventSubscription::StatusUsageReportChanged,
+    SessionEventSubscription::ActivityLog,
 ];
 /// How often the footer's usage is read again (upstream `USAGE_POLL_INTERVAL_MS`).
 const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -162,6 +163,7 @@ pub struct HistoryQuery {
     pub request_id: String,
     pub search: Option<String>,
     pub cursor: Option<String>,
+    pub archived_only: bool,
     pub workspace_id: Option<String>,
 }
 
@@ -172,7 +174,175 @@ impl HistoryQuery {
             request_id: paseo_client::new_request_id(),
             search: (!search.is_empty()).then(|| search.to_owned()),
             cursor,
+            archived_only: workspace_id.is_some(),
             workspace_id,
+        }
+    }
+}
+
+pub(crate) const FILE_SEARCH_PREFIX: &str = "desktop-file-search-";
+
+// The session only needs the latest palette query. A single reply slot
+// bounds storage and keeps older responses from completing newer searches.
+struct FileSearch {
+    request_id: String,
+    reply: ProjectReply<Result<Vec<String>, String>>,
+    deadline: time::Instant,
+}
+
+impl FileSearch {
+    fn response(
+        &self,
+        message: &Result<SessionOutboundMessage, paseo_client::ClientError>,
+    ) -> Option<Result<Vec<String>, String>> {
+        match message {
+            Ok(SessionOutboundMessage::DirectorySuggestionsResponse { payload })
+                if payload.request_id == self.request_id =>
+            {
+                if let Some(error) = &payload.error.0 {
+                    return Some(Err(error.clone()));
+                }
+                Some(Ok(payload
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind == paseo_protocol::DirectorySuggestionKind::File)
+                    .map(|entry| entry.path.clone())
+                    .collect()))
+            }
+            Err(
+                paseo_client::ClientError::Rpc {
+                    request_id,
+                    message,
+                    ..
+                }
+                | paseo_client::ClientError::InvalidResponse {
+                    request_id,
+                    message,
+                    ..
+                },
+            ) if *request_id == self.request_id => Some(Err(message.clone())),
+            _ => None,
+        }
+    }
+}
+
+// Upstream's liveness timeout and collectDiagnostics' default session RPC timeout.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One probe per socket. Retry replaces both pending requests, so a late pong
+/// or report can never satisfy the new run. Only the report uses the UI id.
+struct DiagnosticsProbe {
+    server_id: String,
+    request_id: String,
+    ping_id: String,
+    started: time::Instant,
+    ping_pending: bool,
+    report_pending: bool,
+}
+
+impl DiagnosticsProbe {
+    fn start(
+        server_id: String,
+        request_id: String,
+        supported: bool,
+    ) -> (Self, Vec<SessionInboundMessage>) {
+        let ping_id = format!("{request_id}-ping");
+        let mut messages = vec![SessionInboundMessage::Ping {
+            request_id: ping_id.clone(),
+            client_sent_at: None,
+        }];
+        if supported {
+            messages.push(SessionInboundMessage::Diagnostics {
+                request_id: request_id.clone(),
+            });
+        }
+        (
+            Self {
+                server_id,
+                request_id,
+                ping_id,
+                started: time::Instant::now(),
+                ping_pending: true,
+                report_pending: supported,
+            },
+            messages,
+        )
+    }
+
+    fn latency(&mut self, result: Result<Duration, String>) -> BridgeEvent {
+        self.ping_pending = false;
+        BridgeEvent::DiagnosticsLatency {
+            server_id: self.server_id.clone(),
+            request_id: self.request_id.clone(),
+            result,
+        }
+    }
+
+    fn report(&mut self, result: Result<String, String>) -> BridgeEvent {
+        self.report_pending = false;
+        BridgeEvent::DiagnosticsReport {
+            server_id: self.server_id.clone(),
+            request_id: self.request_id.clone(),
+            result,
+        }
+    }
+
+    fn expire(&mut self, elapsed: Duration) -> Option<BridgeEvent> {
+        if self.ping_pending && elapsed >= PING_TIMEOUT {
+            return Some(self.latency(Err("timed out".into())));
+        }
+        if self.report_pending && elapsed >= DIAGNOSTICS_TIMEOUT {
+            return Some(self.report(Err("timed out".into())));
+        }
+        None
+    }
+
+    fn response(
+        &mut self,
+        message: &Result<SessionOutboundMessage, paseo_client::ClientError>,
+    ) -> Option<BridgeEvent> {
+        let elapsed = self.started.elapsed();
+        match message {
+            Ok(SessionOutboundMessage::Pong { payload })
+                if self.ping_pending && payload.request_id == self.ping_id =>
+            {
+                Some(self.latency(if elapsed < PING_TIMEOUT {
+                    Ok(elapsed)
+                } else {
+                    Err("timed out".into())
+                }))
+            }
+            Ok(SessionOutboundMessage::DiagnosticsResponse { payload })
+                if self.report_pending && payload.request_id == self.request_id =>
+            {
+                Some(self.report(if elapsed < DIAGNOSTICS_TIMEOUT {
+                    Ok(payload.diagnostic.clone())
+                } else {
+                    Err("timed out".into())
+                }))
+            }
+            Err(
+                paseo_client::ClientError::Rpc {
+                    request_id,
+                    message,
+                    ..
+                }
+                | paseo_client::ClientError::InvalidResponse {
+                    request_id,
+                    message,
+                    ..
+                },
+            ) => {
+                if self.ping_pending && *request_id == self.ping_id {
+                    Some(self.latency(Err(message.clone())))
+                } else if self.report_pending && *request_id == self.request_id {
+                    Some(self.report(Err(message.clone())))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 }
@@ -180,6 +350,11 @@ impl HistoryQuery {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    CollectDiagnostics {
+        server_id: String,
+        request_id: String,
+        supported: bool,
+    },
     Track(TrackCommand),
     ArchiveAgents(Vec<String>),
     RenameAgent {
@@ -296,6 +471,12 @@ pub enum BridgeCommand {
     },
     /// Read the agent history, archived agents included.
     FetchHistory,
+    SearchFiles {
+        request_id: String,
+        cwd: String,
+        query: String,
+        reply: ProjectReply<Result<Vec<String>, String>>,
+    },
     /// A correlated page or workspace archive read.
     FetchHistoryPage(HistoryQuery),
     RefreshHistoryAgent {
@@ -467,6 +648,8 @@ impl std::fmt::Debug for BridgeCommand {
             Self::UpdateDaemon { .. } => formatter.write_str("UpdateDaemon"),
             Self::FetchHostProviders => formatter.write_str("FetchHostProviders"),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
+            Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
+            Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
             Self::FetchHistory | Self::FetchHistoryPage(_) => formatter.write_str("FetchHistory"),
             Self::RefreshUsage { force } => formatter
                 .debug_struct("RefreshUsage")
@@ -563,6 +746,20 @@ pub enum BridgeEvent {
     DaemonUpdate(Result<String, String>),
     HostProviders(Result<Vec<crate::state::HostProviderView>, String>),
     ServerInfo(crate::state::ServerInfoView),
+    ActivityLog {
+        server_id: String,
+        payload: Box<paseo_protocol::session::ActivityLogPayload>,
+    },
+    DiagnosticsLatency {
+        server_id: String,
+        request_id: String,
+        result: Result<Duration, String>,
+    },
+    DiagnosticsReport {
+        server_id: String,
+        request_id: String,
+        result: Result<String, String>,
+    },
     /// Full workspace/agent directory projection. Consumers replace, rather than patch, their
     /// navigation model so bootstrap and upsert ordering cannot diverge.
     Directory {
@@ -1888,6 +2085,7 @@ pub(crate) struct PluginRpcControlRequest {
 enum ControlEvent {
     /// The composer connection was lost: the bridge reconnects, as for the events connection.
     ComposerClosed,
+    ControlClosed,
     PluginCatalogLoaded {
         plugins: Vec<PluginCatalogEntry>,
     },
@@ -2110,6 +2308,12 @@ struct ComposerConnector {
 }
 
 impl ComposerConnector {
+    async fn connect_composer(&self) -> Result<DaemonClient, paseo_client::ClientError> {
+        let mut client = self.connect().await?;
+        subscribe_command_activity(&mut client).await?;
+        Ok(client)
+    }
+
     async fn connect(&self) -> Result<DaemonClient, paseo_client::ClientError> {
         DaemonClient::connect(
             &self.endpoint,
@@ -2684,6 +2888,12 @@ fn drain_disconnected_commands(
                 };
                 emit(events, waker, event);
             }
+            // ConnectionChanged already cancelled any in-flight probe in the UI.
+            Ok(BridgeCommand::CollectDiagnostics { .. }) => {}
+            Ok(BridgeCommand::SearchFiles { reply, .. }) => {
+                reply.send(Err("ホストが接続されていません".into()));
+                waker();
+            }
             Ok(BridgeCommand::WorkspaceAction(action)) => {
                 let _ = emit(
                     events,
@@ -2875,8 +3085,13 @@ async fn establish_session(
     let (events_connection, control_connection, composer_connection) =
         tokio::join!(events_connection, control_connection, composer_connection);
     let mut events_client = events_connection.map_err(ConnectFailure::client)?;
-    let control_client = control_connection.map_err(ConnectFailure::client)?;
-    let composer_client = composer_connection.map_err(ConnectFailure::client)?;
+    let mut control_client = control_connection.map_err(ConnectFailure::client)?;
+    let mut composer_client = composer_connection.map_err(ConnectFailure::client)?;
+    tokio::try_join!(
+        subscribe_command_activity(&mut control_client),
+        subscribe_command_activity(&mut composer_client),
+    )
+    .map_err(ConnectFailure::client)?;
 
     let directory = send_subscriptions(&mut events_client)
         .await
@@ -2924,7 +3139,7 @@ async fn send_subscription(
     let message = match kind {
         DirectoryKind::Workspaces => {
             SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
-                include_background: None,
+                include_background: client.supports_background_workspaces().then_some(true),
                 request_id,
                 filter: None,
                 sort: None,
@@ -2937,7 +3152,7 @@ async fn send_subscription(
             SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
                 request_id,
                 scope: None,
-                include_background: None,
+                include_background: client.supports_background_workspaces().then_some(true),
                 filter: None,
                 order: None,
                 sort: None,
@@ -3103,6 +3318,8 @@ async fn run_connected(
     let mut older_reads = HashMap::<String, OlderRequest>::new();
     let mut live = LiveSubscriptions::for_client(&events_client);
     let mut sidebar = SidebarRequests::default();
+    let mut file_search: Option<FileSearch> = None;
+    let mut diagnostics: Option<DiagnosticsProbe> = None;
     let mut track_requests = tracks::Requests::default();
     let usage_supported = usage_reports && events_client.supports_usage_reports();
     sidebar.legacy_usage = usage_supported && !events_client.supports_usage_sources();
@@ -3125,6 +3342,7 @@ async fn run_connected(
             .and_then(serde_json::Value::as_bool)
             == Some(true)
     };
+    let diagnostics_supported = supports("daemonDiagnostics");
     let agent_history_search = supports("agentHistorySearch");
     let archived_agents_filter = supports("archivedAgentsFilter");
     directory.server_id = events_client.server_info().server_id.as_str().to_owned();
@@ -3227,6 +3445,19 @@ async fn run_connected(
             }
             _ = cache.daemon.restart_requested() => break 'connected LoopExit::RestartOwned,
             message = events_client.next_session_message() => {
+                if let Some(result) = file_search.as_ref().and_then(|search| search.response(&message))
+                    && let Some(search) = file_search.take()
+                {
+                    search.reply.send(result);
+                    waker();
+                    continue 'connected;
+                }
+                if let Some(event) = diagnostics.as_mut().and_then(|probe| probe.response(&message)) {
+                    if !emit(events, waker, event) {
+                        break 'connected LoopExit::Shutdown;
+                    }
+                    continue 'connected;
+                }
                 match message {
                     Ok(message) => {
                         let actions = match live.observe(&message) {
@@ -3350,6 +3581,12 @@ async fn run_connected(
                             )));
                         }
                     }
+                    // A retry or timeout may have retired the request. A late
+                    // error belongs to the retired probe or file search.
+                    Err(paseo_client::ClientError::Rpc { ref request_id, .. }
+                        | paseo_client::ClientError::InvalidResponse { ref request_id, .. })
+                        if request_id.starts_with(crate::diagnostics::REQUEST_PREFIX)
+                            || request_id.starts_with(FILE_SEARCH_PREFIX) => {}
                     Err(ref error) if sidebar.reject_project_remove(error) => {}
                     Err(error) => match track_requests.rejection(error).or_else(|error| sidebar_rejection(&mut sidebar, error)) {
                         Ok(event) => {
@@ -3729,6 +3966,11 @@ async fn run_connected(
                             break 'connected LoopExit::Shutdown;
                         }
                     }
+                    Some(ControlEvent::ControlClosed) => {
+                        break 'connected LoopExit::Disconnected(
+                            "the daemon closed the control connection".to_owned(),
+                        );
+                    }
                     Some(ControlEvent::ComposerClosed) => {
                         break 'connected LoopExit::Disconnected(
                             "the daemon closed the composer connection".to_owned(),
@@ -3750,6 +3992,21 @@ async fn run_connected(
                 }
             }
             _ = command_tick.tick() => {
+                if let Some(probe) = diagnostics.as_mut() {
+                    let elapsed = probe.started.elapsed();
+                    while let Some(event) = probe.expire(elapsed) {
+                        if !emit(events, waker, event) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    if !probe.ping_pending && !probe.report_pending {
+                        diagnostics = None;
+                    }
+                }
+                if let Some(search) = file_search.take_if(|search| time::Instant::now() >= search.deadline) {
+                    search.reply.send(Err("ファイル検索がタイムアウトしました".into()));
+                    waker();
+                }
                 for event in track_requests.expire(time::Instant::now()) {
                     if !emit(events, waker, BridgeEvent::Track(event)) {
                         break 'connected LoopExit::Shutdown;
@@ -4188,6 +4445,51 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
+                        Ok(BridgeCommand::CollectDiagnostics { server_id, request_id, supported }) => {
+                            let (mut probe, messages) = DiagnosticsProbe::start(
+                                server_id, request_id, supported && diagnostics_supported,
+                            );
+                            // The connection may have changed while the command was queued.
+                            if probe.server_id != directory.server_id {
+                                let _ = emit(events, waker, probe.latency(Err("オフライン".into())));
+                                if supported {
+                                    let _ = emit(events, waker, probe.report(Err("オフライン".into())));
+                                }
+                                continue;
+                            }
+                            if supported && !diagnostics_supported {
+                                let _ = emit(events, waker, probe.report(Err(
+                                    "このホストではサポートされていません".into(),
+                                )));
+                            }
+                            diagnostics = Some(probe);
+                            for message in messages {
+                                if let Err(error) = events_client.send(message).await {
+                                    break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                }
+                            }
+                        }
+                        Ok(BridgeCommand::SearchFiles { request_id, cwd, query, reply }) => {
+                            let message = SessionInboundMessage::DirectorySuggestions(Box::new(
+                                paseo_protocol::DirectorySuggestionsRequestPayload {
+                                    request_id: request_id.clone(),
+                                    cwd: Some(cwd),
+                                    query,
+                                    include_files: Some(true),
+                                    include_directories: Some(false),
+                                    limit: Some(100),
+                                    match_mode: None,
+                                },
+                            ));
+                            file_search = Some(FileSearch {
+                                request_id,
+                                reply,
+                                deadline: time::Instant::now() + Duration::from_secs(10),
+                            });
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
                         Ok(command @ (BridgeCommand::FetchHistory | BridgeCommand::FetchHistoryPage(_))) => {
                             let query = if let BridgeCommand::FetchHistoryPage(query) = command {
                                 query
@@ -4256,6 +4558,10 @@ async fn run_connected(
         }
     };
 
+    if let Some(search) = file_search {
+        search.reply.send(Err("ホストとの接続が切れました".into()));
+        waker();
+    }
     if let Some(labels) = sidebar.labels {
         if let Some(release) = labels.release() {
             // Lost transports implicitly release. On a clean exit explicitly relinquish
@@ -4570,6 +4876,65 @@ fn request_agent_fetch(
     *requested_agent = Some((agent_id, generation));
 }
 
+// Activity errors are delivered to the originating session. Each command socket
+// has exactly one event subscription, lasting for the lifetime of that socket.
+async fn subscribe_command_activity(
+    client: &mut DaemonClient,
+) -> Result<(), paseo_client::ClientError> {
+    // Wait for registration before the first command can fail on this session.
+    client
+        .observe_events(&[SessionEventSubscription::ActivityLog], Some(false))
+        .await?;
+    Ok(())
+}
+
+fn command_activity(
+    server_id: &str,
+    message: Result<SessionOutboundMessage, paseo_client::ClientError>,
+) -> Result<Option<ControlEvent>, paseo_client::ClientError> {
+    use paseo_client::ClientError;
+    let event = match message {
+        Ok(SessionOutboundMessage::ActivityLog { payload }) => BridgeEvent::ActivityLog {
+            server_id: server_id.to_owned(),
+            payload,
+        },
+        Ok(_) => return Ok(None),
+        // Fire-and-forget requests can receive a late rejection on an idle socket.
+        Err(error @ (ClientError::Rpc { .. } | ClientError::InvalidResponse { .. })) => {
+            BridgeEvent::Error {
+                title: "Daemon request failed".to_owned(),
+                message: error.to_string(),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Some(ControlEvent::Emit(Box::new(event))))
+}
+
+// RPC reads queue intervening events, and a daemon can also send the log just
+// after its response. Poll every idle socket until it is needed for another RPC.
+// next_session_message keeps partial reads on the client across cancellation.
+async fn next_command_activity(
+    clients: &mut [DaemonClient],
+) -> Result<ControlEvent, paseo_client::ClientError> {
+    loop {
+        let (index, message) = std::future::poll_fn(|cx| {
+            for (index, client) in clients.iter_mut().enumerate() {
+                let mut read = std::pin::pin!(client.next_session_message());
+                if let std::task::Poll::Ready(message) = read.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((index, message));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        let server = clients[index].server_info().server_id.as_str();
+        if let Some(event) = command_activity(server, message)? {
+            return Ok(event);
+        }
+    }
+}
+
 /// Runs the composer's requests: in order within each lane ([`ComposerLane`]), and lanes at the
 /// same time, up to [`MAX_COMPOSER_CONNECTIONS`] requests on connections of their own (`client`
 /// first, then ones `connector` opens).
@@ -4608,6 +4973,19 @@ async fn composer_loop(
             ));
         }
         tokio::select! {
+            activity = next_command_activity(&mut idle), if commands_open && !idle.is_empty() => {
+                let Ok(event) = activity else {
+                    let _ = events.send(ControlEvent::ComposerClosed).await;
+                    return;
+                };
+                if events.send(event).await.is_err() {
+                    return;
+                }
+            }
+            // Give late frames on surplus sockets time to arrive before shrinking the pool.
+            _ = time::sleep(Duration::from_secs(1)), if idle.len() > MAX_IDLE_COMPOSER_CONNECTIONS => {
+                idle.truncate(MAX_IDLE_COMPOSER_CONNECTIONS);
+            }
             command = commands.recv(), if commands_open => {
                 let Some(command) = command else {
                     commands_open = false;
@@ -4641,9 +5019,7 @@ async fn composer_loop(
                         let _ = events.send(ControlEvent::ComposerClosed).await;
                         return;
                     }
-                    if idle.len() < MAX_IDLE_COMPOSER_CONNECTIONS {
-                        idle.push(client);
-                    }
+                    idle.push(client);
                 }
                 if queued.get(&run.lane).is_some_and(|queue| !queue.is_empty()) {
                     ready.push_back(run.lane);
@@ -4694,7 +5070,7 @@ async fn run_composer_command(
 ) -> ComposerRun {
     let mut client = match client {
         Some(client) => client,
-        None => match connector.connect().await {
+        None => match connector.connect_composer().await {
             Ok(client) => client,
             Err(error) => {
                 let message =
@@ -4831,7 +5207,23 @@ async fn control_loop(
     mut commands: tokio_mpsc::Receiver<ControlCommand>,
     events: tokio_mpsc::Sender<ControlEvent>,
 ) {
-    while let Some(command) = commands.recv().await {
+    loop {
+        let command = tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { return };
+                command
+            }
+            activity = next_command_activity(std::slice::from_mut(&mut client)) => {
+                let Ok(event) = activity else {
+                    let _ = events.send(ControlEvent::ControlClosed).await;
+                    return;
+                };
+                if events.send(event).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
         let produced: Vec<ControlEvent> = match command {
             ControlCommand::FetchPluginCatalog {
                 cached_client_bundles,
@@ -6028,9 +6420,21 @@ fn plugin_agents(directory: &DirectoryState) -> Vec<PluginAgent> {
     directory
         .agents
         .values()
-        .map(|record| PluginAgent {
-            id: record.snapshot.id.clone(),
-            workspace_id: agent_workspace_id(record, &directory.workspaces),
+        // A broader desktop subscription must not expand plugin access.
+        .filter(|record| record.snapshot.background != Some(true))
+        .filter_map(|record| {
+            let workspace_id = agent_workspace_id(record, &directory.workspaces);
+            if workspace_id
+                .as_ref()
+                .and_then(|id| directory.workspaces.get(id))
+                .is_some_and(|w| w.background == Some(true))
+            {
+                return None;
+            }
+            Some(PluginAgent {
+                id: record.snapshot.id.clone(),
+                workspace_id,
+            })
         })
         .collect()
 }
@@ -6127,6 +6531,17 @@ fn process_session_message(
                 return false;
             }
             !directory.ready() || emit_directory(directory, events, waker)
+        }
+        SessionOutboundMessage::ActivityLog { payload } => {
+            !live.routes_event(payload.subscription_id.as_ref())
+                || emit(
+                    events,
+                    waker,
+                    BridgeEvent::ActivityLog {
+                        server_id: directory.server_id.clone(),
+                        payload,
+                    },
+                )
         }
         SessionOutboundMessage::ProviderSubagentUpdate { payload } => {
             tracks::provider_update(*payload, directory, live)
@@ -6583,7 +6998,11 @@ fn emit_projects(
     let projects = project_infos(
         &directory.server_id,
         directory.projects.values(),
-        directory.workspaces.values(),
+        // Background-only projects are derived locally when their rows are shown.
+        directory
+            .workspaces
+            .values()
+            .filter(|w| w.background != Some(true)),
     );
     if directory.shown_projects.as_ref() == Some(&projects) {
         return true;
@@ -6679,6 +7098,8 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 labels: workspace.labels.clone().unwrap_or_default(),
                 archiving_at: workspace.archiving_at.clone(),
                 server_status: facts.server_status,
+                status_entered_at: workspace.status_entered_at.clone(),
+                last_user_message_at: workspace.last_user_message_at.clone(),
                 created_at: workspace.created_at.clone(),
                 activity_at: workspace.activity_at.as_option().cloned(),
                 diff_stat: facts.diff_stat,
@@ -6770,17 +7191,20 @@ fn agent_workspace_id(
     {
         return workspaces.contains_key(id).then(|| id.to_owned());
     }
-    if let Some(project) = record.project.as_ref()
-        && let Some(workspace) = workspaces
+    // A background workspace can share a checkout with a foreground one.
+    // Preserve the legacy placement for records without an explicit ID.
+    let by_cwd = |cwd: &str| {
+        workspaces
             .values()
-            .find(|workspace| workspace.workspace_directory == project.checkout.cwd)
-    {
-        return Some(workspace.id.clone());
-    }
-    workspaces
-        .values()
-        .find(|workspace| workspace.workspace_directory == record.snapshot.cwd)
-        .map(|workspace| workspace.id.clone())
+            .filter(|w| w.workspace_directory == cwd)
+            .min_by_key(|w| w.background == Some(true))
+            .map(|w| w.id.clone())
+    };
+    record
+        .project
+        .as_ref()
+        .and_then(|project| by_cwd(&project.checkout.cwd))
+        .or_else(|| by_cwd(&record.snapshot.cwd))
 }
 
 fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
@@ -8741,6 +9165,246 @@ mod sidebar_projection_tests {
     use super::*;
     use crate::sidebar_model::{CheckSummary, DiffStat, PrState, StatusBucket};
     use crate::state::WorkspaceKind;
+
+    #[test]
+    fn diagnostics_correlates_the_ping_and_report_independently() {
+        let (mut probe, messages) = DiagnosticsProbe::start("srv".into(), "new".into(), true);
+        let [
+            SessionInboundMessage::Ping {
+                request_id: ping, ..
+            },
+            SessionInboundMessage::Diagnostics { request_id },
+        ] = messages.as_slice()
+        else {
+            panic!("expected a ping and report request");
+        };
+        assert_eq!(request_id, "new");
+        assert_ne!(ping, request_id);
+
+        let report = |id: &str| {
+            Ok(session(json!({
+                "type": "diagnostics.response",
+                "payload": { "requestId": id, "diagnostic": "ok" }
+            })))
+        };
+        let pong = |id: &str| {
+            Ok(session(json!({
+                "type": "pong",
+                "payload": { "requestId": id, "serverReceivedAt": 1, "serverSentAt": 2 }
+            })))
+        };
+        assert!(probe.response(&report("old")).is_none());
+        assert!(probe.response(&pong(request_id)).is_none());
+        assert_eq!(
+            probe.response(&report(request_id)),
+            Some(BridgeEvent::DiagnosticsReport {
+                server_id: "srv".into(),
+                request_id: "new".into(),
+                result: Ok("ok".into()),
+            })
+        );
+        assert!(probe.response(&report(request_id)).is_none());
+        assert!(matches!(
+            probe.response(&pong(ping)),
+            Some(BridgeEvent::DiagnosticsLatency {
+                request_id, result: Ok(_), ..
+            }) if request_id == "new"
+        ));
+        assert!(probe.expire(DIAGNOSTICS_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn diagnostics_has_separate_deadlines_and_only_pings_unsupported_hosts() {
+        for supported in [false, true] {
+            let (mut probe, messages) =
+                DiagnosticsProbe::start("srv".into(), "run".into(), supported);
+            if !supported {
+                assert!(matches!(
+                    messages.as_slice(),
+                    [SessionInboundMessage::Ping { .. }]
+                ));
+            }
+            assert!(probe.expire(Duration::from_secs(4)).is_none());
+            assert!(matches!(
+                probe.expire(Duration::from_secs(5)),
+                Some(BridgeEvent::DiagnosticsLatency { result: Err(error), .. })
+                    if error == "timed out"
+            ));
+            assert!(probe.expire(Duration::from_secs(59)).is_none());
+            assert_eq!(
+                probe.expire(Duration::from_secs(60)),
+                supported.then(|| BridgeEvent::DiagnosticsReport {
+                    server_id: "srv".into(),
+                    request_id: "run".into(),
+                    result: Err("timed out".into()),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn idle_command_reader_reports_request_errors_without_closing() {
+        use paseo_client::ClientError;
+        for error in [
+            ClientError::Rpc {
+                request_id: "r".into(),
+                request_type: None,
+                code: None,
+                message: "rejected".into(),
+            },
+            ClientError::InvalidResponse {
+                request_id: "r".into(),
+                response_type: "reply".into(),
+                message: "invalid".into(),
+            },
+        ] {
+            assert!(
+                matches!(command_activity("host", Err(error)), Ok(Some(ControlEvent::Emit(event))) if matches!(*event, BridgeEvent::Error { .. }))
+            );
+        }
+        let closed = ClientError::Closed {
+            message: "closed".into(),
+        };
+        assert!(matches!(
+            command_activity("host", Err(closed)),
+            Err(ClientError::Closed { .. })
+        ));
+    }
+
+    #[test]
+    fn command_activity_forwards_tagged_and_legacy_entries() {
+        for tag in [Some("composer"), None] {
+            let mut payload = json!({
+                "id": "entry", "type": "error", "content": "failed",
+                "timestamp": "2026-01-01T00:00:00.000Z"
+            });
+            if let Some(id) = tag {
+                payload["subscriptionId"] = json!(id);
+            }
+            let message = session(json!({"type": "activity_log", "payload": payload}));
+            let Some(ControlEvent::Emit(event)) = command_activity("host", Ok(message)).unwrap()
+            else {
+                panic!("missing command activity");
+            };
+            assert!(
+                matches!(*event, BridgeEvent::ActivityLog { server_id, payload }
+                if server_id == "host" && payload.id == "entry")
+            );
+        }
+    }
+
+    #[test]
+    fn activity_log_routes_only_the_current_subscription_with_its_host() {
+        assert!(DESKTOP_SESSION_EVENTS.contains(&SessionEventSubscription::ActivityLog));
+        let mut directory = directory();
+        directory.server_id = "host".into();
+        let live = LiveSubscriptions {
+            events_current: Some(LiveSubscription {
+                request_id: "request".into(),
+                agent_ids: Vec::new(),
+                subscription_id: Some("current".into()),
+            }),
+            ..LiveSubscriptions::default()
+        };
+        let (events, received) = std::sync::mpsc::channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        for id in ["old", "current"] {
+            let message = session(json!({
+                "type": "activity_log",
+                "payload": {
+                    "subscriptionId": id, "id": "entry", "type": "system",
+                    "timestamp": "2026-01-01T00:00:00.000Z", "content": "connected"
+                }
+            }));
+            assert!(process_session_message(
+                &mut directory,
+                &live,
+                message,
+                &events,
+                &waker
+            ));
+        }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::ActivityLog { server_id, payload })
+                if server_id == "host" && payload.subscription_id.as_deref() == Some("current")
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn file_search_and_diagnostics_route_client_errors_by_request_id() {
+        use paseo_client::ClientError;
+        let search = FileSearch {
+            request_id: "files".into(),
+            reply: ProjectReply::channel().0,
+            deadline: time::Instant::now() + Duration::from_secs(10),
+        };
+        for malformed in [false, true] {
+            let failure = |id: &str| {
+                Err(if malformed {
+                    ClientError::InvalidResponse {
+                        request_id: id.into(),
+                        response_type: "unknown".into(),
+                        message: "failed".into(),
+                    }
+                } else {
+                    ClientError::Rpc {
+                        request_id: id.into(),
+                        request_type: None,
+                        code: None,
+                        message: "failed".into(),
+                    }
+                })
+            };
+            let (mut probe, _) = DiagnosticsProbe::start("srv".into(), "run".into(), true);
+            assert!(search.response(&failure("run")).is_none());
+            assert!(probe.response(&failure("files")).is_none());
+            assert_eq!(
+                search.response(&failure("files")),
+                Some(Err("failed".into()))
+            );
+            assert!(matches!(
+                probe.response(&failure("run-ping")),
+                Some(BridgeEvent::DiagnosticsLatency { result: Err(message), .. }) if message == "failed"
+            ));
+            assert!(matches!(
+                probe.response(&failure("run")),
+                Some(BridgeEvent::DiagnosticsReport { result: Err(message), .. }) if message == "failed"
+            ));
+        }
+    }
+
+    #[test]
+    fn file_search_correlates_replies_and_preserves_file_order() {
+        let search = FileSearch {
+            request_id: "current".into(),
+            reply: ProjectReply::channel().0,
+            deadline: time::Instant::now() + Duration::from_secs(10),
+        };
+        let response = |id: &str, error: Option<&str>| {
+            Ok(session(json!({
+                "type": "directory_suggestions_response",
+                "payload": {
+                    "requestId": id, "directories": [], "error": error,
+                    "entries": [
+                        {"kind": "file", "path": "z.rs"},
+                        {"kind": "directory", "path": "src"},
+                        {"kind": "file", "path": "a.rs"}
+                    ]
+                }
+            })))
+        };
+        assert_eq!(search.response(&response("old", None)), None);
+        assert_eq!(
+            search.response(&response("current", None)),
+            Some(Ok(vec!["z.rs".into(), "a.rs".into()]))
+        );
+        assert_eq!(
+            search.response(&response("current", Some("failed"))),
+            Some(Err("failed".into()))
+        );
+    }
 
     const WORKSPACE_REQUEST: &str = "fetch-workspaces-1";
     const SUBSCRIPTION: &str = "host-workspaces";

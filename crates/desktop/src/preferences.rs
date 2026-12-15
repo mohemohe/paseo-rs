@@ -1,4 +1,5 @@
 //! Desktop preferences share the upstream AsyncStorage keys and JSON value shapes.
+use crate::sidebar_layout::{Collapsed, Grouping, SidebarLayout, Sort, preferred_width};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,6 +10,9 @@ pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
 pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
 pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
+const PANEL_STATE_KEY: &str = "panel-state";
+const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
+const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed-sections";
 
 pub fn preferred_editor_key(server_id: &str, project_id: &str) -> String {
     let pair = serde_json::to_string(&[server_id, project_id]).expect("strings serialize to JSON");
@@ -71,6 +75,87 @@ impl PreferenceStore {
         let mut value = self.get(APP_SETTINGS_KEY).cloned().unwrap_or_default();
         merge(&mut value, settings.to_json());
         self.set(APP_SETTINGS_KEY, value);
+    }
+
+    // Upstream Zustand stores wrap their fields in { state, version }. Accept a
+    // bare state object too, and keep unrelated panel settings and filters.
+    fn persisted_state(&self, key: &str) -> &Value {
+        let value = self.get(key).unwrap_or(&Value::Null);
+        value.get("state").unwrap_or(value)
+    }
+
+    fn update_persisted_state(&mut self, key: &str, version: u32, fields: Value) {
+        let mut record = self
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| json!({ "state": {}, "version": version }));
+        if let Some(state) = record.get_mut("state") {
+            merge(state, fields);
+        } else {
+            merge(&mut record, fields);
+        }
+        self.set(key, record);
+    }
+
+    pub(crate) fn sidebar_layout(&self) -> SidebarLayout {
+        let panel = self.persisted_state(PANEL_STATE_KEY);
+        let view = self.persisted_state(SIDEBAR_VIEW_KEY);
+        let collapsed = self.persisted_state(SIDEBAR_COLLAPSED_KEY);
+        let groups = collapsed
+            .get("collapsedWorkspaceGroupKeys")
+            .unwrap_or(&collapsed["collapsedStatusGroupKeys"]);
+        SidebarLayout {
+            width: panel["sidebarWidth"]
+                .as_f64()
+                .map(|width| preferred_width(width as f32))
+                .unwrap_or(crate::theme::metrics::SIDEBAR_WIDTH),
+            grouping: serde_json::from_value(view["groupMode"].clone()).unwrap_or_default(),
+            sort: serde_json::from_value(view["workspaceSort"].clone()).unwrap_or_default(),
+            show_background: view["showBackground"].as_bool().unwrap_or_default(),
+            collapsed: Collapsed {
+                projects: serde_json::from_value(collapsed["collapsedProjectKeys"].clone())
+                    .unwrap_or_default(),
+                groups: serde_json::from_value(groups.clone()).unwrap_or_default(),
+                pinned: collapsed["collapsedPinned"].as_bool().unwrap_or_default(),
+                workspaces: collapsed["collapsedWorkspaces"]
+                    .as_bool()
+                    .unwrap_or_default(),
+            },
+        }
+    }
+
+    pub(crate) fn set_sidebar_width(&mut self, layout: &SidebarLayout) {
+        self.update_persisted_state(
+            PANEL_STATE_KEY,
+            17,
+            json!({ "sidebarWidth": preferred_width(layout.width) }),
+        );
+    }
+
+    pub(crate) fn set_sidebar_grouping(&mut self, grouping: Grouping) {
+        self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "groupMode": grouping }));
+    }
+
+    pub(crate) fn set_sidebar_sort(&mut self, sort: Sort) {
+        self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "workspaceSort": sort }));
+    }
+
+    pub(crate) fn set_sidebar_background(&mut self, show: bool) {
+        self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "showBackground": show }));
+    }
+
+    pub(crate) fn set_sidebar_collapsed(&mut self, layout: &SidebarLayout) {
+        let collapsed = &layout.collapsed;
+        self.update_persisted_state(
+            SIDEBAR_COLLAPSED_KEY,
+            0,
+            json!({
+                "collapsedProjectKeys": collapsed.projects,
+                "collapsedWorkspaceGroupKeys": collapsed.groups,
+                "collapsedPinned": collapsed.pinned,
+                "collapsedWorkspaces": collapsed.workspaces,
+            }),
+        );
     }
 }
 
@@ -498,6 +583,127 @@ mod tests {
                 TurnDisplayMode::CollapseTurns
             );
         }
+    }
+
+    #[test]
+    fn sidebar_layout_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PreferenceStore::default_path(dir.path());
+        let mut store = PreferenceStore::load(path.clone());
+        assert_eq!(store.sidebar_layout(), SidebarLayout::default());
+        store.set("panel-state", json!({"state": {"treeRailWidth": 220}}));
+        store.set("sidebar-view", json!({"state": {"hostFilters": ["h"]}}));
+        store.set(
+            "sidebar-collapsed-sections",
+            json!({"state": {"collapsedPlugins": true}}),
+        );
+        let layout = SidebarLayout {
+            width: 453.5,
+            grouping: Grouping::Project,
+            // Temporarily incompatible with Project, but must survive the switch.
+            sort: Sort::StatusChange,
+            show_background: true,
+            collapsed: Collapsed {
+                projects: ["p".to_owned()].into(),
+                groups: ["running".to_owned()].into(),
+                pinned: true,
+                workspaces: true,
+            },
+        };
+        store.set_sidebar_grouping(layout.grouping);
+        store.set_sidebar_sort(layout.sort);
+        store.set_sidebar_background(layout.show_background);
+        store.set_sidebar_collapsed(&layout);
+        assert_eq!(store.sidebar_layout().width, 320.);
+        store.set_sidebar_width(&layout);
+        let restored = PreferenceStore::load(path);
+        assert_eq!(restored.sidebar_layout(), layout);
+        assert_eq!(
+            restored.get("panel-state").unwrap(),
+            &json!({"state": {"sidebarWidth": 453.5, "treeRailWidth": 220}})
+        );
+        assert_eq!(
+            restored.get("sidebar-view").unwrap(),
+            &json!({"state": {
+                "groupMode": "project", "workspaceSort": "statusChange",
+                "showBackground": true, "hostFilters": ["h"]
+            }})
+        );
+        assert_eq!(
+            restored.get("sidebar-collapsed-sections").unwrap(),
+            &json!({"state": {
+                "collapsedProjectKeys": ["p"], "collapsedWorkspaceGroupKeys": ["running"],
+                "collapsedPinned": true, "collapsedWorkspaces": true, "collapsedPlugins": true
+            }})
+        );
+    }
+
+    #[test]
+    fn sidebar_edits_preserve_legacy_version_and_envelope() {
+        let mut store = PreferenceStore::in_memory();
+        store.set(
+            SIDEBAR_VIEW_KEY,
+            json!({"version": 4, "extra": true, "state": {"hostFilter": "h"}}),
+        );
+        store.set_sidebar_background(true);
+        assert_eq!(
+            store.get(SIDEBAR_VIEW_KEY),
+            Some(&json!({
+                "version": 4, "extra": true, "state": {"hostFilter": "h", "showBackground": true}
+            }))
+        );
+        let mut fresh = PreferenceStore::in_memory();
+        fresh.set_sidebar_background(true);
+        assert_eq!(fresh.get(SIDEBAR_VIEW_KEY).unwrap()["version"], 8);
+    }
+
+    #[test]
+    fn sidebar_edits_preserve_unsupported_choices_until_explicitly_changed() {
+        let mut store = PreferenceStore::in_memory();
+        store.set(
+            SIDEBAR_VIEW_KEY,
+            json!({"state": {"groupMode": "future", "workspaceSort": "manual"}}),
+        );
+        let mut state = State::default();
+        apply_preference_store(&mut state, store);
+        assert_eq!(state.sidebar_layout.sort, Sort::Created);
+
+        state.set_sidebar_background(true);
+        assert_eq!(
+            state.prefs.persisted_state(SIDEBAR_VIEW_KEY),
+            &json!({"groupMode": "future", "workspaceSort": "manual", "showBackground": true})
+        );
+        state.set_sidebar_grouping(Grouping::None);
+        assert_eq!(
+            state.prefs.persisted_state(SIDEBAR_VIEW_KEY)["workspaceSort"],
+            "manual"
+        );
+        state.set_sidebar_sort(Sort::Created);
+        assert_eq!(
+            state.prefs.persisted_state(SIDEBAR_VIEW_KEY),
+            &json!({"groupMode": "none", "workspaceSort": "created", "showBackground": true})
+        );
+    }
+
+    #[test]
+    fn sidebar_layout_parses_independent_fields_and_legacy_groups() {
+        let mut store = PreferenceStore::in_memory();
+        store.set("panel-state", json!({"state": {"sidebarWidth": 900}}));
+        store.set(
+            "sidebar-view",
+            json!({"state": {"groupMode": "none", "workspaceSort": "manual", "showBackground": 1}}),
+        );
+        store.set(
+            "sidebar-collapsed-sections",
+            json!({"state": {"collapsedProjectKeys": [42], "collapsedStatusGroupKeys": ["done"]}}),
+        );
+        let layout = store.sidebar_layout();
+        assert_eq!(layout.width, 600.);
+        assert_eq!(layout.grouping, Grouping::None);
+        assert_eq!(layout.sort, Sort::Created);
+        assert!(!layout.show_background);
+        assert!(layout.collapsed.projects.is_empty());
+        assert!(layout.collapsed.groups.contains("done"));
     }
 
     #[test]
