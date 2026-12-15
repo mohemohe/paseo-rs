@@ -396,6 +396,40 @@ impl DiagnosticsProbe {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    ExplorerList {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+    },
+    ExplorerCreate {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+        name: String,
+        kind: paseo_protocol::FileExplorerEntryKind,
+    },
+    ExplorerRename {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+        name: String,
+    },
+    ExplorerDuplicate {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+    },
+    ExplorerDelete {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+    },
+
     Branch(BranchQuery),
     ListArchivedWorkspaces {
         query: Option<String>,
@@ -720,6 +754,11 @@ impl std::fmt::Debug for BridgeCommand {
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
+            BridgeCommand::ExplorerList { .. }
+            | BridgeCommand::ExplorerCreate { .. }
+            | BridgeCommand::ExplorerRename { .. }
+            | BridgeCommand::ExplorerDuplicate { .. }
+            | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
             Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
@@ -834,9 +873,139 @@ pub struct TimelineWindow {
     pub has_older: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExplorerReply {
+    Listed(Vec<paseo_protocol::FileExplorerEntry>),
+    Created(String),
+    Renamed(String),
+    Duplicated(String),
+    Deleted,
+}
+fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
+    match command {
+        BridgeCommand::ExplorerList {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerCreate {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerRename {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerDuplicate {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerDelete {
+            workspace,
+            path,
+            generation,
+            ..
+        } => BridgeEvent::Explorer {
+            workspace,
+            path,
+            generation,
+            result,
+        },
+        _ => unreachable!("expected explorer command"),
+    }
+}
+async fn execute_explorer(
+    client: &mut DaemonClient,
+    command: &BridgeCommand,
+) -> Result<ExplorerReply, String> {
+    use ExplorerReply::*;
+    let failure = |err: paseo_client::ClientError| err.to_string();
+    let check = |success: bool, error: Option<String>| {
+        if success {
+            Ok(())
+        } else {
+            Err(error.unwrap_or_else(|| "File operation failed".into()))
+        }
+    };
+    match command {
+        BridgeCommand::ExplorerList { cwd, path, .. } => {
+            let r = client
+                .list_directory(cwd, Some(path))
+                .await
+                .map_err(failure)?;
+            if let Some(error) = r.error {
+                return Err(error);
+            }
+            r.directory
+                .map(|d| Listed(d.entries))
+                .ok_or_else(|| "Missing directory".into())
+        }
+        BridgeCommand::ExplorerCreate {
+            cwd,
+            path,
+            name,
+            kind,
+            ..
+        } => {
+            let r = client
+                .fs_entry_create(cwd, path, name, kind.clone())
+                .await
+                .map_err(failure)?;
+            check(r.success, r.error.0)?;
+            r.path
+                .0
+                .map(Created)
+                .ok_or_else(|| "Missing entry path".into())
+        }
+        BridgeCommand::ExplorerRename {
+            cwd, path, name, ..
+        } => {
+            let r = client
+                .fs_entry_rename(cwd, path, name)
+                .await
+                .map_err(failure)?;
+            check(r.success, r.error.0)?;
+            r.renamed_path
+                .0
+                .map(Renamed)
+                .ok_or_else(|| "Missing entry path".into())
+        }
+        BridgeCommand::ExplorerDuplicate { cwd, path, .. } => {
+            let r = client
+                .fs_entry_duplicate(cwd, path)
+                .await
+                .map_err(failure)?;
+            check(r.success, r.error.0)?;
+            r.duplicated_path
+                .0
+                .map(Duplicated)
+                .ok_or_else(|| "Missing entry path".into())
+        }
+        BridgeCommand::ExplorerDelete { cwd, path, .. } => {
+            let r = client.fs_entry_delete(cwd, path).await.map_err(failure)?;
+            check(r.success, r.error.0)?;
+            Ok(Deleted)
+        }
+        _ => unreachable!("expected explorer command"),
+    }
+}
+
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    Explorer {
+        workspace: String,
+        path: String,
+        generation: u64,
+        result: Result<ExplorerReply, String>,
+    },
     Track(TrackEvent),
     AgentArchiveFinished {
         agent_id: String,
@@ -2305,6 +2474,7 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 }
 
 pub(crate) enum ControlCommand {
+    Explorer(Box<BridgeCommand>),
     Branch(BranchQuery, BridgeWaker),
     ListArchivedWorkspaces(
         Option<String>,
@@ -2907,6 +3077,19 @@ fn drain_disconnected_commands(
 ) -> bool {
     loop {
         match commands.try_recv() {
+            Ok(
+                command @ (BridgeCommand::ExplorerList { .. }
+                | BridgeCommand::ExplorerCreate { .. }
+                | BridgeCommand::ExplorerRename { .. }
+                | BridgeCommand::ExplorerDuplicate { .. }
+                | BridgeCommand::ExplorerDelete { .. }),
+            ) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    explorer_event(command, Err("Daemon disconnected".into())),
+                );
+            }
             Ok(BridgeCommand::SelectAgent { agent_id }) => {
                 *desired_agent = Some(agent_id);
             }
@@ -4254,6 +4437,18 @@ async fn run_connected(
                 }
                 loop {
                     match commands.try_recv() {
+                        Ok(command @ (BridgeCommand::ExplorerList { .. }
+                            | BridgeCommand::ExplorerCreate { .. }
+                            | BridgeCommand::ExplorerRename { .. }
+                            | BridgeCommand::ExplorerDuplicate { .. }
+                            | BridgeCommand::ExplorerDelete { .. })) => {
+                            queue_control_request(
+                                &control_commands,
+                                ControlCommand::Explorer(Box::new(command)),
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::RestartDaemon { server_id }) => {
                             // Keep the acknowledgement ordered before any subsequent handshake.
                             if cache.daemon.owned.is_none() {
@@ -4476,7 +4671,7 @@ async fn run_connected(
                             );
                         }
                         Ok(BridgeCommand::FetchProviders { cwd }) => {
-                            queue_catalog_command(
+                            queue_control_request(
                                 &control_commands,
                                 ControlCommand::FetchProviders { cwd },
                                 events,
@@ -4484,7 +4679,7 @@ async fn run_connected(
                             );
                         }
                         Ok(BridgeCommand::FetchDraftControls(query)) => {
-                            queue_catalog_command(
+                            queue_control_request(
                                 &control_commands,
                                 ControlCommand::FetchDraftControls(query),
                                 events,
@@ -4945,9 +5140,8 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
     }
 }
 
-/// Hands a provider-catalogue read to the control connection; a full queue fails it with the
-/// outcome event the composer retries on.
-fn queue_catalog_command(
+/// Report a full control queue through the original request result event.
+fn queue_control_request(
     control_commands: &tokio_mpsc::Sender<ControlCommand>,
     command: ControlCommand,
     events: &Sender<BridgeEvent>,
@@ -4958,6 +5152,7 @@ fn queue_catalog_command(
     };
     const FULL: &str = "The daemon command queue is full";
     let event = match error.into_inner() {
+        ControlCommand::Explorer(command) => explorer_event(*command, Err(FULL.into())),
         ControlCommand::FetchProviders { .. } => BridgeEvent::ProvidersFailed {
             message: FULL.to_owned(),
         },
@@ -5627,6 +5822,12 @@ async fn control_loop(
                 bridge_composer::branch_query(&mut client, query).await;
                 wake();
                 Vec::new()
+            }
+            ControlCommand::Explorer(command) => {
+                let result = execute_explorer(&mut client, &command).await;
+                vec![ControlEvent::Emit(Box::new(explorer_event(
+                    *command, result,
+                )))]
             }
             ControlCommand::FetchProviders { cwd } => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_providers(&mut client, cwd).await,

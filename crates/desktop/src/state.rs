@@ -1262,6 +1262,9 @@ pub struct State {
     pub plugin_actions: BTreeMap<String, PluginActionState>,
     pub plugin_logs: BTreeMap<String, Vec<PluginLogEntry>>,
     pub plugin_log_states: BTreeMap<String, PluginLogRequestState>,
+    pub(crate) explorer_open: bool,
+    pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
+    pub(crate) explorer_generation: u64,
     pub(crate) explorer_panels: BTreeMap<String, (String, String)>,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
@@ -1610,6 +1613,9 @@ impl Default for State {
             plugin_logs: BTreeMap::new(),
             plugin_log_states: BTreeMap::new(),
             plugin_icons: Default::default(),
+            explorer_open: false,
+            explorers: Default::default(),
+            explorer_generation: 0,
             explorer_panels: BTreeMap::new(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
@@ -1724,6 +1730,9 @@ impl State {
     /// Clears deterministic mock session data before the first live daemon projection arrives.
     pub(crate) fn enter_live_mode(&mut self) {
         self.live_mode = true;
+        self.explorer_open = false;
+        self.explorers.clear();
+        self.explorer_panels.clear();
         self.connection = ConnectionStatus::Connecting {
             endpoint: "local daemon".to_owned(),
         };
@@ -1928,7 +1937,9 @@ impl State {
                     open_panels.insert((plugin_id.clone(), panel_id.clone(), "workspace".into()));
                 }
             }
-            if let Some((plugin, panel)) = self.explorer_panels.get(&workspace.id) {
+            if self.explorer_open
+                && let Some((plugin, panel)) = self.explorer_panels.get(&workspace.id)
+            {
                 open_panels.insert((plugin.clone(), panel.clone(), "explorer".into()));
             }
         }
@@ -2001,8 +2012,12 @@ impl State {
         self.plugin_runtime_snapshots
             .retain(|plugin| allowed.contains(&plugin.plugin_id));
         self.sync_settings_screen();
+        let had_plugin = self.explorer_panels.contains_key(&self.selected_workspace);
         self.explorer_panels
             .retain(|_, (id, _)| allowed.contains(id));
+        if had_plugin && !self.explorer_panels.contains_key(&self.selected_workspace) {
+            self.ensure_explorer_root();
+        }
         for tabs in self.workspace_tabs.values_mut() {
             let previous = tabs.len();
             tabs.retain(|tab| {
@@ -2393,6 +2408,17 @@ impl State {
         };
         self.permission_responses.retain(pending);
         self.permission_drafts.retain(|key, _| pending(key));
+        let retained = |id: &String| {
+            workspaces.iter().any(|w| {
+                &w.id == id
+                    && self
+                        .workspaces
+                        .iter()
+                        .any(|old| old.id == w.id && old.path == w.path)
+            })
+        };
+        self.explorers.retain(|id, _| retained(id));
+        self.explorer_panels.retain(|id, _| retained(id));
         self.workspaces = workspaces;
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
@@ -2438,6 +2464,11 @@ impl State {
         self.normalize_active_tab();
         self.sync_composer_owner();
         self.retain_selected_workspace_plugin_panels();
+        if previous_workspace != self.selected_workspace
+            || !self.explorers.contains_key(&self.selected_workspace)
+        {
+            self.ensure_explorer_root();
+        }
         !selection_valid
             && self.compose.pending_selection.is_none()
             && !self.selected_agent.is_empty()
@@ -3537,6 +3568,7 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
         state.remember_workspace_tab();
         state.compose.pending_selection = None;
         state.selected_workspace = workspace_id.to_owned();
+        state.ensure_explorer_root();
         state.selected_agent = state.first_workspace_agent(workspace_id);
         state.active_tab = ActiveTab::Agent;
         state.restore_workspace_tab();
@@ -3578,6 +3610,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         state.remember_workspace_tab();
         state.layout.explicit = true;
         state.selected_workspace = workspace_id.to_owned();
+        state.ensure_explorer_root();
         state.visit_workspace();
         state.selected_agent = agent_id.to_owned();
         state.active_tab = ActiveTab::Agent;
@@ -4322,10 +4355,11 @@ pub(crate) fn open_requested_panel(
     state.sync_settings_screen();
     select_workspace(state, &target);
     if location == "explorer" {
-        state
-            .explorer_panels
-            .insert(target, (plugin_id.into(), panel_id.into()));
-        state.notify_plugin_workspace();
+        state.explorer_open = true;
+        state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
+            plugin_id: plugin_id.into(),
+            panel_id: panel_id.into(),
+        });
     } else {
         open_plugin_panel_tab(state, plugin_id, panel_id);
     }

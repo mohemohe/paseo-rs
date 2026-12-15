@@ -102,6 +102,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_pending_fork();
                 state.fail_tab_archives(STOPPED);
                 state.fail_in_flight_sidebar_requests(STOPPED);
+                state.fail_explorer(STOPPED);
                 state.permission_responses.clear();
                 state.clear_tracks();
                 state.bridge_events = None;
@@ -122,6 +123,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             _ => None,
         };
         match event {
+            BridgeEvent::Explorer {
+                workspace,
+                path,
+                generation,
+                result,
+            } => state.apply_explorer(&workspace, &path, generation, result),
             BridgeEvent::Track(event) => state.apply_track(event),
             BridgeEvent::ServerIdentity {
                 agent_history_search,
@@ -209,6 +216,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if connected {
                     state.onboarding = state.onboarding_decision();
                     composer::retry_message_images(state);
+                    state.ensure_explorer_root();
                     state.notify_selected_agent();
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
@@ -221,6 +229,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.plugin_runtime_snapshots.clear();
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
+                    state.fail_explorer(&reason);
                 }
             }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {

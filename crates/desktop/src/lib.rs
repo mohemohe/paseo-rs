@@ -16,6 +16,7 @@ pub mod commit;
 pub mod composer;
 mod diagnostics;
 mod editors;
+mod explorer;
 mod file_links;
 mod find;
 pub mod icons;
