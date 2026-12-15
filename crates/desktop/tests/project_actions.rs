@@ -3,9 +3,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
-use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
+use paseo_core::agent_storage::{AgentStorage, StoredAgentRecord};
+use paseo_core::registry::{RegistryPaths, WorkspaceRegistry};
+use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon_with_integrations};
 use paseo_desktop::bridge::{
-    BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions, ProjectAction, ProjectReply, spawn,
+    AddProjectAction, AddProjectResult, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions,
+    ProjectAction, ProjectReply, spawn,
 };
 use paseo_desktop::sidebar_model::sidebar_groups;
 use paseo_protocol::ProjectIconSource;
@@ -37,16 +40,12 @@ fn wait_for<T>(bridge: &BridgeHandle, mut select: impl FnMut(BridgeEvent) -> Opt
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
-    let home = tempfile::tempdir().unwrap();
-    let cwd = home.path().join("workspace");
-    std::fs::create_dir(&cwd).unwrap();
+async fn start(home: &std::path::Path) -> (DaemonHandle, BridgeHandle) {
     let daemon = time::timeout(
         TIMEOUT,
         start_daemon_with_integrations(
             DaemonConfig {
-                paseo_home: home.path().into(),
+                paseo_home: home.into(),
                 listen: "0".into(),
             },
             offline_daemon::integrations(),
@@ -57,7 +56,7 @@ async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
     .unwrap();
     let bridge = spawn(
         BridgeOptions {
-            home: home.path().into(),
+            home: home.into(),
             auto_start_daemon: false,
             usage_reports: false,
             daemon_integrations: offline_daemon::integrations(),
@@ -70,6 +69,88 @@ async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
     )
     .unwrap();
 
+    (daemon, bridge)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn add_project_suggests_and_registers_empty_projects() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let cwd = parent.path().join("recent");
+    std::fs::create_dir(&cwd).unwrap();
+    // Keep the fixture inside the daemon's rolling 30-day window.
+    AgentStorage::new(home.path().join("agents"))
+        .upsert(StoredAgentRecord::minimal(
+            "recent",
+            "claude",
+            cwd.to_string_lossy(),
+            "2099-01-01T00:00:00.000Z",
+        ))
+        .unwrap();
+    let (daemon, bridge) = start(home.path()).await;
+    wait_for(&bridge, |event| {
+        matches!(event, BridgeEvent::Directory { .. }).then_some(())
+    });
+    let request = |action| {
+        let (reply, result) = ProjectReply::channel();
+        bridge
+            .commands
+            .send(BridgeCommand::AddProject { action, reply })
+            .unwrap();
+        result.recv_timeout(TIMEOUT).unwrap()
+    };
+    let AddProjectResult::Recent(recent) = request(AddProjectAction::Recent).unwrap() else {
+        panic!("expected recent projects")
+    };
+    assert_eq!(recent.len(), 1);
+    assert_eq!(std::path::Path::new(&recent[0].root_path), cwd);
+
+    let register = |action, name: &str| {
+        let AddProjectResult::Added(id) = request(action).unwrap() else {
+            panic!("expected a project id")
+        };
+        wait_for(&bridge, |event| match event {
+            BridgeEvent::Projects { projects } => sidebar_groups(&[], &projects)
+                .projects
+                .iter()
+                .any(|project| project.key == id && project.name == name)
+                .then_some(()),
+            BridgeEvent::Directory { workspaces } => {
+                assert!(workspaces.is_empty());
+                None
+            }
+            BridgeEvent::WorkspaceCreated { .. } => panic!("unexpected workspace creation"),
+            _ => None,
+        });
+        let registry = WorkspaceRegistry::new(RegistryPaths::new(home.path()).workspaces_file);
+        assert!(registry.list_all().unwrap().is_empty());
+    };
+    register(AddProjectAction::Add(recent[0].root_path.clone()), "recent");
+    register(
+        AddProjectAction::Create {
+            parent_path: parent.path().to_string_lossy().into_owned(),
+            name: "created".into(),
+        },
+        "created",
+    );
+    assert!(parent.path().join("created").is_dir());
+    let missing = parent.path().join("missing").to_string_lossy().into_owned();
+    assert!(
+        matches!(request(AddProjectAction::Add(missing)), Err(error) if error.contains("Directory not found"))
+    );
+    assert!(bridge.shutdown(Duration::from_secs(4)));
+    time::timeout(TIMEOUT, daemon.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let (daemon, bridge) = start(home.path()).await;
     let mut projects = Vec::new();
     let mut workspaces = Vec::new();
     wait_for(&bridge, |event| {

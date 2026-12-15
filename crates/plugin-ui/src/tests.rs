@@ -59,7 +59,7 @@ impl FakeHost {
         completion.complete(result);
     }
 
-    fn rpc_inputs(&self) -> Vec<(String, Value)> {
+    fn rpc_inputs(&self) -> Vec<(String, Option<Value>)> {
         self.rpc_calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -345,7 +345,7 @@ fn increment_pending_success_and_validation_error_are_rendered() {
     assert!(texts(&pending).iter().any(|text| text == "Calling daemon…"));
     assert_eq!(
         host.rpc_inputs(),
-        vec![("increment".to_owned(), json!({"value": 0}))]
+        vec![("increment".to_owned(), Some(json!({"value": 0})))]
     );
 
     host.complete_rpc(Ok(json!({"value": 1, "handledBy": "fake-daemon"})));
@@ -414,7 +414,7 @@ fn agent_subscription_drives_pills_open_panel_and_cleanup_abort() {
         .expect("pill press");
     assert!(runtime.drain_events().iter().any(|event| matches!(
         event,
-        PluginUiEvent::OpenPanelRequested { panel_id, workspace_id }
+        PluginUiEvent::OpenPanelRequested { panel_id, workspace_id, .. }
             if panel_id == "counter" && workspace_id.as_deref() == Some("workspace-1")
     )));
 
@@ -487,6 +487,89 @@ fn start_synthetic_with_host(
     host: Arc<FakeHost>,
 ) -> Result<PluginUiRuntime, PluginError> {
     PluginUiRuntime::start_bundle_with_host(synthetic_bundle(source), host)
+}
+
+#[test]
+fn open_panel_normalizes_options_and_separates_location_instances() {
+    let runtime = start_synthetic(r#"export default function contribute(client) {
+        client.addWorkspacePanel({id:"both", title:"Both", locations:["explorer","workspace"], Component(){return null;}});
+        client.addWorkspacePanel({id:"default", title:"Default", Component(){return null;}});
+        client.openPanel("missing");
+        client.openPanel("both", {workspaceId:" ws ", agentId:" agent ", location:"explorer"});
+        return () => {};
+    }"#).unwrap();
+    let requests = runtime
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, PluginUiEvent::OpenPanelRequested { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        vec![PluginUiEvent::OpenPanelRequested {
+            panel_id: "both".into(),
+            workspace_id: Some("ws".into()),
+            agent_id: Some("agent".into()),
+            location: Some("explorer".into()),
+        }]
+    );
+    let panels = runtime.contributions().workspace_panels;
+    assert_eq!(
+        panels
+            .iter()
+            .find(|panel| panel.id == "default")
+            .unwrap()
+            .locations,
+        ["workspace"]
+    );
+    let first = runtime.render_workspace_panel("both", input()).unwrap();
+    let mut explorer = input();
+    explorer.location = "explorer".into();
+    let second = runtime.render_workspace_panel("both", explorer).unwrap();
+    assert_ne!(first.instance_id, second.instance_id);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn react_native_styles_merge_nested_arrays_in_order() {
+    let runtime = start_synthetic(
+        r#"import { createElement } from "react";
+        import { StyleSheet, ScrollView, ActivityIndicator } from "react-native";
+        export default function contribute(client) {
+            const source = { base: { padding: 2, width: "50%" }, active: { padding: 6 } };
+            const styles = StyleSheet.create(source);
+            if (styles !== source) throw new Error("StyleSheet.create must preserve identity");
+            client.addWorkspacePanel({
+                id: "styles", title: "Styles", locations: ["workspace"],
+                Component() {
+                    return createElement(ScrollView, {
+                        style: [styles.base, false, [null, [styles.active, { opacity: 0.5, margin: 8 }]],
+                                undefined, 0, "", { opacity: 1, margin: undefined }],
+                    }, createElement(ActivityIndicator), createElement(ActivityIndicator, { animating: false }));
+                },
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+    let tree = runtime
+        .render_workspace_panel("styles", input())
+        .expect("panel renders");
+    let NeutralNode::Element {
+        component: HostComponentKind::View,
+        props,
+        style,
+        ..
+    } = &tree.root
+    else {
+        panic!("ScrollView must render a View");
+    };
+    assert_eq!(props.get("scrollEnabled"), Some(&json!(true)));
+    assert_eq!(
+        json!(style),
+        json!({"padding": 6, "width": "50%", "opacity": 1})
+    );
+    assert_eq!(texts(&tree), ["Loading…"]);
+    runtime.shutdown().expect("shutdown");
 }
 
 #[test]
@@ -1331,6 +1414,46 @@ fn shutdown_rejects_pending_agents_list_and_cleanup_await_settles() {
             .iter()
             .any(|message| message.as_str() == "cleanup resolved unexpectedly")
     );
+}
+
+#[test]
+fn use_rpc_preserves_undefined_and_null_inputs() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { useRpc } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const rpc = defineRpc({name: "inspect", input: z.string().nullish(), output: z.object({})});
+        export default function contribute(client) {
+            function Panel() {
+                const call = useRpc(rpc);
+                return createElement("Pressable", {
+                    accessibilityLabel: "Inspect",
+                    onPress() { call(); call(undefined); call(null); },
+                }, "Run");
+            }
+            client.addWorkspacePanel({
+                id: "inspect", title: "Inspect", locations: ["workspace"], Component: Panel,
+            });
+            return () => {};
+        }"#,
+        host.clone(),
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("inspect", input()).unwrap();
+    runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Inspect"))
+        .unwrap();
+    assert_eq!(
+        host.rpc_inputs(),
+        vec![
+            ("inspect".into(), None),
+            ("inspect".into(), None),
+            ("inspect".into(), Some(Value::Null))
+        ]
+    );
+    runtime.shutdown().unwrap();
 }
 
 #[test]
@@ -2594,5 +2717,957 @@ fn attachment_source_keeps_nested_defaults_in_registered_output() {
             .unwrap(),
         serde_json::json!({"items": [{"resourceType": "issue"}]})
     );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn dynamic_import_is_lazy_and_reuses_the_namespace() {
+    use std::fs;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir(root.join("client")).unwrap();
+    fs::write(
+        root.join("paseo-plugin.json"),
+        r#"{"id":"local-example","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("index.client.tsx"),
+        r#"
+        import { load } from "./client/main";
+        const title = await load();
+        export default function contribute(client) {
+          client.addWorkspacePanel({id:"lazy", title, Component(){return null;}});
+          return () => {};
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("client/main.ts"),
+        r#"
+        export async function load() {
+          const before = globalThis.loads || 0;
+          const first = await import("./lazy");
+          const second = await import(`./lazy`);
+          return [before, first.value, globalThis.loads, first === second].join(":");
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("client/lazy.ts"),
+        "globalThis.loads = (globalThis.loads || 0) + 1; export const value = 42;",
+    )
+    .unwrap();
+    let compiled = compile_directory(root, None).unwrap();
+    let runtime = PluginUiRuntime::start(&compiled, FakeHost::default()).unwrap();
+    assert_eq!(
+        runtime.contributions().workspace_panels[0].title,
+        "0:42:1:true"
+    );
+}
+
+#[derive(Default)]
+struct StreamingHost {
+    flood_on_subscribe: bool,
+    streams: Mutex<Vec<(RpcInvocation, crate::types::RpcEventSink)>>,
+    cancelled: Mutex<Vec<u64>>,
+}
+
+impl PluginClientHost for StreamingHost {
+    fn invoke_rpc(&self, _: RpcInvocation, _: RpcCompletion) {
+        panic!("unexpected JSON-only invocation")
+    }
+
+    fn invoke_rpc_output(
+        &self,
+        invocation: RpcInvocation,
+        completion: HostCompletion<Result<crate::types::RpcOutput, HostCallError>>,
+    ) {
+        assert_eq!(invocation.method, "read");
+        completion.complete(Ok(crate::types::RpcOutput::Binary(vec![0, 255, 7])));
+    }
+
+    fn subscribe_rpc(&self, invocation: RpcInvocation, sink: crate::types::RpcEventSink) {
+        if self.flood_on_subscribe {
+            // The worker is in subscribe_rpc and cannot drain the queue yet.
+            sink.send(crate::types::RpcSubscriptionEvent::Ready);
+            for _ in 0..crate::types::MAX_QUEUED_RPC_EVENTS {
+                sink.clone().send(crate::types::RpcSubscriptionEvent::Event(
+                    crate::types::RpcOutput::Json(Some(json!(1))),
+                ));
+            }
+            sink.send(crate::types::RpcSubscriptionEvent::Closed(None));
+        }
+        self.streams.lock().unwrap().push((invocation, sink));
+    }
+
+    fn cancel_rpc(&self, id: u64) {
+        self.cancelled.lock().unwrap().push(id);
+    }
+
+    fn list_agents(
+        &self,
+        _: AgentListInvocation,
+        _: AgentEventSink,
+        _: HostCompletion<Result<(), HostCallError>>,
+    ) {
+        panic!("unexpected agents.list")
+    }
+}
+
+#[test]
+fn subscription_overflow_cancels_once_reports_error_and_allows_unmount() {
+    let host = Arc::new(StreamingHost {
+        flood_on_subscribe: true,
+        ..Default::default()
+    });
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        synthetic_bundle(r#"import { defineSubscription } from "@getpaseo/plugin";
+        import { useSubscription } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const watch = defineSubscription({name:"watch", input:z.void(), event:z.number()});
+        export default function contribute(client) {
+            let count = 0;
+            client.addWorkspacePanel({
+                id: "watch", title: "Watch", locations: ["workspace"], Component() {
+                    const state = useSubscription(watch, undefined, () => { count++; });
+                    return createElement("Text", {}, count + ":" + state.status + ":" + state.error?.message);
+                },
+            });
+            return () => {};
+        }"#),
+        host.clone(),
+    ).unwrap();
+    runtime.render_workspace_panel("watch", input()).unwrap();
+    let tree = runtime.render_workspace_panel("watch", input()).unwrap();
+    assert_eq!(
+        texts(&tree),
+        ["0:error:RPC subscription event queue overflow"]
+    );
+    let id = host.streams.lock().unwrap()[0].0.operation_id;
+    runtime.unmount_workspace_panel(tree.instance_id).unwrap();
+    runtime.shutdown().unwrap();
+    assert_eq!(*host.cancelled.lock().unwrap(), [id]);
+}
+
+#[test]
+fn use_rpc_resolves_binary_output_as_uint8_array() {
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        synthetic_bundle(r#"import { defineRpc } from "@getpaseo/plugin";
+        import { useRpc } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const read = defineRpc({name: "read", input: z.void(), output: z.instanceof(Uint8Array)});
+        export default function contribute(client) {
+            let result = "waiting";
+            client.addWorkspacePanel({
+                id: "read", title: "Read", locations: ["workspace"], Component() {
+                    const call = useRpc(read);
+                    return createElement("Pressable", {
+                        accessibilityLabel: "Read",
+                        onPress() { call().then(bytes => { result = (bytes instanceof Uint8Array) + ":" + bytes.join(","); }); },
+                    }, result);
+                },
+            });
+            return () => {};
+        }"#),
+        Arc::new(StreamingHost::default()),
+    ).unwrap();
+    let tree = runtime.render_workspace_panel("read", input()).unwrap();
+    runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Read"))
+        .unwrap();
+    let tree = runtime.render_workspace_panel("read", input()).unwrap();
+    assert_eq!(texts(&tree), ["true:0,255,7"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn subscription_hook_rerenders_resubscribes_and_releases_on_unmount() {
+    use crate::types::{RpcOutput, RpcSubscriptionEvent as Stream};
+    let host = Arc::new(StreamingHost::default());
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        synthetic_bundle(r#"import { defineSubscription } from "@getpaseo/plugin";
+        import { useWorkspace, useSubscription } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const watch = defineSubscription({name: "watch", input: z.object({key:z.string()}), event:z.unknown()});
+        export default function contribute(client) {
+            let result = "";
+            client.addWorkspacePanel({
+                id: "watch", title: "Watch", locations: ["workspace"], Component() {
+                    const {name} = useWorkspace();
+                    const state = useSubscription(watch, {key:name}, value => {
+                        result += value instanceof Uint8Array ? value.join(",") : value.label;
+                    });
+                    return createElement("Text", {}, state.status + ":" + (state.error?.message ?? result));
+                },
+            });
+            return () => {};
+        }"#), host.clone()).unwrap();
+    let render = |name: &str| {
+        runtime
+            .render_workspace_panel("watch", PanelRenderInput::new("w", name))
+            .unwrap()
+    };
+    assert_eq!(texts(&render("one")), ["connecting:"]);
+    let (first, sink) = host.streams.lock().unwrap()[0].clone();
+    assert_eq!(first.input, Some(json!({"key":"one"})));
+    sink.send(Stream::Ready);
+    sink.send(Stream::Event(RpcOutput::Json(Some(
+        json!({"label":"json"}),
+    ))));
+    sink.send(Stream::Event(RpcOutput::Binary(vec![0, 255])));
+    assert_eq!(texts(&render("one")), ["live:json0,255"]);
+    assert!(runtime.drain_events().iter().any(
+        |event| matches!(event,PluginUiEvent::PanelRendered {tree} if texts(tree)==["live:json"])
+    ));
+    assert_eq!(host.streams.lock().unwrap().len(), 1);
+    render("two");
+    assert_eq!(*host.cancelled.lock().unwrap(), [first.operation_id]);
+    sink.send(Stream::Event(RpcOutput::Binary(vec![100])));
+    let second = host.streams.lock().unwrap()[1].1.clone();
+    second.send(Stream::Ready);
+    second.send(Stream::Closed(Some("offline".into())));
+    assert_eq!(texts(&render("two")), ["error:offline"]);
+    render("three");
+    let third = host.streams.lock().unwrap()[2].1.clone();
+    third.send(Stream::Ready);
+    third.send(Stream::Closed(None));
+    assert_eq!(texts(&render("three")), ["closed:json0,255"]);
+    let tree = render("four");
+    let fourth = host.streams.lock().unwrap()[3].0.operation_id;
+    runtime.unmount_workspace_panel(tree.instance_id).unwrap();
+    runtime.shutdown().unwrap();
+    assert_eq!(
+        *host.cancelled.lock().unwrap(),
+        [first.operation_id, fourth]
+    );
+}
+
+#[test]
+fn subscription_preserves_pending_press_and_dispatches_latest_closure() {
+    use crate::types::{RpcOutput, RpcSubscriptionEvent as Stream};
+    let host = Arc::new(StreamingHost::default());
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        synthetic_bundle(r#"import { defineSubscription } from "@getpaseo/plugin";
+        import { useSubscription } from "@getpaseo/plugin/client";
+        import { createElement as h } from "react";
+        import { z } from "zod";
+        const watch = defineSubscription({name:"watch", input:z.void(), event:z.number().int()});
+        export default function contribute(client) {
+            let count = 0, log = "";
+            client.addWorkspacePanel({
+                id:"watch", title:"Watch", locations:["workspace"], Component() {
+                    useSubscription(watch, undefined, n => { count = n; });
+                    const captured = count;
+                    return h("View", {}, h("Text", {}, count + ":" + log),
+                        h("Pressable", { accessibilityLabel:"Record", onPress:() => { log += captured; } }, "Record"));
+                }
+            });
+            return () => {};
+        }"#), host.clone()).unwrap();
+    let render = || runtime.render_workspace_panel("watch", input()).unwrap();
+    let first = render();
+    let press = labeled_press_handler(&first, "Record");
+    let sink = host.streams.lock().unwrap()[0].1.clone();
+    runtime.drain_events();
+    let send = |n| sink.send(Stream::Event(RpcOutput::Json(Some(json!(n)))));
+    send(0);
+    let pending = runtime.dispatch_ui_event(first.revision, press).unwrap();
+    assert_eq!(pending, first);
+    assert!(
+        !runtime
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, PluginUiEvent::PanelRendered { .. }))
+    );
+    send(2);
+    let updated = runtime.dispatch_ui_event(first.revision, press).unwrap();
+    assert!(texts(&updated).contains(&"2:0".to_owned()));
+    let next = render();
+    assert_eq!(next.revision, updated.revision + 1);
+    runtime.dispatch_ui_event(updated.revision, press).unwrap();
+    assert!(texts(&render()).contains(&"2:022".to_owned()));
+    assert!(runtime.dispatch_ui_event(updated.revision, press).is_err());
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn client_subscription_handle_releases_once_and_ignores_late_events() {
+    use crate::types::{RpcOutput, RpcSubscriptionEvent as Stream};
+    let host = Arc::new(StreamingHost::default());
+    let runtime=PluginUiRuntime::start_bundle_with_host(synthetic_bundle(r#"import { defineSubscription } from "@getpaseo/plugin";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const frames = defineSubscription({name:"frames",input:z.void(),event:z.instanceof(Uint8Array)});
+        export default function contribute(client) {
+            let log = "";
+            const handle = client.subscribe(frames, undefined, bytes => {
+                log += bytes.join(",");
+                handle.release().then(() => { log += ":released"; });
+                handle();
+            }, {onClosed() { log += ":closed"; }});
+            handle.ready.then(() => { log += "ready:"; });
+            client.addWorkspacePanel({
+                id: "frames", title: "Frames", locations: ["workspace"],
+                Component() { return createElement("Text", {}, log); },
+            });
+            return () => handle();
+        }"#),host.clone()).unwrap();
+    let (call, sink) = host.streams.lock().unwrap()[0].clone();
+    sink.send(Stream::Ready);
+    sink.send(Stream::Event(RpcOutput::Binary(vec![9, 32])));
+    sink.send(Stream::Event(RpcOutput::Binary(vec![11])));
+    sink.send(Stream::Closed(None));
+    let tree = runtime.render_workspace_panel("frames", input()).unwrap();
+    assert_eq!(texts(&tree), ["ready:9,32:released"]);
+    runtime.shutdown().unwrap();
+    assert_eq!(*host.cancelled.lock().unwrap(), [call.operation_id]);
+}
+
+#[test]
+fn client_subscription_validates_mixed_events_and_reports_invalid_payload_once() {
+    use crate::types::{RpcOutput, RpcSubscriptionEvent as Stream};
+    let host = Arc::new(StreamingHost::default());
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        synthetic_bundle(r#"import { defineSubscription } from "@getpaseo/plugin";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const changes = defineSubscription({
+            name:"diff.watch", input:z.void(),
+            event:z.union([z.instanceof(Uint8Array), z.object({path:z.string(), active:z.boolean().optional(), count:z.number().int().nullable().optional(), note:z.string().nullish(), empty:z.null().optional(), extra:z.any().optional()})]),
+        });
+        export default function contribute(client) {
+            let log = "";
+            const handle = client.subscribe(changes, undefined, event => {
+                log += event instanceof Uint8Array ? event.join(",") : event.path;
+            }, {onClosed({error}) { log += error instanceof Error ? ":failed" : ":closed"; }});
+            client.addWorkspacePanel({
+                id: "diff", title: "Diff", locations: ["workspace"],
+                Component() { return createElement("Text", {}, log); },
+            });
+            return handle;
+        }"#),
+        host.clone(),
+    )
+    .unwrap();
+    let (call, sink) = host.streams.lock().unwrap()[0].clone();
+    sink.send(Stream::Ready);
+    sink.send(Stream::Event(RpcOutput::Json(Some(
+        json!({"path":"file","active":true,"count":2,"note":null,"empty":null}),
+    ))));
+    sink.send(Stream::Event(RpcOutput::Binary(vec![5, 19])));
+    sink.send(Stream::Event(RpcOutput::Json(Some(
+        json!({"path":"bad","count":1.5}),
+    ))));
+    sink.send(Stream::Closed(None));
+    let tree = runtime.render_workspace_panel("diff", input()).unwrap();
+    assert_eq!(texts(&tree), ["file5,19:failed"]);
+    runtime.shutdown().unwrap();
+    assert_eq!(*host.cancelled.lock().unwrap(), [call.operation_id]);
+}
+
+#[test]
+fn subscription_release_waits_for_transport_and_preserves_omitted_inputs() {
+    use crate::types::RpcSubscriptionEvent as Stream;
+    let host = Arc::new(StreamingHost::default());
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        synthetic_bundle(
+            r#"import { defineSubscription } from "@getpaseo/plugin";
+            import { useSubscription } from "@getpaseo/plugin/client";
+            import { createElement } from "react";
+            import { z } from "zod";
+            const watch = defineSubscription({name:"watch", input:z.unknown(), event:z.unknown()});
+            export default function contribute(client) {
+                let log = "pending";
+                for (const value of [undefined, null]) {
+                    const handle = client.subscribe(watch, value, () => {});
+                    handle.ready.then(() => {
+                        if (value === null) handle();
+                        handle.release().then(() => { log += ":done"; }, e => { log += ":" + e.message; });
+                    });
+                }
+                client.addWorkspacePanel({
+                    id:"watch", title:"Watch", locations:["workspace"],
+                    Component() {
+                        useSubscription(watch, undefined, () => {});
+                        useSubscription(watch, null, () => {});
+                        return createElement("Text", {}, log);
+                    },
+                });
+                return () => {};
+            }"#,
+        ),
+        host.clone(),
+    )
+    .unwrap();
+    let render = || texts(&runtime.render_workspace_panel("watch", input()).unwrap());
+    let streams = host.streams.lock().unwrap().clone();
+    streams[0].1.send(Stream::Ready);
+    streams[1].1.send(Stream::Ready);
+    assert_eq!(render(), ["pending"]);
+    let calls = host.streams.lock().unwrap().clone();
+    assert_eq!(calls.len(), 4);
+    for pair in calls.as_chunks::<2>().0 {
+        assert_eq!(pair[0].0.input, None);
+        assert_eq!(pair[1].0.input, Some(Value::Null));
+    }
+    streams[0].1.send(Stream::Closed(None));
+    streams[1]
+        .1
+        .send(Stream::Closed(Some("release failed".into())));
+    assert_eq!(render(), ["pending:done:release failed"]);
+    runtime.shutdown().unwrap();
+}
+
+fn start_catalog(source: &str, host: Arc<FakeHost>) -> Result<PluginUiRuntime, PluginError> {
+    let bundle = ClientPluginBundle {
+        plugin_id: "local-plugin".to_owned(),
+        client: ClientPluginBundle::from_catalog_source(source).expect("decode catalog bundle"),
+    };
+    PluginUiRuntime::start_bundle_with_host(bundle, host)
+}
+
+#[test]
+fn plugin_init_scaffold_client_registers_both_greeting_contributions() {
+    use std::fs;
+    let template = crate::test_paths::manifest_dir().join("../cli/src/commands/plugin_templates");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for file in [
+        "paseo-plugin.json",
+        "index.client.tsx",
+        "client/greeting.tsx",
+        "client/web.ts",
+        "shared/greeting.ts",
+    ] {
+        let destination = root.join(file);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        let source = fs::read_to_string(template.join(file)).unwrap();
+        fs::write(destination, source.replace("{{id}}", "local-plugin")).unwrap();
+    }
+    let compiled = compile_directory(root, None).unwrap();
+    let source =
+        paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
+    let runtime = start_catalog(&source, Arc::default()).unwrap();
+    let events = runtime.drain_events();
+    for api in ["addScreen", "addSidebarHeaderItem"] {
+        assert!(events.iter().any(|event| matches!(
+            event, PluginUiEvent::Console { message, .. } if message.starts_with(api)
+        )));
+    }
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn screen_and_sidebar_registrations_validate_and_release_ids_independently() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            function rejects(register, entry) {
+                try { register(entry); } catch { return; }
+                throw new Error("registration should have failed");
+            }
+            const cleanups = [];
+            for (const register of [client.addScreen, client.addSidebarHeaderItem]) {
+                const entry = { id: " greeting ", title: "Greeting", Component() {} };
+                rejects(register, { ...entry, id: "bad id" });
+                rejects(register, { ...entry, title: " " });
+                rejects(register, { ...entry, Component: {} });
+                if (register === client.addSidebarHeaderItem)
+                    rejects(register, { ...entry, title: () => "Greeting" });
+                const remove = register(entry);
+                rejects(register, { ...entry, id: "greeting" });
+                remove();
+                cleanups.push(register({ ...entry, Component: { $$typeof: Symbol() } }));
+                remove();
+                rejects(register, entry);
+            }
+            cleanups.push(client.addScreen({ id: "other", title: () => "Title", Component() {} }));
+            return () => cleanups.forEach(remove => remove());
+        }"#,
+    )
+    .unwrap();
+    let events = runtime.drain_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event,
+                PluginUiEvent::Console { message, .. } if message.contains("not displayed yet")
+            ))
+            .count(),
+        2
+    );
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn catalog_factory_from_upstream_fixture_renders_workspace_panel() {
+    let fixture = crate::test_paths::manifest_dir()
+        .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
+    let compiled = compile_directory(&fixture, None).expect("fixture compiles");
+    let source = paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap())
+        .expect("emit CommonJS factory");
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_catalog(&source, host.clone()).expect("factory starts");
+    assert_eq!(runtime.contributions().workspace_panels[0].id, "counter");
+    let tree = subscribe_and_render(&runtime, &host);
+    let text = texts(&tree).join("\n");
+    assert!(text.contains("Workspace plugin panel"));
+    assert!(text.contains("Fixture workspace"));
+    assert!(text.contains("RPC counter: 0"));
+    let report = runtime.shutdown().unwrap();
+    assert!(report.cleanup_invoked);
+    assert_eq!(report.cleanup_error, None);
+}
+
+#[test]
+fn catalog_esbuild_factory_loads_client_hosts_and_default_getter() {
+    let source = r#"(function(require) {
+        const module = { exports: {} };
+        const exports = module.exports;
+        var __export = (target, all) => {
+            for (var name in all)
+                Object.defineProperty(target, name, { get: all[name], enumerable: true });
+        };
+        var client_exports = {};
+        __export(client_exports, { default: () => contribute });
+        module.exports = Object.defineProperty(client_exports, "__esModule", { value: true });
+        var react = require("react");
+        var jsx_runtime = require("react/jsx-runtime");
+        var native = require("react-native");
+        if (!react.createElement || !jsx_runtime.jsxs || !jsx_runtime.Fragment ||
+            !require("@getpaseo/plugin").defineRpc || !require("@getpaseo/plugin/client").useRpc ||
+            !require("@getpaseo/plugin/client/ui").Markdown ||
+            !require("@getpaseo/plugin/client/react-native").Markdown ||
+            !require("@tanstack/react-query").useMutation || !require("zod").z)
+            throw new Error("missing host export");
+        function contribute(client) {
+            return client.addWorkspacePanel({
+                id: "hello", title: "Hello",
+                Component: () => (0, jsx_runtime.jsx)(native.Text, { children: "from factory" })
+            });
+        }
+        return module.exports;
+    })"#;
+    let runtime = start_catalog(source, Arc::default()).unwrap();
+    let tree = runtime.render_workspace_panel("hello", input()).unwrap();
+    assert_eq!(texts(&tree), ["from factory"]);
+    let report = runtime.shutdown().unwrap();
+    assert!(report.cleanup_invoked);
+    assert_eq!(report.cleanup_error, None);
+}
+
+#[test]
+fn catalog_factory_rejects_unknown_hosts_and_missing_setup_or_cleanup() {
+    assert!(matches!(
+        start_catalog(r#"(require => require("node:fs"))"#, Arc::default()),
+        Err(PluginError::UnsupportedModule { specifier, .. }) if specifier == "node:fs"
+    ));
+    assert!(matches!(
+        start_catalog("(() => ({}))", Arc::default()),
+        Err(PluginError::MissingDefaultExport { .. })
+    ));
+    assert!(matches!(
+        start_catalog("(() => ({ default() {} }))", Arc::default()),
+        Err(PluginError::MissingCleanup)
+    ));
+}
+
+#[test]
+fn catalog_legacy_graph_still_loads_and_bad_envelopes_fail() {
+    let bundle = synthetic_bundle("export default () => () => {};");
+    let legacy = json!({ "format": "paseo-rs.module-graph.v1", "graph": bundle.client });
+    let runtime = start_catalog(&legacy.to_string(), Arc::default()).unwrap();
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+    for invalid in [
+        r#"{"format":"paseo-rs.module-graph.v1"}"#,
+        r#"{"format":"unknown","graph":{}}"#,
+        "",
+    ] {
+        assert!(ClientPluginBundle::from_catalog_source(invalid).is_err());
+    }
+}
+
+#[test]
+fn catalog_factory_keeps_live_bindings_across_reexports_and_lazy_loads() {
+    use std::fs;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir(root.join("client")).unwrap();
+    for (file, source) in [
+        (
+            "paseo-plugin.json",
+            r#"{"id":"local-example","requirements":{"paseo":">=0.8.0"}}"#,
+        ),
+        (
+            "client/state.ts",
+            r#"export let value = 1;
+               export function bump() { value++; }
+               export default function() { return value; }"#,
+        ),
+        (
+            "client/barrel.ts",
+            r#"export * from "./state";
+               export { default, value as current } from "./state";"#,
+        ),
+        (
+            "index.client.tsx",
+            r#"import read, { bump, current } from "./client/barrel";
+               import * as state from "./client/state";
+               import { Text } from "react-native";
+               export default client => {
+                   const before = current;
+                   let lazy;
+                   import("./client/state").then(ns => { lazy = ns === state; });
+                   bump();
+                   return client.addWorkspacePanel({
+                       id: "live", title: "Live",
+                       Component: () => <Text>{[before, current, read(), state.value, lazy].join(":")}</Text>
+                   });
+               };"#,
+        ),
+    ] {
+        fs::write(root.join(file), source).unwrap();
+    }
+    let compiled = compile_directory(root, None).unwrap();
+    let source =
+        paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
+    let runtime = start_catalog(&source, Arc::default()).unwrap();
+    let tree = runtime.render_workspace_panel("live", input()).unwrap();
+    assert_eq!(texts(&tree), ["1:2:2:2:true"]);
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[derive(Default)]
+struct SettingsHost(Mutex<Option<Value>>);
+impl PluginClientHost for SettingsHost {
+    fn read_device_settings(&self, id: &str) -> Result<Option<Value>, String> {
+        assert_eq!(id, "display");
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn write_device_settings(&self, id: &str, value: Value) -> Result<(), String> {
+        assert_eq!(id, "display");
+        *self.0.lock().unwrap() = Some(value);
+        Ok(())
+    }
+
+    fn invoke_rpc(&self, _: RpcInvocation, _: RpcCompletion) {
+        panic!("device settings must stay local");
+    }
+
+    fn list_agents(
+        &self,
+        _: AgentListInvocation,
+        _: AgentEventSink,
+        _: HostCompletion<Result<(), HostCallError>>,
+    ) {
+        unreachable!();
+    }
+}
+
+#[test]
+fn device_settings_save_reopen_and_reset() {
+    let host = Arc::new(SettingsHost::default());
+    let start = || {
+        PluginUiRuntime::start_bundle_with_host(
+            synthetic_bundle(
+                r#"import { defineSettings } from "@getpaseo/plugin";
+                import { useSettings } from "@getpaseo/plugin/client";
+                import { createElement } from "react";
+                import { z } from "zod";
+                const display = defineSettings({id: "display", version: 1, scope: "device",
+                    schema: z.object({title: z.string().default("Default")})});
+                export default client => {
+                    client.addWorkspacePanel({id:"prefs", title:"Prefs", Component() {
+                        const s = useSettings(display);
+                        return createElement("Pressable", {
+                            accessibilityLabel:"Change",
+                            onPress: () => s.values.title === "Saved"
+                                ? s.reset() : s.save({title:"Saved"}, s.revision)
+                        }, s.values.title);
+                    }});
+                    return () => {};
+                }"#,
+            ),
+            host.clone(),
+        )
+        .unwrap()
+    };
+    for (before, after) in [("Default", "Saved"), ("Saved", "Default")] {
+        let runtime = start();
+        let tree = runtime.render_workspace_panel("prefs", input()).unwrap();
+        assert_eq!(texts(&tree), [before]);
+        let updated = runtime
+            .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Change"))
+            .unwrap();
+        assert_eq!(texts(&updated), [after]);
+        runtime.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn host_settings_report_unavailable_rpc() {
+    let runtime = start_synthetic(
+        r#"import { useSettings } from "@getpaseo/plugin/client";
+        export default client => {
+            client.addWorkspacePanel({id:"prefs", title:"Prefs", Component() {
+                return useSettings({id: "display", version: 1, scope: "host"});
+            }});
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let error = runtime
+        .render_workspace_panel("prefs", input())
+        .unwrap_err();
+    assert!(error.to_string().contains("settingsRpc is unavailable"));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn settings_screens_validate_registration_and_preserve_order() {
+    let runtime = start_synthetic(
+        r#"export default function contribute(client) {
+            const screen = {id: " general ", title: "General", icon: "settings", Component() { return null; }};
+            const remove = client.addSettingsScreen(screen);
+            for (const [patch, expected] of [
+                [{id: "general"}, "Duplicate settings screen: general"],
+                [{id: "bad id"}, "Invalid settings screen id"],
+                [{id: "other", title: " "}, "Invalid settings screen"],
+                [{id: "other", icon: 42}, "icon"],
+                [{id: "other", Component: 42}, "callable"],
+            ]) {
+                try {
+                    client.addSettingsScreen({...screen, ...patch});
+                    throw new Error("unexpected success");
+                } catch (error) {
+                    if (!String(error).includes(expected)) throw error;
+                }
+            }
+            client.addSettingsScreen({id: "advanced", title: "Advanced", component() { return null; }});
+            client.addCommandCenterItem({id: "remove", title: "Remove", onSelect() { remove(); remove(); }});
+            return remove;
+        }"#,
+    )
+    .unwrap();
+    let screens = runtime.contributions().settings_screens;
+    assert_eq!(screens.len(), 2);
+    assert_eq!(screens[0].id, "general");
+    assert_eq!(screens[0].title, "General");
+    assert_eq!(screens[0].icon, Some(PluginIcon::Named("settings".into())));
+    assert_eq!(screens[1].id, "advanced");
+    runtime.select_command_center_item("remove").unwrap();
+    assert_eq!(runtime.contributions().settings_screens, screens[1..]);
+    assert!(runtime.render_settings_screen("general", input()).is_err());
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn settings_and_workspace_panels_receive_the_connected_host_and_desktop_layout() {
+    let runtime = start_synthetic(
+        r#"import { createElement } from "react";
+        export default function contribute(client) {
+            function View({host, layout}) {
+                return createElement("Text", null, [host.id, host.label, layout.platform, layout.compact].join("/"));
+            }
+            const panel = client.addWorkspacePanel({id: "panel", title: "Panel", Component: View});
+            const screen = client.addSettingsScreen({id: "screen", title: "Settings", component: View});
+            return () => { panel(); screen(); };
+        }"#,
+    )
+    .unwrap();
+    let mut props = input();
+    props.host_id = "server-1".into();
+    props.host_label = "My host".into();
+    for tree in [
+        runtime
+            .render_workspace_panel("panel", props.clone())
+            .unwrap(),
+        runtime.render_settings_screen("screen", props).unwrap(),
+    ] {
+        assert_eq!(texts(&tree), ["server-1/My host/web/false"]);
+    }
+}
+
+#[test]
+fn settings_screen_dispatch_is_scoped_to_the_mounted_instance() {
+    let runtime = start_synthetic(
+        r#"import { useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        export default function contribute(client) {
+            let count = 0;
+            client.addWorkspacePanel({id: "shared", title: "Panel", Component() { return null; }});
+            const dispose = client.addSettingsScreen({
+                id: "shared", title: "Settings",
+                component(props) {
+                    if (props.workspaceId !== undefined || useWorkspace() !== null) throw new Error("unexpected workspace");
+                    return createElement("Pressable", {
+                        accessibilityLabel: "Increment", onPress() { count++; },
+                    }, String(count));
+                },
+            });
+            client.addCommandCenterItem({id: "dispose", title: "Dispose", onSelect: dispose});
+            return dispose;
+        }"#,
+    )
+    .unwrap();
+    let panel = runtime.render_workspace_panel("shared", input()).unwrap();
+    let first = runtime.render_settings_screen("shared", input()).unwrap();
+    assert_eq!(texts(&first), ["0"]);
+    let handler = labeled_press_handler(&first, "Increment");
+    runtime.dispatch_ui_event(first.revision, handler).unwrap();
+    let updated = runtime.render_settings_screen("shared", input()).unwrap();
+    assert_eq!(updated.instance_id, first.instance_id);
+    assert_eq!(texts(&updated), ["1"]);
+    runtime
+        .unmount_workspace_panel(updated.instance_id)
+        .unwrap();
+    let handler = labeled_press_handler(&updated, "Increment");
+    assert!(
+        runtime
+            .dispatch_ui_event(updated.revision, handler)
+            .is_err()
+    );
+    let next = runtime.render_settings_screen("shared", input()).unwrap();
+    assert_ne!(next.instance_id, first.instance_id);
+    runtime.select_command_center_item("dispose").unwrap();
+    let handler = labeled_press_handler(&next, "Increment");
+    assert!(runtime.dispatch_ui_event(next.revision, handler).is_err());
+    assert_eq!(
+        runtime
+            .render_workspace_panel("shared", input())
+            .unwrap()
+            .instance_id,
+        panel.instance_id
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn settings_controls_dispatch_action_and_next_switch_value() {
+    let runtime = start_synthetic(
+        r#"import { SettingsSection, SettingsSwitch, SettingsAction } from "@getpaseo/plugin/client/ui";
+        import { createElement as h } from "react";
+        export default function contribute(client) {
+            let enabled = false;
+            let count = 0;
+            return client.addSettingsScreen({
+                id: "controls", title: "Controls",
+                component() {
+                    return h(SettingsSection, {title: "Options", description: "Details"},
+                        h(SettingsSwitch, {label: "Enable", onValueChange(next) { enabled = next; }, value: enabled}),
+                        h(SettingsAction, {label: "Count", actionLabel: "Increment", onPress() { count++; }}),
+                        String(enabled) + ":" + count);
+                },
+            });
+        }"#,
+    )
+    .unwrap();
+    let mut tree = runtime.render_settings_screen("controls", input()).unwrap();
+    assert!(matches!(
+        tree.root,
+        NeutralNode::Element {
+            component: HostComponentKind::SettingsSection,
+            ..
+        }
+    ));
+    for (kind, event, expected) in [
+        (HostComponentKind::SettingsSwitch, "onValueChange", "true:0"),
+        (HostComponentKind::SettingsAction, "onPress", "true:1"),
+        (
+            HostComponentKind::SettingsSwitch,
+            "onValueChange",
+            "false:1",
+        ),
+    ] {
+        let handler = nodes(&tree)
+            .into_iter()
+            .find_map(|node| match node {
+                NeutralNode::Element {
+                    component, events, ..
+                } if *component == kind => events.get(event).copied(),
+                _ => None,
+            })
+            .unwrap();
+        runtime.dispatch_ui_event(tree.revision, handler).unwrap();
+        tree = runtime.render_settings_screen("controls", input()).unwrap();
+        assert_eq!(texts(&tree), [expected]);
+    }
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn device_settings_migrate_validate_and_preserve_unreadable_records() {
+    let host = Arc::new(SettingsHost::default());
+    let bundle = r#"import { useSettings } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const display = {id: "display", version: 2, scope: "device",
+            schema: z.object({title: z.string().default("reset"), enabled: z.boolean().default(() => false)}),
+            migrate(old, from) {
+                const values = {title: old.name ? old.name + from : 42, junk: true};
+                return old.async ? Promise.resolve(values) : values;
+            }};
+        export default client => client.addWorkspacePanel({
+            id:"prefs", title:"Prefs", Component() {
+                const s = useSettings(display);
+                return createElement("Pressable", {accessibilityLabel: "Reset", onPress: s.reset}, s.status === "ready"
+                    ? s.values.title + ":" + s.values.enabled : s.status);
+            }
+        });"#;
+    for (version, name, asynchronous, expected) in [
+        (1, "old", false, "old1:false"),
+        (1, "old", true, "old1:false"),
+        (1, "", true, "invalid"),
+        (3, "future", false, "invalid"),
+    ] {
+        let raw = json!({"version":version,"values":{"name":name,"async":asynchronous}});
+        *host.0.lock().unwrap() = Some(raw.clone());
+        let runtime =
+            PluginUiRuntime::start_bundle_with_host(synthetic_bundle(bundle), host.clone())
+                .unwrap();
+        let tree = runtime.render_workspace_panel("prefs", input()).unwrap();
+        assert_eq!(texts(&tree), [expected]);
+        let stored = if expected == "invalid" {
+            raw
+        } else {
+            json!({"version":2,"values":{"title":"old1","enabled":false}})
+        };
+        assert_eq!(host.0.lock().unwrap().as_ref(), Some(&stored));
+        if expected != "invalid" {
+            let reset = runtime
+                .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Reset"))
+                .unwrap();
+            assert_eq!(texts(&reset), ["reset:false"]);
+        }
+        runtime.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn zod_defaults_run_only_for_undefined_values() {
+    let runtime = start_synthetic(
+        r#"import { z } from "zod";
+        import { createElement } from "react";
+        let calls = 0;
+        const field = z.number().nullable().default(() => ++calls);
+        const schema = z.object({ n: field });
+        export default client => client.addWorkspacePanel({
+            id: "defaults", title: "Defaults", Component() {
+                return createElement("Text", null, JSON.stringify([
+                    schema.parse({}).n, schema.parse({n: null}).n,
+                    schema.parse({n: 0}).n, field.parse(undefined), calls
+                ]));
+            }
+        });"#,
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("defaults", input()).unwrap();
+    assert_eq!(texts(&tree), ["[1,null,0,2,2]"]);
     runtime.shutdown().unwrap();
 }

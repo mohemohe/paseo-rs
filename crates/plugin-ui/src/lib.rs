@@ -28,7 +28,7 @@ pub use types::{
     HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PanelLayout, PanelRenderInput,
     PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
     PluginContributions, PluginIcon, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
-    RpcInvocation, WorkspacePanelContribution,
+    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, WorkspacePanelContribution,
 };
 
 #[cfg(test)]

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.github.search_repositories.response","payload":{"requestId":"rpc-8","repositories":[{"id":"R_1","name":"repo","nameWithOwner":"org/repo","description":null,"visibility":"public","updatedAt":"2026-01-01T00:00:00.000Z","cloneUrl":"https://github.com/org/repo.git"}],"available":true,"status":"success","error":null}}}

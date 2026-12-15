@@ -310,6 +310,138 @@ fn fork_workspace_retry_tracks_the_source_settings_and_history() {
 }
 
 #[test]
+fn workspace_picker_search_and_checkout_use_the_new_project() {
+    let (mut state, received) = live_state();
+    state.projects.push(crate::sidebar_model::ProjectInfo {
+        id: "empty".into(),
+        name: "Empty".into(),
+        root_path: "/empty".into(),
+        view_key: String::new(),
+    });
+    open_workspace_form(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("new-workspace-project");
+    rt.click("new-workspace-project-empty");
+    rt.click("new-workspace-worktree");
+    drain(&received);
+    rt.click("new-workspace-ref");
+    let suggestions = |expected: &str| {
+        let BridgeCommand::Branch(BranchQuery::Suggestions { cwd, query, reply }) =
+            received.try_recv().unwrap()
+        else {
+            panic!("expected branch suggestions")
+        };
+        assert_eq!(cwd, "/empty");
+        assert_eq!(query, expected);
+        reply
+    };
+    let stale = suggestions("");
+    rt.click("new-workspace-ref-search");
+    rt.key(KeyEvent::from(Key::Text("rel".into())));
+    rt.frame(0.016);
+    suggestions("rel")
+        .set(Ok(vec!["refs/remotes/origin/release".into()]))
+        .unwrap();
+    stale.set(Ok(vec!["main".into()])).unwrap();
+    rt.update_if(|state, _| drain_picked_files(state));
+    rt.frame(0.016);
+    assert!(rt.find("new-workspace-ref-main").is_none());
+    rt.click("new-workspace-checkout-true");
+    rt.click("new-workspace-ref-release");
+    assert!(rt.find("new-workspace-branch-name").is_none());
+    let form = rt.state.compose.drafts[&key]
+        .fork
+        .as_ref()
+        .unwrap()
+        .new_workspace
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(form.clone().into_source()).unwrap(),
+        serde_json::json!({
+            "kind":"worktree","cwd":"/empty","projectId":"empty","action":"checkout","refName":"release"
+        })
+    );
+}
+
+#[test]
+fn workspace_form_sources_and_branch_validation() {
+    let (mut state, received) = live_state();
+    open_workspace_form(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    state.selected_composer_mut().replace_text("start");
+    state.projects.push(crate::sidebar_model::ProjectInfo {
+        id: "empty".into(),
+        name: "Empty".into(),
+        root_path: "/empty".into(),
+        view_key: String::new(),
+    });
+    choose_project(&mut state, &key, "empty");
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+    let source = |s: &mut State| {
+        serde_json::to_value(workspace_form_mut(s, &key).unwrap().clone().into_source()).unwrap()
+    };
+    let mut expected = serde_json::json!({"kind":"worktree","cwd":"/empty","projectId":"empty"});
+    assert_eq!(source(&mut state), expected);
+    assert_eq!(
+        state.compose.drafts[&key].fork.as_ref().unwrap().cwd,
+        "/empty"
+    );
+    workspace_form_mut(&mut state, &key)
+        .unwrap()
+        .worktree
+        .selected_ref = Some("release".into());
+    expected["action"] = "branch-off".into();
+    expected["refName"] = "release".into();
+    assert_eq!(source(&mut state), expected);
+    drain(&received);
+    for name in ["BAD", "main", "feature/ui"] {
+        state
+            .compose
+            .branches
+            .get_mut(&key)
+            .unwrap()
+            .name
+            .replace_text(name);
+        query_branches(&mut state, &key, true);
+        assert!(!can_send(&state));
+        if name == "BAD" {
+            assert!(received.try_recv().is_err());
+            assert!(matches!(
+                state.compose.branches[&key].validation.get(),
+                Some(Err(_))
+            ));
+            continue;
+        }
+        let BridgeCommand::Branch(BranchQuery::Validate { cwd, reply, .. }) =
+            received.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(cwd, "/empty");
+        reply
+            .set(if name == "main" {
+                Err("already exists".into())
+            } else {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(can_send(&state), name != "main");
+    }
+    expected["branchName"] = "feature/ui".into();
+    assert_eq!(source(&mut state), expected);
+    workspace_form_mut(&mut state, &key)
+        .unwrap()
+        .worktree
+        .checkout = true;
+    expected.as_object_mut().unwrap().remove("branchName");
+    expected["action"] = "checkout".into();
+    assert_eq!(source(&mut state), expected);
+}
+
+#[test]
 fn fork_workspace_form_is_shared_with_sidebar_and_limits_non_git_sources() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
@@ -2850,13 +2982,21 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
             workspace_id: state.selected_workspace.clone(),
             agent_id: String::new(),
             title: "Counter pill".to_owned(),
-            icon: None,
+            icon: Some(paseo_plugin_ui::PluginIcon::Named("Blocks".into())),
             label: Some("Count".to_owned()),
         }],
     }];
     let mut rt = runtime(state);
     rt.frame(0.0);
 
+    assert_eq!(
+        rt.state.plugin_runtime_snapshots[0].composer_pills[0].icon,
+        Some(paseo_plugin_ui::PluginIcon::Named("Blocks".into()))
+    );
+    assert!(
+        rt.find("composer-plugin-icon-local-example-counter-pill")
+            .is_some()
+    );
     rt.click("composer-diff-pill");
     assert_eq!(rt.state.open_menu, Some(crate::state::ShellMenu::Git));
     rt.update(|state, _| crate::state::set_open_menu(state, None));
@@ -2991,7 +3131,9 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
     ] {
         let mut state = State::default();
         stream_selected(&mut state);
-        let window = width + crate::theme::metrics::SIDEBAR_WIDTH + 32.0;
+        // Isolate toolbar breakpoints from the sidebar's adaptive width.
+        state.sidebar_open = false;
+        let window = width + 32.0;
         let mut rt = Runtime::new(state, view, (window, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -3006,7 +3148,7 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
         assert_eq!(rect("composer-box")[2], width, "{row:?}");
         assert_eq!(rt.find("composer-context").is_some(), row[2] >= 128.0);
         if width == 68.0 {
-            // Rune's 420 pt window minimum leaves less than three buttons can occupy.
+            // This synthetic width leaves less space than three buttons occupy.
             assert_eq!(row[2], 48.0);
             continue;
         }
@@ -3078,7 +3220,8 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
 fn folded_effort_is_disabled_while_loading() {
     let (mut state, _received) = live_state();
     state.compose.catalogs.clear();
-    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    state.sidebar_open = false;
+    let mut rt = Runtime::new(state, view, (212.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt.click("composer-model");
@@ -3093,7 +3236,8 @@ fn folded_settings_without_a_model_catalogue_still_offer_mode_and_features() {
     let workspace = state.selected_workspace.clone();
     let agent = state.selected_agent.clone();
     state.agent_mut(&workspace, &agent).unwrap().config.provider = "other".to_owned();
-    let mut rt = Runtime::new(state, view, (532.0, 900.0), Env::new(true, 1.0));
+    state.sidebar_open = false;
+    let mut rt = Runtime::new(state, view, (212.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt.click("composer-model");

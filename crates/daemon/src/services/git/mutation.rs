@@ -188,13 +188,7 @@ pub(crate) fn push_current_branch(cwd: &str, paseo_home: &Path) -> Result<(), Ch
     };
     let paseo_owned = git
         .stdout(&["rev-parse", "--show-toplevel"])
-        .is_some_and(|root| {
-            paseo_core::workspace_provisioning::is_paseo_owned_worktree_path(
-                root.trim(),
-                paseo_home,
-                None,
-            )
-        });
+        .is_some_and(|root| crate::services::is_paseo_owned_worktree_path(root.trim(), paseo_home));
     // Branch settings are read under the stored name; the refspec keeps git's
     // disambiguated spelling (upstream `readStoredBranchName`).
     let stored = stored_branch_name(&git, &branch);

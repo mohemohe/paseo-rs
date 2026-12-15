@@ -28,7 +28,7 @@ use paseo_protocol::{
 };
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
-use crate::bridge::BridgeCommand;
+use crate::bridge::{BranchQuery, BranchReply, BridgeCommand};
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, ShellMenu, State,
     TimelineKind, VisibleError, WorkspaceTab, WorkspaceTabSlot, select_agent,
@@ -107,6 +107,25 @@ pub enum WorkspaceIsolation {
 pub struct NewWorkspaceForm {
     pub project: ForkProject,
     pub isolation: WorkspaceIsolation,
+    pub worktree: WorktreeChoices,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WorktreeChoices {
+    pub checkout: bool,
+    pub selected_ref: Option<String>,
+    pub branch_name: String,
+}
+
+#[derive(Default)]
+pub(crate) struct BranchInputs {
+    pub search: rune::TextEdit,
+    pub name: rune::TextEdit,
+    pub suggestions: BranchReply<Vec<String>>,
+    pub validation: BranchReply<()>,
+    suggestions_pending: bool,
+    validation_pending: bool,
+    pub checkout: bool,
 }
 
 impl NewWorkspaceForm {
@@ -126,16 +145,31 @@ impl NewWorkspaceForm {
             WorkspaceIsolation::Worktree => {
                 // A fork branches from the local ref, including commits not yet pushed.
                 // Detached HEAD and fresh drafts leave the default base to the daemon.
-                let ref_name = branch
-                    .filter(|name| !name.is_empty())
-                    .and_then(|name| NonEmptyString::new(format!("refs/heads/{name}")).ok());
+                let choices = self.worktree;
+                let branch_name = (!choices.checkout)
+                    .then(|| NonEmptyString::new(choices.branch_name).ok())
+                    .flatten();
+                let ref_name = choices
+                    .selected_ref
+                    .and_then(|name| NonEmptyString::new(name).ok())
+                    .or_else(|| {
+                        branch
+                            .filter(|name| !name.is_empty())
+                            .and_then(|name| NonEmptyString::new(format!("refs/heads/{name}")).ok())
+                    });
                 WorkspaceCreateSource::Worktree {
                     cwd: Some(checkout),
                     project_id,
-                    action: ref_name.as_ref().map(|_| WorktreeAction::BranchOff),
+                    action: if choices.checkout {
+                        Some(WorktreeAction::Checkout)
+                    } else if ref_name.is_some() || branch_name.is_some() {
+                        Some(WorktreeAction::BranchOff)
+                    } else {
+                        None
+                    },
                     ref_name,
                     base_branch: None,
-                    branch_name: None,
+                    branch_name,
                     checkout_source: None,
                     github_pr_number: None,
                     worktree_slug: None,
@@ -570,6 +604,7 @@ pub(crate) fn open_fork_draft(
         NewWorkspaceForm {
             project,
             isolation: WorkspaceIsolation::Directory,
+            worktree: WorktreeChoices::default(),
         }
     });
     let model = config.model.or(config.runtime_model);
@@ -625,6 +660,7 @@ pub(crate) fn open_workspace_form(state: &mut State) {
                     branch: None,
                 },
                 isolation: WorkspaceIsolation::Directory,
+                worktree: WorktreeChoices::default(),
             }),
         })),
         ..DraftConfig::default()
@@ -653,6 +689,118 @@ pub(crate) fn choose_workspace_isolation(
         && form.project.is_git
     {
         form.isolation = isolation;
+        state.compose.branches.entry(key.clone()).or_default();
+    }
+}
+
+pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str) {
+    let Some(project) = state.projects.iter().find(|p| p.id == id) else {
+        return;
+    };
+    let Some(setup) = state
+        .compose
+        .drafts
+        .get_mut(key)
+        .and_then(|d| d.fork.as_mut())
+    else {
+        return;
+    };
+    let Some(form) = setup.new_workspace.as_mut() else {
+        return;
+    };
+    if form.project.id == id || state.compose.creating.contains_key(key) {
+        return;
+    }
+    // Empty projects have no checkout descriptor yet.
+    let is_git = state
+        .workspaces
+        .iter()
+        .find(|ws| ws.project_id == id)
+        .is_none_or(|ws| ws.supports_worktrees());
+    setup.cwd.clone_from(&project.root_path);
+    form.project = ForkProject {
+        id: project.id.clone(),
+        name: project.name.clone(),
+        checkout: project.root_path.clone(),
+        branch: None,
+        is_git,
+    };
+    if !is_git {
+        form.isolation = WorkspaceIsolation::Directory;
+    }
+    form.worktree = WorktreeChoices::default();
+    state
+        .compose
+        .branches
+        .insert(key.clone(), BranchInputs::default());
+}
+
+pub(crate) fn workspace_form_mut<'a>(
+    state: &'a mut State,
+    key: &ComposerDraftKey,
+) -> Option<&'a mut NewWorkspaceForm> {
+    state
+        .compose
+        .drafts
+        .get_mut(key)?
+        .fork
+        .as_mut()?
+        .new_workspace
+        .as_mut()
+}
+
+pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate: bool) {
+    let Some(form) = state
+        .compose
+        .drafts
+        .get_mut(key)
+        .and_then(|d| d.fork.as_mut()?.new_workspace.as_mut())
+    else {
+        return;
+    };
+    let cwd = state
+        .projects
+        .iter()
+        .find(|p| p.id == form.project.id)
+        .map_or_else(|| form.project.checkout.clone(), |p| p.root_path.clone());
+    let inputs = state.compose.branches.entry(key.clone()).or_default();
+    let request = if validate {
+        let name = inputs.name.text.trim().to_owned();
+        form.worktree.branch_name.clone_from(&name);
+        inputs.validation = Default::default();
+        inputs.validation_pending = false;
+        if name.is_empty() {
+            return;
+        }
+        if let Err(error) = paseo_core::workspace_provisioning::validate_branch_slug(&name) {
+            let _ = inputs.validation.set(Err(error));
+            return;
+        }
+        if name.ends_with('/') || name.contains("//") {
+            let _ = inputs.validation.set(Err("無効なブランチ名".into()));
+            return;
+        }
+        inputs.validation_pending = true;
+        BranchQuery::Validate {
+            cwd,
+            name,
+            reply: inputs.validation.clone(),
+        }
+    } else {
+        inputs.suggestions = Default::default();
+        inputs.suggestions_pending = true;
+        BranchQuery::Suggestions {
+            cwd,
+            query: inputs.search.text.clone(),
+            reply: inputs.suggestions.clone(),
+        }
+    };
+    if !state
+        .bridge_commands
+        .as_ref()
+        .is_some_and(|tx| tx.send(BridgeCommand::Branch(request.clone())).is_ok())
+    {
+        request.reject("ホストが接続されていません");
     }
 }
 
@@ -961,6 +1109,7 @@ pub struct ComposerStore {
     pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
+    pub(crate) branches: BTreeMap<ComposerDraftKey, BranchInputs>,
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
     catalogs: Vec<ProviderCatalog>,
@@ -1014,6 +1163,7 @@ impl Default for ComposerStore {
             completion: Default::default(),
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
+            branches: BTreeMap::new(),
             overlays: BTreeMap::new(),
             catalogs: Vec::new(),
             catalog_requested: false,
@@ -1136,6 +1286,7 @@ impl ComposerStore {
     pub(crate) fn forget_draft(&mut self, key: &ComposerDraftKey) {
         self.drop_attachments(key);
         self.drafts.remove(key);
+        self.branches.remove(key);
         self.creation_ids.remove(key);
         self.resends.remove(key);
         self.restored.remove(key);
@@ -2877,13 +3028,24 @@ fn spawn_picker(
     Err("The native file picker is only available on macOS".to_owned())
 }
 
-/// Attaches what the picker returned; `true` when anything arrived.
+/// Live poll hook for asynchronous composer pickers. A wake alone does not
+/// invalidate Rune's cached view, so report each completed branch query once.
 pub(crate) fn drain_picked_files(state: &mut State) -> bool {
     let mut picked = Vec::new();
     while let Ok(files) = state.compose.picked.try_recv() {
         picked.push(files);
     }
-    let changed = !picked.is_empty();
+    let mut changed = !picked.is_empty();
+    for inputs in state.compose.branches.values_mut() {
+        if inputs.suggestions_pending && inputs.suggestions.get().is_some() {
+            inputs.suggestions_pending = false;
+            changed = true;
+        }
+        if inputs.validation_pending && inputs.validation.get().is_some() {
+            inputs.validation_pending = false;
+            changed = true;
+        }
+    }
     for files in picked {
         add_paths_to(state, files.key, &files.paths, files.images_only);
     }
@@ -2931,6 +3093,28 @@ pub(crate) fn can_send(state: &State) -> bool {
         return false;
     };
     if !state.is_connected() || state.compose.creating.contains_key(&key) {
+        return false;
+    }
+    if let Some(form) = state
+        .compose
+        .drafts
+        .get(&key)
+        .and_then(|draft| draft.fork.as_ref()?.new_workspace.as_ref())
+        && form.isolation == WorkspaceIsolation::Worktree
+        && (if form.worktree.checkout {
+            form.worktree.selected_ref.is_none()
+        } else {
+            !form.worktree.branch_name.is_empty()
+                && !matches!(
+                    state
+                        .compose
+                        .branches
+                        .get(&key)
+                        .and_then(|i| i.validation.get()),
+                    Some(Ok(()))
+                )
+        })
+    {
         return false;
     }
     let attachments = state.compose.attachments.get(&key);

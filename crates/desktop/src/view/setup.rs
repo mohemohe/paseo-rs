@@ -1,0 +1,182 @@
+use crate::{
+    bridge::SetupCommand,
+    icons,
+    state::State,
+    theme::{Theme, type_scale},
+};
+use paseo_protocol::{SetupCommandStatus as Command, WorkspaceSetupStatus as Status};
+use rune::{El, ScrollSpec, col, icon, row, spacer, text};
+
+fn log(key: String, body: &str, t: &Theme) -> El {
+    let lines = body
+        .lines()
+        .map(|line| line.rsplit('\r').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    col()
+        .key(key)
+        .w_full()
+        .max_h(320.0)
+        .scroll(ScrollSpec { stick_bottom: true })
+        .padding(12.0)
+        .fill(t.surface2)
+        .child(
+            text(lines)
+                .font(type_scale::code())
+                .color(t.foreground)
+                .w_full()
+                .wrap()
+                .selectable(true),
+        )
+}
+
+pub(super) fn panel(state: &State, t: &Theme) -> El {
+    let id = &state.selected_workspace;
+    let snapshot = state.setup.snapshots.get(id);
+    let status = snapshot.map(|s| &s.status);
+    let (label, ink) = match status {
+        Some(Status::Completed) => ("完了", t.status_success),
+        Some(Status::Failed) => ("失敗", t.status_danger),
+        Some(Status::Blocked) => ("ブロック中", t.status_warning),
+        Some(Status::Running) => ("実行中", t.accent),
+        None => ("待機中", t.foreground_muted),
+    };
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            text("セットアップ")
+                .font(type_scale::lg())
+                .color(t.foreground),
+        )
+        .child(text(label).font(type_scale::base_medium()).color(ink))
+        .child(spacer());
+    if state.host_supports("workspaceSetupRun") {
+        let title = if snapshot.is_some() {
+            "セットアップを再実行"
+        } else {
+            "セットアップを実行"
+        };
+        header.push_child(super::action_button(
+            "setup-run",
+            title,
+            title,
+            !matches!(status, Some(Status::Running)),
+            t.surface3,
+            t.foreground,
+            |s, _| s.setup_action(SetupCommand::Run(s.selected_workspace.clone())),
+        ));
+    }
+    let mut panel = col()
+        .key("workspace-setup-panel")
+        .grow(1.0)
+        .w_full()
+        .scroll(ScrollSpec::default())
+        .padding(24.0)
+        .gap(14.0)
+        .child(header);
+    let Some(snapshot) = snapshot else {
+        return panel.child(text("セットアップの記録はありません").color(t.foreground_muted));
+    };
+    let commands = &snapshot.detail.commands;
+    let auto = commands
+        .iter()
+        .find(|c| c.status == Command::Running)
+        .or_else(|| commands.last())
+        .map(|c| c.index);
+    for c in commands {
+        let key = (id.clone(), c.index);
+        let expanded = state
+            .setup
+            .expanded
+            .get(&key)
+            .copied()
+            .unwrap_or(auto == Some(c.index));
+        let (status, ink) = match c.status {
+            Command::Running => ("実行中", t.accent),
+            Command::Completed => ("完了", t.status_success),
+            Command::Failed => ("失敗", t.status_danger),
+        };
+        let mut line = row()
+            .key(format!("setup-command-{}", c.index))
+            .role("button")
+            .label(c.command.clone())
+            .expanded(expanded)
+            .focusable(true)
+            .w_full()
+            .center_y()
+            .padding(12.0)
+            .gap(10.0)
+            .hover_fill(t.surface2)
+            .on_press(move |s: &mut State| {
+                s.setup.expanded.insert(key.clone(), !expanded);
+            })
+            .child(
+                icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    14.0,
+                )
+                .color(t.foreground_muted),
+            )
+            .child(
+                text(c.command.clone())
+                    .font(type_scale::code())
+                    .color(t.foreground)
+                    .shrink()
+                    .wrap(),
+            )
+            .child(spacer())
+            .child(text(status).font(type_scale::sm_medium()).color(ink));
+        if let Some(code) = c.exit_code.as_option() {
+            line.push_child(
+                text(format!("exit {code}"))
+                    .font(type_scale::code())
+                    .color(t.foreground_muted),
+            );
+        }
+        if let Some(ms) = c.duration_ms {
+            let duration = if ms < 1000.0 {
+                format!("{ms:.0} ms")
+            } else {
+                format!("{:.2} s", ms / 1000.0)
+            };
+            line.push_child(
+                text(duration)
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted),
+            );
+        }
+        let mut card = col()
+            .w_full()
+            .border(1.0, t.border)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .child(line);
+        if expanded && !c.log.is_empty() {
+            card.push_child(log(format!("setup-log-{}-{}", id, c.index), &c.log, t));
+        }
+        panel.push_child(card);
+    }
+    if commands.is_empty() {
+        if !snapshot.detail.log.is_empty() {
+            panel.push_child(log(format!("setup-log-{id}"), &snapshot.detail.log, t));
+        } else if snapshot.status == Status::Completed {
+            panel.push_child(text("セットアップコマンドはありません").color(t.foreground_muted));
+        }
+    }
+    if let Some(error) = snapshot.error.as_option() {
+        panel.push_child(
+            text(error.clone())
+                .color(t.destructive)
+                .w_full()
+                .wrap()
+                .selectable(true),
+        );
+    }
+    panel
+}

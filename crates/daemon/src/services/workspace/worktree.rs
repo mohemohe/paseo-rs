@@ -3,7 +3,7 @@
 //! `createWorktreeCore` (packages/server/src/server/worktree-core.ts:95).
 //!
 //! The worktree itself is created by `paseo_core::workspace_provisioning::create_paseo_worktree`
-//! at the upstream layout `$PASEO_HOME/worktrees/<project hash>/<slug>`, then registered as a
+//! at `<worktrees.root>/<project hash>/<slug>` (default root `$PASEO_HOME/worktrees`), then registered as a
 //! Paseo-owned `worktree` workspace. Change-request (pull request) sources need a forge and a
 //! remote fetch, and are rejected as unsupported before any git work starts.
 
@@ -22,7 +22,8 @@ use paseo_core::registry::{
 };
 use paseo_core::workspace_provisioning::{
     GitClient, SystemProcessRunner, WorktreeSource, create_paseo_worktree_from_source,
-    expand_tilde, is_paseo_owned_worktree_path, slugify, validate_branch_slug,
+    expand_tilde, has_paseo_worktree_metadata, is_paseo_owned_worktree_path, slugify,
+    validate_branch_slug,
 };
 use paseo_protocol::{EntityMetadata, WorktreeAction};
 
@@ -95,6 +96,24 @@ pub(crate) fn change_request_unsupported() -> WorktreeError {
     )
 }
 
+pub(crate) fn is_owned_checkout(path: &str, home: &Path, root: Option<&str>) -> bool {
+    if is_paseo_owned_worktree_path(path, home, root) {
+        return true;
+    }
+    // A changed worktrees.root does not invalidate a marked, registered linked checkout.
+    let cwd = Path::new(path);
+    has_paseo_worktree_metadata(cwd)
+        && git_stdout(cwd, &["worktree", "list", "--porcelain", "-z"]).is_ok_and(|listing| {
+            listing.split("\0\0").skip(1).any(|entry| {
+                entry
+                    .split('\0')
+                    .next()
+                    .and_then(|line| line.strip_prefix("worktree "))
+                    .is_some_and(|registered| are_equivalent_paths(registered, path))
+            })
+        })
+}
+
 /// Create the worktree and register its workspace. A failure after the worktree exists removes
 /// it again, like upstream `rollbackCreatedPaseoWorktree` (paseo-worktree-service.ts:138).
 pub(crate) fn provision_worktree_workspace(
@@ -114,7 +133,9 @@ pub(crate) fn provision_worktree_workspace(
     let checkout = git
         .checkout(&source_cwd)
         .map_err(|_| WorktreeError::unknown("Create worktree requires a git repository"))?;
-    let repo_root = if is_paseo_owned_worktree_path(&checkout.root_path, paseo_home, None) {
+    let worktrees_root = crate::services::worktrees_root(paseo_home);
+    let paseo_owned = is_owned_checkout(&checkout.root_path, paseo_home, worktrees_root.as_deref());
+    let repo_root = if paseo_owned {
         checkout
             .main_repo_root
             .clone()
@@ -133,7 +154,7 @@ pub(crate) fn provision_worktree_workspace(
         &repo_cwd,
         &source_cwd,
         paseo_home,
-        None,
+        worktrees_root.as_deref(),
         &slug,
         source,
     )
@@ -286,23 +307,121 @@ fn normalize_worktree_slug(value: &str) -> Result<String, WorktreeError> {
     Ok(slug)
 }
 
-const NAME_ADJECTIVES: [&str; 16] = [
-    "amber", "brave", "calm", "clever", "eager", "gentle", "happy", "jolly", "lively", "lucky",
-    "mellow", "nimble", "proud", "quiet", "rapid", "sunny",
+// Word lists from mnemonic-id 3.2.7 (createNameId).
+// The MIT License (MIT)
+//
+// Copyright (c) 2020 Mattias E. O. Andersson
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#[rustfmt::skip]
+const NAME_ADJECTIVES: &[&str] = &[
+    "absurd", "admiring", "adoring", "afraid", "agitated", "alert", "aloof", "amazing",
+    "amiable", "ancient", "angry", "animated", "anxious", "aquatic", "average", "awesome",
+    "awful", "bad", "bawdy", "beefy", "big", "bitter", "black", "blissful",
+    "blue", "blushing", "bold", "boring", "bouncy", "brave", "brawny", "breezy",
+    "bright", "brown", "busy", "calm", "charming", "chatty", "cheerful", "chilly",
+    "chosen", "civil", "clean", "clever", "clingy", "clumsy", "cold", "colorful",
+    "colossal", "cowardly", "cranky", "crazy", "creepy", "cruel", "cuddly", "curly",
+    "curvy", "cute", "dazzling", "decent", "demonic", "deranged", "devilish", "dirty",
+    "dreamy", "drunk", "dry", "dull", "durable", "eager", "eatable", "elastic",
+    "elderly", "electric", "elegant", "eloquent", "empty", "enhanced", "epic", "evil",
+    "excited", "exciting", "exotic", "fabulous", "faded", "famed", "famous", "fancy",
+    "fast", "fat", "fearless", "feeble", "festive", "fierce", "filthy", "finicky",
+    "flaky", "flashy", "flawless", "flimsy", "fluffy", "flying", "focused", "foolish",
+    "forlorn", "fragile", "frail", "frank", "frantic", "freezing", "fresh", "friendly",
+    "frosty", "funny", "furry", "fuzzy", "gallant", "gentle", "giant", "gifted",
+    "gigantic", "glorious", "glowing", "golden", "goofy", "gorgeous", "graceful", "gracious",
+    "grand", "grateful", "gray", "greasy", "great", "greedy", "green", "grey",
+    "groovy", "grumpy", "gullible", "hallowed", "handsome", "hanging", "hapless", "happy",
+    "hard", "hardcore", "hardy", "harsh", "hateful", "heavy", "hellish", "helpful",
+    "helpless", "heroic", "hesitant", "hideous", "hip", "holy", "homeless", "homely",
+    "honest", "hopeful", "horrible", "hot", "huge", "hulking", "human", "humane",
+    "humble", "humorous", "hungry", "hypnotic", "icky", "icy", "ideal", "idiotic",
+    "ignorant", "illegal", "immense", "impolite", "infamous", "innocent", "itchy", "jaded",
+    "jazzy", "jealous", "jittery", "jobless", "jolly", "jovial", "joyful", "joyous",
+    "jubilant", "juicy", "jumpy", "just", "juvenile", "kind", "large", "laughing",
+    "lavish", "lawful", "lazy", "lean", "learned", "legal", "legit", "lethal",
+    "lewd", "light", "little", "long", "loud", "lousy", "loved", "lovely",
+    "loyal", "lucid", "lucky", "lumpy", "lying", "macabre", "macho", "mad",
+    "magical", "majestic", "maniacal", "married", "massive", "mean", "meaty", "meek",
+    "mellow", "melodic", "melted", "merciful", "merry", "mighty", "military", "mindless",
+    "modern", "modest", "moldy", "money", "moody", "moonlit", "moving", "mundane",
+    "mushy", "musing", "mute", "naive", "nasty", "naughty", "neat", "needy",
+    "nervous", "new", "nice", "nifty", "nimble", "noble", "noisy", "normal",
+    "noxious", "obscene", "odd", "old", "orange", "ordinary", "organic", "outgoing",
+    "pale", "paltry", "panicky", "parched", "peaceful", "peachy", "perfect", "pink",
+    "placid", "plain", "plant", "plastic", "pleasant", "poetic", "polite", "poor",
+    "popular", "potent", "powerful", "precious", "premium", "pretty", "prime", "prolific",
+    "proud", "pumped", "punchy", "puny", "pure", "purple", "puzzled", "quaint",
+    "quick", "quiet", "quirky", "rabid", "rad", "radical", "ragged", "rainy",
+    "rampant", "rapid", "rare", "real", "rebel", "red", "regal", "regular",
+    "relaxed", "relieved", "resolute", "rich", "rigid", "ripe", "roasted", "robust",
+    "romantic", "rotten", "rough", "round", "royal", "rude", "rugged", "rural",
+    "rustic", "ruthless", "salty", "sassy", "scared", "scary", "scrawny", "selfish",
+    "serene", "serious", "shaggy", "shaky", "shallow", "sharp", "shiny", "shocking",
+    "short", "showy", "shrewd", "shy", "silent", "silly", "simple", "sincere",
+    "skillful", "skinny", "sleek", "sleepy", "slick", "slim", "slimy", "slippery",
+    "slow", "small", "smart", "smelly", "smiling", "smooth", "snappy", "sneaky",
+    "snobbish", "snotty", "snowy", "social", "soft", "soggy", "solid", "solitary",
+    "somber", "sordid", "sour", "special", "spicy", "spiffy", "spiky", "spiteful",
+    "splendid", "spooky", "spotless", "spotted", "spotty", "squalid", "stale", "sticky",
+    "stiff", "stingy", "stoic", "strange", "striped", "strong", "stunning", "stupid",
+    "suave", "subdued", "subtle", "sudden", "sulky", "supreme", "sweet", "swift",
+    "talented", "tall", "tame", "tasty", "tearful", "tedious", "tender", "terrible",
+    "terrific", "thankful", "thin", "thirsty", "tidy", "tiny", "tired", "torpid",
+    "tough", "towering", "tranquil", "tricky", "ugly", "unarmed", "unbiased", "uneven",
+    "unique", "unkempt", "unknown", "unlucky", "unruly", "unusual", "upbeat", "vengeful",
+    "venomous", "vigorous", "violent", "warm", "wasteful", "weak", "wealthy", "wet",
+    "white", "wicked", "wiggly", "wild", "wise", "witty", "wizardly", "worried",
+    "worthy", "wrathful", "wretched", "yellow", "young", "youthful", "zealous",
 ];
-const NAME_NOUNS: [&str; 16] = [
-    "badger", "comet", "falcon", "forest", "harbor", "lynx", "meadow", "otter", "panda", "pebble",
-    "river", "robin", "spruce", "tiger", "valley", "willow",
+#[rustfmt::skip]
+const NAME_NOUNS: &[&str] = &[
+    "albatross", "alpacka", "anaconda", "ape", "armadillo", "baboon", "badger", "bat",
+    "bear", "beaver", "bedbug", "bird", "blobfish", "blowfish", "bobcat", "buffalo",
+    "bulldog", "bullfrog", "bumblebee", "camel", "cat", "catfish", "cheetah", "chicken",
+    "chipmunk", "cobra", "cougar", "cow", "crab", "crocodile", "deer", "dingo",
+    "dinosaur", "dodo", "dog", "dolphin", "donkey", "dragon", "dragonfly", "duck",
+    "dugong", "eagle", "eel", "elephant", "elk", "emu", "falcon", "ferret",
+    "fireant", "fish", "flamingo", "fly", "fox", "frog", "gecko", "giraffe",
+    "goat", "goose", "gopher", "gorilla", "hamster", "hedgehog", "hippo", "horse",
+    "hound", "husky", "hyena", "impala", "insect", "jaguar", "jellyfish", "kangaroo",
+    "kiwi", "koala", "kolibri", "ladybug", "lamprey", "leopard", "liger", "lion",
+    "lionfish", "lizard", "llama", "lynx", "manatee", "mantis", "mayfly", "meerkat",
+    "mole", "monkey", "moose", "moth", "mouse", "mule", "narwhal", "newt",
+    "octopus", "ostrich", "otter", "owl", "panda", "panther", "parrot", "peacock",
+    "pelican", "penguin", "pig", "piranha", "platypus", "pony", "porcupine", "pug",
+    "puma", "quail", "rabbit", "racoon", "rat", "rhino", "robin", "scorpion",
+    "seahorse", "seal", "shark", "sheep", "shrimp", "skunk", "sloth", "snail",
+    "snake", "spider", "squid", "squirrel", "starfish", "stingray", "swan", "termite",
+    "tiger", "toad", "turkey", "turtle", "unicorn", "vampirebat", "vulture", "walrus",
+    "warthog", "wasp", "whale", "wolf", "wolverine", "wombat", "yak", "zebra",
 ];
 
-/// A random two-word name, standing in for upstream's `createNameId()` (mnemonic-id) when a
-/// branch-off names neither a slug nor a branch. Collisions resolve to unique names in the core.
 fn create_name_id() -> String {
     let bytes = uuid::Uuid::new_v4().into_bytes();
+    let adjective = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let noun = u16::from_be_bytes([bytes[2], bytes[3]]);
     format!(
         "{}-{}",
-        NAME_ADJECTIVES[usize::from(bytes[0]) % NAME_ADJECTIVES.len()],
-        NAME_NOUNS[usize::from(bytes[1]) % NAME_NOUNS.len()]
+        NAME_ADJECTIVES[usize::from(adjective) % NAME_ADJECTIVES.len()],
+        NAME_NOUNS[usize::from(noun) % NAME_NOUNS.len()]
     )
 }
 

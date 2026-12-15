@@ -1,0 +1,220 @@
+use std::path::Path;
+
+use super::{CreateError, SessionContext, WorkspaceService, broadcast_created, runtime, worktree};
+use crate::router::iso8601_utc_from_unix_ms;
+use paseo_core::paths::{get_realpath_aware_relative_path, normalize_path_for_identity};
+use paseo_core::workspace_provisioning::{
+    GitClient, SystemProcessRunner, expand_tilde, has_paseo_worktree_metadata,
+    resolve_paseo_worktrees_base_root,
+};
+use paseo_protocol::{
+    CheckoutError, CheckoutErrorCode, CreatePaseoWorktreeRequestPayload,
+    CreatePaseoWorktreeResponsePayload, OptionalNullable, PaseoWorktree,
+    PaseoWorktreeArchiveRequestPayload, PaseoWorktreeArchiveResponsePayload,
+    PaseoWorktreeListRequestPayload, PaseoWorktreeListResponsePayload, SessionOutboundMessage,
+    WorkspaceDescriptor,
+};
+
+fn unknown(error: impl ToString) -> CheckoutError {
+    CheckoutError {
+        code: CheckoutErrorCode::Unknown,
+        message: error.to_string(),
+    }
+}
+
+fn created_at(path: &Path) -> String {
+    let ms = std::fs::metadata(path).map_or(0, |stats| {
+        if let Some(birth) = stats
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .filter(|duration| !duration.is_zero())
+        {
+            return birth.as_millis() as i64;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            stats.ctime() * 1000 + stats.ctime_nsec() / 1_000_000
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    });
+    iso8601_utc_from_unix_ms(ms)
+}
+
+pub(super) fn list_worktrees(home: &Path, cwd: &str) -> Result<Vec<PaseoWorktree>, CheckoutError> {
+    if cwd.is_empty() {
+        return Err(unknown("cwd or repoRoot is required"));
+    }
+    let expanded = expand_tilde(cwd);
+    let cwd = Path::new(&expanded);
+    let listing =
+        worktree::git_stdout(cwd, &["worktree", "list", "--porcelain", "-z"]).map_err(|error| {
+            if worktree::git_stdout(cwd, &["rev-parse", "--git-dir"]).is_err() {
+                CheckoutError {
+                    code: CheckoutErrorCode::NotGitRepo,
+                    message: format!("Not a git repository: {expanded}"),
+                }
+            } else {
+                unknown(error)
+            }
+        })?;
+    let git = GitClient {
+        runner: SystemProcessRunner,
+    };
+    let root =
+        resolve_paseo_worktrees_base_root(home, crate::services::worktrees_root(home).as_deref())
+            .join(git.worktree_project_hash(cwd));
+    let mut entries = Vec::new();
+    // Git lists the main checkout first. NUL separators preserve unusual path names.
+    for record in listing.split("\0\0").skip(1) {
+        let mut fields = record.split('\0');
+        let Some(raw) = fields
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+        else {
+            continue;
+        };
+        let path = normalize_path_for_identity(raw);
+        if get_realpath_aware_relative_path(&root.to_string_lossy(), &path).is_none()
+            && !has_paseo_worktree_metadata(Path::new(&path))
+        {
+            continue;
+        }
+        let mut entry = PaseoWorktree {
+            created_at: created_at(Path::new(&path)),
+            worktree_path: path,
+            head: OptionalNullable::Null,
+            branch_name: OptionalNullable::Null,
+        };
+        for field in fields {
+            if let Some(branch) = field.strip_prefix("branch refs/heads/") {
+                entry.branch_name = OptionalNullable::Value(branch.to_owned());
+            } else if let Some(head) = field.strip_prefix("HEAD ") {
+                entry.head = OptionalNullable::Value(head.to_owned());
+            }
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+impl WorkspaceService {
+    pub(crate) async fn handle_paseo_worktree_list(
+        &self,
+        ctx: &SessionContext,
+        request: PaseoWorktreeListRequestPayload,
+    ) {
+        let home = self.inner.paseo_home.clone();
+        let cwd = request.repo_root.or(request.cwd).unwrap_or_default();
+        let result = tokio::task::spawn_blocking(move || list_worktrees(&home, &cwd))
+            .await
+            .unwrap_or_else(|error| Err(unknown(error)));
+        let (worktrees, error) = match result {
+            Ok(entries) => (entries, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        ctx.send_session(SessionOutboundMessage::PaseoWorktreeListResponse {
+            payload: Box::new(PaseoWorktreeListResponsePayload {
+                request_id: request.request_id,
+                worktrees,
+                error: error.into(),
+            }),
+        })
+        .await;
+    }
+
+    async fn create_paseo_worktree(
+        &self,
+        request: CreatePaseoWorktreeRequestPayload,
+    ) -> Result<WorkspaceDescriptor, CreateError> {
+        let inner = self.inner.clone();
+        let mut descriptor = tokio::task::spawn_blocking(move || {
+            let provisioned = worktree::provision_worktree_workspace(
+                &inner.paseo_home,
+                &inner.projects,
+                &inner.workspaces,
+                &worktree::WorktreeRequest {
+                    cwd: Some(request.cwd),
+                    project_id: request.project_id,
+                    worktree_slug: request.worktree_slug,
+                    action: request.action,
+                    ref_name: request.ref_name.map(String::from),
+                    change_request: request.checkout_source.is_some()
+                        || request.github_pr_number.is_some(),
+                    workspace_id: super::generate_workspace_id(),
+                    base_branch: None,
+                    branch_name: None,
+                    title: None,
+                    metadata: None,
+                    background: false,
+                    parent_workspace_id: None,
+                },
+            )?;
+            Ok::<_, CreateError>(inner.describe_active(
+                &provisioned.workspace,
+                Some(&provisioned.project),
+                &super::WorkspaceActivity::default(),
+            ))
+        })
+        .await
+        .map_err(|error| CreateError::internal(error.to_string()))??;
+        runtime::warm_descriptor(&self.inner.git, &mut descriptor).await;
+        Ok(descriptor)
+    }
+
+    pub(crate) async fn handle_create_paseo_worktree(
+        &self,
+        ctx: &SessionContext,
+        request: CreatePaseoWorktreeRequestPayload,
+    ) {
+        let _provisioning = self.inner.operation_lock.lock().await;
+        let request_id = request.request_id.clone();
+        let (workspace, error, error_code) = match self.create_paseo_worktree(request).await {
+            Ok(workspace) => (Some(workspace), None, None),
+            Err(error) => (None, Some(error.message), error.code),
+        };
+        ctx.send_session(SessionOutboundMessage::CreatePaseoWorktreeResponse {
+            payload: Box::new(CreatePaseoWorktreeResponsePayload {
+                request_id,
+                workspace: workspace.clone().into(),
+                error_code,
+                setup_terminal_id: None.into(),
+                setup_skipped_reason: None,
+                error: error.into(),
+            }),
+        })
+        .await;
+        if let Some(descriptor) = workspace {
+            broadcast_created(&self.inner, ctx, &descriptor).await;
+            if let Err(error) = self.start_setup(&descriptor.id).await {
+                eprintln!("Failed to start workspace setup: {error}");
+            }
+        }
+    }
+
+    pub(crate) async fn handle_paseo_worktree_archive(
+        &self,
+        ctx: &SessionContext,
+        request: PaseoWorktreeArchiveRequestPayload,
+    ) {
+        let payload = match &self.agents {
+            Some(agents) => self.archive_paseo(ctx, agents.clone(), request).await,
+            None => PaseoWorktreeArchiveResponsePayload {
+                request_id: request.request_id,
+                success: false,
+                removed_agents: Some(vec![]),
+                removed_directory: None,
+                directory_left_behind: None,
+                error: Some(unknown("Agent service unavailable")).into(),
+            },
+        };
+        ctx.send_session(SessionOutboundMessage::PaseoWorktreeArchiveResponse {
+            payload: Box::new(payload),
+        })
+        .await;
+    }
+}

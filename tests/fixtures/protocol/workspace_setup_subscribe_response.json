@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.setup.subscribe.response","payload":{"requestId":"rpc-13","workspaceId":"wks_0123456789abcdef","subscriptionId":"sub1","snapshot":null}}}

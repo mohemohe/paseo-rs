@@ -240,6 +240,11 @@ async fn valid_hello_receives_server_info_first() {
         } => {
             assert_eq!(payload.protocol_version, Some(1));
             assert!(!payload.server_id.as_str().is_empty());
+            let features = payload.features.expect("server_info features");
+            assert_eq!(features["plugins"], true);
+            assert_eq!(features["pluginSubscriptions"], true);
+            assert!(!features.contains_key("pluginRegistry"));
+            assert!(!features.contains_key("pluginRegistryScorecards"));
         }
         other => panic!("expected server_info status first, received {other:?}"),
     }
@@ -1277,5 +1282,50 @@ async fn sidebar_git_requests_decode_and_route_with_upstream_permissions() {
         assert_eq!(denied, !readable, "{request_type}");
     }
 
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_execute_allows_recovery_inspection_but_denies_worktree_archive() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let handle = start_test_daemon(&home).await;
+    let hello = hello_with_session_permissions(json!(["hub.execute"]));
+    let mut client = connect_with_hello_message(handle.local_addr(), hello).await;
+    let _server_info = receive_outbound(&mut client).await;
+
+    send_json(
+        &mut client,
+        session_request(
+            "workspace.recovery.inspect.request",
+            "inspect",
+            &json!({"workspaceId": "missing"}),
+        ),
+    )
+    .await;
+    match receive_outbound_skipping_activity_logs(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::WorkspaceRecoveryInspectResponse { payload },
+        } => assert_eq!(payload.request_id, "inspect"),
+        other => panic!("expected recovery inspection, received {other:?}"),
+    }
+
+    send_json(
+        &mut client,
+        session_request(
+            "paseo_worktree_archive_request",
+            "archive",
+            &json!({"scope": "worktree", "worktreePath": home.path().join("missing")}),
+        ),
+    )
+    .await;
+    match receive_outbound_skipping_activity_logs(&mut client).await {
+        WSOutboundMessage::Session {
+            message: SessionOutboundMessage::RpcError { payload },
+        } => {
+            assert_eq!(payload.request_id, "archive");
+            assert_eq!(payload.code.as_deref(), Some("access_denied"));
+        }
+        other => panic!("expected worktree archive denial, received {other:?}"),
+    }
     shutdown_cleanly(handle).await;
 }

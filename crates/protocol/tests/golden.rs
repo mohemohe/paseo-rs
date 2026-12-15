@@ -123,6 +123,75 @@ fn golden_plugin_frames_roundtrip() {
 }
 
 #[test]
+fn config_and_registry_requests_match_upstream() {
+    for message in [
+        json!({"type":"get_daemon_config_request","requestId":"r"}),
+        json!({"type":"set_daemon_config_request","requestId":"r","config":{
+            "pluginsEnabled":false,"mcp":{},"removeProviders":["example"],"future":{"x":1}
+        }}),
+        json!({"type":"plugin.registry.list.request","requestId":"r"}),
+        json!({"type":"plugin.registry.get.request","requestId":"r","id":"example/theme"}),
+    ] {
+        let frame = json!({"type":"session","message":message});
+        let decoded = decode_ws_inbound(&frame.to_string()).unwrap();
+        let WSInboundMessage::Session { message } = &decoded else {
+            panic!("expected session")
+        };
+        assert_eq!(request_id(message), Some("r"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_ws_inbound(&decoded).unwrap()).unwrap(),
+            frame
+        );
+    }
+
+    let invalid = json!({"type":"session","message":{
+        "type":"set_daemon_config_request","requestId":"r","config":{"pluginsEnabled":null}
+    }});
+    assert!(decode_ws_inbound(&invalid.to_string()).is_err());
+}
+
+#[test]
+fn config_and_registry_responses_match_upstream() {
+    let config = json!({
+        "mcp":{"injectIntoAgents":false,"enabled":true},"pluginsEnabled":true,
+        "plugins":{},"providers":{},"metadataGeneration":{"providers":[]},
+        "browserTools":{"enabled":false},"autoArchiveAfterMerge":false,
+        "enableTerminalAgentHooks":true,"appendSystemPrompt":"","future":[42]
+    });
+    let date = "2026-01-01T00:00:00Z";
+    let mut plugin = json!({
+        "id":"example/theme","name":"Theme","description":"Test theme","categories":["themes"],
+        "author":{"github":"example"},"repository":{"url":"https://example.org/theme"},
+        "artifact":{"kind":"future"},"media":[],"translations":{"ja":{"name":"テーマ"}},
+        "submittedAt":date,"reviewedAt":date,"updatedAt":date,"publishedAt":date
+    });
+    let index = json!({
+        "schemaVersion":2,"registry":{"name":"Example","url":"https://example.org"},
+        "categories":[{"slug":"themes","label":"Themes"}],"generatedAt":date,
+        "featured":["example/theme"],"plugins":[plugin]
+    });
+    plugin["readme"] = json!("# Theme");
+    plugin["overviewTranslations"] = json!({"ja":"# テーマ"});
+    for message in [
+        json!({"type":"get_daemon_config_response","payload":{"requestId":"r","config":config}}),
+        json!({"type":"set_daemon_config_response","payload":{"requestId":"r","config":config}}),
+        json!({"type":"plugin.registry.list.response","payload":{"requestId":"r","index":index}}),
+        json!({"type":"plugin.registry.get.response","payload":{"requestId":"r","plugin":plugin}}),
+        json!({"type":"status","payload":{
+            "status":"server_info","serverId":"srv","hostname":"host","version":"0.20.3",
+            "features":{"pluginRegistry":true,"pluginRegistryScorecards":true}
+        }}),
+    ] {
+        let frame = json!({"type":"session","message":message});
+        let decoded = decode_ws_outbound(&frame.to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_ws_outbound(&decoded).unwrap()).unwrap(),
+            frame
+        );
+    }
+}
+
+#[test]
 fn plugin_list_and_logs_request_ids_are_exposed() {
     for (name, expected) in [
         ("plugin_list_request.json", "pl1"),
@@ -1117,13 +1186,16 @@ fn required_nullable_response_fields_require_presence() {
 }
 
 #[test]
-fn plugin_unknown_fields_require_presence_but_accept_null() {
+fn plugin_rpc_preserves_missing_and_null_fields() {
     let subscribe = json!({
         "requestId":"r1",
         "pluginId":"example",
         "method":"watch"
     });
-    assert!(serde_json::from_value::<PluginRpcSubscribeRequestPayload>(subscribe).is_err());
+    let decoded: PluginRpcSubscribeRequestPayload =
+        serde_json::from_value(subscribe.clone()).unwrap();
+    assert!(decoded.input.is_missing());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), subscribe);
 
     let subscribe_null = json!({
         "requestId":"r1",
@@ -1131,12 +1203,10 @@ fn plugin_unknown_fields_require_presence_but_accept_null() {
         "method":"watch",
         "input":null
     });
-    let decoded: PluginRpcSubscribeRequestPayload = serde_json::from_value(subscribe_null).unwrap();
+    let decoded: PluginRpcSubscribeRequestPayload =
+        serde_json::from_value(subscribe_null.clone()).unwrap();
     assert!(decoded.input.is_null());
-    assert_eq!(
-        serde_json::to_value(&decoded).unwrap()["input"],
-        Value::Null
-    );
+    assert_eq!(serde_json::to_value(decoded).unwrap(), subscribe_null);
 
     let invoke_missing = json!({
         "requestId":"r1",
@@ -5741,5 +5811,54 @@ fn agent_directory_search_fields_are_optional_nonnull_strings() {
     assert_eq!(serde_json::to_value(filter).unwrap(), wire);
     for field in ["query", "workspaceId", "cwd"] {
         assert!(serde_json::from_value::<AgentDirectoryFilter>(json!({(field):null})).is_err());
+    }
+}
+
+#[test]
+fn project_and_workspace_rpc_frames_roundtrip() {
+    for name in [
+        "validate_branch",
+        "branch_suggestions",
+        "directory_suggestions",
+        "project_suggestions",
+        "open_project",
+        "project_add",
+        "project_create_directory",
+        "workspace_github_search_repositories",
+        "project_github_clone",
+        "read_project_config",
+        "write_project_config",
+        "workspace_setup_status",
+        "workspace_setup_subscribe",
+        "workspace_setup_run",
+        "workspace_script_list",
+        "workspace_script_start",
+        "workspace_script_stop",
+        "start_workspace_script",
+        "paseo_worktree_list",
+        "create_paseo_worktree",
+        "paseo_worktree_archive",
+        "workspace_archive_list",
+        "workspace_recovery_inspect",
+        "workspace_recovery_restore",
+    ] {
+        let req = format!("{name}_request.json");
+        let res = format!("{name}_response.json");
+        assert_inbound_roundtrip(&req);
+        assert_outbound_roundtrip(&res);
+        let WSInboundMessage::Session { message } = decode_ws_inbound(&fixture(&req)).unwrap()
+        else {
+            panic!("{name}")
+        };
+        let identity = correlated_response_identity(&fixture_value(&res)).unwrap();
+        assert_eq!(
+            request_id(&message),
+            Some(identity.request_id.as_str()),
+            "{name}"
+        );
+    }
+    for push in ["workspace_setup_progress.json", "script_status_update.json"] {
+        assert_outbound_roundtrip(push);
+        assert!(correlated_response_identity(&fixture_value(push)).is_none());
     }
 }

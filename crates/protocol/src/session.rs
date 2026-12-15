@@ -2,15 +2,22 @@
 
 use crate::agent::*;
 use crate::agent_queue::*;
+use crate::branch_queries::*;
 use crate::checkout::*;
 use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
 use crate::json::{OptionalNullable, RequiredNullable, parse_wire_json};
+use crate::paseo_worktree::*;
 use crate::plugin::*;
+use crate::project_add::*;
+use crate::project_config::*;
 use crate::timeline::*;
 use crate::usage::*;
 use crate::validated::{MaxUtf16String, NonEmptyString, TrimmedNonEmptyString};
 use crate::workspace::*;
+use crate::workspace_recovery::*;
+use crate::workspace_scripts::*;
+use crate::workspace_setup::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -19,8 +26,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub const WS_PROTOCOL_VERSION: i64 = 1;
+pub const PLUGIN_REGISTRY_FEATURE: &str = "pluginRegistry";
+pub const PLUGIN_REGISTRY_SCORECARDS_FEATURE: &str = "pluginRegistryScorecards";
 pub const WORKSPACE_LABELS_FEATURE: &str = "workspaceLabels";
 pub const WORKSPACE_MARK_UNREAD_FEATURE: &str = "workspaceMarkUnread";
+pub const WORKSPACE_ARCHIVE_LIST_FEATURE: &str = "workspaceArchiveList";
 pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
 pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
 pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
@@ -526,6 +536,92 @@ pub struct AgentSkillsImportPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsResponsePayload {
+    pub request_id: String,
+    pub diagnostic: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectorySuggestionMatchMode {
+    Fuzzy,
+    Suffix,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectorySuggestionKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySuggestionEntry {
+    pub path: String,
+    pub kind: DirectorySuggestionKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySuggestionsRequestPayload {
+    pub request_id: String,
+    pub query: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_files: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_directories: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub match_mode: Option<DirectorySuggestionMatchMode>,
+    #[serde(
+        default,
+        deserialize_with = "suggestion_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u8>,
+}
+
+fn suggestion_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let n = deserialize_safe_integer(d)?;
+    if (1..=100).contains(&n) {
+        Ok(Some(n as u8))
+    } else {
+        Err(serde::de::Error::custom("expected limit between 1 and 100"))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySuggestionsResponsePayload {
+    pub request_id: String,
+    pub directories: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<DirectorySuggestionEntry>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum SessionInboundMessage {
     #[serde(rename = "ping")]
@@ -547,6 +643,52 @@ pub enum SessionInboundMessage {
     LegacyAgentCreate(Box<AgentCreateRequest>),
     #[serde(rename = "agent.create.request")]
     AgentCreate(Box<AgentCreateRequest>),
+    #[serde(rename = "validate_branch_request")]
+    ValidateBranch(Box<ValidateBranchRequestPayload>),
+    #[serde(rename = "branch_suggestions_request")]
+    BranchSuggestions(Box<BranchSuggestionsRequestPayload>),
+    #[serde(rename = "project.suggestions.request")]
+    ProjectSuggestions(Box<ProjectSuggestionsRequestPayload>),
+    #[serde(rename = "open_project_request")]
+    OpenProject(Box<OpenProjectRequestPayload>),
+    #[serde(rename = "project.add.request")]
+    ProjectAdd(Box<ProjectAddRequestPayload>),
+    #[serde(rename = "project.create_directory.request")]
+    ProjectCreateDirectory(Box<ProjectCreateDirectoryRequestPayload>),
+    #[serde(rename = "workspace.github.search_repositories.request")]
+    WorkspaceGithubSearchRepositories(Box<WorkspaceGithubSearchRepositoriesRequestPayload>),
+    #[serde(rename = "project.github.clone.request")]
+    ProjectGithubClone(Box<ProjectGithubCloneRequestPayload>),
+    #[serde(rename = "read_project_config_request")]
+    ReadProjectConfig(Box<ReadProjectConfigRequestPayload>),
+    #[serde(rename = "write_project_config_request")]
+    WriteProjectConfig(Box<WriteProjectConfigRequestPayload>),
+    #[serde(rename = "workspace_setup_status_request")]
+    WorkspaceSetupStatus(Box<WorkspaceSetupStatusRequestPayload>),
+    #[serde(rename = "workspace.setup.subscribe.request")]
+    WorkspaceSetupSubscribe(Box<WorkspaceSetupSubscribeRequestPayload>),
+    #[serde(rename = "workspace.setup.run.request")]
+    WorkspaceSetupRun(Box<WorkspaceSetupRunRequestPayload>),
+    #[serde(rename = "workspace.script.list.request")]
+    WorkspaceScriptList(Box<WorkspaceScriptListRequestPayload>),
+    #[serde(rename = "workspace.script.start.request")]
+    WorkspaceScriptStart(Box<WorkspaceScriptStartRequestPayload>),
+    #[serde(rename = "workspace.script.stop.request")]
+    WorkspaceScriptStop(Box<WorkspaceScriptStopRequestPayload>),
+    #[serde(rename = "start_workspace_script_request")]
+    StartWorkspaceScript(Box<StartWorkspaceScriptRequestPayload>),
+    #[serde(rename = "paseo_worktree_list_request")]
+    PaseoWorktreeList(Box<PaseoWorktreeListRequestPayload>),
+    #[serde(rename = "create_paseo_worktree_request")]
+    CreatePaseoWorktree(Box<CreatePaseoWorktreeRequestPayload>),
+    #[serde(rename = "paseo_worktree_archive_request")]
+    PaseoWorktreeArchive(Box<PaseoWorktreeArchiveRequestPayload>),
+    #[serde(rename = "workspace.archive.list.request")]
+    WorkspaceArchiveList(Box<WorkspaceArchiveListRequestPayload>),
+    #[serde(rename = "workspace.recovery.inspect.request")]
+    WorkspaceRecoveryInspect(Box<WorkspaceRecoveryInspectRequestPayload>),
+    #[serde(rename = "workspace.recovery.restore.request")]
+    WorkspaceRecoveryRestore(Box<WorkspaceRecoveryRestoreRequestPayload>),
     #[serde(rename = "workspace.create.request")]
     WorkspaceCreate(Box<WorkspaceCreateRequestPayload>),
     #[serde(rename = "fetch_agent_history_request")]
@@ -667,6 +809,10 @@ pub enum SessionInboundMessage {
     SessionEventsSetSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     #[serde(rename = "fetch_agent_timeline_request")]
     FetchAgentTimeline(Box<FetchAgentTimelineRequestPayload>),
+    #[serde(rename = "agent.timeline.search.request")]
+    AgentTimelineSearch(Box<AgentTimelineSearchRequestPayload>),
+    #[serde(rename = "agent.timeline.list_prompts.request")]
+    AgentTimelineListPrompts(Box<AgentTimelineListPromptsRequestPayload>),
     #[serde(rename = "agent.fork_context.request")]
     AgentForkContext {
         agent_id: String,
@@ -688,6 +834,14 @@ pub enum SessionInboundMessage {
     WaitForFinish(Box<WaitForFinishRequestPayload>),
     #[serde(rename = "plugin.catalog.get.request")]
     PluginCatalogGet(Box<PluginCatalogGetRequestPayload>),
+    #[serde(rename = "get_daemon_config_request")]
+    GetDaemonConfig(Box<GetDaemonConfigRequestPayload>),
+    #[serde(rename = "set_daemon_config_request")]
+    SetDaemonConfig(Box<SetDaemonConfigRequestPayload>),
+    #[serde(rename = "plugin.registry.list.request")]
+    PluginRegistryList(Box<PluginRegistryListRequestPayload>),
+    #[serde(rename = "plugin.registry.get.request")]
+    PluginRegistryGet(Box<PluginRegistryGetRequestPayload>),
     #[serde(rename = "plugin.list.request")]
     PluginList(Box<PluginListRequestPayload>),
     #[serde(rename = "plugin.logs.get.request")]
@@ -895,6 +1049,10 @@ pub enum SessionInboundMessage {
     GetProvidersSnapshot(Box<crate::provider::GetProvidersSnapshotRequestPayload>),
     #[serde(rename = "provider.controls.list.request")]
     ProviderControlsList(Box<crate::provider::ProviderControlsListRequestPayload>),
+    #[serde(rename = "diagnostics.request")]
+    Diagnostics { request_id: String },
+    #[serde(rename = "directory_suggestions_request")]
+    DirectorySuggestions(Box<DirectorySuggestionsRequestPayload>),
     #[serde(rename = "provider_diagnostic_request")]
     ProviderDiagnostic(Box<crate::provider::ProviderDiagnosticRequestPayload>),
     #[serde(rename = "provider.installation.inspect.request")]
@@ -911,8 +1069,6 @@ pub enum SessionInboundMessage {
     ),
     #[serde(rename = "list_commands_request")]
     ListCommands(Box<crate::ListCommandsRequest>),
-    #[serde(rename = "directory_suggestions_request")]
-    DirectorySuggestions(Box<crate::DirectorySuggestionsRequest>),
     #[serde(rename = "list_provider_models_request")]
     ListProviderModels(Box<crate::provider::ListProviderCatalogRequestPayload>),
     #[serde(rename = "list_provider_modes_request")]
@@ -948,6 +1104,106 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "agent.create.response")]
     AgentCreateResponse {
         payload: Box<AgentCreateResponsePayload>,
+    },
+    #[serde(rename = "validate_branch_response")]
+    ValidateBranchResponse {
+        payload: Box<ValidateBranchResponsePayload>,
+    },
+    #[serde(rename = "branch_suggestions_response")]
+    BranchSuggestionsResponse {
+        payload: Box<BranchSuggestionsResponsePayload>,
+    },
+    #[serde(rename = "project.suggestions.response")]
+    ProjectSuggestionsResponse {
+        payload: Box<ProjectSuggestionsResponsePayload>,
+    },
+    #[serde(rename = "open_project_response")]
+    OpenProjectResponse {
+        payload: Box<OpenProjectResponsePayload>,
+    },
+    #[serde(rename = "project.add.response")]
+    ProjectAddResponse {
+        payload: Box<ProjectAddResponsePayload>,
+    },
+    #[serde(rename = "project.create_directory.response")]
+    ProjectCreateDirectoryResponse {
+        payload: Box<ProjectCreateDirectoryResponsePayload>,
+    },
+    #[serde(rename = "workspace.github.search_repositories.response")]
+    WorkspaceGithubSearchRepositoriesResponse {
+        payload: Box<WorkspaceGithubSearchRepositoriesResponsePayload>,
+    },
+    #[serde(rename = "project.github.clone.response")]
+    ProjectGithubCloneResponse {
+        payload: Box<ProjectGithubCloneResponsePayload>,
+    },
+    #[serde(rename = "read_project_config_response")]
+    ReadProjectConfigResponse {
+        payload: Box<ReadProjectConfigResponsePayload>,
+    },
+    #[serde(rename = "write_project_config_response")]
+    WriteProjectConfigResponse {
+        payload: Box<WriteProjectConfigResponsePayload>,
+    },
+    #[serde(rename = "workspace_setup_status_response")]
+    WorkspaceSetupStatusResponse {
+        payload: Box<WorkspaceSetupStatusResponsePayload>,
+    },
+    #[serde(rename = "workspace.setup.subscribe.response")]
+    WorkspaceSetupSubscribeResponse {
+        payload: Box<WorkspaceSetupSubscribeResponsePayload>,
+    },
+    #[serde(rename = "workspace.setup.run.response")]
+    WorkspaceSetupRunResponse {
+        payload: Box<WorkspaceSetupRunResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.list.response")]
+    WorkspaceScriptListResponse {
+        payload: Box<WorkspaceScriptListResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.start.response")]
+    WorkspaceScriptStartResponse {
+        payload: Box<WorkspaceScriptStartResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.stop.response")]
+    WorkspaceScriptStopResponse {
+        payload: Box<WorkspaceScriptStopResponsePayload>,
+    },
+    #[serde(rename = "start_workspace_script_response")]
+    StartWorkspaceScriptResponse {
+        payload: Box<StartWorkspaceScriptResponsePayload>,
+    },
+    #[serde(rename = "paseo_worktree_list_response")]
+    PaseoWorktreeListResponse {
+        payload: Box<PaseoWorktreeListResponsePayload>,
+    },
+    #[serde(rename = "create_paseo_worktree_response")]
+    CreatePaseoWorktreeResponse {
+        payload: Box<CreatePaseoWorktreeResponsePayload>,
+    },
+    #[serde(rename = "paseo_worktree_archive_response")]
+    PaseoWorktreeArchiveResponse {
+        payload: Box<PaseoWorktreeArchiveResponsePayload>,
+    },
+    #[serde(rename = "workspace.archive.list.response")]
+    WorkspaceArchiveListResponse {
+        payload: Box<WorkspaceArchiveListResponsePayload>,
+    },
+    #[serde(rename = "workspace.recovery.inspect.response")]
+    WorkspaceRecoveryInspectResponse {
+        payload: Box<WorkspaceRecoveryInspectResponsePayload>,
+    },
+    #[serde(rename = "workspace.recovery.restore.response")]
+    WorkspaceRecoveryRestoreResponse {
+        payload: Box<WorkspaceRecoveryRestoreResponsePayload>,
+    },
+    #[serde(rename = "workspace_setup_progress")]
+    WorkspaceSetupProgress {
+        payload: Box<WorkspaceSetupProgressPayload>,
+    },
+    #[serde(rename = "script_status_update")]
+    ScriptStatusUpdate {
+        payload: Box<ScriptStatusUpdatePayload>,
     },
     #[serde(rename = "workspace.create.response")]
     WorkspaceCreateResponse {
@@ -1066,6 +1322,16 @@ pub enum SessionOutboundMessage {
         #[serde(deserialize_with = "crate::json::deserialize_object")]
         payload: Box<FetchAgentTimelineResponsePayload>,
     },
+    #[serde(rename = "agent.timeline.search.response")]
+    AgentTimelineSearchResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineSearchResponsePayload>,
+    },
+    #[serde(rename = "agent.timeline.list_prompts.response")]
+    AgentTimelineListPromptsResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineListPromptsResponsePayload>,
+    },
     #[serde(rename = "agent.timeline.replacement")]
     AgentTimelineReplacement {
         #[serde(deserialize_with = "crate::json::deserialize_object")]
@@ -1089,6 +1355,22 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "plugin.catalog.get.response")]
     PluginCatalogGetResponse {
         payload: Box<PluginCatalogGetResponsePayload>,
+    },
+    #[serde(rename = "get_daemon_config_response")]
+    GetDaemonConfigResponse {
+        payload: Box<DaemonConfigResponsePayload>,
+    },
+    #[serde(rename = "set_daemon_config_response")]
+    SetDaemonConfigResponse {
+        payload: Box<DaemonConfigResponsePayload>,
+    },
+    #[serde(rename = "plugin.registry.list.response")]
+    PluginRegistryListResponse {
+        payload: Box<PluginRegistryListResponsePayload>,
+    },
+    #[serde(rename = "plugin.registry.get.response")]
+    PluginRegistryGetResponse {
+        payload: Box<PluginRegistryGetResponsePayload>,
     },
     #[serde(rename = "plugin.list.response")]
     PluginListResponse {
@@ -1358,6 +1640,14 @@ pub enum SessionOutboundMessage {
     ProviderControlsListResponse {
         payload: Box<crate::provider::ProviderControlsListResponsePayload>,
     },
+    #[serde(rename = "diagnostics.response")]
+    DiagnosticsResponse {
+        payload: Box<DiagnosticsResponsePayload>,
+    },
+    #[serde(rename = "directory_suggestions_response")]
+    DirectorySuggestionsResponse {
+        payload: Box<DirectorySuggestionsResponsePayload>,
+    },
     #[serde(rename = "provider_diagnostic_response")]
     ProviderDiagnosticResponse {
         payload: Box<crate::provider::ProviderDiagnosticResponsePayload>,
@@ -1389,10 +1679,6 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "list_commands_response")]
     ListCommandsResponse {
         payload: Box<crate::ListCommandsResponse>,
-    },
-    #[serde(rename = "directory_suggestions_response")]
-    DirectorySuggestionsResponse {
-        payload: Box<crate::DirectorySuggestionsResponse>,
     },
     #[serde(rename = "list_provider_models_response")]
     ListProviderModelsResponse {
@@ -2051,8 +2337,8 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "pluginGitManagement"
             | "pluginSourceInstallation"
             | "pluginSourceUpdates"
-            | "pluginRegistry"
-            | "pluginRegistryScorecards"
+            | PLUGIN_REGISTRY_FEATURE
+            | PLUGIN_REGISTRY_SCORECARDS_FEATURE
             | "pluginThemes"
             | "pluginSettings"
             | "pluginTimelineItems"
@@ -2083,6 +2369,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "projectAdd"
             | "worktreeRestore"
             | "workspaceRecovery"
+            | WORKSPACE_ARCHIVE_LIST_FEATURE
             | WORKSPACE_ARCHIVE_UNDO_FEATURE
             | "workspaceFileEditing"
             | "fileByteWrites"
@@ -3429,7 +3716,7 @@ fn prune_timeline_item_nested_arrays(
 /// An entry whose decode fails only because of a tag or enum value this reader
 /// does not know. Serde reports both through `Error::unknown_variant`.
 fn timeline_entry_is_unknown_variant(entry: &Value) -> bool {
-    match AgentTimelineEntry::deserialize(entry) {
+    match <AgentTimelineEntry>::deserialize(entry) {
         Ok(_) => false,
         Err(error) => error.to_string().contains("unknown variant"),
     }
@@ -3464,6 +3751,29 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "subscription.release.request"
                         | "create_agent_request"
                         | "agent.create.request"
+                        | "validate_branch_request"
+                        | "branch_suggestions_request"
+                        | "project.suggestions.request"
+                        | "open_project_request"
+                        | "project.add.request"
+                        | "project.create_directory.request"
+                        | "workspace.github.search_repositories.request"
+                        | "project.github.clone.request"
+                        | "read_project_config_request"
+                        | "write_project_config_request"
+                        | "workspace_setup_status_request"
+                        | "workspace.setup.subscribe.request"
+                        | "workspace.setup.run.request"
+                        | "workspace.script.list.request"
+                        | "workspace.script.start.request"
+                        | "workspace.script.stop.request"
+                        | "start_workspace_script_request"
+                        | "paseo_worktree_list_request"
+                        | "create_paseo_worktree_request"
+                        | "paseo_worktree_archive_request"
+                        | "workspace.archive.list.request"
+                        | "workspace.recovery.inspect.request"
+                        | "workspace.recovery.restore.request"
                         | "workspace.create.request"
                         | "fetch_agent_history_request"
                         | "fetch_agents_request"
@@ -3487,9 +3797,15 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent_permission_response"
                         | "agent.timeline.set_subscription.request"
                         | "session.events.set_subscription.request"
+                        | "agent.timeline.search.request"
+                        | "agent.timeline.list_prompts.request"
                         | "fetch_agent_timeline_request"
                         | "wait_for_finish_request"
                         | "plugin.catalog.get.request"
+                        | "get_daemon_config_request"
+                        | "set_daemon_config_request"
+                        | "plugin.registry.list.request"
+                        | "plugin.registry.get.request"
                         | "plugin.list.request"
                         | "plugin.logs.get.request"
                         | "plugin.directory.install.request"
@@ -3555,13 +3871,14 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent.skills.import_legacy_selection.request"
                         | "get_providers_snapshot_request"
                         | "provider.controls.list.request"
+                        | "diagnostics.request"
+                        | "directory_suggestions_request"
                         | "provider_diagnostic_request"
                         | "provider.installation.inspect.request"
                         | "provider.installation.check_updates.request"
                         | "provider.installation.update.request"
                         | "provider.installation.update.subscribe.request"
                         | "list_commands_request"
-                        | "directory_suggestions_request"
                         | "list_provider_models_request"
                         | "list_provider_modes_request"
                         | "file_explorer_request"
@@ -3596,6 +3913,31 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "activity_log"
                     | "subscription.release.response"
                     | "agent.create.response"
+                    | "validate_branch_response"
+                    | "branch_suggestions_response"
+                    | "project.suggestions.response"
+                    | "open_project_response"
+                    | "project.add.response"
+                    | "project.create_directory.response"
+                    | "workspace.github.search_repositories.response"
+                    | "project.github.clone.response"
+                    | "read_project_config_response"
+                    | "write_project_config_response"
+                    | "workspace_setup_status_response"
+                    | "workspace.setup.subscribe.response"
+                    | "workspace.setup.run.response"
+                    | "workspace.script.list.response"
+                    | "workspace.script.start.response"
+                    | "workspace.script.stop.response"
+                    | "start_workspace_script_response"
+                    | "paseo_worktree_list_response"
+                    | "create_paseo_worktree_response"
+                    | "paseo_worktree_archive_response"
+                    | "workspace.archive.list.response"
+                    | "workspace.recovery.inspect.response"
+                    | "workspace.recovery.restore.response"
+                    | "workspace_setup_progress"
+                    | "script_status_update"
                     | "workspace.create.response"
                     | "fetch_agent_response"
                     | "fetch_agent_history_response"
@@ -3630,12 +3972,18 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "workspace_update"
                     | "agent.timeline.set_subscription.response"
                     | "session.events.set_subscription.response"
+                    | "agent.timeline.search.response"
+                    | "agent.timeline.list_prompts.response"
                     | "fetch_agent_timeline_response"
                     | "agent.timeline.replacement"
                     | "agent.timeline.rewind"
                     | "agent_attention_required"
                     | "wait_for_finish_response"
                     | "plugin.catalog.get.response"
+                    | "get_daemon_config_response"
+                    | "set_daemon_config_response"
+                    | "plugin.registry.list.response"
+                    | "plugin.registry.get.response"
                     | "plugin.list.response"
                     | "plugin.logs.get.response"
                     | "plugin.directory.install.response"
@@ -3705,6 +4053,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "get_providers_snapshot_response"
                     | "providers_snapshot_update"
                     | "provider.controls.list.response"
+                    | "diagnostics.response"
+                    | "directory_suggestions_response"
                     | "provider_diagnostic_response"
                     | "provider.installation.inspect.response"
                     | "provider.installation.check_updates.response"
@@ -3713,7 +4063,6 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "provider.installation.update.progress"
                     | "provider.installation.update.cleared"
                     | "list_commands_response"
-                    | "directory_suggestions_response"
                     | "list_provider_models_response"
                     | "list_provider_modes_response"
                     | "file_explorer_response"
@@ -3989,6 +4338,31 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ValidateBranch(payload) => Some(&payload.request_id),
+        SessionInboundMessage::BranchSuggestions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectSuggestions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::OpenProject(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectAdd(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectCreateDirectory(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceGithubSearchRepositories(payload) => {
+            Some(&payload.request_id)
+        }
+        SessionInboundMessage::ProjectGithubClone(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ReadProjectConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WriteProjectConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceSetupStatus(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceSetupSubscribe(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceSetupRun(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptStart(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptStop(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StartWorkspaceScript(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PaseoWorktreeList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CreatePaseoWorktree(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PaseoWorktreeArchive(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceArchiveList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceRecoveryInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceRecoveryRestore(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgentHistory(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgents(payload) => Some(&payload.request_id),
@@ -4010,6 +4384,10 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::GetDaemonConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SetDaemonConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginRegistryList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginRegistryGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginList(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginLogsGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginDirectoryInstall(payload) => Some(&payload.request_id),
@@ -4023,6 +4401,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::PluginRemove(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => Some(&payload.request_id),
         SessionInboundMessage::SessionEventsSetSubscription(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentTimelineSearch(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentTimelineListPrompts(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(&payload.request_id),
         SessionInboundMessage::WaitForFinish(payload) => Some(&payload.request_id),
         SessionInboundMessage::SetAgentMode(payload) => Some(&payload.request_id),
@@ -4039,6 +4419,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::GetProvidersSnapshot(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderControlsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::Diagnostics { request_id } => Some(request_id),
+        SessionInboundMessage::DirectorySuggestions(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderDiagnostic(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderInstallationInspect(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderInstallationCheckUpdates(payload) => {
@@ -4049,10 +4431,72 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
             Some(&payload.request_id)
         }
         SessionInboundMessage::ListCommands(payload) => Some(&payload.request_id),
-        SessionInboundMessage::DirectorySuggestions(payload) => Some(&payload.request_id),
         SessionInboundMessage::ListProviderModels(payload)
         | SessionInboundMessage::ListProviderModes(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileExplorer(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileUpload(payload) => Some(&payload.request_id),
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutableMcpConfig {
+    pub inject_into_agents: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// The other mutable daemon fields (relay, providers, plugins, profiles, etc.) pass through verbatim.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutableDaemonConfig {
+    pub mcp: MutableMcpConfig,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plugins_enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// A partial patch may omit MCP entirely or supply only part of it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutableDaemonConfigPatch {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plugins_enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDaemonConfigRequestPayload {
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDaemonConfigRequestPayload {
+    pub request_id: String,
+    pub config: MutableDaemonConfigPatch,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonConfigResponsePayload {
+    pub request_id: String,
+    pub config: MutableDaemonConfig,
 }

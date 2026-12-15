@@ -753,12 +753,6 @@ pub fn list_commands_request(
     SessionInboundMessage::ListCommands(Box::new(request))
 }
 
-pub fn directory_suggestions_request(
-    request: paseo_protocol::DirectorySuggestionsRequest,
-) -> SessionInboundMessage {
-    SessionInboundMessage::DirectorySuggestions(Box::new(request))
-}
-
 /// `list_provider_models_request` (upstream `listProviderModels`).
 pub fn list_provider_models_request(
     request_id: &str,
@@ -785,17 +779,353 @@ pub fn list_provider_modes_request(
     }))
 }
 
+pub fn validate_branch_request(
+    request_id: &str,
+    cwd: &str,
+    branch_name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ValidateBranch(Box::new(paseo_protocol::ValidateBranchRequestPayload {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+        branch_name: branch_name.to_owned(),
+    }))
+}
+
+pub fn branch_suggestions_request(
+    request_id: &str,
+    cwd: &str,
+    query: Option<&str>,
+    limit: Option<paseo_protocol::PageLimit>,
+    ref_mode: Option<paseo_protocol::BranchRefMode>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::BranchSuggestions(Box::new(
+        paseo_protocol::BranchSuggestionsRequestPayload {
+            request_id: request_id.to_owned(),
+            cwd: cwd.to_owned(),
+            query: query.map(str::to_owned),
+            limit,
+            ref_mode,
+        },
+    ))
+}
+
+pub fn directory_suggestions_request(
+    request_id: &str,
+    query: &str,
+    cwd: Option<&str>,
+    include_files: Option<bool>,
+    include_directories: Option<bool>,
+    match_mode: Option<paseo_protocol::DirectorySuggestionMatchMode>,
+    limit: Option<u8>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::DirectorySuggestions(Box::new(
+        paseo_protocol::DirectorySuggestionsRequestPayload {
+            request_id: request_id.to_owned(),
+            query: query.to_owned(),
+            cwd: cwd.map(str::to_owned),
+            include_files,
+            include_directories,
+            match_mode,
+            limit,
+        },
+    ))
+}
+
+pub fn project_suggestions_request(
+    request_id: &str,
+    providers: Option<Vec<String>>,
+    since: Option<&str>,
+    limit: Option<u32>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectSuggestions(Box::new(
+        paseo_protocol::ProjectSuggestionsRequestPayload {
+            request_id: request_id.to_owned(),
+            providers,
+            since: since.map(str::to_owned),
+            limit,
+        },
+    ))
+}
+
+pub fn open_project_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::OpenProject(Box::new(paseo_protocol::OpenProjectRequestPayload {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+    }))
+}
+
+pub fn project_add_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectAdd(Box::new(paseo_protocol::ProjectAddRequestPayload {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+    }))
+}
+
+pub fn project_create_directory_request(
+    request_id: &str,
+    parent_path: &str,
+    name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectCreateDirectory(Box::new(
+        paseo_protocol::ProjectCreateDirectoryRequestPayload {
+            request_id: request_id.to_owned(),
+            parent_path: parent_path.to_owned(),
+            name: name.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_github_search_repositories_request(
+    request_id: &str,
+    query: &str,
+    limit: Option<u32>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceGithubSearchRepositories(Box::new(
+        paseo_protocol::WorkspaceGithubSearchRepositoriesRequestPayload {
+            request_id: request_id.to_owned(),
+            query: query.to_owned(),
+            limit,
+        },
+    ))
+}
+
+pub fn project_github_clone_request(
+    request_id: &str,
+    repo: &str,
+    clone_protocol: Option<paseo_protocol::ProjectGithubCloneProtocol>,
+    target_directory: paseo_protocol::TrimmedNonEmptyString,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ProjectGithubClone(Box::new(
+        paseo_protocol::ProjectGithubCloneRequestPayload {
+            request_id: request_id.to_owned(),
+            repo: repo.to_owned(),
+            clone_protocol,
+            target_directory,
+        },
+    ))
+}
+
+pub fn read_project_config_request(request_id: &str, repo_root: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ReadProjectConfig(Box::new(
+        paseo_protocol::ReadProjectConfigRequestPayload {
+            request_id: request_id.to_owned(),
+            repo_root: repo_root.to_owned(),
+        },
+    ))
+}
+
+pub fn write_project_config_request(
+    request_id: &str,
+    repo_root: &str,
+    config: serde_json::Value,
+    expected_revision: RequiredNullable<paseo_protocol::ProjectConfigRevision>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WriteProjectConfig(Box::new(
+        paseo_protocol::WriteProjectConfigRequestPayload {
+            request_id: request_id.to_owned(),
+            repo_root: repo_root.to_owned(),
+            config,
+            expected_revision,
+        },
+    ))
+}
+
+pub fn workspace_setup_status_request(
+    request_id: &str,
+    workspace_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceSetupStatus(Box::new(
+        paseo_protocol::WorkspaceSetupStatusRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_setup_subscribe_request(
+    request_id: &str,
+    workspace_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceSetupSubscribe(Box::new(
+        paseo_protocol::WorkspaceSetupSubscribeRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_setup_run_request(request_id: &str, workspace_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceSetupRun(Box::new(
+        paseo_protocol::WorkspaceSetupRunRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_script_list_request(
+    request_id: &str,
+    workspace_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceScriptList(Box::new(
+        paseo_protocol::WorkspaceScriptListRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_script_start_request(
+    request_id: &str,
+    workspace_id: &str,
+    script_name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceScriptStart(Box::new(
+        paseo_protocol::WorkspaceScriptStartRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            script_name: script_name.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_script_stop_request(
+    request_id: &str,
+    workspace_id: &str,
+    script_name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceScriptStop(Box::new(
+        paseo_protocol::WorkspaceScriptStopRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            script_name: script_name.to_owned(),
+        },
+    ))
+}
+
+pub fn start_workspace_script_request(
+    request_id: &str,
+    workspace_id: &str,
+    script_name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::StartWorkspaceScript(Box::new(
+        paseo_protocol::StartWorkspaceScriptRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            script_name: script_name.to_owned(),
+        },
+    ))
+}
+
+pub fn paseo_worktree_list_request(
+    request_id: &str,
+    cwd: Option<&str>,
+    repo_root: Option<&str>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::PaseoWorktreeList(Box::new(
+        paseo_protocol::PaseoWorktreeListRequestPayload {
+            request_id: request_id.to_owned(),
+            cwd: cwd.map(str::to_owned),
+            repo_root: repo_root.map(str::to_owned),
+        },
+    ))
+}
+
+pub fn create_paseo_worktree_request(
+    request: paseo_protocol::CreatePaseoWorktreeRequestPayload,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CreatePaseoWorktree(Box::new(request))
+}
+
+pub fn paseo_worktree_archive_request(
+    request: paseo_protocol::PaseoWorktreeArchiveRequestPayload,
+) -> SessionInboundMessage {
+    SessionInboundMessage::PaseoWorktreeArchive(Box::new(request))
+}
+
+pub fn workspace_archive_list_request(
+    request: paseo_protocol::WorkspaceArchiveListRequestPayload,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceArchiveList(Box::new(request))
+}
+
+pub fn workspace_recovery_inspect_request(
+    request_id: &str,
+    workspace_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceRecoveryInspect(Box::new(
+        paseo_protocol::WorkspaceRecoveryInspectRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_recovery_restore_request(
+    request_id: &str,
+    workspace_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceRecoveryRestore(Box::new(
+        paseo_protocol::WorkspaceRecoveryRestoreRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use paseo_protocol::{WSInboundMessage, encode_ws_inbound};
     use serde_json::{Value, json};
 
+    #[test]
+    fn archive_list_omits_unset_filters() {
+        let message =
+            workspace_archive_list_request(paseo_protocol::WorkspaceArchiveListRequestPayload {
+                request_id: "list".into(),
+                limit: paseo_protocol::PageLimit::new(200).unwrap(),
+                query: None,
+                workspace_id: None,
+                include_background: None,
+            });
+        assert_eq!(
+            wire(message),
+            json!({"type":"workspace.archive.list.request","requestId":"list","limit":200})
+        );
+    }
+
     fn wire(message: SessionInboundMessage) -> Value {
         let text = encode_ws_inbound(&WSInboundMessage::Session { message }).expect("encodes");
         serde_json::from_str::<Value>(&text).expect("json")["message"].clone()
     }
 
+    #[test]
+    fn workspace_rpc_builders() {
+        assert_eq!(
+            wire(branch_suggestions_request(
+                "b",
+                "/repo",
+                None,
+                None,
+                Some(paseo_protocol::BranchRefMode)
+            )),
+            json!({"type":"branch_suggestions_request","requestId":"b","cwd":"/repo","refMode":"exact"})
+        );
+        assert_eq!(
+            wire(write_project_config_request(
+                "c",
+                "/repo",
+                json!({"future":true}),
+                RequiredNullable::null()
+            )),
+            json!({"type":"write_project_config_request","requestId":"c","repoRoot":"/repo","config":{"future":true},"expectedRevision":null})
+        );
+        assert_eq!(
+            wire(workspace_script_start_request("s", "w", "dev")),
+            json!({"type":"workspace.script.start.request","requestId":"s","workspaceId":"w","scriptName":"dev"})
+        );
+    }
     #[test]
     fn creation_subscription_key_bounds() {
         let build = |key: &str| creation_subscribe_request("r", CreationKind::Workspace, key, None);

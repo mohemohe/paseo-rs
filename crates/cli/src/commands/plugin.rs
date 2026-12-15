@@ -1,9 +1,9 @@
 use clap::{Arg, ArgAction, Command};
 use paseo_core::paths::{looks_like_definite_windows_path, resolve_path_string};
 use paseo_protocol::{
-    NonEmptyString, PluginDirectoryInstallRequestPayload, PluginId, PluginIdRequestPayload,
-    PluginListItem, PluginListRequestPayload, PluginLogEntry, PluginLogsGetRequestPayload,
-    PluginSourceIdentity, PluginStatus, SessionInboundMessage, SessionOutboundMessage,
+    NonEmptyString, PluginId, PluginIdRequestPayload, PluginListItem, PluginListRequestPayload,
+    PluginLogEntry, PluginLogsGetRequestPayload, PluginSourceIdentity,
+    PluginSourceInstallRequestPayload, PluginStatus, SessionInboundMessage, SessionOutboundMessage,
 };
 
 use crate::client::new_request_id;
@@ -27,7 +27,28 @@ pub fn command() -> Command {
                 .arg(Arg::new("id").index(1).required(true)),
         )
         .subcommand(
+            Command::new("init")
+                .about("Create a typecheckable local plugin")
+                .arg(Arg::new("directory").required(true))
+                .arg(
+                    Arg::new("id")
+                        .long("id")
+                        .help("Manifest plugin ID (defaults to the directory name)"),
+                ),
+        )
+        .subcommand(
             Command::new("install")
+                .visible_alias("add")
+                .arg(
+                    Arg::new("path")
+                        .long("path")
+                        .help("Legacy form of the :plugin/path source suffix"),
+                )
+                .arg(
+                    Arg::new("ref")
+                        .long("ref")
+                        .help("Git branch, tag, or commit"),
+                )
                 .about("Trust and install a plugin from a local directory")
                 .arg(Arg::new("source").index(1).required(true))
                 .arg(
@@ -59,6 +80,11 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
             .await
         }
         Some(("logs", submatches)) => logs(required_id(submatches)?, global).await,
+        Some(("init", args)) => super::plugin_scaffold::init(
+            args.get_one::<String>("directory")
+                .expect("required directory"),
+            args.get_one::<String>("id").map(String::as_str),
+        ),
         Some(("install", submatches)) => install(submatches, global).await,
         Some(("enable", submatches)) => {
             mutate(required_id(submatches)?, global, Mutation::Enable).await
@@ -147,30 +173,32 @@ async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
         .get_one::<String>("source")
         .map(String::as_str)
         .ok_or_else(|| CliError::new("INVALID_OPTIONS", "plugin source is required"))?;
-    if looks_like_remote_source(source) {
+    let source = local_source(
+        source,
+        matches.get_one::<String>("path").map(String::as_str),
+    )?;
+    if matches.get_one::<String>("ref").is_some() {
         return Err(CliError::new(
-            "REMOTE_PLUGIN_SOURCE_UNSUPPORTED",
-            "remote plugin sources are not supported; install a local directory",
+            "INVALID_OPTIONS",
+            "Plugin --ref is only valid for Git sources",
         ));
     }
-    let directory = resolve_plugin_directory(source);
-    let path =
-        NonEmptyString::new(directory).map_err(|error| CliError::new("INVALID_OPTIONS", error))?;
     let id = matches
         .get_one::<String>("id")
         .map(|id| validated_plugin_id(id))
         .transpose()?;
     let request_id = new_request_id();
-    let message = SessionInboundMessage::PluginDirectoryInstall(Box::new(
-        PluginDirectoryInstallRequestPayload {
+    let message =
+        SessionInboundMessage::PluginSourceInstall(Box::new(PluginSourceInstallRequestPayload {
             request_id: request_id.clone(),
-            path,
+            source,
             id,
-        },
-    ));
+            r#ref: None,
+            plugin_path: None,
+        }));
     let response = daemon_request(global, message, &request_id).await?;
-    let SessionOutboundMessage::PluginDirectoryInstallResponse { payload } = response else {
-        return Err(unexpected_response("plugin.directory.install.response"));
+    let SessionOutboundMessage::PluginSourceInstallResponse { payload } = response else {
+        return Err(unexpected_response("plugin.source.install.response"));
     };
     print_plugin(&payload.plugin)
 }
@@ -249,8 +277,37 @@ fn resolve_plugin_directory(source: &str) -> String {
     }
 }
 
-fn looks_like_remote_source(source: &str) -> bool {
-    !looks_like_directory_source(source.trim())
+fn portable_plugin_path(path: &str) -> bool {
+    path == "."
+        || (!path.contains(':')
+            && path
+                .split(['/', '\\'])
+                .all(|part| !matches!(part, "" | "." | "..")))
+}
+
+fn local_source(source: &str, legacy_path: Option<&str>) -> Result<NonEmptyString, CliError> {
+    let (base, suffix) = match source.rsplit_once(':') {
+        Some((base, path)) if portable_plugin_path(path) => (base, Some(path)),
+        _ => (source, None),
+    };
+    if !looks_like_directory_source(base) {
+        return Err(CliError::new(
+            "REMOTE_PLUGIN_SOURCE_UNSUPPORTED",
+            "remote plugin sources are not supported; install a local directory",
+        ));
+    }
+    let mut resolved = resolve_plugin_directory(base);
+    for path in suffix.into_iter().chain(legacy_path) {
+        if !portable_plugin_path(path) {
+            return Err(CliError::new(
+                "INVALID_OPTIONS",
+                "Plugin path must be a portable path relative to the repository",
+            ));
+        }
+        resolved.push(':');
+        resolved.push_str(path);
+    }
+    NonEmptyString::new(resolved).map_err(|error| CliError::new("INVALID_OPTIONS", error))
 }
 
 fn looks_like_directory_source(source: &str) -> bool {
@@ -396,5 +453,29 @@ mod tests {
             resolve_path_string("./foo")
         );
         assert_eq!(resolve_plugin_directory("~/foo"), expand_user_path("~/foo"));
+    }
+
+    #[test]
+    fn plugin_source_resolves_base_before_adding_suffix() {
+        let expected = format!("{}:plugins/demo", resolve_path_string("."));
+        assert_eq!(
+            local_source(".:plugins/demo", None).unwrap().as_str(),
+            expected
+        );
+        assert_eq!(
+            local_source(".", Some("plugins/demo")).unwrap().as_str(),
+            expected
+        );
+        for source in [
+            r"C:\repo",
+            r"C:\repo:plugins\demo",
+            "/repo:.",
+            "/repo:../bad",
+        ] {
+            assert_eq!(local_source(source, None).unwrap().as_str(), source);
+        }
+        for path in ["", "/abs", "../bad", "a//b", "a:bad", r"a\..\b"] {
+            assert!(local_source(".", Some(path)).is_err());
+        }
     }
 }

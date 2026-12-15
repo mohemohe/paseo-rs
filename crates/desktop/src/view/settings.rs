@@ -7,6 +7,7 @@ mod about;
 mod appearance;
 mod chat;
 mod daemon;
+mod gallery;
 mod general;
 mod host;
 mod notifications;
@@ -20,6 +21,7 @@ use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 use super::{Chrome, error_banner};
 use crate::icons;
 use crate::plugin_view::contribution_lines;
+use crate::sidebar_layout::{Grouping, Sort};
 use crate::state::{
     ConnectionStatus, MOCK_COUNTER_PANEL_TITLE, MOCK_COUNTER_PLUGIN_ID, PluginActionKind,
     PluginActionState, PluginActionStatus, PluginInstallation, PluginLogRequestState,
@@ -41,6 +43,7 @@ pub(super) fn settings_page(
 ) -> El {
     let content = match state.settings_section {
         SettingsSection::General => general::general_page(t),
+        SettingsSection::Sidebar => sidebar_page(state, t),
         SettingsSection::Chat => chat::chat_page(state, t),
         SettingsSection::Notifications => notifications::notifications_page(state, t),
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
@@ -52,7 +55,7 @@ pub(super) fn settings_page(
             appearance::appearance_page(state, t, system_dark, kit, layer)
         }
         SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
-        SettingsSection::Plugins => plugins_page(state, t),
+        SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
     let mut detail = col()
         .key("settings-detail")
@@ -157,6 +160,7 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
                     &[
                         (SettingsSection::General, "一般", &icons::SETTINGS),
                         (SettingsSection::Appearance, "外観", &icons::PALETTE),
+                        (SettingsSection::Sidebar, "サイドバー", &icons::PANEL_LEFT),
                         (
                             SettingsSection::Chat,
                             "チャットとペイン",
@@ -300,7 +304,7 @@ fn page(key: &str, title: &str, description: Option<&str>, t: &Theme) -> El {
 }
 
 /// Upstream `SettingsSection`: a 12 pt muted title over its content, 24 pt below.
-fn section(key: impl Into<String>, title: impl Into<String>, t: &Theme) -> El {
+pub(crate) fn section(key: impl Into<String>, title: impl Into<String>, t: &Theme) -> El {
     col().key(key).w_full().mb(24.0).child(
         text(title.into())
             .font(type_scale::sm())
@@ -328,7 +332,7 @@ fn card(key: impl Into<String>, rows: Vec<El>, t: &Theme) -> El {
 }
 
 /// One settings row: a title and an optional hint on the left, the control on the right.
-fn setting_row(title: &str, hint: Option<String>, control: Option<El>, t: &Theme) -> El {
+pub(crate) fn setting_row(title: &str, hint: Option<String>, control: Option<El>, t: &Theme) -> El {
     row()
         .w_full()
         .padding(16.0)
@@ -368,7 +372,237 @@ fn value_text(key: impl Into<String>, value: impl Into<String>, t: &Theme) -> El
         .wrap()
 }
 
-fn plugins_page(state: &State, t: &Theme) -> El {
+// Shared with the display menu so the options and their labels stay in sync.
+pub(crate) const SIDEBAR_GROUPINGS: &[(Grouping, &str, &str)] = &[
+    (Grouping::Project, "project", "プロジェクト"),
+    (Grouping::Status, "status", "ステータス"),
+    (Grouping::None, "none", "なし"),
+];
+
+pub(crate) fn sidebar_sorts(grouping: Grouping) -> &'static [(Sort, &'static str, &'static str)] {
+    const SORTS: &[(Sort, &str, &str)] = &[
+        (Sort::Created, "created", "作成日時"),
+        (Sort::LastPrompt, "last-prompt", "最後のプロンプト"),
+        (Sort::Status, "status", "ステータス"),
+        (Sort::StatusChange, "status-change", "ステータス変更"),
+    ];
+    match grouping {
+        Grouping::Project => &SORTS[..2],
+        Grouping::None => SORTS,
+        Grouping::Status => &[],
+    }
+}
+
+fn sidebar_choices<T: Copy + Eq + 'static>(
+    key: &str,
+    label: &str,
+    current: T,
+    options: &[(T, &'static str, &'static str)],
+    select: fn(&mut State, T),
+    t: &Theme,
+) -> El {
+    let control = row()
+        .key(key)
+        .role("radiogroup")
+        .label(label.to_owned())
+        .padding(2.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(t.surface2)
+        .children(options.iter().map(|&(value, slug, title)| {
+            let selected = current == value;
+            el().key(format!("{key}-{slug}"))
+                .role("radio")
+                .label(format!("{label}: {title}"))
+                .checked(selected)
+                .focusable(true)
+                .min_h(28.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .fill(if selected {
+                    t.surface3
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if selected {
+                    t.surface3
+                } else {
+                    t.surface_hover
+                })
+                .child(
+                    text(title)
+                        .font(type_scale::sm_medium())
+                        .color(if selected {
+                            t.foreground
+                        } else {
+                            t.foreground_muted
+                        }),
+                )
+                .on_press(move |state: &mut State| select(state, value))
+        }));
+    setting_row(label, None, Some(control), t)
+}
+
+fn sidebar_page(state: &State, t: &Theme) -> El {
+    let layout = &state.sidebar_layout;
+    let mut rows = vec![sidebar_choices(
+        "settings-sidebar-grouping",
+        "グループ化",
+        layout.grouping,
+        SIDEBAR_GROUPINGS,
+        State::set_sidebar_grouping,
+        t,
+    )];
+    let sorts = sidebar_sorts(layout.grouping);
+    if !sorts.is_empty() {
+        rows.push(sidebar_choices(
+            "settings-sidebar-sort",
+            "並び順",
+            layout.effective_sort(),
+            sorts,
+            State::set_sidebar_sort,
+            t,
+        ));
+    }
+    let label = "バックグラウンドを表示";
+    let background = switch(
+        "settings-sidebar-background",
+        label,
+        layout.show_background,
+        false,
+        t,
+        |state| state.set_sidebar_background(!state.sidebar_layout.show_background),
+    );
+    rows.push(setting_row(label, None, Some(background), t));
+    let reset = el()
+        .key("settings-sidebar-reset-width")
+        .role("button")
+        .label("サイドバーの幅をリセット")
+        .focusable(true)
+        .min_h(28.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .fill(t.surface2)
+        .hover_fill(t.surface_hover)
+        .child(
+            text("リセット")
+                .font(type_scale::sm_medium())
+                .color(t.foreground),
+        )
+        .on_press(|state: &mut State| state.set_sidebar_width(metrics::SIDEBAR_WIDTH));
+    rows.push(setting_row(
+        "サイドバーの幅",
+        Some(format!("{} pt", layout.width.round())),
+        Some(reset),
+        t,
+    ));
+
+    page("settings-sidebar-page", "サイドバー", None, t)
+        .child(section("settings-sidebar-display", "表示", t).child(card(
+            "settings-sidebar-display-card",
+            rows,
+            t,
+        )))
+        .child(
+            section("settings-sidebar-footer", "フッター", t).child(card(
+                "settings-sidebar-footer-card",
+                sidebar_footer_rows(state, t),
+                t,
+            )),
+        )
+}
+
+// Usage is the sole default footer row. Keep the fixed icon strip out of this
+// list and leave stored plugin entries in their original slots when moving rows.
+fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
+    let mut items = state.settings.sidebar_footer_items.clone();
+    if !items.iter().any(|item| item.key == "usage") {
+        items.push(crate::preferences::SidebarFooterItem {
+            key: "usage".into(),
+            visible: true,
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    let positions: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            !item.key.is_empty()
+                && !item.key.starts_with("plugin:")
+                && seen.insert(item.key.as_str())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let mut rows = Vec::new();
+    for (index, &slot) in positions.iter().enumerate() {
+        let item = &items[slot];
+        let key = item.key.as_str();
+        let usage = key == "usage";
+        let (label, visible) = if usage {
+            ("使用状況", state.settings.usage_in_sidebar())
+        } else {
+            (key, item.visible)
+        };
+        let mut controls = row().center_y().gap(8.0);
+        for (direction, title, glyph, target) in [
+            ("up", "上に移動", &icons::CHEVRON_UP, index.checked_sub(1)),
+            ("down", "下に移動", &icons::CHEVRON_DOWN, Some(index + 1)),
+        ] {
+            let destination = target.and_then(|i| positions.get(i)).copied();
+            let button = el()
+                .key(format!("sidebar-nav-move-{direction}-{key}"))
+                .role("button")
+                .label(format!("{label}を{title}"))
+                .help(title)
+                .disabled(destination.is_none())
+                .focusable(destination.is_some())
+                .size(metrics::HEADER_BUTTON, metrics::HEADER_BUTTON)
+                .center()
+                .radius(6.0)
+                .opacity(if destination.is_some() { 1.0 } else { 0.5 })
+                .child(icon(glyph, metrics::ICON_MD).color(t.foreground_muted));
+            controls.push_child(if let Some(other) = destination {
+                button
+                    .hover_fill(t.interaction_highlight)
+                    .on_press(move |state: &mut State| {
+                        crate::state::update_settings(state, |settings| {
+                            // Materialize the implicit usage row before swapping slots.
+                            settings.set_usage_in_sidebar(settings.usage_in_sidebar());
+                            if slot.max(other) < settings.sidebar_footer_items.len() {
+                                settings.sidebar_footer_items.swap(slot, other);
+                            }
+                        });
+                    })
+            } else {
+                button
+            });
+        }
+        controls.push_child(switch(
+            format!("sidebar-nav-toggle-{key}"),
+            label,
+            visible,
+            false,
+            t,
+            move |state| {
+                crate::state::update_settings(state, |settings| {
+                    if usage {
+                        settings.set_usage_in_sidebar(!settings.usage_in_sidebar());
+                    } else if let Some(item) = settings.sidebar_footer_items.get_mut(slot) {
+                        item.visible = !item.visible;
+                    }
+                });
+            },
+        ));
+        rows.push(
+            setting_row(label, None, Some(controls), t).key(format!("sidebar-nav-item-{key}")),
+        );
+    }
+    rows
+}
+
+fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let mut page = page(
         "plugin-panel",
         "プラグイン",
@@ -404,52 +638,66 @@ fn plugins_page(state: &State, t: &Theme) -> El {
         );
     }
 
-    let mut installed = section(
-        "plugin-list-section",
-        format!("インストール済み · {}", state.plugins.len()),
-        t,
-    );
-    if state.plugins.is_empty() {
+    page.push_child(gallery::controls(state, t, kit, layer));
+    if state.plugin_tab == crate::state::PluginTab::Discover {
+        return page.child(gallery::discover(state, t));
+    }
+
+    let mut selected = None;
+    let rows: Vec<_> = state
+        .plugins
+        .iter()
+        .filter(|plugin| {
+            let description = state
+                .plugin_descriptions
+                .get(&plugin.id)
+                .map_or("", String::as_str);
+            state.matches_plugin_search(&plugin.id, &plugin.title, description)
+        })
+        .map(|plugin| {
+            let is_selected = state.selected_plugin == plugin.id;
+            if is_selected {
+                selected = Some(plugin);
+            }
+            plugin_row(
+                plugin,
+                compatibility_error(state, plugin),
+                is_selected,
+                state.plugin_actions.get(&plugin.id),
+                state.live_mode,
+                state.is_connected() && !state.plugin_busy,
+                t,
+            )
+        })
+        .collect();
+    let mut installed = col()
+        .key("plugin-list-section")
+        .role("tabpanel")
+        .label("Installed")
+        .w_full()
+        .mb(24.0);
+    if rows.is_empty() {
         installed.push_child(
-            text("設定済みプラグインはありません")
-                .key("plugin-list-empty")
-                .font(type_scale::base())
-                .color(t.foreground_muted)
-                .w_full()
-                .wrap(),
+            text(if state.plugins.is_empty() {
+                "設定済みプラグインはありません"
+            } else {
+                "一致するプラグインはありません"
+            })
+            .key("plugin-list-empty")
+            .font(type_scale::base())
+            .color(t.foreground_muted)
+            .w_full()
+            .wrap(),
         );
     } else {
         installed.push_child(
-            card(
-                "plugin-list",
-                state
-                    .plugins
-                    .iter()
-                    .map(|plugin| {
-                        plugin_row(
-                            plugin,
-                            compatibility_error(state, plugin),
-                            state.selected_plugin == plugin.id,
-                            state.plugin_actions.get(&plugin.id),
-                            state.live_mode,
-                            state.is_connected(),
-                            t,
-                        )
-                    })
-                    .collect(),
-                t,
-            )
-            .role("list")
-            .label("インストール済みプラグイン"),
+            card("plugin-list", rows, t)
+                .role("list")
+                .label("インストール済みプラグイン"),
         );
     }
     page.push_child(installed);
-
-    if let Some(plugin) = state
-        .plugins
-        .iter()
-        .find(|plugin| plugin.id == state.selected_plugin)
-    {
+    if let Some(plugin) = selected {
         page.push_child(plugin_detail(state, plugin, t));
     }
     page
@@ -705,7 +953,7 @@ fn plugin_switch(plugin: &PluginInstallation, disabled: bool, t: &Theme) -> El {
     )
 }
 
-fn switch(
+pub(crate) fn switch(
     key: impl Into<String>,
     label: impl Into<String>,
     enabled: bool,
@@ -741,8 +989,79 @@ fn switch(
 }
 
 /// The selected plugin: its identity, installation details, client runtime and log tail.
+fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme) -> Option<El> {
+    use crate::plugin_view::{PluginPalette, render_panel_tree};
+    if !plugin.enabled || state.plugins_enabled == Some(false) {
+        return None;
+    }
+    let active = state.active_settings_screen()?;
+    let screens = state.plugin_settings_screens();
+    let mut content = section(format!("plugin-settings-{}", plugin.id), "Settings", t);
+    if screens.len() > 1 {
+        let mut tabs = row()
+            .key("plugin-settings-tabs")
+            .role("tablist")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .mb(12.0);
+        for screen in screens {
+            let id = screen.panel_id.clone();
+            let selected = id == active.panel_id;
+            let ink = if selected {
+                t.foreground
+            } else {
+                t.foreground_muted
+            };
+            tabs.push_child(
+                row()
+                    .key(format!("plugin-settings-tab-{id}"))
+                    .role("tab")
+                    .label(screen.title.clone())
+                    .checked(selected)
+                    .focusable(true)
+                    .center_y()
+                    .gap(6.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(if selected {
+                        t.surface_sidebar_selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(t.surface_sidebar_hover)
+                    .child(crate::plugin_icons::glyph(
+                        state,
+                        screen.icon.as_ref(),
+                        16.0,
+                        ink,
+                    ))
+                    .child(
+                        text(screen.title.clone())
+                            .font(type_scale::base())
+                            .color(ink),
+                    )
+                    .on_press(move |s: &mut State| s.select_settings_screen(id.clone())),
+            );
+        }
+        content.push_child(tabs);
+    }
+    if let Some(error) = &active.error {
+        content.push_child(text(error.clone()).color(t.status_danger).w_full().wrap());
+    } else if let Some(tree) = &active.tree {
+        content.push_child(render_panel_tree(
+            tree,
+            &plugin.id,
+            &PluginPalette::new(t),
+            &format!("settings-{}-{}", plugin.id, active.panel_id),
+        ));
+    }
+    Some(content)
+}
+
 fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
-    let header = row()
+    let mut header = row()
         .w_full()
         .gap(12.0)
         .mb(24.0)
@@ -771,6 +1090,9 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
                 ),
         );
 
+    if state.live_mode {
+        header.push_child(gallery::remove_button(state, plugin, t));
+    }
     let mut details = vec![
         setting_row(
             "ステータス",
@@ -797,6 +1119,9 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             t,
         ),
     ];
+    if state.client_plugins.contains(&plugin.id) || state.plugin_approval(&plugin.id).is_some() {
+        details.push(gallery::approval_row(state, plugin, t));
+    }
     if !plugin.version.is_empty() {
         details.push(setting_row(
             "バージョン",
@@ -865,6 +1190,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
         .label(format!("{} の詳細", plugin.title))
         .w_full()
         .child(header)
+        .children(plugin_settings_content(state, plugin, t))
         .child(
             section(format!("plugin-details-section-{}", plugin.id), "詳細", t).child(card(
                 format!("plugin-details-{}", plugin.id),
@@ -915,7 +1241,8 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
         return vec![setting_row(
             "クライアントランタイムは起動していません",
             Some(
-                "プラグインが有効で、デーモンの pluginsEnabled がオンのときに起動します".to_owned(),
+                "このデバイスで許可され、ホストと個別の設定がともに有効なときに起動します"
+                    .to_owned(),
             ),
             None,
             t,
@@ -923,7 +1250,11 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
     };
 
     let mut panel_titles: Vec<&str> = Vec::new();
-    for panel in &runtime.panels {
+    for panel in runtime
+        .panels
+        .iter()
+        .filter(|panel| panel.location != "settings")
+    {
         if !panel_titles.contains(&panel.title.as_str()) {
             panel_titles.push(&panel.title);
         }

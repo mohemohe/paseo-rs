@@ -2,13 +2,13 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::services::file_explorer::is_daemon_state;
+use super::file_explorer::readable_path;
 use icu_collator::{Collator, CollatorBorrowed};
-use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
     DirectoryMatchMode, DirectorySuggestionEntry as Entry, DirectorySuggestionKind as Kind,
     DirectorySuggestionsRequest, DirectorySuggestionsResponse, RequiredNullable,
@@ -39,11 +39,36 @@ const SKIP: &[&str] = &[
     ".git",
 ];
 
-pub(crate) fn suggestions(
+pub(crate) async fn handle(
+    home: PathBuf,
+    request: DirectorySuggestionsRequest,
+) -> DirectorySuggestionsResponse {
+    let request_id = request.request_id.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let worker = tokio::task::spawn_blocking(move || {
+        suggestions_at(request, &home, std::env::home_dir(), deadline)
+    });
+    match tokio::time::timeout(Duration::from_secs(5), worker).await {
+        Ok(Ok(response)) => response,
+        result => DirectorySuggestionsResponse {
+            request_id,
+            entries: vec![],
+            directories: vec![],
+            error: result
+                .ok()
+                .map(|_| "Directory search failed".to_owned())
+                .into(),
+        },
+    }
+}
+
+fn suggestions_at(
     request: DirectorySuggestionsRequest,
     daemon_home: &Path,
+    user_home: Option<PathBuf>,
+    deadline: Instant,
 ) -> DirectorySuggestionsResponse {
-    let entries = search(&request, daemon_home).unwrap_or_default();
+    let entries = search(&request, daemon_home, user_home, deadline).unwrap_or_default();
     let directories = entries
         .iter()
         .filter(|e| e.kind == Kind::Directory)
@@ -57,26 +82,31 @@ pub(crate) fn suggestions(
     }
 }
 
-fn ignored_paths(root: &Path) -> HashSet<PathBuf> {
-    let Ok(output) = Command::new("git")
-        .args([
+fn ignored_paths(root: &Path, deadline: Instant) -> HashSet<PathBuf> {
+    let Ok(output) = super::process::run_bounded(
+        Path::new("git"),
+        &[
+            "-c",
+            "core.fsmonitor=false",
             "ls-files",
             "-o",
             "-i",
             "--directory",
             "--exclude-standard",
             "-z",
-        ])
-        .current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-    else {
+        ],
+        root,
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        None,
+        deadline.saturating_duration_since(Instant::now()),
+    ) else {
         return HashSet::new();
     };
-    if !output.status.success() {
+    if !output.success {
         return HashSet::new();
     }
-    String::from_utf8_lossy(&output.stdout)
+    output
+        .stdout
         .split('\0')
         .filter(|s| !s.is_empty())
         .map(|s| root.join(s))
@@ -91,6 +121,7 @@ fn collator() -> &'static CollatorBorrowed<'static> {
 }
 
 struct Search {
+    configured: PathBuf,
     root: PathBuf,
     protected: PathBuf,
     workspace: bool,
@@ -104,7 +135,7 @@ struct Search {
 
 impl Search {
     fn allowed(&self, resolved: &Path) -> bool {
-        resolved.starts_with(&self.root) && !is_daemon_state(&self.protected, resolved)
+        resolved.starts_with(&self.root) && readable_path(&self.protected, resolved)
     }
 
     fn entry(&self, relative: &Path, dir: bool) -> Option<Entry> {
@@ -115,7 +146,7 @@ impl Search {
             path: if self.workspace {
                 relative.to_str()?.to_owned()
             } else {
-                self.root.join(relative).to_str()?.to_owned()
+                self.configured.join(relative).to_str()?.to_owned()
             },
             kind: if dir { Kind::Directory } else { Kind::File },
         })
@@ -131,16 +162,25 @@ impl Search {
     }
 }
 
-fn search(req: &DirectorySuggestionsRequest, daemon_home: &Path) -> Option<Vec<Entry>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn search(
+    req: &DirectorySuggestionsRequest,
+    daemon_home: &Path,
+    user_home: Option<PathBuf>,
+    deadline: Instant,
+) -> Option<Vec<Entry>> {
     let cwd = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let workspace = cwd.is_some();
-    let configured = PathBuf::from(expand_tilde(cwd.unwrap_or("~")));
+    let configured = Path::new(cwd.unwrap_or("~"));
+    let configured = if let Ok(rest) = configured.strip_prefix("~") {
+        user_home?.join(rest)
+    } else {
+        configured.to_owned()
+    };
     let root = configured.canonicalize().ok()?;
     let protected = daemon_home.canonicalize().ok()?;
     let files = req.include_files.unwrap_or(false);
     let dirs = req.include_directories.unwrap_or(true);
-    if is_daemon_state(&protected, &root) || !root.is_dir() || (!files && !dirs) {
+    if !readable_path(&protected, &root) || !root.is_dir() || (!files && !dirs) {
         return None;
     }
     let typed = req.query.trim().replace('\\', "/");
@@ -182,6 +222,7 @@ fn search(req: &DirectorySuggestionsRequest, daemon_home: &Path) -> Option<Vec<E
     let suffix = matches!(req.match_mode, Some(DirectoryMatchMode::Suffix));
     let limit = usize::from(req.limit.unwrap_or(30).clamp(1, 100));
     let mut search = Search {
+        configured,
         root,
         protected,
         workspace,
@@ -218,7 +259,7 @@ fn search(req: &DirectorySuggestionsRequest, daemon_home: &Path) -> Option<Vec<E
         }
     }
     if workspace {
-        search.ignored = ignored_paths(&search.root);
+        search.ignored = ignored_paths(&search.root, deadline);
     }
     let mut tree = Branch::new(start, 0);
     let query = query.to_lowercase();
@@ -613,5 +654,48 @@ mod tests {
                 .entries
                 .is_empty()
         );
+    }
+
+    fn suggestions(req: DirectorySuggestionsRequest, state: &Path) -> DirectorySuggestionsResponse {
+        suggestions_at(
+            req,
+            state,
+            std::env::home_dir(),
+            Instant::now() + Duration::from_secs(5),
+        )
+    }
+
+    #[test]
+    fn palette_home_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = root.join("state");
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(root.join("Work")).unwrap();
+        let mut req = DirectorySuggestionsRequest {
+            request_id: "test".into(),
+            query: String::new(),
+            cwd: None,
+            include_files: None,
+            include_directories: None,
+            match_mode: None,
+            limit: None,
+        };
+        for q in ["", "~", "~/Wo", "Wrk", "../Work", "/outside"] {
+            req.query = q.to_owned();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let entries = search(&req, &state, Some(root.to_owned()), deadline).unwrap_or_default();
+            if matches!(q, "" | "../Work" | "/outside") {
+                assert!(entries.is_empty());
+            } else {
+                assert_eq!(
+                    entries,
+                    vec![Entry {
+                        kind: Kind::Directory,
+                        path: root.join("Work").to_string_lossy().into_owned()
+                    }]
+                );
+            }
+        }
     }
 }

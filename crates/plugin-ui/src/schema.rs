@@ -6,6 +6,14 @@ use std::collections::BTreeMap;
 /// Owned client-side Zod subset, usable outside the Boa runtime thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginSchemaShape {
+    Boolean,
+    Null,
+    Integer,
+    Unknown,
+    Uint8Array,
+    Void,
+    Nullable { inner: Box<Self> },
+    Union { options: Vec<Self> },
     Number,
     String,
     Url,
@@ -21,9 +29,27 @@ impl PluginSchemaShape {
             .ok_or_else(|| "schema returned undefined".to_owned())
     }
 
+    pub(crate) fn validate_input(&self, input: Option<&Value>) -> Result<Option<Value>, String> {
+        self.parse(input, "$")
+    }
+
     // Missing properties (JS undefined) are distinct from explicit JSON null.
     pub(crate) fn parse(&self, input: Option<&Value>, path: &str) -> Result<Option<Value>, String> {
         match self {
+            Self::Unknown => return Ok(input.cloned()),
+            Self::Void if input.is_none() => return Ok(None),
+            Self::Nullable { inner } => {
+                return match input {
+                    Some(Value::Null) => Ok(Some(Value::Null)),
+                    _ => inner.parse(input, path),
+                };
+            }
+            Self::Union { options } => {
+                return options
+                    .iter()
+                    .find_map(|schema| schema.parse(input, path).ok())
+                    .ok_or_else(|| format!("{path}: value did not match any union member"));
+            }
             Self::Optional(inner) => {
                 return match input {
                     None => Ok(None),
@@ -40,6 +66,11 @@ impl PluginSchemaShape {
         }
         let input = input.ok_or_else(|| format!("{path}: required field is missing"))?;
         let normalized = match self {
+            Self::Boolean => validate_schema_value(&Primitive::Boolean, input, path)?,
+            Self::Null => validate_schema_value(&Primitive::Null, input, path)?,
+            Self::Integer => validate_schema_value(&Primitive::Integer, input, path)?,
+            Self::Uint8Array => validate_schema_value(&Primitive::Uint8Array, input, path)?,
+            Self::Void => validate_schema_value(&Primitive::Void, input, path)?,
             Self::Number => validate_schema_value(&Primitive::Number, input, path)?,
             Self::String => validate_schema_value(&Primitive::String, input, path)?,
             Self::Url => {
@@ -73,7 +104,11 @@ impl PluginSchemaShape {
                 }
                 Value::Object(output)
             }
-            Self::Optional(_) | Self::Default(..) => unreachable!(),
+            Self::Unknown
+            | Self::Union { .. }
+            | Self::Nullable { .. }
+            | Self::Optional(_)
+            | Self::Default(..) => unreachable!(),
         };
         Ok(Some(normalized))
     }

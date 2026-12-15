@@ -6,12 +6,15 @@
 //! summary row when several follow each other, notices as tinted rows, and a footer under each
 //! finished turn with copy, fork, statistics and working time.
 
+mod find_panel;
+pub(crate) mod highlights;
+pub(crate) mod outline;
 mod turn_actions;
 
 use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
-use rune::{Color, Cycle, El, Icon, LocalTime, ScrollSpec, Tx, col, el, icon, memo, row, text};
+use rune::{Color, Cycle, El, Icon, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{CodeFrame, Highlight, Markdown};
 
 #[path = "permission.rs"]
@@ -22,8 +25,8 @@ use crate::icons;
 use crate::sidebar_actions::open_timeline_link;
 use crate::sidebar_model::iso_millis;
 use crate::state::{
-    AgentSession, State, TimelineEntry, TimelineKind, toggle_standalone_tool_row,
-    toggle_timeline_row,
+    AgentSession, State, TimelineEntry, TimelineKind, TimelineLoad, TimelineViewport,
+    toggle_standalone_tool_row, toggle_timeline_row,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::timeline::{self, StreamItem, TimelineMarker, ToolKind, ToolStatus, TurnFooter};
@@ -36,6 +39,22 @@ const WORK_ROW_BLEED: f32 = 13.0;
 /// `composer.attachments` wording).
 const SENT_ATTACHMENT: &str = "添付ファイル";
 const THINKING: &str = "Thinking";
+
+// Rune updates these window coordinates even on scroll-only frames.
+pub(crate) struct TimelineLayout {
+    viewport: rune::Live<[f32; 4]>,
+    rows: Vec<(String, rune::Live<[f32; 4]>)>,
+}
+
+impl TimelineLayout {
+    pub(crate) fn first_visible(&self) -> Option<String> {
+        let [_, top, _, height] = self.viewport.get();
+        self.rows.iter().find_map(|(key, rect)| {
+            let [_, y, _, h] = rect.get();
+            (height > 0.0 && h > 0.0 && y + h > top && y < top + height).then(|| key.clone())
+        })
+    }
+}
 
 pub(super) fn session_content(
     state: &State,
@@ -59,6 +78,53 @@ pub(super) fn session_content(
             "Agent timeline",
         ),
     };
+    let page = state
+        .timeline_pages
+        .get(&agent.id)
+        .filter(|_| child.is_none());
+    let status = page.map(|page| page.status()).unwrap_or_default();
+    let mut layout = page.map(|_| TimelineLayout {
+        viewport: rune::Live::new([0.0; 4]),
+        rows: Vec::new(),
+    });
+    let (entries, prompts) = timeline_entries(state, agent, child, t, layer, layout.as_mut());
+    let mut scroll = col()
+        .key(scroll_key)
+        .role("log")
+        .label(scroll_label)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .items_center()
+        .scroll(ScrollSpec {
+            // Static scenes have no scroll input or poll hook. Start an explicitly
+            // scrolled-up scene at the top; Rune owns pinning throughout live use.
+            stick_bottom: state.live_mode || !page.is_some_and(|page| page.away),
+        })
+        .child(entries);
+    if !prompts.is_empty() {
+        scroll = scroll.on_layout_tx(move |_: &mut State, _, tx| {
+            tx.live_only();
+            for (id, key) in &prompts {
+                prompt_preview::measure(tx, id, key);
+            }
+        });
+    }
+    if let (Some(page), Some(layout)) = (page, layout) {
+        scroll = scroll.drawn_rect_into(&layout.viewport);
+        page.layout.replace(Some(layout));
+        let viewport = page.viewport.clone();
+        let wake = state.compose.waker.clone();
+        scroll = scroll.scroll_anchor().on_scroll_offset(move |pos| {
+            let next = TimelineViewport::measured(pos);
+            if viewport.replace(next) != next
+                && let Some(wake) = &wake
+            {
+                wake();
+            }
+        });
+    }
     let mut pane = col()
         .key(pane_key)
         .role("region")
@@ -71,28 +137,121 @@ pub(super) fn session_content(
         .pb(16.0)
         .gap(12.0)
         .items_center()
-        .children(child.map(|child| child_header(child, t)))
-        .child(
-            col()
-                .key(scroll_key)
-                .role("log")
-                .label(scroll_label)
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .items_center()
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(timeline_entries(state, agent, child, t, layer)),
-        );
+        .children(child.map(|child| child_header(child, t)));
     if child.is_some() {
-        return pane.on_escape(|state: &mut State, _| state.close_child());
+        return pane
+            .child(scroll)
+            .on_escape(|state: &mut State, _| state.close_child());
     }
+    if matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
+        pane.push_child(history_error(status == TimelineLoad::Retrying, t));
+    }
+    let mut viewport = col()
+        .key(format!("timeline-viewport-{}", agent.id))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .items_center()
+        .child(scroll);
+    if status == TimelineLoad::Loading
+        && agent.timeline.is_empty()
+        && composer::pending_rows(state, &agent.id).is_empty()
+    {
+        viewport.push_child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(history_spinner(
+                    "agent-initial-fill",
+                    "エージェントの履歴を読み込み中",
+                    t,
+                )),
+        );
+    }
+    if page.is_some_and(|page| page.away) {
+        viewport.push_child(
+            el().key("scroll-to-bottom-button")
+                .pin(None, None, None, Some(16.0))
+                .role("button")
+                .label("下にスクロール")
+                .focusable(true)
+                .size(48.0, 48.0)
+                .center()
+                .radius(24.0)
+                .fill(t.surface2)
+                .shadow(2.0, 5.0, Color::BLACK.alpha(0.22))
+                .on_press_tx(|_: &mut State, tx| tx.scroll_to_bottom("timeline-scroll"))
+                .child(icon(&icons::CHEVRON_DOWN, 24.0).color(t.foreground)),
+        );
+    }
+    let mut viewport = outline::attach(viewport, state, agent, t);
+    if state.find.open_for(&agent.id) {
+        viewport.push_child(find_panel::panel(&state.find, t));
+    }
+    pane.push_child(viewport);
     if let Some(cards) = permission::cards(state, t) {
         pane.push_child(cards);
     }
     let pane = pane.child(super::composer::composer(state, t, chrome, layer));
     super::composer::file_drop_zone(pane, state, t)
+}
+
+fn history_spinner(key: &'static str, label: &'static str, t: &Theme) -> El {
+    el().key(key)
+        .role("progressbar")
+        .label(label)
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .border(2.0, t.foreground_muted.alpha(0.25))
+        .child(
+            icon(&icons::RUNNING_ARC, 16.0)
+                .absolute(-2.0, -2.0)
+                .color(t.foreground_muted)
+                .sequence(
+                    rune::Sequence::new(super::workspace::RING_TURN)
+                        .repeating()
+                        .fps(30.0),
+                ),
+        )
+}
+
+fn history_error(retrying: bool, t: &Theme) -> El {
+    let label = if retrying {
+        "再試行しています…"
+    } else {
+        "再試行"
+    };
+    let message = "エージェントの履歴を更新できませんでした。";
+    super::content_width(
+        row()
+            .key("agent-timeline-sync-error")
+            .role("alert")
+            .label(message),
+    )
+    .mt(8.0)
+    .px(16.0)
+    .py(8.0)
+    .center()
+    .gap(12.0)
+    .fill(t.surface1)
+    .border(1.0, t.status_danger)
+    .radius(16.0)
+    .child(
+        text(message)
+            .font(type_scale::base())
+            .color(t.foreground_muted)
+            .shrink()
+            .min_w(0.0),
+    )
+    .child(super::action_button(
+        "agent-timeline-sync-retry",
+        label,
+        label,
+        !retrying,
+        t.surface2,
+        t.foreground,
+        |state, _| state.retry_timeline(),
+    ))
 }
 
 /// Render the selected stream, with optimistic parent sends or provider pagination.
@@ -102,13 +261,16 @@ fn timeline_entries(
     child: Option<&ChildTimeline>,
     t: &Theme,
     layer: &mut Vec<El>,
-) -> El {
+    mut layout: Option<&mut TimelineLayout>,
+) -> (El, Vec<(String, String)>) {
     let (items, pending) = match child {
         Some(child) => (
             timeline::present_with_reasoning(
                 &child.entries,
                 child.status.eq_ignore_ascii_case("running"),
                 state.settings.auto_expand_reasoning,
+                state.settings.turn_display_mode,
+                &state.timeline_expanded,
             ),
             Vec::new(),
         ),
@@ -117,6 +279,8 @@ fn timeline_entries(
                 &agent.timeline,
                 agent.turn_running(),
                 state.settings.auto_expand_reasoning,
+                state.settings.turn_display_mode,
+                &state.timeline_expanded,
             ),
             composer::pending_rows(state, &agent.id),
         ),
@@ -151,12 +315,39 @@ fn timeline_entries(
             );
         }
     }
+    if child.is_none()
+        && state
+            .timeline_pages
+            .get(&agent.id)
+            .is_some_and(|page| page.older_request.is_some())
+    {
+        // Use the existing top inset so toggling the spinner cannot shift the first row.
+        entries.push_child(
+            row()
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .no_scroll_anchor()
+                .center()
+                .child(history_spinner(
+                    "timeline-loading-older",
+                    "過去の履歴を読み込み中",
+                    t,
+                )),
+        );
+    }
     // Sends the daemon has not recorded yet follow the timeline (above its working indicator),
     // as upstream's optimistic user rows do.
     let pending_at = match items.last() {
         Some(StreamItem::Running { .. }) => items.len() - 1,
         _ => items.len(),
     };
+    let mut gaps = state
+        .timeline_pages
+        .get(&agent.id)
+        .filter(|_| child.is_none())
+        .into_iter()
+        .flat_map(|page| page.gaps())
+        .peekable();
+    let mut prompts = Vec::new();
     let mut above: Option<&StreamItem<'_>> = None;
     for (index, item) in items.iter().enumerate() {
         let after_pending = index == pending_at && !pending.is_empty();
@@ -169,19 +360,63 @@ fn timeline_entries(
             Some(above) => timeline::gap_between(above, item),
             None => 0.0,
         };
-        entries.push_child(
-            col()
-                .key(format!("stream-{}", item_key(item)))
-                .w_full()
-                .pt(gap)
-                .child(stream_item(state, item, t, layer)),
-        );
+        if let Some(&cursor) = gaps.peek() {
+            let first = match item {
+                StreamItem::User(row)
+                | StreamItem::Assistant { entry: row, .. }
+                | StreamItem::Notice(row)
+                | StreamItem::Marker(row) => Some(*row),
+                StreamItem::Work { run, .. } => run.first().copied(),
+                _ => None,
+            };
+            if first
+                .and_then(|row| row.position.as_ref())
+                .is_some_and(|at| at.seq >= cursor)
+            {
+                gaps.next();
+                let page = &state.timeline_pages[&agent.id];
+                let label = if page.older_request.is_some() {
+                    "読み込み中…"
+                } else {
+                    "履歴をさらに読み込む"
+                };
+                entries.push_child(row().w_full().center().mt(12.0).child(super::action_button(
+                    format!("timeline-load-gap-{cursor}"),
+                    label,
+                    label,
+                    page.older_request.is_none(),
+                    t.surface2,
+                    t.foreground,
+                    move |state, _| {
+                        state.load_timeline_before(cursor);
+                    },
+                )));
+            }
+        }
+        let mut content = stream_item(state, item, t, layer, &mut prompts);
+        if child.is_none() {
+            content = outline::track(content, state, agent, item);
+        }
+        // Keep per-frame geometry handlers off the Markdown memo root so Rune
+        // can reuse its flattened subtree when another reply streams.
+        let key = format!("stream-{}", item_key(item));
+        // Prepending can change the first row's gap. Keep it outside the anchor
+        // so the wrapper and its message always share the same top edge.
+        let mut wrapper = col().key(key.clone()).w_full().mt(gap).child(content);
+        if let Some(layout) = &mut layout
+            && !matches!(item, StreamItem::Footer(_) | StreamItem::Running { .. })
+        {
+            let rect = rune::Live::new([0.0; 4]);
+            wrapper = wrapper.drawn_rect_into(&rect);
+            layout.rows.push((key, rect));
+        }
+        entries.push_child(wrapper);
         above = Some(item);
     }
     if pending_at == items.len() && !pending.is_empty() {
         push_pending_rows(&mut entries, state, &pending, above, t);
     }
-    entries
+    (entries, prompts)
 }
 
 fn child_header(child: &ChildTimeline, t: &Theme) -> El {
@@ -262,7 +497,7 @@ fn push_pending_rows(
                 .label(format!("You: {body}"))
                 .w_full()
                 .pt(gap)
-                .child(user_bubble(&body, attachments, t)),
+                .child(user_bubble(None, &body, attachments, ("", None), t)),
         );
         gap = 4.0;
     }
@@ -271,7 +506,13 @@ fn push_pending_rows(
 /// Upstream `UserMessage`'s bubble: a right-aligned `surface3` bubble whose top-right corner is
 /// nearly square, holding the message's images and files (`media`) above its text. A message
 /// with neither text nor anything listed reads as an attachment, never as an empty bubble.
-fn user_bubble(body: &str, media: Vec<El>, t: &Theme) -> El {
+fn user_bubble(
+    sent: Option<(&State, &str, String)>,
+    body: &str,
+    media: Vec<El>,
+    (query, active): (&str, Option<usize>),
+    t: &Theme,
+) -> El {
     let has_text = !body.is_empty();
     let mut bubble = col()
         .shrink()
@@ -279,15 +520,16 @@ fn user_bubble(body: &str, media: Vec<El>, t: &Theme) -> El {
         .padding(16.0)
         .corners([16.0, 2.0, 16.0, 16.0])
         .fill(t.surface3);
+    let mut content = col();
     if media.is_empty() && !has_text {
-        bubble.push_child(
+        content.push_child(
             text(SENT_ATTACHMENT)
                 .font(type_scale::content())
                 .color(t.foreground_muted),
         );
     }
     if !media.is_empty() {
-        bubble.push_child(
+        content.push_child(
             row()
                 .flex_wrap()
                 .gap(8.0)
@@ -296,13 +538,18 @@ fn user_bubble(body: &str, media: Vec<El>, t: &Theme) -> El {
         );
     }
     if has_text {
-        bubble.push_child(
-            text(body.to_owned())
+        content.push_child(
+            highlights::user(body, query, active, t)
                 .font(type_scale::content())
                 .color(t.foreground)
                 .wrap()
                 .selectable(true),
         );
+    }
+    if let Some((state, id, body_key)) = sent {
+        prompt_preview::append(&mut bubble, content, state, id, body_key, t);
+    } else {
+        bubble.push_child(content);
     }
     row().w_full().justify_end().child(bubble)
 }
@@ -323,7 +570,7 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
     )
     .px(8.0)
     .py(16.0)
-    .child(user_bubble(&body, attachments, t))
+    .child(user_bubble(None, &body, attachments, ("", None), t))
 }
 
 /// A stable name for a stream item, from the row it starts with.
@@ -336,19 +583,53 @@ fn item_key(item: &StreamItem<'_>) -> String {
         StreamItem::Work { run, .. } => {
             format!("work-{}", run.first().map_or("", |entry| &entry.id))
         }
+        StreamItem::Summary { key, .. } => key.clone(),
         StreamItem::Footer(footer) => footer.key.clone(),
         StreamItem::Running { key, .. } => key.clone(),
     }
 }
 
-fn stream_item(state: &State, item: &StreamItem<'_>, t: &Theme, layer: &mut Vec<El>) -> El {
+fn stream_item(
+    state: &State,
+    item: &StreamItem<'_>,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    prompts: &mut Vec<(String, String)>,
+) -> El {
     match item {
-        StreamItem::User(entry) => user_message(state, entry, t),
+        StreamItem::User(entry) => {
+            let key = prompt_preview::content_key(entry);
+            prompts.push((entry.id.clone(), key.clone()));
+            user_message(state, entry, key, t)
+        }
         StreamItem::Assistant {
             entry,
             streaming,
             footer_below,
         } => assistant_message(state, entry, *streaming, *footer_below, t),
+        StreamItem::Summary {
+            key,
+            folded,
+            expanded,
+        } => col()
+            .key(key.clone())
+            .self_stretch()
+            .mx(-WORK_ROW_BLEED)
+            .child(work_header(
+                key,
+                None,
+                &icons::WRENCH,
+                timeline::turn_summary(folded),
+                None,
+                WorkState {
+                    expanded: *expanded,
+                    reasoning: false,
+                    failed: false,
+                    running: false,
+                    borderless: true,
+                },
+                t,
+            )),
         StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
         StreamItem::Marker(entry) => marker_row(entry, t),
@@ -367,17 +648,62 @@ fn message_time(entry: &TimelineEntry, live_mode: bool) -> Option<String> {
         return Some(entry.time.clone()).filter(|time| !time.is_empty());
     }
     let sent = iso_millis(timestamp)?;
-    let now = std::time::SystemTime::now()
+    Some(calendar_label(sent, now_millis()))
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        });
-    Some(timeline::format_message_timestamp(sent, now, LocalTime::at))
+        })
+}
+
+fn calendar_label(timestamp: i64, now: i64) -> String {
+    crate::locale_time::format_prompt_timestamp(timestamp, now)
+}
+
+#[test]
+fn completion_label_includes_calendar_context() {
+    let at = 1_800_000_000_000;
+    let today = calendar_label(at, at);
+    let recent = calendar_label(at, at + 2 * 86_400_000);
+    assert!(recent.ends_with(&today) && recent.len() > today.len());
+    assert!(calendar_label(at, at + 8 * 86_400_000).contains('年'));
+}
+
+/// The desktop has one connected host. Never match a remote sender to a local namesake.
+fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<String> {
+    let sender = entry.sender.as_ref()?;
+    let local = sender.server_id.as_ref().is_none_or(|id| {
+        state
+            .server_info
+            .as_ref()
+            .is_some_and(|info| info.server_id == *id)
+    });
+    let live = local
+        .then(|| {
+            state
+                .workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.agents)
+                .find(|agent| agent.id == sender.id.as_str() && !agent.title_is_placeholder)
+                .map(|agent| agent.title.as_str())
+        })
+        .flatten();
+    let name = live
+        .filter(|name| !name.trim().is_empty())
+        .or(sender
+            .title
+            .as_deref()
+            .filter(|name| !name.trim().is_empty()))
+        .unwrap_or(sender.id.as_str());
+    Some(format!("{name} から送信"))
 }
 
 /// Upstream `UserMessage`: the prompt's images and text in its bubble, over a trailing row that
 /// shows its time and a copy button while the message is hovered.
-fn user_message(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
+fn user_message(state: &State, entry: &TimelineEntry, body_key: String, t: &Theme) -> El {
     let live_mode = state.live_mode;
     let mut trailing = row()
         .key(format!("timeline-entry-{}-trailing", entry.id))
@@ -411,26 +737,43 @@ fn user_message(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
                 })
         })
         .collect();
-    let copy = entry.body.clone();
-    trailing.push_child(
-        super::icon_button(
-            format!("timeline-entry-{}-copy", entry.id),
-            &icons::COPY,
-            "メッセージをコピー",
-            24.0,
-            metrics::ICON_SM,
-            t.foreground_muted,
-            t,
-        )
-        .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone())),
-    );
-    col()
+    trailing.push_child(message_copy_button(
+        state,
+        format!("timeline-entry-{}-copy", entry.id),
+        "メッセージをコピー",
+        &entry.body,
+        t,
+    ));
+    let sender = peer_sender(state, entry);
+    let mut message = col()
         .key(format!("timeline-entry-{}", entry.id))
         .role("article")
-        .label(format!("You: {}", entry.body))
+        .label(format!(
+            "{}: {}",
+            sender.as_deref().unwrap_or("You"),
+            entry.body
+        ))
         .w_full()
-        .hover_group()
-        .child(user_bubble(&entry.body, images, t))
+        .hover_group();
+    if let Some(sender) = sender {
+        message.push_child(
+            row().w_full().justify_end().mb(4.0).child(
+                text(sender)
+                    .shrink()
+                    .truncate()
+                    .font(type_scale::meta())
+                    .color(t.foreground_muted),
+            ),
+        );
+    }
+    message
+        .child(user_bubble(
+            Some((state, &entry.id, body_key)),
+            &entry.body,
+            images,
+            state.find_marks(entry),
+            t,
+        ))
         .child(trailing)
 }
 
@@ -443,6 +786,10 @@ fn body_digest(body: &str) -> u64 {
     hasher.finish()
 }
 
+mod markdown;
+pub(crate) use markdown::math_changed;
+mod prompt_preview;
+
 /// Upstream `AssistantMessage`: the reply's Markdown, unboxed, 12 above and below (none below
 /// when a turn footer follows). Built once per version of the text.
 fn assistant_message(
@@ -453,7 +800,14 @@ fn assistant_message(
     t: &Theme,
 ) -> El {
     let workspace = state.selected_workspace().map(|w| w.path.clone());
+    let key = format!("timeline-entry-{}", entry.id);
+    let reply_id = body_digest(&key);
+    let controls = markdown::version(state, reply_id);
+    let (query, active) = state.find_marks(entry);
     let version = (
+        controls,
+        (body_digest(query), active),
+        rune_kit::math::version(&key),
         workspace.clone(),
         body_digest(&entry.body),
         streaming,
@@ -462,52 +816,62 @@ fn assistant_message(
         theme::appearance_revision(),
     );
     // The memo keys what it returns with its id: the row's key.
-    memo(format!("timeline-entry-{}", entry.id), version, || {
-        let kit = theme::kit(t.dark);
-        let (ink, hover) = (t.foreground_muted, t.interaction_highlight);
-        let reply = entry.id.clone();
-        // A linked inline-code path keeps the chip every inline code has upstream: rune-kit
-        // draws `code_link` spans without one, so a highlight paints it behind the code.
-        let chips: Vec<_> = file_links::code_link_ranges(&entry.body)
-            .into_iter()
-            .enumerate()
-            .map(|(index, range)| {
-                let chip = Highlight::new()
-                    .bg(t.surface2)
-                    .pad(4.0)
-                    .radius(3.0)
-                    .vpad(0.0)
-                    .key(format!("code-chip-{}-{index}", entry.id));
-                (range, chip)
-            })
-            .collect();
-        let markdown = Markdown::new(entry.body.clone())
-            .highlights(chips)
-            .streaming(streaming)
-            .hard_breaks(true)
-            .selectable(true)
-            .copy_source(true)
-            .on_link_tx(|state: &mut State, url: &str, _: &mut Tx| {
-                open_timeline_link(state, url);
-            })
-            .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
-            .code_link(t.accent_bright, file_links::inline_code_target)
-            .text_links(0_u8, file_links::prose_links)
-            .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover))
-            .code_frame_key((t.dark, theme::appearance_revision(), &entry.id));
-        let markdown = render_reply(markdown, t, &kit);
-        col()
-            .role("article")
-            .label(format!("{} message", entry.title))
-            .w_full()
-            .pt(12.0)
-            .pb(if footer_below { 0.0 } else { 12.0 })
-            .child(markdown)
+    memo(key.clone(), version, || {
+        rune_kit::math::collect(&key, || {
+            let kit = theme::kit(t.dark);
+            let (ink, hover) = (t.foreground_muted, t.interaction_highlight);
+            let reply = entry.id.clone();
+            // Source highlights give linked and unlinked code the same rounded chip.
+            let chips: Vec<_> = file_links::inline_code_ranges(&entry.body)
+                .into_iter()
+                .enumerate()
+                .map(|(index, range)| {
+                    let chip = Highlight::new()
+                        .bg(t.surface2)
+                        .pad(4.0)
+                        .radius(3.0)
+                        .vpad(1.0)
+                        .key(format!("code-chip-{}-{index}", entry.id));
+                    (range, chip)
+                })
+                .collect();
+            let markdown = Markdown::new(entry.body.clone())
+                .highlights(highlights::assistant(&entry.body, query, active, t, chips))
+                .streaming(streaming)
+                .hard_breaks(true)
+                .selectable(true)
+                .copy_source(true)
+                .on_link_tx(|state: &mut State, url: &str, _: &mut Tx| {
+                    open_timeline_link(state, url);
+                })
+                .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
+                .code_link(t.accent_bright, file_links::inline_code_target)
+                .text_links(0_u8, file_links::prose_links)
+                .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover))
+                .code_frame_key((t.dark, theme::appearance_revision(), &entry.id));
+            let markdown = markdown::frames(markdown, reply_id, controls, *t);
+            let markdown = render_reply(markdown, t, &kit, (&entry.body, query, active));
+            col()
+                .role("article")
+                .label(format!("{} message", entry.title))
+                .w_full()
+                .pt(12.0)
+                .pb(if footer_below { 0.0 } else { 12.0 })
+                .child(markdown)
+        })
     })
 }
 
-fn render_reply(markdown: Markdown, t: &Theme, kit: &rune_kit::Kit) -> El {
-    let style = theme::markdown_style(t, kit);
+fn render_reply(
+    markdown: Markdown,
+    t: &Theme,
+    kit: &rune_kit::Kit,
+    (body, query, active): (&str, &str, Option<usize>),
+) -> El {
+    // The frame paints the full-height rule, including the vertical padding.
+    let style = theme::markdown_style(t, kit)
+        .quote(t.surface2, 0.0, 20.0, t.foreground.alpha(0.8))
+        .inline_code_bg(Color::TRANSPARENT);
     let (bg, fg) = theme::code_colors(t, t.surface2);
     if t.dark || bg == t.surface2 {
         return markdown.render(&style);
@@ -516,6 +880,9 @@ fn render_reply(markdown: Markdown, t: &Theme, kit: &rune_kit::Kit) -> El {
     // Rune bakes prose ink into context rows before calling diff_frame. Render just
     // this fence with a local text colour, keeping Rune's row styling and selection.
     let diff_style = style.clone().text(fg).code_margin(0.0, 0.0);
+    let target = highlights::diff_target(body, query, active);
+    let query = query.to_owned();
+    let t = *t;
     markdown
         .diff_frame(move |_, frame| {
             // A delimiter longer than any embedded run keeps patch contents literal.
@@ -526,7 +893,13 @@ fn render_reply(markdown: Markdown, t: &Theme, kit: &rune_kit::Kit) -> El {
                 .max()
                 .unwrap_or(0);
             let fence = "~".repeat(3.max(longest + 1));
-            Markdown::new(format!("{fence}diff\n{}\n{fence}", frame.source))
+            let source = format!("{fence}diff\n{}\n{fence}", frame.source);
+            let local = target
+                .filter(|(index, _)| *index == frame.index)
+                .map(|(_, hit)| hit);
+            let marks = highlights::assistant(&source, &query, local, &t, Vec::new());
+            Markdown::new(source)
+                .highlights(marks)
                 .selectable(true)
                 .render(&diff_style)
                 .key("card")
@@ -549,7 +922,7 @@ fn dracula_light_diff_context_keeps_prose_separate() {
             lang,
             |lang, _| {
                 let md = Markdown::new(format!("Prose\n\n```{lang}\n context\n```"));
-                render_reply(md, theme::theme(false), &theme::kit(false))
+                render_reply(md, theme::theme(false), &theme::kit(false), ("", "", None))
             },
             (480.0, 200.0),
             Env::new(false, 1.0),
@@ -1168,6 +1541,65 @@ fn marker_row(entry: &TimelineEntry, t: &Theme) -> El {
         .child(rule())
 }
 
+const COPY_FEEDBACK_SECONDS: f64 = 1.5;
+
+/// Each message button is independent. Quotes share a slot per Markdown reply, so a
+/// successful copy invalidates only that reply's memo.
+#[derive(Default)]
+pub(crate) struct CopyFeedback {
+    slots: std::collections::BTreeMap<u64, (u64, f64)>,
+}
+
+impl CopyFeedback {
+    fn copied(&self, slot: u64) -> Option<u64> {
+        self.slots.get(&slot).map(|&(id, _)| id)
+    }
+
+    fn record(&mut self, slot: u64, id: u64, now: f64) -> f64 {
+        let deadline = now + COPY_FEEDBACK_SECONDS;
+        self.slots.insert(slot, (id, deadline));
+        deadline
+    }
+
+    /// Rune's wake schedules a poll. Returning true on expiry commits the new view.
+    pub(crate) fn expire(&mut self, now: f64) -> bool {
+        let before = self.slots.len();
+        self.slots.retain(|_, (_, deadline)| now < *deadline);
+        before != self.slots.len()
+    }
+}
+
+fn copy_with_feedback(tx: &mut Tx, slot: u64, id: u64, value: String) {
+    tx.copy_then(value, move |state: &mut State, result, tx| {
+        if result.is_ok() {
+            let due = state.timeline_copy.record(slot, id, tx.clock());
+            tx.wake_at(due);
+        }
+    });
+}
+
+fn message_copy_button(
+    state: &State,
+    key: String,
+    label: &'static str,
+    value: &str,
+    t: &Theme,
+) -> El {
+    let id = body_digest(&key);
+    let done = state.timeline_copy.copied(id).is_some();
+    let value = value.to_owned();
+    super::icon_button(
+        key,
+        if done { &icons::CHECK } else { &icons::COPY },
+        if done { "コピーしました" } else { label },
+        24.0,
+        metrics::ICON_SM,
+        t.foreground_muted,
+        t,
+    )
+    .on_press_tx(move |_: &mut State, tx: &mut Tx| copy_with_feedback(tx, id, id, value.clone()))
+}
+
 /// Upstream `AssistantTurnFooter`: each action is independently optional.
 fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El>) -> El {
     let mut content = row()
@@ -1178,20 +1610,16 @@ fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El
         .gap(8.0)
         .center_y();
     if let Some(copy) = &footer.copy_text {
-        let copy = copy.clone();
         content.push_child(
-            super::icon_button(
+            message_copy_button(
+                state,
                 format!("{}-copy", footer.key),
-                &icons::COPY,
                 "ターンをコピー",
-                24.0,
-                metrics::ICON_SM,
-                t.foreground_muted,
+                copy,
                 t,
             )
-            // Upstream `copyButton`'s `marginLeft: -4` lines the glyph up with the text.
-            .ml(-4.0)
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone())),
+            // Align the glyph with the reply text.
+            .ml(-4.0),
         );
     }
     // Fork targets the selected Paseo agent, never its read-only provider timeline.
@@ -1203,13 +1631,32 @@ fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El
     if !footer.metrics.is_empty() {
         content.push_child(turn_actions::stats_button(state, footer, t, layer));
     }
-    if let Some(duration) = &footer.duration {
-        content.push_child(
-            text(format!("作業時間 {duration}"))
-                .key(format!("{}-duration", footer.key))
+    if let Some(completed) = footer.completed_ms {
+        let time = calendar_label(completed, now_millis());
+        let timing = |label: String| {
+            text(label)
                 .font(type_scale::meta())
-                .color(t.foreground_muted),
-        );
+                .color(t.foreground_muted)
+        };
+        let key = format!("{}-duration", footer.key);
+        content.push_child(if let Some(duration) = &footer.duration {
+            // Keep the hit area fixed while the completion timestamp replaces the duration.
+            row()
+                .hover_group()
+                .label(format!("作業時間 {duration}, {time}"))
+                .child(
+                    timing(format!("作業時間 {duration}"))
+                        .key(key)
+                        .group_opacity(1.0, 0.0),
+                )
+                .child(
+                    timing(time)
+                        .pin(Some(0.0), Some(0.0), None, None)
+                        .group_opacity(0.0, 1.0),
+                )
+        } else {
+            timing(time).key(key)
+        });
     }
     col().w_full().pt(4.0).pb(32.0).child(content)
 }
@@ -1307,11 +1754,7 @@ fn running_indicator(
     }
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
     if let Some(started) = started_ms.filter(|_| state.live_mode) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-            });
+        let now = now_millis();
         content.push_child(
             text(timeline::format_duration(now - started))
                 .key(format!("{key}-elapsed"))
@@ -1326,6 +1769,52 @@ fn running_indicator(
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn peer_sender_prefers_same_host_live_title_then_supplied_title_then_id() {
+        let mut state = State::default();
+        state.server_info.get_or_insert_default().server_id = "here".into();
+        let mut entry = TimelineEntry::default();
+        assert_eq!(peer_sender(&state, &entry), None);
+        entry.sender = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": "agent-review", "title": "Original"
+            }))
+            .unwrap(),
+        );
+        state.agent_by_id_mut("agent-review").unwrap().title = "Renamed".into();
+        assert_eq!(
+            peer_sender(&state, &entry).as_deref(),
+            Some("Renamed から送信")
+        );
+        entry.sender.as_mut().unwrap().server_id = Some("here".into());
+        assert_eq!(
+            peer_sender(&state, &entry).as_deref(),
+            Some("Renamed から送信")
+        );
+        state
+            .agent_by_id_mut("agent-review")
+            .unwrap()
+            .title_is_placeholder = true;
+        assert_eq!(
+            peer_sender(&state, &entry).as_deref(),
+            Some("Original から送信")
+        );
+        state
+            .agent_by_id_mut("agent-review")
+            .unwrap()
+            .title_is_placeholder = false;
+        entry.sender.as_mut().unwrap().server_id = Some("elsewhere".into());
+        assert_eq!(
+            peer_sender(&state, &entry).as_deref(),
+            Some("Original から送信")
+        );
+        entry.sender.as_mut().unwrap().title = None;
+        assert_eq!(
+            peer_sender(&state, &entry).as_deref(),
+            Some("agent-review から送信")
+        );
+    }
 
     #[test]
     fn terminal_children_cancel_only_unresolved_tool_rows() {

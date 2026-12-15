@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
+use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame};
 use paseo_protocol::{
     AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AGENT_MESSAGE_QUEUE_FEATURE,
     ActiveTurnBehavior, AgentQueuePromoteResponsePayload, AgentQueueSyncResponsePayload,
@@ -26,11 +27,15 @@ use paseo_protocol::{
     WorkspaceLabelSyncCursor, decode_ws_outbound, encode_file_begin, encode_file_chunk,
     encode_file_end, encode_ws_inbound, is_response_message_type, read_ws_outbound_lenient,
 };
+use paseo_protocol::{
+    OptionalNullable, PluginId, PluginRpcInvokeRequestPayload, PluginRpcSubscribeRequestPayload,
+};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use uuid::Uuid;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -190,9 +195,264 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
+#[derive(Debug, PartialEq)]
+pub enum PluginRpcOutput {
+    /// None means omitted. Explicit null is Some(Value::Null).
+    Json(Option<Value>),
+    Binary(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PluginRpcEvent {
+    Json(Value),
+    Binary(Vec<u8>),
+    Closed(Option<String>),
+}
+
+const PLUGIN_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const PLUGIN_QUEUE_EVENTS: usize = 1024;
+const OVERFLOW_RELEASE_PREFIX: &str = "plugin-overflow:";
+
+#[derive(Default)]
+struct PluginQueue {
+    events: VecDeque<(u64, usize, PluginRpcEvent)>,
+    bytes: usize,
+    closed: bool,
+    releasing: bool,
+}
+
+impl PluginQueue {
+    // Charge JSON by its original frame length and binary by its payload.
+    // Return true exactly once when the host needs to release this stream.
+    fn push(&mut self, sequence: u64, bytes: usize, event: PluginRpcEvent) -> bool {
+        if self.closed {
+            return false;
+        }
+        if self.events.len() >= PLUGIN_QUEUE_EVENTS || bytes > PLUGIN_QUEUE_BYTES - self.bytes {
+            self.events.clear();
+            self.bytes = 0;
+            self.closed = true;
+            self.releasing = true;
+            self.events.push_back((
+                sequence,
+                0,
+                PluginRpcEvent::Closed(Some(
+                    "plugin RPC event queue exceeded 16 MiB or 1024 events".into(),
+                )),
+            ));
+            return true;
+        }
+        self.closed = matches!(event, PluginRpcEvent::Closed(_));
+        self.bytes += bytes;
+        self.events.push_back((sequence, bytes, event));
+        false
+    }
+
+    fn pop(&mut self) -> Option<PluginRpcEvent> {
+        let (_, bytes, event) = self.events.pop_front()?;
+        self.bytes -= bytes;
+        Some(event)
+    }
+
+    fn finished(&self) -> bool {
+        self.closed && !self.releasing && self.events.is_empty()
+    }
+}
+
+type SharedPluginQueue = Arc<Mutex<PluginQueue>>;
+
+pub struct PluginRpcReceiver {
+    id: String,
+    queue: SharedPluginQueue,
+}
+
+impl PluginRpcReceiver {
+    /// Drive the subscribing connection until an event arrives. After close or
+    /// release, drain queued events before returning None.
+    pub async fn recv(
+        &mut self,
+        client: &mut DaemonClient,
+    ) -> Result<Option<PluginRpcEvent>, ClientError> {
+        loop {
+            {
+                let mut queue = self.queue.lock().unwrap();
+                let event = queue.pop();
+                if queue.finished()
+                    && client
+                        .plugin_subscriptions
+                        .get(&self.id)
+                        .is_some_and(|q| Arc::ptr_eq(q, &self.queue))
+                {
+                    client.plugin_subscriptions.remove(&self.id);
+                }
+                if event.is_some() || queue.closed || Arc::strong_count(&self.queue) == 1 {
+                    return Ok(event);
+                }
+            }
+            client.pump_plugin_frame().await?;
+        }
+    }
+}
+
+impl DaemonClient {
+    /// Consume the oldest queued event across all plugin subscriptions, sharing
+    /// the same queues as individual receivers. Returns None when none remain.
+    pub async fn recv_plugin_rpc_event(
+        &mut self,
+    ) -> Result<Option<(String, PluginRpcEvent)>, ClientError> {
+        loop {
+            let mut active = false;
+            let next = self
+                .plugin_subscriptions
+                .iter()
+                .filter_map(|(id, q)| {
+                    let queue = q.lock().unwrap();
+                    active |= !queue.closed;
+                    queue.events.front().map(|(seq, _, _)| (*seq, id.clone()))
+                })
+                .min();
+            if let Some((_, id)) = next {
+                let mut queue = self.plugin_subscriptions[&id].lock().unwrap();
+                let event = queue.pop();
+                let finished = queue.finished();
+                drop(queue);
+                if finished {
+                    self.plugin_subscriptions.remove(&id);
+                }
+                if let Some(event) = event {
+                    return Ok(Some((id, event)));
+                }
+            } else if !active {
+                return Ok(None);
+            } else {
+                self.pump_plugin_frame().await?;
+            }
+        }
+    }
+
+    async fn pump_plugin_frame(&mut self) -> Result<(), ClientError> {
+        if let Some(WSOutboundMessage::Session { message }) = self.read_live_frame().await? {
+            self.pending_events.push_back(message);
+        }
+        Ok(())
+    }
+
+    async fn queue_plugin_event(
+        &mut self,
+        id: &str,
+        bytes: usize,
+        event: PluginRpcEvent,
+    ) -> Result<bool, ClientError> {
+        let Some(queue) = self.plugin_subscriptions.get(id) else {
+            return Ok(false);
+        };
+        self.plugin_sequence += 1;
+        let overflow = queue
+            .lock()
+            .unwrap()
+            .push(self.plugin_sequence, bytes, event);
+        if overflow {
+            // Do not recursively wait for a response while reading another RPC.
+            let request_id = format!("{OVERFLOW_RELEASE_PREFIX}{}", new_request_id());
+            self.send(subscription_release_request(&request_id, id))
+                .await?;
+        }
+        Ok(true)
+    }
+
+    async fn route_plugin_event(
+        &mut self,
+        message: &SessionOutboundMessage,
+        bytes: usize,
+    ) -> Result<bool, ClientError> {
+        match message {
+            SessionOutboundMessage::PluginRpcEvent { payload } => {
+                let event = payload.event.as_value().cloned().unwrap_or(Value::Null);
+                self.queue_plugin_event(
+                    &payload.subscription_id,
+                    bytes,
+                    PluginRpcEvent::Json(event),
+                )
+                .await
+            }
+            SessionOutboundMessage::PluginRpcClosed { payload } => {
+                self.queue_plugin_event(
+                    &payload.subscription_id,
+                    bytes,
+                    PluginRpcEvent::Closed(payload.error.clone()),
+                )
+                .await
+            }
+            SessionOutboundMessage::SubscriptionReleaseResponse { payload }
+                if payload.request_id.starts_with(OVERFLOW_RELEASE_PREFIX) =>
+            {
+                // Ignore in-flight events up to the release acknowledgement.
+                if let Some(queue) = self.plugin_subscriptions.get(&payload.subscription_id) {
+                    let mut queue = queue.lock().unwrap();
+                    queue.releasing = false;
+                    let finished = queue.finished();
+                    drop(queue);
+                    if finished {
+                        self.plugin_subscriptions.remove(&payload.subscription_id);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn route_binary(
+        &mut self,
+        bytes: &[u8],
+        pending: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        match decode_plugin_frame(bytes) {
+            Ok(PluginFrame::Output {
+                request_id,
+                payload,
+            }) if pending == Some(request_id) => return Ok(Some(payload.to_vec())),
+            Ok(PluginFrame::Event {
+                subscription_id,
+                payload,
+            }) => {
+                self.queue_plugin_event(
+                    subscription_id,
+                    payload.len(),
+                    PluginRpcEvent::Binary(payload.to_vec()),
+                )
+                .await?;
+            }
+            _ => {
+                #[cfg(debug_assertions)]
+                eprintln!("paseo: ignored unexpected or malformed binary frame");
+            }
+        }
+        Ok(None)
+    }
+}
+
+enum Reply {
+    Session(SessionOutboundMessage),
+    Binary(Vec<u8>),
+}
+
+impl Reply {
+    fn session(self) -> Result<SessionOutboundMessage, ClientError> {
+        match self {
+            Self::Session(message) => Ok(message),
+            Self::Binary(_) => Err(ClientError::protocol(
+                "binary plugin response requires invoke_plugin_rpc_output",
+            )),
+        }
+    }
+}
+
 pub struct DaemonClient {
     writer: Option<DaemonWriter>,
     reader: Option<DaemonReader>,
+    plugin_subscriptions: BTreeMap<String, SharedPluginQueue>,
+    plugin_sequence: u64,
     pending_events: VecDeque<SessionOutboundMessage>,
     server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
@@ -237,9 +497,16 @@ impl DaemonClient {
         identity: &ClientIdentity,
     ) -> Result<Self, ClientError> {
         let url = format!("ws://{listen}/ws");
-        let (socket, _response) = connect_async(url.as_str()).await.map_err(|error| {
-            ClientError::connect(format!("cannot connect to daemon at {listen}: {error}"))
-        })?;
+        use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
+        use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        let (socket, _response) = connect_async_with_config(url.as_str(), Some(config), false)
+            .await
+            .map_err(|error| {
+                ClientError::connect(format!("cannot connect to daemon at {listen}: {error}"))
+            })?;
         let (mut writer, mut reader) = socket.split();
         let hello_text = encode_ws_inbound(&hello)
             .map_err(|error| ClientError::protocol(format!("failed to encode hello: {error}")))?;
@@ -275,6 +542,8 @@ impl DaemonClient {
                                 server_info: *payload,
                                 request_timeout,
                                 pending_events: VecDeque::new(),
+                                plugin_subscriptions: BTreeMap::new(),
+                                plugin_sequence: 0,
                                 unrecognized_frames: 0,
                                 transport_lost: false,
                             });
@@ -299,7 +568,11 @@ impl DaemonClient {
                         .unwrap_or_else(|| "connection closed before server_info".to_owned());
                     return Err(ClientError::closed(detail));
                 }
-                Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                Message::Binary(_) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("paseo: ignored binary frame before server_info");
+                }
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
         }
     }
@@ -332,6 +605,33 @@ impl DaemonClient {
     pub fn takes_timeline_subscriptions(&self) -> bool {
         self.owned_subscriptions()
             || server_feature(&self.server_info, SELECTIVE_AGENT_TIMELINE_FEATURE)
+    }
+
+    pub fn supports_timeline_prompt_index(&self) -> bool {
+        server_feature(&self.server_info, "agentTimelinePromptIndex")
+    }
+
+    pub fn supports_timeline_freshness_check(&self) -> bool {
+        server_feature(&self.server_info, "timelineFreshnessCheck")
+    }
+
+    pub fn supports_whole_turn_timeline(&self) -> bool {
+        server_feature(&self.server_info, "wholeTurnTimeline")
+    }
+
+    /// Builds a subscription for callers that handle interleaved live events themselves.
+    /// Check [`Self::takes_timeline_subscriptions`] before sending.
+    pub fn timeline_subscription_request(
+        &self,
+        request_id: &str,
+        agent_ids: Vec<String>,
+        cursors: Option<BTreeMap<String, AgentTimelineCursor>>,
+    ) -> SessionInboundMessage {
+        build_timeline_subscription_request(
+            request_id,
+            agent_ids,
+            cursors.filter(|_| self.supports_timeline_freshness_check()),
+        )
     }
 
     /// Whether this connection takes `session.events.set_subscription.request`:
@@ -524,10 +824,10 @@ impl DaemonClient {
         let deadline = response_timeout(&message, self.request_timeout);
         self.send(message).await?;
         let result = self
-            .read_response_within(&request_id, deadline, on_progress)
+            .read_response_within(&request_id, deadline, on_progress, false)
             .await;
         let SessionOutboundMessage::DaemonUpdateResponse { payload } =
-            self.note_transport(result)?
+            self.note_transport(result)?.session()?
         else {
             return Err(ClientError::protocol(
                 "expected daemon.update.response from daemon",
@@ -551,6 +851,46 @@ impl DaemonClient {
             ));
         };
         Ok(*payload)
+    }
+
+    pub async fn get_daemon_config(
+        &mut self,
+    ) -> Result<paseo_protocol::MutableDaemonConfig, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::GetDaemonConfig(Box::new(
+            paseo_protocol::GetDaemonConfigRequestPayload {
+                request_id: request_id.clone(),
+            },
+        ));
+        let SessionOutboundMessage::GetDaemonConfigResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected get_daemon_config_response from daemon",
+            ));
+        };
+        Ok(payload.config)
+    }
+
+    pub async fn set_daemon_config(
+        &mut self,
+        patch: paseo_protocol::MutableDaemonConfigPatch,
+    ) -> Result<paseo_protocol::MutableDaemonConfig, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::SetDaemonConfig(Box::new(
+            paseo_protocol::SetDaemonConfigRequestPayload {
+                request_id: request_id.clone(),
+                config: patch,
+            },
+        ));
+        let SessionOutboundMessage::SetDaemonConfigResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected set_daemon_config_response from daemon",
+            ));
+        };
+        Ok(payload.config)
     }
 
     /// Fetch the legacy provider snapshot from hosts with `providerUsageList`.
@@ -724,27 +1064,37 @@ impl DaemonClient {
         &mut self,
         agent_ids: Vec<String>,
     ) -> Result<Option<ObservedSubscription>, ClientError> {
+        Ok(self
+            .observe_timeline_with_cursors(agent_ids, None)
+            .await?
+            .map(|payload| ObservedSubscription {
+                request_id: payload.request_id,
+                subscription_id: payload.subscription_id,
+            }))
+    }
+
+    /// Like [`Self::observe_timeline`], returning freshness and snapshots when supported.
+    pub async fn observe_timeline_with_cursors(
+        &mut self,
+        agent_ids: Vec<String>,
+        cursors: Option<BTreeMap<String, AgentTimelineCursor>>,
+    ) -> Result<Option<paseo_protocol::SetAgentTimelineSubscriptionResponsePayload>, ClientError>
+    {
         if !self.takes_timeline_subscriptions() {
             return Ok(None);
         }
         let request_id = new_request_id();
-        let response = self
-            .request(
-                timeline_subscription_request(&request_id, agent_ids),
-                &request_id,
-            )
-            .await?;
-        let SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { payload } = response
+        let message = self.timeline_subscription_request(&request_id, agent_ids, cursors);
+        let SessionOutboundMessage::AgentTimelineSetSubscriptionResponse { mut payload } =
+            self.request(message, &request_id).await?
         else {
             return Err(ClientError::protocol(
                 "expected agent.timeline.set_subscription.response from daemon",
             ));
         };
-        let subscription_id = self.accept_subscription_id(payload.subscription_id.as_deref())?;
-        Ok(Some(ObservedSubscription {
-            request_id,
-            subscription_id,
-        }))
+        payload.subscription_id =
+            self.accept_subscription_id(payload.subscription_id.as_deref())?;
+        Ok(Some(*payload))
     }
 
     /// Subscribes this connection to session `events` and waits for the
@@ -774,6 +1124,73 @@ impl DaemonClient {
         }))
     }
 
+    pub async fn invoke_plugin_rpc_output(
+        &mut self,
+        plugin_id: &str,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<PluginRpcOutput, ClientError> {
+        let request_id = new_request_id();
+        self.send(SessionInboundMessage::PluginRpcInvoke(Box::new(
+            PluginRpcInvokeRequestPayload {
+                request_id: request_id.clone(),
+                plugin_id: PluginId::new(plugin_id).map_err(ClientError::protocol)?,
+                method: NonEmptyString::new(method).map_err(ClientError::protocol)?,
+                input: input.map_or(OptionalNullable::Missing, OptionalNullable::Value),
+            },
+        )))
+        .await?;
+        let result = self
+            .read_response_within(&request_id, Some(self.request_timeout), None, true)
+            .await;
+        match self.note_transport(result)? {
+            Reply::Binary(bytes) => Ok(PluginRpcOutput::Binary(bytes)),
+            Reply::Session(SessionOutboundMessage::PluginRpcInvokeResponse { payload }) => {
+                Ok(PluginRpcOutput::Json(match payload.output {
+                    OptionalNullable::Missing => None,
+                    OptionalNullable::Null => Some(Value::Null),
+                    OptionalNullable::Value(value) => Some(value),
+                }))
+            }
+            _ => Err(ClientError::protocol("expected plugin.rpc.invoke.response")),
+        }
+    }
+
+    /// Release the returned ID with [Self::release_subscription].
+    /// `None` omits input (JavaScript undefined). `Some(Value::Null)` sends null.
+    pub async fn subscribe_plugin_rpc(
+        &mut self,
+        plugin_id: &str,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<(String, PluginRpcReceiver), ClientError> {
+        let request_id = new_request_id();
+        let message =
+            SessionInboundMessage::PluginRpcSubscribe(Box::new(PluginRpcSubscribeRequestPayload {
+                request_id: request_id.clone(),
+                plugin_id: PluginId::new(plugin_id).map_err(ClientError::protocol)?,
+                method: NonEmptyString::new(method).map_err(ClientError::protocol)?,
+                input: input.map_or(OptionalNullable::Missing, OptionalNullable::Value),
+            }));
+        let SessionOutboundMessage::PluginRpcSubscribeResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected plugin.rpc.subscribe.response",
+            ));
+        };
+        let queue = SharedPluginQueue::default();
+        self.plugin_subscriptions
+            .insert(payload.subscription_id.clone(), queue.clone());
+        Ok((
+            payload.subscription_id.clone(),
+            PluginRpcReceiver {
+                id: payload.subscription_id,
+                queue,
+            },
+        ))
+    }
+
     /// Releases a host-owned subscription and waits for the echo. The host
     /// answers even for ids it does not know.
     pub async fn release_subscription(&mut self, subscription_id: &str) -> Result<(), ClientError> {
@@ -785,7 +1202,12 @@ impl DaemonClient {
             )
             .await?;
         match response {
-            SessionOutboundMessage::SubscriptionReleaseResponse { .. } => Ok(()),
+            SessionOutboundMessage::SubscriptionReleaseResponse { .. } => {
+                if let Some(queue) = self.plugin_subscriptions.remove(subscription_id) {
+                    queue.lock().unwrap().closed = true;
+                }
+                Ok(())
+            }
             _ => Err(ClientError::protocol(
                 "expected subscription.release.response from daemon",
             )),
@@ -961,7 +1383,10 @@ impl DaemonClient {
     ) -> Result<paseo_protocol::DirectorySuggestionsResponse, ClientError> {
         let id = request.request_id.clone();
         match self
-            .request(crate::directory_suggestions_request(request), &id)
+            .request(
+                SessionInboundMessage::DirectorySuggestions(Box::new(request)),
+                &id,
+            )
             .await?
         {
             SessionOutboundMessage::DirectorySuggestionsResponse { payload } => Ok(*payload),
@@ -981,6 +1406,114 @@ impl DaemonClient {
             SessionOutboundMessage::ProviderSubagentListResponse { payload } => Ok(*payload),
             _ => Err(ClientError::protocol(
                 "expected agent.provider_subagents.list.response",
+            )),
+        }
+    }
+
+    /// Fetch a projected page, falling back to row limits on hosts without whole turns.
+    pub async fn fetch_agent_timeline(
+        &mut self,
+        agent_id: &str,
+        direction: Option<AgentTimelineDirection>,
+        cursor: Option<AgentTimelineCursor>,
+        limit: Option<u64>,
+        whole_turns: bool,
+    ) -> Result<paseo_protocol::FetchAgentTimelineResponsePayload, ClientError> {
+        self.fetch_timeline_page(agent_id, direction, cursor, limit, whole_turns, false)
+            .await
+    }
+
+    /// Read a bounded jump window before an exclusive cursor, retaining the live tail.
+    pub async fn fetch_agent_timeline_window(
+        &mut self,
+        agent_id: &str,
+        cursor: AgentTimelineCursor,
+        limit: u64,
+    ) -> Result<paseo_protocol::FetchAgentTimelineResponsePayload, ClientError> {
+        self.fetch_timeline_page(
+            agent_id,
+            Some(AgentTimelineDirection::Before),
+            Some(cursor),
+            Some(limit),
+            true,
+            true,
+        )
+        .await
+    }
+
+    async fn fetch_timeline_page(
+        &mut self,
+        agent_id: &str,
+        direction: Option<AgentTimelineDirection>,
+        cursor: Option<AgentTimelineCursor>,
+        limit: Option<u64>,
+        whole_turns: bool,
+        merge_window: bool,
+    ) -> Result<paseo_protocol::FetchAgentTimelineResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::FetchAgentTimeline(Box::new(
+            paseo_protocol::FetchAgentTimelineRequestPayload {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+                direction,
+                cursor,
+                limit,
+                projection: Some(paseo_protocol::AgentTimelineProjection::Projected),
+                merge_window: merge_window.then_some(true),
+                whole_turns: self.supports_whole_turn_timeline().then_some(whole_turns),
+            },
+        ));
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::FetchAgentTimelineResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected fetch_agent_timeline_response",
+            )),
+        }
+    }
+
+    pub async fn search_agent_timeline(
+        &mut self,
+        agent_id: &str,
+        query: &str,
+        cursor: Option<u64>,
+    ) -> Result<paseo_protocol::AgentTimelineSearchResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::AgentTimelineSearch(Box::new(
+            paseo_protocol::AgentTimelineSearchRequestPayload {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+                query: query.to_owned(),
+                cursor,
+            },
+        ));
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentTimelineSearchResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.timeline.search.response",
+            )),
+        }
+    }
+
+    pub async fn list_agent_timeline_prompts(
+        &mut self,
+        agent_id: &str,
+    ) -> Result<paseo_protocol::AgentTimelineListPromptsResponsePayload, ClientError> {
+        if !self.supports_timeline_prompt_index() {
+            return Err(ClientError::protocol(
+                "server does not advertise agentTimelinePromptIndex",
+            ));
+        }
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::AgentTimelineListPrompts(Box::new(
+            paseo_protocol::AgentTimelineListPromptsRequestPayload {
+                request_id: request_id.clone(),
+                agent_id: agent_id.to_owned(),
+            },
+        ));
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentTimelineListPromptsResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.timeline.list_prompts.response",
             )),
         }
     }
@@ -1114,6 +1647,10 @@ impl DaemonClient {
         if let Some(event) = self.pending_events.pop_front() {
             return Ok(Some(WSOutboundMessage::Session { message: event }));
         }
+        self.read_live_frame().await
+    }
+
+    async fn read_live_frame(&mut self) -> Result<Option<WSOutboundMessage>, ClientError> {
         let result = async {
             let reader = self
                 .reader
@@ -1133,6 +1670,11 @@ impl DaemonClient {
                         } = read.data
                         {
                             return Err(ClientError::rpc(*payload));
+                        }
+                        if let WSOutboundMessage::Session { message } = &read.data
+                            && self.route_plugin_event(message, text.len()).await?
+                        {
+                            return Ok(None);
                         }
                         return Ok(Some(read.data));
                     }
@@ -1162,7 +1704,10 @@ impl DaemonClient {
                         .unwrap_or_else(|| "daemon closed the connection".to_owned());
                     return Err(ClientError::closed(detail));
                 }
-                Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                Message::Binary(bytes) => {
+                    self.route_binary(&bytes, None).await?;
+                }
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
             Ok(None)
         }
@@ -1176,8 +1721,8 @@ impl DaemonClient {
         request_id: &str,
     ) -> Result<SessionOutboundMessage, ClientError> {
         let deadline = response_timeout(&message, self.request_timeout);
-        self.send(message).await?;
-        self.wait_for_response(request_id, deadline).await
+        self.request_with_deadline(message, request_id, deadline)
+            .await
     }
 
     /// [`Self::request`] with its own deadline, for requests the host may take longer to
@@ -1188,8 +1733,22 @@ impl DaemonClient {
         request_id: &str,
         deadline: Duration,
     ) -> Result<SessionOutboundMessage, ClientError> {
+        self.request_with_deadline(message, request_id, Some(deadline))
+            .await
+    }
+
+    async fn request_with_deadline(
+        &mut self,
+        message: SessionInboundMessage,
+        request_id: &str,
+        deadline: Option<Duration>,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        let plugin = matches!(message, SessionInboundMessage::PluginRpcInvoke(_));
         self.send(message).await?;
-        self.wait_for_response(request_id, Some(deadline)).await
+        let result = self
+            .read_response_within(request_id, deadline, None, plugin)
+            .await;
+        self.note_transport(result)?.session()
     }
 
     /// Waits for the next session message correlated with `request_id`
@@ -1208,8 +1767,10 @@ impl DaemonClient {
         request_id: &str,
         deadline: Option<Duration>,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        let result = self.read_response_within(request_id, deadline, None).await;
-        self.note_transport(result)
+        let result = self
+            .read_response_within(request_id, deadline, None, false)
+            .await;
+        self.note_transport(result)?.session()
     }
 
     async fn read_response_within(
@@ -1217,13 +1778,14 @@ impl DaemonClient {
         request_id: &str,
         deadline: Option<Duration>,
         mut on_progress: Option<&mut (dyn FnMut(DaemonUpdatePhase) + Send)>,
-    ) -> Result<SessionOutboundMessage, ClientError> {
-        let reader = self
-            .reader
-            .as_mut()
-            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
+        plugin: bool,
+    ) -> Result<Reply, ClientError> {
         let response = async {
             loop {
+                let reader = self
+                    .reader
+                    .as_mut()
+                    .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
                 let Some(incoming) = reader.next().await else {
                     return Err(ClientError::closed(
                         "daemon closed the connection before the request completed",
@@ -1239,6 +1801,9 @@ impl DaemonClient {
                         let message = match classify_response_frame(text.as_str(), request_id)? {
                             ResponseFrame::Matched(message) => message,
                             ResponseFrame::Event(event) => {
+                                if self.route_plugin_event(&event, text.len()).await? {
+                                    continue;
+                                }
                                 if let (
                                     Some(callback),
                                     SessionOutboundMessage::DaemonUpdateProgress { payload },
@@ -1256,7 +1821,7 @@ impl DaemonClient {
                             let payload = *payload;
                             return Err(ClientError::rpc(payload));
                         }
-                        return Ok(message);
+                        return Ok(Reply::Session(message));
                     }
                     Message::Close(frame) => {
                         let detail = frame
@@ -1265,10 +1830,15 @@ impl DaemonClient {
                             .unwrap_or_else(|| "daemon closed the connection".to_owned());
                         return Err(ClientError::closed(detail));
                     }
-                    Message::Ping(_)
-                    | Message::Pong(_)
-                    | Message::Binary(_)
-                    | Message::Frame(_) => {}
+                    Message::Binary(bytes) => {
+                        if let Some(output) = self
+                            .route_binary(&bytes, plugin.then_some(request_id))
+                            .await?
+                        {
+                            return Ok(Reply::Binary(output));
+                        }
+                    }
+                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 }
             }
         };
@@ -1441,6 +2011,15 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
                 _ => ResponseFrame::Unrelated,
             })
         }
+        Some(Value::String(id))
+            if message_type == "subscription.release.response"
+                && id.starts_with(OVERFLOW_RELEASE_PREFIX) =>
+        {
+            Ok(match decode_ws_outbound(text) {
+                Ok(WSOutboundMessage::Session { message }) => ResponseFrame::Event(message),
+                _ => ResponseFrame::Unrelated,
+            })
+        }
         Some(Value::String(_)) => Ok(ResponseFrame::Unrelated),
         _ if is_response_message_type(message_type) => match decode_ws_outbound(text) {
             Ok(_) => Ok(ResponseFrame::Unrelated),
@@ -1482,17 +2061,24 @@ fn accept_subscription_id_for(
     }
 }
 
-/// `agent.timeline.set_subscription.request` for `agent_ids`, without cursors
-/// (this client does not use `timelineFreshnessCheck`).
+/// `agent.timeline.set_subscription.request` for `agent_ids`, without cursors.
 pub fn timeline_subscription_request(
     request_id: &str,
     agent_ids: Vec<String>,
+) -> SessionInboundMessage {
+    build_timeline_subscription_request(request_id, agent_ids, None)
+}
+
+fn build_timeline_subscription_request(
+    request_id: &str,
+    agent_ids: Vec<String>,
+    cursors: Option<BTreeMap<String, AgentTimelineCursor>>,
 ) -> SessionInboundMessage {
     SessionInboundMessage::AgentTimelineSetSubscription(Box::new(
         SetAgentTimelineSubscriptionRequestPayload {
             request_id: request_id.to_owned(),
             agent_ids,
-            cursors: None,
+            cursors,
         },
     ))
 }
@@ -1659,10 +2245,8 @@ fn os_name() -> Option<&'static str> {
 
 fn default_capabilities() -> HelloCapabilities {
     let mut extra = BTreeMap::new();
-    // Binary-frame capabilities (`terminal_chunked_replay`, `binary_chunking_v1`,
-    // `plugin_binary_payloads`) are not advertised: this client ignores binary
-    // frames, so a host would send output it can never read.
     for key in [
+        "plugin_binary_payloads",
         "agent_active_turn_behaviors",
         OWNED_SUBSCRIPTIONS_CAPABILITY,
         "projected_subagent_timeline",
@@ -2191,11 +2775,10 @@ mod tests {
     }
 
     #[test]
-    fn hello_advertises_no_binary_frame_or_rewind_capabilities() {
+    fn hello_advertises_only_supported_binary_capabilities() {
         let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
         let capabilities = hello_json(&identity)["capabilities"].clone();
         for absent in [
-            "plugin_binary_payloads",
             "binary_chunking_v1",
             "terminal_chunked_replay",
             "timeline_rewind_operations",
@@ -2206,6 +2789,7 @@ mod tests {
             );
         }
         for present in [
+            "plugin_binary_payloads",
             "provider_subagents",
             "projected_subagent_timeline",
             "owned_subscriptions",
@@ -2245,6 +2829,16 @@ mod tests {
         server_info: &'static str,
         respond: impl Fn(&Value) -> Vec<String> + Send + 'static,
     ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
+        scripted_frames(server_info, move |request| {
+            respond(request).into_iter().map(Message::text).collect()
+        })
+        .await
+    }
+
+    async fn scripted_frames(
+        server_info: &'static str,
+        respond: impl Fn(&Value) -> Vec<Message> + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake daemon");
@@ -2270,7 +2864,7 @@ mod tests {
                         let request: Value =
                             serde_json::from_str(text.as_str()).expect("client frame is JSON");
                         for frame in respond(&request) {
-                            socket.send(Message::text(frame)).await.expect("send frame");
+                            socket.send(frame).await.expect("send frame");
                         }
                         received.push(request);
                     }
@@ -2281,6 +2875,190 @@ mod tests {
             received
         });
         (listen, server)
+    }
+
+    #[test]
+    fn plugin_queue_reclaims_byte_budget_and_closes_once_on_overflow() {
+        let mut queue = PluginQueue::default();
+        let event = || PluginRpcEvent::Json(Value::Null);
+        assert!(!queue.push(1, PLUGIN_QUEUE_BYTES, event()));
+        assert_eq!(queue.pop(), Some(event()));
+        assert!(!queue.push(2, PLUGIN_QUEUE_BYTES, event()));
+        assert!(queue.push(3, 1, event()));
+        assert!(!queue.push(4, 1, event()));
+        assert!(matches!(queue.pop(), Some(PluginRpcEvent::Closed(Some(_)))));
+        assert_eq!(queue.pop(), None);
+        assert_eq!(queue.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn slow_plugin_receiver_overflows_without_blocking_other_streams() {
+        use paseo_protocol::binary_frames::encode_plugin_event_frame;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_frames(OWNED_SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            match kind {
+                "plugin.rpc.subscribe.request" => {
+                    let sub = request["message"]["method"].as_str().unwrap();
+                    let mut frames = vec![Message::text(session_frame(json!({
+                        "type":"plugin.rpc.subscribe.response","payload":{"requestId":id,"subscriptionId":sub}
+                    })))];
+                    if sub == "fast" {
+                        let event = Message::binary(encode_plugin_event_frame("slow", &[1]).unwrap());
+                        frames.extend(std::iter::repeat_n(event, PLUGIN_QUEUE_EVENTS + 1));
+                        for value in [1, 2] {
+                            frames.push(Message::text(session_frame(json!({
+                                "type":"plugin.rpc.event","payload":{"subscriptionId":"fast","event":value}
+                            }))));
+                        }
+                    }
+                    frames
+                }
+                "subscription.release.request" => vec![Message::text(session_frame(json!({
+                    "type":"subscription.release.response","payload":{"requestId":id,"subscriptionId":"slow"}
+                })))],
+                _ => panic!("unexpected {kind}"),
+            }
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let (_, mut slow) = client
+            .subscribe_plugin_rpc("uploads", "slow", None)
+            .await
+            .unwrap();
+        let (_, mut fast) = client
+            .subscribe_plugin_rpc("uploads", "fast", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(TEST_TIMEOUT, fast.recv(&mut client))
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(PluginRpcEvent::Json(json!(1)))
+        );
+        let (id, event) = client.recv_plugin_rpc_event().await.unwrap().unwrap();
+        assert_eq!(id, "slow");
+        assert!(matches!(event, PluginRpcEvent::Closed(Some(_))));
+        assert_eq!(slow.recv(&mut client).await.unwrap(), None);
+        assert_eq!(
+            client.recv_plugin_rpc_event().await.unwrap(),
+            Some(("fast".into(), PluginRpcEvent::Json(json!(2))))
+        );
+        assert!(
+            timeout(TEST_TIMEOUT, client.next_frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(!client.plugin_subscriptions.contains_key("slow"));
+        client.close().await;
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2]["message"]["subscriptionId"], "slow");
+    }
+
+    #[tokio::test]
+    async fn plugin_binary_reply_and_subscription_keep_session_events() {
+        use paseo_protocol::binary_frames::{
+            encode_plugin_event_frame, encode_plugin_output_frame,
+        };
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen,server) = scripted_frames(OWNED_SERVER_INFO_FRAME,|request| {
+            let (kind,id) = request_message(request);
+            match kind {
+                "plugin.rpc.subscribe.request" => {
+                    assert!(request["message"].get("input").is_none());
+                    vec![Message::text(session_frame(json!({
+                        "type":"plugin.rpc.subscribe.response","payload":{"requestId":id,"subscriptionId":"sub-1"}
+                    })))]
+                }
+                "plugin.rpc.invoke.request" => vec![
+                    Message::text(ACTIVITY_LOG_FRAME.trim()),
+                    Message::binary(vec![0x21,9]),
+                    Message::binary(encode_plugin_output_frame("other",&[0]).unwrap()),
+                    Message::binary(encode_plugin_event_frame("other",&[8]).unwrap()),
+                    Message::binary(encode_plugin_event_frame("sub-1",&[9,8,7]).unwrap()),
+                    Message::text(session_frame(json!({"type":"plugin.rpc.event","payload":{"subscriptionId":"sub-1","event":42}}))),
+                    Message::binary(encode_plugin_output_frame(id,&[0,255,1]).unwrap()),
+                    Message::binary(encode_plugin_event_frame("sub-1",&[]).unwrap()),
+                    Message::text(session_frame(json!({"type":"plugin.rpc.closed","payload":{"subscriptionId":"sub-1","error":"done"}}))),
+                ],
+                "subscription.release.request" => vec![Message::text(session_frame(json!({
+                    "type":"subscription.release.response","payload":{"requestId":id,"subscriptionId":"sub-1"}
+                })))],
+                _ => panic!("unexpected {kind}"),
+            }
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let (id, mut events) = client
+            .subscribe_plugin_rpc("uploads", "watch", None)
+            .await
+            .unwrap();
+        assert_eq!(id, "sub-1");
+        assert_eq!(
+            client
+                .invoke_plugin_rpc_output("uploads", "get", None)
+                .await
+                .unwrap(),
+            PluginRpcOutput::Binary(vec![0, 255, 1])
+        );
+        for expected in [
+            Some(PluginRpcEvent::Binary(vec![9, 8, 7])),
+            Some(PluginRpcEvent::Json(json!(42))),
+            Some(PluginRpcEvent::Binary(vec![])),
+            Some(PluginRpcEvent::Closed(Some("done".into()))),
+            None,
+        ] {
+            assert_eq!(
+                timeout(TEST_TIMEOUT, events.recv(&mut client))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(matches!(
+            timeout(TEST_TIMEOUT, client.next_session_message())
+                .await
+                .unwrap()
+                .unwrap(),
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
+        client.release_subscription(&id).await.unwrap();
+        client.close().await;
+        assert_eq!(server.await.unwrap()[2]["message"]["subscriptionId"], id);
+    }
+
+    #[tokio::test]
+    async fn plugin_json_preserves_null_and_omitted_output() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
+            let (_, id) = request_message(request);
+            let mut payload = json!({"requestId":id});
+            if let Some(input) = request["message"].get("input") {
+                payload["output"] = input.clone();
+            }
+            vec![session_frame(
+                json!({"type":"plugin.rpc.invoke.response","payload":payload}),
+            )]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        for input in [Some(json!({"ok":true})), Some(Value::Null), None] {
+            assert_eq!(
+                client
+                    .invoke_plugin_rpc_output("uploads", "echo", input.clone())
+                    .await
+                    .unwrap(),
+                PluginRpcOutput::Json(input)
+            );
+        }
+        client.close().await;
+        server.await.unwrap();
     }
 
     fn request_message(request: &Value) -> (&str, &str) {
@@ -2515,6 +3293,134 @@ mod tests {
         assert_eq!(payload.subscription_id, reply.subscription_id);
         assert_eq!(payload.prev_seq, reply.sync.unwrap().head_seq);
         assert_eq!(payload.event.removals[0].id, "m");
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeline_options_follow_host_features() {
+        use serde_json::json;
+        const MODERN: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"timelineFreshnessCheck":true,"wholeTurnTimeline":true}}}}"#;
+        for (info, supported) in [(MODERN, true), (OWNED_SERVER_INFO_FRAME, false)] {
+            let home = tempfile::tempdir().unwrap();
+            let (listen, server) = scripted_daemon(info, move |request| {
+                let (kind, id) = request_message(request);
+                let response = match kind {
+                    "agent.timeline.set_subscription.request" => {
+                        let mut payload = json!({
+                            "subscriptionId":"sub","agentIds":["a"],"requestId":id
+                        });
+                        if supported {
+                            payload["timelines"] = json!({"a":"behind"});
+                            payload["agents"] = json!({});
+                        }
+                        json!({"type":"agent.timeline.set_subscription.response","payload":payload})
+                    }
+                    "fetch_agent_timeline_request" => json!({
+                        "type":"fetch_agent_timeline_response","payload":{
+                            "requestId":id,"agentId":"a","agent":null,"direction":"before",
+                            "projection":"projected","epoch":"e","reset":false,"staleCursor":false,
+                            "gap":false,"window":{"minSeq":1,"maxSeq":2,"nextSeq":3},
+                            "startCursor":null,"endCursor":null,"hasOlder":false,"hasNewer":true,
+                            "entries":[],"error":null
+                        }
+                    }),
+                    _ => panic!("unexpected request {kind}"),
+                };
+                vec![session_frame(response)]
+            })
+            .await;
+            let mut client = connect_fake(&listen, home.path()).await;
+            assert!(!client.supports_timeline_prompt_index());
+            assert!(client.list_agent_timeline_prompts("a").await.is_err());
+            let cursor = AgentTimelineCursor {
+                epoch: "e".into(),
+                seq: 2,
+            };
+            let sub = client
+                .observe_timeline_with_cursors(
+                    vec!["a".into()],
+                    Some(BTreeMap::from([("a".into(), cursor.clone())])),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sub.timelines.as_ref().map(|m| m["a"]),
+                supported.then_some(paseo_protocol::TimelineFreshness::Behind)
+            );
+            assert_eq!(sub.agents.is_some(), supported);
+            client
+                .fetch_agent_timeline(
+                    "a",
+                    Some(AgentTimelineDirection::Before),
+                    Some(cursor.clone()),
+                    Some(1),
+                    true,
+                )
+                .await
+                .unwrap();
+            client
+                .fetch_agent_timeline_window("a", cursor.clone(), 40)
+                .await
+                .unwrap();
+            client.close().await;
+            let requests = server.await.unwrap();
+            let sub = &requests[0]["message"];
+            let fetch = &requests[1]["message"];
+            assert_eq!(
+                sub.get("cursors"),
+                supported.then_some(&json!({"a":cursor}))
+            );
+            assert_eq!(fetch.get("wholeTurns"), supported.then_some(&json!(true)));
+            assert_eq!(fetch["cursor"], json!(cursor));
+            assert_eq!(fetch["direction"], "before");
+            assert!(fetch.get("mergeWindow").is_none());
+            let window = &requests[2]["message"];
+            assert_eq!(window["mergeWindow"], true);
+            assert_eq!(window["cursor"], json!(cursor));
+            assert_eq!(window["direction"], "before");
+            assert_eq!(window["limit"], 40);
+            assert_eq!(window.get("wholeTurns"), supported.then_some(&json!(true)));
+        }
+    }
+
+    #[tokio::test]
+    async fn search_and_prompts_with_prompt_index() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        const INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"agentTimelinePromptIndex":true}}}}"#;
+        let (listen,server) = scripted_daemon(INFO, |request| {
+            let (kind,id) = request_message(request);
+            assert_eq!(request["message"]["agentId"],"a");
+            let response = match kind {
+                "agent.timeline.search.request" => {
+                    assert_eq!(request["message"]["query"],"term");
+                    assert_eq!(request["message"]["cursor"],5);
+                    json!({"type":"agent.timeline.search.response","payload":{
+                        "agentId":"a","requestId":id,"epoch":"e","locations":[{"seq":6,"role":"user"}],
+                        "nextCursor":null,"error":null
+                    }})
+                }
+                "agent.timeline.list_prompts.request" => json!({
+                    "type":"agent.timeline.list_prompts.response","payload":{
+                        "agentId":"a","requestId":id,"epoch":"e","prompts":[
+                            {"seq":6,"timestamp":"2026-12-15T00:00:00Z","preview":"term"}
+                        ],"error":null
+                    }
+                }),
+                _ => panic!("unexpected request {kind}"),
+            };
+            vec![session_frame(response)]
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let search = client
+            .search_agent_timeline("a", "term", Some(5))
+            .await
+            .unwrap();
+        assert_eq!(search.locations[0].seq, 6);
+        let prompts = client.list_agent_timeline_prompts("a").await.unwrap();
+        assert_eq!(prompts.prompts[0].preview, "term");
         client.close().await;
         server.await.unwrap();
     }

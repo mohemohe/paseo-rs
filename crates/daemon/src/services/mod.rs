@@ -21,10 +21,23 @@ pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
+pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
 pub(crate) mod usage;
 pub(crate) mod workspace;
+
+/// Core expands the configured root relative to this daemon's Paseo home.
+fn worktrees_root(paseo_home: &std::path::Path) -> Option<String> {
+    paseo_core::read_persisted_config(paseo_home, false)
+        .ok()?
+        .worktrees?
+        .root
+}
+
+fn is_paseo_owned_worktree_path(path: &str, paseo_home: &std::path::Path) -> bool {
+    workspace::worktree::is_owned_checkout(path, paseo_home, worktrees_root(paseo_home).as_deref())
+}
 
 /// Project/workspace registries shared by every service in one daemon.
 ///
@@ -47,6 +60,10 @@ impl SharedRegistries {
 }
 
 pub(crate) struct DaemonServices {
+    started: std::time::Instant,
+    listen: std::net::SocketAddr,
+    /// One strong reference per completed hello, plus the service's own.
+    pub(crate) clients: Arc<()>,
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
@@ -65,6 +82,7 @@ pub(crate) struct DaemonServices {
 
 impl DaemonServices {
     pub(crate) fn new(
+        listen: std::net::SocketAddr,
         paseo_home: PathBuf,
         integrations: DaemonIntegrations,
         skills_home: Option<PathBuf>,
@@ -86,14 +104,18 @@ impl DaemonServices {
             Arc::clone(&integrations.claude_usage),
             Arc::clone(&events),
         );
-        let workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
+        let mut workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
         let agent = AgentService::new(
             paseo_home.clone(),
             &registries,
             workspace.update_publisher(),
         );
+        workspace.agents = Some(agent.clone());
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         Self {
+            started: std::time::Instant::now(),
+            listen,
+            clients: Arc::new(()),
             agent_skills: agent_skills::AgentSkills::new(
                 paseo_home.clone(),
                 skills_home,
@@ -103,7 +125,7 @@ impl DaemonServices {
             workspace,
             agent,
             provider_installation,
-            plugin: PluginService::new(paseo_home.clone()),
+            plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events)),
             usage,
             events,
             paseo_home,
@@ -116,5 +138,21 @@ impl DaemonServices {
 
     pub(crate) async fn shutdown_plugins(&self) {
         self.plugin.shutdown().await;
+    }
+
+    pub(crate) async fn diagnostics(&self) -> String {
+        // Only emit known fields. Avoid log contents, config values and arbitrary errors.
+        let home = "[redacted]";
+        format!(
+            "Paseo diagnostics\nDaemon process\n  Version: {}\n  PID: {}\n  Uptime: {}s\n  Platform: {}/{}\n  PASEO_HOME: {home}\n  Default daemon log: {home}/daemon.log\n  Listening: {}\n  Connected clients: {}\n{}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            self.started.elapsed().as_secs(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.listen,
+            Arc::strong_count(&self.clients) - 1,
+            self.agent.diagnostic_summary().await
+        )
     }
 }

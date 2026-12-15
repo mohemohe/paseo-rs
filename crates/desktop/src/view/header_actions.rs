@@ -245,9 +245,94 @@ pub(super) fn git_actions_button(
             item.on_select(move |state: &mut State| run_git_action(state, action))
         });
     }
+    // Archive has its own preflight and pending state, independent of checkout actions.
+    let label = if crate::sidebar_archive::row_busy(state, workspace) {
+        "アーカイブ中..."
+    } else {
+        "ワークスペースをアーカイブ"
+    };
+    let archive = MenuItem::new(label)
+        .key("workspace-archive-action")
+        .icon(&icons::ARCHIVE);
+    menu = menu
+        .separator()
+        .item(if crate::sidebar_archive::can_start(state, workspace) {
+            archive.on_select(crate::sidebar_actions::archive_from_git_menu)
+        } else {
+            archive.disabled(true)
+        });
     let caret = menu
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
         .h_full();
     Some(frame.child(caret))
+}
+
+pub(super) fn scripts_button(
+    state: &State,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    use crate::bridge::SetupCommand;
+    use paseo_protocol::WorkspaceScriptLifecycle::Running;
+    let scripts = state.workspace_scripts()?;
+    let open = state.open_menu == Some(ShellMenu::Scripts);
+    let running = scripts.iter().filter(|s| s.lifecycle == Running).count();
+    let mut trigger = split_frame("workspace-scripts", t)
+        .role("button")
+        .label("スクリプト")
+        .focusable(true)
+        .expanded(open)
+        .center_y()
+        .px(8.0)
+        .gap(5.0)
+        .hover_fill(t.surface2)
+        .child(icon(&icons::SQUARE_TERMINAL, metrics::ICON_MD).color(t.foreground_muted))
+        .on_press(|s: &mut State| {
+            toggle_menu(s, ShellMenu::Scripts);
+            if s.open_menu == Some(ShellMenu::Scripts) {
+                s.setup_action(SetupCommand::List(s.selected_workspace.clone()));
+            }
+        });
+    if running > 0 {
+        trigger.push_child(
+            text(format!("● {running}"))
+                .font(type_scale::sm_medium())
+                .color(t.status_success),
+        );
+    }
+    trigger.push_child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_muted));
+    let mut menu = Menu::new("workspace-scripts-menu")
+        .label("スクリプト")
+        .trigger(trigger)
+        .open(open)
+        .min_width(208.0);
+    for script in scripts {
+        let name = script.script_name.clone();
+        let running = script.lifecycle == Running;
+        let (action, glyph, color) = if running {
+            ("実行中 · 停止", &icons::SQUARE, t.status_success)
+        } else {
+            ("開始", &icons::TERMINAL, t.foreground_muted)
+        };
+        menu = menu.item(
+            MenuItem::new(format!("{name}    {action}"))
+                .key(format!("workspace-script-{name}"))
+                .lead(icon(glyph, metrics::ICON_MD).color(color))
+                .on_select(move |s: &mut State| {
+                    set_open_menu(s, None);
+                    let id = s.selected_workspace.clone();
+                    s.setup_action(if running {
+                        SetupCommand::Stop(id, name.clone())
+                    } else {
+                        SetupCommand::Start(id, name.clone())
+                    });
+                }),
+        );
+    }
+    Some(
+        menu.on_close(|s: &mut State| set_open_menu(s, None))
+            .build(kit, layer),
+    )
 }

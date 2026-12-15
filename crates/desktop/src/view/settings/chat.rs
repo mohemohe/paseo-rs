@@ -1,5 +1,5 @@
 use super::*;
-use crate::preferences::{SendBehavior, SendShortcut};
+use crate::preferences::{SendBehavior, SendShortcut, TurnDisplayMode};
 use crate::state::update_settings;
 
 fn segments<T: Copy + Eq + 'static, const N: usize>(
@@ -10,7 +10,9 @@ fn segments<T: Copy + Eq + 'static, const N: usize>(
     select: fn(&mut State, T),
     t: &Theme,
 ) -> El {
-    row()
+    // Stack longer choices so the description still fits in narrow windows.
+    let group = if N > 2 { col() } else { row() };
+    group
         .key(key)
         .role("radiogroup")
         .label(label)
@@ -108,6 +110,35 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
             })
         },
     );
+    let display = segments(
+        "settings-chat-display",
+        "チャットの表示",
+        s.turn_display_mode,
+        [
+            (TurnDisplayMode::All, "full", "すべて"),
+            (
+                TurnDisplayMode::CollapseToolCalls,
+                "tools",
+                "ツール呼び出しを折りたたむ",
+            ),
+            (
+                TurnDisplayMode::CollapseTurns,
+                "turns",
+                "ターンを折りたたむ",
+            ),
+        ],
+        |state, value| update_settings(state, |s| s.turn_display_mode = value),
+        t,
+    );
+    let outline_label = "チャットのアウトライン";
+    let outline = switch(
+        "settings-chat-outline",
+        outline_label,
+        s.chat_outline_enabled,
+        false,
+        t,
+        |state| update_settings(state, |s| s.chat_outline_enabled = !s.chat_outline_enabled),
+    );
     page("settings-chat", "チャットとペイン", None, t)
         .child(section("settings-sending", "送信", t).child(card(
             "settings-sending-card",
@@ -120,15 +151,29 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         .child(
             section("settings-detail-level", "詳細レベル", t).child(card(
                 "settings-detail-level-card",
-                vec![setting_row(
-                    label,
-                    Some(
-                        "デフォルトでAIのエージェント思考・推論ブロックを完全に展開して表示します"
-                            .into(),
+                vec![
+                    setting_row(
+                        label,
+                        Some(
+                            "デフォルトでAIのエージェント思考・推論ブロックを完全に展開して表示します"
+                                .into(),
+                        ),
+                        Some(reasoning),
+                        t,
                     ),
-                    Some(reasoning),
-                    t,
-                )],
+                    setting_row(
+                        "チャットの表示",
+                        Some("チャットに表示するエージェントの作業量".into()),
+                        Some(display),
+                        t,
+                    ),
+                    setting_row(
+                        outline_label,
+                        Some("プロンプト間を移動するためのアウトラインを表示します".into()),
+                        Some(outline),
+                        t,
+                    ),
+                ],
                 t,
             )),
         )
@@ -150,6 +195,18 @@ mod tests {
             rt.click(&format!("settings-nav-{slug}"));
             assert!(rt.find(&format!("settings-{slug}")).is_some());
         }
+        for (slug, mode) in [
+            ("full", TurnDisplayMode::All),
+            ("tools", TurnDisplayMode::CollapseToolCalls),
+            ("turns", TurnDisplayMode::CollapseTurns),
+        ] {
+            rt.click(&format!("settings-chat-display-{slug}"));
+            assert_eq!(rt.state.settings.turn_display_mode, mode);
+            assert_eq!(rt.state.prefs.app_settings().turn_display_mode, mode);
+        }
+        rt.click("settings-chat-outline");
+        assert!(!rt.state.settings.chat_outline_enabled);
+        assert!(!rt.state.prefs.app_settings().chat_outline_enabled);
         let before = rt.state.settings.auto_expand_reasoning;
         rt.click("settings-auto-expand-reasoning");
         assert_ne!(before, rt.state.settings.auto_expand_reasoning);

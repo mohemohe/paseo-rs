@@ -46,6 +46,7 @@ struct Tabs {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum TabId {
+    Setup { setup: () },
     Agent(String),
     Panel { plugin_id: String, panel_id: String },
 }
@@ -53,6 +54,7 @@ enum TabId {
 impl TabId {
     fn from_slot(slot: &WorkspaceTabSlot) -> Option<Self> {
         match slot {
+            WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
@@ -67,6 +69,7 @@ impl TabId {
 
     fn slot(&self) -> WorkspaceTabSlot {
         match self {
+            Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
             Self::Panel {
                 plugin_id,
@@ -124,6 +127,7 @@ impl State {
     }
 
     pub(crate) fn connect_layout(&mut self, server_id: &str, endpoint: &str) {
+        self.watch_setup();
         let server = if server_id.is_empty() {
             endpoint
         } else {
@@ -173,7 +177,7 @@ impl State {
                 }
                 if let Some(index) = tabs.iter().position(|tab| tab == &slot) {
                     ordered.push(tabs.remove(index));
-                } else if matches!(id, TabId::Panel { .. })
+                } else if matches!(id, TabId::Panel { .. } | TabId::Setup { .. })
                     || ws
                         .agents
                         .iter()
@@ -196,7 +200,9 @@ impl State {
         if !self.layout.explicit
             && let Some(last) = &store.saved.last_workspace
             && last.server_key == *server
-            && self.workspace_tabs.contains_key(&last.workspace_id)
+            && self.workspaces.iter().any(|w| {
+                w.id == last.workspace_id && (self.sidebar_layout.show_background || !w.background)
+            })
         {
             self.selected_workspace = last.workspace_id.clone();
         }
@@ -383,7 +389,9 @@ impl State {
         if !self.focus_mode()
             && matches!(
                 self.open_menu,
-                Some(ShellMenu::Workspace | ShellMenu::Editor | ShellMenu::Git)
+                Some(
+                    ShellMenu::Workspace | ShellMenu::Editor | ShellMenu::Git | ShellMenu::Scripts
+                )
             )
         {
             set_open_menu(self, None);

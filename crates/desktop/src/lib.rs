@@ -9,18 +9,24 @@
 #![forbid(unsafe_code)]
 
 mod autocomplete;
-mod completion;
 pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
+mod command_center;
 pub mod commit;
+mod completion;
 pub mod composer;
+mod diagnostics;
 mod editors;
 mod file_links;
+mod find;
 pub mod icons;
 mod live;
+mod locale_time;
 mod model_browser;
 mod notifications;
+mod plugin_bundle_cache;
+mod plugin_icons;
 mod plugin_panel;
 mod plugin_view;
 mod preferences;
@@ -32,6 +38,9 @@ mod shortcuts_tests;
 mod sidebar_actions;
 mod sidebar_archive;
 mod sidebar_labels;
+mod sidebar_layout;
+#[cfg(test)]
+mod sidebar_layout_tests;
 pub mod sidebar_model;
 mod sidebar_project_menu;
 mod sidebar_rows;
@@ -54,7 +63,11 @@ pub use state::State;
 /// Rune routes previews from the root down, stopping at modal boundaries. Give the
 /// sidebar first refusal before the focused composer can interrupt a running agent.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    state.plugin_icons.begin_frame(cx.env().scale);
     view::view(state, cx).on_key_preview(|state: &mut State, event, tx| {
+        if state.support.dialog.is_some() {
+            return support_key(state, event, tx);
+        }
         if shortcuts::on_key(state, event, tx) {
             return true;
         }
@@ -83,11 +96,17 @@ pub fn spec() -> AppSpec<State> {
         on_key: Some(on_key),
         poll: Some(|state, seconds, tx| {
             let expired = sidebar_actions::expire_git_successes(state, seconds, tx);
-            workspace_switcher::poll(state, seconds, tx) || expired
+            poll_ui(state, seconds, tx) || expired
         }),
         families: (SANS_FAMILIES, "ui-monospace"),
         ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
     }
+}
+
+fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    let expired = state.timeline_copy.expire(seconds);
+    let math_changed = view::session::math_changed();
+    workspace_switcher::poll(state, seconds, tx) || expired || math_changed
 }
 
 /// The Rune app for `spec` with the window options the real app and headless snapshots share:
@@ -116,11 +135,23 @@ pub fn titlebar() -> Titlebar {
     Titlebar::new(theme::metrics::HEADER_HEIGHT).traffic_lights(x, y)
 }
 
+fn support_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape {
+        diagnostics::close(state);
+        return true;
+    }
+    // Use the same modal guard as the command center, including ⌘W.
+    shortcuts::on_key(state, event, tx)
+}
+
 /// Shortcuts no focused control claimed: ⌘B toggles the sidebar, ⌘K the 検索 overlay, ⌘N
 /// starts a new workspace (upstream `workspace-new-cmd-n-mac`, not while 検索 is open), ⌘L
 /// focuses the composer (`paseo/message-input.focus`) and Escape interrupts the selected agent
 /// (`paseo/agent.interrupt`), as upstream's do.
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.support.dialog.is_some() {
+        return support_key(state, event, tx);
+    }
     if state.commit_dialog.is_some() {
         if event.key == Key::Escape {
             commit::close(state);
@@ -134,7 +165,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts::on_key(state, event, tx) || sidebar_rows::on_key(state, event, tx) {
         return true;
     }
-    if event.is_command('l')
+    if event.is_command(shortcuts::COMPOSER)
         && !event.mods.shift
         && state.page == state::Page::Workspace
         && state.command_center.is_none()
@@ -160,7 +191,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         state::interrupt_selected_agent(state);
         return true;
     }
-    if event.is_command('n')
+    if event.is_command(shortcuts::NEW_WORKSPACE)
         && !event.mods.shift
         && state.page != state::Page::Settings
         && state.command_center.is_none()
@@ -168,11 +199,14 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         sidebar_actions::new_workspace(state);
         return true;
     }
-    if event.is_command('b') && !event.mods.shift && state.page == state::Page::Workspace {
+    if event.is_command(shortcuts::SIDEBAR)
+        && !event.mods.shift
+        && state.page == state::Page::Workspace
+    {
         state::toggle_sidebar(state);
         return true;
     }
-    if event.is_command('k') && !event.mods.shift && state.page != state::Page::Settings {
+    if event.is_command(shortcuts::COMMAND_CENTER) && !event.mods.shift {
         sidebar_actions::toggle_command_center(state);
         return true;
     }
@@ -187,7 +221,7 @@ pub fn start() {
         spec.setup = Some(live::setup);
         spec.poll = Some(|state, seconds, tx| {
             let changed = live::poll(state, seconds, tx);
-            workspace_switcher::poll(state, seconds, tx) || changed
+            poll_ui(state, seconds, tx) || changed
         });
     }
     app(spec)

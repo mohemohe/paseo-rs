@@ -1,4 +1,4 @@
-use crate::{PluginError, PluginHostEvent, PluginRuntime};
+use crate::{PluginError, PluginHostEvent, PluginOutput, PluginRuntime};
 use serde_json::Value;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -6,12 +6,20 @@ use std::thread::{self, JoinHandle};
 pub const MAX_CONCURRENT_INVOCATIONS: usize = 4;
 
 pub trait PluginInvocationExecutor: Send + Sync + 'static {
-    fn invoke(&self, method: &str, input: Value) -> Result<Option<Value>, PluginError>;
+    fn invoke_output(
+        &self,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<PluginOutput, PluginError>;
 }
 
 impl PluginInvocationExecutor for PluginRuntime {
-    fn invoke(&self, method: &str, input: Value) -> Result<Option<Value>, PluginError> {
-        PluginRuntime::invoke(self, method, input)
+    fn invoke_output(
+        &self,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<PluginOutput, PluginError> {
+        PluginRuntime::invoke_output(self, method, input)
     }
 }
 
@@ -62,19 +70,11 @@ impl InvocationDispatcher {
         let spawned = thread::Builder::new()
             .name(format!("paseo-plugin-rpc-{request_id}"))
             .spawn(move || {
-                let input = input.unwrap_or(Value::Null);
-                match invoker.invoke(&method, input) {
-                    Ok(output) => {
-                        emit_event(&event_sink, &PluginHostEvent::Result { request_id, output })
-                    }
-                    Err(error) => emit_event(
-                        &event_sink,
-                        &PluginHostEvent::Error {
-                            request_id: Some(request_id),
-                            error,
-                        },
-                    ),
-                }
+                let result = invoker.invoke_output(&method, input);
+                emit_event(
+                    &event_sink,
+                    &PluginHostEvent::invocation(request_id, result),
+                );
             });
         match spawned {
             Ok(handle) => self.pending.push(PendingInvocation { request_id, handle }),
@@ -133,4 +133,17 @@ impl InvocationDispatcher {
 
 fn emit_event(event_sink: &Arc<PluginHostEventSink>, event: &PluginHostEvent) {
     (event_sink.as_ref())(event);
+}
+
+impl PluginHostEvent {
+    pub fn invocation(request_id: u64, result: Result<PluginOutput, PluginError>) -> Self {
+        match result {
+            Ok(PluginOutput::Json(output)) => Self::Result { request_id, output },
+            Ok(PluginOutput::Binary(output)) => Self::BinaryResult { request_id, output },
+            Err(error) => Self::Error {
+                request_id: Some(request_id),
+                error,
+            },
+        }
+    }
 }

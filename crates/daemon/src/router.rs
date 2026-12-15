@@ -34,6 +34,7 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(crate) enum OutboundFrame {
     Text(String),
+    Binary(Vec<u8>),
     RestartAck(RestartRequestedAck),
     Close { code: u16, reason: &'static str },
 }
@@ -56,6 +57,10 @@ impl OutboundSender {
 
     pub(crate) async fn send_text(&self, text: String) -> bool {
         self.send_frame(OutboundFrame::Text(text), false).await
+    }
+
+    pub(crate) async fn send_binary(&self, bytes: Vec<u8>) -> bool {
+        self.send_frame(OutboundFrame::Binary(bytes), false).await
     }
 
     pub(crate) async fn send_close(&self, code: u16, reason: &'static str) -> bool {
@@ -240,10 +245,10 @@ impl SubscriptionRegistry {
     }
 }
 
-/// Hello capabilities that change what agent events and timeline pages a
-/// source receives (upstream `CLIENT_CAPS`).
+/// Hello capabilities that shape delivery to a source (upstream `CLIENT_CAPS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliveryCapabilities {
+    pub(crate) plugin_binary_payloads: bool,
     pub(crate) background_agents: bool,
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
@@ -251,6 +256,9 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) project_updates: bool,
     pub(crate) timeline_rewind_operations: bool,
     pub(crate) reasoning_merge_enum: bool,
+    pub(crate) timeline_notifications: bool,
+    pub(crate) plugin_timeline_items: bool,
+    pub(crate) timeline_provider_switches: bool,
 }
 
 /// One `agent.timeline.set_subscription` owned by a source.
@@ -337,6 +345,10 @@ impl SessionContext {
         self.delivery_capabilities().background_agents
     }
 
+    pub(crate) fn supports_plugin_binary_payloads(&self) -> bool {
+        self.delivery_capabilities().plugin_binary_payloads
+    }
+
     pub(crate) fn supports_agent_active_turn_behaviors(&self) -> bool {
         self.delivery_capabilities().agent_active_turn_behaviors
     }
@@ -383,6 +395,16 @@ impl SessionContext {
     /// sources with `timeline_rewind_operations`.
     pub(crate) fn applies_timeline_rewinds(&self) -> bool {
         self.delivery_capabilities().timeline_rewind_operations
+    }
+
+    pub(crate) fn supports_timeline_item(&self, kind: &str) -> bool {
+        let caps = self.delivery_capabilities();
+        match kind {
+            "notification" => caps.timeline_notifications,
+            "plugin" => caps.plugin_timeline_items,
+            "provider_switch" => caps.timeline_provider_switches,
+            _ => true,
+        }
     }
 
     /// Upstream `CLIENT_CAPS.reasoningMergeEnum`: without it `reasoning_merge`
@@ -747,7 +769,7 @@ fn required_permission_for_inbound(
     message: &SessionInboundMessage,
 ) -> InboundPermissionRequirement {
     match message {
-        SessionInboundMessage::Ping { .. } => {
+        SessionInboundMessage::GetDaemonConfig(_) | SessionInboundMessage::Ping { .. } => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
         SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
@@ -780,6 +802,8 @@ fn required_permission_for_inbound(
         }
         SessionInboundMessage::AgentQueueSync(_)
         | SessionInboundMessage::AgentForkContext { .. }
+        | SessionInboundMessage::AgentTimelineSearch(_)
+        | SessionInboundMessage::AgentTimelineListPrompts(_)
         | SessionInboundMessage::ListProviderSubagents { .. }
         | SessionInboundMessage::FetchProviderSubagentTimeline { .. }
         | SessionInboundMessage::ListBackgroundWork { .. }
@@ -797,11 +821,20 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AgentPermissionResponse { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
-        SessionInboundMessage::WorkspaceCreate(_) => {
+        SessionInboundMessage::OpenProject(_)
+        | SessionInboundMessage::ProjectAdd(_)
+        | SessionInboundMessage::ProjectCreateDirectory(_)
+        | SessionInboundMessage::ProjectGithubClone(_)
+        | SessionInboundMessage::CreatePaseoWorktree(_)
+        | SessionInboundMessage::PaseoWorktreeArchive(_)
+        | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
         SessionInboundMessage::RestartServer { .. }
         | SessionInboundMessage::DaemonUpdate { .. }
+        | SessionInboundMessage::SetDaemonConfig(_)
+        | SessionInboundMessage::PluginRegistryList(_)
+        | SessionInboundMessage::PluginRegistryGet(_)
         | SessionInboundMessage::PluginCatalogGet(_)
         | SessionInboundMessage::PluginList(_)
         | SessionInboundMessage::PluginLogsGet(_)
@@ -816,7 +849,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginRemove(_) => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::WorkspaceTitleSet { .. }
+        SessionInboundMessage::WorkspaceRecoveryRestore(_)
+        | SessionInboundMessage::WorkspaceTitleSet { .. }
         | SessionInboundMessage::ArchiveWorkspace { .. }
         | SessionInboundMessage::WorkspaceArchiveUndo { .. } => {
             InboundPermissionRequirement::Any(&[
@@ -834,14 +868,26 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspacePinSet { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::ProjectList { .. } => {
+        SessionInboundMessage::ProjectList { .. }
+        | SessionInboundMessage::WorkspaceRecoveryInspect(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ProviderUsageList { .. }
+        SessionInboundMessage::Diagnostics { .. }
+        | SessionInboundMessage::ProviderUsageList { .. }
         | SessionInboundMessage::UsageListReports(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::DirectorySuggestions(_)
+        SessionInboundMessage::ValidateBranch(_)
+        | SessionInboundMessage::BranchSuggestions(_)
+        | SessionInboundMessage::DirectorySuggestions(_)
+        | SessionInboundMessage::ProjectSuggestions(_)
+        | SessionInboundMessage::WorkspaceGithubSearchRepositories(_)
+        | SessionInboundMessage::ReadProjectConfig(_)
+        | SessionInboundMessage::WorkspaceSetupStatus(_)
+        | SessionInboundMessage::WorkspaceSetupSubscribe(_)
+        | SessionInboundMessage::WorkspaceScriptList(_)
+        | SessionInboundMessage::PaseoWorktreeList(_)
+        | SessionInboundMessage::WorkspaceArchiveList(_)
         | SessionInboundMessage::FileExplorer(_)
         | SessionInboundMessage::CreationSubscribe(_)
         | SessionInboundMessage::ProjectIconGet(_)
@@ -856,7 +902,12 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
-        SessionInboundMessage::CheckoutCommit(_)
+        SessionInboundMessage::WriteProjectConfig(_)
+        | SessionInboundMessage::WorkspaceSetupRun(_)
+        | SessionInboundMessage::WorkspaceScriptStart(_)
+        | SessionInboundMessage::WorkspaceScriptStop(_)
+        | SessionInboundMessage::StartWorkspaceScript(_)
+        | SessionInboundMessage::CheckoutCommit(_)
         | SessionInboundMessage::CheckoutSwitchBranch(_)
         | SessionInboundMessage::StashSave(_)
         | SessionInboundMessage::StashPop(_)
@@ -907,6 +958,31 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SubscriptionRelease { .. } => "subscription.release.request",
         SessionInboundMessage::LegacyAgentCreate(_) => "create_agent_request",
         SessionInboundMessage::AgentCreate(_) => "agent.create.request",
+        SessionInboundMessage::ValidateBranch(_) => "validate_branch_request",
+        SessionInboundMessage::BranchSuggestions(_) => "branch_suggestions_request",
+        SessionInboundMessage::ProjectSuggestions(_) => "project.suggestions.request",
+        SessionInboundMessage::OpenProject(_) => "open_project_request",
+        SessionInboundMessage::ProjectAdd(_) => "project.add.request",
+        SessionInboundMessage::ProjectCreateDirectory(_) => "project.create_directory.request",
+        SessionInboundMessage::WorkspaceGithubSearchRepositories(_) => {
+            "workspace.github.search_repositories.request"
+        }
+        SessionInboundMessage::ProjectGithubClone(_) => "project.github.clone.request",
+        SessionInboundMessage::ReadProjectConfig(_) => "read_project_config_request",
+        SessionInboundMessage::WriteProjectConfig(_) => "write_project_config_request",
+        SessionInboundMessage::WorkspaceSetupStatus(_) => "workspace_setup_status_request",
+        SessionInboundMessage::WorkspaceSetupSubscribe(_) => "workspace.setup.subscribe.request",
+        SessionInboundMessage::WorkspaceSetupRun(_) => "workspace.setup.run.request",
+        SessionInboundMessage::WorkspaceScriptList(_) => "workspace.script.list.request",
+        SessionInboundMessage::WorkspaceScriptStart(_) => "workspace.script.start.request",
+        SessionInboundMessage::WorkspaceScriptStop(_) => "workspace.script.stop.request",
+        SessionInboundMessage::StartWorkspaceScript(_) => "start_workspace_script_request",
+        SessionInboundMessage::PaseoWorktreeList(_) => "paseo_worktree_list_request",
+        SessionInboundMessage::CreatePaseoWorktree(_) => "create_paseo_worktree_request",
+        SessionInboundMessage::PaseoWorktreeArchive(_) => "paseo_worktree_archive_request",
+        SessionInboundMessage::WorkspaceArchiveList(_) => "workspace.archive.list.request",
+        SessionInboundMessage::WorkspaceRecoveryInspect(_) => "workspace.recovery.inspect.request",
+        SessionInboundMessage::WorkspaceRecoveryRestore(_) => "workspace.recovery.restore.request",
         SessionInboundMessage::WorkspaceCreate(_) => "workspace.create.request",
         SessionInboundMessage::FetchAgentHistory(_) => "fetch_agent_history_request",
         SessionInboundMessage::FetchAgents(_) => "fetch_agents_request",
@@ -952,8 +1028,14 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SessionEventsSetSubscription(_) => {
             "session.events.set_subscription.request"
         }
+        SessionInboundMessage::AgentTimelineSearch(_) => "agent.timeline.search.request",
+        SessionInboundMessage::AgentTimelineListPrompts(_) => "agent.timeline.list_prompts.request",
         SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
         SessionInboundMessage::WaitForFinish(_) => "wait_for_finish_request",
+        SessionInboundMessage::GetDaemonConfig(_) => "get_daemon_config_request",
+        SessionInboundMessage::SetDaemonConfig(_) => "set_daemon_config_request",
+        SessionInboundMessage::PluginRegistryList(_) => "plugin.registry.list.request",
+        SessionInboundMessage::PluginRegistryGet(_) => "plugin.registry.get.request",
         SessionInboundMessage::PluginCatalogGet(_) => "plugin.catalog.get.request",
         SessionInboundMessage::PluginList(_) => "plugin.list.request",
         SessionInboundMessage::PluginLogsGet(_) => "plugin.logs.get.request",
@@ -1031,6 +1113,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         }
         SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
         SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
+        SessionInboundMessage::Diagnostics { .. } => "diagnostics.request",
         SessionInboundMessage::DirectorySuggestions(_) => "directory_suggestions_request",
         SessionInboundMessage::ListCommands(_) => "list_commands_request",
         SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
@@ -1076,8 +1159,16 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::SessionEventsSetSubscription(payload) => {
             Some(payload.request_id.as_str())
         }
+        SessionInboundMessage::AgentTimelineSearch(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::AgentTimelineListPrompts(payload) => {
+            Some(payload.request_id.as_str())
+        }
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::WaitForFinish(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::GetDaemonConfig(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::SetDaemonConfig(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginRegistryList(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginRegistryGet(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginCatalogGet(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginList(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginLogsGet(payload) => Some(payload.request_id.as_str()),
@@ -1300,6 +1391,138 @@ pub(crate) async fn dispatch(
                 )
                 .await;
         }
+        SessionInboundMessage::ValidateBranch(payload) => {
+            services
+                .workspace
+                .handle_validate_branch(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::BranchSuggestions(payload) => {
+            services
+                .workspace
+                .handle_branch_suggestions(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::ProjectSuggestions(payload) => {
+            services
+                .workspace
+                .handle_project_suggestions(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::OpenProject(payload) => {
+            services.workspace.handle_open_project(&ctx, *payload).await;
+        }
+        SessionInboundMessage::ProjectAdd(payload) => {
+            services.workspace.handle_project_add(&ctx, *payload).await;
+        }
+        SessionInboundMessage::ProjectCreateDirectory(payload) => {
+            services
+                .workspace
+                .handle_project_create_directory(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceGithubSearchRepositories(payload) => {
+            services
+                .workspace
+                .handle_workspace_github_search_repositories(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::ProjectGithubClone(payload) => {
+            services
+                .workspace
+                .handle_project_github_clone(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::ReadProjectConfig(payload) => {
+            services
+                .workspace
+                .handle_read_project_config(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WriteProjectConfig(payload) => {
+            services
+                .workspace
+                .handle_write_project_config(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceSetupStatus(payload) => {
+            services
+                .workspace
+                .handle_workspace_setup_status(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceSetupSubscribe(payload) => {
+            services
+                .workspace
+                .handle_workspace_setup_subscribe(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceSetupRun(payload) => {
+            services
+                .workspace
+                .handle_workspace_setup_run(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceScriptList(payload) => {
+            services
+                .workspace
+                .handle_workspace_script_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceScriptStart(payload) => {
+            services
+                .workspace
+                .handle_workspace_script_start(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceScriptStop(payload) => {
+            services
+                .workspace
+                .handle_workspace_script_stop(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::StartWorkspaceScript(payload) => {
+            services
+                .workspace
+                .handle_start_workspace_script(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::PaseoWorktreeList(payload) => {
+            services
+                .workspace
+                .handle_paseo_worktree_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::CreatePaseoWorktree(payload) => {
+            services
+                .workspace
+                .handle_create_paseo_worktree(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::PaseoWorktreeArchive(payload) => {
+            services
+                .workspace
+                .handle_paseo_worktree_archive(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceArchiveList(payload) => {
+            services
+                .workspace
+                .handle_workspace_archive_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceRecoveryInspect(payload) => {
+            services
+                .workspace
+                .handle_workspace_recovery_inspect(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceRecoveryRestore(payload) => {
+            services
+                .workspace
+                .handle_workspace_recovery_restore(&ctx, *payload)
+                .await;
+        }
         SessionInboundMessage::WorkspaceCreate(payload) => {
             services
                 .workspace
@@ -1331,6 +1554,46 @@ pub(crate) async fn dispatch(
             services
                 .workspace
                 .handle(&ctx, WorkspaceRequest::Fetch(payload))
+                .await;
+        }
+        SessionInboundMessage::GetDaemonConfig(payload) => {
+            services
+                .plugin
+                .handle(&ctx, PluginRequest::DaemonConfig(payload.request_id, None))
+                .await;
+        }
+        SessionInboundMessage::SetDaemonConfig(payload) => {
+            let _config = services.config_gate.read().await;
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::DaemonConfig(payload.request_id, Some(payload.config)),
+                )
+                .await;
+        }
+        SessionInboundMessage::PluginRegistryList(payload) => {
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::UnsupportedRegistry(
+                        "plugin.registry.list.request",
+                        payload.request_id,
+                    ),
+                )
+                .await;
+        }
+        SessionInboundMessage::PluginRegistryGet(payload) => {
+            services
+                .plugin
+                .handle(
+                    &ctx,
+                    PluginRequest::UnsupportedRegistry(
+                        "plugin.registry.get.request",
+                        payload.request_id,
+                    ),
+                )
                 .await;
         }
         SessionInboundMessage::PluginCatalogGet(payload) => {
@@ -1433,6 +1696,18 @@ pub(crate) async fn dispatch(
                     .reset_status_fingerprints(ctx.connection_id());
                 services.workspace.kick_observer();
             }
+        }
+        SessionInboundMessage::AgentTimelineSearch(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SearchTimeline(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentTimelineListPrompts(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::ListTimelinePrompts(payload))
+                .await;
         }
         SessionInboundMessage::FetchAgentTimeline(payload) => {
             services
@@ -1960,28 +2235,20 @@ pub(crate) async fn dispatch(
                 .handle(&ctx, AgentRequest::ListModes(payload))
                 .await;
         }
+        SessionInboundMessage::Diagnostics { request_id } => {
+            let diagnostic = services.diagnostics().await;
+            ctx.send_session(SessionOutboundMessage::DiagnosticsResponse {
+                payload: Box::new(paseo_protocol::DiagnosticsResponsePayload {
+                    request_id,
+                    diagnostic,
+                    extra: Default::default(),
+                }),
+            })
+            .await;
+        }
         SessionInboundMessage::DirectorySuggestions(request) => {
-            let home = services.paseo_home.clone();
-            let request_id = request.request_id.clone();
-            let search = tokio::task::spawn_blocking(move || {
-                crate::suggestions::suggestions(*request, &home)
-            });
-            // The worker checks its own deadline between entries. Also bound the
-            // response time if a filesystem call or Git itself stalls.
             let payload =
-                match tokio::time::timeout(std::time::Duration::from_secs(5), search).await {
-                    Ok(Ok(response)) => response,
-                    failure => paseo_protocol::DirectorySuggestionsResponse {
-                        request_id,
-                        entries: vec![],
-                        directories: vec![],
-                        error: failure
-                            .ok()
-                            .and_then(Result::err)
-                            .map(|e| e.to_string())
-                            .into(),
-                    },
-                };
+                crate::services::suggestions::handle(services.paseo_home.clone(), *request).await;
             ctx.send_session(SessionOutboundMessage::DirectorySuggestionsResponse {
                 payload: Box::new(payload),
             })

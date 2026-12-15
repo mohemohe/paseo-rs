@@ -4,14 +4,15 @@ use crate::types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
     CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCompletion,
     PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
-    PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent, RpcInvocation,
-    SharedStateHandle, WorkspacePanelContribution, emit_event, replace_contributions,
+    PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent, RpcEventSink, RpcInvocation,
+    RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle,
+    WorkspacePanelContribution, emit_event, replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::builtins::proxy::Proxy;
 use boa_engine::module::{Module, SyntheticModule, SyntheticModuleInitializer};
-use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise};
+use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise, JsUint8Array};
 use boa_engine::object::{FunctionObjectBuilder, JsObject, ObjectInitializer};
 use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
@@ -33,6 +34,7 @@ static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub(crate) const HOST_PLUGIN: &str = "@getpaseo/plugin";
 pub(crate) const HOST_PLUGIN_CLIENT: &str = "@getpaseo/plugin/client";
 pub(crate) const HOST_PLUGIN_CLIENT_UI: &str = "@getpaseo/plugin/client/ui";
+pub(crate) const HOST_PLUGIN_CLIENT_REACT_NATIVE: &str = "@getpaseo/plugin/client/react-native";
 pub(crate) const HOST_REACT: &str = "react";
 pub(crate) const HOST_REACT_JSX_RUNTIME: &str = "react/jsx-runtime";
 pub(crate) const HOST_PASEO_JSX_RUNTIME: &str = "@paseo/plugin-jsx/jsx-runtime";
@@ -47,12 +49,24 @@ struct ZodSchemaData {
 
 #[derive(Clone, Trace, Finalize)]
 enum ZodSchemaKind {
+    Default(
+        JsObject,
+        JsValue,
+        #[unsafe_ignore_trace] Option<serde_json::Value>,
+    ),
+    Optional(JsObject),
+    Nullable(JsObject),
+    Boolean,
+    Integer,
+    Null,
     Number,
     String,
     Url,
     Array(JsObject),
-    Optional(JsObject),
-    Default(JsObject, #[unsafe_ignore_trace] serde_json::Value),
+    Unknown,
+    Void,
+    Uint8Array,
+    Union(Vec<JsObject>),
     Object(BTreeMap<String, JsObject>),
 }
 
@@ -69,6 +83,7 @@ struct AbortSignalData {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegistrationKind {
     WorkspacePanel,
+    SettingsScreen,
     CommandCenterItem,
     AttachmentSource,
     ComposerPill,
@@ -79,9 +94,9 @@ pub(crate) struct Registration {
     pub source: JsObject,
 }
 
-pub(crate) struct WorkspacePanelRegistration {
+pub(crate) struct ComponentRegistration<M> {
     pub registration_id: u64,
-    pub metadata: WorkspacePanelContribution,
+    pub metadata: M,
     pub component: JsFunction,
 }
 
@@ -104,12 +119,15 @@ pub(crate) enum PendingOperation {
         method: String,
     },
     Agents(AgentsOperation),
+    Subscription(SubscriptionOperation),
+    Releasing(Option<(JsPromise, ResolvingFunctions)>),
 }
 
 impl PendingOperation {
     fn abort_signal(&self) -> Option<u64> {
         match self {
-            Self::Rpc { .. } => None,
+            Self::Rpc { .. } | Self::Releasing(_) => None,
+            Self::Subscription(operation) => operation.abort_signal,
             Self::Agents(operation) => operation.abort_signal,
         }
     }
@@ -141,15 +159,19 @@ pub(crate) enum HookSlot {
     Callback { value: JsValue, deps: Vec<JsValue> },
     Workspace { value: JsValue },
     Mutation(MutationSlot),
+    Subscription(SubscriptionSlot),
+    Settings { id: String, state: JsObject },
 }
 
 pub(crate) struct ComponentInstance {
     pub id: u64,
+    pub registration_id: u64,
     pub panel_id: String,
     pub component: JsFunction,
     pub input: PanelRenderInput,
     pub revision: u64,
     pub hook_slots: Vec<HookSlot>,
+    pub retained_handlers: BTreeSet<u64>,
     pub event_handlers: BTreeMap<u64, JsFunction>,
     pub last_tree: Option<crate::types::NeutralUiTree>,
 }
@@ -172,7 +194,8 @@ pub(crate) struct PluginClientHostState {
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
     pub registrations: BTreeMap<u64, Registration>,
-    pub workspace_panels: BTreeMap<String, WorkspacePanelRegistration>,
+    pub workspace_panels: BTreeMap<String, ComponentRegistration<WorkspacePanelContribution>>,
+    pub settings_screens: BTreeMap<u64, ComponentRegistration<SettingsScreenContribution>>,
     pub command_center_items: BTreeMap<String, CommandCenterRegistration>,
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
@@ -204,6 +227,7 @@ impl PluginClientHostState {
             cleanup_invoked: false,
             registrations: BTreeMap::new(),
             workspace_panels: BTreeMap::new(),
+            settings_screens: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
@@ -240,6 +264,11 @@ impl PluginClientHostState {
 
     pub fn contribution_snapshot(&self) -> PluginContributions {
         PluginContributions {
+            settings_screens: self
+                .settings_screens
+                .values()
+                .map(|screen| screen.metadata.clone())
+                .collect(),
             workspace_panels: self
                 .workspace_panels
                 .values()
@@ -263,9 +292,17 @@ impl PluginClientHostState {
         replace_contributions(&self.shared, self.contribution_snapshot());
     }
 
+    pub fn unmount_instance(&mut self, id: u64) {
+        self.dirty_instances.remove(&id);
+        if let Some(instance) = self.instances.remove(&id) {
+            cancel_removed_subscriptions(&instance.hook_slots, &[], self);
+        }
+    }
+
     pub fn rollback_contributions(&mut self) {
         self.registrations.clear();
         self.workspace_panels.clear();
+        self.settings_screens.clear();
         self.command_center_items.clear();
         self.attachment_sources.clear();
         self.composer_pills.clear();
@@ -1197,25 +1234,35 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
     match specifier {
         HOST_PLUGIN => Ok(create_synthetic_module(
             specifier,
-            &["defineRpc", "defineAttachmentSource"],
+            &[
+                "defineRpc",
+                "defineAttachmentSource",
+                "defineSubscription",
+                "defineSettings",
+                "settingsRpc",
+            ],
             init_plugin_module,
             context,
         )),
-        HOST_ZOD => Ok(create_synthetic_module(
-            specifier,
-            &["z", "object", "array", "number", "string", "default"],
-            init_zod_module,
-            context,
-        )),
+        HOST_ZOD => {
+            let mut names = vec!["z", "default"];
+            names.extend(ZOD_EXPORTS.iter().map(|(name, _)| *name));
+            Ok(create_synthetic_module(
+                specifier,
+                &names,
+                init_zod_module,
+                context,
+            ))
+        }
         HOST_PLUGIN_CLIENT => Ok(create_synthetic_module(
             specifier,
-            &["useWorkspace", "useRpc"],
+            &["useWorkspace", "useRpc", "useSubscription", "useSettings"],
             init_client_module,
             context,
         )),
-        HOST_PLUGIN_CLIENT_UI => Ok(create_synthetic_module(
+        HOST_PLUGIN_CLIENT_UI | HOST_PLUGIN_CLIENT_REACT_NATIVE => Ok(create_synthetic_module(
             specifier,
-            &["Markdown", "ExternalLink"],
+            CLIENT_UI_COMPONENTS,
             init_client_ui_module,
             context,
         )),
@@ -1233,7 +1280,14 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         )),
         HOST_REACT_NATIVE => Ok(create_synthetic_module(
             specifier,
-            &["View", "Text", "Pressable"],
+            &[
+                "View",
+                "Text",
+                "Pressable",
+                "ScrollView",
+                "ActivityIndicator",
+                "StyleSheet",
+            ],
             init_react_native_module,
             context,
         )),
@@ -1249,19 +1303,20 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
     }
 }
 
+pub(crate) const CLIENT_REQUIRE_HOSTS: &[&str] = &[
+    HOST_PLUGIN,
+    HOST_PLUGIN_CLIENT,
+    HOST_PLUGIN_CLIENT_UI,
+    HOST_PLUGIN_CLIENT_REACT_NATIVE,
+    HOST_REACT,
+    HOST_REACT_JSX_RUNTIME,
+    HOST_REACT_NATIVE,
+    HOST_REACT_QUERY,
+    HOST_ZOD,
+];
+
 pub(crate) fn is_implemented_host(specifier: &str) -> bool {
-    matches!(
-        specifier,
-        HOST_PLUGIN
-            | HOST_PLUGIN_CLIENT
-            | HOST_PLUGIN_CLIENT_UI
-            | HOST_REACT
-            | HOST_REACT_JSX_RUNTIME
-            | HOST_PASEO_JSX_RUNTIME
-            | HOST_REACT_NATIVE
-            | HOST_REACT_QUERY
-            | HOST_ZOD
-    )
+    specifier == HOST_PASEO_JSX_RUNTIME || CLIENT_REQUIRE_HOSTS.contains(&specifier)
 }
 
 fn create_synthetic_module(
@@ -1293,14 +1348,203 @@ fn init_plugin_module(module: &SyntheticModule, context: &mut Context) -> JsResu
     })
     .to_js_function(context.realm());
     module.set_export(&js_string!("defineAttachmentSource"), define_source.into())?;
-    module.set_export(&js_string!("defineRpc"), define_rpc.into())?;
+    module.set_export(&js_string!("defineRpc"), define_rpc.clone().into())?;
+    module.set_export(&js_string!("defineSubscription"), define_rpc.into())?;
+    module.set_export(
+        &js_string!("defineSettings"),
+        context.eval(boa_engine::Source::from_bytes(DEFINE_SETTINGS))?,
+    )?;
+    let unsupported = NativeFunction::from_copy_closure(|_, _, _| {
+        Err(type_error("settingsRpc is unavailable on this daemon"))
+    });
+    module.set_export(
+        &js_string!("settingsRpc"),
+        unsupported.to_js_function(context.realm()).into(),
+    )?;
     Ok(())
 }
 
+const DEFINE_SETTINGS: &str = r#"(definition => {
+    if (typeof definition.id !== "string" || !/^[a-z][a-z0-9_-]*$/.test(definition.id))
+        throw new Error("Invalid settings ID");
+    if (definition.scope !== "host" && definition.scope !== "device")
+        throw new Error("Invalid settings scope");
+    if (!Number.isSafeInteger(definition.version) || definition.version < 1)
+        throw new Error("Invalid settings version");
+    return definition;
+})"#;
+
+// Keep the device hook's JS state in a per-instance hook slot. The
+// only bridge to preferences is the host bound to this plugin installation.
+const DEVICE_SETTINGS_HOOK: &str = r#"((defineSettings, useDeviceState, storage) => definition => {
+    const { id, scope, version, schema } = defineSettings(definition);
+    if (scope !== "device") throw new Error("settingsRpc is unavailable on this daemon");
+    const state = useDeviceState(id);
+    const read = () => storage(id, "read");
+    const revisionOf = raw => raw === undefined ? "missing" : JSON.stringify(raw);
+    let revision;
+    function persist(values, expected) {
+        const parsed = schema.parse(values);
+        if (revisionOf(read()) !== expected)
+            throw new Error("Settings changed. Reload before saving.");
+        storage(id, "write", { version, values: parsed });
+        return parsed;
+    }
+    async function save(values, expected) {
+        try {
+            persist(values, expected);
+            state.saveError = null;
+            return true;
+        } catch (error) {
+            state.saveError = String(error);
+            return false;
+        } finally {
+            storage(id, "refresh");
+        }
+    }
+    const actions = {
+        saving: false, saveError: state.saveError ?? null, save,
+        reset: () => save({}, revision),
+        reload: async () => { state.saveError = state.migration = null; storage(id, "refresh"); },
+    };
+    try {
+        const raw = read();
+        revision = revisionOf(raw);
+        if (raw !== undefined && (!Number.isSafeInteger(raw?.version) || raw.version < 1 ||
+                                  raw.values === undefined))
+            throw new Error("Invalid saved settings");
+        if (raw?.version > version)
+            throw new Error("Update this plugin to read its newer settings");
+        if (raw?.version < version) {
+            if (!definition.migrate)
+                throw new Error("This plugin has no migration for its saved settings");
+            if (state.migration?.revision === revision && state.migration.version === version) {
+                if (state.migration.error) throw state.migration.error;
+                return { ...actions, status: "loading" };
+            }
+            const migrated = definition.migrate(raw.values, raw.version);
+            if (typeof migrated?.then === "function") {
+                const pending = state.migration = { revision, version };
+                Promise.resolve(migrated)
+                    .then(values => persist(values, revision))
+                    .catch(error => { pending.error = String(error) || "Settings migration failed"; })
+                    .finally(() => storage(id, "refresh"));
+                return { ...actions, status: "loading" };
+            }
+            const values = persist(migrated, revision);
+            revision = revisionOf(read());
+            return { ...actions, status: "ready", revision, values };
+        }
+        const values = schema.parse(raw === undefined ? {} : raw.values);
+        return { ...actions, status: "ready", revision, values };
+    } catch (error) {
+        return { ...actions, status: revision === undefined ? "error" : "invalid",
+                 revision, error: String(error) };
+    }
+})"#;
+
+fn settings_id(args: &[JsValue]) -> JsResult<String> {
+    args.first()
+        .and_then(JsValue::as_string)
+        .map(|id| id.to_std_string_escaped())
+        .ok_or_else(|| type_error("Invalid settings ID"))
+}
+
+fn use_device_state(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = settings_id(args)?;
+    let (instance_id, index) = next_hook(context)?;
+    let handle = HostStateHandle::get(context)?;
+    let mut host = handle.0.borrow_mut();
+    let slots = &mut host
+        .instances
+        .get_mut(&instance_id)
+        .ok_or_else(|| type_error("component instance is unavailable"))?
+        .hook_slots;
+    if let Some(HookSlot::Settings { id: old, state }) = slots.get(index)
+        && old == &id
+    {
+        return Ok(state.clone().into());
+    }
+    let state = ObjectInitializer::new(context).build();
+    let slot = HookSlot::Settings {
+        id,
+        state: state.clone(),
+    };
+    if index == slots.len() {
+        slots.push(slot);
+    } else {
+        slots[index] = slot;
+    }
+    Ok(state.into())
+}
+
+fn device_settings_storage(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let id = settings_id(args)?;
+    let state = HostStateHandle::get(context)?;
+    let host = state.0.borrow().host.clone();
+    let operation = args
+        .get(1)
+        .and_then(JsValue::as_string)
+        .map(|op| op.to_std_string_escaped());
+    match operation.as_deref() {
+        Some("read") => match host.read_device_settings(&id).map_err(type_error)? {
+            Some(value) => JsValue::from_json(&value, context),
+            None => Ok(JsValue::undefined()),
+        },
+        Some("write") => {
+            let json = args
+                .get(2)
+                .ok_or_else(|| type_error("Missing settings document"))?
+                .to_json(context)?
+                .ok_or_else(|| type_error("Settings are not JSON-compatible"))?;
+            host.write_device_settings(&id, json).map_err(type_error)?;
+            Ok(JsValue::undefined())
+        }
+        Some("refresh") => {
+            let mut state = state.0.borrow_mut();
+            let PluginClientHostState {
+                instances,
+                dirty_instances,
+                ..
+            } = &mut *state;
+            for instance in instances.values() {
+                if instance
+                    .hook_slots
+                    .iter()
+                    .any(|slot| matches!(slot, HookSlot::Settings { id: key, .. } if key == &id))
+                {
+                    dirty_instances.insert(instance.id);
+                }
+            }
+            Ok(JsValue::undefined())
+        }
+        _ => Err(type_error("Invalid settings operation")),
+    }
+}
+
 fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
+    let factory = context.eval(boa_engine::Source::from_bytes(DEVICE_SETTINGS_HOOK))?;
+    let define = context.eval(boa_engine::Source::from_bytes(DEFINE_SETTINGS))?;
+    let state = NativeFunction::from_copy_closure(use_device_state).to_js_function(context.realm());
+    let storage =
+        NativeFunction::from_copy_closure(device_settings_storage).to_js_function(context.realm());
+    let hook = factory
+        .as_callable()
+        .ok_or_else(|| type_error("invalid settings hook"))?
+        .call(
+            &JsValue::undefined(),
+            &[define, state.into(), storage.into()],
+            context,
+        )?;
+    module.set_export(&js_string!("useSettings"), hook)?;
     for (name, function) in [
         ("useWorkspace", use_workspace as NativeCallback),
         ("useRpc", use_rpc as NativeCallback),
+        ("useSubscription", use_subscription as NativeCallback),
     ] {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
         module.set_export(&JsString::from(name), function.into())?;
@@ -1308,19 +1552,40 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
     Ok(())
 }
 
+const CLIENT_UI_COMPONENTS: &[&str] = &[
+    "Markdown",
+    "ExternalLink",
+    "SettingsSection",
+    "SettingsAction",
+    "SettingsSwitch",
+];
+
 fn init_client_ui_module(module: &SyntheticModule, _context: &mut Context) -> JsResult<()> {
-    module.set_export(&js_string!("Markdown"), js_string!("Markdown").into())?;
-    module.set_export(
-        &js_string!("ExternalLink"),
-        js_string!("ExternalLink").into(),
-    )?;
+    for &name in CLIENT_UI_COMPONENTS {
+        module.set_export(&JsString::from(name), JsString::from(name).into())?;
+    }
     Ok(())
 }
 
-fn init_react_native_module(module: &SyntheticModule, _context: &mut Context) -> JsResult<()> {
-    for name in ["View", "Text", "Pressable"] {
+fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
+    for name in [
+        "View",
+        "Text",
+        "Pressable",
+        "ScrollView",
+        "ActivityIndicator",
+    ] {
         module.set_export(&JsString::from(name), JsString::from(name).into())?;
     }
+    let mut stylesheet = ObjectInitializer::new(context);
+    stylesheet.function(
+        NativeFunction::from_copy_closure(|_, args, _| {
+            Ok(args.first().cloned().unwrap_or_else(JsValue::undefined))
+        }),
+        js_string!("create"),
+        1,
+    );
+    module.set_export(&js_string!("StyleSheet"), stylesheet.build().into())?;
     Ok(())
 }
 
@@ -1359,19 +1624,29 @@ fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResul
     Ok(())
 }
 
+const ZOD_EXPORTS: &[(&str, NativeCallback)] = &[
+    ("object", z_object),
+    ("array", z_array),
+    ("number", z_number),
+    ("string", z_string),
+    ("boolean", z_boolean),
+    ("null", z_null),
+    ("void", z_void),
+    ("unknown", z_unknown),
+    ("any", z_unknown),
+    ("instanceof", z_instanceof),
+    ("union", z_union),
+];
+
 fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
-    let z = create_z_namespace(context);
-    module.set_export(&js_string!("z"), z.clone().into())?;
-    module.set_export(&js_string!("default"), z.into())?;
-    for (name, function) in [
-        ("object", z_object as NativeCallback),
-        ("array", z_array as NativeCallback),
-        ("number", z_number as NativeCallback),
-        ("string", z_string as NativeCallback),
-    ] {
+    let z = JsObject::with_object_proto(context.intrinsics());
+    for &(name, function) in ZOD_EXPORTS {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
+        z.create_data_property_or_throw(JsString::from(name), function.clone(), context)?;
         module.set_export(&JsString::from(name), function.into())?;
     }
+    module.set_export(&js_string!("z"), z.clone().into())?;
+    module.set_export(&js_string!("default"), z.into())?;
     Ok(())
 }
 
@@ -1392,34 +1667,17 @@ fn init_jsx_runtime_module(module: &SyntheticModule, context: &mut Context) -> J
 
 // ---- zod subset ---------------------------------------------------------
 
-fn create_z_namespace(context: &mut Context) -> JsObject {
-    let mut z = ObjectInitializer::new(context);
-    z.function(
-        NativeFunction::from_copy_closure(z_object),
-        js_string!("object"),
-        1,
-    );
-    z.function(
-        NativeFunction::from_copy_closure(z_array),
-        js_string!("array"),
-        1,
-    );
-    z.function(
-        NativeFunction::from_copy_closure(z_number),
-        js_string!("number"),
-        0,
-    );
-    z.function(
-        NativeFunction::from_copy_closure(z_string),
-        js_string!("string"),
-        0,
-    );
-    z.build()
-}
-
 fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
     let is_string = matches!(kind, ZodSchemaKind::String);
+    let number = matches!(kind, ZodSchemaKind::Number);
     let mut schema = ObjectInitializer::with_native_data(ZodSchemaData { kind }, context);
+    if number {
+        schema.function(
+            NativeFunction::from_copy_closure(z_int),
+            js_string!("int"),
+            0,
+        );
+    }
     if is_string {
         schema.function(
             NativeFunction::from_copy_closure(z_url),
@@ -1427,16 +1685,6 @@ fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
             0,
         );
     }
-    schema.function(
-        NativeFunction::from_copy_closure(z_optional),
-        js_string!("optional"),
-        0,
-    );
-    schema.function(
-        NativeFunction::from_copy_closure(z_default),
-        js_string!("default"),
-        1,
-    );
     schema.function(
         NativeFunction::from_copy_closure(zod_parse),
         js_string!("parse"),
@@ -1452,7 +1700,58 @@ fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
         js_string!("parseAsync"),
         1,
     );
+    schema.function(
+        NativeFunction::from_copy_closure(z_default),
+        js_string!("default"),
+        1,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_optional),
+        js_string!("optional"),
+        0,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_nullable),
+        js_string!("nullable"),
+        0,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_nullish),
+        js_string!("nullish"),
+        0,
+    );
     schema.build()
+}
+
+fn z_default(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let inner = this
+        .as_object()
+        .ok_or_else(|| type_error("expected schema"))?;
+    let fallback = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let literal = if fallback.as_callable().is_some() {
+        None
+    } else {
+        fallback.to_json(context)?
+    };
+    Ok(create_zod_schema(ZodSchemaKind::Default(inner, fallback, literal), context).into())
+}
+
+fn z_optional(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let inner = this
+        .as_object()
+        .ok_or_else(|| type_error("expected schema"))?;
+    Ok(create_zod_schema(ZodSchemaKind::Optional(inner), context).into())
+}
+
+fn z_nullable(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let inner = this
+        .as_object()
+        .ok_or_else(|| type_error("expected schema"))?;
+    Ok(create_zod_schema(ZodSchemaKind::Nullable(inner), context).into())
+}
+
+fn z_nullish(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    z_optional(&z_nullable(this, args, context)?, args, context)
 }
 
 fn z_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1492,24 +1791,6 @@ fn z_array(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     Ok(create_zod_schema(ZodSchemaKind::Array(z_schema_object(item)?), context).into())
 }
 
-fn z_optional(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Optional(z_schema_object(this)?), context).into())
-}
-
-fn z_default(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let default = args
-        .first()
-        .cloned()
-        .unwrap_or_else(JsValue::undefined)
-        .to_json(context)?
-        .ok_or_else(|| type_error("default expects a JSON value"))?;
-    Ok(create_zod_schema(
-        ZodSchemaKind::Default(z_schema_object(this)?, default),
-        context,
-    )
-    .into())
-}
-
 fn z_url(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::Url, context).into())
 }
@@ -1518,8 +1799,58 @@ fn z_number(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
     Ok(create_zod_schema(ZodSchemaKind::Number, context).into())
 }
 
+fn z_int(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Integer, context).into())
+}
+
 fn z_string(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::String, context).into())
+}
+
+fn z_boolean(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Boolean, context).into())
+}
+
+fn z_null(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Null, context).into())
+}
+
+fn z_void(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Void, context).into())
+}
+
+fn z_unknown(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Unknown, context).into())
+}
+
+fn z_instanceof(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let uint8 = context
+        .intrinsics()
+        .constructors()
+        .typed_uint8_array()
+        .constructor();
+    if args.first().and_then(JsValue::as_object).as_ref() != Some(&uint8) {
+        return Err(type_error("only z.instanceof(Uint8Array) is supported"));
+    }
+    Ok(create_zod_schema(ZodSchemaKind::Uint8Array, context).into())
+}
+
+fn z_union(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let array = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("z.union expects an array of schemas"))?;
+    let array = JsArray::from_object(array)?;
+    let mut options = Vec::new();
+    for index in 0..array.length(context)? {
+        let option = array
+            .get(index, context)?
+            .as_object()
+            .filter(|object| object.is::<ZodSchemaData>())
+            .ok_or_else(|| type_error("z.union expects an array of schemas"))?;
+        options.push(option);
+    }
+    Ok(create_zod_schema(ZodSchemaKind::Union(options), context).into())
 }
 
 fn zod_parse(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1551,17 +1882,90 @@ fn zod_parse_async(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     Ok(JsPromise::from_result(result, context)?.into())
 }
 
+// Defaults can be JS functions, so resolve them on the Boa worker before
+// validating against the serializable schema. Never mutate the caller's object.
+fn resolve_defaults(schema: &JsObject, input: JsValue, context: &mut Context) -> JsResult<JsValue> {
+    let data = schema
+        .downcast_ref::<ZodSchemaData>()
+        .ok_or_else(|| type_error("expected schema"))?;
+    match &data.kind {
+        ZodSchemaKind::Default(inner, fallback, _) => {
+            let value = if !input.is_undefined() {
+                input
+            } else if let Some(factory) = fallback.as_callable() {
+                factory.call(&JsValue::undefined(), &[], context)?
+            } else {
+                fallback.clone()
+            };
+            resolve_defaults(inner, value, context)
+        }
+        ZodSchemaKind::Nullable(inner) | ZodSchemaKind::Optional(inner) => {
+            resolve_defaults(inner, input, context)
+        }
+        ZodSchemaKind::Array(item) => {
+            let Some(source) = input.as_object().filter(|object| object.is_array()) else {
+                return Ok(input);
+            };
+            let source = JsArray::from_object(source)?;
+            let result = JsArray::new(context)?;
+            for index in 0..source.length(context)? {
+                let value = resolve_defaults(item, source.get(index, context)?, context)?;
+                result.push(value, context)?;
+            }
+            Ok(result.into())
+        }
+        ZodSchemaKind::Object(fields) => {
+            let Some(source) = input.as_object().filter(|object| !object.is_array()) else {
+                return Ok(input);
+            };
+            let result = JsObject::with_object_proto(context.intrinsics());
+            for (key, field) in fields {
+                let name = JsString::from(key.as_str());
+                let value = source.get(name.clone(), context)?;
+                let value = resolve_defaults(field, value, context)?;
+                if !value.is_undefined() {
+                    result.create_data_property_or_throw(name, value, context)?;
+                }
+            }
+            Ok(result.into())
+        }
+        ZodSchemaKind::Union(options) => {
+            for option in options {
+                if let Ok(value) = zod_parse(
+                    &option.clone().into(),
+                    std::slice::from_ref(&input),
+                    context,
+                ) {
+                    return Ok(value);
+                }
+            }
+            Ok(input)
+        }
+        _ => Ok(input),
+    }
+}
+
 fn parse_zod_input(
     this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<(JsValue, PluginSchemaShape)> {
-    let shape = schema_shape_from_value(this).map_err(type_error)?;
+    let schema = this
+        .as_object()
+        .ok_or_else(|| type_error("expected schema"))?;
+    let shape = schema_shape_from_object(&schema).map_err(type_error)?;
     let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let input = resolve_defaults(&schema, input, context)?;
+    if crate::runtime::accepts_bytes(&shape)
+        && let Some(object) = input.as_object()
+        && JsUint8Array::from_object(object).is_ok()
+    {
+        return Ok((input, shape));
+    }
     let json = input
         .to_json(context)
         .map_err(|error| type_error(format!("zod input is not JSON-compatible: {error}")))?;
-    let Some(normalized) = shape.parse(json.as_ref(), "$").map_err(type_error)? else {
+    let Some(normalized) = shape.validate_input(json.as_ref()).map_err(type_error)? else {
         return Ok((JsValue::undefined(), shape));
     };
     let normalized = JsValue::from_json(&normalized, context)
@@ -1581,6 +1985,22 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
         return Err("schema object was not created by the supported zod subset".to_owned());
     };
     match &data.kind {
+        ZodSchemaKind::Default(inner, _, None) => schema_shape_from_object(inner),
+        ZodSchemaKind::Nullable(inner) => Ok(PluginSchemaShape::Nullable {
+            inner: Box::new(schema_shape_from_object(inner)?),
+        }),
+        ZodSchemaKind::Union(options) => Ok(PluginSchemaShape::Union {
+            options: options
+                .iter()
+                .map(schema_shape_from_object)
+                .collect::<Result<_, _>>()?,
+        }),
+        ZodSchemaKind::Uint8Array => Ok(PluginSchemaShape::Uint8Array),
+        ZodSchemaKind::Unknown => Ok(PluginSchemaShape::Unknown),
+        ZodSchemaKind::Void => Ok(PluginSchemaShape::Void),
+        ZodSchemaKind::Boolean => Ok(PluginSchemaShape::Boolean),
+        ZodSchemaKind::Integer => Ok(PluginSchemaShape::Integer),
+        ZodSchemaKind::Null => Ok(PluginSchemaShape::Null),
         ZodSchemaKind::Number => Ok(PluginSchemaShape::Number),
         ZodSchemaKind::String => Ok(PluginSchemaShape::String),
         ZodSchemaKind::Url => Ok(PluginSchemaShape::Url),
@@ -1590,7 +2010,7 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
         ZodSchemaKind::Optional(inner) => Ok(PluginSchemaShape::Optional(Box::new(
             schema_shape_from_object(inner)?,
         ))),
-        ZodSchemaKind::Default(inner, value) => Ok(PluginSchemaShape::Default(
+        ZodSchemaKind::Default(inner, _, Some(value)) => Ok(PluginSchemaShape::Default(
             Box::new(schema_shape_from_object(inner)?),
             value.clone(),
         )),
@@ -1817,11 +2237,18 @@ fn abort_controller_abort(
             .collect::<Vec<_>>();
         for operation_id in operation_ids {
             if let Some(operation) = state.pending_operations.remove(&operation_id) {
+                if let PendingOperation::Subscription(mut subscription) = operation {
+                    state.host.cancel_rpc(operation_id);
+                    if let Some(ready) = subscription.ready.take() {
+                        rejections.push((ready, "Subscription released"));
+                    }
+                    continue;
+                }
                 cancellations.push(operation_id);
                 if let PendingOperation::Agents(mut agents) = operation
                     && let Some(resolvers) = agents.resolvers.take()
                 {
-                    rejections.push(resolvers);
+                    rejections.push((resolvers, "agents.list operation aborted"));
                 }
             }
         }
@@ -1830,10 +2257,8 @@ fn abort_controller_abort(
     for operation_id in cancellations {
         host.cancel_agents_list(operation_id);
     }
-    for resolvers in rejections {
-        let error: JsError = JsNativeError::typ()
-            .with_message("agents.list operation aborted")
-            .into();
+    for (resolvers, message) in rejections {
+        let error: JsError = JsNativeError::typ().with_message(message).into();
         let error = error.into_opaque(context)?;
         let _ = resolvers
             .reject
@@ -1844,7 +2269,46 @@ fn abort_controller_abort(
 
 // ---- client context and contribution registry ---------------------------
 
-pub(crate) fn create_client_context(context: &mut Context) -> JsObject {
+// Keep these registrations scoped to the client until Rune has screen routes
+// and a sidebar item renderer. Each API owns a separate id namespace.
+const INSTALL_SCREEN_REGISTRATIONS: &str = r#"
+(client, warn) => {
+    function registry(kind, api) {
+        const entries = new Map();
+        let warned = false;
+        return contribution => {
+            if (!contribution || typeof contribution !== "object")
+                throw new Error(api + " takes { id, title, Component }");
+            const id = contribution.id?.trim();
+            if (!id || !/^[a-z][a-z0-9-]*$/.test(id))
+                throw new Error("Invalid " + kind + " id: " + id);
+            if (entries.has(id)) throw new Error("Duplicate " + kind + ": " + id);
+            let title = contribution.title;
+            if (typeof title === "string") title = title.trim();
+            if (!(typeof title === "string" && title.length) &&
+                !(kind === "screen" && typeof title === "function"))
+                throw new Error("Invalid " + kind + " title: " + id);
+            const Component = contribution.Component;
+            if (typeof Component !== "function" &&
+                !(Component && typeof Component === "object" && "$$typeof" in Component))
+                throw new Error(kind + " " + id + " is not a component");
+            const entry = { id, title, Component };
+            entries.set(id, entry);
+            if (!warned) {
+                warned = true;
+                warn(api + " contributions are not displayed yet on desktop");
+            }
+            return () => {
+                if (entries.get(id) === entry) entries.delete(id);
+            };
+        };
+    }
+    client.addScreen = registry("screen", "addScreen");
+    client.addSidebarHeaderItem = registry("sidebar header item", "addSidebarHeaderItem");
+}
+"#;
+
+pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject> {
     let agents = {
         let mut agents = ObjectInitializer::new(context);
         agents.function(
@@ -1860,6 +2324,11 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsObject {
         paseo.build()
     };
     let mut client = ObjectInitializer::new(context);
+    client.function(
+        NativeFunction::from_copy_closure(add_settings_screen),
+        js_string!("addSettingsScreen"),
+        1,
+    );
     client.function(
         NativeFunction::from_copy_closure(add_workspace_panel),
         js_string!("addWorkspacePanel"),
@@ -1885,8 +2354,24 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsObject {
         js_string!("openPanel"),
         2,
     );
+    client.function(
+        NativeFunction::from_copy_closure(client_subscribe),
+        js_string!("subscribe"),
+        3,
+    );
     client.property(js_string!("paseo"), paseo, Attribute::all());
-    client.build()
+    let client = client.build();
+    let installer = context.eval(boa_engine::Source::from_bytes(INSTALL_SCREEN_REGISTRATIONS))?;
+    let warn = NativeFunction::from_copy_closure(console_error).to_js_function(context.realm());
+    installer
+        .as_callable()
+        .ok_or_else(|| type_error("invalid screen registration installer"))?
+        .call(
+            &JsValue::undefined(),
+            &[client.clone().into(), warn.into()],
+            context,
+        )?;
+    Ok(client)
 }
 
 fn registration_object(id: u64, context: &mut Context) -> JsObject {
@@ -2339,8 +2824,10 @@ fn validate_panel(
     }
     let locations_value = source.get(js_string!("locations"), context)?;
     let mut locations = Vec::new();
-    if !locations_value.is_undefined() && !locations_value.is_null() {
-        let Some(array) = locations_value.as_object() else {
+    if locations_value.is_undefined() || locations_value.is_null() {
+        locations.push("workspace".to_owned());
+    } else {
+        let Some(array) = locations_value.as_object().filter(|array| array.is_array()) else {
             return Err(type_error("workspace panel locations must be an array"));
         };
         let length = array
@@ -2464,21 +2951,70 @@ fn ensure_unique_contribution(
     id: &str,
 ) -> JsResult<()> {
     let duplicate = match kind {
-        RegistrationKind::WorkspacePanel => {
+        RegistrationKind::WorkspacePanel | RegistrationKind::CommandCenterItem => {
             state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
         }
-        RegistrationKind::CommandCenterItem => {
-            state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
+        RegistrationKind::SettingsScreen => {
+            state.settings_screens.values().any(|s| s.metadata.id == id)
         }
         RegistrationKind::AttachmentSource => {
             state.attachment_sources.values().any(|item| item.id == id)
         }
         RegistrationKind::ComposerPill => false,
     };
+    if duplicate && kind == RegistrationKind::SettingsScreen {
+        return Err(type_error(format!("Duplicate settings screen: {id}")));
+    }
     if duplicate {
         return Err(type_error(format!("Duplicate contribution ID: {id}")));
     }
     Ok(())
+}
+
+fn add_settings_screen(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addSettingsScreen expects a registration object"))?;
+    let id = required_string(&source, "id", context)?.trim().to_owned();
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid settings screen id: {id}")));
+    }
+    let title = required_string(&source, "title", context)?
+        .trim()
+        .to_owned();
+    if title.is_empty() {
+        return Err(type_error(format!("Invalid settings screen: {id}")));
+    }
+    let icon = parse_icon(&source, context)?;
+    let field = if source.has_property(js_string!("Component"), context)? {
+        "Component"
+    } else {
+        "component"
+    };
+    let component = extract_function(&source, field, context)?;
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    let kind = RegistrationKind::SettingsScreen;
+    ensure_unique_contribution(&state, kind, &id)?;
+    let registration_id = state.allocate_registration_id();
+    state.settings_screens.insert(
+        registration_id,
+        ComponentRegistration {
+            registration_id,
+            metadata: SettingsScreenContribution { id, title, icon },
+            component,
+        },
+    );
+    state
+        .registrations
+        .insert(registration_id, Registration { kind, source });
+    state.publish_contributions();
+    Ok(registration_remover(registration_id, context))
 }
 
 fn add_workspace_panel(
@@ -2501,7 +3037,7 @@ fn add_workspace_panel(
         let key = metadata.id.clone();
         state.workspace_panels.insert(
             key,
-            WorkspacePanelRegistration {
+            ComponentRegistration {
                 registration_id,
                 metadata,
                 component,
@@ -2672,31 +3208,19 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         return;
     };
     match registration.kind {
-        RegistrationKind::WorkspacePanel => {
-            let removed_panel_ids = state
+        RegistrationKind::WorkspacePanel | RegistrationKind::SettingsScreen => {
+            state
                 .workspace_panels
-                .iter()
-                .filter_map(|(panel_id, panel)| {
-                    (panel.registration_id == id).then_some(panel_id.clone())
-                })
+                .retain(|_, panel| panel.registration_id != id);
+            state.settings_screens.remove(&id);
+            let disposed_instances = state
+                .instances
+                .values()
+                .filter(|instance| instance.registration_id == id)
+                .map(|instance| instance.id)
                 .collect::<Vec<_>>();
-            for panel_id in &removed_panel_ids {
-                state.workspace_panels.remove(panel_id);
-            }
-            if !removed_panel_ids.is_empty() {
-                let disposed_instances = state
-                    .instances
-                    .iter()
-                    .filter_map(|(instance_id, instance)| {
-                        removed_panel_ids
-                            .contains(&instance.panel_id)
-                            .then_some(*instance_id)
-                    })
-                    .collect::<Vec<_>>();
-                for instance_id in disposed_instances {
-                    state.instances.remove(&instance_id);
-                    state.dirty_instances.remove(&instance_id);
-                }
+            for instance_id in disposed_instances {
+                state.unmount_instance(instance_id);
             }
         }
         RegistrationKind::CommandCenterItem => {
@@ -2816,6 +3340,9 @@ fn registration_update(
         RegistrationKind::AttachmentSource => {
             return Err(type_error("attachment sources do not support updates"));
         }
+        RegistrationKind::SettingsScreen => {
+            return Err(type_error("settings screens only support removal"));
+        }
         RegistrationKind::WorkspacePanel => {
             let (metadata, component) = validate_panel(&candidate, context)?;
             let mut state = state.0.borrow_mut();
@@ -2901,16 +3428,20 @@ pub(crate) fn client_open_panel(
         .and_then(|value| value.as_string())
         .map(|value| value.to_std_string_escaped())
         .ok_or_else(|| type_error("openPanel requires a panel id string"))?;
-    let workspace_id = args
-        .get(1)
-        .and_then(|value| value.as_object())
-        .and_then(|options| {
-            options
-                .get(js_string!("workspaceId"), context)
-                .ok()
-                .and_then(|value| value.as_string())
-                .map(|value| value.to_std_string_escaped())
-        });
+    let mut option = |name: &str| -> JsResult<Option<String>> {
+        let Some(options) = args.get(1).and_then(|value| value.as_object()) else {
+            return Ok(None);
+        };
+        Ok(options
+            .get(js_string!(name), context)?
+            .as_string()
+            .map(|value| value.to_std_string_escaped().trim().to_owned())
+            .filter(|value| !value.is_empty()))
+    };
+    let workspace_id = option("workspaceId")?;
+    let agent_id = option("agentId")?;
+    let location =
+        option("location")?.filter(|value| matches!(value.as_str(), "workspace" | "explorer"));
     let state = HostStateHandle::get(context)?;
     let (known, shared) = {
         let state = state.0.borrow();
@@ -2920,11 +3451,14 @@ pub(crate) fn client_open_panel(
         )
     };
     if !known {
-        return Err(type_error(format!("unknown workspace panel {panel_id:?}")));
+        eprintln!("Ignoring openPanel for unknown workspace panel {panel_id:?}");
+        return Ok(JsValue::undefined());
     }
     emit_event(
         &shared,
         PluginUiEvent::OpenPanelRequested {
+            agent_id,
+            location,
             panel_id,
             workspace_id,
         },
@@ -3354,7 +3888,7 @@ fn use_workspace(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     let matches_workspace = requested_workspace_id
         .as_deref()
         .is_none_or(|workspace_id| workspace_id == input.workspace_id.as_str());
-    let selected = if !matches_workspace {
+    let selected = if input.workspace_id.is_empty() || !matches_workspace {
         JsValue::null()
     } else {
         let mut workspace = ObjectInitializer::new(context);
@@ -3455,9 +3989,10 @@ fn call_rpc_contract(
     let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
     let input_json = input
         .to_json(context)
-        .map_err(|error| type_error(format!("RPC input is not JSON-compatible: {error}")))?
-        .ok_or_else(|| type_error("RPC input must not be undefined"))?;
-    let input_json = input_schema.validate(&input_json).map_err(type_error)?;
+        .map_err(|error| type_error(format!("RPC input is not JSON-compatible: {error}")))?;
+    let input_json = input_schema
+        .validate_input(input_json.as_ref())
+        .map_err(type_error)?;
     let (promise, resolvers) = JsPromise::new_pending(context);
     let state = HostStateHandle::get(context)?;
     let (operation_id, host, commands) = {
@@ -3483,7 +4018,7 @@ fn call_rpc_contract(
             result,
         });
     });
-    host.invoke_rpc(
+    host.invoke_rpc_output(
         RpcInvocation {
             operation_id,
             method: name,
@@ -3797,4 +4332,401 @@ pub(crate) fn own_string_keys(
 
 pub(crate) fn type_error(message: impl Into<String>) -> JsError {
     JsNativeError::typ().with_message(message.into()).into()
+}
+
+// Subscription hooks retain their last status after the transport closes. Keeping the
+// callback in the slot means rerenders can replace it without restarting the stream.
+#[derive(Clone)]
+pub(crate) struct SubscriptionSlot {
+    operation_id: u64,
+    contract: JsValue,
+    input: JsValue,
+    callback: JsFunction,
+    status: JsValue,
+}
+
+enum SubscriptionObserver {
+    Hook(u64, usize),
+    Client {
+        callback: JsFunction,
+        closed: Option<JsFunction>,
+    },
+}
+
+pub(crate) struct SubscriptionOperation {
+    pub ready: Option<ResolvingFunctions>,
+    observer: SubscriptionObserver,
+    schema: PluginSchemaShape,
+    abort_signal: Option<u64>,
+}
+
+pub(crate) fn cancel_removed_subscriptions(
+    previous: &[HookSlot],
+    current: &[HookSlot],
+    state: &mut PluginClientHostState,
+) {
+    for (index, slot) in previous.iter().enumerate() {
+        if let HookSlot::Subscription(old) = slot
+            && !matches!(current.get(index),Some(HookSlot::Subscription(new)) if new.operation_id == old.operation_id)
+            && state.pending_operations.remove(&old.operation_id).is_some()
+        {
+            state.host.cancel_rpc(old.operation_id);
+        }
+    }
+}
+
+fn subscription_status(status: &str, error: Option<JsValue>, context: &mut Context) -> JsValue {
+    let mut value = ObjectInitializer::new(context);
+    value.property(
+        js_string!("status"),
+        JsString::from(status),
+        Attribute::all(),
+    );
+    if let Some(error) = error {
+        value.property(js_string!("error"), error, Attribute::all());
+    }
+    value.build().into()
+}
+
+fn start_subscription(
+    operation_id: u64,
+    contract: &JsValue,
+    input: &JsValue,
+    observer: SubscriptionObserver,
+    ready: Option<ResolvingFunctions>,
+    abort_signal: Option<u64>,
+    context: &mut Context,
+) -> JsResult<()> {
+    let contract = contract
+        .as_object()
+        .ok_or_else(|| type_error("subscription contract required"))?;
+    let method = required_string(&contract, "name", context)?;
+    let schema = schema_shape_from_value(&contract.get(js_string!("event"), context)?)
+        .map_err(type_error)?;
+    let input_schema = schema_shape_from_value(&contract.get(js_string!("input"), context)?)
+        .map_err(type_error)?;
+    let input = input.to_json(context)?;
+    input_schema
+        .validate_input(input.as_ref())
+        .map_err(type_error)?;
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    if !state.active || abort_signal.is_some_and(|id| state.aborted_signals.contains(&id)) {
+        drop(state);
+        let error = type_error("Subscription released");
+        if let Some(ready) = ready {
+            ready.reject.call(
+                &JsValue::undefined(),
+                &[error.into_opaque(context)?],
+                context,
+            )?;
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let events = RpcEventSink::new(operation_id, state.commands.clone());
+    state.pending_operations.insert(
+        operation_id,
+        PendingOperation::Subscription(SubscriptionOperation {
+            ready,
+            observer,
+            schema,
+            abort_signal,
+        }),
+    );
+    let host = state.host.clone();
+    drop(state);
+    host.subscribe_rpc(
+        RpcInvocation {
+            operation_id,
+            method,
+            input,
+        },
+        events,
+    );
+    Ok(())
+}
+
+fn use_subscription(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let [contract, input, callback, ..] = args else {
+        return Err(type_error(
+            "useSubscription requires a contract, input and callback",
+        ));
+    };
+    let callback = callback
+        .as_object()
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| type_error("subscription callback required"))?;
+    let (id, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    let previous = state
+        .0
+        .borrow()
+        .instances
+        .get(&id)
+        .and_then(|i| i.hook_slots.get(index))
+        .cloned();
+    let slot = if let Some(HookSlot::Subscription(old)) = previous
+        && old.contract.strict_equals(contract)
+        && shallow_equal(&old.input, input, context)?
+    {
+        SubscriptionSlot { callback, ..old }
+    } else {
+        let operation_id = state.0.borrow_mut().allocate_operation_id();
+        let status = match start_subscription(
+            operation_id,
+            contract,
+            input,
+            SubscriptionObserver::Hook(id, index),
+            None,
+            None,
+            context,
+        ) {
+            Ok(()) => subscription_status("connecting", None, context),
+            Err(error) => subscription_status("error", Some(error.into_opaque(context)?), context),
+        };
+        SubscriptionSlot {
+            operation_id,
+            contract: contract.clone(),
+            input: input.clone(),
+            callback,
+            status,
+        }
+    };
+    let result = slot.status.clone();
+    let mut state = state.0.borrow_mut();
+    let slots = &mut state
+        .instances
+        .get_mut(&id)
+        .ok_or_else(|| type_error("component instance is unavailable"))?
+        .hook_slots;
+    if slots.len() == index {
+        slots.push(HookSlot::Subscription(slot));
+    } else {
+        slots[index] = HookSlot::Subscription(slot);
+    }
+    Ok(result)
+}
+
+fn client_subscribe(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let [contract, input, callback, ..] = args else {
+        return Err(type_error(
+            "subscribe requires a contract, input and callback",
+        ));
+    };
+    let callback = callback
+        .as_object()
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| type_error("subscription callback required"))?;
+    let (closed, signal) = if let Some(options) = args.get(3).and_then(JsValue::as_object) {
+        let closed = options
+            .get(js_string!("onClosed"), context)?
+            .as_object()
+            .and_then(JsFunction::from_object);
+        let signal = options
+            .get(js_string!("signal"), context)?
+            .as_object()
+            .and_then(|object| object.downcast_ref::<AbortSignalData>().map(|s| s.id));
+        (closed, signal)
+    } else {
+        (None, None)
+    };
+    let operation_id = HostStateHandle::get(context)?
+        .0
+        .borrow_mut()
+        .allocate_operation_id();
+    let (promise, ready) = JsPromise::new_pending(context);
+    start_subscription(
+        operation_id,
+        contract,
+        input,
+        SubscriptionObserver::Client { callback, closed },
+        Some(ready),
+        signal,
+        context,
+    )?;
+    let release = |as_promise| {
+        NativeFunction::from_copy_closure_with_captures(
+            |_, _, (id, as_promise): &(u64, bool), context| {
+                let state = HostStateHandle::get(context)?;
+                let mut data = state.0.borrow_mut();
+                let mut ready = None;
+                if matches!(
+                    data.pending_operations.get(id),
+                    Some(PendingOperation::Subscription(_))
+                ) {
+                    if let Some(PendingOperation::Subscription(operation)) = data
+                        .pending_operations
+                        .insert(*id, PendingOperation::Releasing(None))
+                    {
+                        ready = operation.ready;
+                    }
+                    data.host.cancel_rpc(*id);
+                }
+                let result = if !*as_promise {
+                    JsValue::undefined()
+                } else if let Some(PendingOperation::Releasing(waiter)) =
+                    data.pending_operations.get_mut(id)
+                {
+                    // Concurrent release calls share the same transport acknowledgement.
+                    waiter
+                        .get_or_insert_with(|| JsPromise::new_pending(context))
+                        .0
+                        .clone()
+                        .into()
+                } else {
+                    JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into()
+                };
+                drop(data);
+                if let Some(ready) = ready {
+                    let error = type_error("Subscription released").into_opaque(context)?;
+                    ready
+                        .reject
+                        .call(&JsValue::undefined(), &[error], context)?;
+                }
+                Ok(result)
+            },
+            (operation_id, as_promise),
+        )
+        .to_js_function(context.realm())
+    };
+    let handle = release(false);
+    let release = release(true);
+    handle.create_data_property_or_throw(js_string!("ready"), promise, context)?;
+    handle.create_data_property_or_throw(js_string!("release"), release, context)?;
+    Ok(handle.into())
+}
+
+pub(crate) fn deliver_subscription(
+    operation_id: u64,
+    event: Result<RpcSubscriptionEvent, &'static str>,
+    context: &mut Context,
+) -> JsResult<()> {
+    let state = HostStateHandle::get(context)?;
+    let mut data = state.0.borrow_mut();
+    let event = event.unwrap_or_else(|message| {
+        if matches!(
+            data.pending_operations.get(&operation_id),
+            Some(PendingOperation::Subscription(_))
+        ) {
+            data.host.cancel_rpc(operation_id);
+        }
+        RpcSubscriptionEvent::Closed(Some(message.into()))
+    });
+    if matches!(
+        data.pending_operations.get(&operation_id),
+        Some(PendingOperation::Releasing(_))
+    ) {
+        // Ignore queued events during cancellation and suppress onClosed for local release.
+        if let RpcSubscriptionEvent::Closed(reason) = event
+            && let Some(PendingOperation::Releasing(Some((_, waiter)))) =
+                data.pending_operations.remove(&operation_id)
+        {
+            drop(data);
+            if let Some(reason) = reason {
+                let error = type_error(reason).into_opaque(context)?;
+                waiter
+                    .reject
+                    .call(&JsValue::undefined(), &[error], context)?;
+            } else {
+                waiter.resolve.call(&JsValue::undefined(), &[], context)?;
+            }
+        }
+        return Ok(());
+    }
+    let Some(PendingOperation::Subscription(mut operation)) =
+        data.pending_operations.remove(&operation_id)
+    else {
+        return Ok(());
+    };
+    drop(data);
+    let mut payload = None;
+    let mut error = None;
+    let mut closed = false;
+    match event {
+        RpcSubscriptionEvent::Ready => {}
+        RpcSubscriptionEvent::Event(value) => {
+            match crate::runtime::rpc_js_value(&operation.schema, value, context) {
+                Ok(value) => payload = Some(value),
+                Err(reason) => {
+                    state.0.borrow().host.cancel_rpc(operation_id);
+                    closed = true;
+                    error = Some(reason.into_opaque(context)?);
+                }
+            }
+        }
+        RpcSubscriptionEvent::Closed(reason) => {
+            closed = true;
+            if let Some(message) = reason {
+                error = Some(type_error(message).into_opaque(context)?);
+            }
+        }
+    }
+    if payload.is_none()
+        && let Some(ready) = operation.ready.take()
+    {
+        if let Some(reason) = &error {
+            ready
+                .reject
+                .call(&JsValue::undefined(), std::slice::from_ref(reason), context)?;
+        } else {
+            ready.resolve.call(&JsValue::undefined(), &[], context)?;
+        }
+    }
+    let callback = match &operation.observer {
+        SubscriptionObserver::Hook(id, index) => {
+            let status = if error.is_some() {
+                "error"
+            } else if closed {
+                "closed"
+            } else {
+                "live"
+            };
+            let mut data = state.0.borrow_mut();
+            let Some(HookSlot::Subscription(slot)) = data
+                .instances
+                .get_mut(id)
+                .and_then(|instance| instance.hook_slots.get_mut(*index))
+            else {
+                return Ok(());
+            };
+            if slot.operation_id != operation_id {
+                return Ok(());
+            }
+            if payload.is_none() {
+                slot.status = subscription_status(status, error, context);
+            }
+            let callback = slot.callback.clone();
+            // Callbacks can mutate closure state. Reconcile the resulting tree before publishing.
+            data.dirty_instances.insert(*id);
+            Some(callback)
+        }
+        SubscriptionObserver::Client {
+            callback,
+            closed: on_closed,
+        } => {
+            if closed {
+                let mut options = ObjectInitializer::new(context);
+                if let Some(reason) = error {
+                    options.property(js_string!("error"), reason, Attribute::all());
+                }
+                payload = Some(options.build().into());
+                on_closed.clone()
+            } else {
+                Some(callback.clone())
+            }
+        }
+    };
+    // Restore the operation before calling JS so the callback can unsubscribe itself.
+    if !closed {
+        state
+            .0
+            .borrow_mut()
+            .pending_operations
+            .insert(operation_id, PendingOperation::Subscription(operation));
+    }
+    if let (Some(callback), Some(payload)) = (callback, payload) {
+        callback.call(&JsValue::undefined(), &[payload], context)?;
+    }
+    Ok(())
 }

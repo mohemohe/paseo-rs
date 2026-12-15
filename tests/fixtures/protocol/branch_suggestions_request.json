@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"branch_suggestions_request","requestId":"rpc-2","cwd":"/repo","query":"ma","limit":20,"refMode":"exact"}}

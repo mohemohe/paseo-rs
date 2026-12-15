@@ -3,17 +3,20 @@
 //! This crate parses `paseo-plugin.json`, discovers supported client/server
 //! entries, recursively loads approved relative TypeScript/TSX/JSX modules,
 //! enforces fixture boundaries, transforms modules through Oxc, and preserves
-//! diagnostics. It does not execute plugin code and does not support arbitrary
-//! npm, CommonJS, Node builtins, React, React Native, or community plugins.
+//! diagnostics. Client ESM graphs can be emitted as CommonJS catalog factories.
+//! The compiler never executes plugins. CommonJS source modules, arbitrary npm
+//! dependencies and Node builtins are unsupported.
 //! Transformation failure diagnostics prevent executable output. All output is
 //! kept in memory; no Oxc or plugin cache is written into `PASEO_HOME`.
 #![forbid(unsafe_code)]
 
+mod bundle;
 mod graph;
 mod manifest;
 mod transform;
 mod types;
 
+pub use bundle::emit_client_bundle;
 pub use types::{
     BoundaryViolation, CompileDiagnostic, CompileError, CompiledModule, CompiledPlugin,
     ContentHash, DiagnosticPhase, DiagnosticSeverity, InvalidEntryError, InvalidPluginId, IoError,

@@ -86,6 +86,9 @@ pub enum PluginError {
     Shutdown {
         message: String,
     },
+    WorkerExited {
+        plugin_id: String,
+    },
     Transport {
         message: String,
     },
@@ -161,12 +164,14 @@ impl PluginError {
             Self::ExecutionLimit { .. } => "plugin execution limit exceeded",
             Self::Job { .. } => "job error",
             Self::Shutdown { .. } => "shutdown error",
+            Self::WorkerExited { .. } => "Plugin process exited",
             Self::Transport { .. } => "transport error",
         }
     }
 
     fn detail(&self) -> String {
         match self {
+            Self::WorkerExited { plugin_id } => plugin_id.clone(),
             Self::InvalidBundle { message }
             | Self::UnsupportedModule { message, .. }
             | Self::ModuleParse { message, .. }

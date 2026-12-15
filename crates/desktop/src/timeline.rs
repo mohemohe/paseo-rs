@@ -13,15 +13,19 @@
 //! summary row (`tool-calls/detail-level/grouping.ts`) and the footer under a finished turn
 //! (`agent-stream/turn-footer.tsx`).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use paseo_protocol::{AgentMetric, AgentTimelineCursor, ToolCallDetail};
 use rune::LocalTime;
 use serde_json::Value;
 
+use crate::preferences::TurnDisplayMode;
 use crate::sidebar_model::iso_millis;
 
-/// The most timeline rows kept per agent in live mode; the oldest are dropped first.
+/// The live row budget per agent, in addition to any explicitly loaded history window.
 pub(crate) const MAX_LIVE_TIMELINE_ENTRIES: usize = 1_000;
 
 /// The most characters a tool row keeps of a command's output or a file's content.
@@ -690,6 +694,8 @@ pub struct TimelineEntry {
     /// The client message id a prompt row was sent under (`clientMessageId`, else
     /// `messageId`): the composer's pending row for that send goes once this row is here.
     pub client_message_id: Option<String>,
+    /// A peer prompt keeps its wire identity so a later agent rename updates its label.
+    pub sender: Option<paseo_protocol::AgentMessageSender>,
     /// The uploaded images a prompt row lists (`user_message.images`).
     pub images: Vec<MessageImage>,
 }
@@ -704,6 +710,16 @@ pub struct MessageImage {
 }
 
 impl TimelineEntry {
+    /// A projected envelope can contain another row's sequence between its source ranges.
+    pub(crate) fn contains_seq(&self, epoch: &str, seq: u64) -> bool {
+        self.position.as_ref().is_some_and(|at| {
+            at.covers(epoch, seq)
+                || (at.epoch == epoch
+                    && (at.seq_end == seq
+                        || (at.covers.is_empty() && (at.seq..=at.seq_end).contains(&seq))))
+        })
+    }
+
     fn is_text(&self) -> bool {
         matches!(self.kind, TimelineKind::Assistant | TimelineKind::Reasoning)
             && self.tool.is_none()
@@ -1035,11 +1051,66 @@ fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
     }
 }
 
-/// Drops the oldest rows beyond the cap.
-fn cap(rows: &mut Vec<TimelineEntry>) {
-    if rows.len() > MAX_LIVE_TIMELINE_ENTRIES {
-        let overflow = rows.len() - MAX_LIVE_TIMELINE_ENTRIES;
-        rows.drain(..overflow);
+/// Manual reads pin the displayed history through its last stable anchor.
+/// Only the live suffix rolls forward, independently of detached search windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Retention {
+    pub(crate) protected_through: Option<u64>,
+}
+
+impl Retention {
+    pub(crate) fn merge_history(
+        &mut self,
+        rows: &mut Vec<TimelineEntry>,
+        entries: Vec<TimelineEntry>,
+        prepend: bool,
+    ) -> Option<AgentTimelineCursor> {
+        let extend = prepend && !entries.is_empty();
+        merge_rows(rows, entries);
+        if extend {
+            self.protected_through = rows
+                .iter()
+                .rev()
+                .find_map(|row| row.position.as_ref().map(|at| at.seq));
+        }
+        self.cap(rows)
+    }
+
+    pub(crate) fn apply_live_row(
+        &self,
+        rows: &mut Vec<TimelineEntry>,
+        entry: TimelineEntry,
+    ) -> Option<AgentTimelineCursor> {
+        append_live(rows, entry);
+        self.cap(rows)
+    }
+
+    /// If daemon rows were dropped, return the new exclusive `before` cursor.
+    /// Local notices need no refetch and have no wire sequence.
+    fn cap(&self, rows: &mut Vec<TimelineEntry>) -> Option<AgentTimelineCursor> {
+        let protected = self
+            .protected_through
+            .and_then(|end| {
+                rows.iter()
+                    .rposition(|row| row.position.as_ref().is_some_and(|at| at.seq <= end))
+            })
+            .map_or(0, |index| index + 1);
+        let overflow = (rows.len() - protected).saturating_sub(MAX_LIVE_TIMELINE_ENTRIES);
+        if overflow == 0 {
+            return None;
+        }
+        let dropped = rows
+            .drain(protected..protected + overflow)
+            .rev()
+            .find_map(|row| row.position)?;
+        let first = rows[protected..]
+            .iter()
+            .find_map(|row| row.position.as_ref());
+        let seq = first.map_or_else(|| dropped.seq.saturating_add(1), |at| at.seq);
+        Some(AgentTimelineCursor {
+            epoch: dropped.epoch,
+            seq,
+        })
     }
 }
 
@@ -1063,7 +1134,11 @@ pub(crate) fn finalize_active_thought(rows: &mut [TimelineEntry]) {
 }
 
 /// Appends or folds one live row the daemon streamed.
-pub fn apply_live_row(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry) {
+pub fn apply_live_row(rows: &mut Vec<TimelineEntry>, entry: TimelineEntry) {
+    let _ = Retention::default().apply_live_row(rows, entry);
+}
+
+fn append_live(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry) {
     // A late live event can already be included in a projected history row. Never append the
     // text twice or replace a whole projection with just one of its chunks.
     if entry.is_text()
@@ -1096,7 +1171,6 @@ pub fn apply_live_row(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry) {
         fold(rows, entry, true);
         stamp_completed_turn_metrics(rows, turn_id.as_deref(), metrics);
     }
-    cap(rows);
 }
 
 /// `row` keeping only the text parts `keep` marks, re-anchored at the first kept one. `None`
@@ -1314,6 +1388,10 @@ fn keep_settled_status(entry: &mut TimelineEntry, shown: &TimelineEntry) {
 /// its first place, with the later (newer) projection. Rows that belong together fold again
 /// afterwards, and the newest rows are kept when the merged timeline exceeds its cap.
 pub fn merge_history(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>) {
+    let _ = Retention::default().merge_history(rows, entries, false);
+}
+
+fn merge_rows(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>) {
     let mut unique: Vec<TimelineEntry> = Vec::with_capacity(entries.len());
     for mut entry in entries {
         match unique.iter_mut().find(|read| read.id == entry.id) {
@@ -1361,7 +1439,6 @@ pub fn merge_history(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>)
         floor = index + 1;
     }
     coalesce(rows);
-    cap(rows);
 }
 
 /// Keeps only the rows of `keep_epoch` (none without one), and of those only what stands for
@@ -1574,6 +1651,8 @@ pub(crate) struct TurnFooter {
     pub copy_text: Option<String>,
     /// `作業時間` (from the prompt to the turn's last row), when both times are known.
     pub duration: Option<String>,
+    /// Unix milliseconds, retained even when the prompt is outside the loaded history.
+    pub completed_ms: Option<i64>,
 }
 
 /// One thing the timeline draws.
@@ -1586,6 +1665,11 @@ pub(crate) enum StreamItem<'a> {
         streaming: bool,
         /// A turn footer follows (upstream `compactBottom`).
         footer_below: bool,
+    },
+    Summary {
+        key: String,
+        folded: &'a [TimelineEntry],
+        expanded: bool,
     },
     /// A run of tool calls and thoughts: one row, or a summary row over several.
     Work {
@@ -1609,7 +1693,7 @@ pub(crate) enum StreamItem<'a> {
 
 impl StreamItem<'_> {
     fn is_work(&self) -> bool {
-        matches!(self, Self::Work { .. })
+        matches!(self, Self::Work { .. } | Self::Summary { .. })
     }
 }
 
@@ -1629,14 +1713,64 @@ pub(crate) fn gap_between(item: &StreamItem<'_>, below: &StreamItem<'_>) -> f32 
 /// What the timeline draws for `rows`: each turn's items, a footer under each finished turn
 /// with a reply or tool work, and the working indicator while `turn_open`.
 pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem<'_>> {
-    present_with_reasoning(rows, turn_open, false)
+    present_with_reasoning(
+        rows,
+        turn_open,
+        false,
+        TurnDisplayMode::CollapseToolCalls,
+        &BTreeSet::new(),
+    )
 }
 
-pub(crate) fn present_with_reasoning(
-    rows: &[TimelineEntry],
+fn foldable(row: &TimelineEntry) -> bool {
+    !is_turn_trigger(row) && row.marker.is_none()
+}
+
+/// A partial page without the prompt cannot provide a stable disclosure host.
+fn turn_details(turn: &[TimelineEntry], last: Option<usize>) -> Option<&[TimelineEntry]> {
+    let host = turn.first()?;
+    if !is_turn_trigger(host) || host.kind == TimelineKind::System {
+        return None;
+    }
+    let mut end = last?;
+    // A single reply may span several rendered cards.
+    while end > 1
+        && turn[end].message_id.is_some()
+        && turn[end - 1].kind == TimelineKind::Assistant
+        && turn[end - 1].message_id == turn[end].message_id
+    {
+        end -= 1;
+    }
+    let details = turn.get(1..end)?;
+    details
+        .iter()
+        .any(|row| {
+            foldable(row) && matches!(row.kind, TimelineKind::Tool | TimelineKind::Assistant)
+        })
+        .then_some(details)
+}
+
+pub(crate) fn turn_summary(details: &[TimelineEntry]) -> String {
+    let calls: Vec<_> = details
+        .iter()
+        .filter(|row| {
+            foldable(row) && matches!(row.kind, TimelineKind::Tool | TimelineKind::Reasoning)
+        })
+        .collect();
+    if calls.is_empty() {
+        "ターンの詳細を表示".into()
+    } else {
+        work_summary(&calls)
+    }
+}
+
+pub(crate) fn present_with_reasoning<'a>(
+    rows: &'a [TimelineEntry],
     turn_open: bool,
     auto_expand_reasoning: bool,
-) -> Vec<StreamItem<'_>> {
+    mode: TurnDisplayMode,
+    expanded_rows: &BTreeSet<String>,
+) -> Vec<StreamItem<'a>> {
     let mut turns: Vec<&[TimelineEntry]> = Vec::new();
     let mut start = 0;
     for index in 1..rows.len() {
@@ -1664,9 +1798,37 @@ pub(crate) fn present_with_reasoning(
         let last_assistant = turn
             .iter()
             .rposition(|row| row.kind == TimelineKind::Assistant && row.tool.is_none());
+        let details = if !open && mode == TurnDisplayMode::CollapseTurns {
+            turn_details(turn, last_assistant)
+        } else {
+            None
+        };
+        let mut expanded = false;
         let mut work: Vec<&TimelineEntry> = Vec::new();
         for (index, row) in turn.iter().enumerate() {
-            if is_work(row, auto_expand_reasoning) {
+            if index == 1
+                && let Some(folded) = details
+            {
+                let key = format!(
+                    "turn-summary-{}",
+                    turn[0].turn_id.as_ref().unwrap_or(&turn[0].id)
+                );
+                expanded = expanded_rows.contains(&key);
+                items.push(StreamItem::Summary {
+                    key,
+                    folded,
+                    expanded,
+                });
+            }
+            let nested = details.is_some_and(|rows| index > 0 && index <= rows.len());
+            if nested && !expanded && foldable(row) {
+                continue;
+            }
+            if mode != TurnDisplayMode::All
+                && !nested
+                && !(index == 0 && details.is_some())
+                && is_work(row, auto_expand_reasoning)
+            {
                 work.push(row);
                 continue;
             }
@@ -1771,7 +1933,7 @@ fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
         .map(|(started, finished)| format_duration(finished - started));
     let copy_text = (!replies.is_empty()).then(|| replies.join("\n\n"));
     if copy_text.is_none()
-        && duration.is_none()
+        && finished.is_none()
         && metrics.is_empty()
         && boundary_message_id.is_none()
         && boundary_cursor.is_none()
@@ -1785,6 +1947,7 @@ fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
         boundary_message_id,
         copy_text,
         duration,
+        completed_ms: finished,
     })
 }
 
@@ -1867,6 +2030,68 @@ mod tests {
             turn_id: Some("turn-1".to_owned()),
             ..TimelineEntry::default()
         }
+    }
+
+    #[test]
+    fn backward_read_extends_a_full_window_through_catch_up_and_live_arrivals() {
+        let prompt = |seq| chunk(seq, TimelineKind::User, "prompt", None);
+        let last = MAX_LIVE_TIMELINE_ENTRIES as u64 + 40;
+        let mut rows = (41..=last).map(prompt).collect();
+        let mut retention = Retention::default();
+        // The repeated boundary row is folded before budgeting the enlarged window.
+        let before = (1..=41).map(prompt).collect();
+        assert_eq!(retention.merge_history(&mut rows, before, true), None);
+        assert_eq!(rows.len(), last as usize);
+        assert_eq!(
+            retention.merge_history(&mut rows, vec![prompt(last + 1)], false),
+            None
+        );
+        assert_eq!(retention.apply_live_row(&mut rows, prompt(last + 2)), None);
+        assert_eq!(rows.first(), Some(&prompt(1)));
+        assert_eq!(rows.last(), Some(&prompt(last + 2)));
+        let end = last + MAX_LIVE_TIMELINE_ENTRIES as u64 + 1;
+        let cursor =
+            retention.merge_history(&mut rows, (last + 3..=end).map(prompt).collect(), false);
+        assert_eq!(cursor.unwrap().seq, last + 2);
+        assert_eq!(
+            retention
+                .apply_live_row(&mut rows, prompt(end + 1))
+                .unwrap()
+                .seq,
+            last + 3
+        );
+        assert_eq!(rows.len(), last as usize + MAX_LIVE_TIMELINE_ENTRIES);
+        assert_eq!(rows.first(), Some(&prompt(1)));
+        assert_eq!(rows[last as usize - 1], prompt(last));
+        assert_eq!(rows[last as usize], prompt(last + 3));
+    }
+
+    #[test]
+    fn ordinary_stream_trims_to_the_first_retained_anchor_skipping_local_rows() {
+        let prompt = |seq| chunk(seq, TimelineKind::User, "prompt", None);
+        let last = MAX_LIVE_TIMELINE_ENTRIES as u64;
+        let mut rows = vec![prompt(1), TimelineEntry::default()];
+        rows.extend((3..=last).map(prompt));
+        let mut retention = Retention::default();
+        let cursor = retention.apply_live_row(&mut rows, prompt(last + 1));
+        assert_eq!(
+            cursor,
+            Some(AgentTimelineCursor {
+                epoch: "epoch-a".to_owned(),
+                seq: 3,
+            })
+        );
+        assert_eq!(rows.len(), MAX_LIVE_TIMELINE_ENTRIES);
+        let next = vec![prompt(last + 2), prompt(last + 3)];
+        assert_eq!(
+            retention.merge_history(&mut rows, next, false),
+            Some(AgentTimelineCursor {
+                epoch: "epoch-a".to_owned(),
+                seq: 4,
+            })
+        );
+        assert_eq!(rows.len(), MAX_LIVE_TIMELINE_ENTRIES);
+        assert_eq!(rows.first(), Some(&prompt(4)));
     }
 
     fn tool(seq: u64, call_id: &str, status: ToolStatus, detail: Option<&str>) -> TimelineEntry {
@@ -2129,11 +2354,100 @@ mod tests {
     }
 
     #[test]
+    fn turn_projection_preserves_the_answer_and_expansion_across_refolds() {
+        use TurnDisplayMode::{All, CollapseToolCalls, CollapseTurns};
+        let mut rows = vec![
+            chunk(1, TimelineKind::User, "request", None),
+            chunk(2, TimelineKind::Assistant, "progress", Some("early")),
+            chunk(3, TimelineKind::Reasoning, "thought", None),
+            tool(4, "a", ToolStatus::Completed, None),
+            chunk(5, TimelineKind::Assistant, "answer", Some("final")),
+        ];
+        let closed = BTreeSet::new();
+        let items = present_with_reasoning(&rows, false, true, CollapseTurns, &closed);
+        let [
+            StreamItem::User(_),
+            StreamItem::Summary {
+                key,
+                folded,
+                expanded: false,
+            },
+            StreamItem::Assistant { entry, .. },
+            StreamItem::Footer(_),
+        ] = items.as_slice()
+        else {
+            panic!("{items:?}")
+        };
+        assert_eq!(entry.body, "answer");
+        assert_eq!(turn_summary(folded), "1個のコマンドを実行");
+        assert_eq!(turn_summary(&folded[..1]), "ターンの詳細を表示");
+        let expanded = BTreeSet::from([key.clone()]);
+        rows[0].id = "refetched".into();
+        let reopened = present_with_reasoning(&rows, false, true, CollapseTurns, &expanded);
+        assert!(matches!(
+            reopened[1],
+            StreamItem::Summary { expanded: true, .. }
+        ));
+        assert!(
+            matches!(&reopened[3], StreamItem::Work {run,..} if run[0].kind == TimelineKind::Reasoning)
+        );
+        for (open, mode, auto, sizes) in [
+            (true, CollapseTurns, true, vec![1, 1]),
+            (false, CollapseToolCalls, false, vec![2]),
+            (false, All, false, vec![1, 1]),
+        ] {
+            let items = present_with_reasoning(&rows, open, auto, mode, &closed);
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| matches!(item, StreamItem::Summary { .. }))
+            );
+            assert_eq!(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        StreamItem::Work { run, .. } => Some(run.len()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                sizes
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_alone_keeps_its_row_in_a_finished_turn() {
+        let rows = [
+            chunk(1, TimelineKind::User, "request", None),
+            chunk(2, TimelineKind::Reasoning, "thought", None),
+            chunk(3, TimelineKind::Assistant, "answer", Some("final")),
+        ];
+        for auto in [false, true] {
+            let items = present_with_reasoning(
+                &rows,
+                false,
+                auto,
+                TurnDisplayMode::CollapseTurns,
+                &BTreeSet::new(),
+            );
+            assert!(
+                matches!(&items[1], StreamItem::Work { run, thinking: false } if run == &[&rows[1]])
+            );
+        }
+    }
+
+    #[test]
     fn auto_expand_reasoning_separates_thoughts_from_tools_and_preserves_loading() {
         let mut rows = Vec::new();
         apply_live_row(&mut rows, tool(1, "call", ToolStatus::Completed, None));
         apply_live_row(&mut rows, chunk(2, TimelineKind::Reasoning, "考え", None));
-        let items = present_with_reasoning(&rows, true, true);
+        let items = present_with_reasoning(
+            &rows,
+            true,
+            true,
+            TurnDisplayMode::CollapseTurns,
+            &BTreeSet::new(),
+        );
         assert!(matches!(&items[0], StreamItem::Work { run, thinking: false } if run.len() == 1));
         assert!(matches!(&items[1], StreamItem::Work { run, thinking: true } if run.len() == 1));
     }
@@ -2535,6 +2849,7 @@ mod tests {
             panic!("a footer: {items:?}");
         };
         assert_eq!(footer.duration.as_deref(), Some("29m 37s"));
+        assert_eq!(footer.completed_ms, iso_millis("2026-12-11T09:42:00Z"));
         assert_eq!(footer.copy_text.as_deref(), Some("完了しました"));
 
         // While the turn runs there is no footer, only the working indicator, timed from the
@@ -2564,6 +2879,16 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn completion_alone_keeps_the_footer_when_the_prompt_is_outside_history() {
+        let mut work = tool(3, "call", ToolStatus::Completed, None);
+        assert!(turn_footer(std::slice::from_ref(&work)).is_none());
+        work.timestamp = Some("2026-12-11T09:42:00Z".to_owned());
+        let footer = turn_footer(&[work]).expect("completion time");
+        assert_eq!(footer.duration, None);
+        assert_eq!(footer.completed_ms, iso_millis("2026-12-11T09:42:00Z"));
     }
 
     #[test]

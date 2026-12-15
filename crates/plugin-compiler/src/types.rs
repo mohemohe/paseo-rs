@@ -630,7 +630,7 @@ impl fmt::Display for ModuleSpecifier {
 pub struct ContentHash(String);
 
 impl ContentHash {
-    pub(crate) fn sha256(bytes: &[u8]) -> Self {
+    pub fn sha256(bytes: &[u8]) -> Self {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest(bytes);
         let mut hex = String::with_capacity(digest.len() * 2);
