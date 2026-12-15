@@ -177,7 +177,8 @@ paseo_macos_app_main() {
       ;;
   esac
 
-  paseo_app_require_tool cargo
+  # Cargo runs through mbx so the bundle build shares the build cache.
+  paseo_app_require_tool mbx
   paseo_app_require_tool rustc
   paseo_app_require_tool plutil
   paseo_app_require_tool codesign
@@ -206,7 +207,7 @@ paseo_macos_app_main() {
 
   paseo_app_log "Reading cargo metadata"
   local metadata target_dir raw_version version
-  metadata=$(cargo metadata --format-version 1 --no-deps --locked)
+  metadata=$(mbx metadata --format-version 1 --no-deps --locked)
   target_dir=$(paseo_app_json_get "$metadata" target_directory) ||
     paseo_app_die "could not read target_directory from cargo metadata"
   raw_version=$(paseo_app_package_version "$metadata" paseo-desktop) ||
@@ -223,8 +224,8 @@ paseo_macos_app_main() {
   PASEO_APP_CARGO_MESSAGES=$(/usr/bin/mktemp -t paseo-rs-cargo-messages) ||
     paseo_app_die "could not create a temporary file"
   trap '/bin/rm -f -- "$PASEO_APP_CARGO_MESSAGES"' EXIT
-  cargo "${cargo_args[@]}" >"$PASEO_APP_CARGO_MESSAGES" ||
-    paseo_app_die "cargo build failed"
+  MBX_DISPLAY=plain mbx "${cargo_args[@]}" >"$PASEO_APP_CARGO_MESSAGES" ||
+    paseo_app_die "mbx build failed"
 
   local desktop_exe cli_exe host_exe name exe
   for name in paseo-desktop paseo-rs paseo-plugin-host; do
