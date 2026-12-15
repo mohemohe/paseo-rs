@@ -146,7 +146,12 @@ impl QueueRequests {
                 if let Some(error) = &payload.error.0 {
                     return Some(queue_error(error));
                 }
-                if edit && payload.withdrawn {
+                if !payload.withdrawn {
+                    return Some(BridgeEvent::QueueWithdrawalMissed {
+                        agent_id: payload.agent_id.clone(),
+                    });
+                }
+                if edit {
                     return Some(BridgeEvent::QueueEdit {
                         agent_id: payload.agent_id.clone(),
                         item: Box::new(payload.item.as_value()?.clone()),

@@ -1910,16 +1910,20 @@ pub(crate) fn finish_config_change(
         }
     }
     if let Some(notice) = notice {
-        state.compose.notices.insert(
-            agent_id.to_owned(),
-            ComposerNotice {
-                agent_id: agent_id.to_owned(),
-                duration: notice.duration(),
-                message: notice.message,
-                shown_until: None,
-            },
-        );
+        show_notice(state, agent_id, notice);
     }
+}
+
+pub(crate) fn show_notice(state: &mut State, agent_id: &str, notice: ProviderNotice) {
+    state.compose.notices.insert(
+        agent_id.to_owned(),
+        ComposerNotice {
+            agent_id: agent_id.to_owned(),
+            duration: notice.duration(),
+            message: notice.message,
+            shown_until: None,
+        },
+    );
 }
 
 /// Removes the provider notices whose time is up (upstream's toast goes by itself); `true` when
@@ -2843,18 +2847,17 @@ pub(crate) fn submit_modified(state: &mut State, tx: &mut Tx) {
 fn send_behavior(state: &State, agent: &AgentSession, alternate: bool) -> SendBehavior {
     use crate::preferences::SendBehavior as Preference;
 
-    let preference = state.settings.send_behavior;
     let supported = state.supports_agent_message_queue();
-    // Upstream resolveActiveSendBehavior: a permission prompt would strand a
-    // default queued send behind a turn waiting for the user.
-    let queue_by_default = preference == Preference::Queue && agent.pending_permissions.is_empty();
-    if supported && agent.status.can_interrupt() && (queue_by_default != alternate) {
+    // resolveActiveSendBehavior: a parked turn needs interrupt even on legacy hosts.
+    let active = match state.settings.send_behavior {
+        Preference::Queue if !agent.pending_permissions.is_empty() => Preference::Interrupt,
+        Preference::Queue if !supported => Preference::Steer,
+        behavior => behavior,
+    };
+    if supported && agent.status.can_interrupt() && ((active == Preference::Queue) != alternate) {
         return SendBehavior::Queue;
     }
-    // Upstream submitMessage sends directly with interrupt for the Queue
-    // preference. Keep steering on hosts predating agentMessageQueue.
-    match preference {
-        Preference::Queue if !supported => SendBehavior::Steer,
+    match active {
         Preference::Steer => SendBehavior::Steer,
         Preference::Queue | Preference::Interrupt => SendBehavior::Interrupt,
     }

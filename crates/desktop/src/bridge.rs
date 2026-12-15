@@ -68,6 +68,13 @@ use crate::timeline::{
 };
 
 mod queue;
+
+#[cfg(test)]
+pub(crate) fn queue_reply_for_test(
+    message: &paseo_protocol::SessionOutboundMessage,
+) -> Option<BridgeEvent> {
+    queue::QueueRequests::default().reply(message, &mut Vec::new())
+}
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
 mod workspace_actions;
@@ -497,6 +504,9 @@ pub enum BridgeEvent {
     QueueUpdate {
         agent_id: String,
         update: paseo_protocol::AgentQueueUpdatePayload,
+    },
+    QueueWithdrawalMissed {
+        agent_id: String,
     },
     QueueEdit {
         agent_id: String,

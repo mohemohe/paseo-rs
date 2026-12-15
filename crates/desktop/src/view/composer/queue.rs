@@ -170,7 +170,8 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
             .on_press(move |state: &mut State| invoke(state, &owner, &id))
     };
     let mut actions = row().center_y().gap(4.0);
-    if matches!(item.sender, Sender::User) {
+    // A restored draft cannot switch an existing agent's provider.
+    if matches!(item.sender, Sender::User) && item.provider_switch.is_none() {
         actions.push_child(button(
             "edit",
             &icons::PENCIL,

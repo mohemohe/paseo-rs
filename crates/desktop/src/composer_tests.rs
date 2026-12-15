@@ -2496,6 +2496,19 @@ fn queue_shortcuts_choose_the_default_or_alternate_only_during_a_turn() {
 }
 
 #[test]
+fn legacy_queue_default_interrupts_before_falling_back_to_steer() {
+    let (mut state, _) = live_state();
+    state.queue_supported = false;
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    let request = crate::state::sample_permission(&state);
+    state.upsert_live_permission(&request.agent_id, &request);
+    assert_eq!(
+        send_behavior(&state, state.selected_agent().unwrap(), false),
+        SendBehavior::Interrupt
+    );
+}
+
+#[test]
 fn queue_default_interrupts_a_pending_permission_prompt() {
     let (mut state, _) = live_state();
     state.queue_supported = true;
@@ -4074,6 +4087,60 @@ fn queue_deltas_sort_by_delivery_order_and_resync_once_on_gap_or_epoch_change() 
         assert!(
             matches!(drain(&received).as_slice(),[BridgeCommand::SyncQueue{agent_id}] if agent_id==&agent)
         );
+    }
+}
+
+#[test]
+fn provider_switch_queue_row_only_allows_send_and_cancel() {
+    let (mut state, received) = live_state();
+    let mut item = queue_item(1);
+    item.provider_switch = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider":"claude","model":null,"modeId":"plan","thinkingOptionId":null
+        }))
+        .unwrap(),
+    );
+    state.mock_queue(state.selected_agent.clone(), vec![item]);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    drain(&received);
+    assert!(rt.find("queue-edit-q1").is_none());
+    rt.click("queue-send-q1");
+    rt.click("queue-cancel-q1");
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [
+            BridgeCommand::PromoteQueued { .. },
+            BridgeCommand::WithdrawQueued { edit: false, .. }
+        ]
+    ));
+}
+
+#[test]
+fn missed_withdrawals_show_a_composer_notice() {
+    for reason in ["already_dispatching", "not_found"] {
+        let (mut state, _received) = live_state();
+        let (feed, events) = channel();
+        state.bridge_events = Some(events);
+        let reply = paseo_protocol::SessionOutboundMessage::AgentQueueWithdrawResponse {
+            payload: serde_json::from_value(serde_json::json!({
+                "requestId":"r","agentId":state.selected_agent,"messageId":"q1",
+                "withdrawn":false,"item":null,"reason":reason,"error":null
+            }))
+            .unwrap(),
+        };
+        feed.send(crate::bridge::queue_reply_for_test(&reply).unwrap())
+            .unwrap();
+        let mut rt = runtime(state);
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.);
+        assert_eq!(
+            selected_notice(&rt.state),
+            Some("メッセージはすでに送信中です")
+        );
+        assert!(rt.find("composer-notice").is_some());
     }
 }
 

@@ -141,6 +141,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 cursor,
             } => state.queue_snapshot(agent_id, snapshot, cursor),
             BridgeEvent::QueueUpdate { agent_id, update } => state.queue_update(agent_id, update),
+            BridgeEvent::QueueWithdrawalMissed { agent_id } => composer::show_notice(
+                state,
+                &agent_id,
+                composer::ProviderNotice {
+                    level: crate::timeline::NoticeLevel::Error,
+                    message: "メッセージはすでに送信中です".into(),
+                },
+            ),
             BridgeEvent::QueueEdit { agent_id, item } => {
                 state.restore_queued(&agent_id, *item);
                 if state.selected_agent().is_some_and(|a| a.id == agent_id) {
