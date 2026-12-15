@@ -1166,6 +1166,17 @@ fn installation_result<T>(
     }
 }
 
+// Keep the largest handler's future out of every connection's read loop.
+// Each arm has its own poll function, and only the selected arm is boxed.
+macro_rules! boxed_handlers {
+    ($message:expr, $($pattern:pat => $body:block)*) => {{
+        let handler: futures_util::future::BoxFuture<'_, ()> = match $message {
+            $($pattern => Box::pin(async move $body),)*
+        };
+        handler.await
+    }};
+}
+
 pub(crate) async fn dispatch(
     services: Arc<DaemonServices>,
     ctx: SessionContext,
@@ -1176,7 +1187,7 @@ pub(crate) async fn dispatch(
         return;
     }
 
-    match message {
+    boxed_handlers! { message,
         SessionInboundMessage::Ping {
             request_id,
             client_sent_at,
