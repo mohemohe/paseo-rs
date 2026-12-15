@@ -321,7 +321,7 @@ pub(super) async fn refresh_provider(
 }
 
 pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id: &str) {
-    if let Some(record) = update_agent_status(
+    if let Some((record, notify)) = update_agent_status(
         inner.clone(),
         agent_id,
         Some(paseo_core::agent_storage::AgentStatus::Idle),
@@ -330,6 +330,9 @@ pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id
     )
     .await
     {
+        if notify {
+            Box::pin(super::attention::broadcast(&inner, &record, None)).await;
+        }
         broadcast_agent_status(inner, agent_id, record).await;
     }
 }

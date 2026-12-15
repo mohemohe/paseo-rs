@@ -69,6 +69,19 @@ impl CommitMessageGenerator for OfflineCommitMessageGenerator {
     }
 }
 
+/// Receives agent alerts after push lease and preference filtering.
+/// Implementations should queue any blocking network work off the runtime.
+pub trait PushSender: Send + Sync {
+    fn send(&self, tokens: &[String], notification: &paseo_protocol::agent::AttentionNotification);
+}
+
+// The Claude OAuth GET backend cannot send Expo POST requests.
+pub(crate) struct NoopPushSender;
+
+impl PushSender for NoopPushSender {
+    fn send(&self, _: &[String], _: &paseo_protocol::agent::AttentionNotification) {}
+}
+
 /// The daemon's external integrations.
 #[derive(Clone)]
 pub struct DaemonIntegrations {

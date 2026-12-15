@@ -1,6 +1,8 @@
+mod attention;
 mod background;
 mod catalog;
 mod children;
+mod clear_attention;
 mod config;
 mod directory;
 mod fork_context;
@@ -188,6 +190,7 @@ impl From<String> for AgentLaunchError {
 }
 
 struct AgentServiceInner {
+    attention: std::sync::OnceLock<attention::Delivery>,
     paseo_home: PathBuf,
     claude_executable: Option<PathBuf>,
     storage: AgentStorage,
@@ -396,6 +399,7 @@ struct AgentPermissionEventAccess {
 }
 
 struct AgentSubscriber {
+    source: SessionContext,
     updates: OutboundSender,
     connection_id: u64,
     /// Subscription id the client sees on every `agent_update`.
@@ -541,6 +545,7 @@ impl AgentService {
         workspace_actions::reconcile_startup_status(&storage);
         Self {
             inner: Arc::new(AgentServiceInner {
+                attention: Default::default(),
                 storage,
                 projects: registries.projects.clone(),
                 workspaces: registries.workspaces.clone(),
@@ -1359,6 +1364,7 @@ impl AgentService {
                 .await?;
         }
         let mut initial_turn = None;
+        let mut notify_failure = false;
         if !initial_prompt.is_empty() {
             match session.send_prompt(initial_prompt.to_claude()).await {
                 Ok(turn_id) => {
@@ -1385,7 +1391,7 @@ impl AgentService {
                     let prompt_error = format!("Failed to forward initial prompt: {error}");
                     record.last_error = StoredOptionalNullable::Value(prompt_error);
                     let failed_at = iso8601_utc_now();
-                    apply_status(
+                    notify_failure = apply_status(
                         &mut record,
                         paseo_core::agent_storage::AgentStatus::Error,
                         &failed_at,
@@ -1410,7 +1416,11 @@ impl AgentService {
         );
         let prompt_started = initial_turn.is_some();
         let (_, monitor) =
-            spawn_held_session_monitor(inner, agent_id, session, &record, initial_turn).await;
+            spawn_held_session_monitor(inner.clone(), agent_id, session, &record, initial_turn)
+                .await;
+        if notify_failure {
+            Box::pin(attention::broadcast(&inner, &record, None)).await;
+        }
         Ok((
             record,
             AgentLaunch {
@@ -1891,7 +1901,11 @@ impl AgentService {
             ids.clone(),
             release,
             || {
-                ctx.add_event_subscription(&ids, request.events.into_iter().collect());
+                ctx.add_event_subscription(
+                    &ids,
+                    request.events.into_iter().collect(),
+                    request.notifications == Some(true),
+                );
             },
         ) {
             displaced().await;
@@ -1953,6 +1967,7 @@ impl AgentService {
     ) {
         let subscription_id = ids.id.clone();
         let subscriber = AgentSubscriber {
+            source: ctx.clone(),
             updates: ctx.subscription_outbound(&ids.id),
             connection_id: ctx.connection_id(),
             response_id: ids.response_id.clone(),
@@ -5318,7 +5333,7 @@ async fn monitor_session(
         ),
         _ => (paseo_core::agent_storage::AgentStatus::Closed, None),
     };
-    if let Some(record) = update_agent_status(
+    if let Some((record, notify)) = update_agent_status(
         inner.clone(),
         &agent_id,
         Some(terminal_status),
@@ -5327,6 +5342,9 @@ async fn monitor_session(
     )
     .await
     {
+        if notify {
+            Box::pin(attention::broadcast(&inner, &record, None)).await;
+        }
         broadcast_agent_status(inner, &agent_id, record).await;
     }
 }
@@ -5664,7 +5682,7 @@ async fn record_user_message(
         record.updated_at = now;
     })
     .await;
-    if let Some(record) = updated {
+    if let Some((record, ())) = updated {
         broadcast_agent_status(inner, agent_id, record).await;
     }
 }
@@ -5747,7 +5765,8 @@ async fn handle_session_event(
     }
 
     let timestamp = iso8601_utc_now();
-    update_live_agent_state(inner.clone(), agent_id, &mut event, &timestamp).await;
+    let first_permission =
+        update_live_agent_state(inner.clone(), agent_id, &mut event, &timestamp).await;
     let footer = turn_metrics::stamp(&inner, agent_id, &mut event).await;
     let queued_successor_pending = inner
         .state
@@ -5758,7 +5777,7 @@ async fn handle_session_event(
         .is_some_and(|live| !live.queued_successor_turns.is_empty());
 
     let permission_attention = match &event {
-        AgentStreamEvent::PermissionRequested { .. } => Some(true),
+        AgentStreamEvent::PermissionRequested { .. } => first_permission.then_some(true),
         AgentStreamEvent::PermissionResolved { .. } => {
             let pending = inner
                 .state
@@ -5773,13 +5792,27 @@ async fn handle_session_event(
     };
     if let Some(requires_attention) = permission_attention {
         let now = timestamp.clone();
-        update_activity(&inner, agent_id, move |record| {
-            let reason = requires_attention
-                .then_some(paseo_core::agent_storage::AttentionReason::Permission);
-            set_attention(record, reason, &now);
-            record.updated_at = now;
+        let updated = update_activity(&inner, agent_id, move |record| {
+            if record.internal == Some(true) || record.background == Some(true) {
+                return;
+            }
+            if requires_attention
+                || record.attention_reason.as_option()
+                    == Some(&paseo_core::agent_storage::AttentionReason::Permission)
+            {
+                set_attention(
+                    record,
+                    requires_attention
+                        .then_some(paseo_core::agent_storage::AttentionReason::Permission),
+                    &now,
+                );
+                record.updated_at = now;
+            }
         })
         .await;
+        if requires_attention && let Some((record, ())) = updated {
+            Box::pin(attention::broadcast(&inner, &record, Some(&event))).await;
+        }
     }
 
     let mut updated_record = None;
@@ -5799,14 +5832,20 @@ async fn handle_session_event(
             }
             status => status,
         };
-        updated_record = update_agent_status(
+        if let Some((record, notify)) = update_agent_status(
             inner.clone(),
             agent_id,
             status,
             persistence_session_id,
             error,
         )
-        .await;
+        .await
+        {
+            if notify {
+                Box::pin(attention::broadcast(&inner, &record, Some(&event))).await;
+            }
+            updated_record = Some(record);
+        }
     }
 
     let (seq, epoch) = match &event {
@@ -5927,7 +5966,7 @@ async fn update_live_agent_state(
     agent_id: &str,
     event: &mut AgentStreamEvent,
     timestamp: &str,
-) {
+) -> bool {
     let mut state = inner.state.lock().await;
     if let AgentStreamEvent::TurnCompleted {
         usage: Some(usage), ..
@@ -5979,14 +6018,17 @@ async fn update_live_agent_state(
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {
+            let first = live.pending_permissions.is_empty();
             live.pending_permissions
                 .insert(request.id.clone(), (**request).clone());
+            return first;
         }
         AgentStreamEvent::PermissionResolved { request_id, .. } => {
             live.pending_permissions.remove(request_id);
         }
         _ => {}
     }
+    false
 }
 
 fn merge_usage(
@@ -6036,12 +6078,10 @@ async fn update_agent_status(
     status: Option<paseo_core::agent_storage::AgentStatus>,
     persistence_session_id: Option<String>,
     error: Option<String>,
-) -> Option<StoredAgentRecord> {
+) -> Option<(StoredAgentRecord, bool)> {
     let now = iso8601_utc_now();
     update_activity(&inner, agent_id, move |record| {
-        if let Some(status) = status {
-            apply_status(record, status, &now);
-        }
+        let notify = status.is_some_and(|status| apply_status(record, status, &now));
         record.updated_at = now.clone();
         record.last_activity_at = Some(now.clone());
         if let Some(session_id) = persistence_session_id.clone() {
@@ -6060,6 +6100,7 @@ async fn update_agent_status(
         if let Some(error) = error.clone() {
             record.last_error = StoredOptionalNullable::Value(error);
         }
+        notify
     })
     .await
 }
@@ -7301,6 +7342,7 @@ mod tests {
             crate::services::workspace::WorkspaceService::new(home.to_path_buf(), &registries, git)
                 .update_publisher();
         Arc::new(AgentServiceInner {
+            attention: Default::default(),
             storage: workspace_updates.agent_storage(),
             projects: registries.projects.clone(),
             workspaces: registries.workspaces.clone(),
@@ -8402,6 +8444,7 @@ mod tests {
                     SessionEventSubscription::AgentBackgroundWorkUpdate,
                     SessionEventSubscription::AgentProviderSubagentsUpdate,
                 ]),
+                false,
             );
             assert!(ctx.register_subscription("events", ids, release).is_empty());
             register_delivery_connection(inner.clone(), ctx).await;

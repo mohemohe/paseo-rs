@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
 
-use crate::integrations::DaemonIntegrations;
+use crate::integrations::{DaemonIntegrations, NoopPushSender, PushSender};
 use crate::router::{
     DeliveryCapabilities, OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext,
     outbound_channel,
@@ -316,7 +316,7 @@ pub async fn start_daemon_with_hello_timeout(
         hello_timeout,
         None,
         None,
-        DaemonIntegrations::default(),
+        StartupIntegrations::default(),
         std::env::home_dir(),
         ProviderInstallationService::default(),
     )
@@ -330,12 +330,24 @@ pub async fn start_daemon_with_integrations(
     config: DaemonConfig,
     integrations: DaemonIntegrations,
 ) -> Result<DaemonHandle, DaemonError> {
+    start_daemon_with_push_sender(config, integrations, Arc::new(NoopPushSender)).await
+}
+
+/// Inject a push transport alongside the daemon's existing external integrations.
+pub async fn start_daemon_with_push_sender(
+    config: DaemonConfig,
+    integrations: DaemonIntegrations,
+    sender: Arc<dyn PushSender>,
+) -> Result<DaemonHandle, DaemonError> {
     start_daemon_with_options(
         config,
         HELLO_TIMEOUT,
         None,
         None,
-        integrations,
+        StartupIntegrations {
+            integrations,
+            sender,
+        },
         std::env::home_dir(),
         ProviderInstallationService::default(),
     )
@@ -352,7 +364,7 @@ pub async fn start_daemon_with_pid_lock_heartbeat_interval(
         HELLO_TIMEOUT,
         Some(pid_lock_heartbeat_interval),
         None,
-        DaemonIntegrations::default(),
+        StartupIntegrations::default(),
         std::env::home_dir(),
         ProviderInstallationService::default(),
     )
@@ -369,7 +381,7 @@ pub async fn start_daemon_with_websocket_size_limit(
         HELLO_TIMEOUT,
         None,
         Some(max_websocket_bytes),
-        DaemonIntegrations::default(),
+        StartupIntegrations::default(),
         std::env::home_dir(),
         ProviderInstallationService::default(),
     )
@@ -388,7 +400,7 @@ impl DaemonConfig {
             HELLO_TIMEOUT,
             None,
             None,
-            DaemonIntegrations::default(),
+            StartupIntegrations::default(),
             std::env::home_dir(),
             ProviderInstallationService::with_fetcher(fetcher),
         )
@@ -403,11 +415,25 @@ impl DaemonConfig {
             HELLO_TIMEOUT,
             None,
             None,
-            DaemonIntegrations::default(),
+            StartupIntegrations::default(),
             Some(home),
             ProviderInstallationService::default(),
         )
         .await
+    }
+}
+
+struct StartupIntegrations {
+    integrations: DaemonIntegrations,
+    sender: Arc<dyn PushSender>,
+}
+
+impl Default for StartupIntegrations {
+    fn default() -> Self {
+        Self {
+            integrations: DaemonIntegrations::default(),
+            sender: Arc::new(NoopPushSender),
+        }
     }
 }
 
@@ -416,7 +442,10 @@ async fn start_daemon_with_options(
     hello_timeout: Duration,
     pid_lock_heartbeat_interval: Option<Duration>,
     max_websocket_bytes: Option<usize>,
-    integrations: DaemonIntegrations,
+    StartupIntegrations {
+        integrations,
+        sender,
+    }: StartupIntegrations,
     skills_home: Option<PathBuf>,
     provider_installation: ProviderInstallationService,
 ) -> Result<DaemonHandle, DaemonError> {
@@ -456,6 +485,7 @@ async fn start_daemon_with_options(
             local_addr,
             service_home,
             integrations,
+            sender,
             skills_home,
             provider_installation,
         );
@@ -477,6 +507,9 @@ async fn start_daemon_with_options(
             return Err(error);
         }
     };
+    services
+        .agent
+        .configure_attention(acquisition.server_id.clone(), services.push.clone());
     // Claim every restored queue before advertising readiness. No provider is launched
     // until we know the pid lock update succeeded.
     let recovery = match services.agent.prepare_queue_recovery().await {
@@ -910,6 +943,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("pushTokenRevocation".into(), Value::Bool(true)),
+            ("pushNotificationPreferences".into(), Value::Bool(true)),
             ("daemonDiagnostics".to_owned(), Value::Bool(true)),
             ("agentDetach".to_owned(), Value::Bool(true)),
             ("providerSubagents".to_owned(), Value::Bool(true)),
@@ -941,7 +976,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("projectAdd".to_owned(), Value::Bool(true)),
             ("stableProjectIdentity".to_owned(), Value::Bool(true)),
             ("projectCreateDirectory".to_owned(), Value::Bool(true)),
-            ("workspaceGithubRepositorySearch".to_owned(), Value::Bool(true)),
+            (
+                "workspaceGithubRepositorySearch".to_owned(),
+                Value::Bool(true),
+            ),
             ("projectGithubClone".to_owned(), Value::Bool(true)),
             ("projectCustomIcon".to_owned(), Value::Bool(true)),
             ("projectRemove".to_owned(), Value::Bool(true)),
@@ -1491,6 +1529,10 @@ async fn handle_text_message(
                 message,
                 SessionInboundMessage::ArchiveWorkspace { .. }
                     | SessionInboundMessage::WorkspaceArchiveUndo { .. }
+                    // Presence and push registration must follow socket order.
+                    | SessionInboundMessage::ClientHeartbeat(_)
+                    | SessionInboundMessage::RegisterPushToken { .. }
+                    | SessionInboundMessage::PushUnregister { .. }
             ) {
                 crate::router::dispatch(Arc::clone(services), request_ctx, message).await;
                 return true;

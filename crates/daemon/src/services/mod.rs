@@ -21,6 +21,7 @@ pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
+pub(crate) mod push;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
@@ -66,6 +67,7 @@ pub(crate) struct DaemonServices {
     pub(crate) clients: Arc<()>,
     pub(crate) workspace: WorkspaceService,
     pub(crate) agent: AgentService,
+    pub(crate) push: Arc<push::PushService>,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     /// Plugin mutations share this gate and serialize internally. Skill config writes
@@ -85,6 +87,7 @@ impl DaemonServices {
         listen: std::net::SocketAddr,
         paseo_home: PathBuf,
         integrations: DaemonIntegrations,
+        sender: Arc<dyn crate::integrations::PushSender>,
         skills_home: Option<PathBuf>,
         provider_installation: provider_installation::ProviderInstallationService,
     ) -> Self {
@@ -124,6 +127,7 @@ impl DaemonServices {
             config_gate,
             workspace,
             agent,
+            push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
             plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events)),
             usage,

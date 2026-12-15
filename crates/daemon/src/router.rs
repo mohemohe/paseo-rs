@@ -270,6 +270,7 @@ struct TimelineSubscriptionEntry {
 
 /// One `session.events.set_subscription` owned by a source.
 struct EventSubscriptionEntry {
+    notifications: bool,
     id: String,
     response_id: String,
     events: HashSet<SessionEventSubscription>,
@@ -279,6 +280,8 @@ struct EventSubscriptionEntry {
 /// (upstream `timelineSubscriptions` / `eventSubscriptions` maps).
 #[derive(Default)]
 struct OwnedStreams {
+    heartbeat: Option<paseo_protocol::ClientHeartbeatPayload>,
+    push_token: Option<String>,
     timelines: Vec<TimelineSubscriptionEntry>,
     events: Vec<EventSubscriptionEntry>,
 }
@@ -473,16 +476,47 @@ impl SessionContext {
             .collect()
     }
 
+    pub(crate) fn heartbeat(&self) -> Option<paseo_protocol::ClientHeartbeatPayload> {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .heartbeat
+            .clone()
+    }
+
+    pub(crate) fn attention_deliveries(&self) -> Vec<(OutboundSender, Option<String>, bool)> {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .events
+            .iter()
+            .filter(|entry| {
+                entry
+                    .events
+                    .contains(&SessionEventSubscription::AgentAttentionRequired)
+            })
+            .map(|entry| {
+                (
+                    self.subscription_outbound(&entry.id),
+                    self.owned_frame_tag(&entry.response_id),
+                    entry.notifications,
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn add_event_subscription(
         &self,
         ids: &OwnedSubscriptionIds,
         events: HashSet<SessionEventSubscription>,
+        notifications: bool,
     ) {
         self.owned_streams
             .lock()
             .expect("owned streams mutex poisoned")
             .events
             .push(EventSubscriptionEntry {
+                notifications,
                 id: ids.id.clone(),
                 response_id: ids.response_id.clone(),
                 events,
@@ -775,10 +809,6 @@ fn required_permission_for_inbound(
         SessionInboundMessage::AgentRewind { .. }
         | SessionInboundMessage::FetchRecentProviderSessions(_)
         | SessionInboundMessage::ImportAgent(_)
-        | SessionInboundMessage::ClientHeartbeat(_)
-        | SessionInboundMessage::ClearAgentAttention { .. }
-        | SessionInboundMessage::RegisterPushToken { .. }
-        | SessionInboundMessage::PushUnregister { .. }
         | SessionInboundMessage::SubscriptionRelease { .. } => InboundPermissionRequirement::None,
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
@@ -788,10 +818,14 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::DeleteAgent { .. } => {
+        SessionInboundMessage::ClearAgentAttention { .. }
+        | SessionInboundMessage::DeleteAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
-        SessionInboundMessage::FetchAgentHistory(_) => {
+        SessionInboundMessage::ClientHeartbeat(_)
+        | SessionInboundMessage::RegisterPushToken { .. }
+        | SessionInboundMessage::PushUnregister { .. }
+        | SessionInboundMessage::FetchAgentHistory(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
         SessionInboundMessage::FetchAgents(_)
@@ -1127,6 +1161,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
 
 fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
     match message {
+        SessionInboundMessage::ClearAgentAttention { request_id, .. } => request_id.as_deref(),
+        SessionInboundMessage::PushUnregister { request_id, .. } => Some(request_id),
         SessionInboundMessage::Ping { request_id, .. }
         | SessionInboundMessage::SubscriptionRelease { request_id, .. }
         | SessionInboundMessage::FetchAgent { request_id, .. }
@@ -1254,14 +1290,44 @@ fn request_handler(
     message: SessionInboundMessage,
 ) -> futures_util::future::BoxFuture<'static, ()> {
     boxed_handlers! { message,
+        SessionInboundMessage::ClearAgentAttention { request_id, agent_id } => {
+            services.agent.clear_agent_attention(&ctx, request_id, agent_id).await;
+        }
+        SessionInboundMessage::ClientHeartbeat(mut heartbeat) => {
+            heartbeat.app_visibility_changed_at.get_or_insert_with(|| heartbeat.last_activity_at.clone());
+            let token = {
+                let mut source = ctx.owned_streams.lock().expect("owned streams mutex poisoned");
+                source.heartbeat = Some(*heartbeat);
+                source.push_token.clone()
+            };
+            if let Some(token) = token {
+                services.push.renew(&token, None);
+            }
+        }
+        SessionInboundMessage::RegisterPushToken { token, preferences } => {
+            let token = token.trim();
+            if !token.is_empty() {
+                ctx.owned_streams.lock().expect("owned streams mutex poisoned").push_token = Some(token.to_owned());
+                services.push.renew(token, preferences);
+            }
+        }
+        SessionInboundMessage::PushUnregister { token, request_id } => {
+            let token = token.trim();
+            services.push.revoke(token);
+            {
+                let mut source = ctx.owned_streams.lock().expect("owned streams mutex poisoned");
+                if source.push_token.as_deref() == Some(token) {
+                    source.push_token = None;
+                }
+            }
+            ctx.send_session(SessionOutboundMessage::PushUnregisterResponse {
+                payload: Box::new(paseo_protocol::PushUnregisterResponsePayload { request_id }),
+            }).await;
+        }
         // Preserve the unsupported-request reply until the session handlers land.
         request @ (SessionInboundMessage::AgentRewind { .. }
         | SessionInboundMessage::FetchRecentProviderSessions(_)
-        | SessionInboundMessage::ImportAgent(_)
-        | SessionInboundMessage::ClientHeartbeat(_)
-        | SessionInboundMessage::ClearAgentAttention { .. }
-        | SessionInboundMessage::RegisterPushToken { .. }
-        | SessionInboundMessage::PushUnregister { .. }) => {
+        | SessionInboundMessage::ImportAgent(_)) => {
             if let Some(id) = paseo_protocol::request_id(&request) {
                 ctx.send_rpc_error(id, Some(inbound_message_type(&request).to_owned()),
                     format!("Unknown request, try upgrading the daemon (currently v{})", env!("CARGO_PKG_VERSION")),

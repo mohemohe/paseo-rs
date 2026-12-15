@@ -1,0 +1,311 @@
+//! Leased push subscriptions shared by all connections to one daemon.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use paseo_core::{ensure_private_file, write_private_file_atomic};
+use paseo_protocol::agent::{AttentionNotification, AttentionReason};
+use paseo_protocol::session::NotificationPreferences;
+use serde_json::{Value, json};
+
+use super::workspace::iso8601_to_unix_ms;
+use crate::integrations::PushSender;
+use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
+
+const LEASE_MS: i64 = 48 * 60 * 60 * 1_000;
+
+pub(crate) struct PushService {
+    store: Mutex<TokenStore>,
+    sender: Arc<dyn PushSender>,
+}
+
+impl PushService {
+    pub(crate) fn new(home: &Path, sender: Arc<dyn PushSender>) -> Self {
+        Self {
+            store: Mutex::new(TokenStore::load(
+                home.join("push-tokens.json"),
+                unix_time_ms(),
+            )),
+            sender,
+        }
+    }
+
+    fn store(&self) -> std::sync::MutexGuard<'_, TokenStore> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn renew(&self, token: &str, preferences: Option<NotificationPreferences>) {
+        self.store().renew(token, preferences, unix_time_ms());
+    }
+
+    pub(crate) fn revoke(&self, token: &str) {
+        let mut store = self.store();
+        if let Some(index) = store
+            .entries
+            .iter()
+            .position(|entry| entry.token == token.trim())
+        {
+            let mut next = store.entries.clone();
+            next.remove(index);
+            store.persist(next);
+        }
+    }
+
+    pub(crate) fn send(&self, notification: &AttentionNotification) {
+        let tokens = self
+            .store()
+            .recipients(notification.data.reason, unix_time_ms());
+        if !tokens.is_empty() {
+            self.sender.send(&tokens, notification);
+        }
+    }
+}
+
+fn normalize(mut prefs: NotificationPreferences) -> NotificationPreferences {
+    prefs.enabled.get_or_insert(true);
+    let events = prefs.events.get_or_insert_default();
+    events.agent_permission.get_or_insert(true);
+    events.agent_error.get_or_insert(true);
+    events.agent_finished.get_or_insert(false);
+    events.terminal_needs_input.get_or_insert(true);
+    events.terminal_finished.get_or_insert(false);
+    let plugins = prefs.plugins.get_or_insert_default();
+    plugins.enabled.get_or_insert(true);
+    let muted = plugins.muted.get_or_insert_default();
+    *muted = muted
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    muted.sort();
+    muted.dedup();
+    prefs
+}
+
+#[derive(Clone)]
+struct Subscription {
+    token: String,
+    expires_at: i64,
+    preferences: Option<NotificationPreferences>,
+}
+
+impl Subscription {
+    fn parse(value: &Value) -> Option<Self> {
+        let token = value.get("token")?.as_str()?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let expires_at = iso8601_to_unix_ms(value.get("expiresAt")?.as_str()?)?;
+        let preferences = match value.get("preferences").filter(|prefs| prefs.is_object()) {
+            Some(prefs) => Some(normalize(serde_json::from_value(prefs.clone()).ok()?)),
+            None => None,
+        };
+        Some(Self {
+            token: token.to_owned(),
+            expires_at,
+            preferences,
+        })
+    }
+
+    fn accepts(&self, reason: AttentionReason) -> bool {
+        let Some(prefs) = &self.preferences else {
+            // Clients predating pushNotificationPreferences opt into finishes.
+            return reason != AttentionReason::Error;
+        };
+        prefs.enabled == Some(true)
+            && prefs.events.as_ref().is_some_and(|events| match reason {
+                AttentionReason::Permission => events.agent_permission == Some(true),
+                AttentionReason::Error => events.agent_error == Some(true),
+                AttentionReason::Finished => events.agent_finished == Some(true),
+            })
+    }
+}
+
+struct TokenStore {
+    path: PathBuf,
+    entries: Vec<Subscription>,
+}
+
+fn upsert(entries: &mut Vec<Subscription>, entry: Subscription) {
+    if let Some(current) = entries.iter_mut().find(|item| item.token == entry.token) {
+        *current = entry;
+    } else {
+        entries.push(entry);
+    }
+}
+
+impl TokenStore {
+    fn load(path: PathBuf, now: i64) -> Self {
+        let mut store = Self {
+            path,
+            entries: Vec::new(),
+        };
+        ensure_private_file(&store.path);
+        let value: Value = match std::fs::read(&store.path)
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(std::io::Error::from))
+        {
+            Ok(value) => value,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "Failed to load push tokens");
+                }
+                return store;
+            }
+        };
+        if let Some(entries) = value["subscriptions"].as_array() {
+            for entry in entries.iter().filter_map(Subscription::parse) {
+                upsert(&mut store.entries, entry);
+            }
+        }
+        if let Some(tokens) = value["tokens"]
+            .as_array()
+            .filter(|tokens| !tokens.is_empty())
+        {
+            let mut next = store.entries.clone();
+            for token in tokens
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let expires_at = now + LEASE_MS;
+                if let Some(entry) = next.iter_mut().find(|entry| entry.token == token) {
+                    entry.expires_at = expires_at;
+                } else {
+                    next.push(Subscription {
+                        token: token.to_owned(),
+                        expires_at,
+                        preferences: None,
+                    });
+                }
+            }
+            store.persist(next);
+        }
+        store
+    }
+
+    fn renew(&mut self, token: &str, preferences: Option<NotificationPreferences>, now: i64) {
+        let token = token.trim();
+        if token.is_empty() {
+            return;
+        }
+        let current = self.entries.iter().find(|entry| entry.token == token);
+        let preferences = preferences.map(normalize);
+        if let Some(entry) = current
+            && entry.expires_at - now > LEASE_MS / 2
+            && (preferences.is_none() || preferences == entry.preferences)
+        {
+            return;
+        }
+        let mut next = self.entries.clone();
+        upsert(
+            &mut next,
+            Subscription {
+                token: token.to_owned(),
+                expires_at: now + LEASE_MS,
+                preferences: preferences
+                    .or_else(|| current.and_then(|entry| entry.preferences.clone())),
+            },
+        );
+        self.persist(next);
+    }
+
+    fn recipients(&mut self, reason: AttentionReason, now: i64) -> Vec<String> {
+        if self.entries.iter().any(|entry| entry.expires_at <= now) {
+            let mut active = self.entries.clone();
+            active.retain(|entry| entry.expires_at > now);
+            self.persist(active);
+        }
+        self.entries
+            .iter()
+            .filter(|entry| entry.expires_at > now && entry.accepts(reason))
+            .map(|entry| entry.token.clone())
+            .collect()
+    }
+
+    fn persist(&mut self, next: Vec<Subscription>) {
+        let subscriptions: Vec<_> = next
+            .iter()
+            .map(|entry| {
+                let mut value = json!({
+                    "token": entry.token,
+                    "expiresAt": iso8601_utc_from_unix_ms(entry.expires_at)
+                });
+                if let Some(prefs) = &entry.preferences {
+                    value["preferences"] = json!(prefs);
+                }
+                value
+            })
+            .collect();
+        let payload = json!({ "subscriptions": subscriptions });
+        match write_private_file_atomic(&self.path, format!("{payload:#}\n")) {
+            Ok(()) => self.entries = next,
+            Err(error) => tracing::warn!(%error, "Failed to persist push tokens"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_push_renews_at_half_lease_and_preserves_preferences() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("push-tokens.json");
+        let mut store = TokenStore::load(path.clone(), 0);
+        store.renew("  phone ", Some(NotificationPreferences::default()), 0);
+        store.renew("phone", None, LEASE_MS / 2 - 1);
+        assert_eq!(store.entries[0].expires_at, LEASE_MS);
+        store.renew("phone", None, LEASE_MS / 2);
+        let mut restored = TokenStore::load(path.clone(), LEASE_MS);
+        let expires = LEASE_MS + LEASE_MS / 2;
+        assert_eq!(restored.entries.len(), 1);
+        assert_eq!(restored.entries[0].expires_at, expires);
+        assert_eq!(
+            restored.recipients(AttentionReason::Error, expires - 1),
+            ["phone"]
+        );
+        assert!(
+            restored
+                .recipients(AttentionReason::Finished, expires - 1)
+                .is_empty()
+        );
+        assert!(
+            restored
+                .recipients(AttentionReason::Permission, expires)
+                .is_empty()
+        );
+        assert!(TokenStore::load(path, expires).entries.is_empty());
+    }
+
+    #[test]
+    fn attention_push_migrates_legacy_tokens_and_filters_preferences() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("push-tokens.json");
+        std::fs::write(&path, r#"{"tokens":[" old ", "old", ""]}"#).unwrap();
+        let mut store = TokenStore::load(path.clone(), 0);
+        store.renew("modern", Some(NotificationPreferences::default()), 1);
+        assert_eq!(
+            store.recipients(AttentionReason::Permission, 1),
+            ["old", "modern"]
+        );
+        assert_eq!(store.recipients(AttentionReason::Error, 1), ["modern"]);
+        assert_eq!(store.recipients(AttentionReason::Finished, 1), ["old"]);
+        store.renew(
+            "old",
+            Some(NotificationPreferences {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+            2,
+        );
+        let mut restored = TokenStore::load(path, 3);
+        assert_eq!(
+            restored.recipients(AttentionReason::Permission, 3),
+            ["modern"]
+        );
+        assert!(restored.recipients(AttentionReason::Finished, 3).is_empty());
+    }
+}
