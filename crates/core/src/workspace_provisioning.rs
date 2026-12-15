@@ -1512,6 +1512,36 @@ struct PaseoWorktreeMetadata<'a> {
     base_ref: Option<&'a str>,
 }
 
+/// Change only the base fields, restoring the previous metadata if publishing
+/// the corresponding workspace records fails. The caller serializes by root.
+pub fn update_paseo_worktree_base(
+    worktree_root: &Path,
+    base_ref: &str,
+    publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let git_dir = git_dir_for_worktree_root(worktree_root)?;
+    if !has_paseo_worktree_metadata_in_git_dir(&git_dir) {
+        return Err(io::Error::other(
+            "Cannot change base: missing worktree metadata",
+        ));
+    }
+    let path = git_dir.join("paseo").join("worktree.json");
+    let previous: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read(&path)?)?;
+    let mut next = previous.clone();
+    next.insert(
+        "baseRefName".into(),
+        validated_branch_name_from_ref(base_ref)?.into(),
+    );
+    next.insert("baseRef".into(), base_ref.into());
+    write_json_file_atomic(&path, &next)?;
+    if let Err(error) = publish() {
+        write_json_file_atomic(&path, &previous)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn write_paseo_worktree_metadata(
     worktree_root: &Path,
     base_ref_name: &str,

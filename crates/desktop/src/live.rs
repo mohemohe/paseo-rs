@@ -251,6 +251,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::UsageFailed { message } => {
                 state.usage_error = Some(message);
             }
+            BridgeEvent::CommitDiff { request_id, result } => {
+                crate::commit::receive(state, &request_id, result);
+            }
             BridgeEvent::GitActionFinished {
                 workspace_id,
                 action,

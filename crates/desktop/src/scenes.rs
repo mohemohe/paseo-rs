@@ -430,6 +430,47 @@ fn archive_confirm(state: &mut State) {
     crate::sidebar_archive::scene(state);
 }
 
+fn commit_dialog(state: &mut State) {
+    *state = State::default();
+    if let Some(workspace) = state
+        .workspaces
+        .iter_mut()
+        .find(|ws| ws.id == state.selected_workspace)
+    {
+        workspace.git.get_or_insert_default().is_dirty = true;
+    }
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["checkoutCommitPaths".to_owned()].into(),
+        ..Default::default()
+    });
+    crate::sidebar_actions::run_git_action(state, crate::state::GitAction::Commit);
+    let Some(MockOutgoingAction::CommitDiffRequested { request_id, .. }) =
+        state.outgoing_actions.last()
+    else {
+        return;
+    };
+    let request_id = request_id.clone();
+    let files = [
+        ("src/bookmarks/filter.rs", 'M', 12, 4, true),
+        ("tests/bookmarks.rs", 'A', 36, 0, true),
+        ("src/bookmarks/query.rs", 'R', 3, 1, true),
+        ("docs/legacy.md", 'D', 0, 18, false),
+    ]
+    .into_iter()
+    .map(
+        |(path, marker, additions, deletions, selected)| crate::commit::File {
+            old_path: None,
+            path: path.into(),
+            marker,
+            additions,
+            deletions,
+            selected,
+        },
+    )
+    .collect();
+    crate::commit::receive(state, &request_id, Ok(files));
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
@@ -456,4 +497,5 @@ pub(crate) static SCENES: SceneTable = &[
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),
     ("archive-confirm", archive_confirm),
+    ("commit-dialog", commit_dialog),
 ];

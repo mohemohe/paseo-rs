@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"checkout_merge_from_base_request","cwd":"/repo","baseRef":"main","requireCleanTarget":false,"requestId":"req-checkout_merge_from_base"}}

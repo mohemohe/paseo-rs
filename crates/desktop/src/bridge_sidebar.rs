@@ -9,12 +9,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use paseo_client::{
-    checkout_commit_request, checkout_pull_request, checkout_push_request, new_request_id,
-    provider_usage_list_request, usage_list_reports_request, workspace_pin_set_request,
+    checkout_commit_request_with_paths, checkout_diff_get_request,
+    checkout_merge_from_base_request, checkout_merge_request, checkout_pull_request,
+    checkout_push_request, checkout_refresh_request, new_request_id, provider_usage_list_request,
+    usage_list_reports_request, workspace_pin_set_request,
 };
-use paseo_protocol::checkout::{CheckoutStatusPayload, CheckoutUpstreamState};
+use paseo_protocol::checkout::{
+    CheckoutDiffCompare, CheckoutDiffMode, CheckoutMergeStrategy, CheckoutStatusPayload,
+    CheckoutUpstreamState,
+};
 use paseo_protocol::forge::{
-    PullRequestCheckStatus, PullRequestChecksStatus, PullRequestState, WorkspacePullRequest,
+    CheckoutPrStatus, CheckoutPrStatusPayload, PullRequestCheck, PullRequestCheckStatus,
+    PullRequestChecksStatus, PullRequestState, WorkspacePullRequest,
 };
 use paseo_protocol::usage::{
     AvailableUsageReport, ProviderUsage, ProviderUsageStatus, UsageAccount, UsageEntryReport,
@@ -38,7 +44,8 @@ use crate::sidebar_model::{
     check_summary, pr_number_from_url,
 };
 use crate::state::{
-    GitAction, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry, WorkspaceKind,
+    GitAction, GitRequest, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry,
+    WorkspaceKind,
 };
 
 /// Upstream's history page size (`AGENT_HISTORY_PAGE_LIMIT`).
@@ -98,6 +105,7 @@ enum Pending {
     History,
     Refresh(String),
     Usage,
+    CommitDiff,
     Git {
         workspace_id: String,
         action: GitAction,
@@ -124,6 +132,10 @@ pub(crate) struct CheckoutFacts {
     ahead: Option<u64>,
     behind: Option<u64>,
     ahead_of_base: u64,
+    behind_of_base: u64,
+    base_ref: Option<String>,
+    on_base: bool,
+    can_merge_locally: bool,
     has_remote: bool,
     is_paseo_owned_worktree: bool,
     upstream: Option<GitUpstreamState>,
@@ -131,11 +143,46 @@ pub(crate) struct CheckoutFacts {
     first_push: bool,
 }
 
+/// Upstream readBaseBranchRelation. A remote other than origin is not a local merge target.
+/// Older hosts omit baseRefBranch, so infer the relation from the spelling of the ref.
+fn base_relation(status: &CheckoutStatusPayload, base: &str) -> (bool, bool) {
+    let Some(current) = status.current_branch.as_option() else {
+        return (false, false);
+    };
+    if !status.base_ref_branch.is_missing() {
+        return status
+            .base_ref_branch
+            .as_value()
+            .map_or((false, false), |target| {
+                let local = target
+                    .remote
+                    .as_option()
+                    .is_none_or(|remote| remote == "origin");
+                (target.is_current, local && target.branch != *current)
+            });
+    }
+    let local = base
+        .strip_prefix("refs/heads/")
+        .or_else(|| base.strip_prefix("origin/"))
+        .unwrap_or(base);
+    let target = base.strip_prefix("refs/remotes/origin/").unwrap_or(local);
+    let supported = !base.starts_with("refs/remotes/") || base.starts_with("refs/remotes/origin/");
+    (local == current, supported && target != current)
+}
+
 impl CheckoutFacts {
     pub(crate) fn from_status(status: &CheckoutStatusPayload) -> Option<Self> {
         if !status.is_git || !status.error.is_null() {
             return None;
         }
+        let base_ref = if status.base_ref_exact.is_missing() {
+            status.base_ref.as_option()
+        } else {
+            status.base_ref_exact.as_value()
+        }
+        .filter(|base| !base.trim().is_empty());
+        let (on_base, can_merge_locally) =
+            base_ref.map_or((false, false), |base| base_relation(status, base));
         let upstream = status.upstream_state.as_ref().map(|state| match state {
             CheckoutUpstreamState::Tracked => GitUpstreamState::Tracked,
             CheckoutUpstreamState::None => GitUpstreamState::None,
@@ -156,6 +203,13 @@ impl CheckoutFacts {
                 .ahead_behind
                 .as_option()
                 .map_or(0, |ab| count(ab.ahead)),
+            behind_of_base: status
+                .ahead_behind
+                .as_option()
+                .map_or(0, |ab| count(ab.behind)),
+            base_ref: base_ref.cloned(),
+            on_base,
+            can_merge_locally,
             has_remote: status.has_remote,
             is_paseo_owned_worktree: status.is_paseo_owned_worktree,
             upstream,
@@ -164,14 +218,22 @@ impl CheckoutFacts {
         })
     }
 
-    pub(crate) fn apply(&self, workspace: &WorkspaceDescriptor, git: &mut GitSummary) {
-        if let Some(runtime) = workspace.git_runtime.as_value()
-            && runtime.current_branch.as_value() == self.branch.as_ref()
+    pub(crate) fn apply(&self, workspace: &WorkspaceDescriptor, git: &mut Option<GitSummary>) {
+        // A status may arrive before the descriptor has its first gitRuntime.
+        if workspace
+            .git_runtime
+            .as_value()
+            .is_none_or(|runtime| runtime.current_branch.as_value() == self.branch.as_ref())
         {
+            let git = git.get_or_insert_default();
             git.is_dirty = self.is_dirty.unwrap_or(git.is_dirty);
             git.ahead = self.ahead;
             git.behind = self.behind;
             git.ahead_of_base = self.ahead_of_base;
+            git.behind_of_base = self.behind_of_base;
+            git.base_ref.clone_from(&self.base_ref);
+            git.on_base = self.on_base;
+            git.can_merge_locally = self.can_merge_locally;
             git.has_remote = self.has_remote;
             git.is_paseo_owned_worktree = self.is_paseo_owned_worktree;
             git.upstream_state = self.upstream;
@@ -507,18 +569,50 @@ impl SidebarRequests {
         message
     }
 
+    pub(crate) fn commit_diff_request(
+        &mut self,
+        cwd: String,
+        request_id: String,
+    ) -> SessionInboundMessage {
+        let message = checkout_diff_get_request(
+            &request_id,
+            &cwd,
+            CheckoutDiffCompare {
+                mode: CheckoutDiffMode::Uncommitted,
+                base_ref: None,
+                ignore_whitespace: None,
+            },
+        );
+        self.track(request_id, Pending::CommitDiff);
+        message
+    }
+
     pub(crate) fn git_request(
         &mut self,
         workspace_id: String,
         cwd: String,
-        action: GitAction,
+        request: GitRequest,
     ) -> SessionInboundMessage {
         let request_id = new_request_id();
-        let message = match action {
-            GitAction::Commit => checkout_commit_request(&request_id, &cwd, None, Some(true)),
+        let action = request.action();
+        let message = match request {
+            GitRequest::Commit { message, paths } => {
+                checkout_commit_request_with_paths(&request_id, &cwd, message, Some(true), paths)
+            }
+            GitRequest::MergeLocally(base) => checkout_merge_request(
+                &request_id,
+                &cwd,
+                Some(base),
+                Some(CheckoutMergeStrategy::Merge),
+                Some(true),
+            ),
+            GitRequest::UpdateFromBase(base) => {
+                checkout_merge_from_base_request(&request_id, &cwd, Some(base), Some(true))
+            }
+            GitRequest::Refresh => checkout_refresh_request(&request_id, &cwd),
             // Upstream `pullAndPush` pulls first and pushes only after the pull succeeded.
-            GitAction::Pull | GitAction::PullAndPush => checkout_pull_request(&request_id, &cwd),
-            GitAction::Push => checkout_push_request(&request_id, &cwd),
+            GitRequest::Pull | GitRequest::PullAndPush => checkout_pull_request(&request_id, &cwd),
+            GitRequest::Push => checkout_push_request(&request_id, &cwd),
         };
         self.track(
             request_id,
@@ -653,7 +747,32 @@ impl SidebarRequests {
                     observed.events.push(self.usage_event());
                 }
             }
-            SessionOutboundMessage::CheckoutCommitResponse { payload }
+            SessionOutboundMessage::CheckoutDiffGetResponse { payload } => {
+                // Upstream may expand ~ in the reply cwd. Match by the dialog's unique id.
+                if self.pending.get(&payload.request_id) != Some(&Pending::CommitDiff) {
+                    return None;
+                }
+                self.pending.remove(&payload.request_id);
+                let result = if let Some(error) = payload.error.as_option() {
+                    Err(error.message.clone())
+                } else if payload.diff_too_large == Some(true) && payload.files.is_empty() {
+                    Err("差分が大きすぎるためファイルを取得できません".into())
+                } else {
+                    Ok(payload
+                        .files
+                        .iter()
+                        .map(crate::commit::File::from)
+                        .collect())
+                };
+                observed.events.push(BridgeEvent::CommitDiff {
+                    request_id: payload.request_id.clone(),
+                    result,
+                });
+            }
+            SessionOutboundMessage::CheckoutRefreshResponse { payload }
+            | SessionOutboundMessage::CheckoutMergeResponse { payload }
+            | SessionOutboundMessage::CheckoutMergeFromBaseResponse { payload }
+            | SessionOutboundMessage::CheckoutCommitResponse { payload }
             | SessionOutboundMessage::CheckoutPullResponse { payload }
             | SessionOutboundMessage::CheckoutPushResponse { payload } => {
                 let Some(Pending::Git {
@@ -721,6 +840,10 @@ impl SidebarRequests {
                 error: Some(message),
             },
             Pending::CreateWorkspace => BridgeEvent::WorkspaceCreateFailed { message },
+            Pending::CommitDiff => BridgeEvent::CommitDiff {
+                request_id: request_id.into(),
+                result: Err(message),
+            },
             Pending::History | Pending::Refresh(_) => BridgeEvent::HistoryFailed {
                 request_id: request_id.to_owned(),
                 message,
@@ -1022,21 +1145,157 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
     }
 }
 
+/// Per-connection PR reads. A negative reply also satisfies the read until the
+/// checkout changes. An inline update supersedes any older request for this cwd.
+#[derive(Default)]
+pub(crate) struct SidebarPrs {
+    entries: BTreeMap<String, PrEntry>,
+    queued: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct PrEntry {
+    hint: Option<PullRequestHint>,
+    last_update: Option<CheckoutStatusPayload>,
+    pending: Option<String>,
+    needs_fallback: bool,
+    loaded: bool,
+}
+
+fn descriptor_pr(workspace: &WorkspaceDescriptor) -> Option<&WorkspacePullRequest> {
+    workspace.github_runtime.as_value()?.pull_request.as_value()
+}
+
+impl SidebarPrs {
+    pub(crate) fn observe(&mut self, workspaces: &BTreeMap<String, WorkspaceDescriptor>) {
+        let mut observed = BTreeMap::new();
+        for ws in workspaces.values() {
+            if ws.project_kind == paseo_protocol::workspace::ProjectKind::Git
+                || ws.workspace_kind != paseo_protocol::workspace::WorkspaceKind::Directory
+            {
+                *observed
+                    .entry(ws.workspace_directory.as_str())
+                    .or_insert(false) |= descriptor_pr(ws).is_none();
+            }
+        }
+        self.entries
+            .retain(|cwd, _| observed.contains_key(cwd.as_str()));
+        for (cwd, needs_fallback) in observed {
+            let entry = self.entries.entry(cwd.to_owned()).or_default();
+            entry.needs_fallback = needs_fallback;
+            if needs_fallback && !entry.loaded && entry.pending.is_none() {
+                self.queued.insert(cwd.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn next_request(&mut self) -> Option<SessionInboundMessage> {
+        while let Some(cwd) = self.queued.pop_first() {
+            if let Some(entry) = self.entries.get_mut(&cwd)
+                && entry.needs_fallback
+                && !entry.loaded
+                && entry.pending.is_none()
+            {
+                let id = new_request_id();
+                entry.pending = Some(id.clone());
+                return Some(paseo_client::checkout_pr_status_request(&id, &cwd));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        update: &paseo_protocol::checkout::CheckoutStatusUpdatePayload,
+    ) -> bool {
+        let cwd = &update.status.cwd;
+        let entry = self.entries.entry(cwd.clone()).or_default();
+        let mut status = update.status.clone();
+        status.request_id.clear();
+        let changed = entry.last_update.as_ref() != Some(&status);
+        entry.last_update = Some(status);
+        if let Some(pr) = update.pr_status.as_ref().filter(|pr| pr.cwd == *cwd) {
+            return entry.apply(pr);
+        }
+        if changed {
+            entry.pending = None;
+            entry.loaded = !update.status.is_git;
+            if entry.needs_fallback && !entry.loaded {
+                self.queued.insert(cwd.clone());
+            }
+            return entry.hint.take().is_some() && entry.needs_fallback;
+        }
+        false
+    }
+
+    pub(crate) fn reply(&mut self, pr: &CheckoutPrStatusPayload) -> bool {
+        self.entries
+            .get_mut(&pr.cwd)
+            .is_some_and(|entry| entry.pending.as_ref() == Some(&pr.request_id) && entry.apply(pr))
+    }
+
+    pub(crate) fn project(&self, workspace: &WorkspaceDescriptor, facts: &mut DescriptorFacts) {
+        if descriptor_pr(workspace).is_none() {
+            facts.pull_request = self
+                .entries
+                .get(&workspace.workspace_directory)
+                .and_then(|entry| entry.hint.clone());
+        }
+    }
+}
+
+impl PrEntry {
+    fn apply(&mut self, pr: &CheckoutPrStatusPayload) -> bool {
+        self.pending = None;
+        self.loaded = true;
+        let hint = pr.status.as_option().and_then(checkout_pr_hint);
+        let changed = self.hint != hint;
+        self.hint = hint;
+        changed && self.needs_fallback
+    }
+}
+
 /// Upstream `selectPrHintFromStatus` over a descriptor's pull request.
 pub(crate) fn pull_request_hint(pull_request: &WorkspacePullRequest) -> Option<PullRequestHint> {
-    // Upstream `selectPrHintFromStatus`: no hint without a URL that names the PR's number.
-    let number = pr_number_from_url(&pull_request.url)?;
-    let state = if pull_request.merged() {
+    pr_hint(
+        &pull_request.url,
+        &pull_request.state,
+        pull_request.is_merged,
+        pull_request.is_draft.unwrap_or(false),
+        pull_request.checks.as_deref().unwrap_or_default(),
+        pull_request.checks_status.as_ref(),
+    )
+}
+
+fn checkout_pr_hint(status: &CheckoutPrStatus) -> Option<PullRequestHint> {
+    pr_hint(
+        &status.url,
+        &status.state,
+        status.is_merged,
+        status.is_draft,
+        &status.checks,
+        status.checks_status.as_ref(),
+    )
+}
+
+fn pr_hint(
+    url: &str,
+    state: &PullRequestState,
+    merged: bool,
+    draft: bool,
+    checks: &[PullRequestCheck],
+    checks_status: Option<&PullRequestChecksStatus>,
+) -> Option<PullRequestHint> {
+    let number = pr_number_from_url(url)?;
+    let state = if merged || *state == PullRequestState::Merged {
         PrState::Merged
-    } else if pull_request.state == PullRequestState::Open {
+    } else if *state == PullRequestState::Open {
         PrState::Open
     } else {
         PrState::Closed
     };
-    let checks: Vec<CheckStatus> = pull_request
-        .checks
+    let checks: Vec<CheckStatus> = checks
         .iter()
-        .flatten()
         .map(|check| match check.status {
             PullRequestCheckStatus::Success => CheckStatus::Success,
             PullRequestCheckStatus::Failure => CheckStatus::Failure,
@@ -1047,21 +1306,18 @@ pub(crate) fn pull_request_hint(pull_request: &WorkspacePullRequest) -> Option<P
             }
         })
         .collect();
-    let checks_status = pull_request
-        .checks_status
-        .as_ref()
-        .and_then(|status| match status {
-            PullRequestChecksStatus::None => Some(ChecksStatus::None),
-            PullRequestChecksStatus::Pending => Some(ChecksStatus::Pending),
-            PullRequestChecksStatus::Success => Some(ChecksStatus::Success),
-            PullRequestChecksStatus::Failure => Some(ChecksStatus::Failure),
-            PullRequestChecksStatus::Other(_) => None,
-        });
+    let checks_status = checks_status.and_then(|status| match status {
+        PullRequestChecksStatus::None => Some(ChecksStatus::None),
+        PullRequestChecksStatus::Pending => Some(ChecksStatus::Pending),
+        PullRequestChecksStatus::Success => Some(ChecksStatus::Success),
+        PullRequestChecksStatus::Failure => Some(ChecksStatus::Failure),
+        PullRequestChecksStatus::Other(_) => None,
+    });
     Some(PullRequestHint {
         number: Some(number),
-        url: pull_request.url.clone(),
+        url: url.to_owned(),
         state,
-        draft: pull_request.is_draft.unwrap_or(false),
+        draft,
         checks: check_summary(&checks, checks_status),
     })
 }
@@ -1111,11 +1367,7 @@ pub(crate) fn descriptor_facts(workspace: &WorkspaceDescriptor) -> DescriptorFac
     }
     .map(|branch| branch.trim().to_owned())
     .filter(|branch| !branch.is_empty() && branch != "HEAD");
-    let pull_request = workspace
-        .github_runtime
-        .as_value()
-        .and_then(|runtime| runtime.pull_request.as_value())
-        .and_then(pull_request_hint);
+    let pull_request = descriptor_pr(workspace).and_then(pull_request_hint);
     let kind = match workspace.workspace_kind {
         paseo_protocol::workspace::WorkspaceKind::Worktree => WorkspaceKind::Worktree,
         paseo_protocol::workspace::WorkspaceKind::LocalCheckout
@@ -1163,7 +1415,7 @@ pub(crate) fn descriptor_facts(workspace: &WorkspaceDescriptor) -> DescriptorFac
             is_paseo_owned_worktree: runtime.is_paseo_owned_worktree.unwrap_or(false),
             upstream_state: None,
             sync_remotes: None,
-            has_first_push_remote: false,
+            ..GitSummary::default()
         }),
     }
 }
@@ -1257,6 +1509,59 @@ mod tests {
             }
             other => panic!("expected a workspace frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn checkout_pr_fills_missing_descriptor_and_inline_update_supersedes_old_reply() {
+        let SessionOutboundMessage::CheckoutStatusUpdate { mut payload } =
+            session_frame(&fixture("checkout_status_update.json"))
+        else {
+            panic!()
+        };
+        let mut pr = payload.pr_status.take().unwrap();
+        let mut ws = descriptor("fetch_workspaces_response_runtime_no_pr.json");
+        ws.workspace_directory = pr.cwd.clone();
+        let mut with_pr = descriptor("workspace_update_git_runtime.json");
+        with_pr.workspace_directory = pr.cwd.clone();
+        let rows = BTreeMap::from([
+            (ws.id.clone(), ws.clone()),
+            (with_pr.id.clone(), with_pr.clone()),
+        ]);
+        let mut prs = SidebarPrs::default();
+        prs.observe(&rows);
+        pr.request_id = request_id(&prs.next_request().unwrap());
+        prs.observe(&rows);
+        assert!(prs.next_request().is_none());
+        let status = pr.status.0.as_mut().unwrap();
+        status.url = "https://gitlab.example/org/repo/-/merge_requests/7".into();
+        status.is_merged = true;
+        assert!(prs.reply(&pr));
+        let mut facts = descriptor_facts(&ws);
+        prs.project(&ws, &mut facts);
+        let hint = facts.pull_request.unwrap();
+        assert_eq!(hint.number, Some(7));
+        assert_eq!(hint.state, PrState::Merged);
+        assert_eq!(hint.checks, Some(CheckSummary::Running));
+        let mut facts = descriptor_facts(&with_pr);
+        prs.project(&with_pr, &mut facts);
+        assert_eq!(facts.pull_request.unwrap().number, Some(366));
+
+        assert!(prs.update(&payload));
+        pr.request_id = request_id(&prs.next_request().unwrap());
+        payload.status.request_id = "another".into();
+        assert!(!prs.update(&payload));
+        assert!(prs.next_request().is_none());
+        payload.pr_status = Some(pr.clone());
+        assert!(prs.update(&payload));
+        pr.status.0 = None;
+        assert!(!prs.reply(&pr));
+        payload.pr_status = Some(pr);
+        assert!(prs.update(&payload));
+        prs.observe(&rows);
+        assert!(prs.next_request().is_none());
+        let mut facts = descriptor_facts(&ws);
+        prs.project(&ws, &mut facts);
+        assert!(facts.pull_request.is_none());
     }
 
     #[test]
@@ -1939,12 +2244,105 @@ mod tests {
     }
 
     #[test]
+    fn git_mutations_use_exact_base_and_reread_checkout_even_on_conflict() {
+        let mut sidebar = SidebarRequests::default();
+        let base = "refs/remotes/origin/main";
+        for (request, fixture, failure) in [
+            (
+                GitRequest::MergeLocally(base.into()),
+                "checkout_merge_response.json",
+                Some("Conflict"),
+            ),
+            (
+                GitRequest::UpdateFromBase(base.into()),
+                "checkout_merge_from_base_response.json",
+                None,
+            ),
+            (GitRequest::Refresh, "checkout_refresh_response.json", None),
+        ] {
+            let expected = request.action();
+            let message = sidebar.git_request("ws".into(), "/repo".into(), request);
+            match &message {
+                SessionInboundMessage::CheckoutMerge(payload) => {
+                    assert_eq!(payload.base_ref.as_deref(), Some(base));
+                    assert_eq!(payload.strategy, Some(CheckoutMergeStrategy::Merge));
+                    assert_eq!(payload.require_clean_target, Some(true));
+                }
+                SessionInboundMessage::CheckoutMergeFromBase(payload) => {
+                    assert_eq!(payload.base_ref.as_deref(), Some(base));
+                    assert_eq!(payload.require_clean_target, Some(true));
+                }
+                SessionInboundMessage::CheckoutRefresh { cwd, .. } => assert_eq!(cwd, "/repo"),
+                other => panic!("unexpected request: {other:?}"),
+            }
+            let reply = fixture_for(fixture, &request_id(&message));
+            let observed = sidebar.observe(&reply).unwrap();
+            assert!(matches!(observed.events.as_slice(),
+                [BridgeEvent::GitActionFinished { workspace_id, action, error }]
+                if workspace_id == "ws" && *action == expected && error.as_deref() == failure));
+            assert!(sidebar.observe(&reply).is_none());
+            let (cwd, id) = sidebar.checkout_request().unwrap();
+            assert_eq!(cwd, "/repo");
+            sidebar.checkout_rejected(&id);
+        }
+        let commit = sidebar.git_request(
+            "ws".into(),
+            "/repo".into(),
+            GitRequest::Commit {
+                message: Some("title".into()),
+                paths: Some(vec!["src/main.rs".into()]),
+            },
+        );
+        assert!(
+            matches!(commit, SessionInboundMessage::CheckoutCommit(payload)
+            if payload.message.as_deref() == Some("title") && payload.add_all == Some(true)
+                && payload.paths.as_ref().unwrap() == &["src/main.rs"])
+        );
+    }
+
+    #[test]
+    fn git_base_relation_respects_exact_ref_and_legacy_branch_names() {
+        let SessionOutboundMessage::CheckoutStatusResponse { mut payload } =
+            fixture_for("checkout_status_response_git.json", "id")
+        else {
+            unreachable!()
+        };
+        let facts = CheckoutFacts::from_status(&payload).unwrap();
+        assert_eq!(facts.base_ref.as_deref(), Some("refs/remotes/origin/main"));
+        assert!(facts.can_merge_locally && !facts.on_base);
+        if let OptionalNullable::Value(target) = &mut payload.base_ref_branch {
+            target.remote = paseo_protocol::RequiredNullable::value("fork".to_owned());
+        }
+        assert!(
+            !CheckoutFacts::from_status(&payload)
+                .unwrap()
+                .can_merge_locally
+        );
+        payload.base_ref_branch = OptionalNullable::Missing;
+        payload.base_ref_exact = OptionalNullable::Missing;
+        let facts = CheckoutFacts::from_status(&payload).unwrap();
+        assert_eq!(facts.base_ref.as_deref(), Some("main"));
+        assert!(facts.can_merge_locally);
+        assert_eq!(
+            base_relation(&payload, "refs/heads/feature/libesim-317"),
+            (true, false)
+        );
+        assert_eq!(
+            base_relation(&payload, "refs/remotes/fork/main"),
+            (false, false)
+        );
+    }
+
+    #[test]
     fn git_actions_send_upstream_requests_and_report_failures() {
         let mut sidebar = SidebarRequests::default();
         let commit = sidebar.git_request(
             "ws".to_owned(),
             "/Users/dev/src/libesim".to_owned(),
-            GitAction::Commit,
+            GitRequest::Commit {
+                message: None,
+                paths: None,
+            },
         );
         assert!(matches!(
             &commit,
@@ -1960,7 +2358,7 @@ mod tests {
                 if workspace_id == "ws" && message == "nothing to commit, working tree clean"
         ));
 
-        let push = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::Push);
+        let push = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitRequest::Push);
         assert!(matches!(push, SessionInboundMessage::CheckoutPush { .. }));
         let id = request_id(&push);
         let observed = sidebar
@@ -1975,14 +2373,15 @@ mod tests {
             }]
         ));
 
-        let pull = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::Pull);
+        let pull = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitRequest::Pull);
         assert!(matches!(pull, SessionInboundMessage::CheckoutPull { .. }));
     }
 
     #[test]
     fn pull_and_push_pushes_only_after_the_pull_succeeded() {
         let mut sidebar = SidebarRequests::default();
-        let pull = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::PullAndPush);
+        let pull =
+            sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitRequest::PullAndPush);
         assert!(matches!(pull, SessionInboundMessage::CheckoutPull { .. }));
         let observed = sidebar
             .observe(&fixture_for(
@@ -2015,7 +2414,8 @@ mod tests {
         ));
 
         // A failed pull finishes the action without pushing.
-        let pull = sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitAction::PullAndPush);
+        let pull =
+            sidebar.git_request("ws".to_owned(), "/repo".to_owned(), GitRequest::PullAndPush);
         let id = request_id(&pull);
         assert!(matches!(
             sidebar.reject(&id, "pull failed".to_owned()),

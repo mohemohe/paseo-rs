@@ -14,7 +14,7 @@ pub(crate) struct GitRemoteLocation {
     pub path: String,
 }
 
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_lowercase()
 }
 
@@ -28,7 +28,7 @@ fn normalize_remote_path(path: &str) -> Option<String> {
     }
 }
 
-fn is_valid_remote_host(host: &str) -> bool {
+pub(crate) fn is_valid_remote_host(host: &str) -> bool {
     if host.starts_with('[') && host.ends_with(']') {
         return true;
     }

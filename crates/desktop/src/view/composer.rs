@@ -15,7 +15,6 @@ use crate::composer::{
     UploadStatus,
 };
 use crate::icons;
-use crate::sidebar_actions::primary_git_action;
 use crate::state::{
     AgentStatus, ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill,
     set_open_menu,
@@ -173,9 +172,8 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
                     .color(t.status_danger),
             );
         // Upstream's pill opens the Changes tab, which the desktop does not have yet: it opens
-        // the header's git actions instead, which exist only while the checkout has a primary
-        // action (a committed, pushed branch still differs from its base).
-        diff_pill = if primary_git_action(workspace).is_some() {
+        // the header's git menu, including on a fully pushed branch.
+        diff_pill = if workspace.git.is_some() {
             diff_pill
                 .role("button")
                 .hover_fill(t.surface2)

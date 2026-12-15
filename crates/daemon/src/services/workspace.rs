@@ -11,6 +11,7 @@
 mod actions;
 mod archive;
 mod backing;
+mod base_branch;
 mod canonical;
 mod creation;
 mod cursor;
@@ -150,6 +151,7 @@ struct WorkspaceServiceInner {
     creations: CreationStore,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
+    base_branch_locks: KeyedLocks,
     agents: AgentStorage,
     labels: labels::WorkspaceLabels,
     archives: archive::ArchiveOperations,
@@ -241,6 +243,7 @@ impl WorkspaceService {
             inner: Arc::new(WorkspaceServiceInner {
                 creations: CreationStore::new(&paseo_home),
                 receipt_locks: KeyedLocks::default(),
+                base_branch_locks: KeyedLocks::default(),
                 agents: AgentStorage::new(paseo_home.join("agents")),
                 labels: labels::WorkspaceLabels::new(&registries.workspaces),
                 archives: archive::ArchiveOperations::default(),
@@ -258,6 +261,7 @@ impl WorkspaceService {
             }),
         };
         runtime::install_change_sink(&service.inner);
+        runtime::prewarm(&service.inner);
         service
     }
 
