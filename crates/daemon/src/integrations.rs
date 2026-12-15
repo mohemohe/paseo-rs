@@ -87,7 +87,7 @@ pub trait PushSender: Send + Sync {
     }
 }
 
-pub(crate) struct NoopPushSender;
+pub struct NoopPushSender;
 
 impl PushSender for NoopPushSender {
     fn send(&self, _: &[String], _: &AttentionNotification) {}
@@ -195,11 +195,7 @@ fn send_expo_batch(
 
 impl DaemonIntegrations {
     pub(crate) fn default_push_sender() -> Arc<dyn PushSender> {
-        if cfg!(test) {
-            Arc::new(NoopPushSender)
-        } else {
-            Arc::new(ExpoPushSender)
-        }
+        Arc::new(ExpoPushSender)
     }
 }
 

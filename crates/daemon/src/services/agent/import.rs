@@ -229,23 +229,12 @@ async fn register(
         let directory_root = root.clone();
         let directory = PathBuf::from(cwd);
         let title = tokio::task::spawn_blocking(move || {
-            let sessions =
-                paseo_agent::list_persisted_sessions(&directory_root, Some(&directory), 500, None)
-                    .map_err(io_error_message)?;
-            Ok::<_, String>(
-                sessions
-                    .into_iter()
-                    .find(|s| s.session_id == input.handle)
-                    .and_then(|s| {
-                        if s.is_custom_title {
-                            Some(s.title)
-                        } else {
-                            s.first_prompt_preview
-                                .as_deref()
-                                .and_then(derive_initial_agent_title)
-                        }
-                    }),
-            )
+            ClaudeCliLocator::with_executable(launch.executable)
+                .locate()
+                .map_err(|error| error.to_string())?;
+            paseo_agent::read_persisted_session(&directory_root, &input.handle, Some(&directory))
+                .map_err(io_error_message)
+                .map(|session| session.filter(|s| s.is_custom_title).map(|s| s.title))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -260,7 +249,10 @@ async fn register(
     record.last_error = StoredOptionalNullable::Null;
     // Stage the entire restoration in memory. A failed replay leaves the archived
     // record, including its workspace and labels, untouched.
-    let size = resume::hydrate_from_root(&inner, &record, Ok(root)).await?;
+    let (size, replay_title) = resume::hydrate_from_root(&inner, &record, Ok(root)).await?;
+    if archived.is_none() && record.title.as_option().is_none() {
+        record.title = optional_string_to_stored(replay_title);
+    }
     persist_agent_record(inner, record.clone()).await?;
     Ok((record, size))
 }

@@ -74,16 +74,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_command(fake_claude::find().expect("fake Claude")).await
+    }
+
+    async fn with_command(command: PathBuf) -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("claude");
         let record = home.path().join("record");
         let cwd = home.path().canonicalize().unwrap().join("example-project");
         fs::create_dir(&cwd).unwrap();
-        let fake = fake_claude::find().expect("fake Claude");
         fs::write(
             home.path().join("config.json"),
             json!({"agents":{"providers":{"claude":{
-                "command":[fake], "label":"Offline Claude", "env":{"CLAUDE_CONFIG_DIR":root,
+                "command":[command], "label":"Offline Claude", "env":{"CLAUDE_CONFIG_DIR":root,
                  "PASEO_FAKE_CLAUDE_SCRIPT":"rewind","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
             }}}})
             .to_string(),
@@ -227,6 +230,23 @@ async fn discovery_filters_by_directory_query_and_inclusive_activity_time() {
         .request(json!({"type":LIST,"since":"not-a-date"}), "rpc_error")
         .await;
     assert_eq!(error["code"], "invalid_since");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_claude_executable_rejects_fresh_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::with_command(dir.path().join("missing-claude")).await;
+    let reply = f.import().await;
+    assert_eq!(reply["status"], "agent_create_failed", "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("missing-claude"),
+        "{reply}"
+    );
+    assert_eq!(
+        f.list(json!({})).await["entries"][0]["providerHandleId"],
+        SESSION
+    );
     f.daemon.shutdown().await.unwrap();
 }
 
@@ -380,7 +400,7 @@ async fn concurrent_imports_into_existing_workspace_claim_the_session_once() {
     let workspace = f.import().await["agent"]["workspaceId"].clone();
     let dir = claude_project_dir(&f.home.path().join("claude"), &f.cwd);
     let user = json!({"type":"user","sessionId":"another","cwd":f.cwd,"uuid":"first",
-        "message":{"role":"user","content":"Inspect the logs"}});
+        "message":{"role":"user","content":"Inspect the logs\nThen report findings"}});
     let title = json!({"type":"ai-title","aiTitle":"Generated summary"});
     fs::write(dir.join("another.jsonl"), format!("{user}\n{title}\n")).unwrap();
     let mut other = Client::connect(&f.daemon, None).await;

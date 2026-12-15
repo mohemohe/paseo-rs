@@ -7,6 +7,10 @@ mod workspace_rpc;
 use std::{fs, path::Path};
 
 use paseo_agent::CLAUDE_REWIND_CAPABILITIES;
+use paseo_core::{
+    database::open_paseo_database,
+    timeline::{TIMELINE_SCHEMA, TimelineScope, create_sqlite_timeline_backend},
+};
 use paseo_daemon::DaemonHandle;
 use serde_json::{Value, json};
 use workspace_rpc::{Client, start};
@@ -140,6 +144,122 @@ async fn rejected_and_unknown_provider_outcomes_leave_no_open_intent() {
     }
 }
 
+#[tokio::test]
+async fn rewind_reconciles_pre_upgrade_prompts_and_persists_surviving_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, mut client, id) = create(home.path(), dir.path(), "").await;
+    client.subscribe(&id).await;
+    client.turn(&id, "first").await;
+    client.turn(&id, "second").await;
+    drop(client);
+    daemon.shutdown().await.unwrap();
+    let scope = TimelineScope::root(&id);
+    let original = {
+        let db = open_paseo_database(home.path(), &[TIMELINE_SCHEMA]).unwrap();
+        let timeline = create_sqlite_timeline_backend(&db);
+        let original = timeline.prompt_rows(&scope).unwrap()[0]
+            .row
+            .provider_message_id
+            .clone()
+            .unwrap();
+        db.write(|sql| {
+            let changed = sql.execute(
+                "UPDATE timeline_rows SET row = json_remove(row, '$.providerMessageId')
+                 WHERE item_type = 'user_message'",
+                [],
+            )?;
+            assert_eq!(changed, 2);
+            Ok(())
+        })
+        .unwrap();
+        original
+    };
+    let daemon = start(home.path()).await;
+    let mut client = Client::modern(&daemon).await;
+    client.subscribe(&id).await;
+    client.rewind(&id, "second", "conversation", true).await;
+    {
+        let db = open_paseo_database(home.path(), &[TIMELINE_SCHEMA]).unwrap();
+        let rows = create_sqlite_timeline_backend(&db)
+            .prompt_rows(&scope)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row.provider_message_id.as_ref(), Some(&original));
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rewind_rejects_mismatched_legacy_prompt_text() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, mut client, id) = create(home.path(), dir.path(), "").await;
+    client.subscribe(&id).await;
+    client.turn(&id, "first").await;
+    {
+        let db = open_paseo_database(home.path(), &[TIMELINE_SCHEMA]).unwrap();
+        db.write(|sql| {
+            sql.execute(
+                "UPDATE timeline_rows SET row = json_set(json_remove(row, '$.providerMessageId'),
+                 '$.item.text', 'different') WHERE item_type = 'user_message'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let reply = client.request(
+        json!({"type":"agent.rewind.request","agentId":id,"messageId":"first","mode":"conversation"}),
+        "agent.rewind.response",
+    ).await;
+    assert_eq!(reply["ok"], false);
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("Claude transcript")
+    );
+    assert_eq!(
+        client.history(&id, "projected").await["retirements"],
+        json!([])
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rewind_rejects_later_prompt_in_same_batch() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, mut client, id) = create(home.path(), dir.path(), "").await;
+    client.subscribe(&id).await;
+    client.turn(&id, "first").await;
+    client.turn(&id, "second").await;
+    {
+        let db = open_paseo_database(home.path(), &[TIMELINE_SCHEMA]).unwrap();
+        let timeline = create_sqlite_timeline_backend(&db);
+        let scope = TimelineScope::root(&id);
+        let rows = timeline.prompt_rows(&scope).unwrap();
+        timeline
+            .attach_provider_message_id(
+                &scope,
+                "second",
+                rows[0].row.provider_message_id.as_deref().unwrap(),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let before = client.history(&id, "projected").await;
+    client.rewind(&id, "second", "conversation", false).await;
+    let after = client.history(&id, "projected").await;
+    assert_eq!(before["entries"], after["entries"]);
+    assert_eq!(after["retirements"], json!([]));
+    client.rewind(&id, "first", "conversation", true).await;
+    assert_eq!(client.history(&id, "projected").await["entries"], json!([]));
+    daemon.shutdown().await.unwrap();
+}
+
 async fn exercise_rewind(restart: bool) {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -193,8 +313,9 @@ async fn exercise_rewind(restart: bool) {
         .unwrap();
     assert_ne!(session, before["agent"]["persistence"]["sessionId"]);
     let retirement = json!([{"seq":seq,"retireFromSeq":cut}]);
-    for projection in ["canonical", "projected"] {
-        let page = client.history(id, projection).await;
+    {
+        let page = client.history(id, "projected").await;
+        assert_eq!(page["projection"], "projected");
         assert_eq!(page["epoch"], epoch);
         assert_eq!(page["entries"], json!(&rows[..second]));
         assert_eq!(page["retirements"], retirement);

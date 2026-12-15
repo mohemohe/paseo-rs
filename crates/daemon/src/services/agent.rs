@@ -4591,12 +4591,15 @@ async fn claude_provider(
     inner: &AgentServiceInner,
 ) -> Result<paseo_core::config::ProviderOverride, String> {
     let home = inner.paseo_home.clone();
-    let persisted = tokio::task::spawn_blocking(move || {
-        read_persisted_config(&home, true).map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| format!("config read task failed: {error}"))??;
+    tokio::task::spawn_blocking(move || read_claude_provider(&home))
+        .await
+        .map_err(|error| format!("config read task failed: {error}"))?
+}
 
+fn read_claude_provider(
+    home: &std::path::Path,
+) -> Result<paseo_core::config::ProviderOverride, String> {
+    let persisted = read_persisted_config(home, true).map_err(|error| error.to_string())?;
     Ok(persisted
         .agents
         .and_then(|agents| agents.providers)

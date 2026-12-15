@@ -268,7 +268,9 @@ pub(super) async fn hydrate_timeline(
 ) -> Result<u64, String> {
     let provider = claude_provider(inner).await?;
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
-    hydrate_from_root(inner, record, claude_root(&launch.env)).await
+    hydrate_from_root(inner, record, claude_root(&launch.env))
+        .await
+        .map(|(size, _)| size)
 }
 
 /// Replay only when the scope is missing. Recheck atomically after reading the
@@ -277,7 +279,7 @@ pub(super) async fn hydrate_from_root(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,
     root: Result<PathBuf, String>,
-) -> Result<u64, String> {
+) -> Result<(u64, Option<String>), String> {
     let scope = TimelineScope::root(record.id.clone());
     let cwd = PathBuf::from(&record.cwd);
     let session_id = stored_resume_session_id(record);
@@ -291,13 +293,20 @@ pub(super) async fn hydrate_from_root(
                 .transpose()
         };
         if let Some(count) = size()? {
-            return Ok(count);
+            return Ok((count, None));
         }
         let Some(session_id) = session_id else {
-            return Ok(0);
+            return Ok((0, None));
         };
         let history = paseo_agent::read_session_history(&root?, &session_id, Some(&cwd))
             .map_err(io_error_message)?;
+        let title = history
+            .iter()
+            .find_map(|event| match &event.item {
+                AgentTimelineItem::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .and_then(derive_initial_agent_title);
         let mut entries = Vec::with_capacity(history.len());
         for event in history {
             let mut entry = TimelineEntry::new(
@@ -314,10 +323,11 @@ pub(super) async fn hydrate_from_root(
             .import_if_absent(&scope, entries)
             .map_err(|error| error.to_string())?
         {
-            paseo_core::timeline::TimelineImportOutcome::Imported { count } => {
-                u64::try_from(count).map_err(|error| error.to_string())
-            }
-            paseo_core::timeline::TimelineImportOutcome::Kept => Ok(size()?.unwrap_or(0)),
+            paseo_core::timeline::TimelineImportOutcome::Imported { count } => Ok((
+                u64::try_from(count).map_err(|error| error.to_string())?,
+                title,
+            )),
+            paseo_core::timeline::TimelineImportOutcome::Kept => Ok((size()?.unwrap_or(0), None)),
         }
     })
     .await

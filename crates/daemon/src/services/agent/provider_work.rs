@@ -156,6 +156,17 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
     }
 }
 
+pub(super) async fn retire_children(
+    inner: &AgentServiceInner,
+    id: &str,
+    rows: &[paseo_core::timeline::ProjectedTimelineRow],
+) {
+    let messages = inner.state.lock().await.children.retire(id, rows);
+    for message in messages {
+        deliver(inner, id, message).await;
+    }
+}
+
 async fn deliver(inner: &AgentServiceInner, id: &str, message: SessionOutboundMessage) {
     let category = match message {
         SessionOutboundMessage::ProviderSubagentUpdate { .. } => {

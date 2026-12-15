@@ -783,7 +783,7 @@ const WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::DaemonRead,
     DaemonPermission::HubExecute,
 ];
-const WORKSPACE_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
+pub(crate) const WORKSPACE_READ_OR_HUB_EXECUTE: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceRead,
     DaemonPermission::HubExecute,
 ];

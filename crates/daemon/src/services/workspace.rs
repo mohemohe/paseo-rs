@@ -2215,10 +2215,7 @@ fn list_workspaces_blocking(
     })
 }
 
-/// Parse the fixed `YYYY-MM-DDTHH:MM:SS(.sss)?Z` shape the daemon itself
-/// writes into the upstream millisecond-since-epoch sort value. Anything else
-/// yields `None`, matching `Date.parse` failure to `null` in practice for the
-/// daemon's own timestamps.
+/// Parse daemon UTC timestamps and client timestamps with numeric offsets.
 pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
@@ -2256,9 +2253,19 @@ pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
             digits += 1;
         }
     }
-    if bytes.get(index) != Some(&b'Z') {
-        return None;
-    }
+    let offset_minutes = match &bytes[index..] {
+        b"Z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours = number(index + 1, 2)?;
+            let minutes = number(index + 4, 2)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let direction = if *sign == b'+' { 1 } else { -1 };
+            direction * (hours * 60 + minutes)
+        }
+        _ => return None,
+    };
     if month == 0 || month > 12 || day == 0 || day > 31 {
         return None;
     }
@@ -2270,7 +2277,13 @@ pub(crate) fn iso8601_to_unix_ms(value: &str) -> Option<i64> {
     let day_of_year = (153 * era_month + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millisecond)
+    Some(
+        days * 86_400_000
+            + hour * 3_600_000
+            + (minute - offset_minutes) * 60_000
+            + second * 1_000
+            + millisecond,
+    )
 }
 
 fn empty_projects_from_records(

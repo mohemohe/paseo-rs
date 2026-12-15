@@ -7,7 +7,8 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
-    DaemonIntegrations, integrations::OfflineCommitMessageGenerator, start_daemon_with_integrations,
+    DaemonIntegrations, integrations::OfflineCommitMessageGenerator,
+    start_daemon_with_integrations,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -140,7 +141,8 @@ impl Client {
                 json!({
                     "type":"agent.create.request",
                     "config":{"provider":"claude","cwd":home,"model":"claude-sonnet-4-5"},
-                    "env":{"PASEO_FAKE_CLAUDE_SCRIPT":script},
+                    "env":{"PASEO_FAKE_CLAUDE_SCRIPT":script,"CLAUDE_CONFIG_DIR":home.join("claude"),
+                           "PASEO_FAKE_CLAUDE_RECORD_DIR":home},
                     "labels":labels
                 }),
                 "agent.create.response",
@@ -180,7 +182,7 @@ impl Client {
         .await;
         let p = self
             .request(
-                json!({"type":"send_agent_message_request","agentId":id,"text":"Begin here"}),
+                json!({"type":"send_agent_message_request","agentId":id,"messageId":"begin","text":"Begin here"}),
                 "send_agent_message_response",
             )
             .await;
@@ -281,6 +283,73 @@ async fn subagents() {
             "{kind}"
         );
     }
+    d.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rewind_removes_subagent_before_parent_replacement() {
+    let (home, d, mut c) = setup().await;
+    let id = c.turn(home.path(), "subagents").await;
+    let p = c
+        .request(
+            json!(list_provider_subagents_request("list", &id)),
+            "agent.provider_subagents.list.response",
+        )
+        .await;
+    let sid = p["subagents"][0]["id"].as_str().unwrap();
+
+    // The subagents script records stdin but doesn't write a transcript.
+    let snapshot = c.snapshot(&id).await;
+    let session = snapshot["persistence"]["sessionId"].as_str().unwrap();
+    let project = paseo_agent::claude_project_dir(&home.path().join("claude"), home.path());
+    fs::create_dir_all(&project).unwrap();
+    let input = fs::read_to_string(home.path().join("stdin.jsonl")).unwrap();
+    let prompt = input
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|frame| frame["type"] == "user")
+        .unwrap();
+    fs::write(project.join(format!("{session}.jsonl")), prompt.to_string()).unwrap();
+
+    c.events.clear();
+    let reply = c.request(
+        json!({"type":"agent.rewind.request","agentId":id,"messageId":"begin","mode":"conversation"}),
+        "agent.rewind.response",
+    ).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let removed = c
+        .events
+        .iter()
+        .position(|m| {
+            m["type"] == "agent.provider_subagents.update"
+                && m["payload"]["kind"] == "remove"
+                && m["payload"]["parentAgentId"] == id
+                && m["payload"]["subagentId"] == sid
+        })
+        .unwrap();
+    let replacement = c
+        .events
+        .iter()
+        .position(|m| m["type"] == "agent.timeline.replacement")
+        .unwrap();
+    assert!(removed < replacement);
+    let list = c
+        .request(
+            json!(list_provider_subagents_request("after", &id)),
+            "agent.provider_subagents.list.response",
+        )
+        .await;
+    assert_eq!(list["subagents"], json!([]));
+    let page = c
+        .request(
+            json!(fetch_provider_subagent_timeline_request(
+                "tail", &id, sid, None, None, None
+            )),
+            "agent.provider_subagents.timeline.get.response",
+        )
+        .await;
+    assert_eq!(page["error"], "Provider subagent not found");
+    assert_eq!(page["rows"], json!([]));
     d.shutdown().await.unwrap();
 }
 

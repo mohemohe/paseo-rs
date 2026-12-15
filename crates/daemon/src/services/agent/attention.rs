@@ -1,10 +1,10 @@
 //! Agent attention is independent of timeline subscriptions and sequence numbers.
 use super::*;
-use crate::router::unix_time_ms;
+use crate::router::{WORKSPACE_READ_OR_HUB_EXECUTE, unix_time_ms};
 use crate::services::{push::PushService, workspace::iso8601_to_unix_ms};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionNotification, AttentionNotificationData,
-    AttentionReason, ClientHeartbeatPayload, DaemonPermission,
+    AttentionReason, ClientHeartbeatPayload,
 };
 
 pub(super) struct Delivery {
@@ -87,7 +87,7 @@ async fn recipients(
         let state = inner.state.lock().await;
         for (&id, source) in &state.delivery_connections {
             if !source.owned_subscriptions()
-                || !source.has_any_permission(&[DaemonPermission::WorkspaceRead])
+                || !source.has_any_permission(WORKSPACE_READ_OR_HUB_EXECUTE)
             {
                 continue;
             }
@@ -114,8 +114,7 @@ async fn recipients(
             .values()
             .filter(|s| {
                 !s.source.owned_subscriptions()
-                    && s.source
-                        .has_any_permission(&[DaemonPermission::WorkspaceRead])
+                    && s.source.has_any_permission(WORKSPACE_READ_OR_HUB_EXECUTE)
             })
             .map(|s| (s.source.clone(), s.filter.clone()))
             .collect::<Vec<_>>()
@@ -369,6 +368,18 @@ fn preview(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::router::iso8601_utc_from_unix_ms;
+
+    #[test]
+    fn attention_presence_accepts_offset_timestamps() {
+        let utc = iso8601_to_unix_ms("2026-12-15T00:00:00.123Z").unwrap();
+        for timestamp in [
+            "2026-12-15T09:00:00.123+09:00",
+            "2026-12-14T20:30:00.123-03:30",
+        ] {
+            assert_eq!(iso8601_to_unix_ms(timestamp), Some(utc));
+        }
+        assert_eq!(iso8601_to_unix_ms("2026-12-15T00:00:00+09:60"), None);
+    }
 
     #[test]
     fn attention_presence_policy() {

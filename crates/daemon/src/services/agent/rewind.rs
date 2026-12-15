@@ -68,12 +68,13 @@ struct Target {
 
 impl Target {
     fn resolve(prompts: Vec<ProjectedTimelineRow>, id: &str) -> Result<Self, String> {
-        let provider_id = match prompts.iter().find(|p| p.row.item["messageId"] == id) {
+        let selected = prompts.iter().find(|p| p.row.item["messageId"] == id);
+        let provider_id = match selected {
             Some(p) => p
                 .row
                 .provider_message_id
                 .as_deref()
-                .ok_or("Prompt is awaiting provider acknowledgement")?,
+                .ok_or("Could not match this prompt to the Claude transcript")?,
             None => id,
         };
         let seq = prompts
@@ -81,6 +82,12 @@ impl Target {
             .find(|p| p.row.provider_message_id.as_deref() == Some(provider_id))
             .ok_or("Prompt is not active in the current provider segment")?
             .seq_start;
+        if selected.is_some_and(|p| p.seq_start != seq) {
+            return Err(
+                "These prompts were submitted together. Rewind from the first prompt in the batch."
+                    .into(),
+            );
+        }
         Ok(Self {
             provider_id: provider_id.to_owned(),
             seq,
@@ -88,9 +95,9 @@ impl Target {
         })
     }
 
-    fn boundary(&self, cut: ClaudeRewindCut) -> Result<i64, String> {
+    fn boundary(&self, cut: ClaudeRewindCut) -> i64 {
         let row = match cut {
-            ClaudeRewindCut::AtTarget => return Ok(self.seq),
+            ClaudeRewindCut::AtTarget => return self.seq,
             ClaudeRewindCut::After {
                 retained_message_id: None,
             } => self.prompts.first(),
@@ -104,8 +111,72 @@ impl Target {
         };
         row.map(|p| p.seq_start)
             .filter(|seq| *seq <= self.seq)
-            .ok_or_else(|| "Invalid provider rewind boundary".into())
+            .unwrap_or(self.seq)
     }
+}
+
+// Current submissions carry their UUID before the actor processes another command.
+// Older timelines only have the public ID, which need not be a clientMessageId.
+fn reconcile(
+    inner: &AgentServiceInner,
+    database: &DaemonDatabase,
+    scope: &TimelineScope,
+    prompts: &mut [ProjectedTimelineRow],
+) -> Result<(), String> {
+    let record = inner
+        .storage
+        .get(&scope.agent_id)
+        .map_err(io_error_message)?
+        .ok_or("Missing agent record for rewind")?;
+    let session_id =
+        stored_resume_session_id(&record).ok_or("Missing Claude session for rewind")?;
+    let provider = read_claude_provider(&inner.paseo_home)?;
+    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
+    let history = paseo_agent::read_session_history(
+        &claude_root(&launch.env)?,
+        &session_id,
+        Some(std::path::Path::new(&record.cwd)),
+    )
+    .map_err(|e| format!("Could not read Claude transcript for rewind: {e}"))?;
+    let mut users = history.into_iter().filter_map(|event| match event.item {
+        AgentTimelineItem::UserMessage {
+            message_id, text, ..
+        } => Some((message_id, text)),
+        _ => None,
+    });
+    // Match by sequence, since the client ID can be absent or reused.
+    const ATTACH: &str = "UPDATE timeline_rows SET row = json_set(row, '$.providerMessageId', ?)
+        WHERE scope_id = (SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL)
+        AND seq_start = ? AND retired_by IS NULL";
+    database
+        .write(|connection| {
+            let mut previous = None;
+            for prompt in prompts {
+                let row = &mut prompt.row;
+                // A queued batch occupies one position in the transcript.
+                if previous.is_some() && previous == row.provider_message_id {
+                    continue;
+                }
+                previous = row.provider_message_id.clone();
+                let Some((id, text)) = users.next() else {
+                    break;
+                };
+                if previous.is_some() {
+                    continue;
+                }
+                let Some(id) = id else { continue };
+                if row.item["text"]
+                    .as_str()
+                    .is_some_and(|t| t.trim() != text.trim())
+                {
+                    continue;
+                }
+                connection.execute(ATTACH, (&id, &scope.agent_id, prompt.seq_start))?;
+                row.provider_message_id = Some(id);
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
 }
 
 pub(super) async fn apply(
@@ -117,6 +188,7 @@ pub(super) async fn apply(
 ) -> Result<(), String> {
     let conversation = mode != AgentRewindMode::Files;
     let scope = TimelineScope::root(agent_id);
+    let service = inner.clone();
     let target = with_agent_database(inner.paseo_home.clone(), move |database| {
         let timeline = create_sqlite_timeline_backend(database);
         let head = timeline
@@ -128,6 +200,12 @@ pub(super) async fn apply(
         }
         let mut prompts = timeline.prompt_rows(&scope).map_err(|e| e.to_string())?;
         prompts.retain(|p| p.seq_start > head.active_segment_start_seq && !p.row.rejected);
+        if prompts
+            .iter()
+            .any(|p| p.row.item["messageId"] == message_id && p.row.provider_message_id.is_none())
+        {
+            reconcile(&service, database, &scope, &mut prompts)?;
+        }
         let target = Target::resolve(prompts, &message_id)?;
         if conversation {
             let intent = serde_json::json!({
@@ -214,7 +292,7 @@ async fn execute(
     }
     broadcast_agent_status(inner.clone(), agent_id, record).await;
     if mode != AgentRewindMode::Files {
-        let from = target.boundary(cut)?;
+        let from = target.boundary(cut);
         let scope = TimelineScope::root(agent_id);
         let result = with_agent_database(inner.paseo_home.clone(), move |database| {
             create_sqlite_timeline_backend(database)
@@ -222,12 +300,16 @@ async fn execute(
                 .map_err(|e| e.to_string())
         })
         .await?;
+        provider_work::retire_children(&inner, agent_id, &result.retired_rows).await;
         history::publish_rewind(&inner, agent_id, &result).await;
     }
     Ok(())
 }
 
-fn spawned_children(rows: &[ProjectedTimelineRow], children: &[TimelineChild]) -> Vec<String> {
+pub(super) fn spawned_children(
+    rows: &[ProjectedTimelineRow],
+    children: &[TimelineChild],
+) -> Vec<String> {
     let mut retired = std::collections::HashSet::new();
     loop {
         let before = retired.len();
@@ -250,5 +332,31 @@ fn spawned_children(rows: &[ProjectedTimelineRow], children: &[TimelineChild]) -
         if retired.len() == before {
             return retired.into_iter().collect();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewind_unknown_retained_id_falls_back_to_target() {
+        let prompts = [(1, "first"), (4, "second")]
+            .into_iter()
+            .map(|(seq, id)| {
+                serde_json::from_value(serde_json::json!({
+                    "seq": seq, "seqStart": seq, "seqEnd": seq, "timestamp": "",
+                    "providerMessageId": id, "item": {"type":"user_message","messageId":id}
+                }))
+                .unwrap()
+            })
+            .collect();
+        let target = Target::resolve(prompts, "second").unwrap();
+        assert_eq!(
+            target.boundary(ClaudeRewindCut::After {
+                retained_message_id: Some("unknown".into()),
+            }),
+            4
+        );
     }
 }

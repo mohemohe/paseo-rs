@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
 
-use crate::integrations::{DaemonIntegrations, NoopPushSender, PushSender};
+use crate::integrations::{DaemonIntegrations, PushSender};
 use crate::router::{
     DeliveryCapabilities, OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext,
     outbound_channel,
@@ -330,7 +330,12 @@ pub async fn start_daemon_with_integrations(
     config: DaemonConfig,
     integrations: DaemonIntegrations,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_daemon_with_push_sender(config, integrations, Arc::new(NoopPushSender)).await
+    start_daemon_with_push_sender(
+        config,
+        integrations,
+        DaemonIntegrations::default_push_sender(),
+    )
+    .await
 }
 
 /// Inject a push transport alongside the daemon's existing external integrations.

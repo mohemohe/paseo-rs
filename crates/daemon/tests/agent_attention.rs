@@ -102,7 +102,10 @@ async fn finish_notifies_one_owned_subscription_and_reaches_legacy_directory() {
     assert_eq!(info["features"]["pushTokenRevocation"], true);
     assert_eq!(info["features"]["pushNotificationPreferences"], true);
     let agent = client.create(dir.path(), "metrics", None).await;
-    let (mut legacy, _) = Client::connect_with_options(&daemon, None, false).await;
+    let execute = Some(json!(["hub.execute"]));
+    let mut observer = Client::connect(&daemon, execute.clone()).await;
+    let observer_id = observer.subscribe(true).await;
+    let (mut legacy, _) = Client::connect_with_options(&daemon, execute, false).await;
     legacy
         .request(
             json!({"type":"fetch_agents_request","subscribe":{}}),
@@ -134,6 +137,10 @@ async fn finish_notifies_one_owned_subscription_and_reaches_legacy_directory() {
         }
     }
     assert_eq!(notified, 1);
+    let observed = observer.event(ATTENTION).await;
+    assert_eq!(observed["subscriptionId"], observer_id);
+    assert_eq!(observed["notification"], notification);
+    assert_eq!(observed["shouldNotify"], false);
     loop {
         let stream = legacy.event("agent_stream").await;
         if stream["event"]["type"] == "attention_required" {
