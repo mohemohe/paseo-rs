@@ -493,6 +493,10 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center", command_center_scene),
     ("composer-attachments", composer_attachments_scene),
     ("model-menu", model_menu_scene),
+    ("git-menu", |state| {
+        *state = State::default();
+        state.open_menu = Some(ShellMenu::Git);
+    }),
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),

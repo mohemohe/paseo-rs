@@ -245,6 +245,22 @@ pub(super) fn git_actions_button(
             item.on_select(move |state: &mut State| run_git_action(state, action))
         });
     }
+    // Archive has its own preflight and pending state, independent of checkout actions.
+    let label = if crate::sidebar_archive::row_busy(state, workspace) {
+        "アーカイブ中..."
+    } else {
+        "ワークスペースをアーカイブ"
+    };
+    let archive = MenuItem::new(label)
+        .key("workspace-archive-action")
+        .icon(&icons::ARCHIVE);
+    menu = menu
+        .separator()
+        .item(if crate::sidebar_archive::can_start(state, workspace) {
+            archive.on_select(crate::sidebar_actions::archive_from_git_menu)
+        } else {
+            archive.disabled(true)
+        });
     let caret = menu
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)

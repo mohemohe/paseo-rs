@@ -1138,6 +1138,12 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
     }
 }
 
+pub(crate) fn archive_from_git_menu(state: &mut State) {
+    crate::state::set_open_menu(state, None);
+    let id = state.selected_workspace.clone();
+    crate::sidebar_archive::archive(state, &id);
+}
+
 /// Runs a git action on the selected workspace's checkout. An unavailable action shows why
 /// instead (upstream `useGitActionRunner`).
 pub(crate) fn run_git_action(state: &mut State, action: GitAction) {

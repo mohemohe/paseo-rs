@@ -306,6 +306,10 @@ pub(crate) fn shortcut(state: &mut State) {
     begin(state, ids);
 }
 
+pub(crate) fn can_start(state: &State, row: &Workspace) -> bool {
+    !selecting(state) && state.archive.plan.is_none() && !row_busy(state, row)
+}
+
 pub(crate) fn archive(state: &mut State, id: &str) {
     if !selecting(state) {
         begin(state, vec![id.to_owned()]);

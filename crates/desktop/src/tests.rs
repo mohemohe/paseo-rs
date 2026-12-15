@@ -680,6 +680,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "command-center",
             "composer-attachments",
             "model-menu",
+            "git-menu",
             "sidebar-row-menu",
             "sidebar-label-create",
             "sidebar-selection",
