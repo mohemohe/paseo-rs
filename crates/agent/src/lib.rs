@@ -62,7 +62,7 @@ pub use models::{
 pub use paseo_protocol::AgentRewindMode;
 pub use persisted_sessions::{
     PersistedSession, SessionHistoryEntry, claude_config_dir, claude_project_dir,
-    list_persisted_sessions, read_session_history,
+    list_persisted_sessions, read_persisted_session, read_session_history,
 };
 pub use prompt::{
     CLAUDE_IMAGE_MIME_TYPES, ClaudePromptBlock, ClaudePromptInput, build_claude_prompt,

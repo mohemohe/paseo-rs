@@ -627,27 +627,25 @@ impl ClaudeAgentSession {
         let Some(session_id) = self.session_id() else {
             return NotApplied("Claude session is not ready for rewind".into());
         };
-        let fork = if mode != AgentRewindMode::Files {
-            let spec = self.launch.spec.clone();
-            let source = session_id.clone();
-            let target = message_id.to_owned();
-            match tokio::task::spawn_blocking(move || Fork::prepare(&spec, &source, &target)).await
-            {
-                Ok(Ok(fork)) => Some(fork),
-                Ok(Err(error)) => return NotApplied(error.to_string()),
-                Err(error) => return NotApplied(error.to_string()),
-            }
-        } else {
-            None
+        let spec = self.launch.spec.clone();
+        let source = session_id.clone();
+        let target = message_id.to_owned();
+        let (target_uuid, fork) = match tokio::task::spawn_blocking(move || {
+            Fork::prepare(&spec, &source, &target, mode == AgentRewindMode::Files)
+        })
+        .await
+        {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) => return NotApplied(error.to_string()),
+            Err(error) => return NotApplied(error.to_string()),
         };
         if mode != AgentRewindMode::Conversation {
             if let Err(error) = self.ensure_running().await {
                 return NotApplied(error.to_string());
             }
-            let target = fork.as_ref().map_or(message_id, |fork| &fork.target_uuid);
             let response = match self
                 .control
-                .rewind_files(target, self.control_request_timeout)
+                .rewind_files(&target_uuid, self.control_request_timeout)
                 .await
             {
                 Ok(response) => Value::Object(response.response.unwrap_or_default()),

@@ -1,7 +1,7 @@
 //! Blocking, offline discovery and replay of Claude Code project transcripts.
 use std::cmp::Reverse;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, ErrorKind};
+use std::io::{self, BufRead, BufReader, ErrorKind, Seek};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -87,17 +87,65 @@ pub fn list_persisted_sessions(
     limit: usize,
     scan_limit: Option<usize>,
 ) -> io::Result<Vec<PersistedSession>> {
-    let dirs = match cwd {
-        Some(path) => vec![claude_project_dir(root, path)],
-        None => children(&root.join("projects"))?,
-    };
-    let mut candidates = Vec::new();
     let mut failure = None;
+    let mut candidates = Vec::new();
+    if let Some(path) = cwd {
+        collect_candidates(
+            vec![claude_project_dir(root, path)],
+            &mut candidates,
+            &mut failure,
+        );
+    }
+    if candidates.is_empty() {
+        // Claude may encode a differently normalized spelling of the project path.
+        collect_candidates(
+            children(&root.join("projects"))?,
+            &mut candidates,
+            &mut failure,
+        );
+    }
+    candidates.sort_unstable();
+    let scan = scan_limit
+        .unwrap_or_else(|| limit.saturating_mul(3))
+        .min(500);
+    let mut sessions = Vec::new();
+    let mut readable = false;
+    for (Reverse(time), path) in candidates.into_iter().take(scan) {
+        if sessions.len() >= limit {
+            break;
+        }
+        match File::open(&path).and_then(|file| descriptor(file, &path, time)) {
+            Ok(session) => {
+                readable = true;
+                sessions.extend(session.filter(|s| cwd.is_none_or(|path| same_cwd(path, &s.cwd))));
+            }
+            Err(e) => failure = Some(e),
+        }
+    }
+    if !readable && let Some(e) = failure {
+        return Err(e);
+    }
+    Ok(sessions)
+}
+
+fn same_cwd(requested: &Path, recorded: &str) -> bool {
+    requested == Path::new(recorded)
+        || matches!(
+            (requested.canonicalize(), Path::new(recorded).canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+fn collect_candidates(
+    dirs: Vec<PathBuf>,
+    candidates: &mut Vec<(Reverse<SystemTime>, PathBuf)>,
+    failure: &mut Option<io::Error>,
+) {
     for dir in dirs {
         let paths = match children(&dir) {
             Ok(paths) => paths,
             Err(e) => {
-                failure = Some(e);
+                *failure = Some(e);
                 continue;
             }
         };
@@ -114,32 +162,10 @@ pub fn list_persisted_sessions(
             }) {
                 Ok(Some(time)) => candidates.push((Reverse(time), path)),
                 Ok(None) => (),
-                Err(e) => failure = Some(e),
+                Err(e) => *failure = Some(e),
             }
         }
     }
-    candidates.sort_unstable();
-    let scan = scan_limit
-        .unwrap_or_else(|| limit.saturating_mul(3))
-        .min(500);
-    let mut sessions = Vec::new();
-    let mut readable = false;
-    for (Reverse(time), path) in candidates.into_iter().take(scan) {
-        if sessions.len() >= limit {
-            break;
-        }
-        match descriptor(&path, time) {
-            Ok(session) => {
-                readable = true;
-                sessions.extend(session);
-            }
-            Err(e) => failure = Some(e),
-        }
-    }
-    if !readable && let Some(e) = failure {
-        return Err(e);
-    }
-    Ok(sessions)
 }
 
 pub(crate) fn records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
@@ -201,7 +227,11 @@ fn prompt(text: &str) -> Option<String> {
     Some(text.trim().to_owned())
 }
 
-fn descriptor(path: &Path, last_activity_at: SystemTime) -> io::Result<Option<PersistedSession>> {
+fn descriptor(
+    file: File,
+    path: &Path,
+    last_activity_at: SystemTime,
+) -> io::Result<Option<PersistedSession>> {
     // Forks can contain copied parent IDs. Claude's UUID filename wins.
     let file_id = path
         .file_stem()
@@ -213,7 +243,7 @@ fn descriptor(path: &Path, last_activity_at: SystemTime) -> io::Result<Option<Pe
     let mut ai = None;
     let mut first = None;
     let mut last = None;
-    records(File::open(path)?, |row| {
+    records(file, |row| {
         if row["type"] == "user" && synthetic(&row) {
             return;
         }
@@ -300,16 +330,53 @@ pub(crate) fn transcript(
         return Ok(Some(file));
     }
     for dir in children(&root.join("projects"))? {
-        if let Some(file) = open(dir)? {
-            return Ok(Some(file));
+        if let Some((mut file, dir)) = open(dir)? {
+            if let Some(requested) = cwd {
+                let mut recorded = None;
+                for line in BufReader::new(&file).split(b'\n') {
+                    if let Ok(row) = serde_json::from_slice::<Value>(&line?)
+                        && row["isSidechain"] != true
+                        && !(row["type"] == "user" && synthetic(&row))
+                        && let Some(path) = trimmed(&row["cwd"])
+                    {
+                        recorded = Some(path);
+                        break;
+                    }
+                }
+                if !recorded.is_some_and(|path| same_cwd(requested, &path)) {
+                    continue;
+                }
+                file.rewind()?;
+            }
+            return Ok(Some((file, dir)));
         }
     }
     Ok(None)
 }
 
+pub fn read_persisted_session(
+    root: &Path,
+    session_id: &str,
+    cwd: Option<&Path>,
+) -> io::Result<Option<PersistedSession>> {
+    let Some((file, dir)) = transcript(root, session_id, cwd)? else {
+        return Ok(None);
+    };
+    let time = file.metadata()?.modified()?;
+    descriptor(file, &dir.join(format!("{session_id}.jsonl")), time)
+}
+
 // Feed only conversation content into a fresh translator, retaining its tool
 // state across records without involving a process, control events or an actor.
 fn content_frame(mut row: Value, session_id: &str) -> Option<ClaudeInboundFrame> {
+    if row["type"] == "attachment"
+        && row["attachment"]["type"] == "queued_command"
+        && row["attachment"]["commandMode"] == "prompt"
+    {
+        let attachment = row.get_mut("attachment")?;
+        let prompt = attachment.get_mut("prompt")?.take();
+        row = json!({"type":"user","uuid":attachment["source_uuid"],"message":{"content":prompt}});
+    }
     let user = match row["type"].as_str()? {
         "user" => true,
         "assistant" => false,
@@ -520,6 +587,52 @@ mod tests {
     }
 
     #[test]
+    fn lookup_by_recorded_cwd_and_read_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cwd = Some(Path::new("/workspace"));
+        fixture(
+            root,
+            "/other",
+            "other",
+            r#"{"sessionId":"other","cwd":"/other"}"#,
+        );
+        fixture(
+            root,
+            "/different",
+            "s",
+            r#"{"type":"user","sessionId":"s","cwd":"/workspace","message":{"content":"hello"}}
+{"type":"custom-title","customTitle":"saved"}"#,
+        );
+        let sessions = list_persisted_sessions(root, cwd, 10, None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = read_persisted_session(root, "s", cwd).unwrap().unwrap();
+        assert_eq!(session, sessions[0]);
+        assert!(session.is_custom_title);
+        assert_eq!(session.title, "saved");
+        assert_eq!(read_session_history(root, "s", cwd).unwrap().len(), 1);
+        assert_eq!(read_persisted_session(root, "other", cwd).unwrap(), None);
+        assert_eq!(read_persisted_session(root, "missing", cwd).unwrap(), None);
+    }
+
+    #[test]
+    fn replay_queued_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        fixture(
+            temp.path(),
+            "/a",
+            "s",
+            r#"{"type":"attachment","uuid":"a","attachment":{"type":"queued_command","commandMode":"prompt","source_uuid":"u","prompt":"steer"}}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"task","prompt":"ignore"}}"#,
+        );
+        let rows = read_session_history(temp.path(), "s", None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            matches!(&rows[0].item, AgentTimelineItem::UserMessage { message_id: Some(id), text, .. } if id == "u" && text == "steer")
+        );
+    }
+
+    #[test]
     fn replay_moved_session_with_tools() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -528,7 +641,7 @@ mod tests {
             "/original",
             "s",
             r#"bad
-{"type":"user","uuid":"u","timestamp":"2026-01-01T12:00:00Z","message":{"content":"hello"}}
+{"type":"user","uuid":"u","cwd":"/moved","timestamp":"2026-01-01T12:00:00Z","message":{"content":"hello"}}
 {"type":"user","uuid":"u","message":{"content":"hello"}}
 {"type":"user","isMeta":true,"message":{"content":"ignore"}}
 {"type":"assistant","isSidechain":true,"message":{"content":"ignore"}}

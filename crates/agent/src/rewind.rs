@@ -48,7 +48,6 @@ pub enum ClaudeRewindOutcome {
 pub(crate) struct Fork {
     cut: ClaudeRewindCut,
     new_session_id: String,
-    pub target_uuid: String,
     path: PathBuf,
     entries: Vec<Value>,
 }
@@ -123,7 +122,12 @@ fn resolve(
 }
 
 impl Fork {
-    pub fn prepare(spec: &ClaudeCommandSpec, session_id: &str, target: &str) -> io::Result<Self> {
+    pub fn prepare(
+        spec: &ClaudeCommandSpec,
+        session_id: &str,
+        target: &str,
+        files_only: bool,
+    ) -> io::Result<(String, Option<Self>)> {
         let root = if let Some(dir) = spec.env.get("CLAUDE_CONFIG_DIR") {
             PathBuf::from(dir)
         } else if std::env::var_os("CLAUDE_CONFIG_DIR").is_none()
@@ -164,6 +168,9 @@ impl Fork {
             }
         })?;
         let (cut, end, target_uuid) = resolve(&rows, target, steer_parent.as_deref())?;
+        if files_only {
+            return Ok((target_uuid, None));
+        }
         let new_session_id = uuid();
         let entries = if let Some(end) = end {
             rows.truncate(end + 1);
@@ -171,13 +178,15 @@ impl Fork {
         } else {
             Vec::new()
         };
-        Ok(Self {
-            path: dir.join(format!("{new_session_id}.jsonl")),
-            new_session_id,
-            cut,
+        Ok((
             target_uuid,
-            entries,
-        })
+            Some(Self {
+                path: dir.join(format!("{new_session_id}.jsonl")),
+                new_session_id,
+                cut,
+                entries,
+            }),
+        ))
     }
 
     pub async fn persist(self) -> io::Result<(bool, String, ClaudeRewindCut)> {
@@ -462,7 +471,7 @@ mod tests {
 {"type":"assistant","uuid":"side","isSidechain":true}
 {"type":"user","uuid":"four"}
 "#).unwrap();
-        let prepare = |id| Fork::prepare(&spec, "old", id).unwrap();
+        let prepare = |id| Fork::prepare(&spec, "old", id, false).unwrap().1.unwrap();
         for id in ["one", "two"] {
             let fork = prepare(id);
             assert_eq!(
@@ -488,7 +497,7 @@ mod tests {
             }
         );
         assert_eq!(fork.entries[4]["forkedFrom"]["messageUuid"], "last");
-        assert!(Fork::prepare(&spec, "old", "missing").is_err());
+        assert!(Fork::prepare(&spec, "old", "missing", false).is_err());
     }
 
     #[test]
@@ -509,10 +518,10 @@ not json
 "#;
         let source = dir.join("old.jsonl");
         std::fs::write(&source, data).unwrap();
-        let fork = Fork::prepare(&spec, "old", "u2").unwrap();
+        let fork = Fork::prepare(&spec, "old", "u2", false).unwrap().1.unwrap();
         assert_eq!(fork.cut, ClaudeRewindCut::AtTarget);
-        assert!(Fork::prepare(&spec, "old", "result").is_err());
-        assert!(Fork::prepare(&spec, "old", "meta").is_err());
+        assert!(Fork::prepare(&spec, "old", "result", false).is_err());
+        assert!(Fork::prepare(&spec, "old", "meta", false).is_err());
         fork.write().unwrap();
         assert_eq!(std::fs::read_to_string(source).unwrap(), data);
         let contents =

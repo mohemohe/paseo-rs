@@ -3390,12 +3390,12 @@ impl<'a> SqliteTimelineBackend<'a> {
             if find_scope(connection, scope)?.is_some() {
                 return Ok(TimelineImportOutcome::Kept);
             }
-            let count = entries.len();
             let seed = TimelineSeed {
                 entries,
                 ..TimelineSeed::default()
             };
-            create_scope(connection, scope, &seed)?;
+            let record = create_scope(connection, scope, &seed)?;
+            let count = describe(&record)?.size as usize;
             Ok(TimelineImportOutcome::Imported { count })
         })
     }

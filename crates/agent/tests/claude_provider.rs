@@ -2562,6 +2562,15 @@ async fn rewind_resumes_only_the_retained_history_then_can_start_fresh() {
     assert_eq!(std::fs::read_to_string(&source).unwrap(), data);
 
     // Retained prompts keep their original daemon identity across SDK UUID rewrites.
+    assert_eq!(
+        session
+            .rewind(&one, paseo_agent::AgentRewindMode::Files)
+            .await,
+        ClaudeRewindOutcome::Applied {
+            cut: ClaudeRewindCut::AtTarget,
+            new_session_id: new_session_id.clone(),
+        }
+    );
     let outcome = session.rewind(&one, Conversation).await;
     let ClaudeRewindOutcome::Applied {
         cut: ClaudeRewindCut::After {

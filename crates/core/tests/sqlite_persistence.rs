@@ -1964,9 +1964,16 @@ fn timeline_import_if_absent_preserves_existing_history_across_reopen() {
     let timeline = SqliteTimelineBackend::new(&database);
     let mut entry = user_message("original", "a");
     entry.timestamp = Some(timestamp.into());
+    let running = TimelineEntry::new(json!({
+        "type":"tool_call", "callId":"t", "name":"bash", "status":"running",
+        "detail":{"type":"unknown"}
+    }));
+    let completed = deep_tool_entry("t", json!("done"));
     assert_eq!(
-        timeline.import_if_absent(&scope, vec![entry]).unwrap(),
-        Imported { count: 1 }
+        timeline
+            .import_if_absent(&scope, vec![entry, running, completed])
+            .unwrap(),
+        Imported { count: 2 }
     );
     let head = timeline.head(&scope).unwrap();
     database.close().unwrap();
@@ -1981,7 +1988,7 @@ fn timeline_import_if_absent_preserves_existing_history_across_reopen() {
     );
     assert_eq!(timeline.head(&scope).unwrap(), head);
     let rows = timeline.read_rows(&scope).unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].row.timestamp, timestamp);
     assert_eq!(rows[0].row.item["text"], "original");
 }
