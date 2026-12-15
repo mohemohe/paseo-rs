@@ -131,7 +131,11 @@ impl PluginUiRuntime {
         let worker_shared = shared.clone();
         let worker_commands = commands.clone();
 
-        let worker = thread::Builder::new()
+        let worker = thread::Builder::new();
+        // Nested JS callbacks need more native stack in unoptimized builds.
+        #[cfg(debug_assertions)]
+        let worker = worker.stack_size(8 * 1024 * 1024);
+        let worker = worker
             .name(format!("paseo-plugin-ui-{plugin_id}"))
             .spawn(move || {
                 worker_main(
