@@ -1,0 +1,9 @@
+# mbx per-workspace settings (see `mbx settings ls`).
+# Share unchanged workspace crates across worktrees; crates that read
+# CARGO_MANIFEST_DIR stay keyed to their checkout automatically.
+share_workspace_root = true
+
+[scheduler]
+# Run test binaries under the machine-wide permit pool so parallel
+# worktrees do not oversubscribe the CPU.
+tests = true
