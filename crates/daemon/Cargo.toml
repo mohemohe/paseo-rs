@@ -18,23 +18,23 @@ paseo-client = { version = "0.1.0", path = "../client" }
 tempfile = "3"
 
 [dependencies]
-futures-util = "0.3"
+futures-util = { workspace = true }
 icu_collator = { version = "2.3.1", features = ["compiled_data"] }
 icu_locale_core = "2.3"
-image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-notify = "9"
+image = { workspace = true }
+notify = { workspace = true }
 paseo-agent = { version = "0.1.0", path = "../agent" }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-plugin-compiler = { version = "0.1.0", path = "../plugin-compiler" }
 paseo-plugin-runtime = { version = "0.1.0", path = "../plugin-runtime" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
-pulldown-cmark = { version = "0.13.6", default-features = false }
-regex = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tokio = { version = "1.50", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time", "signal"] }
-tokio-tungstenite = "0.30"
-tracing = { version = "0.1", default-features = false }
+pulldown-cmark = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
 unicode-normalization = { workspace = true }
-uuid = { version = "1.13", features = ["v4"] }
+uuid = { workspace = true }
