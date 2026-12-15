@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::composer::search::{Items, Search};
 use paseo_client::{
     ClientIdentity, DaemonClient, daemon_not_running, new_request_id, normalize_host_target,
     read_running_lock, resolve_home,
@@ -37,10 +38,14 @@ use paseo_protocol::{
     FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, PluginCatalogCachedClientBundle,
     PluginCatalogEntry, PluginCatalogGetRequestPayload, PluginIdRequestPayload,
     PluginListItem as DaemonPluginListItem, PluginListRequestPayload,
-    PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload, PluginSourceIdentity,
-    PluginStatus as DaemonPluginStatus, ProjectPlacement, ProjectUpdatePayload,
-    SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, SubscribeRequest,
-    TextAttachment, TimelineFreshness, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
+    PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload,
+    PluginRpcInvokeRequestPayload, PluginSourceIdentity, PluginStatus as DaemonPluginStatus,
+    ProjectPlacement, ProjectUpdatePayload, SessionEventSubscription, SessionInboundMessage,
+    SessionOutboundMessage, SubscribeRequest, TextAttachment, TimelineFreshness, ToolCallDetail,
+    ToolCallStatus, WorkspaceUpdateKind,
+};
+use paseo_protocol::{
+    AgentSlashCommand, DirectorySuggestionEntry, DirectorySuggestionsRequest, ListCommandsRequest,
 };
 use paseo_protocol::{CompactionStatus, CompactionTrigger, NotificationLevel};
 use serde_json::Value;
@@ -67,6 +72,14 @@ use crate::timeline::{
     UnknownDetail, UnknownValue,
 };
 
+mod queue;
+
+#[cfg(test)]
+pub(crate) fn queue_reply_for_test(
+    message: &paseo_protocol::SessionOutboundMessage,
+) -> Option<BridgeEvent> {
+    queue::QueueRequests::default().reply(message, &mut Vec::new())
+}
 mod add_project;
 pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
 mod navigation;
@@ -399,6 +412,19 @@ impl DiagnosticsProbe {
 pub enum BridgeCommand {
     Heartbeat(paseo_protocol::ClientHeartbeatPayload),
     ClearAgentAttention(String),
+    SyncQueue {
+        agent_id: String,
+    },
+    WithdrawQueued {
+        agent_id: String,
+        message_id: String,
+        edit: bool,
+    },
+    PromoteQueued {
+        agent_id: String,
+        message_id: String,
+        behavior: paseo_protocol::ActiveTurnBehavior,
+    },
     Branch(BranchQuery),
     ListArchivedWorkspaces {
         query: Option<String>,
@@ -623,6 +649,9 @@ pub enum BridgeCommand {
         file_name: String,
         mime_type: String,
     },
+    DirectorySuggestions(DirectorySuggestionsRequest),
+    SearchAttachments(Search),
+    ListCommands(ListCommandsRequest),
     /// Read the provider catalogue (`get_providers_snapshot_request`).
     FetchProviders {
         cwd: Option<String>,
@@ -658,6 +687,9 @@ impl std::fmt::Debug for BridgeCommand {
                 .field(agent_id)
                 .finish(),
             Self::DeselectAgent => formatter.write_str("DeselectAgent"),
+            Self::SyncQueue { .. } => formatter.write_str("SyncQueue"),
+            Self::WithdrawQueued { .. } => formatter.write_str("WithdrawQueued"),
+            Self::PromoteQueued { .. } => formatter.write_str("PromoteQueued"),
             Self::SendPrompt { agent_id, .. } => formatter
                 .debug_struct("SendPrompt")
                 .field("agent_id", agent_id)
@@ -834,6 +866,9 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("attachment_id", attachment_id)
                 .field("mime_type", mime_type)
                 .finish_non_exhaustive(),
+            Self::DirectorySuggestions(_) => formatter.write_str("DirectorySuggestions"),
+            Self::SearchAttachments(_) => formatter.write_str("SearchAttachments"),
+            Self::ListCommands(_) => formatter.write_str("ListCommands"),
             Self::FetchProviders { .. } => formatter.write_str("FetchProviders"),
             Self::FetchDraftControls(query) => formatter
                 .debug_tuple("FetchDraftControls")
@@ -917,6 +952,29 @@ pub enum BridgeEvent {
     AttentionCleared {
         agent_id: String,
         result: Result<AttentionClear, String>,
+    },
+    ForgeSupported(bool),
+    AttachmentResults(String, Result<Items, String>),
+    QueueSupported(bool),
+    QueueSnapshot {
+        agent_id: String,
+        snapshot: paseo_protocol::AgentQueueSnapshot,
+        cursor: paseo_protocol::SyncCursor,
+    },
+    QueueUpdate {
+        agent_id: String,
+        update: paseo_protocol::AgentQueueUpdatePayload,
+    },
+    QueueWithdrawalMissed {
+        agent_id: String,
+    },
+    QueueEdit {
+        agent_id: String,
+        item: Box<paseo_protocol::QueuedItem>,
+    },
+    /// Release only this agent's Stop button; the existing error event carries details.
+    InterruptFailed {
+        agent_id: String,
     },
     Track(TrackEvent),
     AgentArchiveFinished {
@@ -1150,16 +1208,26 @@ pub enum BridgeEvent {
         action: GitAction,
         error: Option<String>,
     },
-    /// The Claude entry of the providers snapshot.
-    ProvidersLoaded {
-        catalog: ProviderCatalog,
+    DirectorySuggestions {
+        request_id: String,
+        entries: Vec<DirectorySuggestionEntry>,
     },
-    /// The providers snapshot could not be read (or had no Claude entry).
+    /// Distinguish failed lookups from successful empty catalogues for session caching.
+    ListCommands {
+        request_id: String,
+        commands: Option<Vec<AgentSlashCommand>>,
+    },
+    /// Enabled providers from the current snapshot.
+    ProvidersLoaded {
+        catalogs: Vec<ProviderCatalog>,
+    },
+    /// The providers snapshot could not be read (or had no available providers).
     ProvidersFailed {
         message: String,
     },
     /// A draft's toggle controls for `model`.
     DraftControlsLoaded {
+        provider: String,
         workspace_id: String,
         draft_id: String,
         model: Option<String>,
@@ -1167,6 +1235,7 @@ pub enum BridgeEvent {
     },
     /// A draft's toggle controls for `model` could not be read.
     DraftControlsFailed {
+        provider: String,
         workspace_id: String,
         draft_id: String,
         model: Option<String>,
@@ -1546,8 +1615,10 @@ impl DirectoryState {
                 return false;
             }
             let base = descriptor_facts(workspace).git;
-            projected_git(workspace, base.clone(), previous)
-                != projected_git(workspace, base, next.as_ref())
+            previous.and_then(|c| c.forge_host.as_ref())
+                != next.as_ref().and_then(|c| c.forge_host.as_ref())
+                || projected_git(workspace, base.clone(), previous)
+                    != projected_git(workspace, base, next.as_ref())
         });
         if let Some(facts) = next {
             self.checkouts.insert(status.cwd.clone(), facts);
@@ -2533,6 +2604,9 @@ pub(crate) enum ControlCommand {
 /// attached file).
 enum ComposerCommand {
     ClearAgentAttention(String),
+    DirectorySuggestions(DirectorySuggestionsRequest),
+    SearchAttachments(Search),
+    ListCommands(ListCommandsRequest),
     FetchMessageImage {
         path: String,
     },
@@ -2576,6 +2650,10 @@ enum ComposerLane {
         workspace_id: String,
         draft_id: String,
     },
+    // Provider discovery may launch a process. File searches should not wait for it.
+    DirectorySuggestions,
+    AttachmentSearch,
+    ListCommands,
     Images,
     Uploads,
 }
@@ -2592,6 +2670,9 @@ impl ComposerCommand {
                 workspace_id: request.workspace_id.clone(),
                 draft_id: request.draft_id.clone(),
             },
+            Self::DirectorySuggestions(_) => ComposerLane::DirectorySuggestions,
+            Self::SearchAttachments(_) => ComposerLane::AttachmentSearch,
+            Self::ListCommands(_) => ComposerLane::ListCommands,
             Self::FetchMessageImage { .. } => ComposerLane::Images,
             Self::UploadFile { .. } => ComposerLane::Uploads,
         }
@@ -2921,6 +3002,16 @@ async fn run_bridge(
                     .collect(),
             }),
         );
+        emit(
+            &events,
+            &waker,
+            BridgeEvent::ForgeSupported(session.events_client.supports_forge_search()),
+        );
+        emit(
+            &events,
+            &waker,
+            BridgeEvent::QueueSupported(session.events_client.supports_agent_message_queue()),
+        );
         let endpoint = session.endpoint.clone();
         if !emit(
             &events,
@@ -2930,7 +3021,7 @@ async fn run_bridge(
             break;
         }
 
-        match run_connected(
+        let exit = run_connected(
             *session,
             &commands,
             &events,
@@ -2939,8 +3030,10 @@ async fn run_bridge(
             &mut cache,
             &prepared_sends,
         )
-        .await
-        {
+        .await;
+        emit(&events, &waker, BridgeEvent::ForgeSupported(false));
+        emit(&events, &waker, BridgeEvent::QueueSupported(false));
+        match exit {
             LoopExit::Shutdown => break,
             LoopExit::RestartOwned => {
                 emit(
@@ -3044,6 +3137,16 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
                 notice: None,
             }]
         }
+        BridgeCommand::DirectorySuggestions(request) => failed_composer_command_events(
+            ComposerCommand::DirectorySuggestions(request),
+            DISCONNECTED,
+        ),
+        BridgeCommand::SearchAttachments(r) => {
+            failed_composer_command_events(ComposerCommand::SearchAttachments(r), DISCONNECTED)
+        }
+        BridgeCommand::ListCommands(request) => {
+            failed_composer_command_events(ComposerCommand::ListCommands(request), DISCONNECTED)
+        }
         BridgeCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
         BridgeCommand::UploadFile { attachment_id, .. } => vec![BridgeEvent::FileUploadFinished {
             attachment_id,
@@ -3053,6 +3156,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
             message: DISCONNECTED.to_owned(),
         }],
         BridgeCommand::FetchDraftControls(query) => vec![BridgeEvent::DraftControlsFailed {
+            provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
@@ -3151,6 +3255,9 @@ fn drain_disconnected_commands(
                 | BridgeCommand::Rewind { .. }
                 | BridgeCommand::ForkContext { .. }
                 | BridgeCommand::SetAgentConfig { .. }
+                | BridgeCommand::DirectorySuggestions(_)
+                | BridgeCommand::SearchAttachments(_)
+                | BridgeCommand::ListCommands(_)
                 | BridgeCommand::FetchMessageImage { .. }
                 | BridgeCommand::UploadFile { .. }
                 | BridgeCommand::FetchProviders { .. }
@@ -3273,6 +3380,9 @@ fn drain_disconnected_commands(
             }
             Ok(BridgeCommand::Heartbeat(_))
             | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
+            | Ok(BridgeCommand::SyncQueue { .. })
+            | Ok(BridgeCommand::WithdrawQueued { .. })
+            | Ok(BridgeCommand::PromoteQueued { .. })
             | Ok(BridgeCommand::SendPrompt { .. })
             | Ok(BridgeCommand::InterruptAgent { .. })
             | Ok(BridgeCommand::RespondPermission { .. })
@@ -3767,8 +3877,14 @@ async fn run_connected(
     });
     // The footer's usage is read on connect and every five minutes (upstream `useUsageHostReports`).
     let mut usage_due = usage_supported.then(|| time::Instant::now() + USAGE_POLL_INTERVAL);
+    let mut queue = queue::QueueRequests::default();
+    let queue_supported = events_client.supports_agent_message_queue();
     let initial_requests = [
         live.events_request(&events_client),
+        desired_agent
+            .as_deref()
+            .filter(|_| queue_supported)
+            .map(|id| queue.subscribe(id)),
         live.subscribe_timeline(&events_client, &directory.shown, desired_agent.as_deref()),
         usage_supported.then(|| sidebar.usage_request(false)),
         project_list,
@@ -3851,7 +3967,7 @@ async fn run_connected(
                 }
                 match message {
                     Ok(message) => {
-                        let actions = match live.observe(&message) {
+                        let mut actions = match live.observe(&message) {
                             Ok(actions) => actions,
                             Err(reason) => {
                                 // Upstream's client closes the transport and reconnects.
@@ -3860,6 +3976,11 @@ async fn run_connected(
                                 ));
                             }
                         };
+                        if let Some(event) = queue.reply(&message, &mut actions.release)
+                            && !emit(events, waker, event)
+                        {
+                            break 'connected LoopExit::Shutdown;
+                        }
                         for subscription_id in actions.release {
                             let release = live.release_request(&subscription_id);
                             if let Err(error) = events_client.send(release).await {
@@ -4024,7 +4145,14 @@ async fn run_connected(
                         if request_id.starts_with(crate::diagnostics::REQUEST_PREFIX)
                             || request_id.starts_with(FILE_SEARCH_PREFIX) => {}
                     Err(ref error) if sidebar.reject_project_request(error) => waker(),
-                    Err(error) => match track_requests.rejection(error).or_else(|error| sidebar_rejection(&mut sidebar, error)) {
+                    Err(error) => match track_requests.rejection(error).or_else(|error| {
+                        if let paseo_client::ClientError::Rpc { request_id, .. }
+                            | paseo_client::ClientError::InvalidResponse { request_id, .. } = &error
+                        {
+                            queue.reject(request_id);
+                        }
+                        sidebar_rejection(&mut sidebar, error)
+                    }) {
                         Ok(event) => {
                             if matches!(event, BridgeEvent::UsageFailed { .. }) {
                                 usage_due = Some(time::Instant::now() + USAGE_RETRY_INTERVAL);
@@ -4466,7 +4594,7 @@ async fn run_connected(
                         break 'connected LoopExit::Shutdown;
                     }
                 }
-                if live.expired(time::Instant::now()) {
+                if live.expired(time::Instant::now()) || queue.expired(time::Instant::now()) {
                     break 'connected LoopExit::Disconnected("Daemon subscription timed out".to_owned());
                 }
                 if let Some(message) = sidebar.labels.as_mut().and_then(LabelSubscription::retry)
@@ -4514,6 +4642,18 @@ async fn run_connected(
                             }
                             let request = track_requests.start(command);
                             if let Err(error) = events_client.send(request).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(command @ (BridgeCommand::WithdrawQueued { .. } | BridgeCommand::PromoteQueued { .. })) => {
+                            if queue_supported && let Err(error) = events_client.send(queue.action(command)).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
+                        Ok(BridgeCommand::SyncQueue { agent_id }) => {
+                            if queue_supported && desired_agent.as_ref() == Some(&agent_id)
+                                && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
+                            {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
@@ -4577,6 +4717,11 @@ async fn run_connected(
                                 requested_agent = None;
                             }
                             *desired_agent = Some(agent_id.clone());
+                            if queue_supported && queue.selected() != Some(agent_id.as_str())
+                                && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
+                            {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                             if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, Some(&agent_id))
                                 && let Err(error) = events_client.send(message).await
                             {
@@ -4596,6 +4741,9 @@ async fn run_connected(
                         Ok(BridgeCommand::DeselectAgent) => {
                             *desired_agent = None;
                             requested_agent = None;
+                            if let Err(error) = queue.select(&mut events_client, &mut live, None).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                             if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, None)
                                 && let Err(error) = events_client.send(message).await
                             {
@@ -4687,6 +4835,23 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::DirectorySuggestions(request)) => {
+                            queue_composer_command(
+                                &composer_commands,
+                                ComposerCommand::DirectorySuggestions(request),
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::SearchAttachments(r)) => queue_composer_command(&composer_commands, ComposerCommand::SearchAttachments(r), events, waker),
+                        Ok(BridgeCommand::ListCommands(request)) => {
+                            queue_composer_command(
+                                &composer_commands,
+                                ComposerCommand::ListCommands(request),
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::FetchMessageImage { path }) => {
                             queue_composer_command(
                                 &composer_commands,
@@ -4737,9 +4902,10 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::InterruptAgent { agent_id }) => {
                             if control_commands
-                                .try_send(ControlCommand::InterruptAgent { agent_id })
+                                .try_send(ControlCommand::InterruptAgent { agent_id: agent_id.clone() })
                                 .is_err()
                             {
+                                let _ = emit(events, waker, BridgeEvent::InterruptFailed { agent_id });
                                 let _ = emit(
                                     events,
                                     waker,
@@ -5109,6 +5275,13 @@ async fn run_connected(
         }
     };
 
+    if let Some(id) = queue.release() {
+        let _ = time::timeout(
+            Duration::from_millis(250),
+            events_client.send(live.release_request(&id)),
+        )
+        .await;
+    }
     if let Some(search) = file_search {
         search.reply.send(Err("ホストとの接続が切れました".into()));
         waker();
@@ -5195,6 +5368,18 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
                 notice: None,
             }]
         }
+        ComposerCommand::DirectorySuggestions(request) => vec![BridgeEvent::DirectorySuggestions {
+            request_id: request.request_id,
+            entries: Vec::new(),
+        }],
+        ComposerCommand::SearchAttachments(r) => vec![BridgeEvent::AttachmentResults(
+            r.id().to_owned(),
+            Err(message.to_owned()),
+        )],
+        ComposerCommand::ListCommands(request) => vec![BridgeEvent::ListCommands {
+            request_id: request.request_id,
+            commands: None,
+        }],
         ComposerCommand::FetchMessageImage { path } => {
             vec![BridgeEvent::MessageImageFailed { path }]
         }
@@ -5224,6 +5409,7 @@ fn queue_catalog_command(
             message: FULL.to_owned(),
         },
         ControlCommand::FetchDraftControls(query) => BridgeEvent::DraftControlsFailed {
+            provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
@@ -5562,7 +5748,12 @@ async fn composer_loop(
                 // A lane already listed is running or ready: a running one becomes ready
                 // again when its command finishes.
                 let listed = queued.contains_key(&lane);
-                queued.entry(lane.clone()).or_default().push_back(command);
+                let queue = queued.entry(lane.clone()).or_default();
+                // Only the latest query can belong to the open picker.
+                if lane == ComposerLane::AttachmentSearch {
+                    queue.clear();
+                }
+                queue.push_back(command);
                 if !listed {
                     ready.push_back(lane);
                 }
@@ -5574,6 +5765,15 @@ async fn composer_loop(
                     let _ = events.send(ControlEvent::ComposerClosed).await;
                     return;
                 };
+                // A lost upload transport can report an error before the main connection
+                // notices the disconnect. Let the disconnect itself put those files back
+                // into waiting, without first reporting a permanent failure.
+                if run.lane == ComposerLane::Uploads
+                    && run.client.as_ref().is_none_or(DaemonClient::is_closed)
+                {
+                    let _ = events.send(ControlEvent::ComposerClosed).await;
+                    return;
+                }
                 for event in run.produced {
                     if events.send(event).await.is_err() {
                         return;
@@ -5718,6 +5918,18 @@ async fn run_composer_command(
             change,
         } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::apply_config(&mut client, agent_id, provider, seq, change).await,
+        ))],
+        ComposerCommand::DirectorySuggestions(request) => vec![ControlEvent::Emit(Box::new(
+            bridge_composer::directory_suggestions(&mut client, request).await,
+        ))],
+        ComposerCommand::SearchAttachments(r) => vec![ControlEvent::Emit(Box::new(
+            BridgeEvent::AttachmentResults(
+                r.id().to_owned(),
+                search_attachments(&mut client, r).await,
+            ),
+        ))],
+        ComposerCommand::ListCommands(request) => vec![ControlEvent::Emit(Box::new(
+            bridge_composer::list_commands(&mut client, request).await,
         ))],
         ComposerCommand::FetchMessageImage { path } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::fetch_message_image(&mut client, path).await,
@@ -5986,10 +6198,13 @@ async fn control_loop(
                 })
             }
             ControlCommand::InterruptAgent { agent_id } => {
-                interrupt_agent_control_event(&mut client, agent_id)
-                    .await
-                    .into_iter()
-                    .collect()
+                match interrupt_agent_control_event(&mut client, agent_id.clone()).await {
+                    Some(error) => vec![
+                        ControlEvent::Emit(Box::new(BridgeEvent::InterruptFailed { agent_id })),
+                        error,
+                    ],
+                    None => Vec::new(),
+                }
             }
             ControlCommand::RespondPermission {
                 agent_id,
@@ -6152,6 +6367,197 @@ async fn fetch_plugin_catalog_control_event(
             ControlEvent::PluginCatalogFailed { code, message }
         }
     })
+}
+
+fn forge_auth_guidance(
+    forge: Option<&str>,
+    state: Option<&str>,
+    host: Option<&str>,
+) -> Option<String> {
+    Some(
+        match (forge, state?) {
+            (Some("gitlab"), "unauthenticated") => {
+                if let Some(host) = host.filter(|h| !h.is_empty()) {
+                    return Some(format!(
+                        "glab auth login --hostname {host} で GitLab にログインしてください。"
+                    ));
+                }
+                "glab auth login で GitLab にログインしてください。"
+            }
+            (Some("gitlab"), "cli_missing") => "GitLab CLI (glab) をインストールしてください。",
+            (Some("github"), "unauthenticated") => {
+                "gh auth login で GitHub にログインしてください。"
+            }
+            (Some("github"), "cli_missing") => "GitHub CLI (gh) をインストールしてください。",
+            (_, "unauthenticated") => "リポジトリのホスティングサービスにログインしてください。",
+            (_, "cli_missing") => {
+                "リポジトリのホスティングサービス用の CLI をインストールしてください。"
+            }
+            _ => return None,
+        }
+        .to_owned(),
+    )
+}
+
+fn decode_plugin_search(
+    schema: Option<&paseo_plugin_ui::PluginSchemaShape>,
+    output: Value,
+) -> Result<Items, String> {
+    #[derive(serde::Deserialize)]
+    struct Output {
+        items: Vec<crate::composer::PluginAttachmentItem>,
+    }
+    let normalized = match schema {
+        Some(schema) => schema.validate(&output)?,
+        None => output,
+    };
+    serde_json::from_value::<Output>(normalized)
+        .map(|o| Items::Plugin(o.items))
+        .map_err(|_| "プラグインの検索結果を読み込めませんでした。".into())
+}
+
+#[test]
+fn only_gitlab_login_targets_the_checkout_host() {
+    let login = |forge| {
+        forge_auth_guidance(
+            Some(forge),
+            Some("unauthenticated"),
+            Some("gitlab.acme.com"),
+        )
+        .unwrap()
+    };
+    assert!(login("gitlab").starts_with("glab auth login --hostname gitlab.acme.com "));
+    assert!(!login("github").contains("--hostname"));
+}
+
+#[test]
+fn forge_guidance_distinguishes_providers_and_unknown_hosts() {
+    for (state, command) in [
+        ("unauthenticated", "glab auth login"),
+        ("cli_missing", "glab"),
+    ] {
+        let guidance = |forge| forge_auth_guidance(forge, Some(state), None).unwrap();
+        assert!(guidance(Some("gitlab")).contains(command));
+        assert!(guidance(Some("github")).contains("GitHub"));
+        assert_eq!(guidance(None), guidance(Some("other")));
+        assert!(!guidance(None).contains("GitHub"));
+    }
+    assert_eq!(
+        forge_auth_guidance(Some("gitlab"), Some("authenticated"), None),
+        None
+    );
+}
+
+#[test]
+fn plugin_search_applies_item_defaults_before_deserialization() {
+    use paseo_plugin_ui::PluginSchemaShape as Schema;
+    let mut fields = ["id", "identifier", "title", "url", "text"]
+        .into_iter()
+        .map(|name| (name.to_owned(), Schema::String))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    fields.insert(
+        "resourceType".into(),
+        Schema::Default(Box::new(Schema::String), serde_json::json!("issue")),
+    );
+    let schema = Schema::Object {
+        fields: [(
+            "items".into(),
+            Schema::Array(Box::new(Schema::Object { fields })),
+        )]
+        .into(),
+    };
+    let raw = serde_json::json!({"items":[{"id":"1","identifier":"A-1","title":"Title","url":"https://example.org","text":"Body"}]});
+    assert!(decode_plugin_search(None, raw.clone()).is_err());
+    let Ok(Items::Plugin(items)) = decode_plugin_search(Some(&schema), raw) else {
+        panic!("default resource type should make the item valid");
+    };
+    assert_eq!(items[0].resource_type, "issue");
+}
+
+async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result<Items, String> {
+    match search {
+        Search::Forge(request, forge, host) => {
+            let response = client
+                .forge_search(request)
+                .await
+                .map_err(|e| client_error_parts(e).1)?;
+            let provider = response
+                .items
+                .iter()
+                .find_map(|item| item.forge.as_deref())
+                .or(forge.as_deref());
+            if let Some(message) =
+                forge_auth_guidance(provider, response.auth_state.as_deref(), host.as_deref())
+            {
+                return Err(message);
+            }
+            if let Some(error) = response.error.into_option() {
+                return Err(error);
+            }
+            Ok(Items::Forge(response.items))
+        }
+        Search::Plugin {
+            plugin_id,
+            method,
+            query,
+            request_id,
+            output: schema,
+        } => {
+            let output = plugin_rpc(
+                client,
+                plugin_id,
+                method,
+                serde_json::json!({"query":query}),
+                request_id,
+            )
+            .await
+            .map_err(|e| e.message)?;
+            decode_plugin_search(schema.as_ref(), output)
+        }
+    }
+}
+
+async fn plugin_rpc(
+    client: &mut DaemonClient,
+    plugin_id: String,
+    method: String,
+    input: Value,
+    request_id: String,
+) -> Result<Value, HostCallError> {
+    let plugin_id =
+        validated_plugin_id(&plugin_id).map_err(|(_, message)| HostCallError::new(message))?;
+    let method =
+        paseo_protocol::validated::NonEmptyString::new(method).map_err(HostCallError::new)?;
+    let input = if input.is_null() {
+        paseo_protocol::OptionalNullable::Null
+    } else {
+        paseo_protocol::OptionalNullable::Value(input)
+    };
+
+    let response = client
+        .request(
+            SessionInboundMessage::PluginRpcInvoke(Box::new(PluginRpcInvokeRequestPayload {
+                request_id: request_id.clone(),
+                plugin_id,
+                method,
+                input,
+            })),
+            &request_id,
+        )
+        .await;
+    match response {
+        Ok(SessionOutboundMessage::PluginRpcInvokeResponse { payload }) => {
+            let payload = *payload;
+            Ok(payload.output.into_option().unwrap_or(Value::Null))
+        }
+        Ok(_other) => Err(HostCallError::new(
+            "unexpected daemon response to plugin RPC invocation",
+        )),
+        Err(error) => {
+            let (_, message) = client_error_parts(error);
+            Err(HostCallError::new(message))
+        }
+    }
 }
 
 async fn drive_plugin_subscription(
@@ -8035,6 +8441,12 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 id: workspace.id.clone(),
                 name: workspace.name.clone(),
                 project_name: facts.project_name,
+                forge: workspace.forge.clone(),
+                forge_host: directory
+                    .checkouts
+                    .get(&workspace.workspace_directory)
+                    .and_then(|c| c.forge_host.clone())
+                    .or_else(|| workspace.forge_web.as_ref().map(|web| web.host.clone())),
                 git_project: workspace.project_kind == paseo_protocol::workspace::ProjectKind::Git,
                 project_id: workspace.project_id.clone(),
                 project_root_path: workspace.project_root_path.clone(),
@@ -11230,6 +11642,7 @@ mod disconnected_command_tests {
             },
             BridgeCommand::FetchProviders { cwd: None },
             BridgeCommand::FetchDraftControls(DraftControlsQuery {
+                provider: "claude".to_owned(),
                 workspace_id: "ws".to_owned(),
                 draft_id: "draft:1".to_owned(),
                 cwd: "/tmp".to_owned(),

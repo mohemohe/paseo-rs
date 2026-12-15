@@ -8,11 +8,13 @@
 //! agent, daemon, Boa, and blocking work must never move onto the Rune UI thread.
 #![forbid(unsafe_code)]
 
+mod autocomplete;
 pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
 mod command_center;
 pub mod commit;
+mod completion;
 pub mod composer;
 mod diagnostics;
 mod editors;
@@ -23,6 +25,7 @@ mod import_session;
 mod import_session_view;
 mod live;
 mod locale_time;
+mod model_browser;
 mod notifications;
 mod plugin_bundle_cache;
 mod plugin_icons;
@@ -184,16 +187,19 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus(view::COMPOSER_INPUT_KEY, false);
         return true;
     }
+    if event.key == Key::Escape
+        && (completion::key(state, event, tx)
+            || (state.page == state::Page::Workspace && composer::exit_fullscreen(state)))
+    {
+        return true;
+    }
     if matches!(event.key, Key::Escape)
         && state.page == state::Page::Workspace
         && matches!(state.active_tab, state::ActiveTab::Agent)
         && (composer::can_withdraw(state)
-            || state.selected_agent().is_some_and(|agent| {
-                matches!(
-                    agent.status,
-                    state::AgentStatus::Streaming | state::AgentStatus::WaitingForPermission
-                )
-            }))
+            || state
+                .selected_agent()
+                .is_some_and(|agent| agent.status.can_interrupt()))
     {
         state::interrupt_selected_agent(state);
         return true;

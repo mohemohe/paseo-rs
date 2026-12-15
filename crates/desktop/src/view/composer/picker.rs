@@ -1,0 +1,482 @@
+//! Search stays focused while the list tracks its active descendant.
+use super::*;
+use crate::model_browser::{self, ModelRow};
+use crate::view::workspace::provider_icon;
+use rune::ScrollSpec;
+use rune_kit::{Popover, TextInput};
+use std::rc::Rc;
+
+pub(super) fn toggle(state: &mut State, menu: ShellMenu, tx: &mut Tx) {
+    toggle_menu(state, menu);
+    if state.open_menu == Some(menu) {
+        tx.focus("composer-picker-search", false);
+    }
+}
+
+type Action = Rc<dyn Fn(&mut State)>;
+struct List<'a> {
+    body: El,
+    actions: Vec<(String, Action)>,
+    active: usize,
+    theme: &'a Theme,
+}
+
+impl<'a> List<'a> {
+    fn new(state: &State, theme: &'a Theme) -> Self {
+        Self {
+            body: col().w_full().role("listbox").gap(2.),
+            actions: vec![],
+            active: state.compose.picker.active,
+            theme,
+        }
+    }
+    fn heading(&mut self, label: &str, glyph: Option<&'static Icon>) {
+        let ink = self.theme.foreground_muted;
+        let mut line = row().center_y().gap(8.).px(10.).h(28.);
+        if let Some(g) = glyph {
+            line.push_child(menu_glyph(g, ink));
+        }
+        self.body
+            .push_child(line.child(text(label.to_owned()).font(type_scale::sm()).color(ink)));
+    }
+    fn item(
+        &mut self,
+        key: String,
+        label: String,
+        glyph: Option<&'static Icon>,
+        checked: bool,
+        star: Option<El>,
+        action: impl Fn(&mut State) + 'static,
+    ) {
+        let t = self.theme;
+        let action: Action = Rc::new(action);
+        let mut line = row().center_y().w_full().radius(6.).hover_fill(t.surface2);
+        if self.actions.len() == self.active {
+            line = line.fill(t.surface2);
+        }
+        self.actions.push((key.clone(), action.clone()));
+        let mut button = row()
+            .key(key)
+            .role("option")
+            .label(label.clone())
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .h(32.)
+            .px(10.)
+            .gap(8.)
+            .center_y()
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                action(s);
+                if s.open_menu.is_some() {
+                    tx.focus("composer-picker-search", false);
+                }
+            });
+        if let Some(g) = glyph {
+            button.push_child(menu_glyph(g, t.foreground));
+        }
+        button.push_child(
+            text(label)
+                .grow(1.)
+                .truncate()
+                .font(type_scale::base())
+                .color(t.foreground),
+        );
+        if checked {
+            button.push_child(menu_glyph(&icons::CHECK, t.foreground));
+        }
+        line.push_child(button);
+        if let Some(star) = star {
+            line.push_child(star);
+        }
+        self.body.push_child(line);
+    }
+    fn modes(&mut self, view: &ControlsView, query: &str) {
+        let start = self.actions.len();
+        for mode in &view.modes {
+            let label = composer::mode_label(mode);
+            if !label.to_lowercase().contains(query) {
+                continue;
+            }
+            if self.actions.len() == start {
+                self.heading("モード", None);
+            }
+            let id = mode.id.clone();
+            self.item(
+                format!("composer-mode-{id}"),
+                label,
+                Some(mode_icon(&id)),
+                view.mode_id.as_ref() == Some(&id),
+                None,
+                move |s| composer::apply_change(s, ConfigChange::Mode(id.clone())),
+            );
+        }
+    }
+    fn settings(&mut self, view: &ControlsView) {
+        if view.model_loading {
+            self.heading("思考", None);
+            self.body.push_child(
+                text("読み込み中")
+                    .key("composer-thinking-loading")
+                    .disabled(true)
+                    .color(self.theme.foreground_muted)
+                    .px(10.),
+            );
+        } else if !view.models.is_empty() && !view.thinking.is_empty() {
+            self.heading("思考", None);
+            for choice in &view.thinking {
+                let id = choice.id.clone();
+                self.item(
+                    format!("composer-thinking-{id}"),
+                    composer::thinking_label(&id, &choice.label),
+                    Some(&icons::BRAIN),
+                    view.thinking_id.as_ref() == Some(&id),
+                    None,
+                    move |s| composer::apply_change(s, ConfigChange::Thinking(Some(id.clone()))),
+                );
+            }
+        }
+        if !view.modes.is_empty() {
+            self.modes(view, "");
+        }
+        if !view.toggles.is_empty() {
+            self.heading("機能", None);
+            for toggle in &view.toggles {
+                let key = toggle.key.clone();
+                let glyph = match key.as_str() {
+                    "fast_mode" => &icons::ZAP,
+                    "ultracode" => &icons::WORKFLOW,
+                    _ => &icons::SETTINGS_2,
+                };
+                self.item(
+                    format!("composer-feature-{key}"),
+                    toggle.label.clone(),
+                    Some(glyph),
+                    toggle.value,
+                    None,
+                    move |s| composer::toggle_option(s, &key),
+                );
+            }
+        }
+    }
+    fn show(
+        self,
+        state: &State,
+        placeholder: &str,
+        trigger: El,
+        kit: &Kit,
+        layer: &mut Vec<El>,
+    ) -> El {
+        let model = state.open_menu == Some(ShellMenu::ComposerModel);
+        let actions = self.actions;
+        let input = TextInput::new(&state.compose.picker.query)
+            .placeholder(placeholder.to_owned())
+            .label(placeholder.to_owned())
+            .leading_icon(&icons::SEARCH)
+            .plain()
+            .width(None)
+            .autofocus()
+            .active_descendant(actions.get(self.active).map(|a| a.0.clone()))
+            .on_edit(|s: &mut State| &mut s.compose.picker.query)
+            .on_change(|s: &mut State, tx| {
+                composer::search::edited(s, tx);
+                s.compose.picker.active = 0;
+                tx.scroll_into_view("picker-top");
+            })
+            .on_key(move |s: &mut State, e, tx| {
+                let p = &mut s.compose.picker;
+                let n = actions.len();
+                match e.key {
+                    Key::Escape if model && !p.query.text.is_empty() => {
+                        p.query.replace_text("");
+                        tx.focus("composer-picker-search", false);
+                        p.active = 0;
+                        tx.scroll_into_view("picker-top");
+                    }
+                    Key::Escape => set_open_menu(s, None),
+                    Key::Down | Key::Up if n > 0 => {
+                        p.active = (p.active + if e.key == Key::Down { 1 } else { n - 1 }) % n;
+                        tx.scroll_into_view(actions[p.active].0.clone());
+                    }
+                    Key::Enter => {
+                        if let Some((_, action)) = actions.get(p.active) {
+                            action(s);
+                        }
+                    }
+                    _ => return false,
+                }
+                true
+            })
+            .build(kit)
+            .key("composer-picker-search");
+        let body = col()
+            .on_escape(|s: &mut State, _| set_open_menu(s, None))
+            .w_full()
+            .shrink()
+            .min_h(0.)
+            .child(
+                row()
+                    .px(8.)
+                    .py(6.)
+                    .border_sides([0., 0., 1., 0.], self.theme.border)
+                    .child(input),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .shrink()
+                    .min_h(0.)
+                    .max_h(720.)
+                    .padding(6.)
+                    .scroll(ScrollSpec::default())
+                    .child(self.body.key("picker-top")),
+            );
+        let resources = state.compose.picker.resources.as_ref();
+        Popover::new(if resources.is_some() {
+            "composer-resource-menu"
+        } else if model {
+            "composer-model-menu"
+        } else {
+            "composer-mode-menu"
+        })
+        .label(if let Some(r) = resources {
+            match &r.source {
+                composer::search::Source::Forge(_) => "イシューまたはPRを添付".to_owned(),
+                composer::search::Source::Plugin(_, source) => source.picker_title.clone(),
+            }
+        } else if model {
+            "モデルを変更".to_owned()
+        } else {
+            "権限モードを変更".to_owned()
+        })
+        .trigger(trigger)
+        .open(true)
+        .placement(Placement::TopStart)
+        .width(if resources.is_some() {
+            400.
+        } else if model {
+            360.
+        } else {
+            260.
+        })
+        .padding(0.)
+        .child(body)
+        .on_close(|s: &mut State| set_open_menu(s, None))
+        .build(kit, layer)
+    }
+}
+
+pub(super) fn modes(
+    state: &State,
+    view: &ControlsView,
+    trigger: El,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let mut list = List::new(state, t);
+    list.modes(view, &state.compose.picker.query.text.trim().to_lowercase());
+    if list.actions.is_empty() {
+        list.heading("一致なし", None);
+    }
+    list.show(state, "モードを検索...", trigger, kit, layer)
+}
+
+pub(super) fn models(
+    state: &State,
+    view: &ControlsView,
+    folded: bool,
+    trigger: El,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let mut list = List::new(state, t);
+    let p = &state.compose.picker;
+    let query = p.query.text.trim();
+    let mut favorites = false;
+    for entry in model_browser::rows(state, view, query, &p.folds) {
+        match entry {
+            ModelRow::Favorites => {
+                favorites = true;
+                list.heading("お気に入り", None);
+            }
+            ModelRow::Provider { provider, label } => {
+                favorites = false;
+                list.heading(&label, Some(provider_icon(&provider)));
+            }
+            ModelRow::Fold {
+                provider,
+                count,
+                expanded,
+            } => {
+                list.item(
+                    format!("composer-legacy-{provider}"),
+                    format!("以前のモデル ({count})"),
+                    Some(if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    }),
+                    false,
+                    None,
+                    move |s| {
+                        s.compose.picker.folds.insert(provider.clone(), !expanded);
+                    },
+                );
+            }
+            ModelRow::Model {
+                provider,
+                id,
+                label,
+                favorite,
+                selected,
+            } => {
+                let key = if favorites {
+                    format!("composer-favorite-{provider}-{id}")
+                } else if view.provider == provider {
+                    format!("composer-model-{id}")
+                } else {
+                    format!("composer-model-{provider}-{id}")
+                };
+                let pair = (provider.clone(), id.clone());
+                let help = if favorite {
+                    "お気に入りから削除"
+                } else {
+                    "お気に入りに追加"
+                };
+                let star = el()
+                    .key(format!("{key}-star"))
+                    .role("button")
+                    .focusable(true)
+                    .label(help)
+                    .help(help)
+                    .size(32., 32.)
+                    .center()
+                    .radius(6.)
+                    .hover_fill(t.surface2)
+                    .child(
+                        text(if favorite { "★" } else { "☆" })
+                            .font(type_scale::base())
+                            .color(if favorite {
+                                t.accent
+                            } else {
+                                t.foreground_muted
+                            }),
+                    )
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        tx.focus("composer-picker-search", false);
+                        s.prefs.toggle_favorite_model(&pair.0, &pair.1);
+                        s.compose.picker.active = 0;
+                    });
+                let draft = matches!(view.target, ControlTarget::Draft(_));
+                list.item(
+                    key,
+                    label,
+                    (favorites || !query.is_empty()).then(|| provider_icon(&provider)),
+                    selected,
+                    Some(star),
+                    move |s| {
+                        if draft {
+                            composer::select_draft_model(s, &provider, &id)
+                        } else {
+                            composer::apply_change(s, ConfigChange::Model(Some(id.clone())))
+                        }
+                    },
+                );
+            }
+        }
+    }
+    if folded {
+        if query.is_empty() {
+            list.settings(view);
+        } else {
+            list.modes(view, &query.to_lowercase());
+        }
+    }
+    if !query.is_empty() && list.actions.is_empty() {
+        list.heading(
+            if folded {
+                "一致なし"
+            } else {
+                "検索に一致するモデルがありません"
+            },
+            None,
+        );
+    }
+    list.show(
+        state,
+        if model_browser::can_switch(state, view) {
+            "すべてのモデルを検索..."
+        } else {
+            "モデルを検索..."
+        },
+        trigger,
+        kit,
+        layer,
+    )
+}
+
+pub(super) fn resources(
+    state: &State,
+    resources: &composer::search::Resources,
+    trigger: El,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    use composer::search::{Items, Source, select};
+    let mut list = List::new(state, t);
+    let placeholder = match &resources.source {
+        Source::Forge(_) => "イシューとPRを検索...",
+        Source::Plugin(_, source) => source.search_placeholder.as_str(),
+    };
+    let detail = |s: &str| {
+        text(s.to_owned())
+            .font(type_scale::sm())
+            .color(t.foreground_muted)
+            .max_w(120.)
+            .truncate()
+            .px(8.)
+    };
+    match &resources.results {
+        None => list.heading("検索中...", Some(&icons::LOADER_CIRCLE)),
+        Some(Err(message)) => list.heading(message, Some(&icons::CIRCLE_ALERT)),
+        Some(Ok(items)) => {
+            match items {
+                Items::Forge(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        let glyph = match item.kind {
+                            paseo_protocol::forge::ForgeSearchItemKind::Issue => &icons::CIRCLE_DOT,
+                            _ => &icons::GIT_PULL_REQUEST,
+                        };
+                        list.item(
+                            format!("composer-resource-{index}"),
+                            format!("#{} {}", item.number, item.title),
+                            Some(glyph),
+                            resources.selected(state, index).is_some(),
+                            Some(detail(&item.state)),
+                            move |s| select(s, index),
+                        );
+                    }
+                }
+                Items::Plugin(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        list.item(
+                            format!("composer-resource-{index}"),
+                            format!("{} {}", item.identifier, item.title),
+                            Some(&icons::PLUG),
+                            resources.selected(state, index).is_some(),
+                            item.subtitle.as_deref().map(detail),
+                            move |s| select(s, index),
+                        );
+                    }
+                }
+            }
+            if list.actions.is_empty() {
+                list.heading("結果が見つかりません。", None);
+            }
+        }
+    }
+    list.show(state, placeholder, trigger, kit, layer)
+}

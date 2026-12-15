@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
+use paseo_plugin_ui::{ComposerPillContribution, HostComponentKind, NeutralNode, NeutralUiTree};
 use paseo_protocol::{AgentMetric, AgentMetricTone};
 use serde_json::{Value, json};
 
@@ -93,10 +93,125 @@ pub(crate) fn composer_attachments_scene(state: &mut State) {
     });
 }
 
+/// Workspace entries open above the input.
+pub(crate) fn composer_autocomplete_scene(state: &mut State) {
+    *state = State::default();
+    crate::completion::mock_files(state);
+}
+
+/// A dispatching message, an editable attachment and a message from another agent.
+fn composer_queue_scene(state: &mut State) {
+    use paseo_protocol::{AgentAttachment, QueuedItem, QueuedMessageSender, QueuedMessageState};
+
+    session_streaming_scene(state);
+    let user = |seq, text: &str| QueuedItem {
+        id: format!("queued-{seq}"),
+        seq,
+        enqueued_at: "2026-06-01T12:30:00Z".into(),
+        text: text.into(),
+        attachments: None,
+        sender: QueuedMessageSender::User,
+        held: false,
+        state: QueuedMessageState::Queued,
+        provider_switch: None,
+    };
+    state.mock_queue(
+        state.selected_agent.clone(),
+        vec![
+            QueuedItem {
+                state: QueuedMessageState::Dispatching,
+                ..user(1, "フィルタの使用例も追加してください。")
+            },
+            QueuedItem {
+                attachments: Some(vec![AgentAttachment::UploadedFile {
+                    id: "examples".into(),
+                    file_name: "examples.md".into(),
+                    mime_type: "text/markdown".into(),
+                    size: 128,
+                    path: "/mock/examples.md".into(),
+                    role: None,
+                }]),
+                ..user(2, "添付のサンプルと説明が一致するか確認してください。")
+            },
+            QueuedItem {
+                sender: QueuedMessageSender::AgentMessage {
+                    agent_id: "reviewer".into(),
+                    server_id: None,
+                    title: Some("レビュー担当".into()),
+                },
+                ..user(3, "複数の条件を指定する場合のテストを追加しました。")
+            },
+        ],
+    );
+}
+
+/// More tracks than fit in the conversation column, including the right edge fade.
+fn composer_tracks_scene(state: &mut State) {
+    *state = State::default();
+    state.apply_track(crate::bridge::TrackEvent::Features {
+        detach: true,
+        provider: true,
+        background: true,
+        projected: true,
+        stop: true,
+    });
+    let parent = state.selected_agent.clone();
+    if let Some(agent) = state.agent_by_id_mut(&parent) {
+        agent.background_count = 2;
+    }
+    if let Some(child) = state.agent_by_id_mut("agent-review") {
+        child.parent_agent_id = Some(parent);
+    }
+    let checks = [
+        "Desktop snapshots",
+        "Protocol compatibility",
+        "Integration tests",
+        "Workspace checks",
+        "Documentation preview",
+        "Release notes",
+    ];
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        plugin_id: "checks".to_owned(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        panels: Vec::new(),
+        diagnostics: Vec::new(),
+        command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
+        composer_pills: checks
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| ComposerPillContribution {
+                key: format!("check-{i}"),
+                id: format!("check-{i}"),
+                workspace_id: state.selected_workspace.clone(),
+                agent_id: state.selected_agent.clone(),
+                title: title.to_owned(),
+                icon: None,
+                label: None,
+            })
+            .collect(),
+    }];
+}
+
+fn composer_cancelling_scene(state: &mut State) {
+    session_streaming_scene(state);
+    state
+        .compose
+        .cancelling
+        .insert(state.selected_agent.clone());
+}
+
 /// The composer's model selector open above it.
 pub(crate) fn model_menu_scene(state: &mut State) {
     default_scene(state);
     state.open_menu = Some(ShellMenu::ComposerModel);
+}
+
+/// The permission mode selector with an empty search field.
+fn mode_menu_scene(state: &mut State) {
+    *state = State::default();
+    state.open_menu = Some(ShellMenu::ComposerMode);
 }
 
 pub(crate) fn pending_permission_scene(state: &mut State) {
@@ -317,6 +432,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         }],
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
@@ -524,6 +640,29 @@ fn sidebar_selection(state: &mut State) {
 fn archive_confirm(state: &mut State) {
     default_scene(state);
     crate::sidebar_archive::scene(state);
+}
+
+fn timeline_lightbox(state: &mut State) {
+    *state = State::default();
+    // A small sunset landscape with an asymmetric aspect ratio to exercise fitting.
+    let mut pixels = Vec::new();
+    for y in 0i32..36 {
+        for x in 0i32..64 {
+            let color: [u8; 4] = if y >= 32 - (x - 46).abs() / 3 {
+                [26, 34, 67, 255]
+            } else if y >= 19 + (x - 19).abs() / 2 {
+                [78, 61, 104, 255]
+            } else if (x - 43).pow(2) + (y - 17).pow(2) <= 36 {
+                [255, 232, 166, 255]
+            } else {
+                [u8::try_from(62 + y * 5).unwrap_or(255), 105, 170, 255]
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    state.compose.lightbox = Some(composer::Lightbox::Ready(
+        state.compose.image_cache.rgba(64, 36, pixels),
+    ));
 }
 
 #[cfg(test)]
@@ -803,6 +942,7 @@ fn workspace_scripts_scene(state: &mut State) {
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
+    ("timeline-lightbox", timeline_lightbox),
     ("timeline-history-error", history_error_scene),
     ("timeline-initial-loading", history_loading_scene),
     ("timeline-scroll-to-bottom", scroll_to_bottom_scene),
@@ -830,7 +970,13 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center", command_center_scene),
     ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
+    ("composer-forge-picker", composer_forge_picker_scene),
+    ("composer-autocomplete", composer_autocomplete_scene),
+    ("composer-tracks", composer_tracks_scene),
+    ("composer-queue", composer_queue_scene),
+    ("composer-cancelling", composer_cancelling_scene),
     ("model-menu", model_menu_scene),
+    ("mode-menu", mode_menu_scene),
     ("git-menu", |state| {
         *state = State::default();
         state.open_menu = Some(ShellMenu::Git);
@@ -850,3 +996,17 @@ pub(crate) static SCENES: SceneTable = &[
     ("setup-failed", |state| setup_scene(state, true)),
     ("workspace-scripts", workspace_scripts_scene),
 ];
+
+fn composer_forge_picker_scene(state: &mut State) {
+    use composer::search::{self, Items, Source};
+    *state = State::default();
+    state.forge_search = true;
+    let cwd = state.selected_workspace().unwrap().path.clone();
+    search::open(state, Source::Forge(cwd));
+    let items = serde_json::from_value(json!([
+        {"kind":"issue","number":150,"title":"メッセージにイシューを添付する","state":"OPEN","url":"https://example.org/issues/150","body":null,"labels":[]},
+        {"kind":"change_request","number":147,"title":"再接続時にアップロードを再試行","state":"MERGED","url":"https://example.org/pull/147","body":null,"labels":[]},
+        {"kind":"issue","number":136,"title":"検索結果のキーボード操作","state":"CLOSED","url":"https://example.org/issues/136","body":null,"labels":[]}
+    ])).unwrap();
+    state.compose.picker.resources.as_mut().unwrap().results = Some(Ok(Items::Forge(items)));
+}

@@ -1,6 +1,8 @@
 //! Desktop shortcut dispatch, shared by root preview and the application fallback.
 use crate::{
-    State, sidebar_actions,
+    State,
+    composer::{self, ConfigChange},
+    sidebar_actions,
     state::{self, ActiveTab, Page, ShellMenu, WorkspaceTab},
     workspace_switcher,
 };
@@ -44,6 +46,9 @@ enum Action {
     Tab(usize),
     Close,
     Focus,
+    ModelMenu,
+    CycleThinking,
+    CycleMode,
     Find,
 }
 
@@ -71,6 +76,9 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
         ("mod+shift+]", AdjacentTab(1)),
         ("mod+w", Close),
         ("mod+shift+f", Focus),
+        ("mod+/", ModelMenu),
+        ("mod+shift+/", CycleThinking),
+        ("shift+tab", CycleMode),
         ("mod+f", Find),
     ]
     .into_iter()
@@ -115,6 +123,9 @@ pub(crate) fn help_rows() -> Vec<(&'static str, &'static str, String)> {
     ];
     for (chord, action) in BINDINGS.iter() {
         let (section, label) = match action {
+            ModelMenu => (INPUT, "モデルメニューを切り替え"),
+            CycleThinking => (INPUT, "推論レベルを順に切り替え"),
+            CycleMode => (INPUT, "モードを順に切り替え"),
             Find => (GENERAL, "タイムラインを検索"),
             Settings => (GENERAL, "設定を切り替え"),
             Theme => (GENERAL, "テーマを順に切り替え"),
@@ -150,7 +161,23 @@ pub(crate) fn tab_confirming(tx: &Tx) -> bool {
     tx.focus_within("tab-confirm-layer")
 }
 
+// Upstream resolveNextChoiceId treats a missing selection as the first choice.
+fn next_choice<'a>(
+    mut ids: impl ExactSizeIterator<Item = &'a str> + Clone,
+    selected: Option<&str>,
+) -> Option<String> {
+    let count = ids.len();
+    if count < 2 {
+        return None;
+    }
+    let current = ids.clone().position(|id| Some(id) == selected).unwrap_or(0);
+    ids.nth((current + 1) % count).map(str::to_owned)
+}
+
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape && state.compose.lightbox.take().is_some() {
+        return true;
+    }
     if state.support.dialog.is_some()
         || state.command_center.is_some()
         || state.commit_dialog.is_some()
@@ -215,6 +242,56 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Theme => state.cycle_theme_preference(),
         Focus => state.toggle_focus_mode(),
         _ if state.page != Page::Workspace => return false,
+        // The menu itself owns focus once open. Allow a second press to dismiss it.
+        ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => {
+            if !tx.key_repeat() {
+                state::set_open_menu(state, None);
+                tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+            }
+        }
+        // Fullscreen has no toolbar to host the model picker.
+        ModelMenu if state.compose.fullscreen => return false,
+        ModelMenu | CycleThinking | CycleMode => {
+            if !tx.focus_within(crate::view::COMPOSER_INPUT_KEY) || state.open_menu.is_some() {
+                return false;
+            }
+            let Some(view) = composer::controls_view(state) else {
+                return false;
+            };
+            if matches!(action, CycleMode) && view.modes.len() < 2 {
+                return false;
+            }
+            if tx.key_repeat() {
+                return true;
+            }
+            if matches!(&view.target, composer::ControlTarget::Draft(key) if state.compose.creating.contains_key(key))
+            {
+                return true;
+            }
+            match action {
+                ModelMenu if crate::model_browser::has_models(state, &view) => {
+                    state::set_open_menu(state, Some(ShellMenu::ComposerModel));
+                    tx.focus("composer-picker-search", false);
+                }
+                CycleThinking if !view.model_loading && !view.models.is_empty() => {
+                    if let Some(id) = next_choice(
+                        view.thinking.iter().map(|item| item.id.as_str()),
+                        view.thinking_id.as_deref(),
+                    ) {
+                        composer::apply_change(state, ConfigChange::Thinking(Some(id)));
+                    }
+                }
+                CycleMode => {
+                    if let Some(id) = next_choice(
+                        view.modes.iter().map(|item| item.id.as_str()),
+                        view.mode_id.as_deref(),
+                    ) {
+                        composer::apply_change(state, ConfigChange::Mode(id));
+                    }
+                }
+                _ => {}
+            }
+        }
         Find => return state.open_find(tx),
         NewTab
             if state.selected_workspace().is_none()

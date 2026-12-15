@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
+use paseo_daemon::{
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
+    DaemonIntegrations, start_daemon_with_integrations,
+};
 use paseo_protocol::{
     FileBeginMetadata, FileTransferEncoding, encode_file_begin, encode_file_chunk, encode_file_end,
 };
@@ -51,6 +54,36 @@ fn require_fake_claude(test_name: &str) -> Option<PathBuf> {
     path
 }
 
+/// A Claude usage backend without a login: no credentials, no network.
+struct NoClaudeLogin;
+
+impl ClaudeUsageBackend for NoClaudeLogin {
+    fn read_credentials(&self) -> Option<ClaudeCredentials> {
+        None
+    }
+
+    fn fetch(&self, _path: &str, _access_token: &str) -> Result<ClaudeHttpResponse, String> {
+        Err("no network in tests".to_owned())
+    }
+}
+
+/// External integrations that never reach the real `gh`, Keychain or network.
+fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
+    DaemonIntegrations {
+        gh_program: home.path().join("missing-gh"),
+        ssh_program: home.path().join("missing-ssh"),
+        glab_program: home.path().join("missing-glab"),
+        commit_message_generator: std::sync::Arc::new(
+            paseo_daemon::integrations::OfflineCommitMessageGenerator,
+        ),
+        git_poll_interval: Duration::from_secs(60),
+        claude_usage: std::sync::Arc::new(NoClaudeLogin),
+    }
+}
+
+#[path = "../src/services/upload/base64.rs"]
+mod base64;
+
 struct Fixture {
     home: TempDir,
     workdir: TempDir,
@@ -67,10 +100,13 @@ impl Fixture {
         });
         std::fs::write(home.path().join("config.json"), config.to_string())
             .expect("write daemon config");
-        let handle = bounded(start_daemon(DaemonConfig {
-            paseo_home: home.path().to_path_buf(),
-            listen: "0".to_owned(),
-        }))
+        let handle = bounded(start_daemon_with_integrations(
+            DaemonConfig {
+                paseo_home: home.path().to_path_buf(),
+                listen: "0".to_owned(),
+            },
+            offline_integrations(&home),
+        ))
         .await
         .expect("daemon should start");
         let client = connect(handle.local_addr()).await;
@@ -2075,5 +2111,88 @@ exec "$@"
     })
     .await;
     assert!(log.exists());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_inline_image_keeps_original_and_resizes_for_claude() {
+    check_inline_image(false).await;
+}
+
+#[tokio::test]
+async fn initial_inline_image_keeps_original_and_resizes_for_claude() {
+    check_inline_image(true).await;
+}
+
+async fn check_inline_image(initial: bool) {
+    let fake = fake_claude::find().expect("fake Claude required");
+    let mut fixture = Fixture::start(&fake).await;
+    let cwd = fixture.cwd();
+    let mut original = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4000, 32)
+        .write_to(&mut original, image::ImageFormat::Png)
+        .unwrap();
+    let images = json!([{"mimeType":"image/png","data":base64::base64_encode(original.get_ref())}]);
+    let mut create = json!({
+        "type":"agent.create.request","requestId":"create-inline",
+        "config":{"provider":"claude","cwd":cwd},
+    });
+    if initial {
+        create["initialPrompt"] = json!("look");
+        create["clientMessageId"] = json!("msg-inline");
+        create["images"] = images.clone();
+    }
+    let agent = fixture.create_agent(create).await;
+    if !initial {
+        fixture
+            .send(json!({
+                "type":"send_agent_message_request","agentId":agent["id"],"requestId":"inline",
+                "messageId":"msg-inline","text":"look","activeTurnBehavior":"interrupt",
+                "images":images,
+            }))
+            .await;
+        let sent = fixture
+            .response("send_agent_message_response", "inline")
+            .await;
+        assert_eq!(sent["accepted"], true, "{sent}");
+    }
+    let frames = wait_for_user_frames(&fixture.record_dir(), 1).await;
+    let source = &frames[0]["message"]["content"][1]["source"];
+    assert_eq!(source["media_type"], "image/png");
+    let resized = image::load_from_memory(&base64::base64_decode_lenient(
+        source["data"].as_str().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!((resized.width(), resized.height()), (2000, 16));
+    fixture.send(json!({
+        "type":"fetch_agent_timeline_request","requestId":"inline-history","agentId":agent["id"],
+        "direction":"tail","projection":"projected",
+    })).await;
+    let history = fixture
+        .response("fetch_agent_timeline_response", "inline-history")
+        .await;
+    let row = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["item"])
+        .find(|item| item["type"] == "user_message" && item["messageId"] == "msg-inline")
+        .unwrap();
+    let images = row["images"].as_array().unwrap();
+    assert_eq!(images.len(), 1);
+    let stored = &images[0];
+    assert_eq!(stored["fileName"], "image.png");
+    assert_eq!(stored["size"], original.get_ref().len());
+    assert_eq!(stored["mimeType"], "image/png");
+    let uploads = fixture.home.path().join("uploads");
+    assert_eq!(uploads.read_dir().unwrap().count(), 1);
+    let path = uploads
+        .join(stored["id"].as_str().unwrap())
+        .join("image.png");
+    assert_eq!(
+        std::fs::canonicalize(stored["path"].as_str().unwrap()).unwrap(),
+        path.canonicalize().unwrap()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), original.into_inner());
     fixture.shutdown().await;
 }

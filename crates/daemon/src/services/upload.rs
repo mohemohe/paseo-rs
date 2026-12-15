@@ -2,9 +2,10 @@
 //!
 //! Upstream: `packages/server/src/server/file-upload/index.ts` (v0.20.3) `FileUploadStore`,
 //! `readUploadedImageFile`, `writeUploadedImage` and `sanitizeFileName`, and
-//! `packages/server/src/server/agent/prompt-attachments.ts` `resolveAgentPrompt` (without
-//! upstream's `preprocessImages` resizing). Uploads live in `<PASEO_HOME>/uploads/<id>/<name>`
+//! `packages/server/src/server/agent/prompt-attachments.ts` `resolveAgentPrompt` and `preprocessImages`. Uploads live in `<PASEO_HOME>/uploads/<id>/<name>`
 //! with ids `upload_<uuid>`; each connection owns its pending uploads, keyed by request id.
+
+mod preprocess;
 
 use std::collections::HashMap;
 use std::fs;
@@ -372,16 +373,35 @@ pub(crate) struct ResolvedImages {
 
 /// A prompt's images and the attachments left to render as text, after uploaded images
 /// (`uploaded_file` with `role: "image"`) were read back from disk (upstream
-/// `resolveAgentPrompt`, without its image resizing).
+/// `resolveAgentPrompt`).
 pub(crate) fn resolve_uploaded_images(
     paseo_home: &Path,
     images: &[ImageAttachment],
     attachments: &[AgentAttachment],
 ) -> Result<ResolvedImages, String> {
-    let mut resolved = ResolvedImages {
-        images: images.to_vec(),
-        ..ResolvedImages::default()
-    };
+    let count = images.len()
+        + attachments
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    AgentAttachment::UploadedFile {
+                        role: Some(UploadedFileRole::Image),
+                        ..
+                    }
+                )
+            })
+            .count();
+    if count > preprocess::MAX_IMAGES {
+        return Err(format!(
+            "Prompt carries {count} images, more than the limit of {}",
+            preprocess::MAX_IMAGES
+        ));
+    }
+    let mut resolved = ResolvedImages::default();
+    for image in images {
+        resolved.images.push(preprocess::process(image.clone())?);
+    }
     for attachment in attachments {
         match attachment {
             AgentAttachment::UploadedFile {
@@ -403,10 +423,10 @@ pub(crate) fn resolve_uploaded_images(
                     size: bytes.len() as u64,
                     path: resolved_path.to_string_lossy().into_owned(),
                 });
-                resolved.images.push(ImageAttachment {
+                resolved.images.push(preprocess::process(ImageAttachment {
                     data: base64_encode(&bytes),
                     mime_type,
-                });
+                })?);
             }
             other => resolved.attachments.push(other.clone()),
         }
@@ -420,6 +440,21 @@ pub(crate) fn write_uploaded_image(
     paseo_home: &Path,
     image: &ImageAttachment,
 ) -> Result<AgentAttachment, String> {
+    let stored = store_inline_image(paseo_home, image)?;
+    Ok(AgentAttachment::UploadedFile {
+        id: stored.id,
+        file_name: stored.file_name,
+        mime_type: stored.mime_type,
+        size: stored.size,
+        path: stored.path,
+        role: Some(UploadedFileRole::Image),
+    })
+}
+
+pub(crate) fn store_inline_image(
+    paseo_home: &Path,
+    image: &ImageAttachment,
+) -> Result<UploadedImage, String> {
     let bytes = base64_decode_lenient(&image.data);
     let id = new_upload_id();
     let subtype: String = image
@@ -440,67 +475,20 @@ pub(crate) fn write_uploaded_image(
     let path = directory.join(&file_name);
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     fs::write(&path, &bytes).map_err(|error| error.to_string())?;
-    Ok(AgentAttachment::UploadedFile {
+    Ok(UploadedImage {
         id,
         file_name,
-        mime_type: image.mime_type.clone(),
+        mime_type: sniff_raster_mime_type(&bytes)
+            .unwrap_or(&image.mime_type)
+            .to_owned(),
         size: bytes.len() as u64,
         path: path.to_string_lossy().into_owned(),
-        role: Some(UploadedFileRole::Image),
     })
 }
 
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub(crate) fn base64_encode(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let value = (b0 << 16) | (b1 << 8) | b2;
-        output.push(BASE64_ALPHABET[((value >> 18) & 0x3f) as usize] as char);
-        output.push(BASE64_ALPHABET[((value >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            output.push(BASE64_ALPHABET[((value >> 6) & 0x3f) as usize] as char);
-        } else {
-            output.push('=');
-        }
-        if chunk.len() > 2 {
-            output.push(BASE64_ALPHABET[(value & 0x3f) as usize] as char);
-        } else {
-            output.push('=');
-        }
-    }
-    output
-}
-
-/// Node's `Buffer.from(data, "base64")`: accepts both alphabets, skips anything else and
-/// stops at padding.
-fn base64_decode_lenient(text: &str) -> Vec<u8> {
-    let mut output = Vec::with_capacity(text.len() / 4 * 3);
-    let mut buffer = 0_u32;
-    let mut bits = 0_u32;
-    for byte in text.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        buffer = (buffer << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            output.push(((buffer >> bits) & 0xff) as u8);
-        }
-    }
-    output
-}
+mod base64;
+use base64::base64_decode_lenient;
+pub(crate) use base64::base64_encode;
 
 #[cfg(test)]
 mod tests {

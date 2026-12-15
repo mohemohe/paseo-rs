@@ -2,9 +2,11 @@
 //! messages upstream's `DaemonClient` sends (`packages/client/src/daemon-client-core.ts`).
 
 use paseo_protocol::{
-    AgentConfigApply, AgentConfigApplyRequestPayload, AgentIds, AgentPersistenceHandle,
-    AgentRewindMode, AgentTimelineCursor, AgentTimelineDirection, CheckoutCommitRequestPayload,
-    CheckoutDiffCompare, CheckoutDiffGetRequestPayload, CheckoutMergeFromBaseRequestPayload,
+    ActiveTurnBehavior, AgentConfigApply, AgentConfigApplyRequestPayload, AgentIds,
+    AgentPersistenceHandle, AgentQueuePromoteRequestPayload, AgentQueueSyncArgs,
+    AgentQueueSyncRequestPayload, AgentQueueWithdrawRequestPayload, AgentRewindMode,
+    AgentTimelineCursor, AgentTimelineDirection, CheckoutCommitRequestPayload, CheckoutDiffCompare,
+    CheckoutDiffGetRequestPayload, CheckoutMergeFromBaseRequestPayload,
     CheckoutMergeRequestPayload, CheckoutMergeStrategy, CheckoutSwitchBranchRequestPayload,
     ClientHeartbeatPayload, CreationKind, CreationSubscribeRequest, DirectorySyncRequest,
     EntityMetadata, FetchRecentProviderSessionsOptions, FetchRecentProviderSessionsRequestPayload,
@@ -18,11 +20,55 @@ use paseo_protocol::{
     RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
     SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
     StashListRequestPayload, StashPopRequestPayload, StashSaveRequestPayload, SubscribeRequest,
-    UsageListReportsRequestPayload, WorkspaceBaseBranchSetRequestPayload, WorkspaceIds,
-    WorkspaceLabelColor, WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest,
-    WorkspaceLabelDeleteRequest, WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest,
-    WorkspaceMetadataUpdateRequest,
+    SyncCursor, SyncSubscribe, UsageListReportsRequestPayload,
+    WorkspaceBaseBranchSetRequestPayload, WorkspaceIds, WorkspaceLabelColor,
+    WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest, WorkspaceLabelDeleteRequest,
+    WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest, WorkspaceMetadataUpdateRequest,
 };
+
+/// Queue sync always requests the full collection or its delta. The host assigns the ID.
+pub fn agent_queue_sync_request(
+    request_id: &str,
+    agent_id: &str,
+    subscribe: bool,
+    sync: Option<SyncCursor>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::AgentQueueSync(Box::new(AgentQueueSyncRequestPayload {
+        request_id: request_id.to_owned(),
+        args: AgentQueueSyncArgs {
+            agent_id: agent_id.to_owned(),
+        },
+        subscribe: subscribe.then(SyncSubscribe::default),
+        sync,
+        page: None,
+    }))
+}
+
+pub fn agent_queue_withdraw_request(
+    request_id: &str,
+    agent_id: &str,
+    message_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::AgentQueueWithdraw(Box::new(AgentQueueWithdrawRequestPayload {
+        request_id: request_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        message_id: message_id.to_owned(),
+    }))
+}
+
+pub fn agent_queue_promote_request(
+    request_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    active_turn_behavior: ActiveTurnBehavior,
+) -> SessionInboundMessage {
+    SessionInboundMessage::AgentQueuePromote(Box::new(AgentQueuePromoteRequestPayload {
+        request_id: request_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        message_id: message_id.to_owned(),
+        active_turn_behavior,
+    }))
+}
 
 pub fn fetch_workspace_request(request_id: &str, workspace_id: &str) -> SessionInboundMessage {
     SessionInboundMessage::FetchWorkspace(Box::new(FetchWorkspaceRequest {
@@ -768,6 +814,12 @@ pub fn provider_controls_list_request(
         draft_config,
         request_id: request_id.to_owned(),
     }))
+}
+
+pub fn list_commands_request(
+    request: paseo_protocol::ListCommandsRequest,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ListCommands(Box::new(request))
 }
 
 /// `list_provider_models_request` (upstream `listProviderModels`).

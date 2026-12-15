@@ -98,6 +98,7 @@ async fn fake_claude_thinking_and_metrics_reach_the_desktop_through_our_daemon()
         _ => None,
     });
     send(BridgeCommand::CreateAgent(Box::new(NewAgentRequest {
+        provider: "claude".to_owned(),
         workspace_id,
         draft_id: "draft:1".into(),
         agent_id: new_request_id(),

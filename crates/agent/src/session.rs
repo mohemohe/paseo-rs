@@ -491,6 +491,21 @@ impl ClaudeAgentSession {
             .clone()
     }
 
+    /// Return Claude's supported commands from the completed initialize handshake.
+    pub fn list_commands(&self) -> Vec<paseo_protocol::AgentSlashCommand> {
+        let response = self
+            .shared
+            .initialize_response
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        response
+            .as_ref()
+            .and_then(|init| init.raw.get("commands"))
+            .and_then(|value| value.as_array())
+            .map(|rows| crate::discovery::slash_commands(rows))
+            .unwrap_or_default()
+    }
+
     pub fn process_state(&self) -> ClaudeProcessState {
         if self.launch.pending {
             return ClaudeProcessState::Ready {

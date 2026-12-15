@@ -41,7 +41,7 @@ pub use control::{
     ClaudeControlClient, ClaudeInitializeResponse, ClaudeInterruptReceipt,
     DEFAULT_CONTROL_REQUEST_TIMEOUT,
 };
-pub use discovery::{DiscoveredModel, discover_claude_models};
+pub use discovery::{DiscoveredModel, discover_claude_commands, discover_claude_models};
 pub use error::{ClaudeControlError, ClaudeError, ClaudeProtocolError};
 pub use launch::{
     ClaudeCliLauncher, ClaudeCommandSpec, ClaudeEffortLevel, ClaudeFlagSettings,

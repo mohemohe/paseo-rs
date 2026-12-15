@@ -192,6 +192,8 @@ impl AgentService {
         direction: AgentTimelineDirection,
     ) -> Result<FetchAgentTimelineResponsePayload<Value>, String> {
         let inner = self.inner.clone();
+        // Wait only for an in-flight submission. Do not hold the guard during the read.
+        drop(super::queue_publication(&inner, &request.agent_id).await);
         let record = self.history_record(&request.agent_id).await?;
         let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
         let options = TimelineFetchOptions {

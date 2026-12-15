@@ -422,3 +422,119 @@ impl CheckoutPrStatusPayload {
         self.auth_state.as_value().and_then(Value::as_str)
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeSearchKind {
+    Issue,
+    ChangeRequest,
+    #[serde(rename = "github-issue")]
+    GithubIssue,
+    #[serde(rename = "github-pr")]
+    GithubPr,
+    Pr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeSearchItemKind {
+    Issue,
+    ChangeRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeSearchRequest {
+    pub cwd: String,
+    pub query: String,
+    #[serde(
+        default,
+        deserialize_with = "search_limit",
+        serialize_with = "serialize_search_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kinds: Option<Vec<ForgeSearchKind>>,
+    pub request_id: String,
+}
+
+fn serialize_search_limit<S: Serializer>(
+    limit: &Option<u8>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if limit.is_some_and(|n| !(1..=50).contains(&n)) {
+        return Err(serde::ser::Error::custom("expected limit between 1 and 50"));
+    }
+    limit.serialize(serializer)
+}
+
+fn search_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    match u8::deserialize(d)? {
+        n @ 1..=50 => Ok(Some(n)),
+        _ => Err(serde::de::Error::custom("expected limit between 1 and 50")),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeSearchItem {
+    pub kind: ForgeSearchItemKind,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forge: Option<String>,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: String,
+    pub body: RequiredNullable<String>,
+    pub labels: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub base_ref_name: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub head_ref_name: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeSearchResponse {
+    pub items: Vec<ForgeSearchItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_state: Option<String>,
+    pub error: RequiredNullable<String>,
+    pub request_id: String,
+}
+
+/// Legacy GitHub responses use "pr" instead of "change_request".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubSearchResponse {
+    pub items: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_features_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_state: Option<String>,
+    pub error: RequiredNullable<String>,
+    pub request_id: String,
+}
