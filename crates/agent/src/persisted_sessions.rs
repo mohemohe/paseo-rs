@@ -142,7 +142,7 @@ pub fn list_persisted_sessions(
     Ok(sessions)
 }
 
-fn records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
+pub(crate) fn records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
     for line in BufReader::new(file).split(b'\n') {
         if let Ok(row) = serde_json::from_slice::<Value>(&line?)
             && row.is_object()
@@ -154,7 +154,7 @@ fn records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
     Ok(())
 }
 
-fn synthetic(row: &Value) -> bool {
+pub(crate) fn synthetic(row: &Value) -> bool {
     row["isSynthetic"] == true
         || row["isMeta"] == true
         || row["noCommandRan"] == true
@@ -277,7 +277,11 @@ fn descriptor(path: &Path, last_activity_at: SystemTime) -> io::Result<Option<Pe
     }))
 }
 
-fn transcript(root: &Path, session_id: &str, cwd: Option<&Path>) -> io::Result<Option<File>> {
+pub(crate) fn transcript(
+    root: &Path,
+    session_id: &str,
+    cwd: Option<&Path>,
+) -> io::Result<Option<(File, PathBuf)>> {
     if session_id.is_empty() || session_id.contains(['/', '\\']) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -286,7 +290,7 @@ fn transcript(root: &Path, session_id: &str, cwd: Option<&Path>) -> io::Result<O
     }
     let name = format!("{session_id}.jsonl");
     let open = |dir: PathBuf| match File::open(dir.join(&name)) {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => Ok(Some((file, dir))),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e),
     };
@@ -367,7 +371,7 @@ pub fn read_session_history(
     session_id: &str,
     cwd: Option<&Path>,
 ) -> io::Result<Vec<SessionHistoryEntry>> {
-    let Some(file) = transcript(root, session_id, cwd)? else {
+    let Some((file, _)) = transcript(root, session_id, cwd)? else {
         return Ok(Vec::new());
     };
     let mut translator = ClaudeEventTranslator::new();

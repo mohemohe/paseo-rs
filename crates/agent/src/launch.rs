@@ -403,6 +403,39 @@ pub struct ClaudeCommandSpec {
     pub env: BTreeMap<String, String>,
 }
 
+impl ClaudeCommandSpec {
+    pub(crate) fn selected_session(&self) -> Option<String> {
+        self.args.iter().enumerate().find_map(|(i, arg)| {
+            let (flag, value) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
+            match flag {
+                "--session-id" | "--resume" => value
+                    .or_else(|| self.args.get(i + 1).map(String::as_str))
+                    .map(str::to_owned),
+                _ => None,
+            }
+        })
+    }
+
+    pub(crate) fn replace_flag(&mut self, flag: &str, value: Option<&str>) {
+        let mut skip_value = false;
+        self.args.retain(|arg| {
+            if std::mem::take(&mut skip_value) {
+                return false;
+            }
+            skip_value = arg == flag;
+            !skip_value
+                && !arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        });
+        if let Some(value) = value {
+            self.args.push(joined_flag(flag, value));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaudeCliLauncher {
     program: PathBuf,
@@ -509,6 +542,11 @@ impl ClaudeCliLauncher {
         env.insert(
             "CLAUDE_AGENT_SDK_VERSION".to_string(),
             CLAUDE_AGENT_SDK_VERSION.to_string(),
+        );
+        // SDK enableFileCheckpointing. The CLI owns checkpoint creation and restoration.
+        env.insert(
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
+            "true".into(),
         );
         env.extend(options.env.clone());
 
