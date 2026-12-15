@@ -22,6 +22,257 @@ use paseo_protocol::{
     WorkspaceMetadataUpdateRequest,
 };
 
+#[derive(Clone, Debug, Default)]
+pub struct ScheduleCreateOptions {
+    pub name: Option<String>,
+    pub max_runs: Option<u64>,
+    pub expires_at: Option<String>,
+    pub run_on_create: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SchedulePatch {
+    pub name: paseo_protocol::OptionalNullable<String>,
+    pub prompt: Option<String>,
+    pub cadence: Option<paseo_protocol::ScheduleCadence>,
+    pub new_agent_config: Option<paseo_protocol::ScheduleNewAgentConfigPatch>,
+    pub max_runs: paseo_protocol::OptionalNullable<u64>,
+    pub expires_at: paseo_protocol::OptionalNullable<String>,
+}
+
+pub fn list_directory_request(
+    request_id: &str,
+    cwd: &str,
+    path: Option<&str>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FileExplorer(Box::new(paseo_protocol::FileExplorerRequest {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+        path: path.map(str::to_owned),
+        accept_binary: None,
+        mode: "list".to_owned(),
+        max_bytes: None,
+    }))
+}
+
+pub fn read_file_request(
+    request_id: &str,
+    cwd: &str,
+    path: &str,
+    max_bytes: Option<u64>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FileExplorer(Box::new(paseo_protocol::FileExplorerRequest {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+        path: Some(path.to_owned()),
+        max_bytes,
+        accept_binary: None,
+        mode: "file".to_owned(),
+    }))
+}
+
+pub fn fs_file_subscribe_request(
+    request_id: &str,
+    cwd: &str,
+    path: &str,
+    subscription_id: Option<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FsFileSubscribe(Box::new(
+        paseo_protocol::FsFileSubscribeRequestPayload {
+            request_id: request_id.to_owned(),
+            cwd: cwd.to_owned(),
+            path: path.to_owned(),
+            subscription_id,
+        },
+    ))
+}
+
+pub fn fs_file_unsubscribe_request(
+    request_id: &str,
+    subscription_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FsFileUnsubscribe(Box::new(
+        paseo_protocol::FsFileUnsubscribeRequestPayload {
+            request_id: request_id.to_owned(),
+            subscription_id: subscription_id.to_owned(),
+        },
+    ))
+}
+
+pub fn fs_file_write_request(
+    request_id: &str,
+    cwd: &str,
+    path: &str,
+    content: String,
+    content_encoding: Option<paseo_protocol::FileContentEncoding>,
+    expected_modified_at: &str,
+    expected_revision: Option<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FsFileWrite(Box::new(paseo_protocol::FsFileWriteRequestPayload {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+        path: path.to_owned(),
+        content,
+        content_encoding,
+        expected_modified_at: expected_modified_at.to_owned(),
+        expected_revision,
+    }))
+}
+
+pub fn fs_entry_create_request(
+    request_id: &str,
+    cwd: &str,
+    parent_path: &str,
+    name: &str,
+    kind: paseo_protocol::FileExplorerEntryKind,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FsEntryCreate(Box::new(paseo_protocol::FsEntryCreateRequestPayload {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+        parent_path: parent_path.to_owned(),
+        name: name.to_owned(),
+        kind,
+    }))
+}
+
+pub fn fs_entry_rename_request(
+    request_id: &str,
+    cwd: &str,
+    path: &str,
+    name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FsEntryRename(Box::new(paseo_protocol::FsEntryRenameRequestPayload {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+        path: path.to_owned(),
+        name: name.to_owned(),
+    }))
+}
+
+pub fn fs_entry_duplicate_request(
+    request_id: &str,
+    cwd: &str,
+    path: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FsEntryDuplicate(Box::new(
+        paseo_protocol::FsEntryDuplicateRequestPayload {
+            request_id: request_id.to_owned(),
+            cwd: cwd.to_owned(),
+            path: path.to_owned(),
+        },
+    ))
+}
+
+pub fn fs_entry_delete_request(request_id: &str, cwd: &str, path: &str) -> SessionInboundMessage {
+    SessionInboundMessage::FsEntryDelete(Box::new(paseo_protocol::FsEntryDeleteRequestPayload {
+        request_id: request_id.to_owned(),
+        cwd: cwd.to_owned(),
+        path: path.to_owned(),
+    }))
+}
+
+pub fn file_download_token_request(
+    request_id: &str,
+    cwd: &str,
+    path: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::FileDownloadToken(Box::new(
+        paseo_protocol::FileDownloadTokenRequestPayload {
+            request_id: request_id.to_owned(),
+            cwd: cwd.to_owned(),
+            path: path.to_owned(),
+        },
+    ))
+}
+
+pub fn schedule_list_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleList(Box::new(paseo_protocol::ScheduleListRequestPayload {
+        request_id: request_id.to_owned(),
+    }))
+}
+
+pub fn schedule_create_request(
+    request_id: &str,
+    prompt: &str,
+    cadence: paseo_protocol::ScheduleCadence,
+    target: paseo_protocol::ScheduleCreateTarget,
+    options: crate::ScheduleCreateOptions,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleCreate(Box::new(paseo_protocol::ScheduleCreateRequestPayload {
+        request_id: request_id.to_owned(),
+        prompt: prompt.to_owned(),
+        cadence,
+        target,
+        name: options.name,
+        max_runs: options.max_runs,
+        expires_at: options.expires_at,
+        run_on_create: options.run_on_create,
+    }))
+}
+
+pub fn schedule_inspect_request(request_id: &str, schedule_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleInspect(Box::new(
+        paseo_protocol::ScheduleInspectRequestPayload {
+            request_id: request_id.to_owned(),
+            schedule_id: schedule_id.to_owned(),
+        },
+    ))
+}
+
+pub fn schedule_logs_request(request_id: &str, schedule_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleLogs(Box::new(paseo_protocol::ScheduleLogsRequestPayload {
+        request_id: request_id.to_owned(),
+        schedule_id: schedule_id.to_owned(),
+    }))
+}
+
+pub fn schedule_pause_request(request_id: &str, schedule_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::SchedulePause(Box::new(paseo_protocol::SchedulePauseRequestPayload {
+        request_id: request_id.to_owned(),
+        schedule_id: schedule_id.to_owned(),
+    }))
+}
+
+pub fn schedule_resume_request(request_id: &str, schedule_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleResume(Box::new(paseo_protocol::ScheduleResumeRequestPayload {
+        request_id: request_id.to_owned(),
+        schedule_id: schedule_id.to_owned(),
+    }))
+}
+
+pub fn schedule_delete_request(request_id: &str, schedule_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleDelete(Box::new(paseo_protocol::ScheduleDeleteRequestPayload {
+        request_id: request_id.to_owned(),
+        schedule_id: schedule_id.to_owned(),
+    }))
+}
+
+pub fn schedule_run_once_request(request_id: &str, schedule_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleRunOnce(Box::new(
+        paseo_protocol::ScheduleRunOnceRequestPayload {
+            request_id: request_id.to_owned(),
+            schedule_id: schedule_id.to_owned(),
+        },
+    ))
+}
+
+pub fn schedule_update_request(
+    request_id: &str,
+    schedule_id: &str,
+    patch: crate::SchedulePatch,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ScheduleUpdate(Box::new(paseo_protocol::ScheduleUpdateRequestPayload {
+        request_id: request_id.to_owned(),
+        schedule_id: schedule_id.to_owned(),
+        name: patch.name,
+        prompt: patch.prompt,
+        cadence: patch.cadence,
+        new_agent_config: patch.new_agent_config,
+        max_runs: patch.max_runs,
+        expires_at: patch.expires_at,
+    }))
+}
+
 pub fn fetch_workspace_request(request_id: &str, workspace_id: &str) -> SessionInboundMessage {
     SessionInboundMessage::FetchWorkspace(Box::new(FetchWorkspaceRequest {
         request_id: request_id.to_owned(),
