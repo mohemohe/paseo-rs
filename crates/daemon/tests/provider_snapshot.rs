@@ -98,6 +98,15 @@ async fn concurrent_reads_share_a_probe_and_conditionals_follow_hello() {
     );
     assert_eq!(body["entries"], json!([]));
     assert_eq!(body["compactSnapshot"]["entries"][0]["status"], "ready");
+    assert_eq!(
+        body["compactSnapshot"]["entries"][0]["modes"][0]["icon"],
+        "ShieldCheck"
+    );
+    let mut modern = connect(&daemon, json!({"custom_mode_icons":true})).await;
+    assert_eq!(
+        snapshot(&mut modern, None).await["entries"][0]["modes"][0]["icon"],
+        "ShieldEllipsis"
+    );
     let fetched = &body["compactSnapshot"]["entries"][0]["fetchedAt"];
     assert!(fetched.is_string());
     assert!(body.get("fetchedAt").is_none());
@@ -124,6 +133,7 @@ async fn concurrent_reads_share_a_probe_and_conditionals_follow_hello() {
     let full = snapshot(&mut legacy, Some(&body["snapshotHash"])).await;
     assert_eq!(full["entries"][0]["fetchedAt"], *fetched);
     assert_eq!(full["entries"][0]["models"][0]["provider"], "claude");
+    assert_eq!(full["entries"][0]["modes"][2]["icon"], "ShieldCheck");
     for field in [
         "snapshotHash",
         "compactSnapshot",
@@ -172,7 +182,7 @@ async fn legacy_features_fold_draft_values_and_availability_tracks_enablement() 
     );
     draft["draftConfig"]["provider"] = json!("codex");
     let unsupported = client
-        .request(draft, "list_provider_features_response")
+        .request(draft.clone(), "list_provider_features_response")
         .await;
     assert!(unsupported["error"].is_string());
     assert!(unsupported.get("features").is_none());
@@ -184,6 +194,12 @@ async fn legacy_features_fold_draft_values_and_availability_tracks_enablement() 
         .request(list, "list_available_providers_response")
         .await;
     assert_eq!(disabled["providers"][0]["available"], false);
+    draft["draftConfig"]["provider"] = json!("claude");
+    let disabled = client
+        .request(draft, "list_provider_features_response")
+        .await;
+    assert_eq!(disabled["error"], "Provider claude is disabled");
+    assert!(disabled.get("features").is_none());
     daemon.shutdown().await.unwrap();
 }
 
@@ -229,6 +245,15 @@ fi
     };
     assert!(!has_opus(&old["compactSnapshot"]["entries"][0]));
     let mut embedded = connect(&daemon, json!({"compact_provider_snapshots":true})).await;
+    let workspace_b = home.join("b");
+    let mut requester = rpc::Client::connect(&daemon, Some(json!(["daemon.read"]))).await;
+    let before = owned
+        .request(
+            json!({"type":"get_providers_snapshot_request","cwd":workspace_b}),
+            "get_providers_snapshot_response",
+        )
+        .await;
+    assert!(!has_opus(&before["entries"][0]));
     let sub = owned
         .request(
             json!({
@@ -240,10 +265,10 @@ fi
     assert!(sub["subscriptionId"].is_string());
     fs::write(home.join("version"), "2.1.326 (Claude Code)").unwrap();
     for (providers, expected) in [(json!(["codex"]), 1), (json!([]), 2)] {
-        let ack = owned
+        let ack = requester
             .request(
                 json!({
-                    "type":"refresh_providers_snapshot_request","providers":providers
+                    "type":"refresh_providers_snapshot_request","providers":providers,"cwd":home.join("a")
                 }),
                 "refresh_providers_snapshot_response",
             )
@@ -256,6 +281,17 @@ fi
     assert_eq!(full["subscriptionId"], sub["subscriptionId"]);
     assert!(has_opus(&full["entries"][0]));
     assert!(full.get("snapshotHash").is_none());
+    assert!(full.get("cwd").is_none());
+    assert_eq!(full["entries"][0]["modes"][0]["icon"], "ShieldCheck");
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let push = owned.event(UPDATE).await;
+        assert_eq!(push["subscriptionId"], sub["subscriptionId"]);
+        assert!(has_opus(&push["entries"][0]));
+        targets.push(push["cwd"].clone());
+    }
+    assert!(targets.contains(&json!(workspace_b)));
+    assert!(targets.contains(&json!(home.join("a"))));
     let update = receive(&mut refs, UPDATE).await;
     assert!(update.get("subscriptionId").is_none());
     assert!(update.get("compactSnapshot").is_none());
@@ -270,6 +306,10 @@ fi
     assert!(has_opus(&refreshed["compactSnapshot"]["entries"][0]));
     let embedded_update = receive(&mut embedded, UPDATE).await;
     assert_eq!(embedded_update["entries"], json!([]));
+    assert_eq!(
+        embedded_update["compactSnapshot"]["entries"][0]["modes"][1]["icon"],
+        "ShieldCheck"
+    );
     assert!(has_opus(&embedded_update["compactSnapshot"]["entries"][0]));
     assert_eq!(
         embedded_update["compactSnapshot"]["entries"][0]["fetchedAt"],
@@ -280,7 +320,38 @@ fi
 }
 
 #[tokio::test]
-async fn scoped_refresh_preserves_global_and_config_changes_rebuild_both() {
+async fn first_refresh_announces_without_a_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let daemon = start(home, json!([fake_claude::find().expect("fake Claude")])).await;
+    let mut client = rpc::Client::connect(&daemon, Some(json!(["hub.execute"]))).await;
+    let sub = client
+        .request(
+            json!({"type":"session.events.set_subscription.request","events":[UPDATE]}),
+            "session.events.set_subscription.response",
+        )
+        .await;
+    client
+        .request(
+            json!({"type":"refresh_providers_snapshot_request","cwd":home}),
+            "refresh_providers_snapshot_response",
+        )
+        .await;
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let push = client.event(UPDATE).await;
+        assert_eq!(push["subscriptionId"], sub["subscriptionId"]);
+        assert_eq!(push["entries"][0]["status"], "ready");
+        targets.push(push["cwd"].clone());
+    }
+    assert!(targets.contains(&Value::Null));
+    assert!(targets.contains(&json!(home)));
+    assert_eq!(count(home, "versions.log"), 1);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_refresh_and_config_changes_rebuild_both_targets() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let daemon = start(home, json!([fake_claude::find().expect("fake Claude")])).await;
@@ -298,9 +369,9 @@ async fn scoped_refresh_preserves_global_and_config_changes_rebuild_both() {
         )
         .await;
     assert_eq!(count(home, "versions.log"), 2);
-    assert_eq!(
-        client.request(global.clone(), response).await["entries"],
-        before["entries"]
+    assert_ne!(
+        client.request(global.clone(), response).await["entries"][0]["fetchedAt"],
+        before["entries"][0]["fetchedAt"]
     );
     assert_ne!(
         client.request(local.clone(), response).await["entries"][0]["fetchedAt"],
@@ -311,10 +382,19 @@ async fn scoped_refresh_preserves_global_and_config_changes_rebuild_both() {
     let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     settings["agents"]["providers"]["claude"]["label"] = json!("Local Claude");
     fs::write(config, settings.to_string()).unwrap();
-    for request in [global, local] {
-        let result = client.request(request, response).await;
-        assert_eq!(result["entries"][0]["label"], "Local Claude");
+    let mut observer = connect(&daemon, json!({})).await;
+    let result = client.request(global, response).await;
+    assert_eq!(result["entries"][0]["label"], "Local Claude");
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let update = receive(&mut observer, UPDATE).await;
+        assert_eq!(update["entries"][0]["label"], "Local Claude");
+        targets.push(update["cwd"].clone());
     }
+    assert!(targets.contains(&Value::Null));
+    assert!(targets.contains(&json!(home)));
+    let result = client.request(local, response).await;
+    assert_eq!(result["entries"][0]["label"], "Local Claude");
     assert_eq!(count(home, "versions.log"), 3);
     assert_eq!(count(home, "discoveries.log"), 3);
     daemon.shutdown().await.unwrap();

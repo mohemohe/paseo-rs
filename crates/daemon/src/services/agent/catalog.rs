@@ -478,12 +478,11 @@ impl AgentService {
             return Err(unsupported_provider(&draft.provider));
         }
         let provider = claude_provider(&self.inner).await?;
-        let version = if provider.enabled == Some(false) {
-            None
-        } else {
-            let launch = resolve_claude_launch(&self.inner, &provider, None)?;
-            config::claude_cli_version(&self.inner, &launch).await
-        };
+        if provider.enabled == Some(false) {
+            return Err(format!("Provider {} is disabled", draft.provider));
+        }
+        let launch = resolve_claude_launch(&self.inner, &provider, None)?;
+        let version = config::claude_cli_version(&self.inner, &launch).await;
         let independent = supports_independent_claude_ultracode(version.as_deref());
         let options = fold_feature_values(
             draft.feature_values.as_ref(),

@@ -57,8 +57,26 @@ impl Record {
             fetched_at: None,
             generated_at: iso8601_utc_now(),
         };
+        let client_entry = || {
+            let mut entry = self.entry.clone();
+            if !caps.custom_mode_icons
+                && let Some(modes) = &mut entry.modes
+            {
+                for mode in modes {
+                    if let Some(icon) = &mut mode.icon
+                        && !matches!(
+                            icon.as_str(),
+                            "" | "ShieldCheck" | "ShieldAlert" | "ShieldOff" | "ShieldQuestionMark"
+                        )
+                    {
+                        *icon = "ShieldCheck".into();
+                    }
+                }
+            }
+            entry
+        };
         if !caps.compact_provider_snapshots {
-            payload.entries.push(self.entry.clone());
+            payload.entries.push(client_entry());
             return (payload, false);
         }
         let references = caps.provider_snapshot_references;
@@ -84,7 +102,7 @@ impl Record {
                 freshness.map(|at| BTreeMap::from([(self.entry.provider.clone(), at.to_owned())]));
         }
         if !(matched || push && references) {
-            let mut entry = self.entry.clone();
+            let mut entry = client_entry();
             if references {
                 entry.fetched_at = None;
             }
@@ -128,31 +146,33 @@ impl AgentService {
             return record.clone();
         }
         let mut keys = BTreeSet::from([target.cwd.clone()]);
-        if changed || (force && target.cwd.is_none()) {
+        if changed || force {
+            keys.insert(None);
             keys.extend(state.targets.keys().cloned());
         }
+        // All Claude targets share one discovery result and refresh timestamp.
+        let mut catalogue = target
+            .entry(&self.inner, &iso8601_utc_now(), provider.clone(), false)
+            .await;
+        let fetched = catalogue.fetched_at.take();
+        let content_hash = hash(serde_json::json!(["paseo.provider-result/1", catalogue]));
         let mut updates = Vec::new();
         for cwd in keys {
-            let target = CatalogTarget { cwd: cwd.clone() };
-            let mut entry = target
-                .entry(&self.inner, &iso8601_utc_now(), provider.clone(), false)
-                .await;
-            let fetched = entry.fetched_at.take();
-            let content_hash = hash(serde_json::json!(["paseo.provider-result/1", entry]));
+            let mut entry = catalogue.clone();
             let previous = state.targets.get(&cwd);
             entry.fetched_at = match previous {
                 Some(old) if !force && !changed && old.content_hash == content_hash => {
                     old.entry.fetched_at.clone()
                 }
-                _ => fetched,
+                _ => fetched.clone(),
             };
-            let publish = previous.is_some_and(|old| {
+            let publish = previous.map_or(force || changed, |old| {
                 old.content_hash != content_hash || old.entry.fetched_at != entry.fetched_at
             });
             let record = Arc::new(Record {
                 cwd: cwd.clone(),
                 entry,
-                content_hash,
+                content_hash: content_hash.clone(),
                 checked: Instant::now(),
             });
             if publish {
