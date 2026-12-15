@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"checkout_merge_request","cwd":"/repo","baseRef":"main","strategy":"squash","requireCleanTarget":true,"requestId":"req-checkout_merge"}}

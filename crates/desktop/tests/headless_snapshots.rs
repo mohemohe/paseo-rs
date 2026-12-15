@@ -16,6 +16,9 @@
 //! On a host without a GPU adapter the snapshot test skips with one line (see
 //! `support/rune_gpu.rs`); `PASEO_REQUIRE_GPU_TESTS=1` makes that a failure instead.
 
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +26,7 @@ use std::path::{Path, PathBuf};
 mod rune_gpu;
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 28] = [
+const SCENES: [&str; 29] = [
     "default",
     "session-streaming",
     "timeline-lightbox",
@@ -52,6 +55,7 @@ const SCENES: [&str; 28] = [
     "sidebar-label-create",
     "sidebar-selection",
     "archive-confirm",
+    "commit-dialog",
 ];
 
 /// Scenes also rendered in the light theme, as `<scene>-light.png`.
@@ -69,7 +73,7 @@ const MAX_EXPLAINABLE_FRACTION: f64 = 0.005;
 const UPDATE_ENV: &str = "PASEO_UPDATE_GOLDEN";
 
 fn golden_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
+    test_paths::manifest_dir().join("tests/golden")
 }
 
 fn update_requested() -> bool {
@@ -356,7 +360,9 @@ fn missing_text_fails_even_when_background_matches_nearby() {
 
 /// Keeps a failing render where a developer can open it next to the golden.
 fn keep_actual(scene: &str, bytes: &[u8]) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("paseo-desktop-snapshots");
+    let dir = test_paths::manifest_dir()
+        .join("../../target/tmp")
+        .join("paseo-desktop-snapshots");
     std::fs::create_dir_all(&dir).expect("create snapshot output directory");
     let path = dir.join(format!("{scene}.png"));
     std::fs::write(&path, bytes).expect("write failing snapshot");

@@ -33,6 +33,19 @@ pub(super) struct AgentPrompt {
 }
 
 impl AgentPrompt {
+    pub(super) fn is_from_user(&self) -> bool {
+        self.sender.is_none()
+    }
+
+    pub(super) fn set_caller(&mut self, id: NonEmptyString) {
+        self.queue_id = Some(uuid::Uuid::new_v4().to_string());
+        self.sender = Some(AgentMessageSender {
+            id,
+            server_id: None,
+            title: None,
+        });
+    }
+
     /// The Claude user-message content (upstream `buildAgentPrompt` + `toSdkUserMessage`).
     pub(super) fn to_claude(&self) -> ClaudePromptInput {
         let input = build_claude_prompt(&self.text, &self.images, &self.attachments);

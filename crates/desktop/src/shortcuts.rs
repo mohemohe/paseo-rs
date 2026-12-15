@@ -121,6 +121,7 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if state.command_center.is_some()
+        || state.commit_dialog.is_some()
         || tab_confirming(tx)
         || tx.focus_within("tab-rename-dialog-layer")
         || crate::sidebar_archive::confirming(state)

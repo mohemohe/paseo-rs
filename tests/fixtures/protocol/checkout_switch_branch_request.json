@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"checkout_switch_branch_request","cwd":"/repo","branch":"topic","requestId":"req-checkout_switch_branch"}}

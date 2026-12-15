@@ -1582,6 +1582,11 @@ impl AgentStorage {
         Ok(())
     }
 
+    /// True while deletion is pending and after removal, when writes are ignored.
+    pub fn is_delete_fenced(&self, id: &str) -> bool {
+        self.lock().deleting.contains(id)
+    }
+
     pub fn begin_delete(&self, id: &str) {
         self.lock().deleting.insert(id.to_owned());
     }

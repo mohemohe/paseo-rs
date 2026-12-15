@@ -928,12 +928,19 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("projectCustomIcon".to_owned(), Value::Bool(true)),
             ("projectRemove".to_owned(), Value::Bool(true)),
             (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
+            ("workspaceBaseBranch".to_owned(), Value::Bool(true)),
+            ("checkoutRefresh".to_owned(), Value::Bool(true)),
+            ("checkoutCommitPaths".to_owned(), Value::Bool(true)),
             ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
             ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
             ("workspaceLabels".to_owned(), Value::Bool(true)),
-            ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
             ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
             ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
+            ("creationLifecycle".to_owned(), Value::Bool(true)),
+            ("entityMetadata".to_owned(), Value::Bool(true)),
+            ("directorySync".to_owned(), Value::Bool(true)),
+            ("agentHistorySearch".to_owned(), Value::Bool(true)),
+            ("archivedAgentsFilter".to_owned(), Value::Bool(true)),
             ("agentMessageProvenance".to_owned(), Value::Bool(true)),
             ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
             ("nonAgentMessageQueue".to_owned(), Value::Bool(true)),
@@ -1381,10 +1388,19 @@ async fn handle_text_message(
                 effective_permissions(server_info, session_permissions.as_deref());
             let server_info = encode_server_info(server_info, &negotiated_permissions);
             ctx.set_effective_permissions(negotiated_permissions);
-            if ctx.receives_implicit_project_updates() {
+            // Queue server_info before a concurrent observer can send this
+            // connection its initial checkout snapshot.
+            if !outbound.send_text(server_info).await {
+                return false;
+            }
+            let checkout = ctx.receives_implicit_checkout_updates();
+            if ctx.receives_implicit_project_updates() || checkout {
                 services.events.register(ctx);
             }
-            outbound.send_text(server_info).await
+            if checkout {
+                services.workspace.kick_observer();
+            }
+            true
         }
         Ok(WSInboundMessage::Ping) => {
             if !connection.helloed {

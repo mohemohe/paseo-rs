@@ -11,6 +11,7 @@
 mod actions;
 mod archive;
 mod backing;
+mod base_branch;
 mod canonical;
 mod creation;
 mod cursor;
@@ -23,7 +24,7 @@ mod runtime;
 pub(crate) mod worktree;
 
 use super::SharedRegistries;
-use super::agent::{AgentService, derive_initial_agent_title};
+use super::agent::{AgentLaunch, AgentLaunchError, AgentService, derive_initial_agent_title};
 use super::directory_sync::DirectorySync;
 use super::text_match::{MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter};
 use std::collections::{HashMap, HashSet};
@@ -150,6 +151,7 @@ struct WorkspaceServiceInner {
     creations: CreationStore,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
+    base_branch_locks: KeyedLocks,
     agents: AgentStorage,
     labels: labels::WorkspaceLabels,
     archives: archive::ArchiveOperations,
@@ -241,6 +243,7 @@ impl WorkspaceService {
             inner: Arc::new(WorkspaceServiceInner {
                 creations: CreationStore::new(&paseo_home),
                 receipt_locks: KeyedLocks::default(),
+                base_branch_locks: KeyedLocks::default(),
                 agents: AgentStorage::new(paseo_home.join("agents")),
                 labels: labels::WorkspaceLabels::new(&registries.workspaces),
                 archives: archive::ArchiveOperations::default(),
@@ -258,6 +261,7 @@ impl WorkspaceService {
             }),
         };
         runtime::install_change_sink(&service.inner);
+        runtime::prewarm(&service.inner);
         service
     }
 
@@ -632,7 +636,7 @@ async fn run_create_request(
                         prompt,
                     )
                     .await;
-                let finished = receipt.finish(result).await;
+                let finished = receipt.finish(result.map_err(Into::into)).await;
                 // The initial Running upsert is provisional. An idle launch or
                 // a failed launch may never produce an agent status transition.
                 let publisher = WorkspaceUpdatePublisher {
@@ -910,8 +914,25 @@ pub(crate) struct WorkspaceUpdatePublisher {
 }
 
 impl WorkspaceUpdatePublisher {
+    pub(super) fn directory_sync(&self) -> &DirectorySync {
+        &self.inner.directory
+    }
+
     pub(crate) fn agent_storage(&self) -> AgentStorage {
         self.inner.agents.clone()
+    }
+
+    pub(super) async fn agent_caller(
+        &self,
+        id: String,
+        live: bool,
+    ) -> Result<paseo_core::agent_storage::StoredAgentRecord, String> {
+        let storage = self.agent_storage();
+        tokio::task::spawn_blocking(move || {
+            creation_caller(&storage, &id, live).map_err(|error| error.message)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub(crate) fn creation_guard(&self, workspace_id: &str) -> tokio::sync::watch::Sender<()> {
@@ -1025,11 +1046,12 @@ fn merged_subscription_filter(
     filter
 }
 
-fn creation_intent(payload: &WorkspaceCreateRequestPayload) -> Result<Value, CreateError> {
+fn creation_intent(payload: &impl serde::Serialize) -> Result<Value, CreateError> {
     let mut value = serde_json::to_value(payload).map_err(|error| {
         CreateError::internal(format!("failed to serialize creation intent: {error}"))
     })?;
     if let Some(object) = value.as_object_mut() {
+        object.remove("type");
         object.remove("requestId");
         object.remove("subscribe");
         object.remove("idempotencyKey");
@@ -1150,7 +1172,7 @@ impl WorkspaceAgentReceipt {
                 .inner
                 .creations
                 .read(&self.identity)?
-                .ok_or_else(|| std::io::Error::other("missing workspace creation receipt"))?;
+                .ok_or_else(|| std::io::Error::other("missing creation receipt"))?;
             change(&self, &mut record)?;
             Ok::<_, std::io::Error>(record.snapshot)
         })
@@ -1178,8 +1200,16 @@ impl WorkspaceAgentReceipt {
     ) -> Result<(), String> {
         self.update(move |receipt, record| {
             record.in_flight = has_prompt.then(|| "prompt".to_owned());
-            record.snapshot.agent = Some(Box::new(agent));
-            receipt.publish(record, CreationPhase::AgentReady)
+            creation::publish(
+                &receipt.inner.creations,
+                &receipt.identity,
+                record,
+                SnapshotUpdate {
+                    phase: Some(CreationPhase::AgentReady),
+                    agent: Some(agent),
+                    ..SnapshotUpdate::default()
+                },
+            )
         })
         .await
         .map(|_| ())
@@ -1187,7 +1217,7 @@ impl WorkspaceAgentReceipt {
 
     async fn finish(
         self,
-        result: Result<AgentSnapshot, String>,
+        result: Result<AgentLaunch, AgentLaunchError>,
     ) -> Result<CreationSnapshot, String> {
         self.update(move |receipt, record| {
             let stage = record
@@ -1195,10 +1225,12 @@ impl WorkspaceAgentReceipt {
                 .take()
                 .unwrap_or_else(|| "agent".to_owned());
             match result {
-                Ok(agent) => {
-                    let started = !agent.last_user_message_at.is_null();
+                Ok(AgentLaunch {
+                    snapshot: agent,
+                    prompt_started,
+                }) => {
                     record.snapshot.agent = Some(Box::new(agent));
-                    if started {
+                    if prompt_started {
                         receipt.publish(record, CreationPhase::PromptStarted)?;
                     }
                     receipt.publish(record, CreationPhase::Completed)
@@ -1213,8 +1245,8 @@ impl WorkspaceAgentReceipt {
                         &receipt.inner.creations,
                         &receipt.identity,
                         record,
-                        error,
-                        Some("unknown".to_owned()),
+                        error.message,
+                        Some(error.code.to_owned()),
                         &stage,
                         unknown,
                     )
@@ -1247,6 +1279,19 @@ struct WorkspaceInheritance {
     background: bool,
 }
 
+fn creation_caller(
+    storage: &AgentStorage,
+    id: &str,
+    live: bool,
+) -> Result<paseo_core::agent_storage::StoredAgentRecord, CreateError> {
+    // Live actors write their workspace and background through to AgentStorage.
+    storage
+        .get(id)
+        .map_err(|e| CreateError::internal(e.to_string()))?
+        .filter(|record| live || record.archived_at.as_option().is_none())
+        .ok_or_else(|| CreateError::coded(format!("Caller agent {id} not found"), "unknown"))
+}
+
 fn workspace_inheritance(
     inner: &WorkspaceServiceInner,
     payload: &WorkspaceCreateRequestPayload,
@@ -1264,13 +1309,7 @@ fn workspace_inheritance(
     else {
         return Ok(inherited);
     };
-    // Live actors write their workspace and background through to AgentStorage.
-    let caller = inner
-        .agents
-        .get(id)
-        .map_err(|e| CreateError::internal(e.to_string()))?
-        .filter(|record| live || record.archived_at.as_option().is_none())
-        .ok_or_else(|| CreateError::coded(format!("Caller agent {id} not found"), "unknown"))?;
+    let caller = creation_caller(&inner.agents, id, live)?;
     let mut background = payload.background.or(caller.background.filter(|v| *v));
     if let Some(parent) = caller.workspace_id.filter(|id| !id.is_empty()) {
         if parent == workspace_id {
@@ -1413,7 +1452,12 @@ fn run_create_flow(
         .unwrap_or_else(generate_workspace_id);
 
     if record.is_none() {
-        let mut initial = creation::initial_record(fingerprint.clone(), &key, workspace_id.clone());
+        let mut initial = creation::initial_record(
+            CreationKind::Workspace,
+            fingerprint.clone(),
+            &key,
+            Some(workspace_id.clone()),
+        );
         if let Some(agent) = &payload.agent {
             initial.snapshot.agent_id = RequiredNullable::value(
                 agent
@@ -1616,6 +1660,7 @@ fn provision_worktree_source(
         title: workspace_title(payload),
         metadata: payload.metadata.clone(),
         background: inheritance.background,
+        parent_workspace_id: inheritance.parent,
     };
     let provisioned = worktree::provision_worktree_workspace(
         &inner.paseo_home,
@@ -1623,15 +1668,7 @@ fn provision_worktree_source(
         &inner.workspaces,
         &request,
     )?;
-    let mut workspace = provisioned.workspace;
-    if inheritance.parent.is_some() {
-        workspace.parent_workspace_id = inheritance.parent;
-        inner
-            .workspaces
-            .upsert(workspace.clone())
-            .map_err(|e| CreateError::internal(e.to_string()))?;
-    }
-    Ok((workspace, Some(provisioned.project)))
+    Ok((provisioned.workspace, Some(provisioned.project)))
 }
 
 fn creation_kind_name(kind: CreationKind) -> &'static str {

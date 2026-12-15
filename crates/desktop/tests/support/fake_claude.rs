@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn find() -> Result<PathBuf, &'static str> {
     let name = format!("paseo-agent-fake-claude{}", std::env::consts::EXE_SUFFIX);
@@ -9,7 +9,11 @@ pub fn find() -> Result<PathBuf, &'static str> {
             .find(|dir| dir.ends_with("debug") || dir.ends_with("release"))
     });
     // The workspace target symlink also works when the runner relocates the test.
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let target = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is missing. Run this test through Cargo"),
+    )
+    .join("../../target");
     profile
         .into_iter()
         .map(|dir| dir.join(&name))

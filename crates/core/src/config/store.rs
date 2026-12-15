@@ -296,7 +296,6 @@ fn config_path(paseo_home: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::Path;
 
     use crate::config::model::{
         DaemonMcpConfig, ServicePortAllocation, SpeechProviderId, SpeechSttConfig, SpeechTtsConfig,
@@ -306,7 +305,7 @@ mod tests {
 
     fn fixture(name: &str) -> String {
         fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
+            crate::test_paths::manifest_dir()
                 .join("../../tests/fixtures/config")
                 .join(name),
         )

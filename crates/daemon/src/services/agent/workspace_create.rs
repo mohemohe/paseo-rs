@@ -45,7 +45,7 @@ impl AgentService {
         agent_id: &str,
         request_id: &str,
         prepared: WorkspacePrompt,
-    ) -> Result<AgentSnapshot, String> {
+    ) -> Result<AgentLaunch, String> {
         if workspace.workspace_directory.is_empty() {
             return Err("Created workspace has no directory".to_owned());
         }

@@ -231,21 +231,35 @@ fn clearable(record: &StoredAgentRecord) -> bool {
 
 #[derive(Default)]
 struct MutationOutcome {
+    metadata: Option<paseo_protocol::EntityMetadata>,
     changed: bool,
     archived_at: Option<String>,
 }
 
 enum Mutation {
+    Delete,
+    Metadata(paseo_protocol::EntityMetadata),
     Update(Option<String>, BTreeMap<String, String>),
     MarkUnread,
     Clear,
     Archive(String),
     Restore(String),
+    RestoreBeforeWorkspaceActivation(String),
 }
 
 impl Mutation {
     fn apply(&self, record: &mut StoredAgentRecord) -> bool {
         match self {
+            Self::Metadata(patch) => {
+                for (key, value) in patch {
+                    if value.is_null() {
+                        record.metadata.remove(key);
+                    } else {
+                        record.metadata.insert(key.clone(), value.clone());
+                    }
+                }
+                record.updated_at = next_updated_at(record);
+            }
             Self::Update(title, labels) => {
                 if let Some(title) = title {
                     record.title = StoredOptionalNullable::Value(title.clone());
@@ -276,7 +290,9 @@ impl Mutation {
                 }
                 set_attention(record, None, stamp);
             }
-            Self::Restore(stamp) if record.archived_at.as_option() == Some(stamp) => {
+            Self::Restore(stamp) | Self::RestoreBeforeWorkspaceActivation(stamp)
+                if record.archived_at.as_option() == Some(stamp) =>
+            {
                 record.archived_at = StoredOptionalNullable::Null;
                 record.updated_at = iso8601_utc_now();
             }
@@ -385,14 +401,31 @@ impl AgentService {
         Ok(())
     }
 
+    // During undo, the placement stays archived until all agent writes commit.
+    // Re-read active records to include agents restored by an interrupted attempt.
+    pub(crate) async fn publish_active_workspace_agents(&self, id: &str) -> Result<(), String> {
+        for record in self.workspace_records(id).await? {
+            if record.archived_at.as_option().is_none() {
+                broadcast_agent_upsert(self.inner.clone(), record, None).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn restore_for_refresh(&self, id: &str, stamp: String) -> Result<(), String> {
+        self.mutate_agent(None, id, Mutation::Restore(stamp))
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn restore_workspace_agents(
         &self,
         workspace_id: &str,
         archived_at: &str,
-        allow_legacy_fallback: bool,
+        workspace_archived: bool,
     ) -> Result<(), String> {
         let records = self.workspace_records(workspace_id).await?;
-        let legacy = allow_legacy_fallback
+        let legacy = workspace_archived
             && !records.iter().any(|record| {
                 record
                     .archived_at
@@ -410,11 +443,134 @@ impl AgentService {
                     .is_some_and(|(workspace, agent)| (0..=60_000).contains(&(workspace - agent)))
             };
             if stamp == archived_at || (legacy && within_minute()) {
-                self.mutate_workspace_agent(workspace_id, &record.id, Mutation::Restore(stamp))
+                let mutation = if workspace_archived {
+                    Mutation::RestoreBeforeWorkspaceActivation(stamp)
+                } else {
+                    Mutation::Restore(stamp)
+                };
+                self.mutate_workspace_agent(workspace_id, &record.id, mutation)
                     .await?;
             }
         }
         Ok(())
+    }
+
+    pub(crate) async fn delete_agent(
+        &self,
+        ctx: &SessionContext,
+        request_id: String,
+        agent_id: String,
+    ) {
+        let service = self.clone();
+        let id = agent_id.clone();
+        let result =
+            tokio::spawn(async move { service.mutate_agent(None, &id, Mutation::Delete).await })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+        match result {
+            Ok(_) => {
+                ctx.send_session(SessionOutboundMessage::AgentDeleted {
+                    payload: Box::new(paseo_protocol::AgentDeletedPayload {
+                        request_id,
+                        agent_id,
+                    }),
+                })
+                .await
+            }
+            Err(error) => {
+                ctx.send_rpc_error(
+                    request_id,
+                    Some("delete_agent_request".into()),
+                    format!("Request failed: {error}"),
+                    Some("handler_error".into()),
+                )
+                .await
+            }
+        };
+    }
+
+    async fn delete_stopped_agent(&self, agent_id: &str) -> Result<MutationOutcome, String> {
+        let inner = &self.inner;
+        let storage = inner.storage.clone();
+        let id = agent_id.to_owned();
+        let record = with_agent_database(inner.paseo_home.clone(), move |database| {
+            let record = storage.get(&id).map_err(io_error_message)?;
+            storage.begin_delete(&id);
+            let result = (|| {
+                storage.flush().map_err(io_error_message)?;
+                create_sqlite_timeline_backend(database)
+                    .delete(&TimelineScope::root(id.clone()))
+                    .map_err(|error| error.to_string())?;
+                create_sqlite_agent_message_queue_store(database)
+                    .clear_recipient(&id)
+                    .map_err(|error| error.to_string())?;
+                if record.is_some() {
+                    storage.remove(&id).map_err(io_error_message)?;
+                } else {
+                    storage.abandon_delete(&id);
+                }
+                Ok(record)
+            })();
+            if result.is_err() {
+                storage.abandon_delete(&id);
+            }
+            result
+        })
+        .await?;
+        let Some(record) = record else {
+            return Ok(MutationOutcome::default());
+        };
+        note_agent_change(inner);
+        broadcast_directory_update(inner, agent_id, None, None, None).await;
+        if let Some(id) = record.workspace_id {
+            inner.workspace_updates.publish_agent_status(&id).await;
+        }
+        Ok(MutationOutcome {
+            changed: true,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) async fn update_metadata(
+        &self,
+        ctx: &SessionContext,
+        request: paseo_protocol::AgentMetadataUpdateRequest,
+    ) {
+        use paseo_protocol::{
+            AgentMetadataUpdateRequest, AgentMetadataUpdateResponsePayload, RequiredNullable,
+        };
+        let AgentMetadataUpdateRequest {
+            request_id,
+            agent_id,
+            patch,
+        } = request;
+        let result = if let Some(key) = patch.keys().find(|key| reserved_agent_metadata(key)) {
+            Err(format!("Reserved metadata key: {key}"))
+        } else {
+            self.mutate_agent(None, &agent_id, Mutation::Metadata(patch))
+                .await
+                .and_then(|outcome| {
+                    outcome
+                        .metadata
+                        .ok_or_else(|| format!("Agent not found: {agent_id}"))
+                })
+        };
+        let accepted = result.is_ok();
+        let (metadata, error) = match result {
+            Ok(map) => (RequiredNullable::value(map), RequiredNullable::null()),
+            Err(error) => (RequiredNullable::null(), RequiredNullable::value(error)),
+        };
+        ctx.send_session(SessionOutboundMessage::AgentMetadataUpdateResponse {
+            payload: Box::new(AgentMetadataUpdateResponsePayload {
+                request_id,
+                agent_id,
+                accepted,
+                metadata,
+                error,
+            }),
+        })
+        .await;
     }
 
     pub(crate) async fn archive_agent(
@@ -543,7 +699,7 @@ impl AgentService {
         mutation: Mutation,
     ) -> Result<MutationOutcome, String> {
         let inner = &self.inner;
-        if matches!(mutation, Mutation::Archive(_)) {
+        if matches!(mutation, Mutation::Archive(_) | Mutation::Delete) {
             let session = inner
                 .sessions
                 .lock()
@@ -555,6 +711,9 @@ impl AgentService {
                 let _ = commands.send(SessionCommand::Archive).await;
                 wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
             }
+            if matches!(mutation, Mutation::Delete) {
+                return self.delete_stopped_agent(agent_id).await;
+            }
         } else if matches!(mutation, Mutation::MarkUnread | Mutation::Clear)
             && has_pending_permissions(&*inner.state.lock().await, agent_id)
         {
@@ -562,6 +721,7 @@ impl AgentService {
         }
         let storage = inner.storage.clone();
         let agent_id = agent_id.to_owned();
+        let defer_publication = matches!(mutation, Mutation::RestoreBeforeWorkspaceActivation(_));
         let single_archive = workspace_id.is_none() && matches!(mutation, Mutation::Archive(_));
         let workspace_id = workspace_id.map(str::to_owned);
         let (updated, outcome) = tokio::task::spawn_blocking(move || {
@@ -570,6 +730,9 @@ impl AgentService {
                 .update_with(&agent_id, |record| {
                     if workspace_id.is_none() || record.workspace_id == workspace_id {
                         outcome.changed = mutation.apply(record);
+                        if matches!(mutation, Mutation::Metadata(_)) {
+                            outcome.metadata = Some(record.metadata.clone().into_iter().collect());
+                        }
                         outcome.archived_at = record.archived_at.as_option().cloned();
                     }
                 })
@@ -578,7 +741,9 @@ impl AgentService {
         .await
         .map_err(|error| error.to_string())?
         .map_err(io_error_message)?;
-        if let Some(record) = updated {
+        if let Some(record) = updated
+            && !defer_publication
+        {
             let workspace = record.workspace_id.clone();
             broadcast_agent_upsert(inner.clone(), record, None).await;
             if single_archive && let Some(id) = workspace {

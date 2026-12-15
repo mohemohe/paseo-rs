@@ -8,7 +8,6 @@ use paseo_plugin_compiler::compile_directory;
 use paseo_plugin_runtime::{PluginError, RuntimeCompiledModule, RuntimeModuleGraph};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 type RpcCompletion = HostCompletion<Result<Value, HostCallError>>;
@@ -143,7 +142,7 @@ impl PluginClientHost for FakeHost {
 }
 
 fn start_fixture() -> (PluginUiRuntime, Arc<FakeHost>) {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = crate::test_paths::manifest_dir()
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
     let compiled = compile_directory(&fixture, None).expect("fixture compiles");
     let host = Arc::new(FakeHost::default());

@@ -11,12 +11,20 @@
 //! subscribers.
 //!
 //! A missing `git`/`gh`, a non-git directory or a failing command degrades to
-//! null fields; nothing here logs.
+//! null fields. Watch failures are debug-only and polling continues.
 
+mod branch;
+mod commit_message;
+mod diff;
 pub(crate) mod forge;
+mod github_batch;
+mod gitlab;
 pub(crate) mod mutation;
 pub(crate) mod requests;
+mod resolver;
 pub(crate) mod snapshot;
+mod ssh_alias;
+pub(crate) mod watch;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,30 +70,31 @@ const GIT_READ_CONCURRENCY: usize = 8;
 pub(crate) struct WorkspaceGitSnapshot {
     pub(crate) git: Option<GitFacts>,
     pub(crate) target: ForgeTarget,
-    /// `None` until the first forge poll of a GitHub checkout finished.
+    reference_repository: Option<String>,
+    /// Missing until the first forge poll has finished.
     pub(crate) forge: Option<ForgeSnapshot>,
 }
 
 impl WorkspaceGitSnapshot {
     fn new(git: Option<GitFacts>, previous: Option<&WorkspaceGitSnapshot>) -> Self {
-        let target = forge_target(git.as_ref().and_then(|git| git.remote_url.as_deref()));
-        let forge = match &target {
-            ForgeTarget::None => Some(ForgeSnapshot::unavailable()),
-            ForgeTarget::Unresolved { host } => Some(ForgeSnapshot::new(
-                ForgeAuthState::Unauthenticated,
-                Some(host.clone()),
-            )),
-            // The previous pull request only describes the same remote and
-            // branch; after a switch the forge reads as not loaded until the
-            // next poll (due at once, as the poll key changed) finishes.
-            ForgeTarget::GitHub { .. } => previous
-                .filter(|previous| {
-                    previous.target == target
-                        && previous.forge_identity() == forge_identity(&target, git.as_ref())
-                })
-                .and_then(|previous| previous.forge.clone()),
+        let url = git.as_ref().and_then(|g| g.remote_url.as_deref());
+        let same_origin =
+            previous.filter(|prev| prev.git.as_ref().and_then(|g| g.remote_url.as_deref()) == url);
+        let target = same_origin.map_or_else(|| forge_target(url), |prev| prev.target.clone());
+        let reference_repository = same_origin.and_then(|prev| prev.reference_repository.clone());
+        let forge = if target == ForgeTarget::None {
+            Some(ForgeSnapshot::unavailable())
+        } else {
+            same_origin
+                .filter(|prev| prev.forge_identity() == forge_identity(&target, git.as_ref()))
+                .and_then(|prev| prev.forge.clone())
         };
-        Self { git, target, forge }
+        Self {
+            git,
+            target,
+            forge,
+            reference_repository,
+        }
     }
 
     /// What a forge snapshot describes: [`Self::forge_key`] without the head
@@ -163,6 +172,8 @@ impl WorkspaceGitSnapshot {
     pub(crate) fn forge_id(&self) -> Option<String> {
         match &self.target {
             ForgeTarget::GitHub { .. } => Some("github".to_owned()),
+            ForgeTarget::GitLab { .. } => Some("gitlab".to_owned()),
+            ForgeTarget::Unresolved { host } => Some(host.clone()),
             _ => self.forge.as_ref().and_then(|forge| forge.forge.clone()),
         }
     }
@@ -170,9 +181,9 @@ impl WorkspaceGitSnapshot {
     /// Descriptor and checkout status `forgeWeb`.
     pub(crate) fn forge_web(&self) -> Option<ForgeWeb> {
         match &self.target {
-            ForgeTarget::GitHub { web_host } => Some(ForgeWeb {
+            ForgeTarget::GitHub { web_host } | ForgeTarget::GitLab { web_host } => Some(ForgeWeb {
                 host: web_host.clone(),
-                reference_repository: None,
+                reference_repository: self.reference_repository.clone(),
             }),
             _ => None,
         }
@@ -286,14 +297,13 @@ impl WorkspaceGitSnapshot {
 /// [`WorkspaceGitSnapshot::forge_identity`] of a snapshot being built.
 fn forge_identity(target: &ForgeTarget, git: Option<&GitFacts>) -> String {
     format!(
-        "{:?}\0{}\0{}\0{}",
+        "{:?}\0{}\0{}\0{:?}",
         target,
         git.and_then(|git| git.remote_url.as_deref())
             .unwrap_or_default(),
         git.and_then(|git| git.current_branch.as_deref())
             .unwrap_or_default(),
-        git.and_then(|git| git.pull_request_head_ref.as_deref())
-            .unwrap_or_default(),
+        git.and_then(|git| git.pull_request_target.as_ref()),
     )
 }
 
@@ -318,6 +328,11 @@ fn normalize_pr_status(
     status: &paseo_protocol::WorkspacePullRequest,
     forge: Option<&str>,
 ) -> CheckoutPrStatus {
+    let facts = status.extra.get("forgeSpecific");
+    let github = match &status.github {
+        OptionalNullable::Value(value) => Some(value),
+        _ => facts.filter(|value| value["forge"] == "github"),
+    };
     CheckoutPrStatus {
         forge: forge.unwrap_or("github").to_owned(),
         project_path: match (&status.repo_owner, &status.repo_name) {
@@ -338,8 +353,10 @@ fn normalize_pr_status(
         review_decision: status.review_decision.clone(),
         repo_owner: status.repo_owner.clone(),
         repo_name: status.repo_name.clone(),
-        github: None,
-        forge_specific: OptionalNullable::Missing,
+        github: github.and_then(|value| serde_json::from_value(value.clone()).ok()),
+        forge_specific: facts
+            .cloned()
+            .map_or(OptionalNullable::Missing, OptionalNullable::Value),
     }
 }
 
@@ -399,14 +416,13 @@ fn ahead_behind((ahead, behind): (u64, u64)) -> AheadBehind {
     }
 }
 
-/// Upstream `projectUpstreamStatus` counts: only a tracked upstream has them.
-/// Whether a GitHub checkout's forge poll is due and none is claimed.
+/// Whether a checkout's forge poll is due and none is claimed.
 fn forge_due_now(state: &CwdState) -> bool {
     state.forge_polls == 0
         && state
             .snapshot
             .as_ref()
-            .is_some_and(|snapshot| matches!(snapshot.target, ForgeTarget::GitHub { .. }))
+            .is_some_and(|snapshot| snapshot.target != ForgeTarget::None)
         && state.forge_due_at.is_none_or(|due| Instant::now() >= due)
 }
 
@@ -481,7 +497,10 @@ struct GitInner {
     states: Mutex<HashMap<String, CwdState>>,
     git_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     forge_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    auth: Mutex<Option<(ForgeAuthState, Instant)>>,
+    resolver: resolver::Resolver,
+    github: github_batch::Poller,
+    ssh_program: PathBuf,
+    glab_program: PathBuf,
     events: Arc<EventSources>,
     /// Shared limits on concurrent `gh` polls and full git reads.
     forge_permits: Semaphore,
@@ -494,16 +513,39 @@ struct GitInner {
 #[derive(Clone)]
 pub(crate) struct GitRuntimeService {
     inner: Arc<GitInner>,
+    generator: Arc<dyn crate::integrations::CommitMessageGenerator>,
 }
 
 impl GitRuntimeService {
+    #[cfg(test)]
     pub(crate) fn new(
         paseo_home: PathBuf,
         gh_program: PathBuf,
         poll_interval: Duration,
         events: Arc<EventSources>,
     ) -> Self {
+        Self::with_programs(
+            paseo_home,
+            gh_program,
+            "/nonexistent/paseo-tests/ssh".into(),
+            "/nonexistent/paseo-tests/glab".into(),
+            poll_interval,
+            events,
+            Arc::new(crate::integrations::OfflineCommitMessageGenerator),
+        )
+    }
+
+    pub(crate) fn with_programs(
+        paseo_home: PathBuf,
+        gh_program: PathBuf,
+        ssh_program: PathBuf,
+        glab_program: PathBuf,
+        poll_interval: Duration,
+        events: Arc<EventSources>,
+        generator: Arc<dyn crate::integrations::CommitMessageGenerator>,
+    ) -> Self {
         Self {
+            generator,
             inner: Arc::new(GitInner {
                 paseo_home,
                 gh_program,
@@ -511,7 +553,10 @@ impl GitRuntimeService {
                 states: Mutex::new(HashMap::new()),
                 git_locks: Mutex::new(HashMap::new()),
                 forge_locks: Mutex::new(HashMap::new()),
-                auth: Mutex::new(None),
+                resolver: resolver::Resolver::default(),
+                github: github_batch::Poller::default(),
+                ssh_program,
+                glab_program,
                 events,
                 forge_permits: Semaphore::new(FORGE_CONCURRENCY),
                 git_permits: Semaphore::new(GIT_READ_CONCURRENCY),
@@ -741,8 +786,12 @@ impl GitRuntimeService {
     pub(crate) fn invalidate_forge(&self, cwd: &str) {
         if let Some(state) = self.states().get_mut(cwd) {
             state.forge_due_at = None;
+            if let Some(ForgeTarget::GitHub { web_host }) =
+                state.snapshot.as_ref().map(|s| &s.target)
+            {
+                self.inner.resolver.invalidate_auth(web_host);
+            }
         }
-        *self.inner.auth.lock().expect("gh auth mutex poisoned") = None;
     }
 
     /// Polls the forge in the background when due. The poll is claimed while
@@ -761,7 +810,7 @@ impl GitRuntimeService {
         });
     }
 
-    /// Loads the forge half now when a GitHub checkout has none yet, for
+    /// Loads the forge half now when a checkout has none yet, for
     /// requests that answer with it (`checkout_pr_status_request`). A poll
     /// that is already due or running supplies the result instead.
     pub(crate) async fn ensure_forge_loaded(&self, cwd: &str) {
@@ -770,8 +819,7 @@ impl GitRuntimeService {
             match states.get_mut(cwd) {
                 Some(state)
                     if state.snapshot.as_ref().is_some_and(|snapshot| {
-                        matches!(snapshot.target, ForgeTarget::GitHub { .. })
-                            && snapshot.forge.is_none()
+                        snapshot.target != ForgeTarget::None && snapshot.forge.is_none()
                     }) =>
                 {
                     ForgePollClaim::new(self, cwd, state)
@@ -802,10 +850,7 @@ impl GitRuntimeService {
             .or_default()
             .clone();
         let _guard = lock.lock().await;
-        let Ok(_permit) = self.inner.forge_permits.acquire().await else {
-            return;
-        };
-        let (facts, key) = {
+        let (facts, mut key, mut target, previous_due) = {
             let states = self.states();
             let Some(state) = states.get(cwd) else {
                 return;
@@ -818,47 +863,106 @@ impl GitRuntimeService {
             } else {
                 state.forge_due_at.is_some_and(|due| Instant::now() < due)
             };
-            if !matches!(snapshot.target, ForgeTarget::GitHub { .. }) || answered {
+            if snapshot.target == ForgeTarget::None || answered {
                 return;
             }
             let Some(facts) = snapshot.git.clone() else {
                 return;
             };
-            (facts, state.forge_key.clone())
+            (
+                facts,
+                state.forge_key.clone(),
+                snapshot.target.clone(),
+                state.forge_due_at,
+            )
         };
-        let service = self.clone();
-        let cwd_path = PathBuf::from(cwd);
-        let loaded = tokio::task::spawn_blocking(move || {
-            let gh = GhCli {
-                program: &service.inner.gh_program,
-                cwd: &cwd_path,
+        if matches!(target, ForgeTarget::Unresolved { .. }) {
+            let Ok(_permit) = self.inner.forge_permits.acquire().await else {
+                return;
             };
-            let auth = service.cached_auth_state(&gh);
-            if auth != ForgeAuthState::Authenticated {
-                return ForgeSnapshot::new(auth, Some("github".to_owned()));
+            let inner = self.inner.clone();
+            let path = PathBuf::from(cwd);
+            let url = facts.remote_url.clone().unwrap_or_default();
+            let Ok(resolved) = tokio::task::spawn_blocking(move || {
+                inner.resolver.resolve(
+                    &url,
+                    target,
+                    &inner.gh_program,
+                    &inner.glab_program,
+                    &inner.ssh_program,
+                    &path,
+                )
+            })
+            .await
+            else {
+                return;
+            };
+            target = resolved;
+            if !matches!(target, ForgeTarget::Unresolved { .. }) {
+                // Publish the host before requesting PR details or the fork parent.
+                {
+                    let mut states = self.states();
+                    let Some(state) = states.get_mut(cwd) else {
+                        return;
+                    };
+                    if state.forge_key != key {
+                        return;
+                    }
+                    let Some(current) = state.snapshot.as_mut() else {
+                        return;
+                    };
+                    let next = Arc::make_mut(current);
+                    next.target = target.clone();
+                    next.forge = None;
+                    key = Some(next.forge_key());
+                    state.forge_key = key.clone();
+                }
+                self.announce(cwd);
             }
-            forge::load_github_pull_request(&gh, &facts, unix_time_ms())
-        })
-        .await
-        .ok();
+        }
+        // Queue before taking a permit. One batch consumes one permit, even
+        // when more than FORGE_CONCURRENCY checkouts are due together.
+        let github = matches!(target, ForgeTarget::GitHub { .. });
+        let loaded = if let ForgeTarget::GitHub { web_host } = &target {
+            match github_batch::poll(&self.inner, web_host, cwd, &facts).await {
+                Some(github_batch::Outcome::Loaded(snapshot, parent)) => {
+                    Some((*snapshot, Some(parent)))
+                }
+                Some(github_batch::Outcome::Legacy) => self.poll_single(cwd, target, facts).await,
+                Some(github_batch::Outcome::Paused(until)) => {
+                    if let Some(state) = self.states().get_mut(cwd)
+                        && state.forge_key == key
+                    {
+                        state.forge_due_at = Some(until);
+                    }
+                    return;
+                }
+                None => None,
+            }
+        } else {
+            self.poll_single(cwd, target, facts).await
+        };
         let changed = {
             let mut states = self.states();
             let Some(state) = states.get_mut(cwd) else {
-                return;
-            };
-            let Some(loaded) = loaded else {
-                state.forge_due_at = Some(Instant::now() + FORGE_POLL_FAST);
                 return;
             };
             if state.forge_key != key {
                 // The checkout moved on while gh ran; the next poll is already due.
                 return;
             }
+            let Some((loaded, parent)) = loaded else {
+                state.forge_due_at = Some(Instant::now() + FORGE_POLL_FAST);
+                return;
+            };
             let Some(current) = state.snapshot.clone() else {
                 return;
             };
             let failed = loaded.error.is_some();
             let mut next = (*current).clone();
+            if let Some(Some(reference)) = &parent {
+                next.reference_repository = Some(reference.clone());
+            }
             // Upstream `retainGenericForgePrStatusPoll` keeps the last good
             // status across a failed poll (auth problems come from the auth
             // probe and replace it) and derives the cadence from it. Only a
@@ -873,8 +977,15 @@ impl GitRuntimeService {
                 state.forge_errors = 0;
                 next.has_pending_checks()
             };
-            state.forge_due_at =
-                Some(Instant::now() + forge_poll_interval(pending, state.forge_errors));
+            let mut interval = forge_poll_interval(pending, state.forge_errors);
+            if parent.is_none() {
+                interval = interval.min(resolver::RETRY);
+            }
+            state.forge_due_at = Some(if github {
+                github_batch::next_due(previous_due, interval)
+            } else {
+                Instant::now() + interval
+            });
             let changed = *current != next;
             if changed {
                 state.snapshot = Some(Arc::new(next));
@@ -888,16 +999,46 @@ impl GitRuntimeService {
         drop(claim);
     }
 
-    fn cached_auth_state(&self, gh: &GhCli<'_>) -> ForgeAuthState {
-        if let Some((state, at)) = *self.inner.auth.lock().expect("gh auth mutex poisoned")
-            && state == ForgeAuthState::Authenticated
-            && at.elapsed() < GH_AUTH_TTL
-        {
-            return state;
-        }
-        let state = gh.auth_state("github.com");
-        *self.inner.auth.lock().expect("gh auth mutex poisoned") = Some((state, Instant::now()));
-        state
+    async fn poll_single(
+        &self,
+        cwd: &str,
+        target: ForgeTarget,
+        facts: GitFacts,
+    ) -> Option<(ForgeSnapshot, Option<Option<String>>)> {
+        let _permit = self.inner.forge_permits.acquire().await.ok()?;
+        let inner = self.inner.clone();
+        let cwd_path = PathBuf::from(cwd);
+        tokio::task::spawn_blocking(move || match target {
+            ForgeTarget::None => (ForgeSnapshot::unavailable(), Some(None)),
+            ForgeTarget::Unresolved { host } => (
+                ForgeSnapshot::new(ForgeAuthState::Unauthenticated, Some(host)),
+                None,
+            ),
+            ForgeTarget::GitLab { web_host } => {
+                gitlab::poll_gitlab_status(&inner.glab_program, &cwd_path, &web_host, &facts)
+            }
+            ForgeTarget::GitHub { web_host } => {
+                let gh = GhCli {
+                    program: &inner.gh_program,
+                    cwd: &cwd_path,
+                    host: &web_host,
+                };
+                let auth = inner.resolver.github_auth(&gh);
+                if auth != ForgeAuthState::Authenticated {
+                    return (ForgeSnapshot::new(auth, Some("github".into())), Some(None));
+                }
+                let url = facts.remote_url.as_deref().unwrap_or_default();
+                std::thread::scope(|scope| {
+                    let parent = scope.spawn(|| inner.resolver.parent(&gh, url));
+                    (
+                        forge::load_github_pull_request(&gh, &facts, unix_time_ms()),
+                        parent.join().unwrap_or_default(),
+                    )
+                })
+            }
+        })
+        .await
+        .ok()
     }
 
     /// The sessions that own daemon-wide event subscriptions.
@@ -1012,7 +1153,7 @@ mod tests {
             push_remote: None,
             diff_stat: None,
             head_sha: Some(head.to_owned()),
-            pull_request_head_ref: None,
+            pull_request_target: None,
             git_dirs: None,
         }
     }
@@ -1036,6 +1177,22 @@ mod tests {
             pull_request: Some(pull_request),
             error: None,
         });
+    }
+
+    #[test]
+    fn changing_head_owner_invalidates_the_same_branch_and_sha() {
+        let mut git = facts("feature", "aaa");
+        git.pull_request_target = Some(snapshot::PullRequestTarget {
+            head_ref: "feature".into(),
+            owner: Some("one".into()),
+            number: None,
+        });
+        let mut first = WorkspaceGitSnapshot::new(Some(git.clone()), None);
+        with_pull_request(&mut first, serde_json::json!([]));
+        git.pull_request_target.as_mut().unwrap().owner = Some("two".into());
+        let next = WorkspaceGitSnapshot::new(Some(git), Some(&first));
+        assert_ne!(first.forge_key(), next.forge_key());
+        assert!(next.forge.is_none());
     }
 
     #[test]

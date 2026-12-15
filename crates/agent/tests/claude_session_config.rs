@@ -15,8 +15,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 fn fake_claude_path() -> PathBuf {
-    let path = option_env!("CARGO_BIN_EXE_paseo-agent-fake-claude")
-        .or(option_env!("CARGO_BIN_EXE_paseo_agent_fake_claude"))
+    let path = std::env::var_os("CARGO_BIN_EXE_paseo-agent-fake-claude")
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_paseo_agent_fake_claude"))
         .expect("the paseo-agent-fake-claude binary target should be built for integration tests");
     PathBuf::from(path)
 }

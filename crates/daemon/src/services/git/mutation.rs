@@ -25,12 +25,7 @@ const NON_INTERACTIVE_GIT_ENV: [(&str, &str); 3] = [
     ("GCM_INTERACTIVE", "0"),
     ("SSH_ASKPASS_REQUIRE", "never"),
 ];
-/// Upstream `COMMIT_MESSAGE_FALLBACK`: the message upstream's generator falls
-/// back to when no agent can write one. This daemon does not run an agent for
-/// commit messages, so a commit without a message uses it directly.
-pub(crate) const COMMIT_MESSAGE_FALLBACK: &str = "Update files";
-
-fn unknown(message: impl Into<String>) -> CheckoutError {
+pub(super) fn unknown(message: impl Into<String>) -> CheckoutError {
     CheckoutError {
         code: CheckoutErrorCode::Unknown,
         message: message.into(),
@@ -38,7 +33,7 @@ fn unknown(message: impl Into<String>) -> CheckoutError {
 }
 
 /// Upstream `NotGitRepoError`.
-fn not_git_repo(cwd: &str) -> CheckoutError {
+pub(super) fn not_git_repo(cwd: &str) -> CheckoutError {
     CheckoutError {
         code: CheckoutErrorCode::NotGitRepo,
         message: format!("Not a git repository: {cwd}"),
@@ -46,7 +41,7 @@ fn not_git_repo(cwd: &str) -> CheckoutError {
 }
 
 /// Upstream `runGitCommand` for a write: an error carries upstream's message.
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String, CheckoutError> {
+pub(super) fn run_git(cwd: &Path, args: &[&str]) -> Result<String, CheckoutError> {
     let command = format!("git {}", args.join(" "));
     let output = run_bounded(
         Path::new("git"),
@@ -80,7 +75,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, CheckoutError> {
     )))
 }
 
-fn require_git_repo(cwd: &str) -> Result<GitCli, CheckoutError> {
+pub(super) fn require_git_repo(cwd: &str) -> Result<GitCli, CheckoutError> {
     let git = GitCli::new(Path::new(cwd));
     if git.stdout(&["rev-parse", "--git-dir"]).is_none() {
         return Err(not_git_repo(cwd));
@@ -88,21 +83,72 @@ fn require_git_repo(cwd: &str) -> Result<GitCli, CheckoutError> {
     Ok(git)
 }
 
-/// Upstream `commitChanges` (`addAll` defaults to true).
+/// Upstream `commitChanges` with optional file selection.
 pub(crate) fn commit_changes(
     cwd: &str,
     message: Option<&str>,
     add_all: bool,
+    paths: Option<&[String]>,
+    generator: &dyn crate::integrations::CommitMessageGenerator,
+    home: &Path,
 ) -> Result<(), CheckoutError> {
-    let message = message
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-        .unwrap_or(COMMIT_MESSAGE_FALLBACK);
-    let git = require_git_repo(cwd)?;
-    if add_all {
-        run_git(git.cwd(), &["add", "-A"])?;
+    if let Some(paths) = paths {
+        if paths.is_empty() {
+            return Err(unknown("No files selected to commit"));
+        }
+        for path in paths {
+            if path.is_empty()
+                || Path::new(path).components().any(|part| {
+                    !matches!(
+                        part,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err(unknown(format!("Invalid checkout path: {path}")));
+            }
+        }
     }
-    run_git(git.cwd(), &["commit", "-m", message])?;
+    // Checkout diffs report paths relative to the repository, even for nested workspaces.
+    let root = GitCli::new(Path::new(cwd))
+        .stdout(&["rev-parse", "--show-toplevel"])
+        .ok_or_else(|| not_git_repo(cwd))?;
+    let git = GitCli::new(Path::new(&root));
+    let message =
+        super::commit_message::resolve_commit_message(&git, message, paths, generator, home);
+    let message = message.as_str();
+    if let Some(paths) = paths {
+        // A filename can itself contain Git pathspec magic or wildcards.
+        let mut add = vec!["--literal-pathspecs", "add", "-A", "--"];
+        let flags = add.len();
+        // commit --only handles tracked deletions directly. An already staged
+        // deletion no longer matches git add, and an empty add would stage everything.
+        for path in paths {
+            match git.cwd().join(path).symlink_metadata() {
+                Ok(_) => add.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(unknown(format!("{path}: {e}"))),
+            }
+        }
+        if add.len() > flags {
+            run_git(git.cwd(), &add)?;
+        }
+        let mut commit = vec![
+            "--literal-pathspecs",
+            "commit",
+            "-m",
+            message,
+            "--only",
+            "--",
+        ];
+        commit.extend(paths.iter().map(String::as_str));
+        run_git(git.cwd(), &commit)?;
+    } else {
+        if add_all {
+            run_git(git.cwd(), &["add", "-A"])?;
+        }
+        run_git(git.cwd(), &["commit", "-m", message])?;
+    }
     Ok(())
 }
 

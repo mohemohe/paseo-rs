@@ -1,3 +1,6 @@
+#[path = "support/binary.rs"]
+mod binary;
+
 use std::{fs, time::Duration};
 
 use paseo_daemon::{DaemonConfig, start_daemon};
@@ -11,7 +14,7 @@ mod fake_claude;
 async fn cli(home: &TempDir, args: &[&str], status: i32) -> Value {
     let output = timeout(
         Duration::from_secs(20),
-        Command::new(env!("CARGO_BIN_EXE_paseo-rs"))
+        Command::new(binary::paseo_rs())
             .arg("--home")
             .arg(home.path())
             .arg("--json")

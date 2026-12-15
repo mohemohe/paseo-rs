@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.base_branch.set.request","workspaceId":"ws","baseRef":"main","requestId":"req-workspace_base_branch_set"}}

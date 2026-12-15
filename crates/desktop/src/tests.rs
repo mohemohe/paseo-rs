@@ -691,6 +691,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "sidebar-label-create",
             "sidebar-selection",
             "archive-confirm",
+            "commit-dialog",
         ]
     );
 
@@ -2360,7 +2361,7 @@ mod script_replay {
     }
 
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        crate::test_paths::manifest_dir()
             .join("tests/fixtures/scripts")
             .join(name)
     }
@@ -2897,7 +2898,7 @@ mod script_replay {
     #[test]
     fn primary_flow_fixture_replays_navigation_prompt_interrupt_and_counter() {
         let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ui/primary_flow.json");
+            crate::test_paths::manifest_dir().join("../../tests/fixtures/ui/primary_flow.json");
         let Some(replay) = replay(
             "default",
             &script,

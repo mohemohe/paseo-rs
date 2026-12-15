@@ -15,14 +15,14 @@ dirs = "6.0"
 icu_collator = { version = "=2.3.1", default-features = false, features = ["compiled_data"] }
 icu_locale_core = { version = "=2.3.0", features = ["alloc"] }
 rustix = { version = "1.1", features = ["fs", "process", "system"] }
-rusqlite = { version = "=0.43.0", features = ["bundled", "hooks"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 serde_path_to_error = "0.1"
-sha2 = "0.10"
-time = { version = "0.3", features = ["formatting", "parsing", "std"] }
-url = "2.5"
-uuid = { version = "1.13", features = ["v4"] }
+sha2 = { workspace = true }
+time = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.20"

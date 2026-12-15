@@ -7,11 +7,6 @@
 //! (`computeChecksStatus`, `isOnDefaultBranch`) and
 //! `server/workspace-git-service.ts` (`loadForgeSnapshot`). Every function here
 //! blocks and must run on the blocking pool.
-//!
-//! Only github.com remotes resolve to the GitHub forge; other hosts read as an
-//! unresolved forge (`authState: "unauthenticated"`, `forge: <host>`), as
-//! upstream reports a host no registered forge claims.
-
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -103,6 +98,9 @@ pub(crate) enum ForgeTarget {
     Unresolved {
         host: String,
     },
+    GitLab {
+        web_host: String,
+    },
     GitHub {
         web_host: String,
     },
@@ -113,15 +111,19 @@ pub(crate) fn forge_target(remote_url: Option<&str>) -> ForgeTarget {
     let Some(location) = remote_url.and_then(parse_git_remote_location) else {
         return ForgeTarget::None;
     };
-    if GITHUB_CLOUD_HOSTS.contains(&location.host.as_str()) {
+    direct_target(location.host)
+}
+
+pub(super) fn direct_target(host: String) -> ForgeTarget {
+    if host == "gitlab.com" {
+        ForgeTarget::GitLab { web_host: host }
+    } else if GITHUB_CLOUD_HOSTS.contains(&host.as_str()) {
         // Upstream `forgeWebHost`: a cloud SSH alias maps to the web host.
         ForgeTarget::GitHub {
             web_host: GITHUB_CLOUD_HOSTS[0].to_owned(),
         }
     } else {
-        ForgeTarget::Unresolved {
-            host: location.host,
-        }
+        ForgeTarget::Unresolved { host }
     }
 }
 
@@ -146,27 +148,68 @@ impl GhError {
 
 /// Runs `gh` in one checkout.
 pub(crate) struct GhCli<'a> {
+    pub host: &'a str,
     pub(crate) program: &'a Path,
     pub(crate) cwd: &'a Path,
 }
 
 impl GhCli<'_> {
     fn run(&self, args: &[&str]) -> Result<String, GhError> {
-        let output = run_bounded(self.program, args, self.cwd, &GH_ENV, None, GH_TIMEOUT).map_err(
-            |error| match error.kind() {
+        command_result(args, self.output(args)?)
+    }
+
+    fn output(&self, args: &[&str]) -> Result<CommandOutput, GhError> {
+        let mut env = GH_ENV.to_vec();
+        env.push(("GH_HOST", self.host));
+        run_bounded(self.program, args, self.cwd, &env, None, GH_TIMEOUT).map_err(|error| {
+            match error.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => GhError::Missing,
                 _ => GhError::Command {
                     stderr: String::new(),
                     message: format!("gh {} failed: {error}", args.join(" ")),
                 },
-            },
-        )?;
-        command_result(args, output)
+            }
+        })
+    }
+
+    /// GraphQL can return usable aliases on stdout even when gh exits nonzero.
+    pub(super) fn graphql(&self, document: &str) -> Option<Value> {
+        let field = format!("query={document}");
+        let mut args = vec!["api", "graphql", "-f", &field];
+        if self.host != GITHUB_CLOUD_HOSTS[0] {
+            args.extend(["--hostname", self.host]);
+        }
+        let output = self.output(&args).ok()?;
+        serde_json::from_str(&output.stdout).ok()
+    }
+
+    pub(super) fn reference_repository(&self, repo: &str) -> Result<Option<String>, ()> {
+        let stdout = self
+            .run(&["repo", "view", repo, "--json", "parent"])
+            .map_err(|_| ())?;
+        let value: Value = serde_json::from_str(&stdout).map_err(|_| ())?;
+        match value.get("parent") {
+            Some(Value::Null) => Ok(None),
+            Some(parent) => {
+                let login = parent
+                    .pointer("/owner/login")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(())?;
+                let name = parent
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(())?;
+                Ok(Some(format!("{login}/{name}")))
+            }
+            None => Err(()),
+        }
     }
 
     /// Upstream `isAuthenticated`: `gh api --hostname <host> --silent user`.
-    pub(crate) fn auth_state(&self, host: &str) -> ForgeAuthState {
-        match self.run(&["api", "--hostname", host, "--silent", "user"]) {
+    pub(crate) fn auth_state(&self) -> ForgeAuthState {
+        match self.run(&["api", "--hostname", self.host, "--silent", "user"]) {
             Ok(_) => ForgeAuthState::Authenticated,
             Err(GhError::Missing) => ForgeAuthState::CliMissing,
             // Upstream maps every non-missing auth probe failure to a login problem.
@@ -362,11 +405,12 @@ pub(crate) fn load_github_pull_request(
         // Upstream `getPullRequestStatusUncached`: no branch, nothing to look up.
         return ForgeSnapshot::new(ForgeAuthState::NoRemote, forge);
     };
+    let target = facts.pull_request_target.as_ref();
     let lookup = Lookup {
-        head_ref: facts
-            .pull_request_head_ref
-            .clone()
-            .unwrap_or_else(|| current_branch.clone()),
+        origin: facts.remote_url.as_deref().and_then(origin_repo),
+        head_ref: target.map_or_else(|| current_branch.clone(), |t| t.head_ref.clone()),
+        owner: target.and_then(|t| t.owner.clone()),
+        number: target.and_then(|t| t.number),
         current_branch,
         head_sha: facts.head_sha.clone(),
     };
@@ -386,7 +430,17 @@ pub(crate) fn load_github_pull_request(
     }
 }
 
+pub(super) fn origin_repo(url: &str) -> Option<String> {
+    let path = parse_git_remote_location(url)?.path;
+    let (owner, name) = path.split_once('/')?;
+    (!owner.is_empty() && !owner.starts_with('-') && !name.is_empty() && !name.contains('/'))
+        .then_some(path)
+}
+
 struct Lookup {
+    origin: Option<String>,
+    owner: Option<String>,
+    number: Option<u64>,
     head_ref: String,
     current_branch: String,
     head_sha: Option<String>,
@@ -422,7 +476,7 @@ fn current_pull_request(
     }
     let repo = match repo {
         Some(repo) => repo,
-        None => read_repo_view(gh, None)?,
+        None => read_repo_view(gh, lookup.origin.as_deref())?,
     };
     // A closed or merged pull request of the default branch is stale history.
     if repo.default_branch.as_deref() == Some(lookup.current_branch.as_str()) {
@@ -438,7 +492,12 @@ fn resolve_current_pull_request(
     now_ms: i64,
     repo: &mut Option<RepoView>,
 ) -> Result<Option<WorkspacePullRequest>, GhError> {
-    let view = match run_status_command(gh, &["pr", "view"]) {
+    let number = lookup.number.map(|n| n.to_string());
+    let mut args = vec!["pr", "view"];
+    if let Some(number) = &number {
+        args.push(number);
+    }
+    let view = match run_status_command(gh, &args) {
         Ok(stdout) => parse_candidate(&stdout, &lookup.head_ref, now_ms),
         Err(error) if error.stderr_contains("no pull requests found") => None,
         Err(error) => return Err(error),
@@ -448,9 +507,14 @@ fn resolve_current_pull_request(
             vec![candidate],
             &lookup.head_ref,
             lookup.head_sha.as_deref(),
-            None,
+            lookup.owner.as_deref(),
         )
     });
+    if let Some(number) = lookup.number {
+        return Ok(view_match
+            .filter(|c| c.status.number == Some(number))
+            .map(|c| c.status));
+    }
     if view_match
         .as_ref()
         .is_some_and(|candidate| candidate.status.state == PullRequestState::Open)
@@ -458,7 +522,17 @@ fn resolve_current_pull_request(
         return Ok(view_match.map(|candidate| candidate.status));
     }
 
-    let view_repo = read_repo_view(gh, None)?;
+    if let Some(owner) = lookup.owner.as_deref() {
+        let candidates = list_candidates(gh, lookup, now_ms)?;
+        return Ok(pick_candidate(
+            candidates.into_iter().chain(view_match).collect(),
+            &lookup.head_ref,
+            lookup.head_sha.as_deref(),
+            Some(owner),
+        )
+        .map(|c| c.status));
+    }
+    let view_repo = read_repo_view(gh, lookup.origin.as_deref())?;
     let Some(fork_owner) = view_repo.owner.clone() else {
         *repo = Some(view_repo);
         return Ok(view_match.map(|candidate| candidate.status));
@@ -504,7 +578,10 @@ fn resolve_fork_pull_request(
             Err(error) => return Err(error),
         };
         if let Some(candidate) = view
-            && candidate.head_repository_owner.as_deref() == Some(fork_owner)
+            && candidate
+                .head_repository_owner
+                .as_deref()
+                .is_some_and(|login| login.eq_ignore_ascii_case(fork_owner))
         {
             candidates.push(candidate);
         }
@@ -534,7 +611,11 @@ fn list_fork_pull_request_numbers(
         ("head", &format!("{fork_owner}:{}", lookup.head_ref)),
     ]);
     let endpoint = format!("repos/{parent}/pulls?{query}");
-    let stdout = gh.run(&["api", &endpoint])?;
+    let stdout = if gh.host == "github.com" {
+        gh.run(&["api", &endpoint])?
+    } else {
+        gh.run(&["api", "--hostname", gh.host, &endpoint])?
+    };
     let refs = match serde_json::from_str::<Value>(if stdout.trim().is_empty() {
         "[]"
     } else {
@@ -652,11 +733,16 @@ fn list_candidates(
 /// Upstream `readGitHubRepoView` / `getGitHubRepoView`: a failure that is not a
 /// missing CLI degrades to an empty view.
 fn read_repo_view(gh: &GhCli<'_>, repo: Option<&str>) -> Result<RepoView, GhError> {
-    let mut args = vec!["repo", "view"];
-    if let Some(repo) = repo {
-        args.push(repo);
-    }
-    args.extend(["--json", "owner,name,parent,defaultBranchRef"]);
+    let Some(repo) = repo else {
+        return Ok(RepoView::default());
+    };
+    let args = [
+        "repo",
+        "view",
+        repo,
+        "--json",
+        "owner,name,parent,defaultBranchRef",
+    ];
     let stdout = match gh.run(&args) {
         Ok(stdout) => stdout,
         Err(GhError::Missing) => return Err(GhError::Missing),
@@ -687,6 +773,21 @@ fn read_repo_view(gh: &GhCli<'_>, repo: Option<&str>) -> Result<RepoView, GhErro
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+
+/// Same branch, owner and SHA preference as the legacy lookup.
+pub(super) fn select_batch_pr(
+    nodes: &[Value],
+    head_ref: &str,
+    head_sha: Option<&str>,
+    owner: &str,
+    now_ms: i64,
+) -> Option<WorkspacePullRequest> {
+    let candidates = nodes
+        .iter()
+        .filter_map(|item| to_candidate(item, head_ref, now_ms))
+        .collect();
+    pick_candidate(candidates, head_ref, head_sha, Some(owner)).map(|candidate| candidate.status)
 }
 
 fn parse_candidate(stdout: &str, fallback_head_ref: &str, now_ms: i64) -> Option<Candidate> {
@@ -806,8 +907,12 @@ fn pick_candidate(
             candidate.status.head_ref_name == head_ref
                 && candidate.status.repo_owner.is_some()
                 && candidate.status.repo_name.is_some()
-                && head_repository_owner
-                    .is_none_or(|owner| candidate.head_repository_owner.as_deref() == Some(owner))
+                && head_repository_owner.is_none_or(|owner| {
+                    candidate
+                        .head_repository_owner
+                        .as_deref()
+                        .is_some_and(|login| login.eq_ignore_ascii_case(owner))
+                })
         })
         .collect();
     matching.sort_by(|left, right| {
@@ -924,6 +1029,11 @@ fn build_check(context: &Value, now_ms: i64) -> Option<(PullRequestCheck, i64)> 
                         optional_str(context, "detailsUrl").map(str::to_owned),
                     ),
                     workflow: optional_str(context, "workflowName")
+                        .or_else(|| {
+                            context
+                                .pointer("/checkSuite/workflowRun/workflow/name")
+                                .and_then(Value::as_str)
+                        })
                         .filter(|workflow| !workflow.trim().is_empty())
                         .map(str::to_owned),
                     duration,

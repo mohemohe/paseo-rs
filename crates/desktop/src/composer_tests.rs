@@ -3126,10 +3126,9 @@ fn mode_labels_are_sentence_cased_like_upstream() {
     assert_eq!(thinking_label("max", ""), "Max");
 }
 
-/// A clean, pushed feature branch still differs from its base: its diff pill shows, but the
-/// header has no git menu to open, so the pill is a plain status.
+/// A clean, pushed feature branch can still open the Git menu without a primary action.
 #[test]
-fn the_diff_pill_of_a_pushed_branch_opens_nothing() {
+fn the_diff_pill_of_a_pushed_branch_opens_git_actions() {
     let (mut state, _received) = live_state();
     let workspace_id = state.selected_workspace.clone();
     let workspace = state
@@ -3156,7 +3155,8 @@ fn the_diff_pill_of_a_pushed_branch_opens_nothing() {
 
     assert!(rt.find("composer-diff-pill").is_some(), "the diff shows");
     rt.click("composer-diff-pill");
-    assert_eq!(rt.state.open_menu, None, "no menu is left open");
+    assert_eq!(rt.state.open_menu, Some(crate::state::ShellMenu::Git));
+    assert!(rt.find("changes-menu-pull").is_some());
 }
 
 /// While a draft's agent is being created, its controls keep what it was sent with.

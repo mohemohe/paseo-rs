@@ -4,6 +4,9 @@
 //! environment is never mutated. Every case resolves to a listen value that is
 //! rejected before the pid lock or any socket is touched, so no port is bound.
 
+#[path = "support/binary.rs"]
+mod binary;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -24,7 +27,7 @@ fn home_with_config(config: &str) -> TempDir {
 }
 
 fn daemon_run(home: &Path, extra_args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_paseo-rs"));
+    let mut command = Command::new(binary::paseo_rs());
     command
         .env_remove("PASEO_HOME")
         .env_remove("PASEO_HOST")

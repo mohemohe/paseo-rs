@@ -14,18 +14,21 @@ pub use client::{
 pub use requests::{
     agent_config_apply_request, agent_fork_context_request, agent_queue_promote_request,
     agent_queue_sync_request, agent_queue_withdraw_request, archive_workspace_request,
-    checkout_commit_request, checkout_pr_status_request, checkout_pull_request,
-    checkout_push_request, checkout_status_request, creation_subscribe_request,
-    daemon_update_request, detach_agent_request, directory_suggestions_request,
-    fetch_provider_subagent_timeline_request, fetch_workspace_request, fetch_workspaces_request,
-    list_background_work_request, list_commands_request, list_provider_models_request,
-    list_provider_modes_request, list_provider_subagents_request, project_icon_get_request,
-    project_icon_request, project_icon_set_request, project_list_request, project_remove_request,
-    project_rename_request, provider_controls_list_request, provider_usage_list_request,
-    providers_snapshot_request, refresh_agent_request, restart_server_request,
-    resume_agent_request, set_agent_mode_request, set_agent_model_request,
-    set_agent_thinking_request, stop_background_work_request, usage_list_reports_request,
-    workspace_archive_undo_request, workspace_clear_attention_request,
+    checkout_commit_request, checkout_commit_request_with_paths, checkout_diff_get_request,
+    checkout_merge_from_base_request, checkout_merge_request, checkout_pr_status_request,
+    checkout_pull_request, checkout_push_request, checkout_refresh_request, checkout_status_request,
+    checkout_switch_branch_request, creation_subscribe_request, daemon_update_request,
+    detach_agent_request, directory_suggestions_request, fetch_provider_subagent_timeline_request,
+    fetch_workspace_request, fetch_workspaces_request, list_background_work_request,
+    list_commands_request, list_provider_models_request, list_provider_modes_request,
+    list_provider_subagents_request, project_icon_get_request, project_icon_request,
+    project_icon_set_request, project_list_request, project_remove_request, project_rename_request,
+    provider_controls_list_request, provider_usage_list_request, providers_snapshot_request,
+    refresh_agent_request, restart_server_request, resume_agent_request, set_agent_mode_request,
+    set_agent_model_request, set_agent_thinking_request, stash_list_request, stash_pop_request,
+    stash_save_request, stop_background_work_request, usage_list_reports_request,
+    workspace_archive_undo_request, workspace_base_branch_set_request,
+    workspace_clear_attention_request,
     workspace_label_assignment_set_request, workspace_label_delete_inspect_request,
     workspace_label_delete_request, workspace_label_list_request, workspace_label_update_request,
     workspace_mark_unread_request, workspace_metadata_update_request, workspace_pin_set_request,
@@ -36,3 +39,7 @@ pub use target::{
     normalize_host_target, read_running_lock, resolve_connection_target,
     resolve_connection_target_with_env, resolve_home, running_daemon_listen, select_daemon_target,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

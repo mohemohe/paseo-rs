@@ -1793,14 +1793,20 @@ mod tests {
         }
     }
 
-    const SERVER_INFO_FRAME: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/protocol/server_info_session.json"
-    ));
-    const ACTIVITY_LOG_FRAME: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/protocol/activity_log.json"
-    ));
+    static SERVER_INFO_FRAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::fs::read_to_string(
+            crate::test_paths::manifest_dir()
+                .join("../../tests/fixtures/protocol/server_info_session.json"),
+        )
+        .expect("read server_info_session.json")
+    });
+    static ACTIVITY_LOG_FRAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::fs::read_to_string(
+            crate::test_paths::manifest_dir()
+                .join("../../tests/fixtures/protocol/activity_log.json"),
+        )
+        .expect("read activity_log.json")
+    });
     const REQUEST_ID: &str = "req-1";
     /// Long enough that a skipped frame surfaces as `ClientError::Timeout`
     /// rather than the protocol error these tests expect.
@@ -2015,7 +2021,7 @@ mod tests {
     #[tokio::test]
     async fn events_remain_fifo_across_requests_even_after_rpc_error() {
         let home = tempfile::tempdir().expect("client home");
-        let (listen, server) = scripted_daemon(SERVER_INFO_FRAME, |request| {
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |request| {
             let (_, id) = request_message(request);
             if id == REQUEST_ID {
                 vec![
@@ -2623,7 +2629,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_hosts_without_the_features_take_no_subscription_requests() {
         let home = tempfile::tempdir().expect("client home");
-        let (listen, server) = scripted_daemon(SERVER_INFO_FRAME, |_| Vec::new()).await;
+        let (listen, server) = scripted_daemon(&SERVER_INFO_FRAME, |_| Vec::new()).await;
         let mut client = connect_fake(&listen, home.path()).await;
         assert!(!client.takes_timeline_subscriptions());
         assert!(!client.takes_event_subscriptions());

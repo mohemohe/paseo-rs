@@ -22,6 +22,7 @@ use tokio::sync::{OwnedMutexGuard, watch};
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ArchiveAction {
     Archive { force: bool },
+    Auto,
     Undo,
 }
 
@@ -98,7 +99,8 @@ impl ArchiveOperations {
 
     fn enqueue(
         &self,
-        services: Arc<DaemonServices>,
+        workspace: WorkspaceService,
+        agents: AgentService,
         connection: u64,
         id: String,
         action: ArchiveAction,
@@ -135,21 +137,19 @@ impl ArchiveOperations {
                 },
                 None => None,
             };
-            let workspace = &services.workspace;
+
             // Workspace lane first, then the normalized backing checkout. Read
             // the target again inside the gate after any sibling operation.
             let result = async {
                 let record = workspace.record(&key, true).await?;
                 let _checkout = workspace.inner.archives.lock_checkout(&record).await?;
                 match action {
-                    ArchiveAction::Archive { force } => {
+                    ArchiveAction::Archive { .. } | ArchiveAction::Auto => {
                         workspace
-                            .archive(&services.agent, &key, connection, force, token.clone())
+                            .archive(&agents, &key, connection, action, token.clone())
                             .await
                     }
-                    ArchiveAction::Undo => {
-                        workspace.restore(&services.agent, &key, interrupted).await
-                    }
+                    ArchiveAction::Undo => workspace.restore(&agents, &key, interrupted).await,
                 }
             }
             .await;
@@ -183,6 +183,26 @@ impl ArchiveOperations {
     }
 }
 
+impl super::WorkspaceUpdatePublisher {
+    pub(crate) async fn auto_archive_worktree(&self, agents: AgentService, id: String) {
+        let workspace = WorkspaceService {
+            inner: self.inner.clone(),
+        };
+        match self
+            .inner
+            .archives
+            .enqueue(workspace, agents, 0, id.clone(), ArchiveAction::Auto)
+            .await
+        {
+            Err(error) => eprintln!("Failed to auto-archive worktree {id}: {error}"),
+            Ok(Outcome::Archived {
+                left: Some(left), ..
+            }) => eprintln!("Auto-archive left worktree {id} on disk: {}", left.reason),
+            _ => {}
+        }
+    }
+}
+
 impl WorkspaceService {
     pub(crate) fn begin_archive(
         &self,
@@ -193,7 +213,10 @@ impl WorkspaceService {
         action: ArchiveAction,
     ) {
         let done = self.inner.archives.enqueue(
-            services,
+            WorkspaceService {
+                inner: services.workspace.inner.clone(),
+            },
+            services.agent.clone(),
             ctx.connection_id(),
             workspace_id.clone(),
             action,
@@ -209,7 +232,7 @@ impl WorkspaceService {
                         error: outcome.err().into(),
                     }),
                 },
-                ArchiveAction::Archive { .. } => {
+                ArchiveAction::Archive { .. } | ArchiveAction::Auto => {
                     let mut reply = ArchiveWorkspaceResponsePayload {
                         workspace_id,
                         request_id,
@@ -262,10 +285,11 @@ impl WorkspaceService {
         agents: &AgentService,
         id: &str,
         connection: u64,
-        force: bool,
+        action: ArchiveAction,
         canceled: Arc<AtomicBool>,
     ) -> Result<Outcome, String> {
         let record = self.record(id, true).await?;
+        let force = matches!(action, ArchiveAction::Archive { force: true });
         let inner = Arc::clone(&self.inner);
         let (record, expected) = tokio::task::spawn_blocking(move || {
             let observed = inner.git.checkout_observation(&record.cwd, connection);
@@ -275,7 +299,13 @@ impl WorkspaceService {
                 &record,
                 force,
                 observed.as_ref(),
-            )?;
+            );
+            // Auto-archive consumes a one-shot turn event. A failed safety check
+            // must block removal (no expected checkout), but not record archival.
+            let expected = match action {
+                ArchiveAction::Auto => expected.unwrap_or(None),
+                _ => expected?,
+            };
             Ok::<_, std::io::Error>((record, expected))
         })
         .await
@@ -618,6 +648,9 @@ impl WorkspaceService {
             .ok_or_else(|| format!("Workspace not found: {id}"))?;
         }
         self.update_publisher().publish_upsert(id).await;
+        if archived_at.is_some() {
+            agents.publish_active_workspace_agents(id).await?;
+        }
         Ok(Outcome::Restored)
     }
 }
