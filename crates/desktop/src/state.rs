@@ -2383,6 +2383,7 @@ impl State {
         }
         self.close_child();
         self.turn_overlay.dismiss();
+        self.compose.lightbox = None;
         self.flush_composer();
         self.recalled_prompt = None;
         self.compose.completion.close();

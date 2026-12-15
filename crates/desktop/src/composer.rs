@@ -751,6 +751,29 @@ struct PendingSend {
     accepted: bool,
 }
 
+/// Keep the submitted text untouched for retries and draft restoration.
+pub(crate) fn prompt_display<'a>(
+    text: &str,
+    attachments: &'a [ComposerAttachment],
+) -> (String, &'a [ComposerAttachment]) {
+    if text.is_empty()
+        && attachments.iter().all(|a| match &a.kind {
+            AttachmentKind::File { .. } => true,
+            AttachmentKind::Restored { value, .. } => {
+                matches!(value.as_ref(), AgentAttachment::UploadedFile { .. })
+            }
+            AttachmentKind::Image(_) => false,
+        })
+    {
+        let names = attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>();
+        return (names.join(", "), &[]);
+    }
+    (text.to_owned(), attachments)
+}
+
 /// A sent message shown at the end of its agent's timeline until the daemon records it.
 pub(crate) struct PendingRow<'a> {
     /// The message id it was sent under.
@@ -949,6 +972,7 @@ pub struct ComposerStore {
     /// A file drag is over the conversation column (its drop backdrop shows).
     pub drop_hover: bool,
     pub(crate) thumbnails: HashMap<u64, Thumbnail>,
+    pub(crate) lightbox: Option<Lightbox>,
     /// Thumbnails of the uploaded images timeline prompts list, by their path.
     pub(crate) message_thumbnails: HashMap<String, Thumbnail>,
     fetching_images: HashSet<String>,
@@ -989,6 +1013,7 @@ impl Default for ComposerStore {
             pending_selection: None,
             drop_hover: false,
             thumbnails: HashMap::new(),
+            lightbox: None,
             message_thumbnails: HashMap::new(),
             cancelling: HashSet::new(),
             fetching_images: HashSet::new(),
@@ -1084,6 +1109,7 @@ impl ComposerStore {
         self.drop_hover = false;
         self.thumbnails.clear();
         self.message_thumbnails.clear();
+        self.lightbox = None;
         self.fetching_images.clear();
         self.retry_images.clear();
     }
@@ -2918,13 +2944,19 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         return;
     };
     exit_fullscreen(state);
-    let text = state.composer.text.trim().to_owned();
-    let (images, attachments) = state
+    let text = state.composer.text.trim();
+    let list = state
         .compose
         .attachments
         .get(&key)
-        .map(|list| outgoing_attachments(list))
+        .map(Vec::as_slice)
         .unwrap_or_default();
+    let text = if state.live_mode {
+        text.to_owned()
+    } else {
+        prompt_display(text, list).0
+    };
+    let (images, attachments) = outgoing_attachments(list);
     state.compose.notices.remove(&key.agent_id);
     if key.is_draft() {
         create_agent(state, tx, key, text, images, attachments);
@@ -3537,6 +3569,41 @@ pub(crate) fn pending_rows<'a>(state: &'a State, agent_id: &str) -> Vec<PendingR
         .collect()
 }
 
+pub(crate) enum Lightbox {
+    Fetching(String),
+    Decoding(Image),
+    Ready(Image),
+}
+
+pub(crate) fn close_lightbox(state: &mut State) {
+    state.compose.lightbox = None;
+}
+
+pub(crate) fn open_message_image(state: &mut State, path: String) {
+    state.compose.lightbox = Some(Lightbox::Fetching(path.clone()));
+    request_message_image(state, path);
+}
+
+pub(crate) fn open_image(state: &mut State, source: &ImageSource) {
+    let cache = &state.compose.image_cache;
+    let image = match source {
+        ImageSource::Path(path) => cache.file(path, 960.0, 2.0),
+        ImageSource::Bytes(bytes) => cache.load(bytes.clone()),
+    };
+    state.compose.lightbox = Some(Lightbox::Decoding(image));
+    poll_lightbox(&mut state.compose);
+}
+
+pub(crate) fn poll_lightbox(store: &mut ComposerStore) -> bool {
+    if let Some(Lightbox::Decoding(image)) = &store.lightbox
+        && image.is_ready()
+    {
+        store.lightbox = Some(Lightbox::Ready(image.clone()));
+        return true;
+    }
+    false
+}
+
 fn request_message_image(state: &mut State, path: String) {
     if state.live_mode {
         if !state.compose.fetching_images.insert(path.clone()) {
@@ -3569,6 +3636,17 @@ pub(crate) fn finish_message_image(state: &mut State, path: String, bytes: Optio
 }
 
 fn cache_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
+    let bytes = bytes.map(Arc::<[u8]>::from);
+    if matches!(&state.compose.lightbox, Some(Lightbox::Fetching(waiting)) if waiting == &path) {
+        let source = bytes
+            .clone()
+            .map(ImageSource::Bytes)
+            .unwrap_or_else(|| ImageSource::Path(path.clone().into()));
+        open_image(state, &source);
+    }
+    if state.compose.message_thumbnails.contains_key(&path) {
+        return;
+    }
     let cache = &state.compose.image_cache;
     let image = match bytes {
         Some(bytes) => cache.load_scaled(bytes, THUMBNAIL_POINTS, THUMBNAIL_SCALE),

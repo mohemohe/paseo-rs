@@ -665,6 +665,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         [
             "default",
             "session-streaming",
+            "timeline-lightbox",
             "timeline-tools",
             "timeline-thinking",
             "turn-stats",

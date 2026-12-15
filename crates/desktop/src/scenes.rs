@@ -534,9 +534,33 @@ fn archive_confirm(state: &mut State) {
     crate::sidebar_archive::scene(state);
 }
 
+fn timeline_lightbox(state: &mut State) {
+    *state = State::default();
+    // A small sunset landscape with an asymmetric aspect ratio to exercise fitting.
+    let mut pixels = Vec::new();
+    for y in 0i32..36 {
+        for x in 0i32..64 {
+            let color: [u8; 4] = if y >= 32 - (x - 46).abs() / 3 {
+                [26, 34, 67, 255]
+            } else if y >= 19 + (x - 19).abs() / 2 {
+                [78, 61, 104, 255]
+            } else if (x - 43).pow(2) + (y - 17).pow(2) <= 36 {
+                [255, 232, 166, 255]
+            } else {
+                [u8::try_from(62 + y * 5).unwrap_or(255), 105, 170, 255]
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    state.compose.lightbox = Some(composer::Lightbox::Ready(
+        state.compose.image_cache.rgba(64, 36, pixels),
+    ));
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("session-streaming", session_streaming_scene),
+    ("timeline-lightbox", timeline_lightbox),
     ("timeline-tools", timeline_tools_scene),
     ("timeline-thinking", timeline_thinking_scene),
     ("turn-stats", turn_stats_scene),

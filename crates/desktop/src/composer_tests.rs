@@ -1868,6 +1868,119 @@ fn poll_rebuilds_a_rendered_thumbnail_on_decode_failure_once() {
 }
 
 #[test]
+fn file_only_pending_row_names_files_without_changing_retry_text() {
+    let (state, received) = live_state();
+    let mut rt = runtime(state);
+    let id = send_with_file(&mut rt, &received, "");
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("notes.txt"))
+    );
+    let pending = &rt.state.compose.pending_sends[&id];
+    assert!(pending.text.is_empty());
+    let mut files = pending.attachments.clone();
+    let mut second = files[0].clone();
+    second.name = "data.csv".into();
+    files.push(second);
+    assert_eq!(prompt_display("", &files).0, "notes.txt, data.csv");
+}
+
+#[test]
+fn sent_lightbox_escape_precedes_interrupt_and_late_download_stays_closed() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let path = "/remote/shot.png";
+    let entry = crate::state::TimelineEntry {
+        id: "photo".into(),
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            file_name: "shot.png".into(),
+            path: path.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    load_message_thumbnails(&mut state, std::slice::from_ref(&entry));
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![entry];
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("timeline-entry-photo-image-0");
+    assert!(rt.find("lightbox-spinner").is_some());
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert!(rt.state.compose.lightbox.is_none());
+    assert_eq!(interrupts(&received), 0);
+    rt.update(move |state, _| finish_message_image(state, path.into(), None));
+    assert!(rt.state.compose.lightbox.is_none());
+    rt.click("timeline-entry-photo-image-0");
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
+    rt.click("lightbox-close");
+    assert!(rt.state.compose.lightbox.is_none());
+}
+
+#[test]
+fn lightbox_keeps_original_resolution_and_dismisses_only_outside() {
+    let (mut state, received) = live_state();
+    let path = "/remote/full.png";
+    open_message_image(&mut state, path.into());
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
+    finish_message_image(
+        &mut state,
+        path.into(),
+        Some(include_bytes!("../tests/golden/default.png").to_vec()),
+    );
+    let Some(Lightbox::Decoding(image) | Lightbox::Ready(image)) = &state.compose.lightbox else {
+        panic!("missing original")
+    };
+    let [w, h] = image.wait().unwrap();
+    let [tw, th] = state.compose.message_thumbnails[path]
+        .image
+        .as_ref()
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(w > tw && h > th);
+    poll_lightbox(&mut state.compose);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.pointer_down(640.0, 400.0);
+    rt.pointer_up(640.0, 400.0);
+    rt.frame(0.0);
+    assert!(rt.state.compose.lightbox.is_some());
+    rt.pointer_down(20.0, 400.0);
+    rt.pointer_up(20.0, 400.0);
+    rt.frame(0.0);
+    assert!(rt.state.compose.lightbox.is_none());
+}
+
+#[test]
+fn composer_image_opens_without_removing_attachment() {
+    let (mut state, _) = live_state();
+    add_image_bytes(&mut state, Arc::from(&b"invalid png"[..]));
+    let key = state.selected_composer_key().unwrap();
+    let id = state.compose.attachments[&key][0].id;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click(&format!("attachment-image-{id}"));
+    assert!(rt.state.compose.lightbox.is_some());
+    rt.click("lightbox-close");
+    assert!(rt.state.compose.lightbox.is_none());
+    assert_eq!(rt.state.compose.attachments[&key].len(), 1);
+}
+
+#[test]
 fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
     let (mut state, _received) = live_state();
     let agent = state

@@ -481,7 +481,7 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
         }
     };
     let body = match &attachment.kind {
-        AttachmentKind::Image(_) => image_thumbnail(state.compose.thumbnails.get(&id), t),
+        AttachmentKind::Image(_) => sent_attachment(state, attachment, t),
         AttachmentKind::Restored { .. } => sent_attachment(state, attachment, t),
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
@@ -540,6 +540,64 @@ pub(crate) fn image_thumbnail(thumbnail: Option<&composer::Thumbnail>, t: &Theme
         Some(image) => frame.pixels_fit(&image.pixels, SurfaceFit::Fill),
         None => frame,
     }
+}
+
+pub(super) fn lightbox(
+    source: &composer::Lightbox,
+    (width, height): (f32, f32),
+    t: &Theme,
+    layer: &mut Vec<El>,
+) {
+    use composer::Lightbox;
+    let content = match source {
+        Lightbox::Ready(image) => match image.size() {
+            Some([w, h]) => {
+                let (w, h) = (w as f32, h as f32);
+                let scale = ((width - 32.0).clamp(1.0, 960.0) / w)
+                    .min((height - 32.0).clamp(1.0, 640.0) / h);
+                el().size(w * scale, h * scale)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
+            }
+            None => icon(&icons::IMAGE, 32.0)
+                .color(Color::WHITE)
+                .label("画像を読み込めません"),
+        },
+        _ => icon(&icons::LOADER_CIRCLE, 32.0)
+            .color(Color::WHITE)
+            .key("lightbox-spinner")
+            .sequence(
+                rune::Sequence::new(super::workspace::RING_TURN)
+                    .repeating()
+                    .fps(30.0),
+            ),
+    };
+    let close = super::icon_button(
+        "lightbox-close",
+        &icons::X,
+        "画像を閉じる",
+        36.0,
+        20.0,
+        t.foreground,
+        t,
+    )
+    .fill(t.surface2)
+    .radius(18.0)
+    .pin(None, Some(8.0), Some(8.0), None)
+    .on_press(composer::close_lightbox);
+    rune_kit::headless::Dialog::new("attachment-lightbox")
+        .open(true)
+        .label("画像プレビュー")
+        .scrim(el().fill(Color::BLACK).opacity(0.8))
+        .content(
+            col()
+                .min_w(52.0)
+                .min_h(52.0)
+                .center()
+                .child(content)
+                .child(close),
+        )
+        .on_close(composer::close_lightbox)
+        .build(layer);
 }
 
 /// Upstream `AttachmentLabel` in its `AttachmentFrame`: a file's icon, name and subtitle.
@@ -612,8 +670,14 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
         }
     }
     match &attachment.kind {
-        AttachmentKind::Image(_) => {
+        AttachmentKind::Image(image) => {
+            let source = image.source.clone();
             image_thumbnail(state.compose.thumbnails.get(&attachment.id), t)
+                .key(format!("attachment-image-{}", attachment.id))
+                .role("button")
+                .focusable(true)
+                .label("画像を開く")
+                .on_press(move |state: &mut State| composer::open_image(state, &source))
         }
         AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => file_label(
             &attachment.name,

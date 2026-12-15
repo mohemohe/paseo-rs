@@ -67,11 +67,12 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
 /// `AppSpec::poll` hook. It only drains nonblocking in-memory channels and therefore never
 /// blocks rendering on network, agent, daemon, or plugin work.
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    let mut changed = composer::poll_lightbox(&mut state.compose);
     if !state.live_mode {
-        return false;
+        return changed;
     }
     state.poll_composer_draft(tx);
-    let mut changed = composer::drain_picked_files(state);
+    changed |= composer::drain_picked_files(state);
     changed |= composer::search::poll(state, tx);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);

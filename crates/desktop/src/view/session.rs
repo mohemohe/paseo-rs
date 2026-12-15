@@ -250,8 +250,8 @@ fn push_pending_rows(
         None => 0.0,
     };
     for row in pending {
-        let attachments: Vec<El> = row
-            .attachments
+        let (body, media) = composer::prompt_display(row.text, row.attachments);
+        let attachments: Vec<El> = media
             .iter()
             .map(|attachment| super::composer::sent_attachment(state, attachment, t))
             .collect();
@@ -259,10 +259,10 @@ fn push_pending_rows(
             col()
                 .key(format!("pending-message-{}", row.id))
                 .role("article")
-                .label(format!("You: {}", row.text))
+                .label(format!("You: {body}"))
                 .w_full()
                 .pt(gap)
-                .child(user_bubble(row.text, attachments, t)),
+                .child(user_bubble(&body, attachments, t)),
         );
         gap = 4.0;
     }
@@ -310,8 +310,8 @@ fn user_bubble(body: &str, media: Vec<El>, t: &Theme) -> El {
 /// A draft's prompt while its agent is being created (upstream `useDraftTimeline`): the user
 /// bubble, with the attachments it was sent with, the created agent's timeline then replaces.
 pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> El {
-    let attachments: Vec<El> = creation
-        .attachments
+    let (body, media) = composer::prompt_display(&creation.prompt, &creation.attachments);
+    let attachments: Vec<El> = media
         .iter()
         .map(|attachment| super::composer::sent_attachment(state, attachment, t))
         .collect();
@@ -319,11 +319,11 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
         col()
             .key("draft-pending-prompt")
             .role("article")
-            .label(format!("You: {}", creation.prompt)),
+            .label(format!("You: {body}")),
     )
     .px(8.0)
     .py(16.0)
-    .child(user_bubble(&creation.prompt, attachments, t))
+    .child(user_bubble(&body, attachments, t))
 }
 
 /// A stable name for a stream item, from the row it starts with.
@@ -398,9 +398,17 @@ fn user_message(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
     let images: Vec<El> = entry
         .images
         .iter()
-        .map(|image| {
+        .enumerate()
+        .map(|(index, image)| {
+            let path = image.path.clone();
             super::composer::image_thumbnail(state.compose.message_thumbnails.get(&image.path), t)
+                .key(format!("timeline-entry-{}-image-{index}", entry.id))
+                .role("button")
+                .focusable(true)
                 .label(image.file_name.clone())
+                .on_press(move |state: &mut State| {
+                    composer::open_message_image(state, path.clone())
+                })
         })
         .collect();
     let copy = entry.body.clone();

@@ -117,6 +117,9 @@ fn next_choice<'a>(
 }
 
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape && state.compose.lightbox.take().is_some() {
+        return true;
+    }
     if state.command_center.is_some()
         || tab_confirming(tx)
         || tx.focus_within("tab-rename-dialog-layer")
