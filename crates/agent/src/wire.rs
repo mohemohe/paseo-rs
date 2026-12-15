@@ -1076,11 +1076,19 @@ impl ClaudeWireCodec {
         if self.poisoned {
             return (Vec::new(), Some(ClaudeProtocolError::CodecPoisoned));
         }
+        // The buffered prefix has already been scanned. Searching it again on
+        // every read makes decoding a large, fragmented frame quadratic.
+        let buffered = self.buffer.len();
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let line = self.buffer.drain(..=position).collect::<Vec<_>>();
-            let line = &line[..line.len() - 1];
+        let mut consumed = 0;
+        for (index, &byte) in chunk.iter().enumerate() {
+            if byte != b'\n' {
+                continue;
+            }
+            let end = buffered + index;
+            let line = &self.buffer[consumed..end];
+            consumed = end + 1;
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.iter().all(|byte| byte.is_ascii_whitespace()) {
                 continue;
@@ -1117,6 +1125,7 @@ impl ClaudeWireCodec {
                 }
             }
         }
+        self.buffer.drain(..consumed);
         if self.buffer.len() > self.max_line_bytes {
             self.poisoned = true;
             return (

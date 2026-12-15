@@ -384,7 +384,6 @@ pub(super) async fn warm_cwds(git: &GitRuntimeService, cwds: Vec<String>) {
                 let git = git.clone();
                 tasks.spawn(async move {
                     git.warm(&cwd, GIT_WARM_BUDGET).await;
-                    git.spawn_forge_refresh_if_due(&cwd);
                 });
             }
             while tasks.join_next().await.is_some() {}
@@ -403,7 +402,6 @@ pub(super) async fn warm_descriptor(git: &GitRuntimeService, descriptor: &mut Wo
     if let Some(snapshot) = git.warm(&cwd, GIT_WARM_BUDGET).await {
         apply_git_snapshot(descriptor, &snapshot);
     }
-    git.spawn_forge_refresh_if_due(&cwd);
 }
 
 /// Fills a descriptor with its checkout's cached snapshot, without running git.
