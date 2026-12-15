@@ -1,10 +1,12 @@
+use crate::PluginSchemaShape;
 use crate::runtime::WorkerCommand;
 use crate::types::{
-    AgentEventSink, AgentListInvocation, CommandCenterItemContribution, ComposerPillContribution,
-    ConsoleStream, HostCompletion, PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent,
-    PluginAgentUpdate, PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent,
-    RpcEventSink, RpcInvocation, RpcSubscriptionEvent, SettingsScreenContribution,
-    SharedStateHandle, WorkspacePanelContribution, emit_event, replace_contributions,
+    AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
+    CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCompletion,
+    PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
+    PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent, RpcEventSink, RpcInvocation,
+    RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle,
+    WorkspacePanelContribution, emit_event, replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
@@ -17,7 +19,6 @@ use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue,
     NativeFunction, Trace, js_string,
 };
-use paseo_plugin_runtime::PluginSchemaShape;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -48,7 +49,11 @@ struct ZodSchemaData {
 
 #[derive(Clone, Trace, Finalize)]
 enum ZodSchemaKind {
-    Default(JsObject, JsValue),
+    Default(
+        JsObject,
+        JsValue,
+        #[unsafe_ignore_trace] Option<serde_json::Value>,
+    ),
     Optional(JsObject),
     Nullable(JsObject),
     Boolean,
@@ -56,6 +61,8 @@ enum ZodSchemaKind {
     Null,
     Number,
     String,
+    Url,
+    Array(JsObject),
     Unknown,
     Void,
     Uint8Array,
@@ -78,6 +85,7 @@ pub(crate) enum RegistrationKind {
     WorkspacePanel,
     SettingsScreen,
     CommandCenterItem,
+    AttachmentSource,
     ComposerPill,
 }
 
@@ -189,6 +197,7 @@ pub(crate) struct PluginClientHostState {
     pub workspace_panels: BTreeMap<String, ComponentRegistration<WorkspacePanelContribution>>,
     pub settings_screens: BTreeMap<u64, ComponentRegistration<SettingsScreenContribution>>,
     pub command_center_items: BTreeMap<String, CommandCenterRegistration>,
+    attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub pending_operations: BTreeMap<u64, PendingOperation>,
     pub aborted_signals: BTreeSet<u64>,
@@ -220,6 +229,7 @@ impl PluginClientHostState {
             workspace_panels: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
+            attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             pending_operations: BTreeMap::new(),
             aborted_signals: BTreeSet::new(),
@@ -269,6 +279,7 @@ impl PluginClientHostState {
                 .values()
                 .map(|item| item.metadata.clone())
                 .collect(),
+            attachment_sources: self.attachment_sources.values().cloned().collect(),
             composer_pills: self
                 .composer_pills
                 .values()
@@ -293,6 +304,7 @@ impl PluginClientHostState {
         self.workspace_panels.clear();
         self.settings_screens.clear();
         self.command_center_items.clear();
+        self.attachment_sources.clear();
         self.composer_pills.clear();
         self.instances.clear();
         self.dirty_instances.clear();
@@ -1224,6 +1236,7 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
             specifier,
             &[
                 "defineRpc",
+                "defineAttachmentSource",
                 "defineSubscription",
                 "defineSettings",
                 "settingsRpc",
@@ -1329,6 +1342,12 @@ type NativeCallback = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue
 
 fn init_plugin_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     let define_rpc = NativeFunction::from_copy_closure(define_rpc).to_js_function(context.realm());
+    // The SDK helper is an identity function. Validate on registration.
+    let define_source = NativeFunction::from_copy_closure(|_, args, _| {
+        Ok(args.first().cloned().unwrap_or_else(JsValue::undefined))
+    })
+    .to_js_function(context.realm());
+    module.set_export(&js_string!("defineAttachmentSource"), define_source.into())?;
     module.set_export(&js_string!("defineRpc"), define_rpc.clone().into())?;
     module.set_export(&js_string!("defineSubscription"), define_rpc.into())?;
     module.set_export(
@@ -1607,6 +1626,7 @@ fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResul
 
 const ZOD_EXPORTS: &[(&str, NativeCallback)] = &[
     ("object", z_object),
+    ("array", z_array),
     ("number", z_number),
     ("string", z_string),
     ("boolean", z_boolean),
@@ -1648,12 +1668,20 @@ fn init_jsx_runtime_module(module: &SyntheticModule, context: &mut Context) -> J
 // ---- zod subset ---------------------------------------------------------
 
 fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
+    let is_string = matches!(kind, ZodSchemaKind::String);
     let number = matches!(kind, ZodSchemaKind::Number);
     let mut schema = ObjectInitializer::with_native_data(ZodSchemaData { kind }, context);
     if number {
         schema.function(
             NativeFunction::from_copy_closure(z_int),
             js_string!("int"),
+            0,
+        );
+    }
+    if is_string {
+        schema.function(
+            NativeFunction::from_copy_closure(z_url),
+            js_string!("url"),
             0,
         );
     }
@@ -1700,7 +1728,12 @@ fn z_default(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         .as_object()
         .ok_or_else(|| type_error("expected schema"))?;
     let fallback = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    Ok(create_zod_schema(ZodSchemaKind::Default(inner, fallback), context).into())
+    let literal = if fallback.as_callable().is_some() {
+        None
+    } else {
+        fallback.to_json(context)?
+    };
+    Ok(create_zod_schema(ZodSchemaKind::Default(inner, fallback, literal), context).into())
 }
 
 fn z_optional(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1742,6 +1775,24 @@ fn z_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         fields.insert(name, schema_object);
     }
     Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+
+fn z_schema_object(value: &JsValue) -> JsResult<JsObject> {
+    value
+        .as_object()
+        .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+        .ok_or_else(|| type_error("expected a supported zod schema"))
+}
+
+fn z_array(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let item = args
+        .first()
+        .ok_or_else(|| type_error("z.array expects an item schema"))?;
+    Ok(create_zod_schema(ZodSchemaKind::Array(z_schema_object(item)?), context).into())
+}
+
+fn z_url(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Url, context).into())
 }
 
 fn z_number(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1838,7 +1889,7 @@ fn resolve_defaults(schema: &JsObject, input: JsValue, context: &mut Context) ->
         .downcast_ref::<ZodSchemaData>()
         .ok_or_else(|| type_error("expected schema"))?;
     match &data.kind {
-        ZodSchemaKind::Default(inner, fallback) => {
+        ZodSchemaKind::Default(inner, fallback, _) => {
             let value = if !input.is_undefined() {
                 input
             } else if let Some(factory) = fallback.as_callable() {
@@ -1850,6 +1901,18 @@ fn resolve_defaults(schema: &JsObject, input: JsValue, context: &mut Context) ->
         }
         ZodSchemaKind::Nullable(inner) | ZodSchemaKind::Optional(inner) => {
             resolve_defaults(inner, input, context)
+        }
+        ZodSchemaKind::Array(item) => {
+            let Some(source) = input.as_object().filter(|object| object.is_array()) else {
+                return Ok(input);
+            };
+            let source = JsArray::from_object(source)?;
+            let result = JsArray::new(context)?;
+            for index in 0..source.length(context)? {
+                let value = resolve_defaults(item, source.get(index, context)?, context)?;
+                result.push(value, context)?;
+            }
+            Ok(result.into())
         }
         ZodSchemaKind::Object(fields) => {
             let Some(source) = input.as_object().filter(|object| !object.is_array()) else {
@@ -1922,10 +1985,7 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
         return Err("schema object was not created by the supported zod subset".to_owned());
     };
     match &data.kind {
-        ZodSchemaKind::Default(inner, _) => schema_shape_from_object(inner),
-        ZodSchemaKind::Optional(inner) => Ok(PluginSchemaShape::Optional {
-            inner: Box::new(schema_shape_from_object(inner)?),
-        }),
+        ZodSchemaKind::Default(inner, _, None) => schema_shape_from_object(inner),
         ZodSchemaKind::Nullable(inner) => Ok(PluginSchemaShape::Nullable {
             inner: Box::new(schema_shape_from_object(inner)?),
         }),
@@ -1943,6 +2003,17 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
         ZodSchemaKind::Null => Ok(PluginSchemaShape::Null),
         ZodSchemaKind::Number => Ok(PluginSchemaShape::Number),
         ZodSchemaKind::String => Ok(PluginSchemaShape::String),
+        ZodSchemaKind::Url => Ok(PluginSchemaShape::Url),
+        ZodSchemaKind::Array(item) => Ok(PluginSchemaShape::Array(Box::new(
+            schema_shape_from_object(item)?,
+        ))),
+        ZodSchemaKind::Optional(inner) => Ok(PluginSchemaShape::Optional(Box::new(
+            schema_shape_from_object(inner)?,
+        ))),
+        ZodSchemaKind::Default(inner, _, Some(value)) => Ok(PluginSchemaShape::Default(
+            Box::new(schema_shape_from_object(inner)?),
+            value.clone(),
+        )),
         ZodSchemaKind::Object(fields) => {
             let mut shape = BTreeMap::new();
             for (name, object) in fields {
@@ -2266,6 +2337,11 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
     client.function(
         NativeFunction::from_copy_closure(add_command_center_item),
         js_string!("addCommandCenterItem"),
+        1,
+    );
+    client.function(
+        NativeFunction::from_copy_closure(add_attachment_source),
+        js_string!("addAttachmentSource"),
         1,
     );
     client.function(
@@ -2881,6 +2957,9 @@ fn ensure_unique_contribution(
         RegistrationKind::SettingsScreen => {
             state.settings_screens.values().any(|s| s.metadata.id == id)
         }
+        RegistrationKind::AttachmentSource => {
+            state.attachment_sources.values().any(|item| item.id == id)
+        }
         RegistrationKind::ComposerPill => false,
     };
     if duplicate && kind == RegistrationKind::SettingsScreen {
@@ -3015,6 +3094,63 @@ fn add_command_center_item(
     Ok(registration_remover(id, context))
 }
 
+fn add_attachment_source(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addAttachmentSource expects a registration object"))?;
+    let id = required_string(&source, "id", context)?.trim().to_owned();
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid attachment source ID: {id}")));
+    }
+    let search = source
+        .get(js_string!("search"), context)?
+        .as_object()
+        .ok_or_else(|| type_error("attachment source requires a search RPC"))?;
+    let method = required_string(&search, "name", context)?.trim().to_owned();
+    if !valid_rpc_name(&method) {
+        return Err(type_error(format!("Invalid plugin RPC method: {method}")));
+    }
+    let output = search.get(js_string!("output"), context)?;
+    let output = (!output.is_undefined())
+        .then(|| schema_shape_from_value(&output).map_err(type_error))
+        .transpose()?;
+    let mut label = |key| {
+        let text = required_string(&source, key, context)?.trim().to_owned();
+        if text.is_empty() {
+            return Err(type_error(format!("attachment source requires {key}")));
+        }
+        Ok(text)
+    };
+    let metadata = AttachmentSourceContribution {
+        output,
+        id,
+        title: label("title")?,
+        picker_title: label("pickerTitle")?,
+        search_placeholder: label("searchPlaceholder")?,
+        icon: parse_icon(&source, context)?,
+        method,
+    };
+    let state = HostStateHandle::get(context)?;
+    let registration_id = {
+        let mut state = state.0.borrow_mut();
+        let kind = RegistrationKind::AttachmentSource;
+        ensure_unique_contribution(&state, kind, &metadata.id)?;
+        let registration_id = state.allocate_registration_id();
+        state.attachment_sources.insert(registration_id, metadata);
+        state
+            .registrations
+            .insert(registration_id, Registration { kind, source });
+        state.publish_contributions();
+        registration_id
+    };
+    Ok(registration_remover(registration_id, context))
+}
+
 fn add_composer_pill(
     _this: &JsValue,
     args: &[JsValue],
@@ -3091,6 +3227,9 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
             state
                 .command_center_items
                 .retain(|_, item| item.registration_id != id);
+        }
+        RegistrationKind::AttachmentSource => {
+            state.attachment_sources.remove(&id);
         }
         RegistrationKind::ComposerPill => {
             state
@@ -3198,6 +3337,9 @@ fn registration_update(
     };
     let candidate = registration_update_candidate(&source, &patch, kind, context)?;
     match kind {
+        RegistrationKind::AttachmentSource => {
+            return Err(type_error("attachment sources do not support updates"));
+        }
         RegistrationKind::SettingsScreen => {
             return Err(type_error("settings screens only support removal"));
         }

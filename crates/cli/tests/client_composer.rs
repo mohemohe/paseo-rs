@@ -94,6 +94,8 @@ async fn upload_file_streams_chunks_and_returns_the_stored_file() {
         .await
         .expect("a later upload succeeds");
     assert_eq!(std::fs::read(&file.path).expect("stored file"), b"ok");
+    // A queued message may still refer to the first attachment.
+    assert_eq!(std::fs::read(&path).expect("first attachment"), bytes);
 
     client.close().await;
     timeout(TEST_TIMEOUT, handle.shutdown())

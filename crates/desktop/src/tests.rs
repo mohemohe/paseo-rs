@@ -941,6 +941,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "explorer-files",
             "explorer-rename",
             "session-streaming",
+            "timeline-lightbox",
             "timeline-history-error",
             "timeline-initial-loading",
             "timeline-scroll-to-bottom",
@@ -966,7 +967,13 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "schedules-form",
             "command-center",
             "composer-attachments",
+            "composer-forge-picker",
+            "composer-autocomplete",
+            "composer-tracks",
+            "composer-queue",
+            "composer-cancelling",
             "model-menu",
+            "mode-menu",
             "git-menu",
             "sidebar-row-menu",
             "sidebar-label-create",
@@ -1071,6 +1078,36 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         assert_eq!(rt.find("explorer").is_some(), name.starts_with("explorer-"));
         assert_eq!(rt.find("explorer-draft").is_some(), name == "explorer-rename");
         match name {
+            "composer-queue" => {
+                assert!(rt.find("composer-queue").is_some());
+                assert!(rt.find("queue-edit-queued-2").is_some());
+                assert!(rt.find("queue-edit-queued-3").is_none());
+                assert!(rt.find("queue-send-queued-3").is_some());
+                assert!(rt.find("queue-cancel-queued-3").is_some());
+                assert!(rt.find("queue-row-queued-1").is_some());
+                rt.update(|state, _| {
+                    let owner = state.selected_agent.clone();
+                    let agent = state.agent_by_id_mut(&owner).unwrap();
+                    agent.timeline.push(TimelineEntry {
+                        id: "delivered".into(),
+                        kind: TimelineKind::User,
+                        turn_id: Some("accepted".into()),
+                        client_message_id: Some("queued-1".into()),
+                        ..TimelineEntry::default()
+                    });
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("queue-row-queued-1").is_none());
+                rt.click("queue-edit-queued-2");
+                assert!(rt.find("queue-row-queued-2").is_none());
+                assert!(rt.state.composer.text.starts_with("添付のサンプル"));
+            }
+            "composer-tracks" => {
+                assert!(rt.find("composer-track-scroll").is_some());
+                assert!(rt.find("composer-subagents-pill").is_some());
+                assert!(rt.find("composer-background-pill").is_some());
+            }
+            "composer-cancelling" => assert!(rt.find("interrupt-spinner").is_some()),
             "timeline-find" => {
                 assert!(rt.find("timeline-find-input").is_some());
                 assert!(rt.find("timeline-find-active").is_some());

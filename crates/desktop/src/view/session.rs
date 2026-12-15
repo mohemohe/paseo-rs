@@ -192,12 +192,7 @@ pub(super) fn session_content(
     if let Some(cards) = permission::cards(state, t) {
         pane.push_child(cards);
     }
-    let pane = pane.child(super::composer::composer(
-        state,
-        t,
-        chrome.composer_toolbar,
-        layer,
-    ));
+    let pane = pane.child(super::composer::composer(state, t, chrome, layer));
     super::composer::file_drop_zone(pane, state, t)
 }
 
@@ -490,8 +485,8 @@ fn push_pending_rows(
         None => 0.0,
     };
     for row in pending {
-        let attachments: Vec<El> = row
-            .attachments
+        let (body, media) = composer::prompt_display(row.text, row.attachments);
+        let attachments: Vec<El> = media
             .iter()
             .map(|attachment| super::composer::sent_attachment(state, attachment, t))
             .collect();
@@ -499,10 +494,10 @@ fn push_pending_rows(
             col()
                 .key(format!("pending-message-{}", row.id))
                 .role("article")
-                .label(format!("You: {}", row.text))
+                .label(format!("You: {body}"))
                 .w_full()
                 .pt(gap)
-                .child(user_bubble(None, row.text, attachments, ("", None), t)),
+                .child(user_bubble(None, &body, attachments, ("", None), t)),
         );
         gap = 4.0;
     }
@@ -562,8 +557,8 @@ fn user_bubble(
 /// A draft's prompt while its agent is being created (upstream `useDraftTimeline`): the user
 /// bubble, with the attachments it was sent with, the created agent's timeline then replaces.
 pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> El {
-    let attachments: Vec<El> = creation
-        .attachments
+    let (body, media) = composer::prompt_display(&creation.prompt, &creation.attachments);
+    let attachments: Vec<El> = media
         .iter()
         .map(|attachment| super::composer::sent_attachment(state, attachment, t))
         .collect();
@@ -571,17 +566,11 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
         col()
             .key("draft-pending-prompt")
             .role("article")
-            .label(format!("You: {}", creation.prompt)),
+            .label(format!("You: {body}")),
     )
     .px(8.0)
     .py(16.0)
-    .child(user_bubble(
-        None,
-        &creation.prompt,
-        attachments,
-        ("", None),
-        t,
-    ))
+    .child(user_bubble(None, &body, attachments, ("", None), t))
 }
 
 /// A stable name for a stream item, from the row it starts with.
@@ -735,9 +724,17 @@ fn user_message(state: &State, entry: &TimelineEntry, body_key: String, t: &Them
     let images: Vec<El> = entry
         .images
         .iter()
-        .map(|image| {
+        .enumerate()
+        .map(|(index, image)| {
+            let path = image.path.clone();
             super::composer::image_thumbnail(state.compose.message_thumbnails.get(&image.path), t)
+                .key(format!("timeline-entry-{}-image-{index}", entry.id))
+                .role("button")
+                .focusable(true)
                 .label(image.file_name.clone())
+                .on_press(move |state: &mut State| {
+                    composer::open_message_image(state, path.clone())
+                })
         })
         .collect();
     trailing.push_child(message_copy_button(

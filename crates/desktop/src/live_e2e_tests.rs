@@ -313,8 +313,7 @@ fn pump_until(
             (
                 rt.state
                     .compose
-                    .catalog
-                    .as_ref()
+                    .catalogue("claude")
                     .map(|catalog| catalog.models.len()),
                 &rt.state.compose.drafts,
                 crate::composer::selected_notice(&rt.state),
@@ -596,10 +595,14 @@ fn run_scenario(backend: &Backend) {
     pump(&mut rt, started);
     rt.click("composer-toggle-fast_mode");
     pump(&mut rt, started);
+    rt.click("composer-model");
+    pump_until(&mut rt, started, "legacy model toggle", |rt| {
+        rt.find("composer-legacy-claude").is_some()
+    });
     pick(
         &mut rt,
         started,
-        "composer-model",
+        "composer-legacy-claude",
         "composer-model-claude-opus-5",
     );
     pump_until(&mut rt, started, "the agent's new controls", |rt| {

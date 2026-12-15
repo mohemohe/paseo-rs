@@ -219,12 +219,7 @@ fn draft_pane(
         .gap(12.0)
         .items_center()
         .child(conversation)
-        .child(super::composer::composer(
-            state,
-            t,
-            chrome.composer_toolbar,
-            layer,
-        ));
+        .child(super::composer::composer(state, t, chrome, layer));
     super::composer::file_drop_zone(pane, state, t)
 }
 

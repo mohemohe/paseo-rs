@@ -12,13 +12,15 @@ use paseo_core::{
 };
 use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame};
 use paseo_protocol::{
-    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AgentTimelineCursor,
-    AgentTimelineDirection, ClientType, DaemonUpdatePhase, DaemonUpdateResult, FileBeginMetadata,
-    FileTransferEncodeError, FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities,
-    HelloClientInfo, HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead,
-    ProviderUsageListResponse, RestartRequestedAck, RpcErrorPayload, ServerInfoStatusPayload,
-    SessionEventSubscription, SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage,
-    SessionOutboundMessage, SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest,
+    AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AGENT_MESSAGE_QUEUE_FEATURE,
+    ActiveTurnBehavior, AgentQueuePromoteResponsePayload, AgentQueueSyncResponsePayload,
+    AgentQueueWithdrawResponsePayload, AgentTimelineCursor, AgentTimelineDirection, ClientType,
+    DaemonUpdatePhase, DaemonUpdateResult, FileBeginMetadata, FileTransferEncodeError,
+    FileTransferEncoding, FileUploadRequestPayload, HelloCapabilities, HelloClientInfo,
+    HelloClientPlatform, MaxUtf16String, NonEmptyString, OutboundRead, ProviderUsageListResponse,
+    RestartRequestedAck, RpcErrorPayload, ServerInfoStatusPayload, SessionEventSubscription,
+    SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage, SessionOutboundMessage,
+    SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest, SyncCursor,
     UploadedFileAttachment, UsageListReportsRequestPayload, UsageReportEntry,
     WORKSPACE_ARCHIVE_UNDO_FEATURE, WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE,
     WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WorkspaceLabelListResponsePayload,
@@ -1063,6 +1065,10 @@ impl DaemonClient {
         server_feature(&self.server_info, PROJECT_LIST_FEATURE)
     }
 
+    pub fn supports_forge_search(&self) -> bool {
+        server_feature(&self.server_info, "forgeSearch")
+    }
+
     pub fn supports_project_remove(&self) -> bool {
         server_feature(&self.server_info, PROJECT_REMOVE_FEATURE)
     }
@@ -1101,6 +1107,20 @@ impl DaemonClient {
 
     pub fn supports_agent_fork_context_cursor(&self) -> bool {
         server_feature(&self.server_info, AGENT_FORK_CONTEXT_CURSOR_FEATURE)
+    }
+
+    pub fn supports_agent_message_queue(&self) -> bool {
+        server_feature(&self.server_info, AGENT_MESSAGE_QUEUE_FEATURE)
+    }
+
+    fn require_agent_message_queue(&self) -> Result<(), ClientError> {
+        if self.supports_agent_message_queue() {
+            Ok(())
+        } else {
+            Err(ClientError::protocol(
+                "Update the host to view or manage an agent's message queue.",
+            ))
+        }
     }
 
     /// Whether the host pushes `status` / `usage_report_changed` to sources
@@ -1174,6 +1194,23 @@ impl DaemonClient {
         else {
             return Err(ClientError::protocol(
                 "expected daemon.update.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    /// Search the checkout's forge on hosts advertising `forgeSearch`.
+    pub async fn forge_search(
+        &mut self,
+        request: paseo_protocol::ForgeSearchRequest,
+    ) -> Result<paseo_protocol::ForgeSearchResponse, ClientError> {
+        let id = request.request_id.clone();
+        let message = SessionInboundMessage::ForgeSearch(Box::new(request));
+        let SessionOutboundMessage::ForgeSearchResponse { payload } =
+            self.request(message, &id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected forge.search.response from daemon",
             ));
         };
         Ok(*payload)
@@ -1313,6 +1350,72 @@ impl DaemonClient {
         };
         self.accept_subscription_id(payload.subscription_id.as_deref())?;
         Ok(*payload)
+    }
+
+    /// Read a queue snapshot or resume from a collection cursor. When subscribing,
+    /// match `AgentQueueUpdate` frames from [`Self::next_session_message`] by the
+    /// returned subscription ID. On a gap, resync without creating a second
+    /// subscription. Release the ID with [`Self::release_subscription`].
+    pub async fn agent_queue_sync(
+        &mut self,
+        agent_id: &str,
+        subscribe: bool,
+        sync: Option<SyncCursor>,
+    ) -> Result<AgentQueueSyncResponsePayload, ClientError> {
+        self.require_agent_message_queue()?;
+        let request_id = new_request_id();
+        let message = crate::agent_queue_sync_request(&request_id, agent_id, subscribe, sync);
+        let SessionOutboundMessage::AgentQueueSyncResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected agent.queue.sync.response from daemon",
+            ));
+        };
+        if subscribe && payload.error.is_null() {
+            accept_subscription_id_for(true, payload.subscription_id.as_deref())?;
+        }
+        Ok(*payload)
+    }
+
+    /// Withdraw a waiting message. The reply includes the removed item on success.
+    pub async fn agent_queue_withdraw(
+        &mut self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<AgentQueueWithdrawResponsePayload, ClientError> {
+        self.require_agent_message_queue()?;
+        let request_id = new_request_id();
+        let message = crate::agent_queue_withdraw_request(&request_id, agent_id, message_id);
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentQueueWithdrawResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.queue.withdraw.response from daemon",
+            )),
+        }
+    }
+
+    /// Request immediate delivery through the selected message.
+    pub async fn agent_queue_promote(
+        &mut self,
+        agent_id: &str,
+        message_id: &str,
+        active_turn_behavior: ActiveTurnBehavior,
+    ) -> Result<AgentQueuePromoteResponsePayload, ClientError> {
+        self.require_agent_message_queue()?;
+        let request_id = new_request_id();
+        let message = crate::agent_queue_promote_request(
+            &request_id,
+            agent_id,
+            message_id,
+            active_turn_behavior,
+        );
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentQueuePromoteResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.queue.promote.response from daemon",
+            )),
+        }
     }
 
     /// Subscribes this connection to the timelines of `agent_ids` and waits for
@@ -1620,6 +1723,39 @@ impl DaemonClient {
                 "unexpected response to file.upload.request: {}",
                 response_type_name(&other)
             ))),
+        }
+    }
+
+    pub async fn list_commands(
+        &mut self,
+        request: paseo_protocol::ListCommandsRequest,
+    ) -> Result<paseo_protocol::ListCommandsResponse, ClientError> {
+        let id = request.request_id.clone();
+        match self
+            .request(crate::list_commands_request(request), &id)
+            .await?
+        {
+            SessionOutboundMessage::ListCommandsResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol("expected list_commands_response")),
+        }
+    }
+
+    pub async fn directory_suggestions(
+        &mut self,
+        request: paseo_protocol::DirectorySuggestionsRequest,
+    ) -> Result<paseo_protocol::DirectorySuggestionsResponse, ClientError> {
+        let id = request.request_id.clone();
+        match self
+            .request(
+                SessionInboundMessage::DirectorySuggestions(Box::new(request)),
+                &id,
+            )
+            .await?
+        {
+            SessionOutboundMessage::DirectorySuggestionsResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected directory_suggestions_response",
+            )),
         }
     }
 
@@ -2157,6 +2293,8 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
         SessionInboundMessage::ArchiveWorkspace { .. } => None,
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
         SessionInboundMessage::DaemonUpdate { .. } => Some(Duration::from_secs(300)),
+        // Parallel gh lists can take 30s, plus checkout resolution and transport.
+        SessionInboundMessage::ForgeSearch(_) => Some(default.max(Duration::from_secs(60))),
         _ => Some(default),
     }
 }
@@ -3687,6 +3825,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_rpcs_require_the_agent_message_queue_feature() {
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |_| Vec::new()).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(!client.supports_agent_message_queue());
+        assert!(client.agent_queue_sync("a", true, None).await.is_err());
+        assert!(client.agent_queue_withdraw("a", "m").await.is_err());
+        assert!(
+            client
+                .agent_queue_promote("a", "m", ActiveTurnBehavior::Steer)
+                .await
+                .is_err()
+        );
+        client.close().await;
+        assert!(server.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_sync_resumes_with_a_host_assigned_id_and_buffers_early_updates() {
+        const QUEUE_SERVER_INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"agentMessageQueue":true}}}}"#;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(QUEUE_SERVER_INFO, |request| {
+            let (_, id) = request_message(request);
+            assert!(!id.is_empty());
+            assert_eq!(
+                request["message"],
+                serde_json::json!({
+                    "type": "agent.queue.sync.request", "requestId": id,
+                    "args": {"agentId": "a"}, "subscribe": {},
+                    "sync": {"epoch": "epoch-1", "afterSeq": 2}
+                })
+            );
+            vec![
+                session_frame(serde_json::json!({
+                    "type": "agent.queue.update",
+                    "payload": {
+                        "subscriptionId": "sub-q", "epoch": "epoch-1", "prevSeq": 3, "seq": 4,
+                        "event": {"upserts": [], "removals": [{"id": "m", "seq": 4}]}
+                    }
+                })),
+                session_frame(serde_json::json!({
+                    "type": "agent.queue.sync.response",
+                    "payload": {
+                        "requestId": id, "subscriptionId": "sub-q", "error": null,
+                        "sync": {"mode": "changes", "epoch": "epoch-1", "headSeq": 3},
+                        "delta": {"upserts": [], "removals": [], "meta": {"held": false}}
+                    }
+                })),
+            ]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let cursor = SyncCursor {
+            epoch: "epoch-1".into(),
+            after_seq: 2,
+        };
+        let reply = client
+            .agent_queue_sync("a", true, Some(cursor))
+            .await
+            .unwrap();
+        assert_eq!(reply.subscription_id.as_deref(), Some("sub-q"));
+        let update = timeout(TEST_TIMEOUT, client.next_session_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let SessionOutboundMessage::AgentQueueUpdate { payload } = update else {
+            panic!("expected queued agent.queue.update");
+        };
+        assert_eq!(payload.subscription_id, reply.subscription_id);
+        assert_eq!(payload.prev_seq, reply.sync.unwrap().head_seq);
+        assert_eq!(payload.event.removals[0].id, "m");
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn timeline_options_follow_host_features() {
         use serde_json::json;
         const MODERN: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"ownedSubscriptions":true,"timelineFreshnessCheck":true,"wholeTurnTimeline":true}}}}"#;
@@ -4094,6 +4308,57 @@ mod tests {
         client.close().await;
         let requests = server.await.expect("fake daemon task");
         assert_eq!(ack.request_id, request_message(&requests[3]).1);
+    }
+
+    #[test]
+    fn forge_search_deadline_covers_parallel_lists_and_preserves_longer_timeouts() {
+        let message =
+            SessionInboundMessage::ForgeSearch(Box::new(paseo_protocol::ForgeSearchRequest {
+                cwd: "/repo".into(),
+                query: String::new(),
+                kinds: None,
+                limit: None,
+                request_id: "search".into(),
+            }));
+        for (default, expected) in [(30, 60), (90, 90)] {
+            assert_eq!(
+                response_timeout(&message, Duration::from_secs(default)),
+                Some(Duration::from_secs(expected))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forge_search_correlates_responses() {
+        let home = tempfile::tempdir().unwrap();
+        const INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1","features":{"forgeSearch":true}}}}"#;
+        let (listen, server) = scripted_daemon(INFO, |request| {
+            let (kind, id) = request_message(request);
+            assert_eq!(kind, "forge.search.request");
+            assert_eq!(request["message"]["query"], "bug");
+            ["other", id].into_iter().map(|request_id| {
+                session_frame(serde_json::json!({
+                    "type": "forge.search.response",
+                    "payload": {"items": [], "authState": "cli_missing", "error": null, "requestId": request_id}
+                }))
+            }).collect()
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(client.supports_forge_search());
+        let reply = client
+            .forge_search(paseo_protocol::ForgeSearchRequest {
+                cwd: "/repo".into(),
+                query: "bug".into(),
+                kinds: None,
+                limit: None,
+                request_id: "search".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.request_id, "search");
+        assert_eq!(reply.auth_state.as_deref(), Some("cli_missing"));
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

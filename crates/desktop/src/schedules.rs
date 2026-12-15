@@ -286,10 +286,7 @@ impl State {
     }
 
     pub(crate) fn schedules_catalog(&self) -> Option<&composer::ProviderCatalog> {
-        self.compose
-            .catalog
-            .as_ref()
-            .filter(|c| c.provider == composer::PROVIDER_CLAUDE)
+        self.compose.catalogue(composer::PROVIDER_CLAUDE)
     }
 
     fn schedules_show_form(&mut self, form: ScheduleForm) {

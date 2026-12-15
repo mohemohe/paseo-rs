@@ -275,6 +275,7 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
         diagnostics: vec![],
         command_center_items: vec![],
         composer_pills: vec![],
+        attachment_sources: vec![],
     }];
     (s, rx)
 }

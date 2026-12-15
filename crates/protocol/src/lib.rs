@@ -12,6 +12,7 @@
 mod macros;
 
 pub mod agent;
+pub mod agent_queue;
 pub mod binary_frames;
 pub mod branch_queries;
 pub mod paseo_worktree;
@@ -22,6 +23,7 @@ pub mod workspace_scripts;
 pub mod workspace_setup;
 
 pub mod checkout;
+pub mod composer;
 pub mod events;
 pub mod file_explorer;
 pub mod file_transfer;
@@ -37,6 +39,7 @@ pub mod validated;
 pub mod workspace;
 
 pub use agent::*;
+pub use agent_queue::*;
 pub use branch_queries::*;
 pub use paseo_worktree::*;
 pub use project_add::*;
@@ -46,6 +49,7 @@ pub use workspace_scripts::*;
 pub use workspace_setup::*;
 
 pub use checkout::*;
+pub use composer::*;
 pub use events::*;
 pub use file_explorer::*;
 pub use file_transfer::*;

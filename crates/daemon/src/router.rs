@@ -776,6 +776,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::LegacyAgentCreate(_)
         | SessionInboundMessage::AgentCreate(_)
         | SessionInboundMessage::SendAgentMessage(_)
+        | SessionInboundMessage::AgentQueueWithdraw(_)
+        | SessionInboundMessage::AgentQueuePromote(_)
         | SessionInboundMessage::StopBackgroundWork { .. }
         | SessionInboundMessage::ArchiveAgent { .. }
         | SessionInboundMessage::CancelAgent { .. } => {
@@ -798,7 +800,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::SessionEventsSetSubscription(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_DAEMON_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::AgentForkContext { .. }
+        SessionInboundMessage::AgentQueueSync(_)
+        | SessionInboundMessage::AgentForkContext { .. }
         | SessionInboundMessage::AgentTimelineSearch(_)
         | SessionInboundMessage::AgentTimelineListPrompts(_)
         | SessionInboundMessage::ListProviderSubagents { .. }
@@ -897,6 +900,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutDiffGet(_)
         | SessionInboundMessage::StashList(_)
         | SessionInboundMessage::CheckoutStatus { .. }
+        | SessionInboundMessage::ForgeSearch(_)
+        | SessionInboundMessage::GithubSearch(_)
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
@@ -958,6 +963,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProviderInstallationInspect(_)
         | SessionInboundMessage::ProviderInstallationCheckUpdates(_)
         | SessionInboundMessage::ProviderInstallationUpdateSubscribe(_)
+        | SessionInboundMessage::ListCommands(_)
         | SessionInboundMessage::ListProviderModels(_)
         | SessionInboundMessage::ListProviderModes(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
@@ -1015,6 +1021,9 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::CreationSubscribe(_) => "creation.subscribe.request",
         SessionInboundMessage::FetchWorkspaces(_) => "fetch_workspaces_request",
         SessionInboundMessage::FetchAgent { .. } => "fetch_agent_request",
+        SessionInboundMessage::AgentQueueSync(_) => "agent.queue.sync.request",
+        SessionInboundMessage::AgentQueueWithdraw(_) => "agent.queue.withdraw.request",
+        SessionInboundMessage::AgentQueuePromote(_) => "agent.queue.promote.request",
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
@@ -1078,6 +1087,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::UsageListReports(_) => "usage.list_reports.request",
         SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
         SessionInboundMessage::CheckoutPrStatus { .. } => "checkout_pr_status_request",
+        SessionInboundMessage::ForgeSearch(_) => "forge.search.request",
+        SessionInboundMessage::GithubSearch(_) => "github_search_request",
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
         SessionInboundMessage::CheckoutRefresh { .. } => "checkout.refresh.request",
         SessionInboundMessage::CheckoutSwitchBranch(_) => "checkout_switch_branch_request",
@@ -1140,6 +1151,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::ScheduleDelete(_) => "schedule/delete",
         SessionInboundMessage::ScheduleRunOnce(_) => "schedule/run-once",
         SessionInboundMessage::ScheduleUpdate(_) => "schedule/update",
+        SessionInboundMessage::ListCommands(_) => "list_commands_request",
         SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
         SessionInboundMessage::FileUpload(_) => "file.upload.request",
     }
@@ -1162,6 +1174,9 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::AgentMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceMetadataUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::AgentQueueSync(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
@@ -1342,6 +1357,24 @@ fn request_handler(
                         agent_id,
                     },
                 )
+                .await;
+        }
+        SessionInboundMessage::AgentQueueSync(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::QueueSync(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentQueueWithdraw(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::QueueWithdraw(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentQueuePromote(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::QueuePromote(payload))
                 .await;
         }
         SessionInboundMessage::SendAgentMessage(payload) => {
@@ -1999,6 +2032,20 @@ fn request_handler(
                 .handle_pr_status_request(&ctx, cwd, request_id)
                 .await;
         }
+        SessionInboundMessage::ForgeSearch(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_forge_search(&ctx, *payload, false)
+                .await;
+        }
+        SessionInboundMessage::GithubSearch(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_forge_search(&ctx, *payload, true)
+                .await;
+        }
         SessionInboundMessage::CheckoutRefresh { cwd, request_id } => {
             services
                 .workspace
@@ -2313,6 +2360,23 @@ fn request_handler(
         }
         SessionInboundMessage::ScheduleUpdate(request) => {
             crate::services::schedule::update(&ctx, &services, *request).await;
+        }
+        SessionInboundMessage::ListCommands(request) => {
+            let result = services.agent.list_commands(&request).await;
+            let (commands, error) = match result {
+                Ok(commands) => (commands, None),
+                Err(err) => (vec![], Some(err)),
+            };
+            let payload = paseo_protocol::ListCommandsResponse {
+                request_id: request.request_id,
+                agent_id: request.agent_id,
+                commands,
+                error: error.into(),
+            };
+            ctx.send_session(SessionOutboundMessage::ListCommandsResponse {
+                payload: Box::new(payload),
+            })
+            .await;
         }
         SessionInboundMessage::FileExplorer(request) => {
             let payload =

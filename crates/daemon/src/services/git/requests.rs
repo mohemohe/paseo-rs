@@ -351,3 +351,97 @@ fn response(
         request_id,
     })
 }
+
+impl GitRuntimeService {
+    pub(crate) async fn handle_forge_search(
+        &self,
+        ctx: &SessionContext,
+        request: paseo_protocol::ForgeSearchRequest,
+        legacy: bool,
+    ) {
+        use super::forge::{ForgeAuthState, ForgeTarget, GhCli};
+        use paseo_protocol::{ForgeSearchResponse, GithubSearchResponse};
+
+        let cwd = expand_tilde(&request.cwd);
+        let request_id = request.request_id.clone();
+        // The legacy RPC always targets GitHub, independent of the origin.
+        let target = if legacy {
+            ForgeTarget::GitHub {
+                web_host: "github.com".to_owned(),
+            }
+        } else {
+            self.read_git(&cwd, Some(GIT_SNAPSHOT_TTL), false)
+                .await
+                .target
+                .clone()
+        };
+        let (auth, items, error) = match target {
+            ForgeTarget::GitHub { .. } if request.kinds.as_ref().is_some_and(Vec::is_empty) => {
+                // No list calls means no auth failure in upstream's allSettled result.
+                (ForgeAuthState::Authenticated, Vec::new(), None)
+            }
+            ForgeTarget::GitHub { web_host } => {
+                let service = self.clone();
+                let _permit = self
+                    .inner
+                    .forge_permits
+                    .acquire()
+                    .await
+                    .expect("forge semaphore open");
+                tokio::task::spawn_blocking(move || {
+                    let gh = GhCli {
+                        host: &web_host,
+                        program: &service.inner.gh_program,
+                        cwd: std::path::Path::new(&cwd),
+                    };
+                    let (auth, items) = gh.search(&request);
+                    (auth, items, None)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        ForgeAuthState::Unauthenticated,
+                        Vec::new(),
+                        Some(e.to_string()),
+                    )
+                })
+            }
+            _ => (ForgeAuthState::NoRemote, Vec::new(), None),
+        };
+        let auth_state = Some(auth.as_str().to_owned());
+        let error = RequiredNullable::from(error);
+        let response = if legacy {
+            let enabled = Some(auth == ForgeAuthState::Authenticated);
+            let items = items
+                .into_iter()
+                .map(|item| {
+                    let mut value = serde_json::json!(item);
+                    if value["kind"] == "change_request" {
+                        value["kind"] = "pr".into();
+                    }
+                    value
+                })
+                .collect();
+            SessionOutboundMessage::GithubSearchResponse {
+                payload: Box::new(GithubSearchResponse {
+                    items,
+                    features_enabled: enabled,
+                    github_features_enabled: enabled,
+                    auth_state,
+                    error,
+                    request_id,
+                }),
+            }
+        } else {
+            SessionOutboundMessage::ForgeSearchResponse {
+                payload: Box::new(ForgeSearchResponse {
+                    items,
+                    auth_state,
+                    error,
+                    request_id,
+                }),
+            }
+        };
+        ctx.send_session(response).await;
+    }
+}
