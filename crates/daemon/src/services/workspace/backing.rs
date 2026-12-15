@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::archive::{Teardown, run_teardown};
 use super::worktree::{RefSnapshot, repository_default_base_ref};
 use crate::services::git::{
     CheckoutObservation,
@@ -30,7 +31,7 @@ fn kept_commit_ref(commit: &str) -> String {
     format!("refs/paseo/kept-commits/{commit}")
 }
 
-fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let mut command = Command::new("git");
     command
         .args(args)
@@ -230,11 +231,17 @@ fn verified_root(
     Ok(root)
 }
 
-#[derive(PartialEq)]
 pub(super) struct ArchiveCheckout {
     pub(super) head: String,
     commit: String,
     ahead: u64,
+    pub(super) teardown_cwds: Vec<String>,
+}
+
+impl ArchiveCheckout {
+    fn same_revision(&self, other: &Self) -> bool {
+        self.head == other.head && self.commit == other.commit && self.ahead == other.ahead
+    }
 }
 
 fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<ArchiveCheckout> {
@@ -265,6 +272,7 @@ fn inspect(root: &Path, workspace: &WorkspaceRecord, force: bool) -> io::Result<
         head,
         commit,
         ahead,
+        teardown_cwds: Vec::new(),
     })
 }
 
@@ -379,10 +387,27 @@ fn remove(
         return Err(io::Error::other("The checkout still has active agents."));
     }
     let checkout = inspect(&root, workspace, force)?;
-    if expected != Some(&checkout) || workspace.head.as_ref() != Some(&checkout.head) {
+    let Some(expected) = expected.filter(|saved| saved.same_revision(&checkout)) else {
+        return Err(io::Error::other("The worktree changed during archive."));
+    };
+    if workspace.head.as_ref() != Some(&checkout.head) {
         return Err(io::Error::other("The worktree changed during archive."));
     }
     assert_no_nested_linked_worktrees(&root)?;
+    if canceled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    match run_teardown(&root, repo, workspace, &expected.teardown_cwds)? {
+        Teardown::Failed => return Ok(Some(false)),
+        Teardown::Completed => {
+            // Lifecycle scripts can modify the checkout or create a nested worktree.
+            if !checkout.same_revision(&inspect(&root, workspace, force)?) {
+                return Err(io::Error::other("The worktree changed during archive."));
+            }
+            assert_no_nested_linked_worktrees(&root)?;
+        }
+        Teardown::Skipped => {}
+    }
     // Status and traversal can take time. Recheck the registration and its
     // marker even if a replacement has the same HEAD and branch.
     if verified_root(paseo_home, workspace, repo, Path::new(path))? != root {

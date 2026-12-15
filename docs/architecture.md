@@ -96,8 +96,9 @@ Bulk archive checks worktree status, combines warnings and issues parallel per-w
 
 ### Worktree workspaces
 
-1. A `workspace.create.request` with a `worktree` source (`branch-off` or `checkout-branch`), or an agent create with a `worktree` target, makes the daemon create a git worktree through `paseo-core` under `$PASEO_HOME/worktrees/<repo hash>/<slug>` and register it as a Paseo-owned `worktree` workspace in the source checkout's project.
+1. A `create_paseo_worktree_request`, a `workspace.create.request` with a `worktree` source (`branch-off` or `checkout-branch`), or an agent create with a `worktree` target, makes the daemon create a git worktree through `paseo-core` under `<worktrees.root>/<repo hash>/<slug>` (default root `$PASEO_HOME/worktrees`, with `~` expanded and relative roots resolved against Paseo home) and register it as a Paseo-owned `worktree` workspace in the source checkout's project.
 2. For an agent create, Claude is then launched with the worktree as its working directory. If the agent cannot be created, the worktree is removed and its workspace archived. If registration fails, the worktree is removed.
+3. Archive runs the sequential `paseo.json` teardown commands in the worktree before removal. A failed or timed-out command leaves the directory on disk and the workspace archived.
 
 ### Plugin server
 

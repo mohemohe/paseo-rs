@@ -2,15 +2,26 @@
 //! The operation belongs to the daemon, so disconnecting cannot interrupt teardown.
 
 use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::future::{BoxFuture, FutureExt, Shared};
+use paseo_core::bounded_command::run_bounded_capturing_output;
+use paseo_core::paseo_config::load_paseo_config;
 use paseo_core::paths::normalize_path_for_identity;
-use paseo_core::registry::WorkspaceRecord;
+use paseo_core::registry::{WorkspaceKind, WorkspaceRecord};
+use paseo_core::workspace_provisioning::{
+    has_paseo_worktree_metadata, is_paseo_owned_worktree_path,
+};
 use paseo_protocol::{
-    ArchiveWorkspaceDirectoryLeftBehind, ArchiveWorkspaceResponsePayload, RequiredNullable,
-    SessionOutboundMessage, WorkspaceArchiveUndoResponsePayload, WorkspaceUpdateKind,
+    ArchiveWorkspaceDirectoryLeftBehind, ArchiveWorkspaceResponsePayload, CheckoutError,
+    CheckoutErrorCode, PaseoWorktreeArchiveRequestPayload, PaseoWorktreeArchiveResponsePayload,
+    PaseoWorktreeArchiveScope, RequiredNullable, SessionOutboundMessage,
+    WorkspaceArchiveUndoResponsePayload, WorkspaceUpdateKind,
 };
 
 use super::{
@@ -104,6 +115,7 @@ impl ArchiveOperations {
         connection: u64,
         id: String,
         action: ArchiveAction,
+        teardown_cwds: Vec<String>,
     ) -> Completion {
         let mut pending = self.pending.lock().expect("archive queue poisoned");
         let previous = pending.get(&id);
@@ -146,7 +158,14 @@ impl ArchiveOperations {
                 match action {
                     ArchiveAction::Archive { .. } | ArchiveAction::Auto => {
                         workspace
-                            .archive(&agents, &key, connection, action, token.clone())
+                            .archive(
+                                &agents,
+                                &key,
+                                connection,
+                                action,
+                                token.clone(),
+                                teardown_cwds,
+                            )
                             .await
                     }
                     ArchiveAction::Undo => workspace.restore(&agents, &key, interrupted).await,
@@ -186,12 +205,20 @@ impl ArchiveOperations {
 impl super::WorkspaceUpdatePublisher {
     pub(crate) async fn auto_archive_worktree(&self, agents: AgentService, id: String) {
         let workspace = WorkspaceService {
+            agents: None,
             inner: self.inner.clone(),
         };
         match self
             .inner
             .archives
-            .enqueue(workspace, agents, 0, id.clone(), ArchiveAction::Auto)
+            .enqueue(
+                workspace,
+                agents,
+                0,
+                id.clone(),
+                ArchiveAction::Auto,
+                Vec::new(),
+            )
             .await
         {
             Err(error) => eprintln!("Failed to auto-archive worktree {id}: {error}"),
@@ -204,6 +231,102 @@ impl super::WorkspaceUpdatePublisher {
 }
 
 impl WorkspaceService {
+    pub(super) async fn archive_paseo(
+        &self,
+        ctx: &SessionContext,
+        agents: AgentService,
+        request: PaseoWorktreeArchiveRequestPayload,
+    ) -> PaseoWorktreeArchiveResponsePayload {
+        let mut response = PaseoWorktreeArchiveResponsePayload {
+            request_id: request.request_id.clone(),
+            success: false,
+            removed_agents: Some(Vec::new()),
+            removed_directory: None,
+            directory_left_behind: None,
+            error: RequiredNullable::null(),
+        };
+        let action = ArchiveAction::Archive {
+            force: request.force.unwrap_or(false),
+        };
+        let inner = self.inner.clone();
+        let result = async {
+            let (ids, mut cwds, removed_agents) = tokio::task::spawn_blocking(move || {
+                let active = inner.workspaces.list_active().map_err(archive_error)?;
+                let records = archive_targets(&inner.paseo_home, active, &request)?;
+                let mut ids = Vec::new();
+                let mut cwds = Vec::new();
+                for record in records {
+                    ids.push(record.workspace_id);
+                    let cwd = normalize_path_for_identity(&record.cwd);
+                    if !cwds.contains(&cwd) {
+                        cwds.push(cwd);
+                    }
+                }
+                let removed_agents = inner
+                    .agents
+                    .list_active()
+                    .map_err(archive_error)?
+                    .into_iter()
+                    .filter(|agent| {
+                        agent
+                            .workspace_id
+                            .as_ref()
+                            .is_some_and(|id| ids.contains(id))
+                    })
+                    .map(|agent| agent.id)
+                    .collect();
+                Ok::<_, CheckoutError>((ids, cwds, removed_agents))
+            })
+            .await
+            .map_err(archive_error)??;
+            let mut removed_directory = false;
+            let mut ids = ids.into_iter().peekable();
+            while let Some(id) = ids.next() {
+                // Only the final target can remove the shared checkout.
+                let teardown_cwds = if ids.peek().is_none() {
+                    std::mem::take(&mut cwds)
+                } else {
+                    Vec::new()
+                };
+                let outcome = self
+                    .inner
+                    .archives
+                    .enqueue(
+                        WorkspaceService {
+                            inner: self.inner.clone(),
+                            agents: None,
+                        },
+                        agents.clone(),
+                        ctx.connection_id(),
+                        id,
+                        action,
+                        teardown_cwds,
+                    )
+                    .await
+                    .map_err(archive_error)?;
+                match outcome {
+                    Outcome::Archived { removed, left, .. } => {
+                        removed_directory |= removed;
+                        response.directory_left_behind = left;
+                    }
+                    Outcome::Canceled(_) => {
+                        return Err(archive_error("Workspace archive was undone"));
+                    }
+                    Outcome::Restored => unreachable!("archive joined an undo"),
+                }
+            }
+            response.removed_agents = Some(removed_agents);
+            response.removed_directory = Some(removed_directory);
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => response.success = true,
+            Err(error) => response.error = RequiredNullable::value(error),
+        }
+        response
+    }
+
     pub(crate) fn begin_archive(
         &self,
         services: Arc<DaemonServices>,
@@ -214,12 +337,14 @@ impl WorkspaceService {
     ) {
         let done = self.inner.archives.enqueue(
             WorkspaceService {
+                agents: None,
                 inner: services.workspace.inner.clone(),
             },
             services.agent.clone(),
             ctx.connection_id(),
             workspace_id.clone(),
             action,
+            Vec::new(),
         );
         tokio::spawn(async move {
             let outcome = done.await;
@@ -287,6 +412,7 @@ impl WorkspaceService {
         connection: u64,
         action: ArchiveAction,
         canceled: Arc<AtomicBool>,
+        teardown_cwds: Vec<String>,
     ) -> Result<Outcome, String> {
         let record = self.record(id, true).await?;
         let force = matches!(action, ArchiveAction::Archive { force: true });
@@ -302,10 +428,13 @@ impl WorkspaceService {
             );
             // Auto-archive consumes a one-shot turn event. A failed safety check
             // must block removal (no expected checkout), but not record archival.
-            let expected = match action {
+            let mut expected = match action {
                 ArchiveAction::Auto => expected.unwrap_or(None),
                 _ => expected?,
             };
+            if let Some(checkout) = &mut expected {
+                checkout.teardown_cwds = teardown_cwds;
+            }
             Ok::<_, std::io::Error>((record, expected))
         })
         .await
@@ -655,4 +784,169 @@ impl WorkspaceService {
         }
         Ok(Outcome::Restored)
     }
+}
+
+fn archive_error(message: impl ToString) -> CheckoutError {
+    CheckoutError {
+        code: CheckoutErrorCode::Unknown,
+        message: message.to_string(),
+    }
+}
+
+fn archive_targets(
+    home: &Path,
+    mut active: Vec<WorkspaceRecord>,
+    request: &PaseoWorktreeArchiveRequestPayload,
+) -> Result<Vec<WorkspaceRecord>, CheckoutError> {
+    let by_id = request
+        .workspace_id
+        .as_ref()
+        .and_then(|id| active.iter().find(|r| r.workspace_id == *id));
+    if request.scope == PaseoWorktreeArchiveScope::Workspace && request.workspace_id.is_some() {
+        return Ok(by_id.cloned().into_iter().collect());
+    }
+    let path = if let Some(path) = &request.worktree_path {
+        path.clone()
+    } else if let (Some(repo), Some(branch)) = (&request.repo_root, &request.branch_name) {
+        super::paseo_worktree::list_worktrees(home, repo)?
+            .into_iter()
+            .find(|w| w.branch_name.as_value() == Some(branch))
+            .ok_or_else(|| archive_error(format!("Paseo worktree not found for branch {branch}")))?
+            .worktree_path
+    } else if let Some(record) = by_id {
+        record.cwd.clone()
+    } else {
+        return Err(archive_error(
+            "worktreePath, worktreeSlug, or repoRoot+branchName is required",
+        ));
+    };
+    let path = normalize_path_for_identity(&path);
+    if request.scope == PaseoWorktreeArchiveScope::Workspace {
+        return Ok(active
+            .into_iter()
+            .filter(|r| normalize_path_for_identity(&r.cwd) == path)
+            .min_by_key(|r| r.kind != WorkspaceKind::Worktree)
+            .into_iter()
+            .collect());
+    }
+
+    let root = backing::git(Path::new(&path), &["rev-parse", "--show-toplevel"])
+        .map(|value| normalize_path_for_identity(value.trim_end()))
+        .unwrap_or(path);
+    if !is_paseo_owned_worktree_path(
+        &root,
+        home,
+        crate::services::worktrees_root(home).as_deref(),
+    ) && !has_paseo_worktree_metadata(Path::new(&root))
+    {
+        return Err(CheckoutError {
+            code: CheckoutErrorCode::NotAllowed,
+            message: "Worktree is not a Paseo-owned worktree".into(),
+        });
+    }
+    active.retain(|r| {
+        let cwd = normalize_path_for_identity(&r.cwd);
+        if cwd == root {
+            return true;
+        }
+        if !Path::new(&cwd).starts_with(&root) {
+            return false;
+        }
+        backing::git(Path::new(&cwd), &["rev-parse", "--show-toplevel"])
+            .is_ok_and(|value| normalize_path_for_identity(value.trim_end()) == root)
+    });
+    // Let an owning worktree record take the last-reference removal path.
+    active.sort_by_key(|r| r.kind == WorkspaceKind::Worktree && r.is_paseo_owned_worktree);
+    Ok(active)
+}
+
+pub(super) enum Teardown {
+    Skipped,
+    Completed,
+    Failed,
+}
+
+pub(super) fn run_teardown(
+    root: &Path,
+    repo: &Path,
+    workspace: &WorkspaceRecord,
+    cwds: &[String],
+) -> io::Result<Teardown> {
+    let cwds = if cwds.is_empty() {
+        std::slice::from_ref(&workspace.cwd)
+    } else {
+        cwds
+    };
+    let mut result = Teardown::Skipped;
+    for cwd in cwds {
+        match teardown_at(root, repo, workspace, Path::new(cwd))? {
+            Teardown::Failed => return Ok(Teardown::Failed),
+            Teardown::Completed => result = Teardown::Completed,
+            Teardown::Skipped => {}
+        }
+    }
+    Ok(result)
+}
+
+fn teardown_at(
+    root: &Path,
+    repo: &Path,
+    workspace: &WorkspaceRecord,
+    cwd: &Path,
+) -> io::Result<Teardown> {
+    let cwd = cwd.canonicalize()?;
+    if !cwd.starts_with(root) {
+        return Err(io::Error::other(
+            "Worktree teardown cwd is outside the worktree",
+        ));
+    }
+    let config = load_paseo_config(&cwd)?.unwrap_or_default().worktree;
+    if config.teardown.is_empty() {
+        return Ok(Teardown::Skipped);
+    }
+    let admin = backing::git(root, &["rev-parse", "--absolute-git-dir"])?;
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        Path::new(admin.trim_end()).join("paseo/worktree.json"),
+    )?)?;
+    let port = metadata["runtime"]["worktreePort"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| *p != 0);
+    let branch = workspace
+        .head
+        .as_deref()
+        .and_then(|head| head.strip_prefix("refs/heads/"))
+        .or(workspace.branch.as_deref())
+        .unwrap_or_default();
+    // One deadline covers all commands, including any descendants holding pipes open.
+    let deadline =
+        Instant::now() + Duration::from_millis(config.teardown_timeout_ms.unwrap_or(60_000));
+    for command in config.teardown {
+        let mut shell = Command::new("bash");
+        shell
+            .args(["-c", &command])
+            .current_dir(&cwd)
+            .env_remove("BASH_ENV")
+            .env("PASEO_SOURCE_CHECKOUT_PATH", repo)
+            .env("PASEO_ROOT_PATH", repo)
+            .env("PASEO_WORKTREE_PATH", root)
+            .env("PASEO_BRANCH_NAME", branch)
+            .env_remove("PASEO_WORKTREE_PORT");
+        if let Some(port) = port {
+            shell.env("PASEO_WORKTREE_PORT", port.to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || !run_bounded_capturing_output(&mut shell, None, remaining)
+                .is_ok_and(|output| output.status.success())
+        {
+            // Upstream keeps the archived record and suppresses directoryLeftBehind.
+            eprintln!(
+                "Worktree teardown failed during archive of {}",
+                workspace.workspace_id
+            );
+            return Ok(Teardown::Failed);
+        }
+    }
+    Ok(Teardown::Completed)
 }

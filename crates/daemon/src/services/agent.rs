@@ -4304,7 +4304,7 @@ async fn resolve_workspace_for_create(
                 "Working directory does not exist or is not a directory: {cwd}"
             ));
         }
-        let checkout = observe_checkout(Path::new(&cwd));
+        let checkout = observe_checkout(Path::new(&cwd), &inner.paseo_home);
         let now = iso8601_utc_now();
         let project = get_or_create_active_project(
             &inner.projects,
@@ -4359,7 +4359,7 @@ async fn resolve_workspace_for_create(
     .map_err(|error| format!("workspace creation task failed: {error}"))?
 }
 
-fn observe_checkout(cwd: &Path) -> CheckoutPlacementInput {
+fn observe_checkout(cwd: &Path, paseo_home: &Path) -> CheckoutPlacementInput {
     let client = GitClient {
         runner: SystemProcessRunner,
     };
@@ -4368,7 +4368,10 @@ fn observe_checkout(cwd: &Path) -> CheckoutPlacementInput {
             is_git: true,
             current_branch: checkout.branch,
             worktree_root: Some(checkout.root_path.clone()),
-            is_paseo_owned_worktree: false,
+            is_paseo_owned_worktree: super::is_paseo_owned_worktree_path(
+                &checkout.root_path,
+                paseo_home,
+            ),
             main_repo_root: checkout.main_repo_root,
         },
         Err(_) => CheckoutPlacementInput {

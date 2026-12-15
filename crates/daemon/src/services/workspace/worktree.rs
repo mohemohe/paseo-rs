@@ -3,7 +3,7 @@
 //! `createWorktreeCore` (packages/server/src/server/worktree-core.ts:95).
 //!
 //! The worktree itself is created by `paseo_core::workspace_provisioning::create_paseo_worktree`
-//! at the upstream layout `$PASEO_HOME/worktrees/<project hash>/<slug>`, then registered as a
+//! at `<worktrees.root>/<project hash>/<slug>` (default root `$PASEO_HOME/worktrees`), then registered as a
 //! Paseo-owned `worktree` workspace. Change-request (pull request) sources need a forge and a
 //! remote fetch, and are rejected as unsupported before any git work starts.
 
@@ -114,7 +114,10 @@ pub(crate) fn provision_worktree_workspace(
     let checkout = git
         .checkout(&source_cwd)
         .map_err(|_| WorktreeError::unknown("Create worktree requires a git repository"))?;
-    let repo_root = if is_paseo_owned_worktree_path(&checkout.root_path, paseo_home, None) {
+    let worktrees_root = crate::services::worktrees_root(paseo_home);
+    let paseo_owned =
+        is_paseo_owned_worktree_path(&checkout.root_path, paseo_home, worktrees_root.as_deref());
+    let repo_root = if paseo_owned {
         checkout
             .main_repo_root
             .clone()
@@ -133,7 +136,7 @@ pub(crate) fn provision_worktree_workspace(
         &repo_cwd,
         &source_cwd,
         paseo_home,
-        None,
+        worktrees_root.as_deref(),
         &slug,
         source,
     )

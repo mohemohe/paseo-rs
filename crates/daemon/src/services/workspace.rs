@@ -47,9 +47,7 @@ use paseo_core::registry::{
     WorkspaceRecord, WorkspaceRegistry, apply_metadata_patch, create_workspace_record,
     generate_workspace_id, get_or_create_active_project, initial_checkout_workspace_placement,
 };
-use paseo_core::workspace_provisioning::{
-    GitClient, SystemProcessRunner, expand_tilde, is_paseo_owned_worktree_path,
-};
+use paseo_core::workspace_provisioning::{GitClient, SystemProcessRunner, expand_tilde};
 use paseo_protocol::json::OptionalNullable;
 use paseo_protocol::workspace::WorkspaceDescriptor;
 use paseo_protocol::{
@@ -186,6 +184,9 @@ struct WorkspaceServiceInner {
 }
 
 pub(crate) struct WorkspaceService {
+    // Keep this on the router-facing handle. AgentService holds a publisher
+    // referencing WorkspaceServiceInner, so storing it there would form a cycle.
+    pub(super) agents: Option<AgentService>,
     inner: Arc<WorkspaceServiceInner>,
 }
 
@@ -251,6 +252,7 @@ impl WorkspaceService {
         git: GitRuntimeService,
     ) -> Self {
         let service = Self {
+            agents: None,
             inner: Arc::new(WorkspaceServiceInner {
                 scripts: scripts::Scripts::default(),
                 setups: setup::Setups::default(),
@@ -630,6 +632,7 @@ async fn run_create_request(
                     broadcast_created(&inner, &ctx, &update).await;
                     if matches!(payload.source, WorkspaceCreateSource::Worktree { .. }) {
                         let service = WorkspaceService {
+                            agents: None,
                             inner: inner.clone(),
                         };
                         if let Err(error) = service.start_setup(&descriptor.id).await {
@@ -1777,7 +1780,7 @@ fn provision_directory_workspace(
     let checkout = git.checkout(path).ok();
     let is_git = checkout.is_some();
     let is_paseo_owned = checkout.as_ref().is_some_and(|checkout| {
-        is_paseo_owned_worktree_path(&checkout.root_path, &inner.paseo_home, None)
+        super::is_paseo_owned_worktree_path(&checkout.root_path, &inner.paseo_home)
     });
 
     let placement_input = CheckoutPlacementInput {
