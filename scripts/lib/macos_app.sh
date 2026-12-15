@@ -3,7 +3,7 @@
 # scripts/build_macos_debug.sh (debug). Source this file and call
 # `paseo_macos_app_main <release|debug>`; sourcing alone runs nothing.
 #
-# Builds paseo-desktop and paseo-rs with Cargo and assembles
+# Builds paseo-desktop, paseo-rs and paseo-plugin-host with mbx and assembles
 # dist/macos/<profile>/Paseo.rs.app:
 #
 #   Contents/Info.plist
@@ -11,6 +11,7 @@
 #   Contents/MacOS/Paseo.rs        launcher (CFBundleExecutable), see macos_app_launcher.sh
 #   Contents/MacOS/paseo-desktop   Rune desktop app
 #   Contents/MacOS/paseo-rs        CLI
+#   Contents/MacOS/paseo-plugin-host   supervised plugin worker
 #   Contents/Resources/            (no icon yet)
 #
 # The bundle is ad-hoc signed unless PASEO_RS_CODESIGN_IDENTITY names a signing
@@ -158,7 +159,9 @@ paseo_macos_app_main() {
   paseo_app_require_macos
 
   local display_name bundle_id
-  local -a cargo_args=(build --locked --message-format=json-render-diagnostics -p paseo-desktop -p paseo-cli)
+  local -a cargo_args=(build -j 3 --locked --message-format=json-render-diagnostics
+    -p paseo-desktop -p paseo-cli -p paseo-plugin-runtime
+    --bin paseo-desktop --bin paseo-rs --bin paseo-plugin-host)
   case $profile in
     release)
       cargo_args+=(--release)
@@ -174,7 +177,7 @@ paseo_macos_app_main() {
       ;;
   esac
 
-  paseo_app_require_tool cargo
+  paseo_app_require_tool mbx
   paseo_app_require_tool rustc
   paseo_app_require_tool plutil
   paseo_app_require_tool codesign
@@ -187,7 +190,7 @@ paseo_macos_app_main() {
   # Fail before the (long) build; checked again right before assembling.
   paseo_app_check_output_tree "$repo_root" "$profile"
 
-  # Run Cargo from the workspace root so rust-toolchain.toml applies.
+  # Run mbx from the workspace root so rust-toolchain.toml applies.
   CDPATH='' cd -- "$repo_root"
 
   # The bundle must contain binaries that run on this Mac. An explicit target
@@ -203,7 +206,7 @@ paseo_macos_app_main() {
 
   paseo_app_log "Reading cargo metadata"
   local metadata target_dir raw_version version
-  metadata=$(cargo metadata --format-version 1 --no-deps --locked)
+  metadata=$(MBX_DISPLAY=plain mbx metadata --format-version 1 --no-deps --locked)
   target_dir=$(paseo_app_json_get "$metadata" target_directory) ||
     paseo_app_die "could not read target_directory from cargo metadata"
   raw_version=$(paseo_app_package_version "$metadata" paseo-desktop) ||
@@ -214,17 +217,17 @@ paseo_macos_app_main() {
   local version_re='^[0-9]+(\.[0-9]+){0,2}$'
   [[ $version =~ $version_re ]] || paseo_app_die "unsupported package version for Info.plist: $raw_version"
 
-  paseo_app_log "Building paseo-desktop and paseo-rs ($profile)"
+  paseo_app_log "Building paseo-desktop, paseo-rs and paseo-plugin-host ($profile)"
   # Cargo's JSON messages (stdout) name the executables this build produced;
   # progress and rendered diagnostics still go to stderr.
   PASEO_APP_CARGO_MESSAGES=$(/usr/bin/mktemp -t paseo-rs-cargo-messages) ||
     paseo_app_die "could not create a temporary file"
   trap '/bin/rm -f -- "$PASEO_APP_CARGO_MESSAGES"' EXIT
-  cargo "${cargo_args[@]}" >"$PASEO_APP_CARGO_MESSAGES" ||
-    paseo_app_die "cargo build failed"
+  MBX_DISPLAY=plain mbx "${cargo_args[@]}" >"$PASEO_APP_CARGO_MESSAGES" ||
+    paseo_app_die "mbx build failed"
 
-  local desktop_exe cli_exe name exe
-  for name in paseo-desktop paseo-rs; do
+  local desktop_exe cli_exe host_exe name exe
+  for name in paseo-desktop paseo-rs paseo-plugin-host; do
     exe=$(paseo_app_artifact_executable "$PASEO_APP_CARGO_MESSAGES" "$name") ||
       paseo_app_die "could not determine the executable cargo built for $name"
     case $exe in
@@ -237,6 +240,7 @@ paseo_macos_app_main() {
     case $name in
       paseo-desktop) desktop_exe=$exe ;;
       paseo-rs) cli_exe=$exe ;;
+      paseo-plugin-host) host_exe=$exe ;;
     esac
   done
 
@@ -257,9 +261,10 @@ paseo_macos_app_main() {
 
   /bin/cp -f "$desktop_exe" "$app/Contents/MacOS/paseo-desktop"
   /bin/cp -f "$cli_exe" "$app/Contents/MacOS/paseo-rs"
+  /bin/cp -f "$host_exe" "$app/Contents/MacOS/paseo-plugin-host"
   /bin/cp -f "$lib_dir/macos_app_launcher.sh" "$app/Contents/MacOS/$PASEO_APP_EXECUTABLE"
   chmod 755 "$app/Contents/MacOS/paseo-desktop" "$app/Contents/MacOS/paseo-rs" \
-    "$app/Contents/MacOS/$PASEO_APP_EXECUTABLE"
+    "$app/Contents/MacOS/paseo-plugin-host" "$app/Contents/MacOS/$PASEO_APP_EXECUTABLE"
 
   paseo_app_write_info_plist "$app/Contents/Info.plist" "$display_name" "$bundle_id" "$version"
   printf 'APPL????' >"$app/Contents/PkgInfo"
@@ -276,6 +281,7 @@ paseo_macos_app_main() {
   # main executable and seals Info.plist and resources).
   codesign --force --sign "$identity" "$app/Contents/MacOS/paseo-desktop"
   codesign --force --sign "$identity" "$app/Contents/MacOS/paseo-rs"
+  codesign --force --sign "$identity" "$app/Contents/MacOS/paseo-plugin-host"
   codesign --force --sign "$identity" "$app"
   codesign --verify --deep --strict "$app" ||
     paseo_app_die "codesign verification failed for $app"
