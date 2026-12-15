@@ -8,6 +8,8 @@ use crate::output::CliError;
 pub mod agent;
 pub mod agent_support;
 pub mod daemon;
+mod daemon_config;
+mod daemon_lifecycle;
 pub mod permit;
 pub mod plugin;
 pub mod project;
